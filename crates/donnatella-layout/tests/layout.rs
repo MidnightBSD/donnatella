@@ -349,3 +349,60 @@ fn root_background_propagates_from_html_element() {
     let bg = tree.root.props.background.expect("canvas background");
     assert_eq!(bg, donnatella_css::Color { r: 0, g: 0, b: 255, a: 1.0 });
 }
+
+#[test]
+
+#[test]
+fn margin_longhand_auto_centers() {
+    let doc = donnatella_html::parse(
+        "<body><div style=\"width: 200px; margin-left: auto; margin-right: auto; height: 10px\">x</div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let d = find(&tree.root, &|b| b.element.is_some() && b.kind == BoxKind::Block && b.width == 200.0).unwrap();
+    assert!((d.x - 100.0).abs() < 0.01, "x={} (400-200)/2=100", d.x);
+}
+
+#[test]
+fn border_shorthand_sets_width_style_color() {
+    let doc = donnatella_html::parse("<body><div style=\"border: 2px solid red; width: 50px; height: 10px\">x</div></body>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let d = find(&tree.root, &|b| b.element.is_some() && b.props.border_color.r == 255).unwrap();
+    assert_eq!(d.props.border_width[0], donnatella_css::Length::Px(2.0));
+    // border-style: none removes the border
+    let doc2 = donnatella_html::parse("<body><div style=\"border: 2px none red; width: 50px; height: 10px\">x</div></body>");
+    let tree2 = donnatella_layout::build_and_layout(&doc2, "", 400.0, &donnatella_layout::MockMetrics);
+    let d2 = find(&tree2.root, &|b| b.element.is_some() && b.kind == BoxKind::Block && b.width == 50.0).unwrap();
+    assert_eq!(d2.props.border_width[0], donnatella_css::Length::Px(0.0));
+}
+
+#[test]
+fn background_image_url_parsed_with_repeat() {
+    let doc = donnatella_html::parse(
+        "<body><div style=\"background: transparent url(/img/bg.gif) repeat-x; width: 50px; height: 10px\">x</div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let d = find(&tree.root, &|b| b.element.is_some() && b.kind == BoxKind::Block && b.width == 50.0).unwrap();
+    let (url, repeat) = d.props.background_image.as_ref().expect("bg image");
+    assert_eq!(url, "/img/bg.gif");
+    assert_eq!(*repeat, donnatella_layout::BgRepeat::RepeatX);
+}
+
+#[test]
+fn pseudo_after_clearfix_contains_floats() {
+    // bootstrap pattern: .row:after { content: " "; display: table; clear: both }
+    let css = ".row:after { content: \" \"; display: table; clear: both } .f { float: left; width: 50px; height: 100px }";
+    let doc = donnatella_html::parse("<body><div class=\"row\"><div class=\"f\"></div></div><p>after</p></body>");
+    let tree = donnatella_layout::build_and_layout(&doc, css, 400.0, &donnatella_layout::MockMetrics);
+    let row = find(&tree.root, &|b| b.element.is_some() && b.children.iter().any(|c| c.props.float == donnatella_layout::FloatSide::Left)).unwrap();
+    assert!(row.height >= 100.0, "row height {} should contain the 100px float", row.height);
+}
+
+#[test]
+fn float_percentage_width_not_double_resolved() {
+    let doc = donnatella_html::parse(
+        "<body><div style=\"float: left; width: 50%; height: 20px\"></div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let f = find(&tree.root, &|b| b.props.float == donnatella_layout::FloatSide::Left).unwrap();
+    assert!((f.width - 192.0).abs() < 0.01, "50% of 384 content width = 192, got {}", f.width);
+}

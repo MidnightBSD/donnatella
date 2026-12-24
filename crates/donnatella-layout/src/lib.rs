@@ -16,8 +16,8 @@ pub mod box_tree;
 pub mod layout;
 
 pub use box_tree::{
-    build_box_tree, BoxKind, BoxNode, BoxTree, ClearSide, Display, FloatSide, LineHeight, Position, ResolvedProps,
-    TextAlign,
+    build_box_tree, BoxKind, BoxNode, BoxTree, BgRepeat, ClearSide, Display, FloatSide, LineHeight, Position,
+    ResolvedProps, TextAlign,
 };
 pub use layout::{layout_inline_run, FloatRect, FontMetrics, Layout};
 
@@ -57,6 +57,32 @@ pub fn style_document(doc: &Document, author_css: &str) -> BTreeMap<NodeId, Comp
     engine.compute_all(doc)
 }
 
+/// Like [`style_document`], but `@media (min/max-width: ...)` rules are
+/// evaluated against `viewport_width`.
+pub fn style_document_with_viewport(
+    doc: &Document,
+    author_css: &str,
+    viewport_width: f64,
+) -> BTreeMap<NodeId, ComputedStyle> {
+    style_document_full(doc, author_css, Some(viewport_width)).0
+}
+
+/// Full style computation: element styles plus `:before`/`:after`
+/// pseudo-element styles. `viewport_width` `None` applies all `@media`.
+pub fn style_document_full(
+    doc: &Document,
+    author_css: &str,
+    viewport_width: Option<f64>,
+) -> (BTreeMap<NodeId, ComputedStyle>, box_tree::PseudoStyles) {
+    let mut engine = StyleEngine::new();
+    engine.add_stylesheet_text(UA_STYLESHEET);
+    engine.add_stylesheet_text(author_css);
+    if let Some(w) = viewport_width {
+        engine.set_viewport_width(w);
+    }
+    engine.compute_all_pseudo(doc)
+}
+
 /// Build and layout a document in one call. `viewport_width` is the initial
 /// containing block width.
 pub fn build_and_layout(
@@ -77,8 +103,8 @@ pub fn build_and_layout_with_images(
     metrics: &dyn FontMetrics,
     natural: &std::collections::HashMap<NodeId, (u32, u32)>,
 ) -> BoxTree {
-    let styles = style_document(doc, author_css);
-    let mut tree = box_tree::build_box_tree_with(doc, &styles, natural);
+    let (styles, pseudo) = style_document_full(doc, author_css, Some(viewport_width));
+    let mut tree = box_tree::build_box_tree_full(doc, &styles, &pseudo, natural);
     Layout::new(metrics).run(&mut tree, viewport_width);
     tree
 }

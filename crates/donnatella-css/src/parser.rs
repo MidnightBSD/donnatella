@@ -145,12 +145,14 @@ impl Parser {
                 Token::Eof => break,
                 Token::Delim(';') if depth == 0 => break,
                 Token::Delim('{') if depth == 0 => break,
-                Token::Delim('(') | Token::Delim('[') => {
+                // a Function token carries its own '(' — its matching ')'
+                // arrives later as a plain Delim, so count it as an opener
+                Token::Function(_) | Token::Delim('(') | Token::Delim('[') => {
                     depth += 1;
                     out.push(self.bump());
                 }
                 Token::Delim(')') | Token::Delim(']') => {
-                    depth -= 1;
+                    depth = (depth - 1).max(0);
                     out.push(self.bump());
                 }
                 _ => out.push(self.bump()),
@@ -307,12 +309,12 @@ impl Parser {
                     return;
                 }
                 Token::Delim('}') if depth == 0 => return,
-                Token::Delim('{') | Token::Delim('(') | Token::Delim('[') => {
+                Token::Function(_) | Token::Delim('{') | Token::Delim('(') | Token::Delim('[') => {
                     depth += 1;
                     self.bump();
                 }
                 Token::Delim('}') | Token::Delim(')') | Token::Delim(']') => {
-                    depth -= 1;
+                    depth = (depth - 1).max(0);
                     self.bump();
                 }
                 _ => {

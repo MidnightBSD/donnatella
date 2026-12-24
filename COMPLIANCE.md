@@ -48,6 +48,47 @@ replaced-box sizing (CSS > attribute > natural > 300x150) and alt text.
 Render tests cover PNG/JPEG/GIF decode, SVG rasterization, `src`/`href`/
 `data:` image collection and pixel output. Net tests cover `data:` URIs.
 
+## Real-site comparison: justjournal.com vs Firefox
+
+Compared a Firefox window on `:0` against `donnatella-dump --width 2200`
+of https://justjournal.com/ (Bootstrap 3 + custom CSS). The comparison
+exposed and fixed:
+
+- **CSS parser died on `:not([controls])`**: a `Function` token's matching
+  `)` decremented the prelude depth below zero, so the whole stylesheet
+  after the first `:not([...])` was dropped (bootstrap parsed as 4 rules
+  instead of 1118). Fixed in `consume_prelude`/`skip_bad_declaration`.
+- **`@media` was applied unconditionally**: now `min/max-width` are
+  evaluated against the viewport (`set_viewport_width`), and `@media
+  print` no longer applies on screen — its `background: 0 0 !important`
+  was wiping all `background` shorthands.
+- **No `:before`/`:after` support**: pseudo-element rules polluted the
+  originating element and generated no content. Now routed to a
+  pseudo-element style map; `content` text boxes are generated, so
+  bootstrap's `.row:after { clear: both }` clearfix contains floats
+  (page height went from 294px collapsed to 2197px).
+- **Longhand properties ignored**: `margin-left: auto` etc. never reached
+  layout; now merged over shorthands per side (`margin`, `padding`,
+  `border-width`, `border-style`, `border-color`). `.container` now
+  centers at 1170px like Firefox.
+- **`border` shorthand unsupported**: now parsed (width/style/color)
+  and painted per-side in `border-color`.
+- **`background-image: url(...)` unsupported**: now parsed (with
+  repeat/repeat-x/repeat-y/no-repeat) and painted via cairo patterns;
+  the header gradient band renders.
+- **`font` shorthand** (e.g. `font: 2em sans-serif`) now parsed.
+- Float percentage widths were resolved twice (50% of the float's own
+  width); `clear` now advances the parent's height.
+- Replaced boxes (inputs, images) now paint their background/border.
+
+After the fixes the render matches Firefox's palette and structure:
+blue header band, grey jumbotron, centered 1170px container, two-column
+float layout, `#ccc` borders, full 2197px page.
+
+Remaining known gaps on this page: `linear-gradient()` button
+backgrounds, Font Awesome icon glyphs (`:before` content renders but the
+icon webfont is not used), table-cell layout, and exact font metrics.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin

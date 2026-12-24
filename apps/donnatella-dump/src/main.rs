@@ -148,7 +148,12 @@ fn main() -> ExitCode {
             }
         }
         // fetch + decode <img> resources (http(s), file, data: URIs)
-        let images = donnatella_render::collect_images(&doc, &|u| donnatella_net::fetch(u).ok().map(|r| r.body));
+        let mut images = donnatella_render::collect_images(&doc, &|u| donnatella_net::fetch(u).ok().map(|r| r.body));
+        for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
+            donnatella_net::fetch(u).ok().map(|r| r.body)
+        }) {
+            images.entry(el).or_insert(img);
+        }
         eprintln!("[{} images decoded]", images.len());
         let natural: std::collections::HashMap<donnatella_dom::NodeId, (u32, u32)> = images
             .iter()

@@ -288,7 +288,8 @@ fn layout_block_f(
             b.children.push(child);
         }
     }
-    margin[0] + b.height + margin[2]
+    // height of the margin box relative to y; `clear` may have pushed b.y down
+    (b.y - y) + b.height + margin[2]
 }
 
 /// Compute the (w, h) of a replaced box: CSS width/height > HTML width/height
@@ -370,12 +371,14 @@ fn layout_float(
         floats.push(FloatRect { x, y, w, h, side });
         return;
     }
-    // block-level float
+    // block-level float; pin the resolved width so layout_block_f does not
+    // re-resolve the percentage against the float's own width
     let w = b
         .props
         .width
         .map(|w| l.resolve_len(&w, &b.props, Some(content_width)))
         .unwrap_or(content_width);
+    b.props.width = Some(Length::Px(w));
     let intr = float_intrusion(floats, y, y + 1.0, side);
     let x = match side {
         FloatSide::Left => content_x + intr,

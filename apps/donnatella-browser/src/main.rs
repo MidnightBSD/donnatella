@@ -752,6 +752,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
                 }
             }
         }
+        // CSS background-image: url(...) per element
+        for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
+            donnatella_net::fetch(u).ok().map(|r| r.body)
+        }) {
+            images.entry(el).or_insert(img);
+        }
         eprintln!("[donnatella] render tab={} images={}", tab_id, images.len());
         let natural: std::collections::HashMap<donnatella_dom::NodeId, (u32, u32)> =
             images.iter().map(|(k, v)| (*k, (v.width, v.height))).collect();

@@ -248,6 +248,64 @@ impl Default for FontSpec {
 /// Extract a font spec from computed-style properties.
 pub fn font_from_props<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> FontSpec {
     let mut f = FontSpec::default();
+    // `font` shorthand: [style] [variant] [weight] size[/line-height] family
+    if let Some(short) = get("font") {
+        let t = short.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("inherit") && !t.eq_ignore_ascii_case("initial") {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            let size_kw = |s: &str| matches!(
+                s.to_ascii_lowercase().as_str(),
+                "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "smaller" | "larger"
+            );
+            let is_size = |s: &str| {
+                if size_kw(s) {
+                    return true;
+                }
+                let toks = crate::tokenizer::Tokenizer::tokenize(s);
+                matches!(
+                    toks.as_slice(),
+                    [crate::tokenizer::Token::Dimension(..)]
+                        | [crate::tokenizer::Token::Percentage(_)]
+                        | [crate::tokenizer::Token::Number(_)]
+                )
+            };
+            if let Some(pos) = parts.iter().position(|p| is_size(p)) {
+                for p in &parts[..pos] {
+                    let l = p.to_ascii_lowercase();
+                    match l.as_str() {
+                        "italic" | "oblique" => f.italic = true,
+                        "bold" | "bolder" => f.weight = 700,
+                        "lighter" => f.weight = 300,
+                        "normal" => {}
+                        n => {
+                            if let Ok(n) = n.parse::<u16>() {
+                                f.weight = n;
+                            }
+                        }
+                    }
+                }
+                let mut size_part = parts[pos].to_string();
+                let mut idx = pos + 1;
+                if idx < parts.len() && parts[idx].starts_with('/') {
+                    size_part.push('/');
+                    size_part.push_str(&parts[idx][1..]);
+                    idx += 1;
+                } else if size_part.contains('/') {
+                    // size/line-height already in one token
+                }
+                let toks = crate::tokenizer::Tokenizer::tokenize(&size_part);
+                if let Some(px) = parse_length(&toks, f.size_px, 16.0, None) {
+                    f.size_px = px;
+                }
+                let fam = parts[idx..].join(" ");
+                let fam = fam.split(',').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'').to_string();
+                if !fam.is_empty() {
+                    f.family = fam;
+                }
+            }
+            // longhands still win if also present
+        }
+    }
     if let Some(fam) = get("font-family") {
         // take first family, strip quotes
         let first = fam.split(',').next().unwrap_or("").trim();

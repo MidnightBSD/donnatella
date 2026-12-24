@@ -282,3 +282,59 @@ fn style_engine_multiple_sheets() {
     assert_eq!(styles[&p].get("color"), Some("blue"));
     assert_eq!(styles[&p].get("font-size"), Some("10px"));
 }
+
+#[test]
+fn parser_survives_function_tokens_in_selectors() {
+    // `:not([controls])` broke prelude depth tracking and killed the rest
+    // of the stylesheet (this is what hid bootstrap from the engine)
+    let css = "a{color:red} audio:not([controls]){display:none;height:0} b{color:blue}";
+    let sheet = donnatella_css::parse_stylesheet(css);
+    assert_eq!(sheet.rules.len(), 3);
+    let d = donnatella_html::parse("<body><audio></audio><b>x</b></body>");
+    let styles = donnatella_css::compute_styles(&d, css);
+    let b = d.get_elements_by_tag_name("b")[0];
+    assert_eq!(styles[&b].get("color"), Some("blue"));
+}
+
+#[test]
+fn media_min_width_evaluated_against_viewport() {
+    let css = "@media (min-width: 1200px) { .c { width: 1170px } } @media (max-width: 600px) { .c { width: 100px } } @media print { .c { width: 1px } } .c { color: red }";
+    let d = donnatella_html::parse("<body><div class='c'>x</div></body>");
+    let el = d.get_elements_by_tag_name("div")[0];
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.add_stylesheet_text(css);
+    engine.set_viewport_width(2200.0);
+    let s = engine.compute_all(&d);
+    assert_eq!(s[&el].get("width"), Some("1170px"));
+    assert_eq!(s[&el].get("color"), Some("red"), "print rule must not apply on screen");
+    engine.set_viewport_width(500.0);
+    let s = engine.compute_all(&d);
+    assert_eq!(s[&el].get("width"), Some("100px"));
+}
+
+#[test]
+fn pseudo_element_rules_do_not_pollute_originating_element() {
+    let css = ".row:after { content: \" \"; clear: both; display: table } .row { color: red }";
+    let d = donnatella_html::parse("<body><div class='row'>x</div></body>");
+    let row = d.get_elements_by_tag_name("div")[0];
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.add_stylesheet_text(css);
+    let (els, pseudo) = engine.compute_all_pseudo(&d);
+    assert_eq!(els[&row].get("content"), None, "element must not get :after declarations");
+    assert_eq!(els[&row].get("color"), Some("red"));
+    let after = pseudo
+        .iter()
+        .find(|((el, pe), _)| *el == row && *pe == donnatella_css::PseudoElement::After);
+    let (_, cs) = after.expect(":after style");
+    assert_eq!(cs.get("clear"), Some("both"));
+    assert!(cs.get("content").is_some());
+}
+
+#[test]
+fn single_colon_pseudo_elements_parse() {
+    let sels = donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(".row:before, .row:after, p")).unwrap();
+    assert_eq!(sels.len(), 3);
+    assert!(sels[0].pseudo_element().is_some());
+    assert!(sels[1].pseudo_element().is_some());
+    assert!(sels[2].pseudo_element().is_none());
+}

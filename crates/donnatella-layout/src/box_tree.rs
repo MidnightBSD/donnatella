@@ -1,9 +1,12 @@
 //! Box tree: built from the DOM + computed styles, then positioned by
 //! [`crate::layout`].
 
-use donnatella_css::{Color, ComputedStyle, FontSpec, Length};
+use donnatella_css::{Color, ComputedStyle, FontSpec, Length, PseudoElement};
 use donnatella_dom::{Document, NodeId, NodeKind};
 use std::collections::BTreeMap;
+
+/// Styles for `:before`/`:after` pseudo-elements, keyed by (element, pseudo).
+pub type PseudoStyles = BTreeMap<(NodeId, PseudoElement), ComputedStyle>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
@@ -47,6 +50,15 @@ pub enum ClearSide {
     Both,
 }
 
+/// `background-repeat` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgRepeat {
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineHeight {
     Normal,
@@ -78,6 +90,9 @@ pub struct ResolvedProps {
     pub max_width: Option<Length>,
     pub min_height: Option<Length>,
     pub max_height: Option<Length>,
+    pub border_color: Color,
+    /// `background-image` url + repeat mode (painted over background-color)
+    pub background_image: Option<(String, BgRepeat)>,
 }
 
 impl Default for ResolvedProps {
@@ -103,6 +118,8 @@ impl Default for ResolvedProps {
             max_width: None,
             min_height: None,
             max_height: None,
+            border_color: Color::BLACK,
+            background_image: None,
         }
     }
 }
@@ -179,27 +196,142 @@ fn display_of(style: &ComputedStyle) -> Display {
 }
 
 /// Parse a box shorthand (margin/padding/border-width) into raw lengths,
-/// expanded to [top, right, bottom, left]. Resolution to px happens in
-/// layout, where the percentage/em bases are known.
+/// expanded to [top, right, bottom, left]. Longhand properties
+/// (`margin-left`, `border-top-width`, …) override the shorthand per side.
+/// Resolution to px happens in layout, where the bases are known.
 fn length4(style: &ComputedStyle, prop: &str) -> [Length; 4] {
+    length4_opt(style, prop).unwrap_or([Length::Px(0.0); 4])
+}
+
+fn length4_opt(style: &ComputedStyle, prop: &str) -> Option<[Length; 4]> {
     use donnatella_css::{parse_length_raw, split_shorthand, expand_box, Tokenizer};
     let zero = Length::Px(0.0);
-    let raw = style
-        .get(prop)
-        .map(|v| Tokenizer::tokenize(v))
-        .unwrap_or_default();
-    if raw.is_empty() {
-        return [zero; 4];
+    let mut out = [zero; 4];
+    let mut any = false;
+    if let Some(v) = style.get(prop) {
+        let raw = Tokenizer::tokenize(v);
+        let parts = split_shorthand(&raw);
+        let parsed: Vec<Length> = parts.iter().filter_map(|p| parse_length_raw(p)).collect();
+        if !parsed.is_empty() {
+            out = expand_box(&parsed);
+            any = true;
+        }
     }
-    let parts = split_shorthand(&raw);
-    if parts.is_empty() {
-        return [zero; 4];
+    for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+        // border-width longhands are named border-<side>-width
+        let lh = if prop == "border-width" {
+            format!("border-{}-width", side)
+        } else {
+            format!("{}-{}", prop, side)
+        };
+        if let Some(v) = style.get(&lh) {
+            if let Some(l) = parse_length_raw(&Tokenizer::tokenize(v)) {
+                out[i] = l;
+                any = true;
+            }
+        }
     }
-    let parsed: Vec<Length> = parts.iter().filter_map(|p| parse_length_raw(p)).collect();
-    if parsed.is_empty() {
-        return [zero; 4];
+    if any {
+        Some(out)
+    } else {
+        None
     }
-    expand_box(&parsed)
+}
+
+/// Merge a box shorthand of identifiers (e.g. `border-style`) with its
+/// longhands, longhands winning per side.
+fn ident4_opt(style: &ComputedStyle, prop: &str) -> Option<[String; 4]> {
+    let mut out = [String::new(), String::new(), String::new(), String::new()];
+    let mut any = false;
+    if let Some(v) = style.get(prop) {
+        let parts: Vec<&str> = v.split_whitespace().collect();
+        let expand = |parts: &[&str]| -> [String; 4] {
+            let p: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+            match p.len() {
+                1 => [p[0].clone(), p[0].clone(), p[0].clone(), p[0].clone()],
+                2 => [p[0].clone(), p[1].clone(), p[0].clone(), p[1].clone()],
+                3 => [p[0].clone(), p[1].clone(), p[2].clone(), p[1].clone()],
+                _ => [p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone()],
+            }
+        };
+        if !parts.is_empty() {
+            out = expand(&parts);
+            any = true;
+        }
+    }
+    for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+        let lh = if prop == "border-style" {
+            format!("border-{}-style", side)
+        } else if prop == "border-color" {
+            format!("border-{}-color", side)
+        } else {
+            format!("{}-{}", prop, side)
+        };
+        if let Some(v) = style.get(&lh) {
+            if !v.trim().is_empty() {
+                out[i] = v.trim().to_string();
+                any = true;
+            }
+        }
+    }
+    if any {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Parse the `border` shorthand (`<width> <style> <color>` in any order).
+fn parse_border_shorthand(toks: &[donnatella_css::Token]) -> (Option<Length>, Option<String>, Option<Color>) {
+    use donnatella_css::{parse_color, parse_length_raw};
+    let mut w = None;
+    let mut s = None;
+    let mut c = None;
+    for t in toks {
+        if c.is_none() {
+            if let Some(col) = parse_color(std::slice::from_ref(t)) {
+                c = Some(col);
+                continue;
+            }
+        }
+        if let Some(l) = parse_length_raw(std::slice::from_ref(t)) {
+            w = Some(l);
+            continue;
+        }
+        if let donnatella_css::Token::Ident(id) = t {
+            let l = id.to_ascii_lowercase();
+            if matches!(
+                l.as_str(),
+                "none" | "hidden" | "solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset"
+            ) {
+                s = Some(l);
+            }
+        }
+    }
+    (w, s, c)
+}
+
+/// Extract a `url(...)` and repeat mode from a `background` /
+/// `background-image` value.
+fn parse_bg_image(value: Option<&str>) -> Option<(String, BgRepeat)> {
+    use donnatella_css::{Token, Tokenizer};
+    let toks = Tokenizer::tokenize(value?);
+    let mut url = None;
+    let mut repeat = BgRepeat::Repeat;
+    for t in &toks {
+        match t {
+            Token::Url(u) => url = Some(u.clone()),
+            Token::Ident(id) => match id.to_ascii_lowercase().as_str() {
+                "repeat" => repeat = BgRepeat::Repeat,
+                "repeat-x" => repeat = BgRepeat::RepeatX,
+                "repeat-y" => repeat = BgRepeat::RepeatY,
+                "no-repeat" => repeat = BgRepeat::NoRepeat,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    url.map(|u| (u, repeat))
 }
 
 /// Resolve a ComputedStyle into layout-ready props (lengths in px where
@@ -213,14 +345,38 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.height = get("height").and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
     p.margin = length4(style, "margin");
     p.padding = length4(style, "padding");
-    p.border_width = length4(style, "border-width");
-    // border-style: only paint a border if style is not none
-    if get("border-style").map(|s| s == "none").unwrap_or(true) {
-        p.border_width = [Length::Px(0.0); 4];
+    // `border` shorthand first, then border-width/style/color longhands
+    let (bw, bs, bc) = match get("border") {
+        Some(v) => parse_border_shorthand(&Tokenizer::tokenize(v)),
+        None => (None, None, None),
+    };
+    if let Some(w) = bw {
+        p.border_width = [w; 4];
     }
+    if let Some(v) = length4_opt(style, "border-width") {
+        p.border_width = v;
+    }
+    let style4: [String; 4] = ident4_opt(style, "border-style")
+        .unwrap_or_else(|| match &bs {
+            Some(s) => [s.clone(), s.clone(), s.clone(), s.clone()],
+            None => ["none".to_string(), "none".to_string(), "none".to_string(), "none".to_string()],
+        });
+    for i in 0..4 {
+        if matches!(style4[i].as_str(), "none" | "hidden") {
+            p.border_width[i] = Length::Px(0.0);
+        }
+    }
+    p.border_color = ident4_opt(style, "border-color")
+        .and_then(|cols| {
+            cols.iter()
+                .find_map(|c| parse_color(&Tokenizer::tokenize(c)))
+        })
+        .or(bc)
+        .unwrap_or(Color::BLACK);
     p.background = get("background-color")
         .or_else(|| get("background")) // shorthand: last resort, tries color parse
         .and_then(|v| parse_color(&Tokenizer::tokenize(v)));
+    p.background_image = parse_bg_image(get("background-image")).or_else(|| parse_bg_image(get("background")));
     p.color = get("color")
         .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
         .unwrap_or(parent_color);
@@ -298,6 +454,17 @@ pub fn build_box_tree_with(
     styles: &BTreeMap<NodeId, ComputedStyle>,
     natural: &std::collections::HashMap<NodeId, (u32, u32)>,
 ) -> BoxTree {
+    build_box_tree_full(doc, styles, &BTreeMap::new(), natural)
+}
+
+/// Full version: also generates `:before`/`:after` pseudo-element boxes from
+/// `pseudo` (their `content` text + styles).
+pub fn build_box_tree_full(
+    doc: &Document,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    pseudo: &PseudoStyles,
+    natural: &std::collections::HashMap<NodeId, (u32, u32)>,
+) -> BoxTree {
     let root_props = ResolvedProps {
         display: Display::Block,
         ..Default::default()
@@ -328,6 +495,7 @@ pub fn build_box_tree_with(
                 doc,
                 body,
                 styles,
+                pseudo,
                 &b.props.font,
                 b.props.color,
                 b.props.text_align,
@@ -339,10 +507,50 @@ pub fn build_box_tree_with(
     BoxTree { root }
 }
 
+/// Build a `:before`/`:after` box from its computed style + `content`.
+fn pseudo_box(pcs: &ComputedStyle, parent_font: &FontSpec, parent_color: Color) -> Option<BoxNode> {
+    let content = pcs.get("content")?;
+    let c = content.trim();
+    if c == "none" || c == "normal" {
+        return None;
+    }
+    let props = resolve_props(pcs, parent_font, parent_color);
+    if props.display == Display::None {
+        return None;
+    }
+    let kind = match props.display {
+        Display::Block => BoxKind::Block,
+        Display::InlineBlock => BoxKind::Replaced,
+        _ => BoxKind::Inline,
+    };
+    let mut b = BoxNode::new(kind, None, props);
+    // unquote a string literal; attr()/counter() are not supported
+    let text = c
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace("\\\"", "\"")
+        .replace("\\\\", "\\");
+    if !text.is_empty() && !text.contains("attr(") && !text.contains("counter(") {
+        let mut t = BoxNode::new(
+            BoxKind::TextRun,
+            None,
+            ResolvedProps {
+                font: b.props.font.clone(),
+                color: b.props.color,
+                ..Default::default()
+            },
+        );
+        t.text = text;
+        b.children.push(t);
+    }
+    Some(b)
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
     styles: &BTreeMap<NodeId, ComputedStyle>,
+    pseudo: &PseudoStyles,
     font: &FontSpec,
     color: Color,
     align: TextAlign,
@@ -424,11 +632,23 @@ fn build_children_with(
                         doc,
                         child,
                         styles,
+                        pseudo,
                         &props.font,
                         props.color,
                         props.text_align,
                         natural,
                     );
+                }
+                // generated content: :before prepends, :after appends
+                if let Some(pcs) = pseudo.get(&(child, PseudoElement::Before)) {
+                    if let Some(pb) = pseudo_box(pcs, &props.font, props.color) {
+                        b.children.insert(0, pb);
+                    }
+                }
+                if let Some(pcs) = pseudo.get(&(child, PseudoElement::After)) {
+                    if let Some(pb) = pseudo_box(pcs, &props.font, props.color) {
+                        b.children.push(pb);
+                    }
                 }
                 out.push(b);
             }

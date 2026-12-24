@@ -135,3 +135,101 @@ pub fn paint_image(cr: &Context, img: &Image, x: f64, y: f64, w: f64, h: f64) {
     cr.paint().unwrap();
     cr.restore().unwrap();
 }
+
+/// Paint `img` as a CSS background inside (x, y, w, h) with the given
+/// repeat mode, at the image's natural size.
+pub fn paint_background(
+    cr: &Context,
+    img: &Image,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    repeat: donnatella_layout::BgRepeat,
+) {
+    use cairo::{Extend, SurfacePattern};
+    if w <= 0.0 || h <= 0.0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    let argb = rgba_to_premultiplied_argb32(&img.rgba);
+    let surface = match ImageSurface::create_for_data(
+        argb,
+        Format::ARgb32,
+        img.width as i32,
+        img.height as i32,
+        img.width as i32 * 4,
+    ) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let pattern = SurfacePattern::create(&surface);
+    let iw = img.width as f64;
+    let ih = img.height as f64;
+    cr.save().unwrap();
+    match repeat {
+        donnatella_layout::BgRepeat::Repeat => {
+            pattern.set_extend(Extend::Repeat);
+            cr.set_source(&pattern).unwrap();
+            cr.rectangle(x, y, w, h);
+            cr.fill().unwrap();
+        }
+        donnatella_layout::BgRepeat::RepeatX => {
+            pattern.set_extend(Extend::Repeat);
+            cr.set_source(&pattern).unwrap();
+            cr.rectangle(x, y, w, ih.min(h));
+            cr.fill().unwrap();
+        }
+        donnatella_layout::BgRepeat::RepeatY => {
+            pattern.set_extend(Extend::Repeat);
+            cr.set_source(&pattern).unwrap();
+            cr.rectangle(x, y, iw.min(w), h);
+            cr.fill().unwrap();
+        }
+        donnatella_layout::BgRepeat::NoRepeat => {
+            pattern.set_extend(Extend::None);
+            cr.translate(x, y);
+            cr.set_source(&pattern).unwrap();
+            cr.rectangle(0.0, 0.0, iw.min(w), ih.min(h));
+            cr.fill().unwrap();
+        }
+    }
+    cr.restore().unwrap();
+}
+
+/// Collect CSS `background-image: url(...)` images for every element:
+/// returns element `NodeId` -> decoded image (painted by `paint_box`).
+pub fn collect_background_images(
+    doc: &Document,
+    author_css: &str,
+    viewport_width: f64,
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> HashMap<NodeId, Image> {
+    let mut out = HashMap::new();
+    let styles = donnatella_layout::style_document_with_viewport(doc, author_css, viewport_width);
+    let base = doc.url.as_deref();
+    for el in doc.get_elements_by_tag_name("*") {
+        let Some(cs) = styles.get(&el) else { continue };
+        let src = ["background-image", "background"].iter().find_map(|p| {
+            let v = cs.get(p)?;
+            let toks = donnatella_css::Tokenizer::tokenize(v);
+            toks.iter().find_map(|t| match t {
+                donnatella_css::Token::Url(u) => Some(u.clone()),
+                _ => None,
+            })
+        });
+        let Some(src) = src else { continue };
+        let abs = match base {
+            Some(b) => donnatella_net::Url::parse(b)
+                .and_then(|u| u.join(&src))
+                .map(|u| u.to_string())
+                .unwrap_or(src.clone()),
+            None => src.clone(),
+        };
+        if let Some(bytes) = loader(&abs) {
+            if let Some(image) = decode_image(&bytes) {
+                out.insert(el, image);
+            }
+        }
+    }
+    out
+}

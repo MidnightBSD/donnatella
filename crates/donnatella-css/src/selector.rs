@@ -88,12 +88,19 @@ pub enum PseudoClass {
     Enabled,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PseudoElement {
     Before,
     After,
     FirstLine,
     FirstLetter,
+}
+
+impl Selector {
+    /// The pseudo-element of the rightmost compound, if any.
+    pub fn pseudo_element(&self) -> Option<&PseudoElement> {
+        self.compounds.last().and_then(|c| c.pseudo_element.as_ref())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -282,6 +289,17 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                     p.bump();
                     c.pseudo_element = Some(parse_pseudo_element(p)?);
                 } else {
+                    // legacy single-colon pseudo-elements (CSS1/2 syntax)
+                    if let Some(Token::Ident(name)) = p.peek() {
+                        match name.to_ascii_lowercase().as_str() {
+                            "before" | "after" | "first-line" | "first-letter" => {
+                                c.pseudo_element = Some(parse_pseudo_element(p)?);
+                                any = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     c.pseudo_classes.push(parse_pseudo_class(p)?);
                 }
                 any = true;

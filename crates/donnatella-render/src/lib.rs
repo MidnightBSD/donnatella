@@ -28,7 +28,7 @@ use std::collections::HashMap;
 pub mod image;
 pub mod svg;
 
-pub use image::{collect_images, decode_image, image_dimensions, paint_image, Image};
+pub use image::{collect_background_images, collect_images, decode_image, image_dimensions, paint_background, paint_image, Image};
 
 // ---------------------------------------------------------------- metrics
 
@@ -114,6 +114,7 @@ fn border_px(props: &ResolvedProps) -> [f64; 4] {
     ]
 }
 
+#[allow(dead_code)]
 fn padding_px(props: &ResolvedProps, containing: f64) -> [f64; 4] {
     let em = props.font.size_px;
     [
@@ -145,7 +146,7 @@ pub fn render_tree_with(cr: &Context, tree: &BoxTree, images: &HashMap<donnatell
     paint_box(cr, &tree.root, tree.root.width, images);
 }
 
-fn paint_box(cr: &Context, b: &BoxNode, containing: f64, images: &HashMap<donnatella_dom::NodeId, Image>) {
+fn paint_box(cr: &Context, b: &BoxNode, _containing: f64, images: &HashMap<donnatella_dom::NodeId, Image>) {
     match b.kind {
         BoxKind::TextRun => {
             if b.text.is_empty() {
@@ -159,37 +160,10 @@ fn paint_box(cr: &Context, b: &BoxNode, containing: f64, images: &HashMap<donnat
             pangocairo::functions::show_layout(cr, &layout);
             return;
         }
-        BoxKind::Replaced => {
-            if let Some(el) = b.element {
-                if let Some(img) = images.get(&el) {
-                    paint_image(cr, img, b.x, b.y, b.width, b.height);
-                    return;
-                }
-            }
-            // no image available: render the alt text if present
-            if let Some(alt) = &b.alt_text {
-                if !alt.is_empty() {
-                    let layout = pangocairo::functions::create_layout(cr);
-                    layout.set_font_description(Some(&font_description(&b.props.font)));
-                    layout.set_text(alt);
-                    set_color(cr, b.props.color);
-                    cr.move_to(b.x, b.y);
-                    pangocairo::functions::show_layout(cr, &layout);
-                    return;
-                }
-            }
-            // placeholder: gray box with border
-            cr.rectangle(b.x, b.y, b.width, b.height);
-            cr.set_source_rgb(0.85, 0.85, 0.85);
-            cr.fill_preserve().unwrap();
-            cr.set_source_rgb(0.4, 0.4, 0.4);
-            cr.set_line_width(1.0);
-            cr.stroke().unwrap();
-            return;
-        }
         _ => {}
     }
-    // background
+    // background color, then background image on top (all box kinds except
+    // text runs, which return early above)
     if let Some(bg) = b.props.background {
         if bg.a > 0.0 {
             set_color(cr, bg);
@@ -197,21 +171,59 @@ fn paint_box(cr: &Context, b: &BoxNode, containing: f64, images: &HashMap<donnat
             cr.fill().unwrap();
         }
     }
-    // border
+    if let Some((_, repeat)) = &b.props.background_image {
+        if let Some(el) = b.element {
+            if let Some(img) = images.get(&el) {
+                paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
+            }
+        }
+    }
+    // border: one rectangle per side, in border-color
     let border = border_px(&b.props);
     if border.iter().any(|&w| w > 0.0) {
-        let pad = padding_px(&b.props, containing);
-        let bw = border[3]; // left
-        cr.set_line_width(bw.max(border[1]).max(border[0]).max(border[2]));
-        cr.set_source_rgb(0.0, 0.0, 0.0);
-        cr.rectangle(
-            b.x + bw / 2.0,
-            b.y + border[0] / 2.0,
-            b.width - (border[1] + border[3]) / 2.0 - bw / 2.0 + (border[1] - bw) / 2.0,
-            b.height - (border[0] + border[2]) / 2.0,
-        );
-        let _ = pad;
-        cr.stroke().unwrap();
+        set_color(cr, b.props.border_color);
+        // [top, right, bottom, left]
+        let rects = [
+            (b.x, b.y, b.width, border[0]),
+            (b.x + b.width - border[1], b.y, border[1], b.height),
+            (b.x, b.y + b.height - border[2], b.width, border[2]),
+            (b.x, b.y, border[3], b.height),
+        ];
+        for (x, y, w, h) in rects {
+            if w > 0.0 && h > 0.0 {
+                cr.rectangle(x, y, w, h);
+                cr.fill().unwrap();
+            }
+        }
+    }
+    if b.kind == BoxKind::Replaced {
+        if let Some(el) = b.element {
+            if let Some(img) = images.get(&el) {
+                paint_image(cr, img, b.x, b.y, b.width, b.height);
+                return;
+            }
+        }
+        // no image available: render the alt text if present
+        if let Some(alt) = &b.alt_text {
+            if !alt.is_empty() {
+                let layout = pangocairo::functions::create_layout(cr);
+                layout.set_font_description(Some(&font_description(&b.props.font)));
+                layout.set_text(alt);
+                set_color(cr, b.props.color);
+                cr.move_to(b.x, b.y);
+                pangocairo::functions::show_layout(cr, &layout);
+                return;
+            }
+        }
+        // form controls and broken images: placeholder fill (bg/border
+        // already painted above if styled)
+        if b.props.background.map(|c| c.a > 0.0).unwrap_or(false) {
+            return; // styled background already painted
+        }
+        cr.rectangle(b.x, b.y, b.width, b.height);
+        cr.set_source_rgb(0.85, 0.85, 0.85);
+        cr.fill().unwrap();
+        return;
     }
     for c in &b.children {
         paint_box(cr, c, b.width, images);
