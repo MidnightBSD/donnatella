@@ -31,7 +31,7 @@ pub const UA_STYLESHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre,
 form, fieldset, section, article, header, footer, nav, aside, main, figure,
 figcaption, address { display: block }
-table { display: table; border-spacing: 0 }
+table { display: table }
 caption { display: table-caption }
 thead, tbody, tfoot { display: table-row-group }
 tr { display: table-row }

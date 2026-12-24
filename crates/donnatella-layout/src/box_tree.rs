@@ -98,6 +98,10 @@ pub struct ResolvedProps {
     pub border_color: Color,
     /// `background-image` url + repeat mode (painted over background-color)
     pub background_image: Option<(String, BgRepeat)>,
+    /// `border-collapse: collapse` (table boxes)
+    pub border_collapse: bool,
+    /// `border-spacing`: [horizontal, vertical] (table boxes)
+    pub border_spacing: [Length; 2],
 }
 
 impl Default for ResolvedProps {
@@ -125,6 +129,8 @@ impl Default for ResolvedProps {
             max_height: None,
             border_color: Color::BLACK,
             background_image: None,
+            border_collapse: false,
+            border_spacing: [Length::Px(0.0); 2],
         }
     }
 }
@@ -169,6 +175,10 @@ pub struct BoxNode {
     pub alt_text: Option<String>,
     /// `colspan` of a table cell (1 = normal)
     pub colspan: usize,
+    /// `rowspan` of a table cell (1 = normal)
+    pub rowspan: usize,
+    /// `<col>`/`<colgroup>` widths collected on a table box
+    pub col_widths: Vec<Length>,
 }
 
 impl BoxNode {
@@ -187,6 +197,8 @@ impl BoxNode {
             attr_size: None,
             alt_text: None,
             colspan: 1,
+            rowspan: 1,
+            col_widths: Vec::new(),
         }
     }
 }
@@ -403,6 +415,16 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             })
         });
     p.background_image = parse_bg_image(get("background-image")).or_else(|| parse_bg_image(get("background")));
+    p.border_collapse = matches!(get("border-collapse"), Some("collapse"));
+    p.border_spacing = match get("border-spacing") {
+        Some(v) => {
+            let toks = Tokenizer::tokenize(v);
+            let h = parse_length_raw(&toks).unwrap_or(Length::Px(0.0));
+            let vv = if toks.len() > 1 { parse_length_raw(&toks[1..]).unwrap_or(h) } else { h };
+            [h, vv]
+        }
+        None => [Length::Px(0.0); 2],
+    };
     p.color = get("color")
         .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
         .unwrap_or(parent_color);
@@ -635,11 +657,17 @@ fn build_children_with(
                 );
                 let is_img = kind == BoxKind::Replaced && name == "img";
                 let is_cell = kind == BoxKind::TableCell;
+                let is_table = kind == BoxKind::Table;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
                 if is_cell {
                     if let Some(cs) = doc.get_attribute(child, "colspan") {
                         if let Ok(n) = cs.trim().parse::<usize>() {
                             b.colspan = n.max(1);
+                        }
+                    }
+                    if let Some(rs) = doc.get_attribute(child, "rowspan") {
+                        if let Ok(n) = rs.trim().parse::<usize>() {
+                            b.rowspan = n.max(1);
                         }
                     }
                 }
@@ -681,6 +709,26 @@ fn build_children_with(
                         props.text_align,
                         natural,
                     );
+                }
+                if is_table {
+                    b.col_widths = collect_col_widths(doc, child, styles);
+                    // HTML presentational attrs (CSS wins when present)
+                    if style.get("border-spacing").is_none() {
+                        if let Some(sp) = doc.get_attribute(child, "cellspacing") {
+                            if let Ok(px) = sp.trim().trim_end_matches("px").parse::<f64>() {
+                                b.props.border_spacing = [Length::Px(px), Length::Px(px)];
+                            }
+                        }
+                    }
+                    if style.get("border").is_none() && style.get("border-width").is_none() {
+                        if let Some(bd) = doc.get_attribute(child, "border") {
+                            if let Ok(n) = bd.trim().parse::<f64>() {
+                                if n > 0.0 {
+                                    b.props.border_width = [Length::Px(n); 4];
+                                }
+                            }
+                        }
+                    }
                 }
                 // generated content: :before prepends, :after appends
                 if let Some(pcs) = pseudo.get(&(child, PseudoElement::Before)) {
@@ -730,6 +778,68 @@ fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, align: TextAlign
         Display::TableRow => wrap_runs_into_cells(boxes, align),
         _ => group_inline_runs(boxes, align),
     }
+}
+
+/// Parse an HTML width attribute/value: "100", "100px" -> Px, "50%" -> Percent.
+fn parse_html_length(a: &str) -> Option<Length> {
+    let t = a.trim();
+    if let Some(p) = t.strip_suffix('%') {
+        return p.parse::<f64>().ok().map(Length::Percent);
+    }
+    t.trim_end_matches("px").parse::<f64>().ok().map(Length::Px)
+}
+
+/// Collect `<col>`/`<colgroup>` widths (CSS `width` or `width` attr, with
+/// `span`) in document order; entries are `Length::Auto` when unspecified.
+fn collect_col_widths(doc: &Document, table: NodeId, styles: &BTreeMap<NodeId, ComputedStyle>) -> Vec<Length> {
+    let width_of = |el: NodeId| -> Option<Length> {
+        styles
+            .get(&el)
+            .and_then(|s| s.get("width"))
+            .and_then(|v| donnatella_css::parse_length_raw(&donnatella_css::Tokenizer::tokenize(v)))
+            .or_else(|| doc.get_attribute(el, "width").and_then(|a| parse_html_length(&a)))
+    };
+    let mut out = Vec::new();
+    // NB: the HTML5 parser wraps a bare <col> in an implicit <colgroup>
+    for &c in doc.children(table) {
+        let name = match doc.kind(c) {
+            NodeKind::Element { ref name, .. } => name.clone(),
+            _ => continue,
+        };
+        let span_of = |el: NodeId| -> usize {
+            doc.get_attribute(el, "span")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(1)
+                .max(1)
+        };
+        if name == "col" {
+            let w = width_of(c).unwrap_or(Length::Auto);
+            for _ in 0..span_of(c) {
+                out.push(w.clone());
+            }
+        } else if name == "colgroup" {
+            let gw = width_of(c).unwrap_or(Length::Auto);
+            let cols: Vec<NodeId> = doc
+                .children(c)
+                .iter()
+                .copied()
+                .filter(|&k| matches!(doc.kind(k), NodeKind::Element { ref name, .. } if name == "col"))
+                .collect();
+            if cols.is_empty() {
+                for _ in 0..span_of(c) {
+                    out.push(gw.clone());
+                }
+            } else {
+                for &col in &cols {
+                    let w = width_of(col).unwrap_or_else(|| gw.clone());
+                    for _ in 0..span_of(col) {
+                        out.push(w.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn wrap_runs_into_cells(boxes: Vec<BoxNode>, align: TextAlign) -> Vec<BoxNode> {

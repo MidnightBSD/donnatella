@@ -387,6 +387,15 @@ fn layout_table_f(
         l.resolve_len(&props.border_width[2], &props, None),
         l.resolve_len(&props.border_width[3], &props, None),
     ];
+    let collapse = props.border_collapse;
+    let (hs, vs) = if collapse {
+        (0.0, 0.0)
+    } else {
+        (
+            l.resolve_len(&props.border_spacing[0], &props, Some(containing_width)),
+            l.resolve_len(&props.border_spacing[1], &props, Some(containing_width)),
+        )
+    };
 
     let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
     let specified = props
@@ -428,60 +437,203 @@ fn layout_table_f(
             }
         }
     }
+    let nrows = rows.len();
+    if nrows == 0 {
+        b.x = x + margin[3];
+        b.y = y + margin[0];
+        b.width = specified.unwrap_or(0.0);
+        b.height = padding[0] + padding[2] + border[0] + border[2];
+        return (b.y - y) + b.height + margin[2];
+    }
 
-    // column count and per-column preferred/minimum widths (from colspan==1 cells)
-    let ncols = rows
-        .iter()
-        .map(|r| r.children.iter().map(|c| c.colspan.max(1)).sum::<usize>())
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    // pass 1: grid placement with colspan/rowspan -> (col, colspan, rowspan) per cell
+    let mut placements: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(nrows);
+    let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); nrows];
+    let mut ncols = 1usize;
+    for r in 0..nrows {
+        let mut cursor = 0usize;
+        let mut pl = Vec::new();
+        for cell in &rows[r].children {
+            let cs = cell.colspan.max(1);
+            let rs = cell.rowspan.max(1);
+            while cursor < occupied[r].len() && occupied[r][cursor] {
+                cursor += 1;
+            }
+            while occupied[r].len() < cursor + cs {
+                occupied[r].push(false);
+            }
+            for rr in r..(r + rs).min(nrows) {
+                while occupied[rr].len() < cursor + cs {
+                    occupied[rr].push(false);
+                }
+                for c in cursor..cursor + cs {
+                    occupied[rr][c] = true;
+                }
+            }
+            pl.push((cursor, cs, rs));
+            ncols = ncols.max(cursor + cs);
+            cursor += cs;
+        }
+        placements.push(pl);
+    }
+
+    // pass 2: column widths — <col> widths first, then preferred/min content widths
     let mut pref = vec![0.0f64; ncols];
     let mut minw = vec![0.0f64; ncols];
-    for row in &rows {
-        let mut ci = 0;
-        for cell in &row.children {
-            let span = cell.colspan.max(1);
-            if span == 1 && ci < ncols {
-                pref[ci] = pref[ci].max(max_content_width(cell, l));
-                minw[ci] = minw[ci].max(min_content_width(cell, l));
+    for r in 0..nrows {
+        for (i, &(col, cs, _rs)) in placements[r].iter().enumerate() {
+            if cs == 1 && col < ncols {
+                let cell = &rows[r].children[i];
+                pref[col] = pref[col].max(max_content_width(cell, l));
+                minw[col] = minw[col].max(min_content_width(cell, l));
             }
-            ci += span;
         }
     }
-    let sum_pref: f64 = pref.iter().sum();
-    let sum_min: f64 = minw.iter().sum();
+    let spacing_total = (ncols + 1) as f64 * hs;
     let content_w = match specified {
         Some(w) => (w - padding[1] - padding[3] - border[1] - border[3]).max(0.0),
-        None => sum_pref.min(avail),
+        None => pref.iter().sum::<f64>().min(avail),
     };
+    // space available for the columns themselves (border-spacing eats the rest);
+    // an auto-width table grows to fit content + spacing
+    let col_space = match specified {
+        Some(_) => (content_w - spacing_total).max(0.0),
+        None => content_w.min((avail - spacing_total).max(0.0)),
+    };
+    // resolve <col> widths (% against col_space)
+    let mut col_w = vec![None::<f64>; ncols];
+    for (c, wl) in b.col_widths.iter().enumerate().take(ncols) {
+        if !matches!(wl, Length::Auto) {
+            col_w[c] = Some(l.resolve_len(wl, &props, Some(col_space)).min(col_space));
+        }
+    }
     let mut cols = vec![0.0f64; ncols];
-    if sum_pref <= content_w {
-        let extra = content_w - sum_pref;
+    let free: Vec<usize> = (0..ncols).filter(|&c| col_w[c].is_none()).collect();
+    let fixed: f64 = (0..ncols).filter(|&c| col_w[c].is_some()).map(|c| col_w[c].unwrap()).sum();
+    let remaining = (col_space - fixed).max(0.0);
+    let sum_pref_free: f64 = free.iter().map(|&c| pref[c]).sum();
+    let sum_min_free: f64 = free.iter().map(|&c| minw[c]).sum();
+    if free.is_empty() {
+        // all columns specified: distribute any leftover table width evenly
+        let extra = remaining / ncols as f64;
         for c in 0..ncols {
-            cols[c] = pref[c] + if sum_pref > 0.0 { extra * pref[c] / sum_pref } else { extra / ncols as f64 };
-        }
-    } else if sum_min > 0.0 && sum_min <= content_w {
-        let extra = content_w - sum_min;
-        let total_diff: f64 = pref.iter().zip(&minw).map(|(p, m)| (p - m).max(0.0)).sum();
-        for c in 0..ncols {
-            let d = (pref[c] - minw[c]).max(0.0);
-            cols[c] = minw[c] + if total_diff > 0.0 { extra * d / total_diff } else { extra / ncols as f64 };
-        }
-    } else if sum_min > 0.0 {
-        for c in 0..ncols {
-            cols[c] = minw[c] * content_w / sum_min;
+            cols[c] = col_w[c].unwrap_or(0.0) + extra;
         }
     } else {
-        for c in cols.iter_mut() {
-            *c = content_w / ncols as f64;
+        for &c in &free {
+            if sum_pref_free <= remaining {
+                let extra = remaining - sum_pref_free;
+                cols[c] = pref[c] + if sum_pref_free > 0.0 { extra * pref[c] / sum_pref_free } else { extra / free.len() as f64 };
+            } else if sum_min_free > 0.0 && sum_min_free <= remaining {
+                let extra = remaining - sum_min_free;
+                let total_diff: f64 = free.iter().map(|&c| (pref[c] - minw[c]).max(0.0)).sum();
+                let d = (pref[c] - minw[c]).max(0.0);
+                cols[c] = minw[c] + if total_diff > 0.0 { extra * d / total_diff } else { extra / free.len() as f64 };
+            } else if sum_min_free > 0.0 {
+                cols[c] = minw[c] * remaining / sum_min_free;
+            } else {
+                cols[c] = remaining / free.len().max(1) as f64;
+            }
+        }
+        for c in 0..ncols {
+            if let Some(w) = col_w[c] {
+                cols[c] = w;
+            }
         }
     }
 
-    // lay out rows/cells
+    // pass 3: border-collapse — resolve shared grid lines, halve internal
+    // borders onto the adjacent cells, outer lines onto the table box
+    if collapse {
+        let mut vert = vec![0.0f64; ncols + 1];
+        let mut horiz = vec![0.0f64; nrows + 1];
+        vert[0] = border[3];
+        vert[ncols] = border[1];
+        horiz[0] = border[0];
+        horiz[nrows] = border[2];
+        for r in 0..nrows {
+            for (i, &(col, cs, _rs)) in placements[r].iter().enumerate() {
+                let cell = &rows[r].children[i];
+                let bw = cell.props.border_width;
+                let px = |x: &Length| l.resolve_len(x, &cell.props, None);
+                vert[col] = vert[col].max(px(&bw[3]));
+                vert[col + cs] = vert[col + cs].max(px(&bw[1]));
+                horiz[r] = horiz[r].max(px(&bw[0]));
+                horiz[r + 1] = horiz[r + 1].max(px(&bw[2]));
+            }
+        }
+        b.props.border_width = [
+            Length::Px(horiz[0]),
+            Length::Px(vert[ncols]),
+            Length::Px(horiz[nrows]),
+            Length::Px(vert[0]),
+        ];
+        for r in 0..nrows {
+            for (i, &(col, cs, _rs)) in placements[r].iter().enumerate() {
+                let cell = &mut rows[r].children[i];
+                cell.props.border_width = [
+                    Length::Px(if r == 0 { 0.0 } else { horiz[r] / 2.0 }),
+                    Length::Px(if col + cs == ncols { 0.0 } else { vert[col + cs] / 2.0 }),
+                    Length::Px(if r + 1 == nrows { 0.0 } else { horiz[r + 1] / 2.0 }),
+                    Length::Px(if col == 0 { 0.0 } else { vert[col] / 2.0 }),
+                ];
+            }
+        }
+    }
+
+    // pass 4: lay out each cell at its final column width (at y=0), measure
+    let content_x = x + margin[3] + border[3] + padding[3] + hs;
+    let table_inner_w = cols.iter().sum::<f64>() + (ncols + 1) as f64 * hs;
+    let cell_w_of = |col: usize, cs: usize| -> f64 {
+        cols[col..(col + cs).min(ncols)].iter().sum::<f64>() + (cs.saturating_sub(1)) as f64 * hs
+    };
+    let cell_x_of = |col: usize| -> f64 { content_x + cols[..col].iter().sum::<f64>() + col as f64 * hs };
+    let mut cell_h: Vec<Vec<f64>> = Vec::with_capacity(nrows);
+    for r in 0..nrows {
+        let mut hs_row = Vec::new();
+        for (i, cell) in rows[r].children.iter_mut().enumerate() {
+            let (col, cs, _rs) = placements[r][i];
+            let cw = cell_w_of(col, cs);
+            let cp = cell.props.clone();
+            let cml = l.resolve_len(&cp.margin[3], &cp, Some(cw));
+            let cmr = l.resolve_len(&cp.margin[1], &cp, Some(cw));
+            let cpl = l.resolve_len(&cp.padding[3], &cp, Some(cw));
+            let cpr = l.resolve_len(&cp.padding[1], &cp, Some(cw));
+            let cbl = l.resolve_len(&cp.border_width[3], &cp, None);
+            let cbr = l.resolve_len(&cp.border_width[1], &cp, None);
+            let containing = cw + cml + cmr + cpl + cpr + cbl + cbr;
+            let h = layout_block_f(cell, cell_x_of(col), 0.0, containing, l, floats, cb);
+            cell.width = cw;
+            hs_row.push(h);
+        }
+        cell_h.push(hs_row);
+    }
+    // row heights: rowspan==1 cells set them; rowspan>1 cells stretch rows
+    let mut row_h = vec![0.0f64; nrows];
+    for r in 0..nrows {
+        for (i, &(_col, _cs, rs)) in placements[r].iter().enumerate() {
+            if rs == 1 {
+                row_h[r] = row_h[r].max(cell_h[r][i]);
+            }
+        }
+    }
+    for r in 0..nrows {
+        for (i, &(_col, _cs, rs)) in placements[r].iter().enumerate() {
+            if rs > 1 {
+                let end = (r + rs).min(nrows);
+                let spanned: f64 = (r..end).map(|x| row_h[x]).sum();
+                if cell_h[r][i] > spanned {
+                    let deficit = (cell_h[r][i] - spanned) / (end - r) as f64;
+                    for rr in r..end {
+                        row_h[rr] += deficit;
+                    }
+                }
+            }
+        }
+    }
+    // pass 5: final positions
     b.x = x + margin[3];
     b.y = y + margin[0];
-    // `clear` (e.g. the bootstrap clearfix `:after { display: table; clear: both }`)
     if props.clear != ClearSide::None {
         let clear_y = floats
             .iter()
@@ -497,41 +649,28 @@ fn layout_table_f(
             b.y = clear_y;
         }
     }
-    let content_x = b.x + border[3] + padding[3];
-    let table_w = cols.iter().sum::<f64>() + padding[1] + padding[3] + border[1] + border[3];
-    b.width = table_w;
-    let mut cursor_y = b.y + border[0] + padding[0];
-    for row in &mut rows {
+    let content_x = b.x + border[3] + padding[3] + hs;
+    b.width = table_inner_w + padding[1] + padding[3] + border[1] + border[3];
+    let mut cursor_y = b.y + border[0] + padding[0] + vs;
+    for r in 0..nrows {
         let row_y = cursor_y;
-        let mut ci = 0;
-        let mut row_h = 0.0f64;
-        for cell in &mut row.children {
-            let span = cell.colspan.max(1).min(ncols.saturating_sub(ci).max(1));
-            let cell_w: f64 = cols[ci..(ci + span).min(ncols)].iter().sum();
-            let cell_x = content_x + cols[..ci].iter().sum::<f64>();
-            // pass a containing width inflated by the cell's own margin/padding/
-            // border so the cell's border box lands exactly on the column width
-            let cp = cell.props.clone();
-            let cml = l.resolve_len(&cp.margin[3], &cp, Some(cell_w));
-            let cmr = l.resolve_len(&cp.margin[1], &cp, Some(cell_w));
-            let cpl = l.resolve_len(&cp.padding[3], &cp, Some(cell_w));
-            let cpr = l.resolve_len(&cp.padding[1], &cp, Some(cell_w));
-            let cbl = l.resolve_len(&cp.border_width[3], &cp, None);
-            let cbr = l.resolve_len(&cp.border_width[1], &cp, None);
-            let containing = cell_w + cml + cmr + cpl + cpr + cbl + cbr;
-            let h = layout_block_f(cell, cell_x, row_y, containing, l, floats, cb);
-            cell.width = cell_w;
-            row_h = row_h.max(h);
-            ci += span;
+        for (i, cell) in rows[r].children.iter_mut().enumerate() {
+            let (col, _cs, rs) = placements[r][i];
+            let cx = cell_x_of(col);
+            translate(cell, cx - cell.x, row_y - cell.y);
+            if rs > 1 {
+                let end = (r + rs).min(nrows);
+                cell.height = (r..end).map(|x| row_h[x]).sum();
+            }
         }
-        row.x = content_x;
-        row.y = row_y;
-        row.width = table_w - padding[1] - padding[3] - border[1] - border[3];
-        row.height = row_h;
-        cursor_y += row_h;
+        rows[r].x = content_x;
+        rows[r].y = row_y;
+        rows[r].width = table_inner_w;
+        rows[r].height = row_h[r];
+        cursor_y += row_h[r] + vs;
     }
     b.children = rows;
-    b.height = (cursor_y - b.y) + padding[2] + border[2];
+    b.height = (cursor_y - vs - b.y) + padding[2] + border[2];
     (b.y - y) + b.height + margin[2]
 }
 

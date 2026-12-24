@@ -179,3 +179,24 @@ applied; no margin collapsing / table layout / z-index (unchanged).
   Cell padding/borders paint as box borders. Limitations: no
   `border-collapse: collapse` merging, `border-spacing` ignored (0),
   no `rowspan`, no column `<col>` widths.
+
+## Update: full table limitations addressed
+
+- **`border-collapse: collapse`**: shared grid lines resolved to the widest
+  border (internal lines halved onto adjacent cells, outer lines onto the
+  table box) so adjacent cell borders merge instead of doubling.
+- **`border-spacing`** (1- or 2-value) and the HTML `cellspacing` attribute:
+  cells are pitched by column width + spacing; auto-width tables grow to fit
+  content + spacing. `border` attr on `<table>` also honored (CSS wins).
+- **`rowspan`**: grid placement with an occupancy map; spanning cells skip
+  occupied slots in later rows, stretch to the sum of spanned row heights, and
+  push extra height into those rows when their own content is taller.
+- **`<col>`/`<colgroup>` widths** (CSS `width` or `width` attr, with `span`,
+  including the HTML5 parser's implicit colgroup wrapping): fixed columns take
+  their width (percentages against the column area); leftover table width is
+  distributed among unspecified columns by preferred/min content width, or
+  evenly when all are specified.
+
+Still not supported: `border-collapse` style/color conflict resolution beyond
+widest-wins (each cell keeps its own color), `vertical-align` in cells,
+`caption-side`, `table-layout: fixed`, `rules`/`cellpadding` attributes.
