@@ -61,7 +61,7 @@ mod imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for WebViewImp {
-        const NAME: &'static str = "LoomWebView";
+        const NAME: &'static str = "DonnatellaWebView";
         type Type = super::WebView;
         type ParentType = gtk4::Widget;
     }

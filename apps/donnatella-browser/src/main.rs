@@ -22,7 +22,7 @@ use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
 use webview::{PageState, WebView};
 
-const HOME_HTML: &str = "<!DOCTYPE html><html><head><title>Loom home</title>\
+const HOME_HTML: &str = "<!DOCTYPE html><html><head><title>Donnatella home</title>\
 <style>body{font-family:sans-serif;margin:2em}h1{color:#a33}a{color:#36c}</style></head>\
 <body><h1>donnatella</h1><p>A from-scratch web rendering engine in Rust \
 (HTML 4/5 + XHTML, CSS, ECMAScript via boa, cairo/pango painting, own HTTP stack).</p>\
@@ -80,7 +80,7 @@ struct Tab {
 fn build_ui(app: &Application) {
     let window = ApplicationWindow::builder()
         .application(app)
-        .title("Loom")
+        .title("Donnatella")
         .default_width(1024)
         .default_height(700)
         .build();
@@ -211,7 +211,7 @@ fn build_ui(app: &Application) {
         move |_| {
             let dlg = gtk4::AlertDialog::builder()
                 .modal(true)
-                .message("Loom")
+                .message("Donnatella")
                 .detail("A from-scratch web rendering engine in Rust.\nHTML4/5 + XHTML, CSS, ECMAScript (boa), cairo/pango, own HTTP/0.9-3 stack.")
                 .build();
             dlg.show(Some(&window));

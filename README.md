@@ -1,6 +1,6 @@
 # donnatella — a from-scratch web rendering engine in Rust
 
-Loom renders HTML 4, HTML 5 and XHTML with CSS and ECMAScript, painting via
+Donnatella renders HTML 4, HTML 5 and XHTML with CSS and ECMAScript, painting via
 cairo + pango. It uses no existing rendering engine (no Chromium/Blink,
 WebKit, KHTML, Gecko/Servo). Networking (HTTP/0.9, 1.0, 1.1, 2 and QUIC) is
 its own stack. Target platforms: MidnightBSD, FreeBSD, Linux.
