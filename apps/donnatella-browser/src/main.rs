@@ -668,15 +668,24 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
 
         // author CSS: inline <style> + <link rel=stylesheet>; cached per page
         // (after @import expansion) so resize re-renders don't re-download.
+        // Each sheet's @imports resolve against that sheet's own URL.
         let css = {
             let cached = css_cache.lock().unwrap().clone();
             if !cached.is_empty() {
                 cached
             } else {
-                let mut raw = String::new();
+                let join = |base: &str, u: &str| -> String {
+                    donnatella_net::Url::parse(base)
+                        .and_then(|b| b.join(u))
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|_| u.to_string())
+                };
+                let loader = |u: &str| fetch_url(u).map(|r| String::from_utf8_lossy(&r.body).into_owned());
+                let mut css = String::new();
                 for &s in &doc.get_elements_by_tag_name("style") {
-                    raw.push_str(&doc.text_content(s));
-                    raw.push('\n');
+                    let text = doc.text_content(s);
+                    css.push_str(&donnatella_css::expand_imports(&text, &url, &join, &loader));
+                    css.push('\n');
                 }
                 for &l in &doc.get_elements_by_tag_name("link") {
                     if doc
@@ -685,33 +694,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
                         .unwrap_or(false)
                     {
                         if let Some(href) = doc.get_attribute(l, "href") {
-                            let abs = donnatella_net::Url::parse(&url)
-                                .and_then(|b| b.join(href))
-                                .map(|u| u.to_string())
-                                .unwrap_or_else(|_| href.to_string());
+                            let abs = join(&url, href);
                             match fetch_url(&abs) {
                                 Some(r) => {
-                                    raw.push_str(&String::from_utf8_lossy(&r.body));
-                                    raw.push('\n');
+                                    let text = String::from_utf8_lossy(&r.body).into_owned();
+                                    css.push_str(&donnatella_css::expand_imports(&text, &abs, &join, &loader));
+                                    css.push('\n');
                                 }
                                 None => eprintln!("[donnatella] css fetch {} failed", abs),
                             }
                         }
                     }
                 }
-                // expand @import url(...) recursively, resolved against the page URL
-                let css = donnatella_css::expand_imports(
-                    &raw,
-                    &|u| {
-                        donnatella_net::Url::parse(&url)
-                            .and_then(|b| b.join(u))
-                            .map(|u| u.to_string())
-                            .unwrap_or_else(|_| u.to_string())
-                    },
-                    &|u| {
-                        fetch_url(u).map(|r| String::from_utf8_lossy(&r.body).into_owned())
-                    },
-                );
                 *css_cache.lock().unwrap() = css.clone();
                 css
             }

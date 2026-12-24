@@ -349,16 +349,48 @@ fn expand_imports_replaces_with_fetched_text() {
             _ => None,
         }
     };
-    let resolve = |u: &str| -> String {
-        if u.starts_with("http") { u.to_string() } else { format!("https://x.test/{}", u) }
+    let resolve = |base: &str, u: &str| -> String {
+        if u.starts_with("http") {
+            u.to_string()
+        } else {
+            let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
+            format!("{}/{}", dir, u)
+        }
     };
     let css = "@import url(\"a.css\"); @import url(b.css); p { margin: 0 }";
-    let out = donnatella_css::expand_imports(css, &resolve, &loader);
+    let out = donnatella_css::expand_imports(css, "https://x.test/", &resolve, &loader);
     assert!(out.contains("a { color: red;"), "{}", out);
     assert!(out.contains("b { color: blue;"), "{}", out);
     assert!(out.contains("c { color: green;"), "nested import: {}", out);
     assert!(out.contains("p { margin: 0;"));
     assert!(!out.contains("@import"), "imports replaced: {}", out);
+}
+
+#[test]
+fn expand_imports_resolves_against_importing_sheet_url() {
+    // essence.css lives in /css/ and imports "menu.css": must resolve to
+    // /css/menu.css, not /menu.css (the page-URL bug that dropped home.css)
+    let loader = |u: &str| -> Option<String> {
+        match u {
+            "https://site.test/css/essence.css" => {
+                Some("@import url(\"menu.css\"); body { margin: 0 }".to_string())
+            }
+            "https://site.test/css/menu.css" => Some("nav { color: red }".to_string()),
+            _ => None,
+        }
+    };
+    let resolve = |base: &str, u: &str| -> String {
+        if u.starts_with("http") {
+            u.to_string()
+        } else {
+            let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
+            format!("{}/{}", dir, u)
+        }
+    };
+    let css = "@import url(\"css/essence.css\");";
+    let out = donnatella_css::expand_imports(css, "https://site.test/", &resolve, &loader);
+    assert!(out.contains("nav { color: red;"), "nested import via sheet dir: {}", out);
+    assert!(out.contains("body { margin: 0;"), "{}", out);
 }
 
 #[test]

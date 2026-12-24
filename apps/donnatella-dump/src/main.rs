@@ -128,10 +128,20 @@ fn main() -> ExitCode {
     }
 
     if let Some(png) = render {
-        // extract inline <style> contents as author CSS, plus --css file
+        // Author CSS: inline <style> + <link rel=stylesheet> + --css file.
+        // Each sheet's @imports are expanded against *that sheet's* URL.
+        let join = |base: &str, u: &str| -> String {
+            donnatella_net::Url::parse(base)
+                .and_then(|b| b.join(u))
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| u.to_string())
+        };
+        let loader = |u: &str| fetch_url(u).map(|r| String::from_utf8_lossy(&r.body).into_owned());
         let mut css = String::new();
+        let page_url = doc.url.clone().unwrap_or_default();
         for &style_el in &doc.get_elements_by_tag_name("style") {
-            css.push_str(&doc.text_content(style_el));
+            let text = doc.text_content(style_el);
+            css.push_str(&donnatella_css::expand_imports(&text, &page_url, &join, &loader));
             css.push('\n');
         }
         // <link rel="stylesheet"> (rel is a space-separated token list),
@@ -145,16 +155,11 @@ fn main() -> ExitCode {
                 continue;
             }
             if let Some(href) = doc.get_attribute(l, "href") {
-                let abs = doc
-                    .url
-                    .as_ref()
-                    .and_then(|u| donnatella_net::Url::parse(u).ok())
-                    .and_then(|b| b.join(href).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| href.to_string());
+                let abs = join(&page_url, href);
                 match fetch_url(&abs) {
                     Some(r) => {
-                        css.push_str(&String::from_utf8_lossy(&r.body));
+                        let text = String::from_utf8_lossy(&r.body).into_owned();
+                        css.push_str(&donnatella_css::expand_imports(&text, &abs, &join, &loader));
                         css.push('\n');
                     }
                     None => eprintln!("[css fetch {} failed]", abs),
@@ -170,19 +175,6 @@ fn main() -> ExitCode {
                 }
             }
         }
-        // expand @import url(...) recursively (resolved against --url)
-        let base = doc.url.clone();
-        let css = donnatella_css::expand_imports(
-            &css,
-            &|u| {
-                base.as_ref()
-                    .and_then(|b| donnatella_net::Url::parse(b).ok())
-                    .and_then(|b| b.join(u).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| u.to_string())
-            },
-            &|u| fetch_url(u).map(|r| String::from_utf8_lossy(&r.body).into_owned()),
-        );
         // fetch + decode <img> resources (http(s), file, data: URIs)
         let mut images = donnatella_render::collect_images(&doc, &|u| fetch_url(u).map(|r| r.body));
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {

@@ -146,17 +146,23 @@ fn format_number(n: f64) -> String {
 /// replacing each with the fetched text (recursively, depth-limited).
 /// `resolve` maps a possibly-relative URL to an absolute one; `loader`
 /// fetches absolute URL -> CSS text. Failures leave the @import dropped.
+/// Expand `@import` rules recursively. `base_url` is the URL of the
+/// stylesheet `css` came from; each import is resolved against *that*
+/// (resolve(base, url)) and the imported sheet's own URL becomes the base
+/// for its nested imports.
 pub fn expand_imports(
     css: &str,
-    resolve: &dyn Fn(&str) -> String,
+    base_url: &str,
+    resolve: &dyn Fn(&str, &str) -> String,
     loader: &dyn Fn(&str) -> Option<String>,
 ) -> String {
-    expand_imports_depth(css, resolve, loader, 0)
+    expand_imports_depth(css, base_url, resolve, loader, 0)
 }
 
 fn expand_imports_depth(
     css: &str,
-    resolve: &dyn Fn(&str) -> String,
+    base_url: &str,
+    resolve: &dyn Fn(&str, &str) -> String,
     loader: &dyn Fn(&str) -> Option<String>,
     depth: u32,
 ) -> String {
@@ -176,9 +182,9 @@ fn expand_imports_depth(
                         _ => None,
                     });
                     if let Some(u) = url {
-                        let abs = resolve(&u);
+                        let abs = resolve(base_url, &u);
                         if let Some(text) = loader(&abs) {
-                            out.push_str(&expand_imports_depth(&text, resolve, loader, depth + 1));
+                            out.push_str(&expand_imports_depth(&text, &abs, resolve, loader, depth + 1));
                             out.push('\n');
                         }
                         continue;
