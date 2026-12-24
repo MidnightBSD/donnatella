@@ -1,0 +1,295 @@
+//! High-level blocking HTTP client: URL -> bytes.
+//!
+//! - `http://`  — HTTP/1.1 (or HTTP/2 cleartext if `h2c_prior_knowledge`)
+//! - `https://` — TLS via rustls with ALPN; HTTP/2 if negotiated, else HTTP/1.1
+//! - `file://`  — local file read
+//! - HTTP/0.9 and HTTP/1.0 are available via [`fetch_with_version`]
+//! - redirects (301/302/303/307/308) are followed up to `max_redirects`
+
+use std::io::Read;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
+
+use crate::error::{Error, Result};
+use crate::http1::{self, Version};
+use crate::url::Url;
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub max_redirects: usize,
+    pub user_agent: String,
+    pub timeout: Option<Duration>,
+    /// For plain http://, attempt HTTP/2 cleartext with prior knowledge.
+    pub h2c_prior_knowledge: bool,
+    /// Force a specific HTTP version (used by tests and for HTTP/0.9/1.0).
+    pub forced_version: Option<Version>,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Client {
+            max_redirects: 10,
+            user_agent: "loom/0.1 (+https://github.com/MidnightBSD/loom)".into(),
+            timeout: Some(Duration::from_secs(30)),
+            h2c_prior_knowledge: false,
+            forced_version: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchResponse {
+    pub final_url: Url,
+    pub status: u16,
+    pub reason: String,
+    /// e.g. "HTTP/1.1", "HTTP/2", "HTTP/3", "HTTP/0.9"
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl FetchResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == name)
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+    pub fn is_redirect(&self) -> bool {
+        matches!(self.status, 301 | 302 | 303 | 307 | 308)
+    }
+}
+
+/// Fetch `url` with default client settings.
+pub fn fetch(url: &str) -> Result<FetchResponse> {
+    fetch_with(&Client::default(), url)
+}
+
+pub fn fetch_with(client: &Client, url: &str) -> Result<FetchResponse> {
+    let mut current = Url::parse(url)?;
+    for _ in 0..=client.max_redirects {
+        let resp = fetch_once(client, &current)?;
+        if resp.is_redirect() {
+            if let Some(loc) = resp.header("location") {
+                current = current.join(loc)?;
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err(Error::TooManyRedirects)
+}
+
+fn fetch_once(client: &Client, url: &Url) -> Result<FetchResponse> {
+    match url.scheme() {
+        "file" => fetch_file(url),
+        "http" | "https" => fetch_http(client, url),
+        other => Err(Error::UnsupportedScheme(other.to_string())),
+    }
+}
+
+fn fetch_file(url: &Url) -> Result<FetchResponse> {
+    let path = percent_decode(&url.path);
+    let body = std::fs::read(&path).map_err(|e| {
+        Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {}", path, e),
+        ))
+    })?;
+    Ok(FetchResponse {
+        final_url: url.clone(),
+        status: 200,
+        reason: "OK".into(),
+        version: "FILE".into(),
+        headers: vec![("content-length".into(), body.len().to_string())],
+        body,
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn connect_tcp(url: &Url, timeout: Option<Duration>) -> Result<TcpStream> {
+    let host = url.host_str();
+    let port = url.port_or_default().ok_or_else(|| {
+        Error::UnsupportedScheme(format!("no default port for {}", url.scheme()))
+    })?;
+    // Strip brackets from IPv6 literal for to_socket_addrs.
+    let host_clean = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<_> = (host_clean, port)
+        .to_socket_addrs()?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("cannot resolve {}:{}", host, port),
+        )));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        let res = match timeout {
+            Some(t) => TcpStream::connect_timeout(&addr, t),
+            None => TcpStream::connect(addr),
+        };
+        match res {
+            Ok(s) => {
+                s.set_read_timeout(timeout)?;
+                s.set_write_timeout(timeout)?;
+                s.set_nodelay(true).ok();
+                return Ok(s);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(Error::Io(last_err.unwrap()))
+}
+
+#[allow(deprecated)] // ring provider is deprecated upstream (no PQ), still fine for us
+fn tls_config(alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>> {
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let provider = rustls::crypto::ring::default_provider();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Tls(e.to_string()))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    Ok(Arc::new(cfg))
+}
+
+/// Open a TCP connection to `url` and complete a TLS handshake offering
+/// `alpn`. Returns the established TLS stream.
+fn tls_connect(
+    url: &Url,
+    client: &Client,
+    alpn: &[&[u8]],
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    let stream = connect_tcp(url, client.timeout)?;
+    let server_name = ServerName::try_from(url.host_str().trim_start_matches('[').trim_end_matches(']').to_string())
+        .map_err(|e| Error::Tls(format!("bad server name: {}", e)))?;
+    let cfg = tls_config(alpn)?;
+    let tls = rustls::ClientConnection::new(cfg, server_name)
+        .map_err(|e| Error::Tls(e.to_string()))?;
+    let mut tls_stream = rustls::StreamOwned::new(tls, stream);
+    while tls_stream.conn.is_handshaking() {
+        tls_stream.conn.complete_io(&mut tls_stream.sock)?;
+    }
+    Ok(tls_stream)
+}
+
+fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
+    let authority = url.authority();
+    let target = url.request_target();
+
+    let version = client.forced_version.unwrap_or(Version::Http11);
+
+    if url.scheme() == "https" {
+        let tls_stream = tls_connect(url, client, &[b"h2", b"http/1.1"])?;
+        let negotiated = tls_stream.conn.alpn_protocol().map(|p| p.to_vec());
+        if negotiated.as_deref() == Some(b"h2") {
+            match crate::h2client::fetch(
+                tls_stream,
+                &authority,
+                "GET",
+                &target,
+                &client.user_agent,
+                url.clone(),
+            ) {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    // Some servers reset h2 streams (or our h2 use trips them);
+                    // retry the request once over HTTP/1.1 on a fresh connection.
+                    eprintln!("[loom-net] h2 fetch failed ({}), retrying over HTTP/1.1", e);
+                    let fallback = tls_connect(url, client, &[b"http/1.1"])?;
+                    let resp = http1::send(fallback, &http1_req("GET", &target, version, client), &authority)?;
+                    return Ok(into_fetch(resp, url.clone(), "https"));
+                }
+            }
+        }
+        let resp = http1::send(tls_stream, &http1_req("GET", &target, version, client), &authority)?;
+        return Ok(into_fetch(resp, url.clone(), "https"));
+    }
+
+    let stream = connect_tcp(url, client.timeout)?;
+
+    // plain http
+    if client.h2c_prior_knowledge && client.forced_version.is_none() {
+        return crate::h2client::fetch(
+            stream,
+            &authority,
+            "GET",
+            &target,
+            &client.user_agent,
+            url.clone(),
+        );
+    }
+    let resp = http1::send(stream, &http1_req("GET", &target, version, client), &authority)?;
+    Ok(into_fetch(resp, url.clone(), "http"))
+}
+
+fn http1_req(method: &str, target: &str, version: Version, client: &Client) -> http1::Request {
+    let mut req = http1::Request {
+        method: method.into(),
+        target: target.into(),
+        version,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    if version != Version::Http09 {
+        req.header("User-Agent", &client.user_agent);
+        req.header("Accept", "*/*");
+    }
+    req
+}
+
+fn into_fetch(r: http1::Response, url: Url, _scheme: &str) -> FetchResponse {
+    FetchResponse {
+        final_url: url,
+        status: r.status,
+        reason: r.reason,
+        version: r.version.as_str().to_string(),
+        headers: r.headers,
+        body: r.body,
+    }
+}
+
+/// Fetch with an explicit HTTP version (0.9 / 1.0 / 1.1) over plain TCP.
+pub fn fetch_with_version(url: &str, version: Version) -> Result<FetchResponse> {
+    let client = Client {
+        forced_version: Some(version),
+        ..Default::default()
+    };
+    fetch_with(&client, url)
+}
+
+/// Read all bytes from a reader (helper for tests and file URLs).
+pub fn read_all(mut r: impl Read) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    r.read_to_end(&mut v)?;
+    Ok(v)
+}

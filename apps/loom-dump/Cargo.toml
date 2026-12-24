@@ -1,0 +1,15 @@
+[package]
+name = "loom-dump"
+version = "0.1.0"
+description = "CLI front end: parse an HTML/XHTML file and print its DOM tree or serialized HTML"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+loom-dom = { path = "../../crates/loom-dom" }
+loom-html = { path = "../../crates/loom-html" }
+loom-xml = { path = "../../crates/loom-xml" }
+loom-css = { path = "../../crates/loom-css" }
+loom-layout = { path = "../../crates/loom-layout" }
+loom-render = { path = "../../crates/loom-render" }
+loom-js = { path = "../../crates/loom-js" }

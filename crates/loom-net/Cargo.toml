@@ -1,0 +1,21 @@
+[package]
+name = "loom-net"
+version = "0.1.0"
+description = "URL parsing and HTTP/0.9/1.0/1.1/2 + QUIC networking stack (phase 4)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = "1"
+futures = "0.3"
+http = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+h2 = { version = "0.4", features = ["stream"] }
+quinn = "0.11"
+h3 = "0.0.7"
+h3-quinn = "0.0.9"
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+
+[dev-dependencies]
+rcgen = "0.13"

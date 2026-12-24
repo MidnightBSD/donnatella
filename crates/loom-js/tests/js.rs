@@ -1,0 +1,205 @@
+//! Tests for loom-js: boa runtime + DOM bindings.
+
+use loom_js::JsEngine;
+
+fn engine_with(html: &str) -> JsEngine {
+    let doc = loom_html::parse(html);
+    JsEngine::new(doc).unwrap()
+}
+
+#[test]
+fn eval_basic_js() {
+    let mut e = engine_with("<html><body></body></html>");
+    let v = e.eval("1 + 2 * 3").unwrap();
+    assert_eq!(v.as_number(), Some(7.0));
+    let v = e.eval("(function(x){ return x * x; })(9)").unwrap();
+    assert_eq!(v.as_number(), Some(81.0));
+    let v = e.eval("let s = 'loom'; s.toUpperCase()").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "LOOM");
+}
+
+#[test]
+fn document_get_element_by_id_and_text() {
+    let mut e = engine_with("<html><body><p id='x'>hello</p></body></html>");
+    let v = e
+        .eval("var p = document.getElementById('x'); p.textContent")
+        .unwrap();
+    assert_eq!(
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
+        "hello"
+    );
+    let v = e.eval("p.tagName").unwrap();
+    assert_eq!(
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
+        "P"
+    );
+}
+
+#[test]
+fn create_element_append_and_mutate() {
+    let mut e = engine_with("<html><body><div id='c'></div></body></html>");
+    e.eval(
+        "var c = document.getElementById('c');\
+         var s = document.createElement('span');\
+         s.setAttribute('class', 'item');\
+         s.textContent = 'made by js';\
+         c.appendChild(s);",
+    )
+    .unwrap();
+    assert!(e.take_dirty());
+    let doc = e.host.doc.borrow();
+    let c = doc.get_element_by_id("c").unwrap();
+    let kids = doc.children(c);
+    assert_eq!(kids.len(), 1);
+    assert_eq!(doc.element_name(kids[0]), Some("span"));
+    assert_eq!(doc.get_attribute(kids[0], "class"), Some("item"));
+    assert_eq!(doc.text_content(kids[0]), "made by js");
+}
+
+#[test]
+fn inner_html_set_and_get() {
+    let mut e = engine_with("<html><body><div id='d'></div></body></html>");
+    e.eval("document.getElementById('d').innerHTML = '<b>bold</b> text';")
+        .unwrap();
+    let v = e
+        .eval("document.getElementById('d').innerHTML")
+        .unwrap();
+    let s = v.to_string(&mut e.ctx).unwrap().to_std_string_escaped();
+    assert!(s.contains("<b>bold</b>"), "got: {}", s);
+    // and the DOM actually has the <b>
+    let doc = e.host.doc.borrow();
+    let d = doc.get_element_by_id("d").unwrap();
+    assert_eq!(doc.element_name(doc.children(d)[0]), Some("b"));
+}
+
+#[test]
+fn style_binding_writes_style_attribute() {
+    let mut e = engine_with("<html><body><p id='p'></p></body></html>");
+    e.eval("var p = document.getElementById('p'); p.style.setProperty('color', 'red');")
+        .unwrap();
+    let doc = e.host.doc.borrow();
+    let p = doc.get_element_by_id("p").unwrap();
+    assert_eq!(doc.get_attribute(p, "style"), Some("color: red"));
+    drop(doc);
+    let v = e
+        .eval("document.getElementById('p').style.getPropertyValue('color')")
+        .unwrap();
+    assert_eq!(
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
+        "red"
+    );
+}
+
+#[test]
+fn run_inline_document_script() {
+    let mut e = engine_with(
+        "<html><head><title>t</title></head><body><ul id='l'></ul>\
+         <script>var l = document.getElementById('l');\
+         for (var i = 0; i < 3; i++) { var li = document.createElement('li');\
+         li.textContent = 'item ' + i; l.appendChild(li); }</script>\
+         </body></html>",
+    );
+    e.run_document_scripts().unwrap();
+    let doc = e.host.doc.borrow();
+    let l = doc.get_element_by_id("l").unwrap();
+    assert_eq!(doc.children(l).len(), 3);
+    assert_eq!(doc.text_content(doc.children(l)[1]), "item 1");
+}
+
+#[test]
+fn run_external_script_via_loader() {
+    let doc = loom_html::parse(
+        "<html><body><p id='x'>orig</p><script src='/js/app.js'></script></body></html>",
+    );
+    let mut e = JsEngine::with_loader(
+        doc,
+        Some(Box::new(|url| {
+            assert_eq!(url, "/js/app.js");
+            Some(b"document.getElementById('x').textContent = 'from src';".to_vec())
+        })),
+    )
+    .unwrap();
+    e.run_document_scripts().unwrap();
+    let doc = e.host.doc.borrow();
+    let x = doc.get_element_by_id("x").unwrap();
+    assert_eq!(doc.text_content(x), "from src");
+}
+
+#[test]
+fn events_add_and_dispatch() {
+    let mut e = engine_with("<html><body><button id='b'>go</button></body></html>");
+    e.eval(
+        "var clicked = 0;\
+         document.getElementById('b').addEventListener('click', function(ev) { clicked++; });",
+    )
+    .unwrap();
+    let doc = e.host.doc.borrow();
+    let b = doc.get_element_by_id("b").unwrap();
+    drop(doc);
+    e.dispatch_event(b, "click").unwrap();
+    e.dispatch_event(b, "click").unwrap();
+    let v = e.eval("clicked").unwrap();
+    assert_eq!(v.as_number(), Some(2.0));
+}
+
+#[test]
+fn set_timeout_pump() {
+    let mut e = engine_with("<html><body></body></html>");
+    e.eval("var n = 0; setTimeout(function() { n = 42; }, 0);")
+        .unwrap();
+    let v = e.eval("n").unwrap();
+    assert_eq!(v.as_number(), Some(0.0)); // not yet
+    e.pump_timers().unwrap();
+    let v = e.eval("n").unwrap();
+    assert_eq!(v.as_number(), Some(42.0));
+}
+
+#[test]
+fn document_write_and_title() {
+    let mut e = engine_with("<html><head></head><body></body></html>");
+    e.eval("document.write('<p>written</p>'); document.title = 'My Title';")
+        .unwrap();
+    let doc = e.host.doc.borrow();
+    let body = doc.body().unwrap();
+    assert_eq!(doc.element_name(doc.children(body)[0]), Some("p"));
+    let title = doc.get_elements_by_tag_name("title")[0];
+    assert_eq!(doc.text_content(title), "My Title");
+}
+
+#[test]
+fn query_selector_all() {
+    let mut e = engine_with(
+        "<html><body><div class='a'><span class='b'>1</span></div><span class='b'>2</span></body></html>",
+    );
+    let v = e.eval("document.querySelectorAll('.b').length").unwrap();
+    assert_eq!(v.as_number(), Some(2.0));
+    let v = e.eval("document.getElementsByClassName('b').length").unwrap();
+    assert_eq!(v.as_number(), Some(2.0));
+    let v = e.eval("document.querySelector('span.b').textContent").unwrap();
+    assert_eq!(v.as_string().map(|s| s.to_std_string_escaped()).as_deref(), Some("1"));
+}
+
+#[test]
+fn location_navigation_is_captured() {
+    let mut e = engine_with("<html><body></body></html>");
+    e.eval("location.href = 'https://example.com/next';").unwrap();
+    assert_eq!(e.take_navigation().as_deref(), Some("https://example.com/next"));
+}
+
+#[test]
+fn js_error_propagates() {
+    let mut e = engine_with("<html><body></body></html>");
+    assert!(e.eval("this is not js").is_err());
+    assert!(e.eval("document.getElementById('missing').textContent").is_err());
+}
+
+#[test]
+fn dom_shared_with_engine() {
+    // mutations via JS are visible through the Document API and vice versa
+    let mut e = engine_with("<html><body><div id='a'></div></body></html>");
+    e.eval("document.getElementById('a').setAttribute('data-x', '1');")
+        .unwrap();
+    let doc = e.host.doc.borrow();
+    let a = doc.get_element_by_id("a").unwrap();
+    assert_eq!(doc.get_attribute(a, "data-x"), Some("1"));
+}

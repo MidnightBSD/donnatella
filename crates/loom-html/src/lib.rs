@@ -1,0 +1,22 @@
+//! # loom-html
+//!
+//! HTML parsing for the loom engine: a WHATWG-style tokenizer plus tree
+//! construction, producing a [`loom_dom::Document`].
+//!
+//! ```
+//! let doc = loom_html::parse("<!DOCTYPE html><title>T</title><p>hi &amp; bye");
+//! let body = doc.body().expect("body");
+//! assert!(doc.text_content(body).contains("hi & bye"));
+//! ```
+//!
+//! * [`parse`] — HTML5 (the default modern mode).
+//! * [`parse_with_mode`] with [`ParserMode::Html4`] — HTML 4 tag soup with
+//!   HTML 4 quirks rules.
+//! * XHTML is handled by the sibling crate `loom-xml`.
+
+pub mod entities;
+pub mod tokenizer;
+pub mod tree;
+
+pub use tokenizer::{Token, Tokenizer};
+pub use tree::{parse, parse_fragment_into, parse_with_mode, ParserMode};

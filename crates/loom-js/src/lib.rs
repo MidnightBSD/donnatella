@@ -1,0 +1,214 @@
+//! # loom-js (phase 5)
+//!
+//! ECMAScript support: the [Boa](https://boa.dev) engine (a pure-Rust JS
+//! implementation — not a rendering engine, so it does not conflict with
+//! the "no existing rendering engine" constraint) driving the loom DOM via
+//! bindings in [`bindings`].
+//!
+//! - [`JsEngine`] owns a boa `Context` plus the shared [`DomHost`].
+//! - `run_document_scripts` executes inline `<script>` bodies and external
+//!   `src` scripts (fetched through an injectable loader, so the engine works
+//!   offline with injected content).
+//! - DOM mutations from JS set the host's dirty flag; the front end calls
+//!   [`JsEngine::take_dirty`] and re-styles / re-lays-out / re-paints.
+//! - Events: `addEventListener` / `dispatchEvent`; timers: `setTimeout` /
+//!   `clearTimeout` pumped with [`JsEngine::pump_timers`].
+
+pub mod bindings;
+pub mod host;
+
+use std::rc::Rc;
+use std::time::Instant;
+
+use boa_engine::{js_string, Context, JsResult, JsValue, Source};
+use loom_dom::{Document, NodeId, DOCUMENT_NODE};
+
+pub use host::{DomHost, Loader};
+
+/// A JS engine bound to one DOM document.
+pub struct JsEngine {
+    pub ctx: Context,
+    pub host: Rc<DomHost>,
+}
+
+impl JsEngine {
+    /// Engine for `doc` with no external-resource loader.
+    pub fn new(doc: Document) -> JsResult<JsEngine> {
+        Self::with_loader(doc, None)
+    }
+
+    /// Engine for `doc` with a loader used for `<script src=...>`.
+    pub fn with_loader(doc: Document, loader: Option<Loader>) -> JsResult<JsEngine> {
+        let host = DomHost::with_loader(doc, loader);
+        let mut ctx = Context::default();
+        bindings::install(&host, &mut ctx)?;
+        Ok(JsEngine { ctx, host })
+    }
+
+    /// Evaluate ECMAScript source in the global scope.
+    pub fn eval(&mut self, src: &str) -> JsResult<JsValue> {
+        self.ctx.eval(Source::from_bytes(src))
+    }
+
+    /// Run all `<script>` elements in document order: inline bodies, and
+    /// `src` scripts fetched through the loader (resolved against the
+    /// document URL). Non-JS `type` attributes are skipped.
+    pub fn run_document_scripts(&mut self) -> JsResult<()> {
+        if !self.host.doc.borrow().scripting_enabled {
+            return Ok(());
+        }
+        let scripts = self.host.doc.borrow().get_elements_by_tag_name("script");
+        for s in scripts {
+            let (src_attr, inline, ty) = {
+                let doc = self.host.doc.borrow();
+                (
+                    doc.get_attribute(s, "src").map(|x| x.to_string()),
+                    doc.text_content(s),
+                    doc.get_attribute(s, "type").map(|t| t.to_ascii_lowercase()),
+                )
+            };
+            if let Some(t) = &ty {
+                if !t.is_empty()
+                    && t != "text/javascript"
+                    && t != "application/javascript"
+                    && t != "module"
+                {
+                    continue;
+                }
+            }
+            let code: Option<String> = if let Some(src) = src_attr {
+                let url = {
+                    let doc = self.host.doc.borrow();
+                    match &doc.url {
+                        Some(base) => loom_net::Url::parse(base)
+                            .and_then(|b| b.join(&src))
+                            .map(|u| u.to_string())
+                            .unwrap_or(src),
+                        None => src,
+                    }
+                };
+                match &self.host.loader {
+                    Some(l) => l(&url).map(|b| String::from_utf8_lossy(&b).into_owned()),
+                    None => None,
+                }
+            } else {
+                Some(inline)
+            };
+            if let Some(code) = code {
+                if !code.trim().is_empty() {
+                    self.host.current_script.set(Some(s));
+                    let r = self.eval(&code);
+                    self.host.current_script.set(None);
+                    r?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run timer callbacks whose deadline has passed. Repeating timers
+    /// (setInterval) are rescheduled.
+    pub fn pump_timers(&mut self) -> JsResult<usize> {
+        let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
+            let mut timers = self.host.timers.borrow_mut();
+            let now = Instant::now();
+            let mut due = Vec::new();
+            let mut repeats = Vec::new();
+            let mut i = 0;
+            while i < timers.len() {
+                if timers[i].1 <= now {
+                    let (id, _, f, rep) = timers.remove(i);
+                    if let Some(ms) = rep {
+                        repeats.push((id, ms, f.clone()));
+                    }
+                    due.push(f);
+                } else {
+                    i += 1;
+                }
+            }
+            (due, repeats)
+        };
+        for (id, ms, f) in repeats {
+            let deadline = Instant::now() + std::time::Duration::from_millis(ms);
+            self.host
+                .timers
+                .borrow_mut()
+                .push((id, deadline, f, Some(ms)));
+        }
+        let n = due.len();
+        for f in due {
+            if let Some(c) = f.as_callable() {
+                c.call(&JsValue::undefined(), &[], &mut self.ctx)?;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Pump timers until no timer is due anymore (or `max_rounds` is hit).
+    /// Returns the number of callbacks executed. Lets chained `setTimeout(0)`
+    /// callbacks (e.g. jQuery's ready promise) all run before rendering.
+    pub fn pump_timers_until_quiet(&mut self, max_rounds: usize) -> JsResult<usize> {
+        let mut ran = 0;
+        for _ in 0..max_rounds {
+            let n = self.pump_timers()?;
+            ran += n;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(ran)
+    }
+
+    /// Dispatch a DOM event of type `ty` to listeners on `node` (and to
+    /// document-level listeners).
+    pub fn dispatch_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
+        dispatch_event(&mut self.ctx, &self.host, node, ty)
+    }
+
+    /// Whether any DOM mutation happened since the last `take_dirty`.
+    pub fn take_dirty(&self) -> bool {
+        self.host.dirty.replace(false)
+    }
+
+    /// A navigation requested via `location.href = ...` / `location.assign`.
+    pub fn take_navigation(&self) -> Option<String> {
+        self.host.navigated_to.borrow_mut().take()
+    }
+}
+
+/// Dispatch an event: build `{type, target}` and call listeners.
+pub fn dispatch_event(
+    ctx: &mut Context,
+    host: &Rc<DomHost>,
+    node: NodeId,
+    ty: &str,
+) -> JsResult<()> {
+    let mut listeners = host.listeners_for(node, ty);
+    listeners.extend(host.listeners_for(DOCUMENT_NODE, ty));
+    if listeners.is_empty() {
+        return Ok(());
+    }
+    let target = bindings::element_obj(host, node, ctx)?;
+    let event = boa_engine::JsObject::with_null_proto();
+    event.create_data_property_or_throw(
+        js_string!("type"),
+        JsValue::from(js_string!(ty)),
+        ctx,
+    )?;
+    event.create_data_property_or_throw(js_string!("target"), JsValue::from(target.clone()), ctx)?;
+    for f in listeners {
+        if let Some(c) = f.as_callable() {
+            c.call(
+                &JsValue::from(target.clone()),
+                &[JsValue::from(event.clone())],
+                ctx,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Crate phase marker.
+pub fn phase() -> u8 {
+    5
+}

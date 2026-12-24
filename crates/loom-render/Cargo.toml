@@ -1,0 +1,18 @@
+[package]
+name = "loom-render"
+version = "0.1.0"
+description = "cairo + pango painting of the loom box tree (phase 3)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+loom-dom = { path = "../loom-dom" }
+loom-css = { path = "../loom-css" }
+loom-layout = { path = "../loom-layout" }
+cairo = { package = "cairo-rs", version = "0.22", features = ["png"] }
+pango = "0.22"
+pangocairo = "0.22"
+glib = "0.22"
+
+[dev-dependencies]
+loom-html = { path = "../loom-html" }

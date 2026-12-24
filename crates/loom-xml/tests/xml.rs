@@ -1,0 +1,102 @@
+//! Tests for loom-xml (XHTML parsing).
+
+use loom_dom::Namespace;
+use loom_xml::parse;
+
+#[test]
+fn xhtml_document_with_namespace() {
+    let doc = parse(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head>
+<body><p class="a">hello &amp; bye</p></body></html>"#,
+    )
+    .unwrap();
+    let html = doc.document_element().unwrap();
+    assert_eq!(doc.element_name(html), Some("html"));
+    assert_eq!(doc.element_namespace(html), Some(&Namespace::Html));
+    let p = doc.get_elements_by_tag_name("p")[0];
+    assert_eq!(doc.get_attribute(p, "class"), Some("a"));
+    assert_eq!(doc.text_content(p), "hello & bye");
+}
+
+#[test]
+fn self_closing_and_cdata() {
+    let doc = parse(
+        r#"<root xmlns="http://www.w3.org/1999/xhtml"><br/><x><![CDATA[<raw> & stuff]]></x></root>"#,
+    )
+    .unwrap();
+    assert_eq!(doc.get_elements_by_tag_name("br").len(), 1);
+    let x = doc.get_elements_by_tag_name("x")[0];
+    assert_eq!(doc.text_content(x), "<raw> & stuff");
+}
+
+#[test]
+fn numeric_and_predefined_entities() {
+    let doc = parse("<r>&#65;&#x42;&lt;&gt;&amp;&quot;&apos;</r>").unwrap();
+    let r = doc.document_element().unwrap();
+    assert_eq!(doc.text_content(r), "AB<>&\"'");
+}
+
+#[test]
+fn internal_entity_declaration() {
+    let doc = parse(
+        r#"<!DOCTYPE r [<!ENTITY me "loom">]><r>&me; engine</r>"#,
+    )
+    .unwrap();
+    assert_eq!(doc.text_content(doc.document_element().unwrap()), "loom engine");
+}
+
+#[test]
+fn prefix_resolution() {
+    let doc = parse(
+        r#"<r xmlns:x="http://www.w3.org/1999/xhtml" xmlns:xl="http://www.w3.org/1999/xlink"><x:a xl:href="u"/></r>"#,
+    )
+    .unwrap();
+    let a = doc.get_elements_by_tag_name("a")[0];
+    assert_eq!(doc.element_namespace(a), Some(&Namespace::Html));
+    let attrs = doc.attributes(a).unwrap();
+    let href = attrs.iter().find(|a| a.name == "href").unwrap();
+    assert_eq!(href.namespace, Some(Namespace::Xlink));
+    assert_eq!(href.value, "u");
+}
+
+#[test]
+fn mismatched_end_tag_is_error() {
+    let err = parse("<r><a></b></r>").unwrap_err();
+    assert!(err.message.contains("mismatched"), "{}", err);
+    assert!(err.line >= 1);
+}
+
+#[test]
+fn undefined_entity_is_error() {
+    let err = parse("<r>&nope;</r>").unwrap_err();
+    assert!(err.message.contains("undefined entity"), "{}", err);
+}
+
+#[test]
+fn unterminated_tag_is_error() {
+    assert!(parse("<r><a").is_err());
+    assert!(parse("<r>text").is_err());
+}
+
+#[test]
+fn comments_and_pis() {
+    let doc = parse("<?xml version=\"1.0\"?><!-- top --><r><?php echo 1; ?><!-- inner --></r><!-- bottom -->").unwrap();
+    use loom_dom::NodeKind;
+    // the XML declaration itself is not a DOM node
+    let kinds: Vec<&NodeKind> = doc
+        .children(loom_dom::DOCUMENT_NODE)
+        .iter()
+        .map(|&c| doc.kind(c))
+        .collect();
+    assert_eq!(kinds.len(), 3);
+    assert!(matches!(kinds[0], NodeKind::Comment { .. }));
+    assert!(matches!(kinds[1], NodeKind::Element { .. }));
+    assert!(matches!(kinds[2], NodeKind::Comment { .. }));
+    // inside the root: a PI and a comment
+    let root = doc.document_element().unwrap();
+    let inner: Vec<&NodeKind> = doc.children(root).iter().map(|&c| doc.kind(c)).collect();
+    assert!(matches!(inner[0], NodeKind::ProcessingInstruction { target, .. } if target == "php"));
+    assert!(matches!(inner[1], NodeKind::Comment { .. }));
+}

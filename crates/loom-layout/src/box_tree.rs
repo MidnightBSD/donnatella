@@ -1,0 +1,335 @@
+//! Box tree: built from the DOM + computed styles, then positioned by
+//! [`crate::layout`].
+
+use loom_css::{Color, ComputedStyle, FontSpec, Length};
+use loom_dom::{Document, NodeId, NodeKind};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Display {
+    Block,
+    Inline,
+    InlineBlock,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineHeight {
+    Normal,
+    Number(f64),
+    Length(Length),
+}
+
+/// Resolved (typed) properties for one box.
+#[derive(Clone, Debug)]
+pub struct ResolvedProps {
+    pub display: Display,
+    pub width: Option<Length>,
+    pub height: Option<Length>,
+    pub margin: [Length; 4],      // top right bottom left
+    pub padding: [Length; 4],
+    pub border_width: [Length; 4],
+    pub background: Option<Color>,
+    pub color: Color,
+    pub font: FontSpec,
+    pub line_height: LineHeight,
+    pub text_align: TextAlign,
+    pub white_space_pre: bool,
+}
+
+impl Default for ResolvedProps {
+    fn default() -> Self {
+        ResolvedProps {
+            display: Display::Inline,
+            width: None,
+            height: None,
+            margin: [Length::Px(0.0); 4],
+            padding: [Length::Px(0.0); 4],
+            border_width: [Length::Px(0.0); 4],
+            background: None,
+            color: Color::BLACK,
+            font: FontSpec::default(),
+            line_height: LineHeight::Normal,
+            text_align: TextAlign::Left,
+            white_space_pre: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoxKind {
+    Block,
+    AnonymousBlock,
+    Inline,
+    /// a line box produced during inline layout
+    Line,
+    /// a run of text (leaf)
+    TextRun,
+    /// replaced content (img, input, …)
+    Replaced,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoxNode {
+    pub kind: BoxKind,
+    pub element: Option<NodeId>,
+    pub children: Vec<BoxNode>,
+    /// absolute position/size, filled in by layout
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub props: ResolvedProps,
+    /// text content for TextRun boxes
+    pub text: String,
+}
+
+impl BoxNode {
+    pub fn new(kind: BoxKind, element: Option<NodeId>, props: ResolvedProps) -> Self {
+        BoxNode {
+            kind,
+            element,
+            children: Vec::new(),
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            props,
+            text: String::new(),
+        }
+    }
+}
+
+pub struct BoxTree {
+    pub root: BoxNode,
+}
+
+/// Elements that are replaced content.
+const REPLACED: &[&str] = &["img", "input", "select", "textarea", "button", "iframe", "video", "canvas", "embed", "object"];
+/// Elements that never render.
+const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base", "title", "template", "noscript"];
+
+fn display_of(style: &ComputedStyle) -> Display {
+    match style.get("display").unwrap_or("inline") {
+        "none" => Display::None,
+        "block" | "list-item" | "table" | "flex" | "grid" => Display::Block,
+        "inline-block" => Display::InlineBlock,
+        _ => Display::Inline,
+    }
+}
+
+/// Parse a box shorthand (margin/padding/border-width) into raw lengths,
+/// expanded to [top, right, bottom, left]. Resolution to px happens in
+/// layout, where the percentage/em bases are known.
+fn length4(style: &ComputedStyle, prop: &str) -> [Length; 4] {
+    use loom_css::{parse_length_raw, split_shorthand, expand_box, Tokenizer};
+    let zero = Length::Px(0.0);
+    let raw = style
+        .get(prop)
+        .map(|v| Tokenizer::tokenize(v))
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return [zero; 4];
+    }
+    let parts = split_shorthand(&raw);
+    if parts.is_empty() {
+        return [zero; 4];
+    }
+    let parsed: Vec<Length> = parts.iter().filter_map(|p| parse_length_raw(p)).collect();
+    if parsed.is_empty() {
+        return [zero; 4];
+    }
+    expand_box(&parsed)
+}
+
+/// Resolve a ComputedStyle into layout-ready props (lengths in px where
+/// the base is known; percentages kept as Length for later resolution).
+pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color: Color) -> ResolvedProps {
+    use loom_css::{font_from_props, parse_color, parse_length_raw, Tokenizer};
+    let get = |name: &str| style.get(name);
+    let mut p = ResolvedProps::default();
+    p.display = display_of(style);
+    p.width = get("width").and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
+    p.height = get("height").and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
+    p.margin = length4(style, "margin");
+    p.padding = length4(style, "padding");
+    p.border_width = length4(style, "border-width");
+    // border-style: only paint a border if style is not none
+    if get("border-style").map(|s| s == "none").unwrap_or(true) {
+        p.border_width = [Length::Px(0.0); 4];
+    }
+    p.background = get("background-color")
+        .or_else(|| get("background")) // shorthand: last resort, tries color parse
+        .and_then(|v| parse_color(&Tokenizer::tokenize(v)));
+    p.color = get("color")
+        .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
+        .unwrap_or(parent_color);
+    p.font = font_from_props(&|n| get(n));
+    if p.font.size_px == 16.0 && parent_font.size_px != 16.0 {
+        // font-size not set on this element but parent changed: inherit
+        if get("font-size").is_none() {
+            p.font.size_px = parent_font.size_px;
+            p.font.family = parent_font.family.clone();
+            p.font.weight = parent_font.weight;
+            p.font.italic = parent_font.italic;
+        }
+    }
+    p.line_height = match get("line-height") {
+        None => LineHeight::Normal,
+        Some(v) => {
+            let toks = Tokenizer::tokenize(v);
+            match toks.as_slice() {
+                [loom_css::Token::Number(n)] => LineHeight::Number(*n),
+                _ => parse_length_raw(&toks).map(LineHeight::Length).unwrap_or(LineHeight::Normal),
+            }
+        }
+    };
+    p.text_align = match get("text-align").unwrap_or("left") {
+        "center" => TextAlign::Center,
+        "right" => TextAlign::Right,
+        "justify" => TextAlign::Justify,
+        _ => TextAlign::Left,
+    };
+    p.white_space_pre = get("white-space") == Some("pre") || get("white-space") == Some("pre-wrap");
+    p
+}
+
+fn is_inline_level(kind: &BoxKind) -> bool {
+    matches!(kind, BoxKind::Inline | BoxKind::TextRun | BoxKind::Replaced)
+}
+
+/// Build the box tree for a document given computed styles.
+pub fn build_box_tree(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>) -> BoxTree {
+    let root_props = ResolvedProps {
+        display: Display::Block,
+        ..Default::default()
+    };
+    let mut root = BoxNode::new(BoxKind::Block, None, root_props);
+    if let Some(body) = doc.body().or_else(|| doc.document_element()) {
+        // the body (or root element) box itself
+        if let Some(style) = styles.get(&body) {
+            let mut b = BoxNode::new(
+                BoxKind::Block,
+                Some(body),
+                resolve_props(style, &FontSpec::default(), Color::BLACK),
+            );
+            b.children = build_children(
+                doc,
+                body,
+                styles,
+                &b.props.font,
+                b.props.color,
+                b.props.text_align,
+            );
+            root.children = vec![b];
+        }
+    }
+    BoxTree { root }
+}
+
+fn build_children(
+    doc: &Document,
+    node: NodeId,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    font: &FontSpec,
+    color: Color,
+    align: TextAlign,
+) -> Vec<BoxNode> {
+    let mut out = Vec::new();
+    for &child in doc.children(node) {
+        match doc.kind(child) {
+            NodeKind::Text { data } => {
+                if data.chars().any(|c| !c.is_whitespace()) {
+                    let mut b = BoxNode::new(BoxKind::TextRun, None, ResolvedProps {
+                        font: font.clone(),
+                        color,
+                        text_align: align,
+                        ..Default::default()
+                    });
+                    b.text = data.clone();
+                    out.push(b);
+                }
+            }
+            NodeKind::Comment { .. } | NodeKind::ProcessingInstruction { .. } => {}
+            NodeKind::Element { name, .. } => {
+                if NEVER_RENDER.contains(&name.as_str()) {
+                    continue;
+                }
+                let style = styles.get(&child).cloned().unwrap_or_default();
+                let props = resolve_props(&style, font, color);
+                if props.display == Display::None {
+                    continue;
+                }
+                if name == "br" {
+                    // line break marker
+                    let mut b = BoxNode::new(BoxKind::TextRun, Some(child), props);
+                    b.text = "\n".to_string();
+                    out.push(b);
+                    continue;
+                }
+                let kind = if REPLACED.contains(&name.as_str()) {
+                    BoxKind::Replaced
+                } else {
+                    match props.display {
+                        Display::Block => BoxKind::Block,
+                        Display::InlineBlock => BoxKind::Replaced, // sized box in inline flow
+                        _ => BoxKind::Inline,
+                    }
+                };
+                let has_children = matches!(kind, BoxKind::Block | BoxKind::Inline | BoxKind::Replaced);
+                let mut b = BoxNode::new(kind, Some(child), props.clone());
+                if has_children {
+                    b.children = build_children(
+                        doc,
+                        child,
+                        styles,
+                        &props.font,
+                        props.color,
+                        props.text_align,
+                    );
+                }
+                out.push(b);
+            }
+            _ => {}
+        }
+    }
+    // group inline-level runs inside block containers into anonymous blocks
+    group_inline_runs(out, align)
+}
+
+fn group_inline_runs(boxes: Vec<BoxNode>, align: TextAlign) -> Vec<BoxNode> {
+    let mut out: Vec<BoxNode> = Vec::new();
+    let mut run: Vec<BoxNode> = Vec::new();
+    for b in boxes {
+        if is_inline_level(&b.kind) {
+            run.push(b);
+        } else {
+            if !run.is_empty() {
+                out.push(make_anonymous_block(std::mem::take(&mut run), align));
+            }
+            out.push(b);
+        }
+    }
+    if !run.is_empty() {
+        out.push(make_anonymous_block(run, align));
+    }
+    out
+}
+
+fn make_anonymous_block(run: Vec<BoxNode>, align: TextAlign) -> BoxNode {
+    let mut b = BoxNode::new(BoxKind::AnonymousBlock, None, ResolvedProps {
+        display: Display::Block,
+        text_align: align,
+        ..Default::default()
+    });
+    b.children = run;
+    b
+}

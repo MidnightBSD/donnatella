@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/loom-dom",
+    "crates/loom-html",
+    "crates/loom-xml",
+    "crates/loom-css",
+    "crates/loom-layout",
+    "crates/loom-render",
+    "crates/loom-net",
+    "crates/loom-js",
+    "apps/loom-dump",
+    "apps/loom-browser",
+]
+
+[workspace.package]
+edition = "2021"
+license = "BSD-2-Clause"
+repository = ""
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+opt-level = 3

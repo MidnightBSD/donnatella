@@ -1,0 +1,12 @@
+[package]
+name = "loom-css"
+version = "0.1.0"
+description = "CSS tokenizer/parser, selector matching, cascade and computed style (phase 2)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+loom-dom = { path = "../loom-dom" }
+
+[dev-dependencies]
+loom-html = { path = "../loom-html" }

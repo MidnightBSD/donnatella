@@ -1,0 +1,167 @@
+//! The loom web view: a custom GTK4 widget that owns the page pipeline
+//! (fetch -> parse -> CSS -> JS -> layout -> cairo/pango render) and paints
+//! the resulting surface.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+
+/// One loaded page's state (kept on the UI side after the worker finishes).
+pub struct PageState {
+    pub url: String,
+    pub title: String,
+    pub history: Vec<String>,
+    pub history_pos: usize,
+    pub html: String,
+    pub content_type: String,
+    pub last_width: std::cell::Cell<f64>,
+    pub tab_id: usize,
+    /// Fetched author CSS (inline <style> + <link> contents), cached so
+    /// resize re-renders don't re-fetch. Arc<Mutex> so worker threads can
+    /// share it (Rc is not Send).
+    pub css_cache: std::sync::Arc<std::sync::Mutex<String>>,
+    /// Fetched external scripts (resolved URL -> source), cached likewise.
+    pub js_cache: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Width waiting for the debounced resize re-render.
+    pub pending_width: Cell<Option<f64>>,
+    pub resize_scheduled: Cell<bool>,
+    /// Monotonic render generation; stale worker results are dropped.
+    pub render_seq: Cell<u64>,
+}
+
+pub struct WebViewImp {
+    /// Rendered page as a gdk texture (uploaded from the cairo surface).
+    pub texture: RefCell<Option<gtk4::gdk::Texture>>,
+    pub content_height: Cell<i32>,
+    pub page: RefCell<Option<Rc<RefCell<PageState>>>>,
+    pub url: Cell<String>,
+    pub resize_handler: RefCell<Option<Box<dyn Fn(i32)>>>,
+}
+
+impl Default for WebViewImp {
+    fn default() -> Self {
+        Self {
+            texture: RefCell::new(None),
+            content_height: Cell::new(0),
+            page: RefCell::new(None),
+            url: Cell::new(String::new()),
+            resize_handler: RefCell::new(None),
+        }
+    }
+}
+
+mod imp {
+    use super::*;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for WebViewImp {
+        const NAME: &'static str = "LoomWebView";
+        type Type = super::WebView;
+        type ParentType = gtk4::Widget;
+    }
+
+    impl ObjectImpl for WebViewImp {}
+
+    impl WidgetImpl for WebViewImp {
+        fn measure(
+            &self,
+            orientation: gtk4::Orientation,
+            _for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            if orientation == gtk4::Orientation::Vertical {
+                let h = self.content_height.get().max(1);
+                (h, h, -1, -1)
+            } else {
+                (0, 0, -1, -1)
+            }
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            if let Some(h) = &*self.resize_handler.borrow() {
+                if width > 0 {
+                    h(width);
+                }
+            }
+            self.parent_size_allocate(width, height, baseline);
+        }
+
+        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
+            let obj = self.obj();
+            let w = gtk4::prelude::WidgetExt::width(&*obj);
+            let h = gtk4::prelude::WidgetExt::height(&*obj);
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            // White background for the whole widget (page background).
+            snapshot.append_color(
+                &gtk4::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0),
+                &gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32),
+            );
+            if let Some(tex) = &*self.texture.borrow() {
+                // Draw the page at its natural size (1:1 pixels): the texture
+                // is rendered at the current widget width, and the widget may
+                // be taller than the page (e.g. fullscreen) — stretching the
+                // texture to the widget rect would distort the text.
+                // Anything past the widget bounds is clipped by GTK.
+                let tw = tex.width() as f32;
+                let th = tex.height() as f32;
+                snapshot.append_texture(tex, &gtk4::graphene::Rect::new(0.0, 0.0, tw, th));
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// A widget that displays one loom-rendered page.
+    pub struct WebView(ObjectSubclass<WebViewImp>)
+        @extends gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+impl WebView {
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+
+    /// Store a freshly rendered page: upload premultiplied-BGRA pixels to a
+    /// gdk texture and size the widget to the content height.
+    pub fn show_pixels(&self, pixels: Vec<u8>, width: i32, height: i32) {
+        // cairo ARGB32 on little-endian is premultiplied BGRA
+        let bytes = glib::Bytes::from(&pixels);
+        let tex = gtk4::gdk::MemoryTexture::new(
+            width,
+            height,
+            gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &bytes,
+            width as usize * 4,
+        );
+        self.imp().texture.replace(Some(tex.upcast()));
+        self.imp().content_height.set(height);
+        self.set_size_request(-1, height);
+        self.queue_resize();
+        self.queue_draw();
+    }
+
+    /// Called (on the UI thread) whenever the allocated width changes.
+    pub fn set_resize_handler(&self, f: Box<dyn Fn(i32)>) {
+        *self.imp().resize_handler.borrow_mut() = Some(f);
+    }
+
+    pub fn set_page(&self, page: Rc<RefCell<PageState>>) {
+        self.imp().url.replace(page.borrow().url.clone());
+        self.imp().page.replace(Some(page));
+    }
+
+    pub fn page(&self) -> Option<Rc<RefCell<PageState>>> {
+        self.imp().page.borrow().clone()
+    }
+}
+
+impl Default for WebView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
