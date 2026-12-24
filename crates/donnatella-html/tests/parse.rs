@@ -362,3 +362,26 @@ fn upper_case_tags_lowercased() {
     // attribute names are lowercased; values keep their case
     assert_eq!(doc.get_attribute(div, "class"), Some("X"));
 }
+
+#[test]
+fn whitespace_inside_row_does_not_split_cells_into_rows() {
+    // newlines between <tr>/<td> tags are whitespace and must not close the row
+    let doc = parse("<body><table>\n<tr>\n<td>a</td>\n<td>b</td>\n</tr>\n</table></body>");
+    let trs = doc.get_elements_by_tag_name("tr");
+    assert_eq!(trs.len(), 1, "one row, got {}", trs.len());
+    let tds = doc.get_elements_by_tag_name("td");
+    assert_eq!(tds.len(), 2);
+    assert_eq!(doc.parent(tds[0]), Some(trs[0]));
+    assert_eq!(doc.parent(tds[1]), Some(trs[0]));
+}
+
+#[test]
+fn multiple_tables_in_body_stay_in_body() {
+    let doc = parse("<body><table><tr><td>a</td></tr></table><br><table><tr><td>b</td></tr></table></body>");
+    let tables = doc.get_elements_by_tag_name("table");
+    assert_eq!(tables.len(), 2);
+    let body = doc.body().unwrap();
+    assert_eq!(doc.parent(tables[0]), Some(body));
+    assert_eq!(doc.parent(tables[1]), Some(body), "second table must stay in body");
+    assert_eq!(doc.get_elements_by_tag_name("td").len(), 2);
+}

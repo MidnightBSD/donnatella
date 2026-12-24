@@ -64,6 +64,89 @@ pub enum BgRepeat {
     NoRepeat,
 }
 
+/// CSS `border-style` (per side).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderStyle {
+    None,
+    Hidden,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+    Ridge,
+    Outset,
+    Groove,
+    Inset,
+}
+
+impl BorderStyle {
+    pub fn parse(s: &str) -> BorderStyle {
+        match s.to_ascii_lowercase().as_str() {
+            "hidden" => BorderStyle::Hidden,
+            "solid" => BorderStyle::Solid,
+            "dashed" => BorderStyle::Dashed,
+            "dotted" => BorderStyle::Dotted,
+            "double" => BorderStyle::Double,
+            "ridge" => BorderStyle::Ridge,
+            "outset" => BorderStyle::Outset,
+            "groove" => BorderStyle::Groove,
+            "inset" => BorderStyle::Inset,
+            _ => BorderStyle::None,
+        }
+    }
+
+    /// Conflict-resolution rank (CSS 2.1 §17.6.2.1): after `hidden` and width,
+    /// higher rank wins. `Hidden` is handled separately (beats everything).
+    pub fn rank(self) -> u8 {
+        match self {
+            BorderStyle::None => 0,
+            BorderStyle::Inset => 1,
+            BorderStyle::Groove => 2,
+            BorderStyle::Outset => 3,
+            BorderStyle::Ridge => 4,
+            BorderStyle::Dotted => 5,
+            BorderStyle::Dashed => 6,
+            BorderStyle::Solid => 7,
+            BorderStyle::Double => 8,
+            BorderStyle::Hidden => 9,
+        }
+    }
+}
+
+/// `vertical-align` for table cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+}
+
+/// `table-layout`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableLayout {
+    Auto,
+    Fixed,
+}
+
+/// `caption-side`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptionSide {
+    Top,
+    Bottom,
+}
+
+/// HTML `rules` attribute on `<table>` (interior border lines in the
+/// separate-borders model).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableRules {
+    None,
+    Groups,
+    Rows,
+    Cols,
+    All,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineHeight {
     Normal,
@@ -95,13 +178,22 @@ pub struct ResolvedProps {
     pub max_width: Option<Length>,
     pub min_height: Option<Length>,
     pub max_height: Option<Length>,
-    pub border_color: Color,
+    /// per-side border colors: [top, right, bottom, left]
+    pub border_color: [Color; 4],
+    /// per-side border styles: [top, right, bottom, left]
+    pub border_style: [BorderStyle; 4],
     /// `background-image` url + repeat mode (painted over background-color)
     pub background_image: Option<(String, BgRepeat)>,
     /// `border-collapse: collapse` (table boxes)
     pub border_collapse: bool,
     /// `border-spacing`: [horizontal, vertical] (table boxes)
     pub border_spacing: [Length; 2],
+    /// `vertical-align` (table cells)
+    pub vertical_align: VAlign,
+    /// `table-layout` (table boxes)
+    pub table_layout: TableLayout,
+    /// `caption-side` (caption boxes)
+    pub caption_side: CaptionSide,
 }
 
 impl Default for ResolvedProps {
@@ -127,10 +219,14 @@ impl Default for ResolvedProps {
             max_width: None,
             min_height: None,
             max_height: None,
-            border_color: Color::BLACK,
+            border_color: [Color::BLACK; 4],
+            border_style: [BorderStyle::None; 4],
             background_image: None,
             border_collapse: false,
             border_spacing: [Length::Px(0.0); 2],
+            vertical_align: VAlign::Baseline,
+            table_layout: TableLayout::Auto,
+            caption_side: CaptionSide::Top,
         }
     }
 }
@@ -179,6 +275,16 @@ pub struct BoxNode {
     pub rowspan: usize,
     /// `<col>`/`<colgroup>` widths collected on a table box
     pub col_widths: Vec<Length>,
+    /// the element's computed style set a `border*` property (cells: the
+    /// HTML `rules` attribute must not override it)
+    pub css_border: bool,
+    /// the element's computed style set a `padding*` property (cells: the
+    /// HTML `cellpadding` attribute must not override it)
+    pub css_padding: bool,
+    /// `<table cellpadding>` value in px, collected on a table box
+    pub cell_padding: Option<f64>,
+    /// `<table rules>` mode, collected on a table box
+    pub table_rules: TableRules,
 }
 
 impl BoxNode {
@@ -199,6 +305,10 @@ impl BoxNode {
             colspan: 1,
             rowspan: 1,
             col_widths: Vec::new(),
+            css_border: false,
+            css_padding: false,
+            cell_padding: None,
+            table_rules: TableRules::None,
         }
     }
 }
@@ -392,18 +502,16 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             Some(s) => [s.clone(), s.clone(), s.clone(), s.clone()],
             None => ["none".to_string(), "none".to_string(), "none".to_string(), "none".to_string()],
         });
+    p.border_style = style4.map(|s| BorderStyle::parse(&s));
     for i in 0..4 {
-        if matches!(style4[i].as_str(), "none" | "hidden") {
+        if matches!(p.border_style[i], BorderStyle::None | BorderStyle::Hidden) {
             p.border_width[i] = Length::Px(0.0);
         }
     }
+    let bc_default = bc.unwrap_or(Color::BLACK);
     p.border_color = ident4_opt(style, "border-color")
-        .and_then(|cols| {
-            cols.iter()
-                .find_map(|c| parse_color(&Tokenizer::tokenize(c)))
-        })
-        .or(bc)
-        .unwrap_or(Color::BLACK);
+        .map(|cols| cols.map(|c| parse_color(&Tokenizer::tokenize(&c)).unwrap_or(bc_default)))
+        .unwrap_or([bc_default; 4]);
     p.background = get("background-color")
         .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
         .or_else(|| {
@@ -483,6 +591,22 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.max_width = offset_len("max-width");
     p.min_height = offset_len("min-height");
     p.max_height = offset_len("max-height");
+    p.vertical_align = match get("vertical-align").unwrap_or("baseline") {
+        "top" => VAlign::Top,
+        "middle" => VAlign::Middle,
+        "bottom" => VAlign::Bottom,
+        _ => VAlign::Baseline,
+    };
+    p.table_layout = if get("table-layout") == Some("fixed") {
+        TableLayout::Fixed
+    } else {
+        TableLayout::Auto
+    };
+    p.caption_side = if get("caption-side") == Some("bottom") {
+        CaptionSide::Bottom
+    } else {
+        CaptionSide::Top
+    };
     p
 }
 
@@ -658,8 +782,40 @@ fn build_children_with(
                 let is_img = kind == BoxKind::Replaced && name == "img";
                 let is_cell = kind == BoxKind::TableCell;
                 let is_table = kind == BoxKind::Table;
+                let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
                 if is_cell {
+                    let border_keys = [
+                        "border",
+                        "border-width",
+                        "border-style",
+                        "border-color",
+                        "border-top",
+                        "border-right",
+                        "border-bottom",
+                        "border-left",
+                        "border-top-width",
+                        "border-right-width",
+                        "border-bottom-width",
+                        "border-left-width",
+                        "border-top-style",
+                        "border-right-style",
+                        "border-bottom-style",
+                        "border-left-style",
+                        "border-top-color",
+                        "border-right-color",
+                        "border-bottom-color",
+                        "border-left-color",
+                    ];
+                    b.css_border = border_keys.iter().any(|k| style.get(k).is_some());
+                    let pad_keys = ["padding", "padding-top", "padding-right", "padding-bottom", "padding-left"];
+                    b.css_padding = pad_keys.iter().any(|k| style.get(k).is_some());
+                    if (name == "td" || name == "th") && !b.css_padding {
+                        // UA-sheet default cell padding, applied here instead of
+                        // in the stylesheet so the cellpadding attr can tell
+                        // "author set padding" apart from the default
+                        b.props.padding = [Length::Px(1.0); 4];
+                    }
                     if let Some(cs) = doc.get_attribute(child, "colspan") {
                         if let Ok(n) = cs.trim().parse::<usize>() {
                             b.colspan = n.max(1);
@@ -668,6 +824,49 @@ fn build_children_with(
                     if let Some(rs) = doc.get_attribute(child, "rowspan") {
                         if let Ok(n) = rs.trim().parse::<usize>() {
                             b.rowspan = n.max(1);
+                        }
+                    }
+                    // HTML4 presentational attributes on cells (CSS wins);
+                    // td/th default to valign=middle (applied here, not in
+                    // the UA sheet, so the valign attr can tell author CSS
+                    // apart from the default)
+                    if style.get("vertical-align").is_none() {
+                        if let Some(v) = doc.get_attribute(child, "valign") {
+                            b.props.vertical_align = match v.to_ascii_lowercase().as_str() {
+                                "top" => VAlign::Top,
+                                "middle" => VAlign::Middle,
+                                "bottom" => VAlign::Bottom,
+                                _ => VAlign::Baseline,
+                            };
+                        } else if name == "td" || name == "th" {
+                            b.props.vertical_align = VAlign::Middle;
+                        }
+                    }
+                    if style.get("text-align").is_none() {
+                        if let Some(a) = doc.get_attribute(child, "align") {
+                            b.props.text_align = match a.to_ascii_lowercase().as_str() {
+                                "center" => TextAlign::Center,
+                                "right" => TextAlign::Right,
+                                "justify" => TextAlign::Justify,
+                                _ => TextAlign::Left,
+                            };
+                        }
+                    }
+                    if style.get("width").is_none() {
+                        if let Some(w) = doc.get_attribute(child, "width").and_then(|a| parse_html_length(&a)) {
+                            b.props.width = Some(w);
+                        }
+                    }
+                    if style.get("height").is_none() {
+                        if let Some(h) = doc.get_attribute(child, "height").and_then(|a| parse_html_length(&a)) {
+                            b.props.height = Some(h);
+                        }
+                    }
+                    if style.get("background-color").is_none() && style.get("background").is_none() {
+                        if let Some(bg) = doc.get_attribute(child, "bgcolor") {
+                            if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
+                                b.props.background = Some(c);
+                            }
                         }
                     }
                 }
@@ -698,17 +897,80 @@ fn build_children_with(
                         }
                     }
                 }
+                if is_row && style.get("text-align").is_none() {
+                    // row align, applied before children are built so cells
+                    // and their text runs inherit it
+                    if let Some(a) = doc.get_attribute(child, "align") {
+                        b.props.text_align = match a.to_ascii_lowercase().as_str() {
+                            "center" => TextAlign::Center,
+                            "right" => TextAlign::Right,
+                            "justify" => TextAlign::Justify,
+                            _ => TextAlign::Left,
+                        };
+                    }
+                }
                 if has_children {
                     b.children = build_children_with(
                         doc,
                         child,
                         styles,
                         pseudo,
-                        &props.font,
-                        props.color,
-                        props.text_align,
+                        &b.props.font,
+                        b.props.color,
+                        b.props.text_align,
                         natural,
                     );
+                }
+                if is_row {
+                    // HTML4 presentational attributes on rows (CSS wins);
+                    // `valign` is inherited by cells that don't set their own
+                    if style.get("text-align").is_none() && b.props.text_align != TextAlign::Left {
+                        for c in &mut b.children {
+                            if c.kind == BoxKind::TableCell {
+                                let own = match c.element {
+                                    Some(e) => {
+                                        doc.get_attribute(e, "align").is_some()
+                                            || styles.get(&e).map(|s| s.get("text-align").is_some()).unwrap_or(false)
+                                    }
+                                    None => false,
+                                };
+                                if !own {
+                                    c.props.text_align = b.props.text_align;
+                                }
+                            }
+                        }
+                    }
+                    if style.get("background-color").is_none() && style.get("background").is_none() {
+                        if let Some(bg) = doc.get_attribute(child, "bgcolor") {
+                            if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
+                                b.props.background = Some(c);
+                            }
+                        }
+                    }
+                    if style.get("vertical-align").is_none() {
+                        if let Some(v) = doc.get_attribute(child, "valign") {
+                            let va = match v.to_ascii_lowercase().as_str() {
+                                "top" => VAlign::Top,
+                                "middle" => VAlign::Middle,
+                                "bottom" => VAlign::Bottom,
+                                _ => VAlign::Baseline,
+                            };
+                            for c in &mut b.children {
+                                if c.kind == BoxKind::TableCell {
+                                    let own = match c.element {
+                                        Some(e) => {
+                                            doc.get_attribute(e, "valign").is_some()
+                                                || styles.get(&e).map(|s| s.get("vertical-align").is_some()).unwrap_or(false)
+                                        }
+                                        None => false,
+                                    };
+                                    if !own {
+                                        c.props.vertical_align = va;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if is_table {
                     b.col_widths = collect_col_widths(doc, child, styles);
@@ -720,15 +982,81 @@ fn build_children_with(
                             }
                         }
                     }
+                    let border_attr = doc
+                        .get_attribute(child, "border")
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .unwrap_or(0.0);
                     if style.get("border").is_none() && style.get("border-width").is_none() {
-                        if let Some(bd) = doc.get_attribute(child, "border") {
-                            if let Ok(n) = bd.trim().parse::<f64>() {
-                                if n > 0.0 {
-                                    b.props.border_width = [Length::Px(n); 4];
-                                }
+                        // `frame` picks which outer edges get the border
+                        // (default: all of them when border > 0)
+                        let mut sides = [border_attr > 0.0; 4]; // [t, r, b, l]
+                        if let Some(fr) = doc.get_attribute(child, "frame") {
+                            let f = fr.to_ascii_lowercase();
+                            sides = match f.as_str() {
+                                "void" => [false; 4],
+                                "above" => [true, false, false, false],
+                                "below" => [false, false, true, false],
+                                "lhs" => [false, false, false, true],
+                                "rhs" => [false, true, false, false],
+                                "hsides" => [true, false, true, false],
+                                "vsides" => [false, true, false, true],
+                                _ => [true; 4], // box / border
+                            };
+                        }
+                        let w = if border_attr > 0.0 { border_attr } else { 1.0 };
+                        for i in 0..4 {
+                            if sides[i] {
+                                b.props.border_width[i] = Length::Px(w);
+                                b.props.border_style[i] = BorderStyle::Solid;
                             }
                         }
                     }
+                    if style.get("width").is_none() {
+                        if let Some(w) = doc.get_attribute(child, "width").and_then(|a| parse_html_length(&a)) {
+                            b.props.width = Some(w);
+                        }
+                    }
+                    if style.get("float").is_none() && b.props.float == FloatSide::None {
+                        match doc.get_attribute(child, "align").map(|a| a.to_ascii_lowercase()) {
+                            Some(a) if a == "left" => b.props.float = FloatSide::Left,
+                            Some(a) if a == "right" => b.props.float = FloatSide::Right,
+                            Some(a) if a == "center" => {
+                                b.props.margin = [b.props.margin[0], Length::Auto, b.props.margin[2], Length::Auto];
+                            }
+                            _ => {}
+                        }
+                    }
+                    if style.get("background-color").is_none() && style.get("background").is_none() {
+                        if let Some(bg) = doc.get_attribute(child, "bgcolor") {
+                            if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
+                                b.props.background = Some(c);
+                            }
+                        }
+                    }
+                    if let Some(cp) = doc.get_attribute(child, "cellpadding") {
+                        if let Ok(px) = cp.trim().trim_end_matches("px").parse::<f64>() {
+                            if px >= 0.0 {
+                                b.cell_padding = Some(px);
+                            }
+                        }
+                    }
+                    // rules: absent + border>0 implies rules=all (HTML 4)
+                    b.table_rules = match doc.get_attribute(child, "rules").map(|r| r.to_ascii_lowercase()) {
+                        Some(r) => match r.as_str() {
+                            "groups" => TableRules::Groups,
+                            "rows" => TableRules::Rows,
+                            "cols" => TableRules::Cols,
+                            "all" => TableRules::All,
+                            _ => TableRules::None,
+                        },
+                        None => {
+                            if border_attr > 0.0 {
+                                TableRules::All
+                            } else {
+                                TableRules::None
+                            }
+                        }
+                    };
                 }
                 // generated content: :before prepends, :after appends
                 if let Some(pcs) = pseudo.get(&(child, PseudoElement::Before)) {
@@ -761,7 +1089,10 @@ fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, align: TextAlign
             let mut out: Vec<BoxNode> = Vec::new();
             let mut run: Vec<BoxNode> = Vec::new();
             for b in boxes {
-                if b.kind == BoxKind::TableRow || b.props.display == Display::TableRowGroup {
+                if b.kind == BoxKind::TableRow
+                    || b.props.display == Display::TableRowGroup
+                    || b.props.display == Display::TableCaption
+                {
                     if !run.is_empty() {
                         out.push(make_anonymous_row(std::mem::take(&mut run), align));
                     }

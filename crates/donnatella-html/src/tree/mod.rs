@@ -381,6 +381,10 @@ impl TreeBuilder {
                     };
                     return;
                 }
+                "body" if html => {
+                    self.mode = InsertionMode::InBody;
+                    return;
+                }
                 "html" => {
                     self.mode = if self.head.is_some() {
                         InsertionMode::AfterHead

@@ -16,8 +16,8 @@ pub mod box_tree;
 pub mod layout;
 
 pub use box_tree::{
-    build_box_tree, BoxKind, BoxNode, BoxTree, BgRepeat, ClearSide, Display, FloatSide, LineHeight, Position,
-    ResolvedProps, TextAlign,
+    build_box_tree, BorderStyle, BoxKind, BoxNode, BoxTree, BgRepeat, CaptionSide, ClearSide, Display, FloatSide,
+    LineHeight, Position, ResolvedProps, TableLayout, TableRules, TextAlign, VAlign,
 };
 pub use layout::{layout_inline_run, FloatRect, FontMetrics, Layout};
 
@@ -32,10 +32,10 @@ html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, 
 form, fieldset, section, article, header, footer, nav, aside, main, figure,
 figcaption, address { display: block }
 table { display: table }
-caption { display: table-caption }
+caption { display: table-caption; text-align: center }
 thead, tbody, tfoot { display: table-row-group }
 tr { display: table-row }
-td, th { display: table-cell; padding: 1px }
+td, th { display: table-cell }
 th { font-weight: bold; text-align: center }
 col, colgroup { display: none }
 head, title, script, style, meta, link, base, template, noscript { display: none }

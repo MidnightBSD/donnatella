@@ -246,6 +246,8 @@ impl TreeBuilder {
 
     pub fn in_table_body(&mut self, tok: Token) {
         match &tok {
+            // whitespace between rows is not foster-parented out of the table
+            Token::Character(s) if s.chars().all(is_ws_char) => {}
             Token::StartTag {
                 name, attributes, ..
             } if name == "tr" => {
@@ -273,8 +275,9 @@ impl TreeBuilder {
             }
             Token::StartTag { name, .. } if name == "table" => {
                 if self.in_scope(&["tbody", "tfoot", "thead"]) {
+                    // pop the row group only; the reprocessed token lands in
+                    // "in table" with the table still on the stack
                     self.clear_stack_to_table_context();
-                    self.stack.pop();
                     self.mode = InsertionMode::InTable;
                     self.process(tok.clone());
                 }
@@ -282,7 +285,6 @@ impl TreeBuilder {
             Token::EndTag { name } if name == "table" => {
                 if self.in_scope(&["tbody", "tfoot", "thead"]) {
                     self.clear_stack_to_table_context();
-                    self.stack.pop();
                     self.mode = InsertionMode::InTable;
                     self.process(tok.clone());
                 }
@@ -300,6 +302,9 @@ impl TreeBuilder {
 
     pub fn in_row(&mut self, tok: Token) {
         match &tok {
+            // whitespace between cells stays in the row (must not drop the
+            // mode back to "in table", which would imply a new tbody per cell)
+            Token::Character(s) if s.chars().all(is_ws_char) => {}
             Token::StartTag {
                 name, attributes, ..
             } if name == "th" || name == "td" => {

@@ -20,7 +20,7 @@
 
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{Color, FontSpec};
-use donnatella_layout::{BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps};
+use donnatella_layout::{BorderStyle, BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps};
 use pango::prelude::*;
 use pango::{FontDescription, SCALE};
 use std::collections::HashMap;
@@ -132,12 +132,19 @@ fn set_color(cr: &Context, c: Color) {
 
 fn border_px(props: &ResolvedProps) -> [f64; 4] {
     let em = props.font.size_px;
-    [
+    let mut w = [
         props.border_width[0].to_px(em, 16.0, None),
         props.border_width[1].to_px(em, 16.0, None),
         props.border_width[2].to_px(em, 16.0, None),
         props.border_width[3].to_px(em, 16.0, None),
-    ]
+    ];
+    // `none`/`hidden` styles paint nothing regardless of width
+    for i in 0..4 {
+        if matches!(props.border_style[i], BorderStyle::None | BorderStyle::Hidden) {
+            w[i] = 0.0;
+        }
+    }
+    w
 }
 
 #[allow(dead_code)]
@@ -245,10 +252,11 @@ fn paint_box(
             }
         }
     }
-    // border: one rectangle per side, in border-color
+    // border: one rectangle per side, each in its own border-<side>-color,
+    // honoring border-style (dashed/dotted via dash patterns, double as two
+    // lines; ridge/outset/groove/inset paint as solid — no 3D shading yet)
     let border = border_px(&b.props);
     if border.iter().any(|&w| w > 0.0) {
-        set_color(cr, b.props.border_color);
         // [top, right, bottom, left]
         let rects = [
             (b.x, b.y, b.width, border[0]),
@@ -256,11 +264,44 @@ fn paint_box(
             (b.x, b.y + b.height - border[2], b.width, border[2]),
             (b.x, b.y, border[3], b.height),
         ];
-        for (x, y, w, h) in rects {
-            if w > 0.0 && h > 0.0 {
+        for i in 0..4 {
+            let (x, y, w, h) = rects[i];
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            set_color(cr, b.props.border_color[i]);
+            let style = b.props.border_style[i];
+            match style {
+                BorderStyle::Dashed => {
+                    let d = w.max(h);
+                    cr.set_dash(&[d * 3.0, d * 2.0], 0.0);
+                }
+                BorderStyle::Dotted => {
+                    let d = w.max(h).max(1.0);
+                    cr.set_dash(&[d, d], 0.0);
+                }
+                _ => {}
+            }
+            if style == BorderStyle::Double && (w >= 3.0 || h >= 3.0) {
+                // two lines: outer and inner third of the border band
+                if i == 0 || i == 2 {
+                    let t = h / 3.0;
+                    cr.rectangle(x, y, w, t);
+                    cr.fill().unwrap();
+                    cr.rectangle(x, y + h - t, w, t);
+                    cr.fill().unwrap();
+                } else {
+                    let t = w / 3.0;
+                    cr.rectangle(x, y, t, h);
+                    cr.fill().unwrap();
+                    cr.rectangle(x + w - t, y, t, h);
+                    cr.fill().unwrap();
+                }
+            } else {
                 cr.rectangle(x, y, w, h);
                 cr.fill().unwrap();
             }
+            cr.set_dash(&[], 0.0);
         }
     }
     if b.kind == BoxKind::Replaced {

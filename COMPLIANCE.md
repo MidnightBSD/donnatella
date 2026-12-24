@@ -197,6 +197,32 @@ applied; no margin collapsing / table layout / z-index (unchanged).
   distributed among unspecified columns by preferred/min content width, or
   evenly when all are specified.
 
-Still not supported: `border-collapse` style/color conflict resolution beyond
-widest-wins (each cell keeps its own color), `vertical-align` in cells,
-`caption-side`, `table-layout: fixed`, `rules`/`cellpadding` attributes.
+## Update: all previously-listed table gaps are now implemented
+
+- **`table-layout: fixed`** (CSS 2.1 §17.5.2.1): column widths come from
+  `<col>` widths and the first row's cells' `width` (plus `width` attributes);
+  remaining width splits evenly. Cell content never influences widths.
+  `width: auto` + fixed fills the containing block.
+- **`vertical-align` in cells**: top/middle/bottom shift cell content within
+  the (possibly rowspan-spanned) cell height; cells stretch to row height.
+  `td`/`th` default to `middle`; `baseline` is approximated as `top`.
+  HTML `valign` on `td`/`tr` works (row value inherited by cells).
+- **`caption-side: top|bottom`**: captions are laid out at the table width
+  above/below the grid; `caption` defaults to `text-align: center`.
+- **`cellpadding` / `rules` / `border` / `frame` / `width` / `align` /
+  `bgcolor` attributes** work without any CSS (HTML4 presentational hints;
+  author CSS always wins). `border>0` implies `rules=all`; `frame` picks which
+  outer edges get the border. `cellspacing` as before.
+- **`border-collapse` conflict resolution** (CSS 2.1 §17.6.2.1): per grid
+  line, `hidden` beats all, then wider beats narrower, then style rank
+  (double > solid > dashed > dotted > ridge > outset > groove > inset), then
+  source priority (cell > row > table; row groups are flattened, so they lose
+  to rows). The winner's color paints both halves of internal lines; outer
+  lines go to the table box. Per-side `border-style`/`border-color` are parsed
+  and painted (dashed/dotted as dash patterns, double as two lines;
+  ridge/outset/groove/inset paint as solid — no 3D shading).
+
+Still approximate: `vertical-align: baseline` in cells (treated as top),
+`rules=groups` only draws lines between row groups, `table-layout: fixed`
+ignores colspan>1 cells in the first row, and cell `width` attributes only
+fix columns under `table-layout: fixed`.
