@@ -160,3 +160,22 @@ height inflates), hover states, and exact font metrics.
 Known deviations updated: percentage heights now use the viewport height
 when the front end supplies one; hover/`@media` hover states still not
 applied; no margin collapsing / table layout / z-index (unchanged).
+
+## Update: table layout (display: table*) + @import base-URL fix
+
+- **@import fix**: `@import url(...)` now resolves against the URL of the
+  stylesheet that contains it (each `<link>`/`<style>` is expanded with its
+  own base). Previously `@import url("menu.css")` inside `/css/essence.css`
+  resolved to `/menu.css` (404), so `home.css` never loaded and
+  `#welcome h2` rendered in the body font instead of Macondo 16px.
+  Regression test included.
+- **Tables**: `display: table / table-row / table-row-group / table-cell /
+  table-caption` (UA sheet maps `table/tr/td/th/...`), automatic table
+  layout (CSS 2.1 §17.5 simplified): per-column preferred/minimum widths
+  from cell content, extra space distributed proportionally, fixed
+  `width` on the table honored, `colspan` spans columns, row height = max
+  cell height, anonymous row/cell generation for stray children, `clear`
+  works on table boxes (bootstrap clearfix `:after { display: table }`).
+  Cell padding/borders paint as box borders. Limitations: no
+  `border-collapse: collapse` merging, `border-spacing` ignored (0),
+  no `rowspan`, no column `<col>` widths.

@@ -7,7 +7,7 @@
 //! static/relative/absolute/fixed. No margin collapsing or table layout
 //! yet (documented deviations).
 
-use crate::box_tree::{BoxKind, BoxNode, BoxTree, ClearSide, FloatSide, LineHeight, Position, ResolvedProps, TextAlign};
+use crate::box_tree::{BoxKind, BoxNode, BoxTree, ClearSide, Display, FloatSide, LineHeight, Position, ResolvedProps, TextAlign};
 use donnatella_css::{FontSpec, Length};
 use donnatella_dom::NodeId;
 use std::cell::Cell;
@@ -159,6 +159,9 @@ fn layout_block_f(
     cb: Cb,
 ) -> f64 {
     let props = b.props.clone();
+    if props.display == Display::Table {
+        return layout_table_f(b, x, y, containing_width, l, floats, cb);
+    }
     let margin = [
         l.resolve_len(&props.margin[0], &props, Some(containing_width)),
         l.resolve_len(&props.margin[1], &props, Some(containing_width)),
@@ -254,7 +257,10 @@ fn layout_block_f(
             // floated block box
             layout_float(&mut b.children[i], content_x, cursor_y, content_width, l, floats, cb);
             i += 1;
-        } else if b.children[i].kind == BoxKind::Block || b.children[i].kind == BoxKind::AnonymousBlock {
+        } else if matches!(
+            b.children[i].kind,
+            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell
+        ) {
             let h = layout_block_f(&mut b.children[i], content_x, cursor_y, content_width, l, floats, cb);
             if b.children[i].props.position == Position::Relative {
                 let (dx, dy) = relative_offset(&b.children[i].props, l, content_width);
@@ -319,6 +325,213 @@ fn layout_block_f(
         }
     }
     // height of the margin box relative to y; `clear` may have pushed b.y down
+    (b.y - y) + b.height + margin[2]
+}
+
+/// Minimum content width: the widest unbreakable word (plus padding/border).
+fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    let pad_border = |p: &ResolvedProps| -> f64 {
+        let em = p.font.size_px;
+        let s = |x: &Length| x.to_px(em, l.root_font_size, None);
+        s(&p.padding[1]) + s(&p.padding[3]) + s(&p.border_width[1]) + s(&p.border_width[3])
+    };
+    match b.kind {
+        BoxKind::TextRun => {
+            let longest = b
+                .text
+                .split_whitespace()
+                .map(|w| l.metrics.text_width(w, &b.props.font))
+                .fold(0.0, f64::max);
+            longest + pad_border(&b.props)
+        }
+        BoxKind::Replaced => {
+            let (w, _) = replaced_size(b, l);
+            w + pad_border(&b.props)
+        }
+        _ => {
+            let inner = b.children.iter().map(|c| min_content_width(c, l)).fold(0.0, f64::max);
+            inner + pad_border(&b.props)
+        }
+    }
+}
+
+/// Lay out a `display: table` box (CSS 2.1 §17.5 automatic table layout,
+/// simplified: border-spacing 0, no border-collapse merging, `colspan`
+/// supported for cell widths). Returns the margin-box height like
+/// [`layout_block_f`].
+fn layout_table_f(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+) -> f64 {
+    let props = b.props.clone();
+    let margin = [
+        l.resolve_len(&props.margin[0], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[1], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[2], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[3], &props, Some(containing_width)),
+    ];
+    let padding = [
+        l.resolve_len(&props.padding[0], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[1], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[2], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[3], &props, Some(containing_width)),
+    ];
+    let border = [
+        l.resolve_len(&props.border_width[0], &props, None),
+        l.resolve_len(&props.border_width[1], &props, None),
+        l.resolve_len(&props.border_width[2], &props, None),
+        l.resolve_len(&props.border_width[3], &props, None),
+    ];
+
+    let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
+    let specified = props
+        .width
+        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
+
+    // collect rows, flattening row groups; stray children become one-cell rows
+    let mut rows: Vec<BoxNode> = Vec::new();
+    for child in std::mem::take(&mut b.children) {
+        match child.props.display {
+            Display::TableRow => rows.push(child),
+            Display::TableRowGroup => {
+                for c in child.children {
+                    if c.props.display == Display::TableRow {
+                        rows.push(c);
+                    }
+                }
+            }
+            _ => {
+                let mut cell = BoxNode::new(
+                    BoxKind::TableCell,
+                    None,
+                    ResolvedProps {
+                        display: Display::TableCell,
+                        ..Default::default()
+                    },
+                );
+                cell.children = vec![child];
+                let mut row = BoxNode::new(
+                    BoxKind::TableRow,
+                    None,
+                    ResolvedProps {
+                        display: Display::TableRow,
+                        ..Default::default()
+                    },
+                );
+                row.children = vec![cell];
+                rows.push(row);
+            }
+        }
+    }
+
+    // column count and per-column preferred/minimum widths (from colspan==1 cells)
+    let ncols = rows
+        .iter()
+        .map(|r| r.children.iter().map(|c| c.colspan.max(1)).sum::<usize>())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut pref = vec![0.0f64; ncols];
+    let mut minw = vec![0.0f64; ncols];
+    for row in &rows {
+        let mut ci = 0;
+        for cell in &row.children {
+            let span = cell.colspan.max(1);
+            if span == 1 && ci < ncols {
+                pref[ci] = pref[ci].max(max_content_width(cell, l));
+                minw[ci] = minw[ci].max(min_content_width(cell, l));
+            }
+            ci += span;
+        }
+    }
+    let sum_pref: f64 = pref.iter().sum();
+    let sum_min: f64 = minw.iter().sum();
+    let content_w = match specified {
+        Some(w) => (w - padding[1] - padding[3] - border[1] - border[3]).max(0.0),
+        None => sum_pref.min(avail),
+    };
+    let mut cols = vec![0.0f64; ncols];
+    if sum_pref <= content_w {
+        let extra = content_w - sum_pref;
+        for c in 0..ncols {
+            cols[c] = pref[c] + if sum_pref > 0.0 { extra * pref[c] / sum_pref } else { extra / ncols as f64 };
+        }
+    } else if sum_min > 0.0 && sum_min <= content_w {
+        let extra = content_w - sum_min;
+        let total_diff: f64 = pref.iter().zip(&minw).map(|(p, m)| (p - m).max(0.0)).sum();
+        for c in 0..ncols {
+            let d = (pref[c] - minw[c]).max(0.0);
+            cols[c] = minw[c] + if total_diff > 0.0 { extra * d / total_diff } else { extra / ncols as f64 };
+        }
+    } else if sum_min > 0.0 {
+        for c in 0..ncols {
+            cols[c] = minw[c] * content_w / sum_min;
+        }
+    } else {
+        for c in cols.iter_mut() {
+            *c = content_w / ncols as f64;
+        }
+    }
+
+    // lay out rows/cells
+    b.x = x + margin[3];
+    b.y = y + margin[0];
+    // `clear` (e.g. the bootstrap clearfix `:after { display: table; clear: both }`)
+    if props.clear != ClearSide::None {
+        let clear_y = floats
+            .iter()
+            .filter(|f| match (props.clear, f.side) {
+                (ClearSide::Left, FloatSide::Left) => true,
+                (ClearSide::Right, FloatSide::Right) => true,
+                (ClearSide::Both, _) => true,
+                _ => false,
+            })
+            .map(|f| f.y + f.h)
+            .fold(0.0, f64::max);
+        if clear_y > b.y {
+            b.y = clear_y;
+        }
+    }
+    let content_x = b.x + border[3] + padding[3];
+    let table_w = cols.iter().sum::<f64>() + padding[1] + padding[3] + border[1] + border[3];
+    b.width = table_w;
+    let mut cursor_y = b.y + border[0] + padding[0];
+    for row in &mut rows {
+        let row_y = cursor_y;
+        let mut ci = 0;
+        let mut row_h = 0.0f64;
+        for cell in &mut row.children {
+            let span = cell.colspan.max(1).min(ncols.saturating_sub(ci).max(1));
+            let cell_w: f64 = cols[ci..(ci + span).min(ncols)].iter().sum();
+            let cell_x = content_x + cols[..ci].iter().sum::<f64>();
+            // pass a containing width inflated by the cell's own margin/padding/
+            // border so the cell's border box lands exactly on the column width
+            let cp = cell.props.clone();
+            let cml = l.resolve_len(&cp.margin[3], &cp, Some(cell_w));
+            let cmr = l.resolve_len(&cp.margin[1], &cp, Some(cell_w));
+            let cpl = l.resolve_len(&cp.padding[3], &cp, Some(cell_w));
+            let cpr = l.resolve_len(&cp.padding[1], &cp, Some(cell_w));
+            let cbl = l.resolve_len(&cp.border_width[3], &cp, None);
+            let cbr = l.resolve_len(&cp.border_width[1], &cp, None);
+            let containing = cell_w + cml + cmr + cpl + cpr + cbl + cbr;
+            let h = layout_block_f(cell, cell_x, row_y, containing, l, floats, cb);
+            cell.width = cell_w;
+            row_h = row_h.max(h);
+            ci += span;
+        }
+        row.x = content_x;
+        row.y = row_y;
+        row.width = table_w - padding[1] - padding[3] - border[1] - border[3];
+        row.height = row_h;
+        cursor_y += row_h;
+    }
+    b.children = rows;
+    b.height = (cursor_y - b.y) + padding[2] + border[2];
     (b.y - y) + b.height + margin[2]
 }
 

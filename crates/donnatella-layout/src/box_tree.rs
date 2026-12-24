@@ -14,6 +14,11 @@ pub enum Display {
     Inline,
     InlineBlock,
     None,
+    Table,
+    TableRowGroup,
+    TableRow,
+    TableCell,
+    TableCaption,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +140,12 @@ pub enum BoxKind {
     TextRun,
     /// replaced content (img, input, …)
     Replaced,
+    /// `display: table`
+    Table,
+    /// `display: table-row` (real or anonymous)
+    TableRow,
+    /// `display: table-cell` (real or anonymous)
+    TableCell,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +167,8 @@ pub struct BoxNode {
     pub attr_size: Option<(f64, f64)>,
     /// alt text of an <img> (rendered when the image is unavailable)
     pub alt_text: Option<String>,
+    /// `colspan` of a table cell (1 = normal)
+    pub colspan: usize,
 }
 
 impl BoxNode {
@@ -173,6 +186,7 @@ impl BoxNode {
             natural_size: None,
             attr_size: None,
             alt_text: None,
+            colspan: 1,
         }
     }
 }
@@ -188,9 +202,14 @@ const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base
 
 fn display_of(style: &ComputedStyle) -> Display {
     match style.get("display").unwrap_or("inline") {
-        "none" => Display::None,
-        "block" | "list-item" | "table" | "flex" | "grid" => Display::Block,
+        "none" | "table-column" | "table-column-group" => Display::None,
+        "block" | "list-item" | "flex" | "grid" => Display::Block,
         "inline-block" => Display::InlineBlock,
+        "table" | "inline-table" => Display::Table,
+        "table-row" => Display::TableRow,
+        "table-row-group" | "table-header-group" | "table-footer-group" => Display::TableRowGroup,
+        "table-cell" => Display::TableCell,
+        "table-caption" => Display::TableCaption,
         _ => Display::Inline,
     }
 }
@@ -526,8 +545,11 @@ fn pseudo_box(pcs: &ComputedStyle, parent_font: &FontSpec, parent_color: Color) 
         return None;
     }
     let kind = match props.display {
-        Display::Block => BoxKind::Block,
+        Display::Block | Display::TableRowGroup | Display::TableCaption => BoxKind::Block,
         Display::InlineBlock => BoxKind::Replaced,
+        Display::Table => BoxKind::Table,
+        Display::TableRow => BoxKind::TableRow,
+        Display::TableCell => BoxKind::TableCell,
         _ => BoxKind::Inline,
     };
     let mut b = BoxNode::new(kind, None, props);
@@ -599,14 +621,28 @@ fn build_children_with(
                     BoxKind::Replaced
                 } else {
                     match props.display {
-                        Display::Block => BoxKind::Block,
+                        Display::Block | Display::TableRowGroup | Display::TableCaption => BoxKind::Block,
                         Display::InlineBlock => BoxKind::Replaced, // sized box in inline flow
+                        Display::Table => BoxKind::Table,
+                        Display::TableRow => BoxKind::TableRow,
+                        Display::TableCell => BoxKind::TableCell,
                         _ => BoxKind::Inline,
                     }
                 };
-                let has_children = matches!(kind, BoxKind::Block | BoxKind::Inline | BoxKind::Replaced);
+                let has_children = matches!(
+                    kind,
+                    BoxKind::Block | BoxKind::Inline | BoxKind::Replaced | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell
+                );
                 let is_img = kind == BoxKind::Replaced && name == "img";
+                let is_cell = kind == BoxKind::TableCell;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                if is_cell {
+                    if let Some(cs) = doc.get_attribute(child, "colspan") {
+                        if let Ok(n) = cs.trim().parse::<usize>() {
+                            b.colspan = n.max(1);
+                        }
+                    }
+                }
                 if is_img {
                     if let Some(&(nw, nh)) = natural.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
@@ -662,8 +698,85 @@ fn build_children_with(
             _ => {}
         }
     }
-    // group inline-level runs inside block containers into anonymous blocks
-    group_inline_runs(out, align)
+    // group inline-level runs inside block containers into anonymous blocks;
+    // inside table parts, generate anonymous rows/cells instead
+    let parent_display = styles.get(&node).map(display_of).unwrap_or(Display::Block);
+    fixup_children(out, parent_display, align)
+}
+
+/// Fix up children of a box according to the parent's display type: inline
+/// runs in normal containers become anonymous blocks; in tables, stray
+/// children become anonymous rows/cells (CSS 2.1 §17.2.1).
+fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, align: TextAlign) -> Vec<BoxNode> {
+    match parent_display {
+        Display::Table | Display::TableRowGroup => {
+            let mut out: Vec<BoxNode> = Vec::new();
+            let mut run: Vec<BoxNode> = Vec::new();
+            for b in boxes {
+                if b.kind == BoxKind::TableRow || b.props.display == Display::TableRowGroup {
+                    if !run.is_empty() {
+                        out.push(make_anonymous_row(std::mem::take(&mut run), align));
+                    }
+                    out.push(b);
+                } else {
+                    run.push(b);
+                }
+            }
+            if !run.is_empty() {
+                out.push(make_anonymous_row(run, align));
+            }
+            out
+        }
+        Display::TableRow => wrap_runs_into_cells(boxes, align),
+        _ => group_inline_runs(boxes, align),
+    }
+}
+
+fn wrap_runs_into_cells(boxes: Vec<BoxNode>, align: TextAlign) -> Vec<BoxNode> {
+    let mut out: Vec<BoxNode> = Vec::new();
+    let mut run: Vec<BoxNode> = Vec::new();
+    for b in boxes {
+        if b.kind == BoxKind::TableCell {
+            if !run.is_empty() {
+                out.push(make_anonymous_cell(std::mem::take(&mut run), align));
+            }
+            out.push(b);
+        } else {
+            run.push(b);
+        }
+    }
+    if !run.is_empty() {
+        out.push(make_anonymous_cell(run, align));
+    }
+    out
+}
+
+fn make_anonymous_row(children: Vec<BoxNode>, align: TextAlign) -> BoxNode {
+    let mut b = BoxNode::new(
+        BoxKind::TableRow,
+        None,
+        ResolvedProps {
+            display: Display::TableRow,
+            text_align: align,
+            ..Default::default()
+        },
+    );
+    b.children = wrap_runs_into_cells(children, align);
+    b
+}
+
+fn make_anonymous_cell(children: Vec<BoxNode>, align: TextAlign) -> BoxNode {
+    let mut b = BoxNode::new(
+        BoxKind::TableCell,
+        None,
+        ResolvedProps {
+            display: Display::TableCell,
+            text_align: align,
+            ..Default::default()
+        },
+    );
+    b.children = group_inline_runs(children, align);
+    b
 }
 
 fn group_inline_runs(boxes: Vec<BoxNode>, align: TextAlign) -> Vec<BoxNode> {

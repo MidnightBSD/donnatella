@@ -467,3 +467,100 @@ fn min_max_height_percent_uses_viewport_height() {
         body.height
     );
 }
+
+fn collect<'a>(b: &'a BoxNode, pred: &dyn Fn(&BoxNode) -> bool, out: &mut Vec<&'a BoxNode>) {
+    if pred(b) {
+        out.push(b);
+    }
+    for c in &b.children {
+        collect(c, pred, out);
+    }
+}
+
+#[test]
+fn table_cells_side_by_side_same_row() {
+    let doc = donnatella_html::parse("<body><table><tr><td>aa</td><td>bb</td></tr></table></body>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let mut cells = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
+    assert_eq!(cells.len(), 2, "two cells");
+    assert!(cells[1].x > cells[0].x, "cell 2 right of cell 1: {} vs {}", cells[0].x, cells[1].x);
+    assert!((cells[0].y - cells[1].y).abs() < 0.01, "same row y: {} vs {}", cells[0].y, cells[1].y);
+    // MockMetrics: 8px/char at 16px; "aa" = 16px + td padding 2 = 18 per column
+    assert!((cells[0].width - 18.0).abs() < 0.01, "col width 18, got {}", cells[0].width);
+}
+
+#[test]
+fn table_fixed_width_distributes_columns() {
+    let doc = donnatella_html::parse(
+        "<body><table style=\"width: 400px\"><tr><td>aa</td><td>bbbb</td></tr></table></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 600.0, &donnatella_layout::MockMetrics);
+    let mut table = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table, &mut table);
+    assert_eq!(table.len(), 1);
+    assert!((table[0].width - 400.0).abs() < 0.01, "table width 400, got {}", table[0].width);
+    let mut cells = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
+    let total: f64 = cells.iter().map(|c| c.width).sum();
+    assert!((total - 400.0).abs() < 0.01, "columns fill 400, got {}", total);
+    // wider content gets more width: "bbbb" col > "aa" col
+    assert!(cells[1].width > cells[0].width, "col2 {} > col1 {}", cells[1].width, cells[0].width);
+}
+
+#[test]
+fn table_rows_stack_vertically() {
+    let doc = donnatella_html::parse(
+        "<body><table><tr><td>r1</td></tr><tr><td>r2</td></tr></table></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let mut rows = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableRow, &mut rows);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].y > rows[0].y, "row 2 below row 1");
+    let mut table = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table, &mut table);
+    assert!(table[0].height >= rows[0].height + rows[1].height - 0.01, "table contains both rows");
+}
+
+#[test]
+fn table_colspan_spans_columns() {
+    let doc = donnatella_html::parse(
+        "<body><table><tr><td colspan=\"2\">wide</td></tr><tr><td>a</td><td>b</td></tr></table></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let mut cells = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
+    assert_eq!(cells.len(), 3);
+    // bottom row defines 2 cols of 10 each (8px char + 2px padding); top cell spans both
+    assert!((cells[0].width - (cells[1].width + cells[2].width)).abs() < 0.01,
+        "colspan cell spans both columns: {} vs {} + {}", cells[0].width, cells[1].width, cells[2].width);
+}
+
+#[test]
+fn table_display_on_divs_and_anonymous_wrapping() {
+    // CSS display:table/row/cell on divs; text directly in a row -> anonymous cell
+    let doc = donnatella_html::parse(
+        "<body><div style=\"display: table\"><div style=\"display: table-row\"><div style=\"display: table-cell\">x</div>stray</div></div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let mut cells = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
+    assert_eq!(cells.len(), 2, "real cell + anonymous cell for stray text, got {}", cells.len());
+    assert!(cells[1].x > cells[0].x);
+}
+
+#[test]
+fn table_tbody_rowgroup_and_cell_borders_paint_props() {
+    let doc = donnatella_html::parse(
+        "<body><table><tbody><tr><td style=\"border: 2px solid red; padding: 4px\">cell</td></tr></tbody></table></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let mut cells = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
+    assert_eq!(cells.len(), 1);
+    assert_eq!(cells[0].props.border_width[0], donnatella_css::Length::Px(2.0), "cell border 2px");
+    assert_eq!(cells[0].props.padding[0], donnatella_css::Length::Px(4.0), "cell padding 4px");
+    // cell width includes padding+border: "cell"=32 + 8 pad + 4 border = 44
+    assert!((cells[0].width - 44.0).abs() < 0.01, "cell width 44, got {}", cells[0].width);
+}

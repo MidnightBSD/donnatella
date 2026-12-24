@@ -29,8 +29,15 @@ use std::collections::BTreeMap;
 /// Minimal user-agent stylesheet (CSS 2.1 Appendix A, trimmed).
 pub const UA_STYLESHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre,
-form, fieldset, table, section, article, header, footer, nav, aside, main, figure,
+form, fieldset, section, article, header, footer, nav, aside, main, figure,
 figcaption, address { display: block }
+table { display: table; border-spacing: 0 }
+caption { display: table-caption }
+thead, tbody, tfoot { display: table-row-group }
+tr { display: table-row }
+td, th { display: table-cell; padding: 1px }
+th { font-weight: bold; text-align: center }
+col, colgroup { display: none }
 head, title, script, style, meta, link, base, template, noscript { display: none }
 li { display: list-item }
 a, span, b, i, em, strong, code, small, u, s { display: inline }
