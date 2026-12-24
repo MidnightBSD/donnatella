@@ -9,5 +9,6 @@ license.workspace = true
 donnatella-dom = { path = "../donnatella-dom" }
 donnatella-html = { path = "../donnatella-html" }
 donnatella-net = { path = "../donnatella-net" }
+donnatella-storage = { path = "../donnatella-storage" }
 boa_engine = "0.22"
 boa_gc = "0.22"

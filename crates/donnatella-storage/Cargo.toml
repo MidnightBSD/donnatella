@@ -1,0 +1,12 @@
+[package]
+name = "donnatella-storage"
+version = "0.1.0"
+description = "Cookie jar + Web Storage (localStorage/sessionStorage) backed by sqlite3"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite = "0.37"
+
+[lints]
+workspace = true

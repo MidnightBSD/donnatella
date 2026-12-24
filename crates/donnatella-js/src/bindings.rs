@@ -1272,6 +1272,12 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     }
     ctx.register_global_property(js_string!("history"), JsValue::from(history), Attribute::all())?;
 
+    // localStorage / sessionStorage (Web Storage API)
+    let local_storage = make_storage_object(&cap, false, ctx)?;
+    ctx.register_global_property(js_string!("localStorage"), JsValue::from(local_storage), Attribute::all())?;
+    let session_storage = make_storage_object(&cap, true, ctx)?;
+    ctx.register_global_property(js_string!("sessionStorage"), JsValue::from(session_storage), Attribute::all())?;
+
     // window event handlers delegate to document-level listeners
     ctx.register_global_callable(
         js_string!("addEventListener"),
@@ -1708,12 +1714,162 @@ fn doc_get_ready_state(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Cont
     Ok(JsValue::from(JsString::from("complete")))
 }
 
-fn doc_get_cookie(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(JsValue::from(JsString::default()))
+fn doc_get_cookie(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    let url = cap.host.doc.borrow().url.clone().unwrap_or_default();
+    let s = match &cap.host.store {
+        Some(s) => s.document_cookie_get(&url),
+        None => String::new(),
+    };
+    Ok(JsValue::from(JsString::from(s)))
 }
 
-fn doc_set_cookie(_t: &JsValue, _args: &[JsValue], _cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+fn doc_set_cookie(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let value = arg_string(args, 0, ctx)?;
+    if let Some(store) = &cap.host.store {
+        let url = cap.host.doc.borrow().url.clone().unwrap_or_default();
+        store.document_cookie_set(&url, &value);
+    }
     Ok(JsValue::undefined())
+}
+
+// ---- Web Storage (localStorage / sessionStorage) --------------------------
+
+type StorageCap = (Cap, bool); // (host capture, is_session)
+
+fn storage_origin(cap: &Cap) -> String {
+    let doc = cap.host.doc.borrow();
+    doc.url
+        .as_deref()
+        .map(donnatella_storage::origin_of)
+        .unwrap_or_else(|| "null".to_string())
+}
+
+fn storage_get(_t: &JsValue, args: &[JsValue], caps: &StorageCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let (cap, session) = caps;
+    let key = arg_string(args, 0, ctx)?;
+    let Some(store) = &cap.host.store else { return Ok(JsValue::null()) };
+    let origin = storage_origin(cap);
+    let v = if *session {
+        store.session_get(&origin, &key)
+    } else {
+        store.local_get(&origin, &key)
+    };
+    Ok(match v {
+        Some(v) => JsValue::from(JsString::from(v)),
+        None => JsValue::null(),
+    })
+}
+
+fn storage_set(_t: &JsValue, args: &[JsValue], caps: &StorageCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let (cap, session) = caps;
+    let key = arg_string(args, 0, ctx)?;
+    let value = arg_string(args, 1, ctx)?;
+    if let Some(store) = &cap.host.store {
+        let origin = storage_origin(cap);
+        if *session {
+            store.session_set(&origin, &key, &value);
+        } else {
+            store.local_set(&origin, &key, &value);
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn storage_remove(_t: &JsValue, args: &[JsValue], caps: &StorageCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let (cap, session) = caps;
+    let key = arg_string(args, 0, ctx)?;
+    if let Some(store) = &cap.host.store {
+        let origin = storage_origin(cap);
+        if *session {
+            store.session_remove(&origin, &key);
+        } else {
+            store.local_remove(&origin, &key);
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn storage_clear(_t: &JsValue, _a: &[JsValue], caps: &StorageCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    let (cap, session) = caps;
+    if let Some(store) = &cap.host.store {
+        let origin = storage_origin(cap);
+        if *session {
+            store.session_clear(&origin);
+        } else {
+            store.local_clear(&origin);
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn storage_key(_t: &JsValue, args: &[JsValue], caps: &StorageCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let (cap, session) = caps;
+    let idx = args
+        .get(0)
+        .and_then(|v| v.to_number(ctx).ok())
+        .unwrap_or(0.0) as i64;
+    let Some(store) = &cap.host.store else { return Ok(JsValue::null()) };
+    let origin = storage_origin(cap);
+    let k = if *session {
+        if idx < 0 {
+            None
+        } else {
+            store.session_key(&origin, idx as usize)
+        }
+    } else if idx < 0 {
+        None
+    } else {
+        store.local_key(&origin, idx as usize)
+    };
+    Ok(match k {
+        Some(k) => JsValue::from(JsString::from(k)),
+        None => JsValue::null(),
+    })
+}
+
+fn storage_length(_t: &JsValue, _a: &[JsValue], caps: &StorageCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    let (cap, session) = caps;
+    let Some(store) = &cap.host.store else { return Ok(JsValue::from(0)) };
+    let origin = storage_origin(cap);
+    let n = if *session {
+        store.session_len(&origin)
+    } else {
+        store.local_len(&origin)
+    };
+    Ok(JsValue::from(n as i64))
+}
+
+/// Build a Storage object (`localStorage` when `session == false`) with
+/// getItem/setItem/removeItem/clear/key methods and a `length` accessor.
+fn make_storage_object(cap: &Cap, session: bool, ctx: &mut Context) -> JsResult2<JsObject> {
+    let obj = JsObject::with_null_proto();
+    let caps: StorageCap = (cap.clone(), session);
+    for (name, f) in [
+        ("getItem", storage_get as fn(&JsValue, &[JsValue], &StorageCap, &mut Context) -> JsResult2<JsValue>),
+        ("setItem", storage_set),
+        ("removeItem", storage_remove),
+        ("clear", storage_clear),
+        ("key", storage_key),
+    ] {
+        obj.create_data_property_or_throw(
+            js_string!(name),
+            nf(NativeFunction::from_copy_closure_with_captures(f, caps.clone()), ctx),
+            ctx,
+        )?;
+    }
+    obj.define_property_or_throw(
+        js_string!("length"),
+        PropertyDescriptor::builder()
+            .get(nf(
+                NativeFunction::from_copy_closure_with_captures(storage_length, caps),
+                ctx,
+            ))
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+        ctx,
+    )?;
+    Ok(obj)
 }
 
 fn doc_get_domain(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {

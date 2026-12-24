@@ -192,3 +192,93 @@ fn expand_imports_depth(
     }
     out
 }
+
+/// A parsed `@font-face` rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontFaceRule {
+    /// family name (single family per @font-face block)
+    pub family: String,
+    /// `src` URLs in the order written (skip `local(...)`)
+    pub srcs: Vec<String>,
+    pub weight: u16,
+    pub italic: bool,
+}
+
+/// Collect all `@font-face` rules from a stylesheet (including ones nested
+/// in `@media` blocks).
+pub fn collect_font_faces(css: &str) -> Vec<FontFaceRule> {
+    let sheet = crate::parser::parse_stylesheet(css);
+    let mut out = Vec::new();
+    collect_font_faces_in(&sheet.rules, &mut out);
+    out
+}
+
+fn collect_font_faces_in(rules: &[Rule], out: &mut Vec<FontFaceRule>) {
+    for rule in rules {
+        if let Rule::At(a) = rule {
+            if a.name.eq_ignore_ascii_case("font-face") {
+                if let AtRuleBlock::Declarations(ds) = &a.block {
+                    out.push(font_face_from_decls(ds));
+                }
+            } else if let AtRuleBlock::Rules(rs) = &a.block {
+                collect_font_faces_in(rs, out);
+            }
+        }
+    }
+}
+
+fn font_face_from_decls(ds: &[Declaration]) -> FontFaceRule {
+    let mut family = String::new();
+    let mut srcs = Vec::new();
+    let mut weight = 400u16;
+    let mut italic = false;
+    for d in ds {
+        match d.name.to_ascii_lowercase().as_str() {
+            "font-family" => {
+                family = d
+                    .value
+                    .iter()
+                    .find_map(|t| match t {
+                        Token::Ident(s) | Token::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+            }
+            "src" => {
+                // src: url(a.woff2) format("woff2"), url(b.ttf), local("X")
+                for t in &d.value {
+                    if let Token::Url(u) = t {
+                        srcs.push(u.clone());
+                    }
+                }
+            }
+            "font-weight" => {
+                let w = d.value.iter().find_map(|t| match t {
+                    Token::Number(n) => Some(*n as u16),
+                    Token::Ident(s) => match s.to_ascii_lowercase().as_str() {
+                        "bold" | "bolder" => Some(700),
+                        "lighter" => Some(300),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                if let Some(w) = w {
+                    weight = w;
+                }
+            }
+            "font-style" => {
+                italic = d
+                    .value
+                    .iter()
+                    .any(|t| matches!(t, Token::Ident(s) if matches!(s.to_ascii_lowercase().as_str(), "italic" | "oblique")));
+            }
+            _ => {}
+        }
+    }
+    FontFaceRule {
+        family,
+        srcs,
+        weight,
+        italic,
+    }
+}

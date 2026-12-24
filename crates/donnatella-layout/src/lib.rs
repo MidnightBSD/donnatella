@@ -103,9 +103,34 @@ pub fn build_and_layout_with_images(
     metrics: &dyn FontMetrics,
     natural: &std::collections::HashMap<NodeId, (u32, u32)>,
 ) -> BoxTree {
+    build_and_layout_with_images_vh(doc, author_css, viewport_width, None, metrics, natural)
+}
+
+/// Like [`build_and_layout`], but `viewport_height` (when `Some`) is used
+/// to resolve percentage heights (`height: 100%` etc.).
+pub fn build_and_layout_vh(
+    doc: &Document,
+    author_css: &str,
+    viewport_width: f64,
+    viewport_height: Option<f64>,
+    metrics: &dyn FontMetrics,
+) -> BoxTree {
+    build_and_layout_with_images_vh(doc, author_css, viewport_width, viewport_height, metrics, &std::collections::HashMap::new())
+}
+
+/// Like [`build_and_layout_with_images`], but `viewport_height` (when
+/// `Some`) is used to resolve percentage heights.
+pub fn build_and_layout_with_images_vh(
+    doc: &Document,
+    author_css: &str,
+    viewport_width: f64,
+    viewport_height: Option<f64>,
+    metrics: &dyn FontMetrics,
+    natural: &std::collections::HashMap<NodeId, (u32, u32)>,
+) -> BoxTree {
     let (styles, pseudo) = style_document_full(doc, author_css, Some(viewport_width));
     let mut tree = box_tree::build_box_tree_full(doc, &styles, &pseudo, natural);
-    Layout::new(metrics).run(&mut tree, viewport_width);
+    Layout::new(metrics).run_with_viewport(&mut tree, viewport_width, viewport_height);
     tree
 }
 

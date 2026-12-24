@@ -26,6 +26,9 @@ pub struct Client {
     pub h2c_prior_knowledge: bool,
     /// Force a specific HTTP version (used by tests and for HTTP/0.9/1.0).
     pub forced_version: Option<Version>,
+    /// Cookie jar: `Set-Cookie` response headers are stored here and a
+    /// `Cookie` request header is attached to matching requests.
+    pub cookies: Option<Arc<donnatella_storage::Store>>,
 }
 
 impl Default for Client {
@@ -36,6 +39,7 @@ impl Default for Client {
             timeout: Some(Duration::from_secs(30)),
             h2c_prior_knowledge: false,
             forced_version: None,
+            cookies: None,
         }
     }
 }
@@ -76,6 +80,16 @@ pub fn fetch_with(client: &Client, url: &str) -> Result<FetchResponse> {
     let mut current = Url::parse(url)?;
     for _ in 0..=client.max_redirects {
         let resp = fetch_once(client, &current)?;
+        // persist any cookies from this hop (including redirect hops)
+        if matches!(current.scheme(), "http" | "https") {
+            if let Some(store) = &client.cookies {
+                for (k, v) in &resp.headers {
+                    if k.eq_ignore_ascii_case("set-cookie") {
+                        store.store_set_cookie(&current.to_string(), v);
+                    }
+                }
+            }
+        }
         if resp.is_redirect() {
             if let Some(loc) = resp.header("location") {
                 current = current.join(loc)?;
@@ -269,6 +283,10 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
     let target = url.request_target();
 
     let version = client.forced_version.unwrap_or(Version::Http11);
+    let cookie = client
+        .cookies
+        .as_ref()
+        .and_then(|store| store.cookie_header(&url.to_string()));
 
     if url.scheme() == "https" {
         let tls_stream = tls_connect(url, client, &[b"h2", b"http/1.1"])?;
@@ -280,6 +298,7 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
                 "GET",
                 &target,
                 &client.user_agent,
+                cookie.as_deref(),
                 url.clone(),
             ) {
                 Ok(resp) => return Ok(resp),
@@ -288,12 +307,12 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
                     // retry the request once over HTTP/1.1 on a fresh connection.
                     eprintln!("[donnatella-net] h2 fetch failed ({}), retrying over HTTP/1.1", e);
                     let fallback = tls_connect(url, client, &[b"http/1.1"])?;
-                    let resp = http1::send(fallback, &http1_req("GET", &target, version, client), &authority)?;
+                    let resp = http1::send(fallback, &http1_req("GET", &target, version, client, cookie.as_deref()), &authority)?;
                     return Ok(into_fetch(resp, url.clone(), "https"));
                 }
             }
         }
-        let resp = http1::send(tls_stream, &http1_req("GET", &target, version, client), &authority)?;
+        let resp = http1::send(tls_stream, &http1_req("GET", &target, version, client, cookie.as_deref()), &authority)?;
         return Ok(into_fetch(resp, url.clone(), "https"));
     }
 
@@ -307,14 +326,15 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
             "GET",
             &target,
             &client.user_agent,
+            cookie.as_deref(),
             url.clone(),
         );
     }
-    let resp = http1::send(stream, &http1_req("GET", &target, version, client), &authority)?;
+    let resp = http1::send(stream, &http1_req("GET", &target, version, client, cookie.as_deref()), &authority)?;
     Ok(into_fetch(resp, url.clone(), "http"))
 }
 
-fn http1_req(method: &str, target: &str, version: Version, client: &Client) -> http1::Request {
+fn http1_req(method: &str, target: &str, version: Version, client: &Client, cookie: Option<&str>) -> http1::Request {
     let mut req = http1::Request {
         method: method.into(),
         target: target.into(),
@@ -325,6 +345,9 @@ fn http1_req(method: &str, target: &str, version: Version, client: &Client) -> h
     if version != Version::Http09 {
         req.header("User-Agent", &client.user_agent);
         req.header("Accept", "*/*");
+        if let Some(c) = cookie {
+            req.header("Cookie", c);
+        }
     }
     req
 }

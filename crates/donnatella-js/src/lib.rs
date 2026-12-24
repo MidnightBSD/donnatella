@@ -39,7 +39,17 @@ impl JsEngine {
 
     /// Engine for `doc` with a loader used for `<script src=...>`.
     pub fn with_loader(doc: Document, loader: Option<Loader>) -> JsResult<JsEngine> {
-        let host = DomHost::with_loader(doc, loader);
+        Self::with_storage(doc, loader, None)
+    }
+
+    /// Engine for `doc` with a loader and a cookie/storage store backing
+    /// `document.cookie`, `localStorage` and `sessionStorage`.
+    pub fn with_storage(
+        doc: Document,
+        loader: Option<Loader>,
+        store: Option<std::sync::Arc<donnatella_storage::Store>>,
+    ) -> JsResult<JsEngine> {
+        let host = DomHost::with_storage(doc, loader, store);
         let mut ctx = Context::default();
         bindings::install(&host, &mut ctx)?;
         Ok(JsEngine { ctx, host })

@@ -8,6 +8,7 @@ members = [
     "crates/donnatella-layout",
     "crates/donnatella-render",
     "crates/donnatella-net",
+    "crates/donnatella-storage",
     "crates/donnatella-js",
     "apps/donnatella-dump",
     "apps/donnatella-browser",

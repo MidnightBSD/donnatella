@@ -17,13 +17,14 @@ pub fn fetch<S: NonBlock + Send + 'static>(
     method: &str,
     target: &str,
     user_agent: &str,
+    cookie: Option<&str>,
     url: Url,
 ) -> Result<FetchResponse> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::H2(e.to_string()))?;
-    rt.block_on(fetch_async(stream, authority, method, target, user_agent, url))
+    rt.block_on(fetch_async(stream, authority, method, target, user_agent, cookie, url))
 }
 
 async fn fetch_async<S: NonBlock + Send + 'static>(
@@ -32,6 +33,7 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
     method: &str,
     target: &str,
     user_agent: &str,
+    cookie: Option<&str>,
     url: Url,
 ) -> Result<FetchResponse> {
     let io = BlockingIo::new(stream);
@@ -47,16 +49,18 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
         .map_err(|e| Error::H2(e.to_string()))?;
 
     let uri = format!("{}://{}{}", url.scheme(), authority, target);
-    let request = http::Request::builder()
+    let mut builder = http::Request::builder()
         .method(method)
         .uri(&uri)
         // NOTE: no `host` header — in HTTP/2 the authority is the `:authority`
         // pseudo-header derived from the URI; an explicit `host` header makes
         // some servers (e.g. Google frontends) reset the stream.
         .header("user-agent", user_agent)
-        .header("accept", "*/*")
-        .body(())
-        .map_err(|e| Error::H2(e.to_string()))?;
+        .header("accept", "*/*");
+    if let Some(c) = cookie {
+        builder = builder.header("cookie", c);
+    }
+    let request = builder.body(()).map_err(|e| Error::H2(e.to_string()))?;
 
     let work = async {
         let (response, _send) = send_request
@@ -101,6 +105,6 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
 /// Fetch raw bytes of a resource over HTTP/2 (helper used by tests).
 pub fn get<S: NonBlock + Send + 'static>(stream: S, authority: &str, target: &str) -> Result<(u16, Vec<u8>)> {
     let url = Url::parse(&format!("http://{}{}", authority, target))?;
-    let resp = fetch(stream, authority, "GET", target, "donnatella-test", url)?;
+    let resp = fetch(stream, authority, "GET", target, "donnatella-test", None, url)?;
     Ok((resp.status, resp.body))
 }

@@ -1,0 +1,656 @@
+//! # donnatella-storage (phase 7)
+//!
+//! Persistent web storage for the donnatella engine, in one sqlite3
+//! database (default `~/.local/share/donnatella/donnatella.sqlite`):
+//!
+//! - **cookies** — RFC 6265-style jar: `Set-Cookie` parsing (Domain, Path,
+//!   Expires/Max-Age, Secure, HttpOnly, SameSite), domain/path/secure
+//!   matching, expiry, `Cookie:` request headers, and `document.cookie`.
+//! - **localStorage** — per-origin key/value, persisted in sqlite.
+//! - **sessionStorage** — per-origin key/value, in-memory only (per spec it
+//!   dies with the browsing session; here: with the process).
+//!
+//! The crate is self-contained (it parses URLs itself) so `donnatella-net`
+//! can depend on it without a dependency cycle.
+//!
+//! ```
+//! let store = donnatella_storage::Store::in_memory().unwrap();
+//! store.store_set_cookie("https://example.com/", "SID=abc; Path=/; HttpOnly");
+//! store.store_set_cookie("https://example.com/", "pref=dark; Path=/");
+//! let hdr = store.cookie_header("https://example.com/x").unwrap();
+//! assert!(hdr.contains("SID=abc") && hdr.contains("pref=dark"));
+//! store.local_set("https://example.com", "theme", "dark");
+//! assert_eq!(store.local_get("https://example.com", "theme"), Some("dark".to_string()));
+//! ```
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::Connection;
+
+// ---------------------------------------------------------------- URL bits
+
+/// Minimal URL split: (scheme, host, port, path). Enough for cookie/storage
+/// origin logic; full parsing lives in `donnatella-net`.
+fn split_url(url: &str) -> Option<(String, String, u16, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
+            (h.to_ascii_lowercase(), p.parse::<u16>().unwrap_or(default_port(&scheme)))
+        }
+        _ => (authority.to_ascii_lowercase(), default_port(&scheme)),
+    };
+    let host = host.strip_prefix("www.").map(|_| host.clone()).unwrap_or(host);
+    Some((scheme, host, port, path))
+}
+
+fn default_port(scheme: &str) -> u16 {
+    if scheme == "https" {
+        443
+    } else {
+        80
+    }
+}
+
+/// Web storage origin: `scheme://host` with `:port` only when non-default.
+pub fn origin_of(url: &str) -> String {
+    match split_url(url) {
+        Some((scheme, host, port, _)) => {
+            if port == default_port(&scheme) {
+                format!("{}://{}", scheme, host)
+            } else {
+                format!("{}://{}:{}", scheme, host, port)
+            }
+        }
+        None => "null".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- cookies
+
+#[derive(Clone, Debug, PartialEq)]
+struct Cookie {
+    name: String,
+    value: String,
+    /// cookie domain (lower-case, no leading dot)
+    domain: String,
+    path: String,
+    /// unix seconds; None = session cookie
+    expires: Option<i64>,
+    host_only: bool,
+    secure: bool,
+    http_only: bool,
+    created: i64,
+}
+
+/// Parse a `Set-Cookie` header value (also usable for `document.cookie=`).
+fn parse_set_cookie(header: &str) -> Option<Cookie> {
+    let mut parts = header.split(';');
+    let first = parts.next()?.trim();
+    let (name, value) = first.split_once('=')?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let value = value.trim().trim_matches('"').to_string();
+    let mut c = Cookie {
+        name,
+        value,
+        domain: String::new(),
+        path: String::new(),
+        expires: None,
+        host_only: true,
+        secure: false,
+        http_only: false,
+        created: now_secs(),
+    };
+    for attr in parts {
+        let attr = attr.trim();
+        let (k, v) = attr.split_once('=').unwrap_or((attr, ""));
+        match k.trim().to_ascii_lowercase().as_str() {
+            "domain" => {
+                let d = v.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !d.is_empty() {
+                    c.domain = d;
+                    c.host_only = false;
+                }
+            }
+            "path" => {
+                let p = v.trim();
+                if p.starts_with('/') {
+                    c.path = p.to_string();
+                }
+            }
+            "expires" => c.expires = parse_http_date(v.trim()),
+            "max-age" => {
+                if let Ok(secs) = v.trim().parse::<i64>() {
+                    c.expires = Some(if secs <= 0 { 0 } else { now_secs() + secs });
+                }
+            }
+            "secure" => c.secure = true,
+            "httponly" => c.http_only = true,
+            "samesite" => {}
+            _ => {}
+        }
+    }
+    Some(c)
+}
+
+/// Default cookie path for a request path (RFC 6265 §5.1.4).
+fn default_path(request_path: &str) -> String {
+    if !request_path.starts_with('/') {
+        return "/".to_string();
+    }
+    match request_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => request_path[..i].to_string(),
+    }
+}
+
+fn domain_match(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    // host must not be an IP for suffix matching
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    host.ends_with(&format!(".{}", domain))
+}
+
+fn path_match(request_path: &str, cookie_path: &str) -> bool {
+    if request_path == cookie_path {
+        return true;
+    }
+    if request_path.starts_with(cookie_path) {
+        if cookie_path.ends_with('/') {
+            return true;
+        }
+        let rest = &request_path[cookie_path.len()..];
+        return rest.starts_with('/');
+    }
+    false
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Parse the three HTTP date formats (IMF-fixdate, RFC 850, asctime).
+fn parse_http_date(s: &str) -> Option<i64> {
+    let toks: Vec<&str> = s
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == ':'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let months = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let mut day = 0i64;
+    let mut month = 0u32;
+    let mut year = 0i64;
+    let mut secs = 0i64;
+    for t in &toks {
+        let l = t.to_ascii_lowercase();
+        if let Some(m) = months.iter().position(|m| l.starts_with(m)) {
+            month = m as u32 + 1;
+            continue;
+        }
+        if let Some((h, rest)) = t.split_once(':') {
+            let hh: i64 = h.parse().ok()?;
+            let (mm, ss): (i64, i64) = match rest.split_once(':') {
+                Some((m, s2)) => (m.parse().ok()?, s2.parse().unwrap_or(0)),
+                None => (rest.parse().ok()?, 0),
+            };
+            secs = hh * 3600 + mm * 60 + ss;
+            continue;
+        }
+        if let Ok(n) = t.parse::<i64>() {
+            if n >= 1000 {
+                year = n;
+            } else if day == 0 && n >= 1 && n <= 31 {
+                day = n;
+            } else if year == 0 && n < 100 {
+                // two-digit year (RFC 850)
+                year = if n >= 70 { 1900 + n } else { 2000 + n };
+            }
+        }
+    }
+    if day == 0 || month == 0 || year == 0 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day as u32) * 86400 + secs)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+// ---------------------------------------------------------------- store
+
+/// One sqlite database holding cookies + localStorage; sessionStorage is
+/// kept in memory. All methods take `&self` (interior mutability).
+#[derive(Debug)]
+pub struct Store {
+    conn: Mutex<Connection>,
+    session: Mutex<HashMap<(String, String), String>>,
+}
+
+impl Store {
+    /// Open (creating if needed) the database at `path`.
+    pub fn open(path: &Path) -> rusqlite::Result<Store> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS cookies (
+               name TEXT NOT NULL, value TEXT NOT NULL,
+               domain TEXT NOT NULL, path TEXT NOT NULL,
+               expires INTEGER, host_only INTEGER NOT NULL,
+               secure INTEGER NOT NULL, http_only INTEGER NOT NULL,
+               created INTEGER NOT NULL,
+               PRIMARY KEY (name, domain, path)
+             );
+             CREATE TABLE IF NOT EXISTS local_storage (
+               origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+               PRIMARY KEY (origin, key)
+             );",
+        )?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+            session: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// In-memory database (tests).
+    pub fn in_memory() -> rusqlite::Result<Store> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cookies (
+               name TEXT NOT NULL, value TEXT NOT NULL,
+               domain TEXT NOT NULL, path TEXT NOT NULL,
+               expires INTEGER, host_only INTEGER NOT NULL,
+               secure INTEGER NOT NULL, http_only INTEGER NOT NULL,
+               created INTEGER NOT NULL,
+               PRIMARY KEY (name, domain, path)
+             );
+             CREATE TABLE IF NOT EXISTS local_storage (
+               origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+               PRIMARY KEY (origin, key)
+             );",
+        )?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+            session: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Default on-disk location: `$XDG_DATA_HOME/donnatella/donnatella.sqlite`
+    /// or `~/.local/share/donnatella/donnatella.sqlite`.
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        base.join("donnatella").join("donnatella.sqlite")
+    }
+
+    // ---- cookies ---------------------------------------------------------
+
+    /// Store a `Set-Cookie` header received from `url`.
+    pub fn store_set_cookie(&self, url: &str, header: &str) {
+        let Some((scheme, host, _, path)) = split_url(url) else { return };
+        let Some(mut c) = parse_set_cookie(header) else { return };
+        if c.domain.is_empty() {
+            c.domain = host.clone();
+            c.host_only = true;
+        } else if !domain_match(&host, &c.domain) {
+            return; // server tried to set a cookie for another domain
+        }
+        if c.path.is_empty() {
+            c.path = default_path(&path);
+        }
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO cookies
+             (name, value, domain, path, expires, host_only, secure, http_only, created)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                c.name, c.value, c.domain, c.path, c.expires,
+                c.host_only as i64, c.secure as i64, c.http_only as i64, c.created,
+            ],
+        );
+        drop(conn);
+        let _ = scheme;
+    }
+
+    fn load_cookies(&self, url: &str) -> Vec<Cookie> {
+        let Some((scheme, host, _, path)) = split_url(url) else { return Vec::new() };
+        let now = now_secs();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT name, value, domain, path, expires, host_only, secure, http_only, created
+             FROM cookies",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows: Vec<Cookie> = stmt
+            .query_map([], |r| {
+                Ok(Cookie {
+                    name: r.get(0)?,
+                    value: r.get(1)?,
+                    domain: r.get(2)?,
+                    path: r.get(3)?,
+                    expires: r.get(4)?,
+                    host_only: r.get::<_, i64>(5)? != 0,
+                    secure: r.get::<_, i64>(6)? != 0,
+                    http_only: r.get::<_, i64>(7)? != 0,
+                    created: r.get(8)?,
+                })
+            })
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+        let mut expired: Vec<(String, String, String)> = Vec::new();
+        let mut out = Vec::new();
+        for c in rows {
+            if let Some(e) = c.expires {
+                if e <= now {
+                    expired.push((c.name, c.domain, c.path));
+                    continue;
+                }
+            }
+            let domain_ok = if c.host_only { host == c.domain } else { domain_match(&host, &c.domain) };
+            if domain_ok && path_match(&path, &c.path) && (!c.secure || scheme == "https") {
+                out.push(c);
+            }
+        }
+        drop(conn);
+        if !expired.is_empty() {
+            let conn = self.conn.lock().unwrap();
+            for (n, d, p) in expired {
+                let _ = conn.execute(
+                    "DELETE FROM cookies WHERE name=?1 AND domain=?2 AND path=?3",
+                    rusqlite::params![n, d, p],
+                );
+            }
+        }
+        // longest path first, then oldest first (RFC 6265 §5.4)
+        out.sort_by(|a, b| {
+            b.path.len().cmp(&a.path.len()).then(a.created.cmp(&b.created))
+        });
+        out
+    }
+
+    /// `Cookie:` header value for a request to `url`, if any cookies apply.
+    pub fn cookie_header(&self, url: &str) -> Option<String> {
+        let cookies = self.load_cookies(url);
+        if cookies.is_empty() {
+            return None;
+        }
+        Some(
+            cookies
+                .iter()
+                .map(|c| format!("{}={}", c.name, c.value))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+
+    /// `document.cookie` getter: non-HttpOnly cookies for `url`.
+    pub fn document_cookie_get(&self, url: &str) -> String {
+        self.load_cookies(url)
+            .into_iter()
+            .filter(|c| !c.http_only)
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// `document.cookie = ...` setter.
+    pub fn document_cookie_set(&self, url: &str, value: &str) {
+        self.store_set_cookie(url, value);
+    }
+
+    // ---- localStorage (persistent) ----------------------------------------
+
+    pub fn local_get(&self, origin: &str, key: &str) -> Option<String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM local_storage WHERE origin=?1 AND key=?2",
+                rusqlite::params![origin, key],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    pub fn local_set(&self, origin: &str, key: &str, value: &str) {
+        let _ = self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO local_storage (origin, key, value) VALUES (?1, ?2, ?3)",
+            rusqlite::params![origin, key, value],
+        );
+    }
+
+    pub fn local_remove(&self, origin: &str, key: &str) {
+        let _ = self.conn.lock().unwrap().execute(
+            "DELETE FROM local_storage WHERE origin=?1 AND key=?2",
+            rusqlite::params![origin, key],
+        );
+    }
+
+    pub fn local_clear(&self, origin: &str) {
+        let _ = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM local_storage WHERE origin=?1", rusqlite::params![origin]);
+    }
+
+    pub fn local_len(&self, origin: &str) -> usize {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM local_storage WHERE origin=?1",
+                rusqlite::params![origin],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .unwrap_or(0) as usize
+    }
+
+    /// Index-th key for `origin` (sorted).
+    pub fn local_key(&self, origin: &str, index: usize) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT key FROM local_storage WHERE origin=?1 ORDER BY key")
+            .ok()?;
+        let keys: Vec<String> = stmt
+            .query_map(rusqlite::params![origin], |r| r.get(0))
+            .ok()?
+            .filter_map(|r| r.ok())
+            .collect();
+        keys.into_iter().nth(index)
+    }
+
+    // ---- sessionStorage (in-memory) ---------------------------------------
+
+    pub fn session_get(&self, origin: &str, key: &str) -> Option<String> {
+        self.session.lock().unwrap().get(&(origin.to_string(), key.to_string())).cloned()
+    }
+
+    pub fn session_set(&self, origin: &str, key: &str, value: &str) {
+        self.session
+            .lock()
+            .unwrap()
+            .insert((origin.to_string(), key.to_string()), value.to_string());
+    }
+
+    pub fn session_remove(&self, origin: &str, key: &str) {
+        self.session.lock().unwrap().remove(&(origin.to_string(), key.to_string()));
+    }
+
+    pub fn session_clear(&self, origin: &str) {
+        self.session.lock().unwrap().retain(|(o, _), _| o != origin);
+    }
+
+    pub fn session_len(&self, origin: &str) -> usize {
+        self.session
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(o, _)| o == origin)
+            .count()
+    }
+
+    pub fn session_key(&self, origin: &str, index: usize) -> Option<String> {
+        let mut keys: Vec<String> = self
+            .session
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(o, _)| o == origin)
+            .map(|(_, k)| k.clone())
+            .collect();
+        keys.sort();
+        keys.into_iter().nth(index)
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_basic_roundtrip() {
+        let s = Store::in_memory().unwrap();
+        s.store_set_cookie("https://example.com/", "SID=abc; Path=/; HttpOnly");
+        s.store_set_cookie("https://example.com/", "pref=dark; Path=/");
+        // HttpOnly still sent over the wire, just not via document.cookie
+        let hdr = s.cookie_header("https://example.com/x").unwrap();
+        let mut parts: Vec<&str> = hdr.split("; ").collect();
+        parts.sort_unstable();
+        assert_eq!(parts, vec!["SID=abc", "pref=dark"]);
+        assert_eq!(s.document_cookie_get("https://example.com/"), "pref=dark");
+        // other host: nothing
+        assert_eq!(s.cookie_header("https://other.com/"), None);
+    }
+
+    #[test]
+    fn cookie_domain_and_subdomain() {
+        let s = Store::in_memory().unwrap();
+        s.store_set_cookie("https://example.com/", "a=1; Domain=example.com; Path=/");
+        assert_eq!(s.cookie_header("https://example.com/"), Some("a=1".to_string()));
+        assert_eq!(s.cookie_header("https://sub.example.com/"), Some("a=1".to_string()));
+        assert_eq!(s.cookie_header("https://notexample.com/"), None);
+        // cannot set a cookie for an unrelated domain
+        s.store_set_cookie("https://evil.com/", "b=2; Domain=example.com; Path=/");
+        assert_eq!(s.cookie_header("https://example.com/"), Some("a=1".to_string()));
+    }
+
+    #[test]
+    fn cookie_path_matching() {
+        let s = Store::in_memory().unwrap();
+        s.store_set_cookie("https://example.com/app/page", "p=1; Path=/app");
+        assert_eq!(s.cookie_header("https://example.com/app/other"), Some("p=1".to_string()));
+        assert_eq!(s.cookie_header("https://example.com/other"), None);
+        // default path of /app/page is /app
+        s.store_set_cookie("https://example.com/app/page", "d=2");
+        assert_eq!(s.cookie_header("https://example.com/app/x"), Some("p=1; d=2".to_string()));
+    }
+
+    #[test]
+    fn cookie_secure_and_expiry() {
+        let s = Store::in_memory().unwrap();
+        s.store_set_cookie("https://example.com/", "sec=1; Secure; Path=/");
+        assert_eq!(s.cookie_header("http://example.com/"), None);
+        assert_eq!(s.cookie_header("https://example.com/"), Some("sec=1".to_string()));
+        // max-age=0 deletes immediately
+        s.store_set_cookie("https://example.com/", "sec=1; Path=/; Max-Age=1");
+        assert!(s.cookie_header("https://example.com/").is_some());
+        s.store_set_cookie("https://example.com/", "sec=; Path=/; Max-Age=0");
+        assert_eq!(s.cookie_header("https://example.com/"), None);
+    }
+
+    #[test]
+    fn cookie_expires_date_parsing() {
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1445412480));
+        assert_eq!(parse_http_date("Wednesday, 21-Oct-15 07:28:00 GMT"), Some(1445412480));
+        assert_eq!(parse_http_date("Wed Oct 21 07:28:00 2015"), Some(1445412480));
+        let s = Store::in_memory().unwrap();
+        s.store_set_cookie("https://example.com/", "old=1; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT");
+        assert_eq!(s.cookie_header("https://example.com/"), None, "expired cookie must not be sent");
+        s.store_set_cookie("https://example.com/", "fut=1; Path=/; Expires=Wed, 21 Oct 2099 07:28:00 GMT");
+        assert_eq!(s.cookie_header("https://example.com/"), Some("fut=1".to_string()));
+    }
+
+    #[test]
+    fn local_storage_persists() {
+        let dir = std::env::temp_dir().join(format!("donnatella-test-{}", std::process::id()));
+        let path = dir.join("test.sqlite");
+        let _ = std::fs::remove_file(&path);
+        {
+            let s = Store::open(&path).unwrap();
+            s.local_set("https://example.com", "theme", "dark");
+            s.local_set("https://example.com", "n", "42");
+            s.local_set("https://other.com", "x", "y");
+            assert_eq!(s.local_len("https://example.com"), 2);
+            assert_eq!(s.local_key("https://example.com", 0), Some("n".to_string()));
+        }
+        {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(s.local_get("https://example.com", "theme"), Some("dark".to_string()));
+            assert_eq!(s.local_get("https://other.com", "x"), Some("y".to_string()));
+            s.local_remove("https://example.com", "theme");
+            assert_eq!(s.local_get("https://example.com", "theme"), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_storage_in_memory() {
+        let s = Store::in_memory().unwrap();
+        s.session_set("https://example.com", "k", "v");
+        assert_eq!(s.session_get("https://example.com", "k"), Some("v".to_string()));
+        assert_eq!(s.session_len("https://example.com"), 1);
+        assert_eq!(s.session_key("https://example.com", 0), Some("k".to_string()));
+        s.session_clear("https://example.com");
+        assert_eq!(s.session_get("https://example.com", "k"), None);
+    }
+
+    #[test]
+    fn origins() {
+        assert_eq!(origin_of("https://example.com/x"), "https://example.com");
+        assert_eq!(origin_of("http://example.com:8080/x"), "http://example.com:8080");
+        assert_eq!(origin_of("file:///x"), "null");
+    }
+}

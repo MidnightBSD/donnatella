@@ -18,6 +18,9 @@ pub struct PageState {
     pub html: String,
     pub content_type: String,
     pub last_width: std::cell::Cell<f64>,
+    /// Visible viewport height (scrolled-window allocation); used to
+    /// resolve percentage heights. 0 = unknown.
+    pub viewport_height: std::cell::Cell<f64>,
     pub tab_id: usize,
     /// Fetched author CSS (inline <style> + <link> contents), cached so
     /// resize re-renders don't re-fetch. Arc<Mutex> so worker threads can

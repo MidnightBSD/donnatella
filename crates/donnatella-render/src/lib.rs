@@ -20,34 +20,61 @@
 
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{Color, FontSpec};
-use donnatella_layout::{BoxKind, BoxNode, BoxTree, FontMetrics, Layout, ResolvedProps};
+use donnatella_layout::{BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps};
 use pango::prelude::*;
 use pango::{FontDescription, SCALE};
 use std::collections::HashMap;
 
 pub mod image;
 pub mod svg;
+pub mod webfont;
 
 pub use image::{collect_background_images, collect_images, decode_image, image_dimensions, paint_background, paint_image, Image};
 
 // ---------------------------------------------------------------- metrics
 
 /// Pango-backed font metrics + text painting context.
+///
+/// Uses a **fresh** fontmap (not the process-wide default that GTK creates
+/// at startup) so webfonts registered with fontconfig via
+/// [`webfont::install_webfonts`] *after* process start are visible.
 pub struct PangoMetrics {
+    // kept alive: the context holds a reference to it, but we keep the
+    // binding explicit so the fontmap outlives every layout/context
+    #[allow(dead_code)]
+    fontmap: pango::FontMap,
     context: pango::Context,
 }
 
 impl PangoMetrics {
     pub fn new() -> Self {
-        let fontmap = pangocairo::FontMap::default();
+        let fontmap = pangocairo::FontMap::new();
         let context = fontmap.create_context();
-        PangoMetrics { context }
+        PangoMetrics { fontmap, context }
     }
 
-    fn layout_for(&self, cr: &Context, text: &str, font: &FontSpec) -> pango::Layout {
-        let layout = pangocairo::functions::create_layout(cr);
+    pub fn context(&self) -> &pango::Context {
+        &self.context
+    }
+
+    /// Is `family` resolvable by this fontmap? (diagnostics/tests)
+    pub fn has_family(&self, family: &str) -> bool {
+        let mut d = FontDescription::new();
+        d.set_family(family);
+        self.context.load_font(&d).is_some()
+    }
+
+    fn layout_for(&self, text: &str, font: &FontSpec) -> pango::Layout {
+        let layout = pango::Layout::new(&self.context);
         layout.set_font_description(Some(&font_description(font)));
         layout.set_text(text);
+        layout
+    }
+
+    /// A layout bound to this metrics' fontmap, synced to `cr` for painting.
+    pub fn paint_layout(&self, cr: &Context, text: &str, font: &FontSpec) -> pango::Layout {
+        let layout = self.layout_for(text, font);
+        pangocairo::functions::update_layout(cr, &layout);
         layout
     }
 }
@@ -61,6 +88,8 @@ impl Default for PangoMetrics {
 /// Build a pango font description from a donnatella font spec (size in px).
 pub fn font_description(font: &FontSpec) -> FontDescription {
     let mut d = FontDescription::new();
+    // pango >= 1.44: set_family accepts a comma-separated family list and
+    // tries each family in order, so the full `font-family` stack is kept
     d.set_family(&font.family);
     d.set_absolute_size(font.size_px * SCALE as f64);
     d.set_weight(if font.weight >= 600 {
@@ -80,10 +109,7 @@ pub fn font_description(font: &FontSpec) -> FontDescription {
 
 impl FontMetrics for PangoMetrics {
     fn text_width(&self, text: &str, font: &FontSpec) -> f64 {
-        // measure without a cairo context: use a scratch surface
-        let surface = ImageSurface::create(Format::ARgb32, 1, 1).unwrap();
-        let cr = Context::new(&surface).unwrap();
-        let layout = self.layout_for(&cr, text, font);
+        let layout = self.layout_for(text, font);
         let (w, _) = layout.pixel_size();
         w as f64
     }
@@ -143,18 +169,59 @@ pub fn render_tree(cr: &Context, tree: &BoxTree) {
 /// Paint the tree, drawing decoded images for `<img>` replaced boxes.
 /// `images` maps element `NodeId` -> decoded image (see [`collect_images`]).
 pub fn render_tree_with(cr: &Context, tree: &BoxTree, images: &HashMap<donnatella_dom::NodeId, Image>) {
-    paint_box(cr, &tree.root, tree.root.width, images);
+    paint_box(cr, &tree.root, tree.root.width, images, None);
 }
 
-fn paint_box(cr: &Context, b: &BoxNode, _containing: f64, images: &HashMap<donnatella_dom::NodeId, Image>) {
+/// Like [`render_tree_with`], but text is shaped with `metrics`' fontmap
+/// (so webfonts installed via [`webfont::install_webfonts`] are used).
+pub fn render_tree_with_metrics(
+    cr: &Context,
+    tree: &BoxTree,
+    images: &HashMap<donnatella_dom::NodeId, Image>,
+    metrics: &PangoMetrics,
+) {
+    paint_box(cr, &tree.root, tree.root.width, images, Some(metrics));
+}
+
+/// Total paintable height: the root box height plus any overflowing
+/// descendants (relevant when `height: 100%` fixes the root box to the
+/// viewport height but content is taller).
+pub fn content_height(tree: &BoxTree) -> f64 {
+    fn max_bottom(b: &BoxNode, acc: &mut f64) {
+        *acc = acc.max(b.y + b.height);
+        for c in &b.children {
+            max_bottom(c, acc);
+        }
+    }
+    let mut acc = tree.root.height;
+    max_bottom(&tree.root, &mut acc);
+    acc
+}
+
+fn paint_box(
+    cr: &Context,
+    b: &BoxNode,
+    _containing: f64,
+    images: &HashMap<donnatella_dom::NodeId, Image>,
+    metrics: Option<&PangoMetrics>,
+) {
+    let make_layout = |cr: &Context, text: &str, font: &FontSpec| -> pango::Layout {
+        match metrics {
+            Some(m) => m.paint_layout(cr, text, font),
+            None => {
+                let layout = pangocairo::functions::create_layout(cr);
+                layout.set_font_description(Some(&font_description(font)));
+                layout.set_text(text);
+                layout
+            }
+        }
+    };
     match b.kind {
         BoxKind::TextRun => {
             if b.text.is_empty() {
                 return;
             }
-            let layout = pangocairo::functions::create_layout(cr);
-            layout.set_font_description(Some(&font_description(&b.props.font)));
-            layout.set_text(&b.text);
+            let layout = make_layout(cr, &b.text, &b.props.font);
             set_color(cr, b.props.color);
             cr.move_to(b.x, b.y);
             pangocairo::functions::show_layout(cr, &layout);
@@ -206,9 +273,7 @@ fn paint_box(cr: &Context, b: &BoxNode, _containing: f64, images: &HashMap<donna
         // no image available: render the alt text if present
         if let Some(alt) = &b.alt_text {
             if !alt.is_empty() {
-                let layout = pangocairo::functions::create_layout(cr);
-                layout.set_font_description(Some(&font_description(&b.props.font)));
-                layout.set_text(alt);
+                let layout = make_layout(cr, alt, &b.props.font);
                 set_color(cr, b.props.color);
                 cr.move_to(b.x, b.y);
                 pangocairo::functions::show_layout(cr, &layout);
@@ -226,7 +291,7 @@ fn paint_box(cr: &Context, b: &BoxNode, _containing: f64, images: &HashMap<donna
         return;
     }
     for c in &b.children {
-        paint_box(cr, c, b.width, images);
+        paint_box(cr, c, b.width, images, metrics);
     }
 }
 
@@ -283,6 +348,41 @@ pub fn render_to_surface_with(
     Ok(surface)
 }
 
+/// Like [`render_to_surface_with`] but shapes text with `metrics`' fontmap
+/// (webfonts). Also see [`render_to_png_with_metrics`].
+pub fn render_to_surface_with_metrics(
+    width: i32,
+    height: i32,
+    tree: &BoxTree,
+    images: &HashMap<donnatella_dom::NodeId, Image>,
+    metrics: &PangoMetrics,
+) -> Result<ImageSurface, cairo::Error> {
+    let surface = ImageSurface::create(Format::ARgb32, width, height)?;
+    let cr = Context::new(&surface)?;
+    paint_canvas(&cr, tree);
+    render_tree_with_metrics(&cr, tree, images, metrics);
+    Ok(surface)
+}
+
+/// Like [`render_to_png_with`] but shapes text with `metrics`' fontmap.
+pub fn render_to_png_with_metrics<P: AsRef<std::path::Path>>(
+    path: P,
+    width: i32,
+    height: i32,
+    tree: &BoxTree,
+    images: &HashMap<donnatella_dom::NodeId, Image>,
+    metrics: &PangoMetrics,
+) -> std::io::Result<()> {
+    let surface = ImageSurface::create(Format::ARgb32, width, height)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let cr = Context::new(&surface).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    paint_canvas(&cr, tree);
+    render_tree_with_metrics(&cr, tree, images, metrics);
+    let mut file = std::fs::File::create(&path)?;
+    cairo::Surface::write_to_png(&surface, &mut file)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+}
+
 /// Convenience: style + layout a document with pango metrics.
 pub fn layout_with_pango(
     doc: &donnatella_dom::Document,
@@ -302,6 +402,18 @@ pub fn layout_with_pango_and_images(
     metrics: &PangoMetrics,
     natural: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
 ) -> BoxTree {
-    let _ = Layout::new(metrics);
-    donnatella_layout::build_and_layout_with_images(doc, css, width, metrics, natural)
+    layout_with_pango_and_images_vh(doc, css, width, None, metrics, natural)
+}
+
+/// Like [`layout_with_pango_and_images`] but `viewport_height` (when `Some`)
+/// is used to resolve percentage heights (`height: 100%`).
+pub fn layout_with_pango_and_images_vh(
+    doc: &donnatella_dom::Document,
+    css: &str,
+    width: f64,
+    viewport_height: Option<f64>,
+    metrics: &PangoMetrics,
+    natural: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
+) -> BoxTree {
+    donnatella_layout::build_and_layout_with_images_vh(doc, css, width, viewport_height, metrics, natural)
 }

@@ -23,7 +23,10 @@ pub mod tokenizer;
 pub mod values;
 
 pub use cascade::{compute_styles, ComputedStyle, StyleEngine};
-pub use parse::{expand_box, font_from_props, parse_color, parse_length, parse_length_raw, split_shorthand, Color, FontSpec, Length};
+pub use parse::{
+    expand_box, font_from_props, normalize_family_list, parse_color, parse_length, parse_length_raw,
+    split_shorthand, Color, FontSpec, Length,
+};
 pub use parser::{parse_declarations, parse_stylesheet, ParseError, Parser};
 pub use selector::{
     matches_selector, parse_an_plus_b, parse_selector_list, AnPlusB, AttrSelector, Combinator,
@@ -31,5 +34,6 @@ pub use selector::{
 };
 pub use tokenizer::{Token, Tokenizer};
 pub use values::{
-    expand_imports, tokens_to_string, AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet,
+    collect_font_faces, expand_imports, tokens_to_string, AtRule, AtRuleBlock, Declaration, FontFaceRule,
+    QualifiedRule, Rule, Stylesheet,
 };

@@ -122,3 +122,41 @@ height inflates), hover states, and exact font metrics.
   scrolling support yet).
 - CSS support: no `content`/generated content, no `@media` queries beyond
   parsing, no CSS3 (flex/grid parse as block).
+
+## Update: webfonts, viewport-relative heights, cookies & storage
+
+- **`@font-face` webfonts**: `donnatella_css::collect_font_faces` parses
+  `@font-face` (incl. nested in `@media`); `donnatella_render::webfont::install_webfonts`
+  downloads the best `src` (prefers ttf/otf/ttc/woff over woff2) into
+  `~/.cache/donnatella/fonts/` and registers it with fontconfig via
+  `FcConfigAppFontAddFile`. `PangoMetrics` now uses a fresh
+  `pangocairo::FontMap` per render so fonts registered after GTK startup are
+  visible. `FontSpec.family` keeps the full comma-separated `font-family`
+  list (pango >= 1.44 resolves the list in order). Verified on
+  midnightbsd.org: Macondo, Slabo 27px and Oxygen (2 weights) install as TTF
+  (Google serves truetype to our UA) and pango resolves `Macondo` by name
+  (measured width differs from the fallback font).
+- **Percentage heights**: `Layout::run_with_viewport` /
+  `build_and_layout_*_vh` take an optional viewport height; `height: N%`,
+  `min/max-height: N%` and replaced-box `%` heights resolve against it.
+  Without a viewport height (headless dump) `%` heights behave as `auto`
+  (CSS 2.1 §10.5) — this fixes the midnightbsd.org dump being exactly as
+  tall as its width. The browser passes the scrolled-window's visible
+  height; the paint surface is sized to `content_height()` so content
+  overflowing a `height:100%` root still renders.
+- **Cookies + Web Storage** (new crate `donnatella-storage`, sqlite3):
+  RFC 6265-style jar (Domain/Path/Expires/Max-Age/Secure/HttpOnly/SameSite,
+  domain- and path-matching, expiry, `Cookie:` request headers, redirect
+  hops included, HTTP/1.1 + HTTP/2), persisted in
+  `~/.local/share/donnatella/donnatella.sqlite`. `localStorage` is
+  per-origin and persisted in the same DB; `sessionStorage` is in-memory.
+  `donnatella-net::Client` carries the jar (`cookies` field);
+  `donnatella-js` exposes `document.cookie`, `localStorage` and
+  `sessionStorage` (getItem/setItem/removeItem/clear/key/length) via
+  `JsEngine::with_storage`. Both front ends route all fetches through the
+  shared store. End-to-end test: local server sets `Set-Cookie`, second
+  request carries `Cookie: SID=xyz789`.
+
+Known deviations updated: percentage heights now use the viewport height
+when the front end supplies one; hover/`@media` hover states still not
+applied; no margin collapsing / table layout / z-index (unchanged).

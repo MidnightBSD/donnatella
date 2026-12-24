@@ -52,6 +52,11 @@ pub struct Layout<'a> {
     pub root_font_size: f64,
     /// viewport width, set by [`Layout::run`]; used for `position: fixed`
     pub viewport_width: Cell<f64>,
+    /// viewport height, set by [`Layout::run_with_viewport`]; percentage
+    /// heights (`height: 50%`) resolve against this. `None` means the
+    /// containing block's height depends on content (CSS 2.1 §10.5), in
+    /// which case percentage heights behave as `auto`.
+    pub viewport_height: Cell<Option<f64>>,
 }
 
 impl<'a> Layout<'a> {
@@ -60,11 +65,19 @@ impl<'a> Layout<'a> {
             metrics,
             root_font_size: 16.0,
             viewport_width: Cell::new(0.0),
+            viewport_height: Cell::new(None),
         }
     }
 
     pub fn run(&self, tree: &mut BoxTree, viewport_width: f64) {
+        self.run_with_viewport(tree, viewport_width, None);
+    }
+
+    /// Like [`Layout::run`], but also sets the viewport height used to
+    /// resolve percentage heights.
+    pub fn run_with_viewport(&self, tree: &mut BoxTree, viewport_width: f64, viewport_height: Option<f64>) {
         self.viewport_width.set(viewport_width);
+        self.viewport_height.set(viewport_height);
         let mut floats = Vec::new();
         layout_block_f(
             &mut tree.root,
@@ -73,7 +86,7 @@ impl<'a> Layout<'a> {
             viewport_width,
             self,
             &mut floats,
-            (0.0, 0.0, viewport_width, f64::INFINITY),
+            (0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY)),
         );
     }
 
@@ -83,6 +96,19 @@ impl<'a> Layout<'a> {
 
     fn resolve_len(&self, l: &Length, props: &ResolvedProps, pct_base: Option<f64>) -> f64 {
         l.to_px(self.em_base(props), self.root_font_size, pct_base)
+    }
+
+    /// Resolve a `height` value. Percentages resolve against the viewport
+    /// height when known; when it is not (height depends on content),
+    /// CSS 2.1 §10.5 says treat the percentage as `auto`, so we return None.
+    fn resolve_height(&self, l: &Length, props: &ResolvedProps, containing_width: f64) -> Option<f64> {
+        match l {
+            Length::Percent(_) => self
+                .viewport_height
+                .get()
+                .map(|vh| l.to_px(self.em_base(props), self.root_font_size, Some(vh))),
+            _ => Some(self.resolve_len(l, props, Some(containing_width))),
+        }
     }
 
     fn line_height_px(&self, props: &ResolvedProps) -> f64 {
@@ -106,13 +132,13 @@ impl<'a> Layout<'a> {
         w
     }
 
-    fn clamp_height(&self, h: f64, props: &ResolvedProps) -> f64 {
+    fn clamp_height(&self, h: f64, props: &ResolvedProps, pct_base: Option<f64>) -> f64 {
         let mut h = h;
         if let Some(mx) = props.max_height {
-            h = h.min(self.resolve_len(&mx, props, None));
+            h = h.min(self.resolve_len(&mx, props, pct_base));
         }
         if let Some(mn) = props.min_height {
-            h = h.max(self.resolve_len(&mn, props, None));
+            h = h.max(self.resolve_len(&mn, props, pct_base));
         }
         h
     }
@@ -266,8 +292,12 @@ fn layout_block_f(
     let content_height = cursor_y - content_y;
     let specified_height = props
         .height
-        .map(|h| l.resolve_len(&h, &props, Some(containing_width)));
-    let used_height = l.clamp_height(specified_height.unwrap_or(content_height), &props);
+        .and_then(|h| l.resolve_height(&h, &props, containing_width));
+    let used_height = l.clamp_height(
+        specified_height.unwrap_or(content_height),
+        &props,
+        l.viewport_height.get(),
+    );
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
 
     // place the out-of-flow children: against this block's padding box when
@@ -297,7 +327,7 @@ fn layout_block_f(
 /// dimension is specified.
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let css_w = b.props.width.map(|w| l.resolve_len(&w, &b.props, None));
-    let css_h = b.props.height.map(|h| l.resolve_len(&h, &b.props, None));
+    let css_h = b.props.height.map(|h| l.resolve_len(&h, &b.props, l.viewport_height.get()));
     let (attr_w, attr_h) = b.attr_size.unwrap_or((0.0, 0.0));
     let (nat_w, nat_h) = b.natural_size.unwrap_or((0.0, 0.0));
     let has_attr_w = b.attr_size.map(|(w, _)| w > 0.0).unwrap_or(false);
@@ -460,7 +490,12 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
 fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) {
     let fixed = b.props.position == Position::Fixed;
     let (cbx, cby, cbw, cbh) = if fixed {
-        (0.0, 0.0, l.viewport_width.get(), f64::INFINITY)
+        (
+            0.0,
+            0.0,
+            l.viewport_width.get(),
+            l.viewport_height.get().unwrap_or(f64::INFINITY),
+        )
     } else {
         cb
     };
@@ -524,7 +559,7 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
     };
     let specified_h = props
         .height
-        .map(|h| l.clamp_height(l.resolve_len(&h, &props, h_base), &props));
+        .map(|h| l.clamp_height(l.resolve_len(&h, &props, h_base), &props, h_base.or(l.viewport_height.get())));
     let y = if let Some(to) = top {
         cby + mt + to
     } else if let Some(bo) = bottom {

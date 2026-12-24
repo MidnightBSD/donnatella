@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use boa_engine::gc::{Finalize, GcRefCell, Trace};
@@ -41,6 +42,10 @@ pub struct DomHost {
     /// The `<script>` element currently executing (for `document.currentScript`).
     #[unsafe_ignore_trace]
     pub current_script: Cell<Option<NodeId>>,
+    /// Cookie jar + Web Storage backing `document.cookie`, `localStorage`
+    /// and `sessionStorage`. `None` = storage disabled.
+    #[unsafe_ignore_trace]
+    pub store: Option<Arc<donnatella_storage::Store>>,
 }
 
 impl DomHost {
@@ -49,6 +54,10 @@ impl DomHost {
     }
 
     pub fn with_loader(doc: Document, loader: Option<Loader>) -> Rc<DomHost> {
+        Self::with_storage(doc, loader, None)
+    }
+
+    pub fn with_storage(doc: Document, loader: Option<Loader>, store: Option<Arc<donnatella_storage::Store>>) -> Rc<DomHost> {
         Rc::new(DomHost {
             doc: Rc::new(RefCell::new(doc)),
             listeners: GcRefCell::new(Vec::new()),
@@ -59,6 +68,7 @@ impl DomHost {
             navigated_to: RefCell::new(None),
             document_obj: GcRefCell::new(None),
             current_script: Cell::new(None),
+            store,
         })
     }
 

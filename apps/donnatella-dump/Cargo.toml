@@ -14,3 +14,4 @@ donnatella-layout = { path = "../../crates/donnatella-layout" }
 donnatella-render = { path = "../../crates/donnatella-render" }
 donnatella-js = { path = "../../crates/donnatella-js" }
 donnatella-net = { path = "../../crates/donnatella-net" }
+donnatella-storage = { path = "../../crates/donnatella-storage" }

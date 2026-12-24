@@ -418,3 +418,52 @@ fn background_shorthand_keeps_color_when_url_present() {
     assert_eq!((bg.r, bg.g, bg.b), (0x14, 0x20, 0x2f));
     assert!(d.props.background_image.is_some(), "url kept too");
 }
+
+#[test]
+fn percent_height_resolves_against_viewport_height() {
+    // html, body { height: 100% } with a 600px viewport: body must be 600px,
+    // not 100% of the *width* (the old bug) nor the content height.
+    let css = "html, body { height: 100%; margin: 0 }";
+    let doc = donnatella_html::parse("<body><p>hi</p></body>");
+    let tree = donnatella_layout::build_and_layout_vh(&doc, css, 400.0, Some(600.0), &MockMetrics);
+    let body = find(&tree.root, &|b| {
+        b.element.is_some() && b.kind == BoxKind::Block && b.width > 0.0 && b.children.iter().any(|c| c.element.is_some())
+    })
+    .unwrap();
+    assert!(
+        (body.height - 600.0).abs() < 0.01,
+        "body height should be 600 (100% of viewport height), got {}",
+        body.height
+    );
+}
+
+#[test]
+fn percent_height_without_viewport_height_is_auto() {
+    // No viewport height (headless dump): % height behaves as auto, so the
+    // body is only as tall as its content.
+    let css = "html, body { height: 100%; margin: 0 }";
+    let doc = donnatella_html::parse("<body><p>hi</p></body>");
+    let tree = donnatella_layout::build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let body = find(&tree.root, &|b| {
+        b.element.is_some() && b.kind == BoxKind::Block && b.width > 0.0 && b.children.iter().any(|c| c.element.is_some())
+    })
+    .unwrap();
+    assert!(
+        body.height < 100.0,
+        "without a viewport height, 100% height must collapse to content height, got {}",
+        body.height
+    );
+}
+
+#[test]
+fn min_max_height_percent_uses_viewport_height() {
+    let css = "body { margin: 0; height: auto; min-height: 50% }";
+    let doc = donnatella_html::parse("<body><p>hi</p></body>");
+    let tree = donnatella_layout::build_and_layout_vh(&doc, css, 400.0, Some(800.0), &MockMetrics);
+    let body = find(&tree.root, &|b| b.element.is_some() && b.children.iter().any(|c| c.element.is_some())).unwrap();
+    assert!(
+        (body.height - 400.0).abs() < 0.01,
+        "min-height: 50% of 800 = 400, got {}",
+        body.height
+    );
+}

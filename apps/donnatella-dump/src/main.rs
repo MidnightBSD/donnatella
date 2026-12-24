@@ -16,6 +16,29 @@
 
 use donnatella_dom::{debug_tree, serialize_document, Document};
 use std::process::ExitCode;
+use std::sync::{Arc, OnceLock};
+
+/// Shared cookie jar + localStorage store (sqlite at the default path).
+fn store() -> Arc<donnatella_storage::Store> {
+    static STORE: OnceLock<Arc<donnatella_storage::Store>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            match donnatella_storage::Store::open(&donnatella_storage::Store::default_path()) {
+                Ok(s) => Arc::new(s),
+                Err(_) => Arc::new(donnatella_storage::Store::in_memory().expect("in-memory store")),
+            }
+        })
+        .clone()
+}
+
+/// Fetch with the shared cookie jar: sends `Cookie`, stores `Set-Cookie`.
+fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
+    let client = donnatella_net::Client {
+        cookies: Some(store()),
+        ..Default::default()
+    };
+    donnatella_net::fetch_with(&client, url).ok()
+}
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -90,7 +113,7 @@ fn main() -> ExitCode {
 
     if run_scripts && scripting {
         // run inline <script> elements (no external loader in this CLI)
-        let mut engine = match donnatella_js::JsEngine::new(doc) {
+        let mut engine = match donnatella_js::JsEngine::with_storage(doc, None, Some(store())) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("error: js engine init: {}", e);
@@ -129,12 +152,12 @@ fn main() -> ExitCode {
                     .and_then(|b| b.join(href).ok())
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| href.to_string());
-                match donnatella_net::fetch(&abs) {
-                    Ok(r) => {
+                match fetch_url(&abs) {
+                    Some(r) => {
                         css.push_str(&String::from_utf8_lossy(&r.body));
                         css.push('\n');
                     }
-                    Err(e) => eprintln!("[css fetch {} failed: {}]", abs, e),
+                    None => eprintln!("[css fetch {} failed]", abs),
                 }
             }
         }
@@ -158,28 +181,30 @@ fn main() -> ExitCode {
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| u.to_string())
             },
-            &|u| {
-                donnatella_net::fetch(u)
-                    .ok()
-                    .map(|r| String::from_utf8_lossy(&r.body).into_owned())
-            },
+            &|u| fetch_url(u).map(|r| String::from_utf8_lossy(&r.body).into_owned()),
         );
         // fetch + decode <img> resources (http(s), file, data: URIs)
-        let mut images = donnatella_render::collect_images(&doc, &|u| donnatella_net::fetch(u).ok().map(|r| r.body));
+        let mut images = donnatella_render::collect_images(&doc, &|u| fetch_url(u).map(|r| r.body));
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
-            donnatella_net::fetch(u).ok().map(|r| r.body)
+            fetch_url(u).map(|r| r.body)
         }) {
             images.entry(el).or_insert(img);
         }
         eprintln!("[{} images decoded]", images.len());
+        // @font-face webfonts: download + register with fontconfig before
+        // creating the pango metrics so the fresh fontmap sees them
+        let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
+            fetch_url(u).map(|r| r.body)
+        });
+        eprintln!("[{} webfonts installed]", nfonts);
         let natural: std::collections::HashMap<donnatella_dom::NodeId, (u32, u32)> = images
             .iter()
             .map(|(k, v)| (*k, v.natural_size()))
             .collect();
         let metrics = donnatella_render::PangoMetrics::new();
         let tree = donnatella_render::layout_with_pango_and_images(&doc, &css, width, &metrics, &natural);
-        let height = (tree.root.height.ceil() as i32).max(8);
-        match donnatella_render::render_to_png_with(&png, width as i32, height, &tree, &images) {
+        let height = (donnatella_render::content_height(&tree).ceil() as i32).max(8);
+        match donnatella_render::render_to_png_with_metrics(&png, width as i32, height, &tree, &images, &metrics) {
             Ok(()) => eprintln!(
                 "[rendered {}x{} -> {} ({} bytes of layout, quirks {:?})]",
                 width as i32,

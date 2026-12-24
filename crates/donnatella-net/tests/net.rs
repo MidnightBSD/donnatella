@@ -328,6 +328,7 @@ fn https_alpn_h2() {
         "GET",
         "/secure-h2",
         "donnatella-test",
+        None,
         url,
     )
     .unwrap();
@@ -460,4 +461,46 @@ fn data_uri_base64_decode_helper() {
     assert_eq!(donnatella_net::client::base64_decode("aGVsbG8=").unwrap(), b"hello");
     assert_eq!(donnatella_net::client::base64_decode("aGVsbG8").unwrap(), b"hello");
     assert_eq!(donnatella_net::client::base64_decode("").unwrap(), b"");
+}
+
+/// Two-request server: first response sets a cookie, second echoes the
+/// Cookie header it received. Returns (base_url, received cookie header).
+#[test]
+fn cookie_jar_roundtrip_over_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        // request 1: set cookie
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = s1.read(&mut buf);
+        s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: SID=xyz789; Path=/\r\n\r\nok")
+            .unwrap();
+        s1.flush().unwrap();
+        drop(s1);
+        // request 2: capture Cookie header
+        let (mut s2, _) = listener.accept().unwrap();
+        let n = s2.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let cookie = req
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+            .unwrap_or("")
+            .to_string();
+        tx.send(cookie).unwrap();
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        s2.flush().unwrap();
+    });
+    let base = format!("http://127.0.0.1:{}/", port);
+    let store = Arc::new(donnatella_storage::Store::in_memory().unwrap());
+    let client = Client {
+        cookies: Some(store),
+        ..Default::default()
+    };
+    let r1 = fetch_with(&client, &format!("{}set", base)).unwrap();
+    assert_eq!(r1.header("set-cookie"), Some("SID=xyz789; Path=/"));
+    let _ = fetch_with(&client, &format!("{}get", base)).unwrap();
+    let cookie = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(cookie.trim(), "Cookie: SID=xyz789", "server saw: {}", cookie);
 }

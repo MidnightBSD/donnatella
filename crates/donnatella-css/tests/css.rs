@@ -360,3 +360,45 @@ fn expand_imports_replaces_with_fetched_text() {
     assert!(out.contains("p { margin: 0;"));
     assert!(!out.contains("@import"), "imports replaced: {}", out);
 }
+
+#[test]
+fn collect_font_faces_parses_rules() {
+    let css = r#"
+        @font-face {
+            font-family: 'Macondo';
+            src: url(https://fonts.gstatic.com/s/macondo/v27/x.ttf) format('truetype');
+        }
+        @media screen {
+            @font-face {
+                font-family: "Slabo 27px";
+                src: url(/fonts/slabo.woff) format('woff'), url(/fonts/slabo.ttf) format('truetype');
+                font-weight: 700;
+                font-style: italic;
+            }
+        }
+        p { font-family: "Slabo 27px", serif }
+    "#;
+    let faces = donnatella_css::collect_font_faces(css);
+    assert_eq!(faces.len(), 2, "{:?}", faces);
+    assert_eq!(faces[0].family, "Macondo");
+    assert_eq!(faces[0].srcs, vec!["https://fonts.gstatic.com/s/macondo/v27/x.ttf".to_string()]);
+    assert_eq!(faces[0].weight, 400);
+    assert!(!faces[0].italic);
+    assert_eq!(faces[1].family, "Slabo 27px");
+    assert_eq!(faces[1].srcs.len(), 2);
+    assert_eq!(faces[1].weight, 700);
+    assert!(faces[1].italic);
+}
+
+#[test]
+fn font_family_keeps_full_list() {
+    let doc = donnatella_html::parse("<body><p>x</p></body>");
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.add_stylesheet_text("p { font-family: \"Slabo 27px\", Oxygen, sans-serif; font-size: 20px }");
+    let styles = engine.compute_all(&doc);
+    let p = doc.get_elements_by_tag_name("p")[0];
+    let cs = &styles[&p];
+    let font = donnatella_css::font_from_props(&|k| cs.get(k));
+    assert_eq!(font.family, "Slabo 27px, Oxygen, sans-serif");
+    assert_eq!(font.size_px, 20.0);
+}

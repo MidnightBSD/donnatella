@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+donnatella-storage = { path = "../donnatella-storage" }
 bytes = "1"
 futures = "0.3"
 http = "1"

@@ -60,6 +60,32 @@ fn inbox() -> &'static Mutex<Vec<InboxMsg>> {
     INBOX.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Shared cookie jar + localStorage store (sqlite at the default path,
+/// in-memory fallback).
+fn store() -> std::sync::Arc<donnatella_storage::Store> {
+    static STORE: OnceLock<std::sync::Arc<donnatella_storage::Store>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            match donnatella_storage::Store::open(&donnatella_storage::Store::default_path()) {
+                Ok(s) => std::sync::Arc::new(s),
+                Err(e) => {
+                    eprintln!("[donnatella] storage open failed ({}), using in-memory", e);
+                    std::sync::Arc::new(donnatella_storage::Store::in_memory().expect("in-memory store"))
+                }
+            }
+        })
+        .clone()
+}
+
+/// Fetch with the shared cookie jar: sends `Cookie`, stores `Set-Cookie`.
+fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
+    let client = donnatella_net::Client {
+        cookies: Some(store()),
+        ..Default::default()
+    };
+    donnatella_net::fetch_with(&client, url).ok()
+}
+
 fn main() {
     let app = Application::new(
         Some("org.midnightbsd.donnatella"),
@@ -448,6 +474,7 @@ fn make_tab(
         html: String::new(),
         content_type: String::new(),
         last_width: Cell::new(0.0),
+        viewport_height: Cell::new(0.0),
         tab_id: id,
         css_cache: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
         js_cache: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -461,6 +488,10 @@ fn make_tab(
     // re-render (debounced) when the widget width changes, e.g. on fullscreen
     webview.set_resize_handler(Box::new({
         let page = page.clone();
+        // track the visible viewport height (scrolled window allocation) so
+        // percentage heights (height: 100%) and fixed containing blocks
+        // resolve against the real viewport, not the full page
+        let scrolled_h = scrolled.clone();
         move |width| {
             let w = width as f64;
             if w <= 0.0 {
@@ -468,6 +499,10 @@ fn make_tab(
             }
             {
                 let p = page.borrow();
+                let h = scrolled_h.height();
+                if h > 0 {
+                    p.viewport_height.set(f64::from(h));
+                }
                 if p.html.is_empty() || (w - p.last_width.get()).abs() <= 2.0 {
                     return;
                 }
@@ -568,17 +603,15 @@ fn load_url(
         } else if url == "about:blank" {
             (b"<html><body></body></html>".to_vec(), "text/html".to_string())
         } else {
-            match donnatella_net::fetch(&url) {
-                Ok(r) => (
+            match fetch_url(&url) {
+                Some(r) => (
                     r.body.clone(),
                     r.header("content-type").unwrap_or("text/html").to_string(),
                 ),
-                Err(e) => {
-                    eprintln!("[donnatella] fetch error for {}: {}", url, e);
-                    inbox().lock().unwrap().push(InboxMsg::LoadError {
-                        tab_id,
-                        message: format!("error loading {}: {}", url, e),
-                    });
+                None => {
+                    let msg = format!("error loading {}", url);
+                    eprintln!("[donnatella] fetch error for {}", url);
+                    inbox().lock().unwrap().push(InboxMsg::LoadError { tab_id, message: msg });
                     return;
                 }
             }
@@ -595,11 +628,17 @@ fn load_url(
 
 /// Parse + style + JS + layout + paint a stored page at `width`, then show it.
 fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
-    let (url, html, ctype, seq) = {
+    let (url, html, ctype, seq, vh) = {
         let p = page.borrow();
         let seq = p.render_seq.get() + 1;
         p.render_seq.set(seq);
-        (p.url.clone(), p.html.clone(), p.content_type.clone(), seq)
+        (
+            p.url.clone(),
+            p.html.clone(),
+            p.content_type.clone(),
+            seq,
+            p.viewport_height.get(),
+        )
     };
     if html.is_empty() {
         return;
@@ -628,16 +667,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         eprintln!("[donnatella] render tab={} phase=parsed", tab_id);
 
         // author CSS: inline <style> + <link rel=stylesheet>; cached per page
-        // so resize re-renders don't re-download the stylesheets.
+        // (after @import expansion) so resize re-renders don't re-download.
         let css = {
             let cached = css_cache.lock().unwrap().clone();
             if !cached.is_empty() {
                 cached
             } else {
-                let mut css = String::new();
+                let mut raw = String::new();
                 for &s in &doc.get_elements_by_tag_name("style") {
-                    css.push_str(&doc.text_content(s));
-                    css.push('\n');
+                    raw.push_str(&doc.text_content(s));
+                    raw.push('\n');
                 }
                 for &l in &doc.get_elements_by_tag_name("link") {
                     if doc
@@ -650,20 +689,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
                                 .and_then(|b| b.join(href))
                                 .map(|u| u.to_string())
                                 .unwrap_or_else(|_| href.to_string());
-                            match donnatella_net::fetch(&abs) {
-                                Ok(r) => {
-                                    css.push_str(&String::from_utf8_lossy(&r.body));
-                                    css.push('\n');
+                            match fetch_url(&abs) {
+                                Some(r) => {
+                                    raw.push_str(&String::from_utf8_lossy(&r.body));
+                                    raw.push('\n');
                                 }
-                                Err(e) => eprintln!("[donnatella] css fetch {} failed: {}", abs, e),
+                                None => eprintln!("[donnatella] css fetch {} failed", abs),
                             }
                         }
                     }
                 }
-                *css_cache.lock().unwrap() = css.clone();
                 // expand @import url(...) recursively, resolved against the page URL
-                donnatella_css::expand_imports(
-                    &css,
+                let css = donnatella_css::expand_imports(
+                    &raw,
                     &|u| {
                         donnatella_net::Url::parse(&url)
                             .and_then(|b| b.join(u))
@@ -671,16 +709,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
                             .unwrap_or_else(|_| u.to_string())
                     },
                     &|u| {
-                        donnatella_net::fetch(u)
-                            .ok()
-                            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                        fetch_url(u).map(|r| String::from_utf8_lossy(&r.body).into_owned())
                     },
-                )
+                );
+                *css_cache.lock().unwrap() = css.clone();
+                css
             }
         };
 
         // ECMAScript; external scripts are cached per page as well
-        let mut engine = match donnatella_js::JsEngine::with_loader(
+        let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
             Some(Box::new(move |u: &str| {
                 if let Some((_, code)) = js_cache
@@ -691,17 +729,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
                 {
                     return Some(code.clone().into_bytes());
                 }
-                match donnatella_net::fetch(u) {
-                    Ok(r) => {
+                match fetch_url(u) {
+                    Some(r) => {
                         js_cache.lock().unwrap().push((
                             u.to_string(),
                             String::from_utf8_lossy(&r.body).into_owned(),
                         ));
                         Some(r.body)
                     }
-                    Err(_) => None,
+                    None => None,
                 }
             })),
+            Some(store()),
         ) {
             Ok(e) => e,
             Err(e) => {
@@ -755,7 +794,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
                 let img = match cache.get(&abs) {
                     Some(cached) => cached.clone(),
                     None => {
-                        let fetched = donnatella_net::fetch(&abs).ok().and_then(|r| donnatella_render::decode_image(&r.body));
+                        let fetched = fetch_url(&abs).and_then(|r| donnatella_render::decode_image(&r.body));
                         cache.insert(abs.clone(), fetched.clone());
                         fetched
                     }
@@ -768,19 +807,33 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         }
         // CSS background-image: url(...) per element
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
-            donnatella_net::fetch(u).ok().map(|r| r.body)
+            fetch_url(u).map(|r| r.body)
         }) {
             images.entry(el).or_insert(img);
         }
         eprintln!("[donnatella] render tab={} images={}", tab_id, images.len());
+        // @font-face webfonts: download + register with fontconfig *before*
+        // creating the pango metrics so the fresh fontmap sees them
+        let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
+            fetch_url(u).map(|r| r.body)
+        });
+        eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
         let natural: std::collections::HashMap<donnatella_dom::NodeId, (u32, u32)> =
             images.iter().map(|(k, v)| (*k, (v.width, v.height))).collect();
 
         let metrics = donnatella_render::PangoMetrics::new();
-        let tree = donnatella_render::layout_with_pango_and_images(&doc, &css, width, &metrics, &natural);
+        let tree = donnatella_render::layout_with_pango_and_images_vh(
+            &doc,
+            &css,
+            width,
+            if vh > 0.0 { Some(vh) } else { None },
+            &metrics,
+            &natural,
+        );
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
-        let height = (tree.root.height.ceil() as i32).max(8);
-        let mut surface = match donnatella_render::render_to_surface_with(width as i32, height, &tree, &images) {
+        // content may overflow a height:100% root box; size the surface to fit
+        let height = (donnatella_render::content_height(&tree).ceil() as i32).max(8);
+        let mut surface = match donnatella_render::render_to_surface_with_metrics(width as i32, height, &tree, &images, &metrics) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[donnatella] render error: {}", e);

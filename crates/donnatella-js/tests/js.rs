@@ -216,3 +216,48 @@ fn element_title_accessor() {
     let el = doc.get_element_by_id("i").unwrap();
     assert_eq!(doc.get_attribute(el, "title"), Some("new tip"));
 }
+
+#[test]
+fn document_cookie_and_web_storage() {
+    let mut doc = donnatella_html::parse("<html><body></body></html>");
+    doc.url = Some("https://example.com/page".to_string());
+    let store = std::sync::Arc::new(donnatella_storage::Store::in_memory().unwrap());
+    let mut e = JsEngine::with_storage(doc, None, Some(store.clone())).unwrap();
+
+    // document.cookie set/get
+    e.eval("document.cookie = 'SID=abc; path=/'").unwrap();
+    e.eval("document.cookie = 'pref=dark; path=/'").unwrap();
+    let c = e.eval("document.cookie").unwrap();
+    let c = c.to_string(&mut e.ctx).unwrap().to_std_string_escaped();
+    assert!(c.contains("SID=abc") && c.contains("pref=dark"), "cookie: {}", c);
+    // wire jar sees them too
+    let hdr = store.cookie_header("https://example.com/other").unwrap();
+    assert!(hdr.contains("SID=abc") && hdr.contains("pref=dark"), "hdr: {}", hdr);
+
+    // localStorage
+    e.eval("localStorage.setItem('theme', 'dark')").unwrap();
+    e.eval("localStorage.setItem('n', '42')").unwrap();
+    let v = e.eval("localStorage.getItem('theme')").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "dark");
+    let len = e.eval("localStorage.length").unwrap();
+    assert_eq!(len.as_number(), Some(2.0));
+    let k = e.eval("localStorage.key(0)").unwrap();
+    assert_eq!(k.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "n");
+    e.eval("localStorage.removeItem('n')").unwrap();
+    assert_eq!(e.eval("localStorage.length").unwrap().as_number(), Some(1.0));
+    assert!(e.eval("localStorage.getItem('missing')").unwrap().is_null());
+
+    // persisted in sqlite-backed store
+    assert_eq!(store.local_get("https://example.com", "theme"), Some("dark".to_string()));
+
+    // sessionStorage is separate
+    e.eval("sessionStorage.setItem('tmp', '1')").unwrap();
+    assert_eq!(
+        e.eval("sessionStorage.getItem('tmp')").unwrap().to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
+        "1"
+    );
+    assert!(e.eval("localStorage.getItem('tmp')").unwrap().is_null());
+    assert_eq!(store.session_get("https://example.com", "tmp"), Some("1".to_string()));
+    e.eval("sessionStorage.clear()").unwrap();
+    assert_eq!(store.session_len("https://example.com"), 0);
+}

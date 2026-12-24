@@ -245,6 +245,16 @@ impl Default for FontSpec {
     }
 }
 
+/// Normalize a `font-family` value into a comma-separated family list with
+/// quotes stripped: `"Macondo", cursive` -> `Macondo, cursive`.
+pub fn normalize_family_list(s: &str) -> String {
+    s.split(',')
+        .map(|f| f.trim().trim_matches('"').trim_matches('\'').trim())
+        .filter(|f| !f.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Extract a font spec from computed-style properties.
 pub fn font_from_props<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> FontSpec {
     let mut f = FontSpec::default();
@@ -297,8 +307,7 @@ pub fn font_from_props<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> FontSpec {
                 if let Some(px) = parse_length(&toks, f.size_px, 16.0, None) {
                     f.size_px = px;
                 }
-                let fam = parts[idx..].join(" ");
-                let fam = fam.split(',').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'').to_string();
+                let fam = normalize_family_list(&parts[idx..].join(" "));
                 if !fam.is_empty() {
                     f.family = fam;
                 }
@@ -307,11 +316,10 @@ pub fn font_from_props<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> FontSpec {
         }
     }
     if let Some(fam) = get("font-family") {
-        // take first family, strip quotes
-        let first = fam.split(',').next().unwrap_or("").trim();
-        let first = first.trim_matches('"').trim_matches('\'');
-        if !first.is_empty() {
-            f.family = first.to_string();
+        // keep the whole comma-separated list (pango resolves fallbacks)
+        let fam = normalize_family_list(fam);
+        if !fam.is_empty() {
+            f.family = fam;
         }
     }
     if let Some(size) = get("font-size") {
