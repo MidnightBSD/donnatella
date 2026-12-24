@@ -661,7 +661,21 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
                     }
                 }
                 *css_cache.lock().unwrap() = css.clone();
-                css
+                // expand @import url(...) recursively, resolved against the page URL
+                donnatella_css::expand_imports(
+                    &css,
+                    &|u| {
+                        donnatella_net::Url::parse(&url)
+                            .and_then(|b| b.join(u))
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|_| u.to_string())
+                    },
+                    &|u| {
+                        donnatella_net::fetch(u)
+                            .ok()
+                            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                    },
+                )
             }
         };
 

@@ -406,3 +406,15 @@ fn float_percentage_width_not_double_resolved() {
     let f = find(&tree.root, &|b| b.props.float == donnatella_layout::FloatSide::Left).unwrap();
     assert!((f.width - 192.0).abs() < 0.01, "50% of 384 content width = 192, got {}", f.width);
 }
+
+#[test]
+fn background_shorthand_keeps_color_when_url_present() {
+    let doc = donnatella_html::parse(
+        "<body><div style=\"background: #14202f url(/img/x.jpg) center no-repeat; width: 50px; height: 10px\">x</div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let d = find(&tree.root, &|b| b.element.is_some() && b.kind == BoxKind::Block && b.width == 50.0).unwrap();
+    let bg = d.props.background.expect("color from shorthand");
+    assert_eq!((bg.r, bg.g, bg.b), (0x14, 0x20, 0x2f));
+    assert!(d.props.background_image.is_some(), "url kept too");
+}

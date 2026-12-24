@@ -89,6 +89,29 @@ Remaining known gaps on this page: `linear-gradient()` button
 backgrounds, Font Awesome icon glyphs (`:before` content renders but the
 icon webfont is not used), table-cell layout, and exact font metrics.
 
+## Real-site comparison: midnightbsd.org vs Firefox
+
+Compared the Firefox tab for https://www.midnightbsd.org/ against
+`donnatella-dump --width 2200`. Fixes this exposed:
+
+- **`@import url(...)` was dropped entirely** — essence.css pulls in
+  menu.css/home.css/xtra.css via @import, so the whole page was unstyled.
+  New `donnatella_css::expand_imports` (recursive, depth-limited) wired into
+  both front ends.
+- **`background: <color> url(...) ...` lost the color** when a url was
+  present — the shorthand color parse failed on the multi-token value.
+  Now the first color token is extracted (the dark `#14202f` header band
+  renders again).
+
+After the fixes the render matches Firefox's structure: centered 1002px
+`#globe` wrapper with shadow strips, dark header with the logo image
+(text-to-image replacement via `height:0; padding-top:235px`), nav menu,
+welcome box, mascot image, footer. 170 tests, 0 failures.
+
+Remaining gaps on this page: webfonts (Google Fonts Macondo/Slabo/Oxygen
+fall back to system fonts), `height: 100%` resolves against width (page
+height inflates), hover states, and exact font metrics.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin

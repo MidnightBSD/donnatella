@@ -141,3 +141,54 @@ fn format_number(n: f64) -> String {
         format!("{}", n)
     }
 }
+
+/// Expand `@import url(...)` / `@import "..."` statements in `css` by
+/// replacing each with the fetched text (recursively, depth-limited).
+/// `resolve` maps a possibly-relative URL to an absolute one; `loader`
+/// fetches absolute URL -> CSS text. Failures leave the @import dropped.
+pub fn expand_imports(
+    css: &str,
+    resolve: &dyn Fn(&str) -> String,
+    loader: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    expand_imports_depth(css, resolve, loader, 0)
+}
+
+fn expand_imports_depth(
+    css: &str,
+    resolve: &dyn Fn(&str) -> String,
+    loader: &dyn Fn(&str) -> Option<String>,
+    depth: u32,
+) -> String {
+    if depth > 8 {
+        return css.to_string();
+    }
+    let sheet = crate::parser::parse_stylesheet(css);
+    let mut out = String::with_capacity(css.len() + 1024);
+    for rule in &sheet.rules {
+        if let Rule::At(a) = rule {
+            if a.name.eq_ignore_ascii_case("import") {
+                if let AtRuleBlock::None = a.block {
+                    // find the url in the prelude
+                    let url = a.prelude.iter().find_map(|t| match t {
+                        Token::Url(u) => Some(u.clone()),
+                        Token::Str(s) => Some(s.clone()),
+                        _ => None,
+                    });
+                    if let Some(u) = url {
+                        let abs = resolve(&u);
+                        if let Some(text) = loader(&abs) {
+                            out.push_str(&expand_imports_depth(&text, resolve, loader, depth + 1));
+                            out.push('\n');
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        let mut buf = String::new();
+        serialize_rule(rule, &mut buf);
+        out.push_str(&buf);
+    }
+    out
+}

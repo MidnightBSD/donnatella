@@ -374,8 +374,15 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .or(bc)
         .unwrap_or(Color::BLACK);
     p.background = get("background-color")
-        .or_else(|| get("background")) // shorthand: last resort, tries color parse
-        .and_then(|v| parse_color(&Tokenizer::tokenize(v)));
+        .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
+        .or_else(|| {
+            // `background` shorthand may mix color + url() + repeat etc.:
+            // take the first token that parses as a color
+            get("background").and_then(|v| {
+                let toks = Tokenizer::tokenize(v);
+                toks.iter().find_map(|t| parse_color(std::slice::from_ref(t)))
+            })
+        });
     p.background_image = parse_bg_image(get("background-image")).or_else(|| parse_bg_image(get("background")));
     p.color = get("color")
         .and_then(|v| parse_color(&Tokenizer::tokenize(v)))

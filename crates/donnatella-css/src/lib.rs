@@ -31,5 +31,5 @@ pub use selector::{
 };
 pub use tokenizer::{Token, Tokenizer};
 pub use values::{
-    tokens_to_string, AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet,
+    expand_imports, tokens_to_string, AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet,
 };

@@ -338,3 +338,25 @@ fn single_colon_pseudo_elements_parse() {
     assert!(sels[1].pseudo_element().is_some());
     assert!(sels[2].pseudo_element().is_none());
 }
+
+#[test]
+fn expand_imports_replaces_with_fetched_text() {
+    let loader = |u: &str| -> Option<String> {
+        match u {
+            "https://x.test/a.css" => Some("a { color: red }".to_string()),
+            "https://x.test/b.css" => Some("@import url(\"c.css\"); b { color: blue }".to_string()),
+            "https://x.test/c.css" => Some("c { color: green }".to_string()),
+            _ => None,
+        }
+    };
+    let resolve = |u: &str| -> String {
+        if u.starts_with("http") { u.to_string() } else { format!("https://x.test/{}", u) }
+    };
+    let css = "@import url(\"a.css\"); @import url(b.css); p { margin: 0 }";
+    let out = donnatella_css::expand_imports(css, &resolve, &loader);
+    assert!(out.contains("a { color: red;"), "{}", out);
+    assert!(out.contains("b { color: blue;"), "{}", out);
+    assert!(out.contains("c { color: green;"), "nested import: {}", out);
+    assert!(out.contains("p { margin: 0;"));
+    assert!(!out.contains("@import"), "imports replaced: {}", out);
+}

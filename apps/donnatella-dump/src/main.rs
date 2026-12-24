@@ -147,6 +147,23 @@ fn main() -> ExitCode {
                 }
             }
         }
+        // expand @import url(...) recursively (resolved against --url)
+        let base = doc.url.clone();
+        let css = donnatella_css::expand_imports(
+            &css,
+            &|u| {
+                base.as_ref()
+                    .and_then(|b| donnatella_net::Url::parse(b).ok())
+                    .and_then(|b| b.join(u).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| u.to_string())
+            },
+            &|u| {
+                donnatella_net::fetch(u)
+                    .ok()
+                    .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            },
+        );
         // fetch + decode <img> resources (http(s), file, data: URIs)
         let mut images = donnatella_render::collect_images(&doc, &|u| donnatella_net::fetch(u).ok().map(|r| r.body));
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
