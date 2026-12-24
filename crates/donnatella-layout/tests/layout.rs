@@ -1,0 +1,351 @@
+//! Layout tests with deterministic mock font metrics (char = size/2 wide,
+//! line = size*1.2 high).
+
+use donnatella_layout::{build_and_layout, BoxKind, BoxNode, MockMetrics};
+
+fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
+    let doc = donnatella_html::parse(html);
+    build_and_layout(&doc, css, width, &MockMetrics)
+}
+
+fn find<'a>(b: &'a BoxNode, pred: &dyn Fn(&BoxNode) -> bool) -> Option<&'a BoxNode> {
+    if pred(b) {
+        return Some(b);
+    }
+    for c in &b.children {
+        if let Some(f) = find(c, pred) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn find_all<'a>(b: &'a BoxNode, pred: &dyn Fn(&BoxNode) -> bool, out: &mut Vec<&'a BoxNode>) {
+    if pred(b) {
+        out.push(b);
+    }
+    for c in &b.children {
+        find_all(c, pred, out);
+    }
+}
+
+/// first element block (the body)
+fn body(tree: &donnatella_layout::BoxTree) -> &BoxNode {
+    &tree.root.children[0]
+}
+
+/// first element block that directly produces text lines (skips body/html)
+fn content_block<'a>(tree: &'a donnatella_layout::BoxTree) -> &'a BoxNode {
+    let mut blocks = Vec::new();
+    find_all(&tree.root, &|b| {
+        b.kind == BoxKind::Block
+            && b.element.is_some()
+            && {
+                let mut lines = Vec::new();
+                find_all(b, &|c| c.kind == BoxKind::Line, &mut lines);
+                !lines.is_empty()
+            }
+    }, &mut blocks);
+    blocks.into_iter().next().expect("a content block")
+}
+
+#[test]
+fn simple_block_layout() {
+    // body margin 8px (UA); p margin 1em = 16px
+    let tree = layout("<body><p>hello</p></body>", "", 400.0);
+    let body = body(&tree);
+    assert_eq!(body.kind, BoxKind::Block);
+    assert_eq!(body.x, 8.0);
+    assert_eq!(body.y, 8.0);
+    assert_eq!(body.width, 384.0);
+    // UA: p { margin: 1em 0 } -> only vertical margins
+    let p = content_block(&tree);
+    assert_eq!(p.x, 8.0);
+    assert_eq!(p.width, 384.0);
+    assert!(p.height >= 16.0 * 1.2);
+}
+
+#[test]
+fn text_wraps_into_lines() {
+    // content width: 400 - 16 (body) - 32 (p margins) = 352px; char = 8px
+    let text = "word ".repeat(30);
+    let html = format!("<body><p>{}</p></body>", text.trim());
+    let tree = layout(&html, "", 400.0);
+    let mut lines = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Line, &mut lines);
+    assert!(lines.len() >= 3, "expected wrapping, got {} lines", lines.len());
+    for w in lines.windows(2) {
+        assert!(w[1].y >= w[0].y + w[0].height - 0.01);
+    }
+    let p = content_block(&tree);
+    for line in &lines {
+        let mut max_x = 0.0f64;
+        for c in &line.children {
+            max_x = max_x.max(c.x + c.width);
+        }
+        assert!(
+            max_x <= p.x + p.width + 0.01,
+            "line overflows: {} > {}",
+            max_x,
+            p.x + p.width
+        );
+    }
+}
+
+#[test]
+fn width_and_margin_auto_centering() {
+    let tree = layout("<body><div>centered</div></body>", "div { width: 200px; margin: 0 auto }", 400.0);
+    let div = find(&tree.root, &|b| {
+        b.kind == BoxKind::Block && b.element.is_some() && (b.width - 200.0).abs() < 0.01
+    })
+    .unwrap();
+    let body = body(&tree);
+    let expected_x = body.x + (body.width - 200.0) / 2.0;
+    assert!((div.x - expected_x).abs() < 0.01, "x={} expected={}", div.x, expected_x);
+}
+
+#[test]
+fn padding_and_border_add_to_height() {
+    let tree = layout("<body><div>x</div></body>", "div { padding: 10px; border-width: 2px; border-style: solid }", 400.0);
+    let div = content_block(&tree);
+    let mut lines = Vec::new();
+    find_all(div, &|b| b.kind == BoxKind::Line, &mut lines);
+    let line = lines[0];
+    assert!((line.x - (div.x + 12.0)).abs() < 0.01, "line.x={} div.x={}", line.x, div.x);
+    assert!(div.height >= line.height + 24.0);
+}
+
+#[test]
+fn text_align_center() {
+    let tree = layout("<body><p>hi</p></body>", "p { text-align: center }", 400.0);
+    let p = content_block(&tree);
+    let mut lines = Vec::new();
+    find_all(p, &|b| b.kind == BoxKind::Line, &mut lines);
+    let line = lines[0];
+    let text = line.children.iter().find(|c| c.kind == BoxKind::TextRun).unwrap();
+    let expected = p.x + (p.width - 16.0) / 2.0; // "hi" = 2 chars * 8px
+    assert!((text.x - expected).abs() < 0.01, "x={} expected={}", text.x, expected);
+}
+
+#[test]
+fn br_forces_line_break() {
+    let tree = layout("<body><p>one<br>two</p></body>", "", 400.0);
+    let mut lines = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Line, &mut lines);
+    assert_eq!(lines.len(), 2);
+    let t1: String = lines[0].children.iter().map(|c| c.text.clone()).collect();
+    let t2: String = lines[1].children.iter().map(|c| c.text.clone()).collect();
+    assert!(t1.contains("one"), "line1={:?}", t1);
+    assert!(t2.contains("two"), "line2={:?}", t2);
+}
+
+#[test]
+fn display_none_removes_box() {
+    let tree = layout("<body><p>visible</p><p style=\"display: none\">hidden</p></body>", "", 400.0);
+    let text = collect_text(&tree.root);
+    assert!(text.contains("visible"));
+    assert!(!text.contains("hidden"));
+}
+
+#[test]
+fn headings_use_ua_font_sizes() {
+    let tree = layout("<body><h1>big</h1><p>small</p></body>", "", 400.0);
+    let h1 = find(&tree.root, &|b| {
+        b.kind == BoxKind::Block && b.element.is_some() && (b.props.font.size_px - 32.0).abs() < 0.01
+    });
+    assert!(h1.is_some(), "h1 with 32px font not found");
+}
+
+#[test]
+fn replaced_box_gets_size() {
+    let tree = layout("<body><p>a<img src=x width=\"50\" height=\"20\">b</p></body>", "img { width: 50px; height: 20px }", 400.0);
+    let img = find(&tree.root, &|b| b.kind == BoxKind::Replaced);
+    assert!(img.is_some());
+    let img = img.unwrap();
+    assert!((img.width - 50.0).abs() < 0.01 && (img.height - 20.0).abs() < 0.01);
+}
+
+fn collect_text(b: &BoxNode) -> String {
+    let mut s = b.text.clone();
+    for c in &b.children {
+        s.push_str(&collect_text(c));
+    }
+    s
+}
+
+// ---- images, floats, alt (image support) ----------------------------------
+
+fn img_element(doc: &donnatella_dom::Document) -> donnatella_dom::NodeId {
+    doc.get_elements_by_tag_name("img")[0]
+}
+
+#[test]
+fn img_attr_width_height_used() {
+    let doc = donnatella_html::parse("<body><img src=\"x.png\" width=\"80\" height=\"40\"></body>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let img = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Replaced).unwrap();
+    assert_eq!(img.width, 80.0);
+    assert_eq!(img.height, 40.0);
+    assert!(img.element.is_some());
+}
+
+#[test]
+fn img_natural_size_and_aspect() {
+    let doc = donnatella_html::parse("<body><img src=\"x.png\"></body>");
+    let el = img_element(&doc);
+    let mut natural = std::collections::HashMap::new();
+    natural.insert(el, (200u32, 100u32));
+    let tree = donnatella_layout::build_and_layout_with_images(&doc, "", 400.0, &donnatella_layout::MockMetrics, &natural);
+    let img = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Replaced).unwrap();
+    assert_eq!(img.width, 200.0);
+    assert_eq!(img.height, 100.0);
+
+    // only CSS width given -> height derived from aspect ratio
+    let doc = donnatella_html::parse("<body><img src=\"x.png\"></body>");
+    let el = img_element(&doc);
+    let mut natural = std::collections::HashMap::new();
+    natural.insert(el, (200u32, 100u32));
+    let tree = donnatella_layout::build_and_layout_with_images(
+        &doc,
+        "img { width: 50px }",
+        400.0,
+        &donnatella_layout::MockMetrics,
+        &natural,
+    );
+    let img = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Replaced).unwrap();
+    assert_eq!(img.width, 50.0);
+    assert_eq!(img.height, 25.0);
+}
+
+#[test]
+fn img_default_placeholder_size() {
+    let doc = donnatella_html::parse("<body><img src=\"missing.png\"></body>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let img = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Replaced).unwrap();
+    assert_eq!((img.width, img.height), (300.0, 150.0));
+}
+
+#[test]
+fn img_alt_text_carried_to_box() {
+    let doc = donnatella_html::parse("<body><img src=\"x.png\" alt=\"a red square\" title=\"tooltip\"></body>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let img = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Replaced).unwrap();
+    assert_eq!(img.alt_text.as_deref(), Some("a red square"));
+    let el = img.element.unwrap();
+    assert_eq!(doc.get_attribute(el, "title"), Some("tooltip"));
+}
+
+#[test]
+fn float_left_pushes_text_right() {
+    let doc = donnatella_html::parse(
+        "<body><img src=\"x.png\" width=\"60\" height=\"60\" align=\"left\"><p>hello world this wraps around</p></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let img = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Replaced).unwrap();
+    // floated to the left content edge (body margin 8px)
+    assert!((img.x - 8.0).abs() < 0.01, "img.x={}", img.x);
+    assert_eq!(img.y, 8.0);
+    // first text line starts right of the float
+    let line = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Line).unwrap();
+    assert!(line.x >= img.x + img.width - 0.01, "line.x={} img right={}", line.x, img.x + img.width);
+}
+
+#[test]
+fn float_right_via_css() {
+    let doc = donnatella_html::parse(
+        "<body><div style=\"float: right; width: 60px; height: 60px; background-color: red\"></div><p>text</p></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let fl = find(&tree.root, &|b| b.props.float == donnatella_layout::FloatSide::Right).unwrap();
+    // floated to the right content edge: body content width = 400 - 16 = 384
+    assert!((fl.x + fl.width - (8.0 + 384.0)).abs() < 0.01, "fl.x={} w={}", fl.x, fl.width);
+    let line = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Line).unwrap();
+    assert!(line.x + line.width <= fl.x + 0.01, "line should end before right float");
+}
+
+#[test]
+fn text_align_right() {
+    let doc = donnatella_html::parse("<body><p style=\"text-align: right\">hi</p></body>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let line = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Line).unwrap();
+    let run = &line.children[0];
+    // right-aligned: run's right edge at content right edge (400 - 8 margin)
+    assert!((run.x + run.width - (400.0 - 8.0)).abs() < 0.01, "run right={}", run.x + run.width);
+}
+
+#[test]
+fn position_absolute_uses_viewport_containing_block() {
+    let doc = donnatella_html::parse(
+        "<body><p>flow text</p><div style=\"position: absolute; top: 40px; left: 100px; width: 50px; height: 30px; background-color: blue\"></div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let abs = find(&tree.root, &|b| b.props.position == donnatella_layout::Position::Absolute).unwrap();
+    // no positioned ancestor -> initial containing block (the viewport at
+    // document origin), so offsets are relative to (0, 0), not body's box
+    assert!((abs.x - 100.0).abs() < 0.01, "abs.x={}", abs.x);
+    assert!((abs.y - 40.0).abs() < 0.01, "abs.y={}", abs.y);
+    assert_eq!(abs.width, 50.0);
+    assert_eq!(abs.height, 30.0);
+    // out of flow: the paragraph keeps its normal flow position
+    let body_id = tree.root.children[0].element;
+    let p = find(&tree.root, &|b| {
+        b.element.is_some() && b.element != body_id && b.kind == BoxKind::Block
+    }).unwrap();
+    assert!(p.y < abs.y, "p.y={} abs.y={}", p.y, abs.y);
+}
+
+#[test]
+fn position_absolute_right_bottom_offsets() {
+    let doc = donnatella_html::parse(
+        "<body><div style=\"position: absolute; right: 10px; bottom: 20px; width: 40px; height: 20px\"></div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let abs = find(&tree.root, &|b| b.props.position == donnatella_layout::Position::Absolute).unwrap();
+    // no positioned ancestor -> viewport containing block; body margin 8
+    // right: 10 relative to viewport width 400, minus body margin offset
+    assert!((abs.x + abs.width - (400.0 - 10.0)).abs() < 0.01, "abs right={}", abs.x + abs.width);
+}
+
+#[test]
+fn position_relative_shifts_whole_box_without_affecting_flow() {
+    let doc = donnatella_html::parse(
+        "<body><p>first</p><p style=\"position: relative; left: 20px; top: 10px\">second</p><p>third</p></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let run_of = |word: &str| {
+        find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text.contains(word)).unwrap()
+    };
+    let second = run_of("second");
+    let third = run_of("third");
+    let first = run_of("first");
+    // the whole box (text included) is shifted right 20 / down 10 from its
+    // flow position (flow x = 8; flow y = 8 + 16+19.2+16 (first p) + 16 (own
+    // margin-top) = 75.2)
+    assert!((second.x - 28.0).abs() < 0.01, "second.x={}", second.x);
+    assert!((second.y - (75.2 + 10.0)).abs() < 0.01, "second.y={}", second.y);
+    // the following paragraph's flow position is unaffected by the shift
+    assert!(third.y > first.y && (third.x - first.x).abs() < 0.01, "third=({},{}))", third.x, third.y);
+}
+
+#[test]
+fn clear_both_pushes_block_below_floats() {
+    let doc = donnatella_html::parse(
+        "<body><div style=\"float: left; width: 50px; height: 100px; background-color: red\"></div><p style=\"clear: both\">below</p></body>",
+    );
+    let p_id = doc.get_elements_by_tag_name("p")[0];
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let p = find(&tree.root, &|b| b.element == Some(p_id)).unwrap();
+    // float occupies y in [8, 108]; the cleared p must start at or below 108
+    assert!(p.y >= 108.0 - 0.01, "p.y={}", p.y);
+    // and its text line sits inside it
+    let run = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text.contains("below")).unwrap();
+    assert!(run.y >= p.y - 0.01, "run.y={} p.y={}", run.y, p.y);
+}
+
+#[test]
+fn root_background_propagates_from_html_element() {
+    let doc = donnatella_html::parse("<html style=\"background-color: blue\"><body><p>hi</p></body></html>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let bg = tree.root.props.background.expect("canvas background");
+    assert_eq!(bg, donnatella_css::Color { r: 0, g: 0, b: 255, a: 1.0 });
+}

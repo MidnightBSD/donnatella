@@ -1,16 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/loom-dom",
-    "crates/loom-html",
-    "crates/loom-xml",
-    "crates/loom-css",
-    "crates/loom-layout",
-    "crates/loom-render",
-    "crates/loom-net",
-    "crates/loom-js",
-    "apps/loom-dump",
-    "apps/loom-browser",
+    "crates/donnatella-dom",
+    "crates/donnatella-html",
+    "crates/donnatella-xml",
+    "crates/donnatella-css",
+    "crates/donnatella-layout",
+    "crates/donnatella-render",
+    "crates/donnatella-net",
+    "crates/donnatella-js",
+    "apps/donnatella-dump",
+    "apps/donnatella-browser",
 ]
 
 [workspace.package]

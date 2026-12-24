@@ -1,0 +1,782 @@
+//! Selector parsing (from a rule prelude token run), specificity, and
+//! matching against a `donnatella-dom` document.
+//!
+//! Supported: type and universal selectors, `#id`, `.class`, attribute
+//! selectors (`[a]`, `[a=v]`, `[a~=v]`, `[a|=v]`, `[a^=v]`, `[a$=v]`, `[a*=v]`,
+//! with optional `i`/`s` flag), combinators (descendant, `>`, `+`, `~`),
+//! pseudo-classes (`:first-child`, `:last-child`, `:only-child`,
+//! `:nth-child()`, `:nth-last-child()`, `:first-of-type`, `:last-of-type`,
+//! `:only-of-type`, `:nth-of-type()`, `:empty`, `:root`, `:not()`,
+//! `:is()`/`:where()`, `:hover`, `:active`, `:focus`, `:link`, `:visited`,
+//! `:checked`, `:disabled`, `:enabled`) and pseudo-elements (`::before`,
+//! `::after`, `::first-line`, `::first-letter` — parsed, matched as the
+//! originating element for now).
+
+use crate::tokenizer::Token;
+use donnatella_dom::{Document, NodeId, NodeKind};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Combinator {
+    Descendant,
+    Child,
+    NextSibling,
+    LaterSibling,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttrOp {
+    Exists,
+    Equals,
+    Includes,   // ~=
+    DashMatch,  // |=
+    StartsWith, // ^=
+    EndsWith,   // $=
+    Substring,  // *=
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttrSelector {
+    pub name: String,
+    pub op: AttrOp,
+    pub value: String,
+    pub case_insensitive: bool,
+}
+
+/// an+b microsyntax
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnPlusB {
+    pub a: i32,
+    pub b: i32,
+}
+
+impl AnPlusB {
+    pub fn matches(&self, index: i32) -> bool {
+        // index is 1-based
+        if self.a == 0 {
+            index == self.b
+        } else {
+            let diff = index - self.b;
+            diff % self.a == 0 && diff / self.a >= 0
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PseudoClass {
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    NthChild(AnPlusB),
+    NthLastChild(AnPlusB),
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    NthOfType(AnPlusB),
+    NthLastOfType(AnPlusB),
+    Empty,
+    Root,
+    Not(Vec<Selector>),
+    Is(Vec<Selector>),
+    Where(Vec<Selector>),
+    Hover,
+    Active,
+    Focus,
+    Link,
+    Visited,
+    Checked,
+    Disabled,
+    Enabled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PseudoElement {
+    Before,
+    After,
+    FirstLine,
+    FirstLetter,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Compound {
+    pub type_selector: Option<String>, // None = universal or absent
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+    pub attrs: Vec<AttrSelector>,
+    pub pseudo_classes: Vec<PseudoClass>,
+    pub pseudo_element: Option<PseudoElement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selector {
+    /// compounds left-to-right; combinators[i] sits between compounds[i] and
+    /// compounds[i+1]
+    pub compounds: Vec<Compound>,
+    pub combinators: Vec<Combinator>,
+}
+
+/// (a, b, c) specificity per CSS spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Specificity {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+impl Specificity {
+    pub const ZERO: Specificity = Specificity { a: 0, b: 0, c: 0 };
+    pub fn add(&mut self, other: &Specificity) {
+        self.a += other.a;
+        self.b += other.b;
+        self.c += other.c;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectorError(pub String);
+
+// ---- parsing ---------------------------------------------------------------
+
+struct SelParser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> SelParser<'a> {
+    fn peek(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos)
+    }
+    fn peek_at(&self, n: usize) -> Option<&'a Token> {
+        self.tokens.get(self.pos + n)
+    }
+    fn bump(&mut self) -> Option<&'a Token> {
+        let t = self.tokens.get(self.pos);
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(Token::WhiteSpace)) {
+            self.pos += 1;
+        }
+    }
+}
+
+/// Parse a selector list from prelude tokens.
+pub fn parse_selector_list(tokens: &[Token]) -> Result<Vec<Selector>, SelectorError> {
+    let mut p = SelParser { tokens, pos: 0 };
+    let mut sels = Vec::new();
+    loop {
+        p.skip_ws();
+        if p.peek().is_none() {
+            break;
+        }
+        sels.push(parse_selector(&mut p)?);
+        p.skip_ws();
+        match p.peek() {
+            Some(Token::Delim(',')) => {
+                p.bump();
+            }
+            None | Some(Token::Eof) => break,
+            Some(t) => return Err(SelectorError(format!("unexpected token {:?}", t))),
+        }
+    }
+    if sels.is_empty() {
+        return Err(SelectorError("empty selector".into()));
+    }
+    Ok(sels)
+}
+
+fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
+    let mut compounds = Vec::new();
+    let mut combinators = Vec::new();
+    let mut pending_combinator: Option<Combinator> = None;
+    let mut seen_ws = false;
+    loop {
+        p.skip_ws();
+        if matches!(p.peek(), Some(Token::WhiteSpace)) {
+            // skip_ws already consumed; detect ws before current token
+        }
+        // detect whitespace combinator: we need to know if ws preceded token
+        // — handled by checking if previous bump was ws; simpler: track here
+        match p.peek() {
+            None | Some(Token::Eof) => break,
+            Some(Token::Delim(',')) => break,
+            Some(Token::Delim('>')) | Some(Token::Delim('+')) | Some(Token::Delim('~')) => {
+                let c = match p.bump() {
+                    Some(Token::Delim('>')) => Combinator::Child,
+                    Some(Token::Delim('+')) => Combinator::NextSibling,
+                    Some(Token::Delim('~')) => Combinator::LaterSibling,
+                    _ => unreachable!(),
+                };
+                pending_combinator = Some(c);
+                seen_ws = false;
+                continue;
+            }
+            _ => {}
+        }
+        // whitespace before this token implies descendant combinator if we
+        // already have a compound and no explicit combinator
+        if !compounds.is_empty() && seen_ws && pending_combinator.is_none() {
+            pending_combinator = Some(Combinator::Descendant);
+        }
+        if !compounds.is_empty() {
+            combinators.push(pending_combinator.take().unwrap_or(Combinator::Descendant));
+        }
+        compounds.push(parse_compound(p)?);
+        // mark that next loop iteration may see whitespace
+        seen_ws = false;
+        // peek: if next is ws, set flag
+        let save = p.pos;
+        p.skip_ws();
+        if p.pos > save {
+            seen_ws = true;
+        }
+    }
+    if compounds.is_empty() {
+        return Err(SelectorError("empty compound".into()));
+    }
+    Ok(Selector {
+        compounds,
+        combinators,
+    })
+}
+
+fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
+    let mut c = Compound::default();
+    let mut any = false;
+    loop {
+        match p.peek() {
+            Some(Token::Ident(name)) => {
+                c.type_selector = Some(name.to_ascii_lowercase());
+                p.bump();
+                any = true;
+            }
+            Some(Token::Delim('*')) => {
+                p.bump();
+                any = true; // universal
+            }
+            Some(Token::Hash(id)) => {
+                c.id = Some(id.clone());
+                p.bump();
+                any = true;
+            }
+            Some(Token::Delim('.')) => {
+                p.bump();
+                match p.bump() {
+                    Some(Token::Ident(name)) => {
+                        c.classes.push(name.clone());
+                        any = true;
+                    }
+                    t => return Err(SelectorError(format!("expected class name, got {:?}", t))),
+                }
+            }
+            Some(Token::Delim('[')) => {
+                p.bump();
+                c.attrs.push(parse_attr(p)?);
+                any = true;
+            }
+            Some(Token::Delim(':')) => {
+                p.bump();
+                if matches!(p.peek(), Some(Token::Delim(':'))) {
+                    p.bump();
+                    c.pseudo_element = Some(parse_pseudo_element(p)?);
+                } else {
+                    c.pseudo_classes.push(parse_pseudo_class(p)?);
+                }
+                any = true;
+            }
+            _ => break,
+        }
+    }
+    if !any {
+        return Err(SelectorError("empty compound".into()));
+    }
+    Ok(c)
+}
+
+fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
+    p.skip_ws();
+    let name = match p.bump() {
+        Some(Token::Ident(n)) => n.to_ascii_lowercase(),
+        t => return Err(SelectorError(format!("expected attr name, got {:?}", t))),
+    };
+    p.skip_ws();
+    let mut op = AttrOp::Exists;
+    let mut value = String::new();
+    let mut case_insensitive = false;
+    match p.peek() {
+        Some(Token::Delim(']')) => {
+            p.bump();
+            return Ok(AttrSelector {
+                name,
+                op,
+                value,
+                case_insensitive,
+            });
+        }
+        Some(Token::Delim('=')) => {
+            p.bump();
+            op = AttrOp::Equals;
+        }
+        Some(Token::Delim('~')) if matches!(p.peek_at(1), Some(Token::Delim('='))) => {
+            p.bump();
+            p.bump();
+            op = AttrOp::Includes;
+        }
+        Some(Token::Delim('|')) if matches!(p.peek_at(1), Some(Token::Delim('='))) => {
+            p.bump();
+            p.bump();
+            op = AttrOp::DashMatch;
+        }
+        Some(Token::Delim('^')) if matches!(p.peek_at(1), Some(Token::Delim('='))) => {
+            p.bump();
+            p.bump();
+            op = AttrOp::StartsWith;
+        }
+        Some(Token::Delim('$')) if matches!(p.peek_at(1), Some(Token::Delim('='))) => {
+            p.bump();
+            p.bump();
+            op = AttrOp::EndsWith;
+        }
+        Some(Token::Delim('*')) if matches!(p.peek_at(1), Some(Token::Delim('='))) => {
+            p.bump();
+            p.bump();
+            op = AttrOp::Substring;
+        }
+        t => return Err(SelectorError(format!("bad attr operator {:?}", t))),
+    }
+    p.skip_ws();
+    match p.bump() {
+        Some(Token::Ident(v)) => value = v.clone(),
+        Some(Token::Str(v)) => value = v.clone(),
+        t => return Err(SelectorError(format!("expected attr value, got {:?}", t))),
+    }
+    p.skip_ws();
+    // optional case flag
+    if let Some(Token::Ident(flag)) = p.peek() {
+        if flag.eq_ignore_ascii_case("i") {
+            case_insensitive = true;
+            p.bump();
+            p.skip_ws();
+        } else if flag.eq_ignore_ascii_case("s") {
+            p.bump();
+            p.skip_ws();
+        }
+    }
+    match p.bump() {
+        Some(Token::Delim(']')) => {}
+        t => return Err(SelectorError(format!("expected ']', got {:?}", t))),
+    }
+    Ok(AttrSelector {
+        name,
+        op,
+        value,
+        case_insensitive,
+    })
+}
+
+fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorError> {
+    match p.bump() {
+        Some(Token::Ident(name)) => match name.to_ascii_lowercase().as_str() {
+            "before" => Ok(PseudoElement::Before),
+            "after" => Ok(PseudoElement::After),
+            "first-line" => Ok(PseudoElement::FirstLine),
+            "first-letter" => Ok(PseudoElement::FirstLetter),
+            other => Err(SelectorError(format!("unknown pseudo-element ::{}", other))),
+        },
+        t => Err(SelectorError(format!("expected pseudo-element, got {:?}", t))),
+    }
+}
+
+fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
+    // the tokenizer emits `name(` as a single Function token
+    let (name, args) = match p.bump() {
+        Some(Token::Function(f)) => {
+            let args = consume_function_args(p);
+            (f.to_ascii_lowercase(), Some(args))
+        }
+        Some(Token::Ident(n)) => (n.to_ascii_lowercase(), None),
+        t => return Err(SelectorError(format!("expected pseudo-class, got {:?}", t))),
+    };
+    if let Some(args) = args {
+        let arg_str = crate::values::tokens_to_string(&args);
+        return match name.as_str() {
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                let ab = parse_an_plus_b(&arg_str)?;
+                Ok(match name.as_str() {
+                    "nth-child" => PseudoClass::NthChild(ab),
+                    "nth-last-child" => PseudoClass::NthLastChild(ab),
+                    "nth-of-type" => PseudoClass::NthOfType(ab),
+                    _ => PseudoClass::NthLastOfType(ab),
+                })
+            }
+            "not" | "is" | "where" => {
+                let sels = parse_selector_list(&args)?;
+                Ok(match name.as_str() {
+                    "not" => PseudoClass::Not(sels),
+                    "is" => PseudoClass::Is(sels),
+                    _ => PseudoClass::Where(sels),
+                })
+            }
+            "has" => Err(SelectorError(":has() not supported yet".into())),
+            other => Err(SelectorError(format!("unknown functional pseudo :{}(...)", other))),
+        };
+    }
+    Ok(match name.as_str() {
+        "first-child" => PseudoClass::FirstChild,
+        "last-child" => PseudoClass::LastChild,
+        "only-child" => PseudoClass::OnlyChild,
+        "first-of-type" => PseudoClass::FirstOfType,
+        "last-of-type" => PseudoClass::LastOfType,
+        "only-of-type" => PseudoClass::OnlyOfType,
+        "empty" => PseudoClass::Empty,
+        "root" => PseudoClass::Root,
+        "hover" => PseudoClass::Hover,
+        "active" => PseudoClass::Active,
+        "focus" => PseudoClass::Focus,
+        "link" => PseudoClass::Link,
+        "visited" => PseudoClass::Visited,
+        "checked" => PseudoClass::Checked,
+        "disabled" => PseudoClass::Disabled,
+        "enabled" => PseudoClass::Enabled,
+        other => return Err(SelectorError(format!("unknown pseudo-class :{}", other))),
+    })
+}
+
+fn consume_function_args(p: &mut SelParser) -> Vec<Token> {
+    let mut args = Vec::new();
+    let mut depth = 1;
+    loop {
+        match p.bump() {
+            None => break,
+            Some(Token::Delim(')')) => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                args.push(Token::Delim(')'));
+            }
+            Some(Token::Delim('(')) => {
+                depth += 1;
+                args.push(Token::Delim('('));
+            }
+            Some(t) => args.push(t.clone()),
+        }
+    }
+    args
+}
+
+/// Parse the `an+b` microsyntax (e.g. "odd", "even", "3n+1", "-n+6", "5").
+pub fn parse_an_plus_b(input: &str) -> Result<AnPlusB, SelectorError> {
+    let s: String = input.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    if s == "odd" {
+        return Ok(AnPlusB { a: 2, b: 1 });
+    }
+    if s == "even" {
+        return Ok(AnPlusB { a: 2, b: 0 });
+    }
+    if let Some(idx) = s.find('n') {
+        let a_str = &s[..idx];
+        let b_str = &s[idx + 1..];
+        let a = if a_str.is_empty() || a_str == "+" {
+            1
+        } else if a_str == "-" {
+            -1
+        } else {
+            a_str
+                .parse::<i32>()
+                .map_err(|_| SelectorError(format!("bad an+b: {}", input)))?
+        };
+        let b = if b_str.is_empty() {
+            0
+        } else {
+            b_str
+                .parse::<i32>()
+                .map_err(|_| SelectorError(format!("bad an+b: {}", input)))?
+        };
+        Ok(AnPlusB { a, b })
+    } else {
+        let b = s
+            .parse::<i32>()
+            .map_err(|_| SelectorError(format!("bad an+b: {}", input)))?;
+        Ok(AnPlusB { a: 0, b })
+    }
+}
+
+impl Selector {
+    pub fn specificity(&self) -> Specificity {
+        let mut s = Specificity::ZERO;
+        for c in &self.compounds {
+            if c.id.is_some() {
+                s.a += 1;
+            }
+            s.b += c.classes.len() as u32 + c.attrs.len() as u32 + c.pseudo_classes.len() as u32;
+            if c.type_selector.is_some() {
+                s.c += 1;
+            }
+            if c.pseudo_element.is_some() {
+                s.c += 1;
+            }
+            // :not()/:is() take the specificity of their most specific argument
+            for pc in &c.pseudo_classes {
+                match pc {
+                    PseudoClass::Not(sels) | PseudoClass::Is(sels) => {
+                        if let Some(max) = sels.iter().map(|s| s.specificity()).max() {
+                            s.add(&max);
+                        }
+                    }
+                    PseudoClass::Where(_) => {} // zero specificity
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
+}
+
+// ---- matching ---------------------------------------------------------------
+
+/// Dynamic pseudo-class state supplied at match time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PseudoState {
+    pub hover: bool,
+    pub active: bool,
+    pub focus: bool,
+    pub visited: bool,
+}
+
+/// Does `selector` match element `el` in `doc`?
+pub fn matches_selector(doc: &Document, el: NodeId, sel: &Selector, state: &PseudoState) -> bool {
+    if !matches!(doc.kind(el), NodeKind::Element { .. }) {
+        return false;
+    }
+    // right-to-left matching
+    match_from(doc, el, sel, sel.compounds.len() - 1, state)
+}
+
+fn match_from(doc: &Document, el: NodeId, sel: &Selector, idx: usize, state: &PseudoState) -> bool {
+    if !match_compound(doc, el, &sel.compounds[idx], state) {
+        return false;
+    }
+    if idx == 0 {
+        return true;
+    }
+    let comb = &sel.combinators[idx - 1];
+    match comb {
+        Combinator::Child => {
+            if let Some(p) = doc.parent(el) {
+                if matches!(doc.kind(p), NodeKind::Element { .. }) {
+                    return match_from(doc, p, sel, idx - 1, state);
+                }
+            }
+            false
+        }
+        Combinator::Descendant => {
+            let mut p = doc.parent(el);
+            while let Some(id) = p {
+                if matches!(doc.kind(id), NodeKind::Element { .. })
+                    && match_from(doc, id, sel, idx - 1, state)
+                {
+                    return true;
+                }
+                p = doc.parent(id);
+            }
+            false
+        }
+        Combinator::NextSibling => {
+            if let Some(s) = doc.prev_sibling(el) {
+                if matches!(doc.kind(s), NodeKind::Element { .. }) {
+                    return match_from(doc, s, sel, idx - 1, state);
+                }
+            }
+            false
+        }
+        Combinator::LaterSibling => {
+            let mut s = doc.prev_sibling(el);
+            while let Some(id) = s {
+                if matches!(doc.kind(id), NodeKind::Element { .. })
+                    && match_from(doc, id, sel, idx - 1, state)
+                {
+                    return true;
+                }
+                s = doc.prev_sibling(id);
+            }
+            false
+        }
+    }
+}
+
+fn element_index_among_siblings(doc: &Document, el: NodeId) -> i32 {
+    doc.parent(el)
+        .map(|p| {
+            doc.children(p)
+                .iter()
+                .position(|&c| c == el)
+                .map(|i| i as i32 + 1)
+                .unwrap_or(1)
+        })
+        .unwrap_or(1)
+}
+
+fn element_count_among_siblings(doc: &Document, el: NodeId) -> i32 {
+    doc.parent(el)
+        .map(|p| {
+            doc.children(p)
+                .iter()
+                .filter(|&&c| matches!(doc.kind(c), NodeKind::Element { .. }))
+                .count() as i32
+        })
+        .unwrap_or(1)
+}
+
+fn type_index(doc: &Document, el: NodeId) -> (i32, i32) {
+    // (1-based index among same-tag siblings, total same-tag count)
+    let name = doc.element_name(el).unwrap_or("").to_ascii_lowercase();
+    if let Some(p) = doc.parent(el) {
+        let same: Vec<NodeId> = doc
+            .children(p)
+            .iter()
+            .copied()
+            .filter(|&c| {
+                matches!(doc.kind(c), NodeKind::Element { .. })
+                    && doc.element_name(c).unwrap_or("").to_ascii_lowercase() == name
+            })
+            .collect();
+        let idx = same.iter().position(|&c| c == el).map(|i| i as i32 + 1).unwrap_or(1);
+        (idx, same.len() as i32)
+    } else {
+        (1, 1)
+    }
+}
+
+fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState) -> bool {
+    if let Some(t) = &c.type_selector {
+        if doc.element_name(el).map(|n| n.to_ascii_lowercase()) != Some(t.clone()) {
+            return false;
+        }
+    }
+    if let Some(id) = &c.id {
+        if doc.get_attribute(el, "id") != Some(id.as_str()) {
+            return false;
+        }
+    }
+    for class in &c.classes {
+        let have = doc
+            .get_attribute(el, "class")
+            .map(|v| v.split_whitespace().any(|w| w == class))
+            .unwrap_or(false);
+        if !have {
+            return false;
+        }
+    }
+    for a in &c.attrs {
+        if !match_attr(doc, el, a) {
+            return false;
+        }
+    }
+    for pc in &c.pseudo_classes {
+        if !match_pseudo(doc, el, pc, state) {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_attr(doc: &Document, el: NodeId, a: &AttrSelector) -> bool {
+    let v = match doc.get_attribute(el, &a.name) {
+        Some(v) => v,
+        None => return false,
+    };
+    let (v, want) = if a.case_insensitive {
+        (v.to_ascii_lowercase(), a.value.to_ascii_lowercase())
+    } else {
+        (v.to_string(), a.value.clone())
+    };
+    match a.op {
+        AttrOp::Exists => true,
+        AttrOp::Equals => v == want,
+        AttrOp::Includes => v.split_whitespace().any(|w| w == want),
+        AttrOp::DashMatch => v == want || v.starts_with(&format!("{}-", want)),
+        AttrOp::StartsWith => !want.is_empty() && v.starts_with(&want),
+        AttrOp::EndsWith => !want.is_empty() && v.ends_with(&want),
+        AttrOp::Substring => !want.is_empty() && v.contains(&want),
+    }
+}
+
+fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoState) -> bool {
+    match pc {
+        PseudoClass::FirstChild => doc.prev_sibling(el).is_none(),
+        PseudoClass::LastChild => doc.next_sibling(el).is_none(),
+        PseudoClass::OnlyChild => {
+            doc.prev_sibling(el).is_none() && doc.next_sibling(el).is_none()
+        }
+        PseudoClass::NthChild(ab) => ab.matches(element_index_among_siblings(doc, el)),
+        PseudoClass::NthLastChild(ab) => {
+            ab.matches(element_count_among_siblings(doc, el) - element_index_among_siblings(doc, el) + 1)
+        }
+        PseudoClass::FirstOfType => type_index(doc, el).0 == 1,
+        PseudoClass::LastOfType => {
+            let (i, n) = type_index(doc, el);
+            i == n
+        }
+        PseudoClass::OnlyOfType => type_index(doc, el).1 == 1,
+        PseudoClass::NthOfType(ab) => ab.matches(type_index(doc, el).0),
+        PseudoClass::NthLastOfType(ab) => {
+            let (i, n) = type_index(doc, el);
+            ab.matches(n - i + 1)
+        }
+        PseudoClass::Empty => {
+            doc.children(el).iter().all(|&c| {
+                matches!(doc.kind(c), NodeKind::Comment { .. })
+                    || matches!(doc.kind(c), NodeKind::Text { data } if data.chars().all(|ch| ch.is_whitespace()))
+            })
+        }
+        PseudoClass::Root => doc.parent(el) == Some(donnatella_dom::DOCUMENT_NODE),
+        PseudoClass::Not(sels) => !sels
+            .iter()
+            .any(|s| matches_selector(doc, el, s, state)),
+        PseudoClass::Is(sels) | PseudoClass::Where(sels) => sels
+            .iter()
+            .any(|s| matches_selector(doc, el, s, state)),
+        PseudoClass::Hover => state.hover,
+        PseudoClass::Active => state.active,
+        PseudoClass::Focus => state.focus,
+        PseudoClass::Link => {
+            matches!(doc.element_name(el), Some("a") | Some("area"))
+                && doc.has_attribute(el, "href")
+        }
+        PseudoClass::Visited => state.visited,
+        PseudoClass::Checked => {
+            (matches!(doc.element_name(el), Some("input"))
+                && doc
+                    .get_attribute(el, "type")
+                    .map(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"))
+                    .unwrap_or(false)
+                && doc.has_attribute(el, "checked"))
+                || matches!(doc.element_name(el), Some("option")) && doc.has_attribute(el, "selected")
+        }
+        PseudoClass::Disabled => {
+            matches!(
+                doc.element_name(el),
+                Some("input") | Some("button") | Some("select") | Some("textarea") | Some("option")
+            ) && doc.has_attribute(el, "disabled")
+        }
+        PseudoClass::Enabled => {
+            matches!(
+                doc.element_name(el),
+                Some("input") | Some("button") | Some("select") | Some("textarea") | Some("option")
+            ) && !doc.has_attribute(el, "disabled")
+        }
+    }
+}
+
+/// Specificity of a selector list = max of its selectors.
+pub fn selector_list_matches(
+    doc: &Document,
+    el: NodeId,
+    sels: &[Selector],
+    state: &PseudoState,
+) -> bool {
+    sels.iter().any(|s| matches_selector(doc, el, s, state))
+}

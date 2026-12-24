@@ -1,0 +1,852 @@
+//! Block + inline layout. Positions every box in the tree (absolute
+//! coordinates, origin at the viewport top-left).
+//!
+//! Phase-3 scope: block layout with width/margin/padding/border, height
+//! auto, simple greedy line breaking for inline content, text-align,
+//! replaced boxes, floats with `clear`, and `position`
+//! static/relative/absolute/fixed. No margin collapsing or table layout
+//! yet (documented deviations).
+
+use crate::box_tree::{BoxKind, BoxNode, BoxTree, ClearSide, FloatSide, LineHeight, Position, ResolvedProps, TextAlign};
+use donnatella_css::{FontSpec, Length};
+use donnatella_dom::NodeId;
+use std::cell::Cell;
+
+/// A placed float rectangle (absolute coords).
+#[derive(Clone, Copy, Debug)]
+pub struct FloatRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub side: FloatSide,
+}
+
+impl FloatRect {
+    /// Does this float intrude into the vertical band [y0, y1)?
+    fn intrudes(&self, y0: f64, y1: f64) -> bool {
+        self.y < y1 && self.y + self.h > y0
+    }
+}
+
+/// Width of all left/right floats intruding into [y0, y1).
+fn float_intrusion(floats: &[FloatRect], y0: f64, y1: f64, side: FloatSide) -> f64 {
+    floats
+        .iter()
+        .filter(|f| f.side == side && f.intrudes(y0, y1))
+        .map(|f| f.w)
+        .sum()
+}
+
+/// Text measurement, supplied by the renderer (pango in `donnatella-render`, a
+/// mock in tests) so this crate stays toolkit-independent.
+pub trait FontMetrics {
+    /// width of `text` in px at the given font
+    fn text_width(&self, text: &str, font: &FontSpec) -> f64;
+    /// natural line height in px for the font
+    fn natural_line_height(&self, font: &FontSpec) -> f64;
+}
+
+pub struct Layout<'a> {
+    pub metrics: &'a dyn FontMetrics,
+    pub root_font_size: f64,
+    /// viewport width, set by [`Layout::run`]; used for `position: fixed`
+    pub viewport_width: Cell<f64>,
+}
+
+impl<'a> Layout<'a> {
+    pub fn new(metrics: &'a dyn FontMetrics) -> Self {
+        Layout {
+            metrics,
+            root_font_size: 16.0,
+            viewport_width: Cell::new(0.0),
+        }
+    }
+
+    pub fn run(&self, tree: &mut BoxTree, viewport_width: f64) {
+        self.viewport_width.set(viewport_width);
+        let mut floats = Vec::new();
+        layout_block_f(
+            &mut tree.root,
+            0.0,
+            0.0,
+            viewport_width,
+            self,
+            &mut floats,
+            (0.0, 0.0, viewport_width, f64::INFINITY),
+        );
+    }
+
+    fn em_base(&self, props: &ResolvedProps) -> f64 {
+        props.font.size_px
+    }
+
+    fn resolve_len(&self, l: &Length, props: &ResolvedProps, pct_base: Option<f64>) -> f64 {
+        l.to_px(self.em_base(props), self.root_font_size, pct_base)
+    }
+
+    fn line_height_px(&self, props: &ResolvedProps) -> f64 {
+        match props.line_height {
+            LineHeight::Normal => self.metrics.natural_line_height(&props.font),
+            LineHeight::Number(n) => n * props.font.size_px,
+            LineHeight::Length(ref l) => self.resolve_len(l, props, None),
+        }
+    }
+
+    /// CSS 10.4/10.7: clamp a used width by max-width then min-width
+    /// (min wins when min > max).
+    fn clamp_width(&self, w: f64, props: &ResolvedProps, pct_base: f64) -> f64 {
+        let mut w = w;
+        if let Some(mx) = props.max_width {
+            w = w.min(self.resolve_len(&mx, props, Some(pct_base)));
+        }
+        if let Some(mn) = props.min_width {
+            w = w.max(self.resolve_len(&mn, props, Some(pct_base)));
+        }
+        w
+    }
+
+    fn clamp_height(&self, h: f64, props: &ResolvedProps) -> f64 {
+        let mut h = h;
+        if let Some(mx) = props.max_height {
+            h = h.min(self.resolve_len(&mx, props, None));
+        }
+        if let Some(mn) = props.min_height {
+            h = h.max(self.resolve_len(&mn, props, None));
+        }
+        h
+    }
+}
+
+/// Containing block for absolutely positioned descendants:
+/// (x, y, width, height) of the padding box of the nearest positioned
+/// ancestor, or of the viewport.
+type Cb = (f64, f64, f64, f64);
+
+fn layout_block_f(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+) -> f64 {
+    let props = b.props.clone();
+    let margin = [
+        l.resolve_len(&props.margin[0], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[1], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[2], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[3], &props, Some(containing_width)),
+    ];
+    let padding = [
+        l.resolve_len(&props.padding[0], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[1], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[2], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[3], &props, Some(containing_width)),
+    ];
+    let border = [
+        l.resolve_len(&props.border_width[0], &props, None),
+        l.resolve_len(&props.border_width[1], &props, None),
+        l.resolve_len(&props.border_width[2], &props, None),
+        l.resolve_len(&props.border_width[3], &props, None),
+    ];
+
+    // width
+    let specified_width = props
+        .width
+        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
+    let (width, ml, _mr) = match specified_width {
+        Some(w) => {
+            let total = containing_width - w;
+            let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
+                (total / 2.0, total / 2.0)
+            } else if matches!(props.margin[3], Length::Auto) {
+                (total - margin[1], margin[1])
+            } else if matches!(props.margin[1], Length::Auto) {
+                (margin[3], total - margin[3])
+            } else {
+                (margin[3], margin[1])
+            };
+            (w, ml, mr)
+        }
+        None => (
+            containing_width - margin[1] - margin[3] - padding[1] - padding[3] - border[1] - border[3],
+            margin[3],
+            margin[1],
+        ),
+    };
+
+    b.x = x + ml;
+    b.y = y + margin[0];
+    b.width = width;
+
+    // `clear`: push this box's top edge below earlier floats
+    if props.clear != ClearSide::None {
+        let clear_y = floats
+            .iter()
+            .filter(|f| match (props.clear, f.side) {
+                (ClearSide::Left, FloatSide::Left) => true,
+                (ClearSide::Right, FloatSide::Right) => true,
+                (ClearSide::Both, _) => true,
+                _ => false,
+            })
+            .map(|f| f.y + f.h)
+            .fold(0.0, f64::max);
+        if clear_y > b.y {
+            b.y = clear_y;
+        }
+    }
+
+    let content_x = b.x + border[3] + padding[3];
+    let content_y = b.y + border[0] + padding[0];
+    let content_width = (width - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
+
+    // absolutely/fixed positioned children are taken out of flow
+    let mut abs: Vec<BoxNode> = Vec::new();
+    let mut i = 0;
+    while i < b.children.len() {
+        if matches!(b.children[i].props.position, Position::Absolute | Position::Fixed) {
+            abs.push(b.children.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+
+    // lay out children
+    let mut cursor_y = content_y;
+    let mut i = 0;
+    while i < b.children.len() {
+        if b.children[i].props.float != FloatSide::None
+            && b.children[i].kind != BoxKind::Block
+            && b.children[i].kind != BoxKind::AnonymousBlock
+        {
+            // floated inline-level/replaced box: place it and keep going
+            layout_float(&mut b.children[i], content_x, cursor_y, content_width, l, floats, cb);
+            i += 1;
+        } else if b.children[i].props.float != FloatSide::None {
+            // floated block box
+            layout_float(&mut b.children[i], content_x, cursor_y, content_width, l, floats, cb);
+            i += 1;
+        } else if b.children[i].kind == BoxKind::Block || b.children[i].kind == BoxKind::AnonymousBlock {
+            let h = layout_block_f(&mut b.children[i], content_x, cursor_y, content_width, l, floats, cb);
+            if b.children[i].props.position == Position::Relative {
+                let (dx, dy) = relative_offset(&b.children[i].props, l, content_width);
+                translate(&mut b.children[i], dx, dy);
+            }
+            cursor_y += h;
+            i += 1;
+        } else {
+            // gather inline run
+            let start = i;
+            while i < b.children.len()
+                && !matches!(b.children[i].kind, BoxKind::Block | BoxKind::AnonymousBlock)
+                && b.children[i].props.float == FloatSide::None
+            {
+                i += 1;
+            }
+            let run: Vec<BoxNode> = b.children[start..i].to_vec();
+            b.children.splice(start..i, Vec::new());
+            let (lines, run_height) = layout_inline_run_f(
+                run,
+                content_x,
+                cursor_y,
+                content_width,
+                l,
+                b.props.text_align,
+                floats,
+            );
+            let line_count = lines.len();
+            b.children.splice(start..start, lines);
+            i = start + line_count;
+            cursor_y += run_height;
+        }
+    }
+
+    let content_height = cursor_y - content_y;
+    let specified_height = props
+        .height
+        .map(|h| l.resolve_len(&h, &props, Some(containing_width)));
+    let used_height = l.clamp_height(specified_height.unwrap_or(content_height), &props);
+    b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
+
+    // place the out-of-flow children: against this block's padding box when
+    // it is itself positioned, otherwise against the inherited containing block
+    if !abs.is_empty() {
+        let child_cb: Cb = if props.position != Position::Static {
+            (
+                b.x + border[3],
+                b.y + border[0],
+                (b.width - border[1] - border[3]).max(0.0),
+                (b.height - border[0] - border[2]).max(0.0),
+            )
+        } else {
+            cb
+        };
+        for mut child in abs {
+            layout_abs(&mut child, child_cb, l, floats);
+            b.children.push(child);
+        }
+    }
+    margin[0] + b.height + margin[2]
+}
+
+/// Compute the (w, h) of a replaced box: CSS width/height > HTML width/height
+/// attrs > intrinsic size > 300x150, preserving aspect ratio when only one
+/// dimension is specified.
+fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
+    let css_w = b.props.width.map(|w| l.resolve_len(&w, &b.props, None));
+    let css_h = b.props.height.map(|h| l.resolve_len(&h, &b.props, None));
+    let (attr_w, attr_h) = b.attr_size.unwrap_or((0.0, 0.0));
+    let (nat_w, nat_h) = b.natural_size.unwrap_or((0.0, 0.0));
+    let has_attr_w = b.attr_size.map(|(w, _)| w > 0.0).unwrap_or(false);
+    let has_attr_h = b.attr_size.map(|(_, h)| h > 0.0).unwrap_or(false);
+    let aspect = if nat_w > 0.0 && nat_h > 0.0 {
+        Some(nat_h / nat_w)
+    } else {
+        None
+    };
+    let mut w = css_w
+        .or(if has_attr_w { Some(attr_w) } else { None })
+        .or(if nat_w > 0.0 { Some(nat_w) } else { None })
+        .unwrap_or(300.0);
+    let mut h = css_h
+        .or(if has_attr_h { Some(attr_h) } else { None })
+        .or(if nat_h > 0.0 { Some(nat_h) } else { None })
+        .unwrap_or(150.0);
+    if css_w.is_some() && css_h.is_none() && !has_attr_h {
+        if let Some(a) = aspect {
+            h = w * a;
+        }
+    }
+    if css_h.is_some() && css_w.is_none() && !has_attr_w {
+        if let Some(a) = aspect {
+            w = h / a;
+        }
+    }
+    (w, h)
+}
+
+/// Place a floated box at (content_x, y) and record its float rect.
+fn layout_float(
+    b: &mut BoxNode,
+    content_x: f64,
+    y: f64,
+    content_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+) {
+    let side = b.props.float;
+    // `clear` on a float pushes it below earlier floats
+    let mut y = y;
+    if b.props.clear != ClearSide::None {
+        let clear_y = floats
+            .iter()
+            .filter(|f| match (b.props.clear, f.side) {
+                (ClearSide::Left, FloatSide::Left) => true,
+                (ClearSide::Right, FloatSide::Right) => true,
+                (ClearSide::Both, _) => true,
+                _ => false,
+            })
+            .map(|f| f.y + f.h)
+            .fold(0.0, f64::max);
+        if clear_y > y {
+            y = clear_y;
+        }
+    }
+    if b.kind == BoxKind::Replaced {
+        let (w, h) = replaced_size(b, l);
+        let intr = float_intrusion(floats, y, y + h, side);
+        let x = match side {
+            FloatSide::Left => content_x + intr,
+            FloatSide::Right => content_x + content_width - intr - w,
+            FloatSide::None => content_x,
+        };
+        b.x = x;
+        b.y = y;
+        b.width = w;
+        b.height = h;
+        floats.push(FloatRect { x, y, w, h, side });
+        return;
+    }
+    // block-level float
+    let w = b
+        .props
+        .width
+        .map(|w| l.resolve_len(&w, &b.props, Some(content_width)))
+        .unwrap_or(content_width);
+    let intr = float_intrusion(floats, y, y + 1.0, side);
+    let x = match side {
+        FloatSide::Left => content_x + intr,
+        FloatSide::Right => content_x + content_width - intr - w,
+        FloatSide::None => content_x,
+    };
+    let h = layout_block_f(b, x, y, w, l, floats, cb);
+    floats.push(FloatRect {
+        x: b.x,
+        y: b.y,
+        w: b.width,
+        h,
+        side,
+    });
+}
+
+/// Shift a box and its whole subtree (used for `position: relative`).
+fn translate(b: &mut BoxNode, dx: f64, dy: f64) {
+    b.x += dx;
+    b.y += dy;
+    for c in &mut b.children {
+        translate(c, dx, dy);
+    }
+}
+
+/// Offset for `position: relative`: left wins over right, top over bottom.
+/// Relative offsets shift the box visually without affecting the flow.
+fn relative_offset(props: &ResolvedProps, l: &Layout, pct_base: f64) -> (f64, f64) {
+    let resolve = |v: Option<Length>, base: Option<f64>| v.map(|v| l.resolve_len(&v, props, base)).unwrap_or(0.0);
+    let dx = resolve(props.offset[3], Some(pct_base)) - resolve(props.offset[1], Some(pct_base));
+    let dy = resolve(props.offset[0], None) - resolve(props.offset[2], None);
+    (dx, dy)
+}
+
+/// Approximate max-content (preferred) width of a box, used for
+/// shrink-to-fit sizing of absolutely positioned boxes with `width: auto`.
+/// Inline-level children sum; block children take the max.
+fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    if let Some(w) = b.props.width {
+        return l.resolve_len(&w, &b.props, None);
+    }
+    let pad_border = |p: &ResolvedProps| -> f64 {
+        let em = p.font.size_px;
+        let s = |x: &Length| x.to_px(em, l.root_font_size, None);
+        s(&p.padding[1]) + s(&p.padding[3]) + s(&p.border_width[1]) + s(&p.border_width[3])
+    };
+    match b.kind {
+        BoxKind::TextRun => {
+            let t = if b.props.white_space_pre {
+                b.text.clone()
+            } else {
+                collapse_ws(&b.text)
+            };
+            l.metrics.text_width(&t, &b.props.font) + pad_border(&b.props)
+        }
+        BoxKind::Replaced => {
+            let (w, _) = replaced_size(b, l);
+            w + pad_border(&b.props)
+        }
+        _ => {
+            let inline = !b.children.is_empty()
+                && b.children
+                    .iter()
+                    .all(|c| matches!(c.kind, BoxKind::Inline | BoxKind::TextRun | BoxKind::Replaced)
+                        && c.props.float == FloatSide::None);
+            let inner = if inline {
+                b.children.iter().map(|c| max_content_width(c, l)).sum()
+            } else {
+                b.children.iter().map(|c| max_content_width(c, l)).fold(0.0, f64::max)
+            };
+            inner + pad_border(&b.props)
+        }
+    }
+}
+
+/// Position and lay out an absolutely/fixed positioned box. `cb` is the
+/// containing block: the padding box of the nearest positioned ancestor,
+/// or the viewport for `fixed` (and for boxes with no positioned ancestor).
+fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) {
+    let fixed = b.props.position == Position::Fixed;
+    let (cbx, cby, cbw, cbh) = if fixed {
+        (0.0, 0.0, l.viewport_width.get(), f64::INFINITY)
+    } else {
+        cb
+    };
+    let props = b.props.clone();
+    let ml = l.resolve_len(&props.margin[3], &props, Some(cbw));
+    let mr = l.resolve_len(&props.margin[1], &props, Some(cbw));
+    let mt = l.resolve_len(&props.margin[0], &props, Some(cbw));
+    let mb = l.resolve_len(&props.margin[2], &props, Some(cbw));
+    let off = |i: usize, base: Option<f64>| props.offset[i].map(|v| l.resolve_len(&v, &props, base));
+    let left = off(3, Some(cbw));
+    let right = off(1, Some(cbw));
+    let h_base = if cbh.is_infinite() { None } else { Some(cbh) };
+    let top = off(0, h_base);
+    let bottom = off(2, h_base);
+
+    if b.kind == BoxKind::Replaced {
+        let (rw, rh) = replaced_size(b, l);
+        let w = props.width.map(|w| l.resolve_len(&w, &props, Some(cbw))).unwrap_or(rw);
+        let h = props.height.map(|h| l.resolve_len(&h, &props, h_base)).unwrap_or(rh);
+        let x = if let Some(lo) = left {
+            cbx + ml + lo
+        } else if let Some(ro) = right {
+            cbx + cbw - mr - ro - w
+        } else {
+            cbx + ml
+        };
+        let y = if let Some(to) = top {
+            cby + mt + to
+        } else if let Some(bo) = bottom {
+            cby + cbh - mb - bo - h
+        } else {
+            cby + mt
+        };
+        b.x = x;
+        b.y = y;
+        b.width = w;
+        b.height = h;
+        return;
+    }
+
+    let avail = (cbw - left.unwrap_or(0.0) - right.unwrap_or(0.0) - ml - mr).max(0.0);
+    let x0 = if let Some(lo) = left {
+        cbx + ml + lo
+    } else {
+        cbx + ml
+    };
+    let width = match props.width {
+        Some(w) => l.clamp_width(l.resolve_len(&w, &props, Some(cbw)), &props, cbw),
+        None => {
+            // shrink-to-fit (CSS 10.3.7): min(max-content, available)
+            let preferred = max_content_width(b, l);
+            l.clamp_width(preferred.min(avail).max(0.0), &props, cbw)
+        }
+    };
+    let x = if let Some(lo) = left {
+        cbx + ml + lo
+    } else if let Some(ro) = right {
+        cbx + cbw - mr - ro - width
+    } else {
+        x0
+    };
+    let specified_h = props
+        .height
+        .map(|h| l.clamp_height(l.resolve_len(&h, &props, h_base), &props));
+    let y = if let Some(to) = top {
+        cby + mt + to
+    } else if let Some(bo) = bottom {
+        cby + cbh - mb - bo - specified_h.unwrap_or(0.0)
+    } else {
+        cby + mt
+    };
+    layout_block_f(b, x, y, width, l, floats, cb);
+}
+
+/// One inline item: a text run or a replaced box.
+struct InlineItem {
+    text: Option<String>,
+    replaced: Option<(f64, f64)>, // (w, h)
+    element: Option<NodeId>,
+    alt_text: Option<String>,
+    font: FontSpec,
+    color: donnatella_css::Color,
+    line_height: f64,
+    force_break: bool, // <br>
+}
+
+impl InlineItem {
+    fn width(&self, l: &Layout) -> f64 {
+        match &self.text {
+            Some(t) => l.metrics.text_width(t, &self.font),
+            None => self.replaced.map(|(w, _)| w).unwrap_or(0.0),
+        }
+    }
+}
+
+/// Flatten inline-level boxes into measurable items.
+fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
+    for b in boxes {
+        match b.kind {
+            BoxKind::TextRun => {
+                if b.text == "\n" {
+                    out.push(InlineItem {
+                        text: None,
+                        replaced: None,
+                        element: None,
+                        alt_text: None,
+                        font: b.props.font.clone(),
+                        color: b.props.color,
+                        line_height: l.line_height_px(&b.props),
+                        force_break: true,
+                    });
+                    continue;
+                }
+                let text = if b.props.white_space_pre {
+                    b.text.clone()
+                } else {
+                    collapse_ws(&b.text)
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                out.push(InlineItem {
+                    text: Some(text),
+                    replaced: None,
+                    element: None,
+                    alt_text: None,
+                    font: b.props.font.clone(),
+                    color: b.props.color,
+                    line_height: l.line_height_px(&b.props),
+                    force_break: false,
+                });
+            }
+            BoxKind::Replaced => {
+                let (w, h) = replaced_size(b, l);
+                out.push(InlineItem {
+                    text: None,
+                    replaced: Some((w, h)),
+                    element: b.element,
+                    alt_text: b.alt_text.clone(),
+                    font: b.props.font.clone(),
+                    color: b.props.color,
+                    line_height: l.line_height_px(&b.props).max(h),
+                    force_break: false,
+                });
+            }
+            BoxKind::Inline => {
+                flatten_inline(&b.children, l, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_ws = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            in_ws = true;
+        } else {
+            if in_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            in_ws = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+struct LineBuilder<'f> {
+    lines: Vec<BoxNode>,
+    cur: Vec<(InlineItem, f64)>,
+    cur_width: f64,
+    cur_height: f64,
+    line_y: f64,
+    x: f64,
+    width: f64,
+    align: TextAlign,
+    floats: &'f [FloatRect],
+}
+
+impl<'f> LineBuilder<'f> {
+    fn new(x: f64, y: f64, width: f64, align: TextAlign, floats: &'f [FloatRect]) -> Self {
+        LineBuilder {
+            lines: Vec::new(),
+            cur: Vec::new(),
+            cur_width: 0.0,
+            cur_height: 0.0,
+            line_y: y,
+            x,
+            width,
+            align,
+            floats,
+        }
+    }
+
+    fn push(&mut self, item: InlineItem, l: &Layout) {
+        let w = item.width(l);
+        self.cur.push((item, w));
+        self.cur_width += w;
+    }
+
+    fn fits(&self, w: f64) -> bool {
+        self.cur_width + w <= self.width || self.cur_width == 0.0
+    }
+
+    fn flush(&mut self) {
+        if self.cur.is_empty() {
+            return;
+        }
+        let h = self.cur_height;
+        // shrink the line box around floats intruding into this line's band
+        let left_intr = float_intrusion(self.floats, self.line_y, self.line_y + h, FloatSide::Left);
+        let right_intr = float_intrusion(self.floats, self.line_y, self.line_y + h, FloatSide::Right);
+        let line_x = self.x + left_intr;
+        let line_w = (self.width - left_intr - right_intr).max(0.0);
+        let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
+        line.x = line_x;
+        line.y = self.line_y;
+        line.width = line_w;
+        line.height = h;
+        let offset = match self.align {
+            TextAlign::Center => (line_w - self.cur_width) / 2.0,
+            TextAlign::Right => line_w - self.cur_width,
+            _ => 0.0,
+        };
+        let mut cx = line_x + offset.max(0.0);
+        for (item, w) in self.cur.drain(..) {
+            let kind = if item.replaced.is_some() {
+                BoxKind::Replaced
+            } else {
+                BoxKind::TextRun
+            };
+            let mut b = BoxNode::new(
+                kind,
+                item.element,
+                ResolvedProps {
+                    font: item.font,
+                    color: item.color,
+                    ..Default::default()
+                },
+            );
+            b.x = cx;
+            b.y = self.line_y;
+            b.width = w;
+            b.height = h;
+            b.text = item.text.unwrap_or_default();
+            b.alt_text = item.alt_text;
+            if let Some((rw, rh)) = item.replaced {
+                b.width = rw;
+                b.height = rh;
+            }
+            cx += w;
+            line.children.push(b);
+        }
+        self.lines.push(line);
+        self.line_y += h;
+        self.cur_width = 0.0;
+        self.cur_height = 0.0;
+    }
+
+    fn total_height(&self, y0: f64) -> f64 {
+        self.line_y - y0
+    }
+}
+
+/// Greedy line breaking. Returns line boxes (positioned absolutely) and the
+/// total height of the run.
+pub fn layout_inline_run(
+    run: Vec<BoxNode>,
+    x: f64,
+    y: f64,
+    width: f64,
+    l: &Layout,
+    align: TextAlign,
+) -> (Vec<BoxNode>, f64) {
+    layout_inline_run_f(run, x, y, width, l, align, &[])
+}
+
+fn layout_inline_run_f(
+    run: Vec<BoxNode>,
+    x: f64,
+    y: f64,
+    width: f64,
+    l: &Layout,
+    align: TextAlign,
+    floats: &[FloatRect],
+) -> (Vec<BoxNode>, f64) {
+    let mut items = Vec::new();
+    flatten_inline(&run, l, &mut items);
+    let mut lb = LineBuilder::new(x, y, width, align, floats);
+
+    for item in items {
+        if item.force_break {
+            lb.flush();
+            continue;
+        }
+        match item.text.clone() {
+            Some(t) => {
+                // split into word pieces, keeping the leading space on all but
+                // the first piece so widths add up naturally
+                let mut first = true;
+                for word in t.split(' ') {
+                    let piece = if first {
+                        word.to_string()
+                    } else {
+                        format!(" {}", word)
+                    };
+                    first = false;
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    let pw = l.metrics.text_width(&piece, &item.font);
+                    if !lb.fits(pw) {
+                        lb.flush();
+                    }
+                    if lb.cur_width == 0.0 && pw > width {
+                        // single piece wider than the line: hard-break by chars
+                        let mut acc = String::new();
+                        for c in piece.chars() {
+                            let cand = format!("{}{}", acc, c);
+                            if l.metrics.text_width(&cand, &item.font) > width && !acc.is_empty() {
+                                let w = l.metrics.text_width(&acc, &item.font);
+                                lb.cur.push((
+                                    InlineItem {
+                                        text: Some(acc.clone()),
+                                        replaced: None,
+                                        element: None,
+                                        alt_text: None,
+                                        font: item.font.clone(),
+                                        color: item.color,
+                                        line_height: item.line_height,
+                                        force_break: false,
+                                    },
+                                    w,
+                                ));
+                                lb.cur_width += w;
+                                lb.cur_height = lb.cur_height.max(item.line_height);
+                                lb.flush();
+                                acc.clear();
+                            }
+                            acc.push(c);
+                        }
+                        if !acc.is_empty() {
+                            lb.push(
+                                InlineItem {
+                                    text: Some(acc),
+                                    replaced: None,
+                                    element: None,
+                                    alt_text: None,
+                                    font: item.font.clone(),
+                                    color: item.color,
+                                    line_height: item.line_height,
+                                    force_break: false,
+                                },
+                                l,
+                            );
+                            lb.cur_height = lb.cur_height.max(item.line_height);
+                        }
+                    } else {
+                        lb.push(
+                            InlineItem {
+                                text: Some(piece),
+                                replaced: None,
+                                element: None,
+                                alt_text: None,
+                                font: item.font.clone(),
+                                color: item.color,
+                                line_height: item.line_height,
+                                force_break: false,
+                            },
+                            l,
+                        );
+                        lb.cur_height = lb.cur_height.max(item.line_height);
+                    }
+                }
+            }
+            None => {
+                let w = item.width(l);
+                if !lb.fits(w) {
+                    lb.flush();
+                }
+                lb.cur_height = lb.cur_height.max(item.line_height);
+                lb.push(item, l);
+            }
+        }
+    }
+    lb.flush();
+    let total = lb.total_height(y);
+    (lb.lines, total)
+}

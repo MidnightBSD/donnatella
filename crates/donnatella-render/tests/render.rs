@@ -1,0 +1,231 @@
+//! Render tests: lay out with real pango metrics, paint to PNG, verify
+//! pixels.
+
+use donnatella_layout::FontMetrics;
+use donnatella_render::{render_to_png, PangoMetrics};
+
+fn render(name: &str, html: &str, css: &str, width: f64) -> (donnatella_layout::BoxTree, String) {
+    let doc = donnatella_html::parse(html);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, css, width, &metrics);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "donnatella-render-{}-{}-{}.png",
+        name,
+        std::process::id(),
+        nanos
+    ));
+    let height = (tree.root.height.ceil() as i32).max(8);
+    render_to_png(&path, width as i32, height, &tree).unwrap();
+    (tree, path.to_string_lossy().to_string())
+}
+
+fn load(path: &str) -> cairo::ImageSurface {
+    let mut f = std::fs::File::open(path).unwrap();
+    cairo::ImageSurface::create_from_png(&mut f).unwrap()
+}
+
+fn count_non_white(path: &str) -> usize {
+    let mut surface = load(path);
+    let data = surface.data().unwrap();
+    let mut n = 0;
+    for px in data.chunks_exact(4) {
+        // ARgb32 premultiplied: b,g,r,a
+        if !(px[0] > 240 && px[1] > 240 && px[2] > 240) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn has_color(path: &str, r: u8, g: u8, b: u8) -> bool {
+    let mut surface = load(path);
+    let data = surface.data().unwrap();
+    data.chunks_exact(4).any(|px| {
+        let (pr, pg, pb) = (px[2], px[1], px[0]);
+        pr.abs_diff(r) < 30 && pg.abs_diff(g) < 30 && pb.abs_diff(b) < 30
+    })
+}
+
+#[test]
+fn renders_text_to_png() {
+    let (tree, path) = render(
+        "text",
+        "<body><p>hello donnatella</p></body>",
+        "",
+        400.0,
+    );
+    assert!(tree.root.height > 10.0);
+    let non_white = count_non_white(&path);
+    assert!(non_white > 50, "expected painted text pixels, got {}", non_white);
+}
+
+#[test]
+fn renders_background_color() {
+    let (_tree, path) = render(
+        "bg",
+        "<body><div>box</div></body>",
+        "div { background-color: #ff0000; width: 100px; height: 40px }",
+        400.0,
+    );
+    assert!(has_color(&path, 255, 0, 0), "no red pixels found");
+}
+
+#[test]
+fn renders_named_color_text() {
+    let (_tree, path) = render(
+        "blue",
+        "<body><p>blue text</p></body>",
+        "p { color: blue }",
+        400.0,
+    );
+    assert!(has_color(&path, 0, 0, 255), "no blue pixels found");
+}
+
+#[test]
+fn pango_metrics_measure_text() {
+    let m = PangoMetrics::new();
+    let font = donnatella_css::FontSpec {
+        size_px: 20.0,
+        ..Default::default()
+    };
+    let w1 = m.text_width("a", &font);
+    let w3 = m.text_width("aaa", &font);
+    assert!(w3 > w1, "wider text should measure wider: {} vs {}", w3, w1);
+    let lh = m.natural_line_height(&font);
+    assert!(lh >= 20.0, "line height {} should be >= font size", lh);
+}
+
+// ---- image decoding / painting ----------------------------------------------
+
+/// Encode a solid-color 4x3 image in the given format to bytes.
+fn make_image_bytes(format: &str) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(4, 3, |_x, y| {
+        if format == "png" || format == "gif" {
+            image::Rgba([255, 0, 0, 255]) // red
+        } else if y == 0 {
+            image::Rgba([0, 200, 0, 255]) // green top row
+        } else {
+            image::Rgba([0, 0, 255, 255]) // blue rest
+        }
+    });
+    let mut out = Vec::new();
+    match format {
+        "png" => image::write_buffer_with_format(&mut std::io::Cursor::new(&mut out), img.as_raw(), 4, 3, image::ColorType::Rgba8, image::ImageFormat::Png).unwrap(),
+        "jpg" | "jpeg" => {
+            use image::ImageEncoder;
+            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+            image::codecs::jpeg::JpegEncoder::new(&mut out)
+                .write_image(rgb.as_raw(), 4, 3, image::ExtendedColorType::Rgb8)
+                .unwrap();
+        }
+        "gif" => {
+            use image::ImageEncoder;
+            image::codecs::gif::GifEncoder::new(&mut out)
+                .write_image(img.as_raw(), 4, 3, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        _ => unreachable!(),
+    }
+    out
+}
+
+#[test]
+fn decode_png_jpeg_gif() {
+    for f in ["png", "jpg", "gif"] {
+        let bytes = make_image_bytes(f);
+        let img = donnatella_render::decode_image(&bytes).unwrap_or_else(|| panic!("decode {}", f));
+        assert_eq!((img.width, img.height), (4, 3), "{}", f);
+        assert_eq!(img.rgba.len(), 4 * 3 * 4);
+    }
+}
+
+#[test]
+fn decode_svg_rasterizes_shapes() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect x="0" y="0" width="10" height="10" fill="#00ff00"/></svg>"##;
+    let img = donnatella_render::decode_image(svg.as_bytes()).unwrap();
+    assert_eq!((img.width, img.height), (10, 10));
+    // center pixel should be green
+    let i = (5 * 10 + 5) * 4;
+    assert!(img.rgba[i] < 30 && img.rgba[i + 1] > 200 && img.rgba[i + 2] < 30, "pixel = {:?}", &img.rgba[i..i + 4]);
+
+    // viewBox scaling + circle
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="red"/></svg>"##;
+    let img = donnatella_render::decode_image(svg.as_bytes()).unwrap();
+    assert_eq!((img.width, img.height), (20, 20));
+    let i = (10 * 20 + 10) * 4;
+    assert!(img.rgba[i] > 200 && img.rgba[i + 1] < 60, "center = {:?}", &img.rgba[i..i + 4]);
+    // corner stays transparent
+    let c = 0 * 4;
+    assert_eq!(img.rgba[c + 3], 0);
+}
+
+#[test]
+fn collect_images_src_href_and_data() {
+    let png = make_image_bytes("png");
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="6" height="6"><rect width="6" height="6" fill="blue"/></svg>"##;
+    let b64 = donnatella_net::client::base64_encode(svg.as_bytes());
+    let data_uri = format!("data:image/svg+xml;base64,{}", b64);
+
+    let html = format!(
+        "<body><img src=\"/a.png\"><img src=\"{}\"><image href=\"/b.svg\"/></body>",
+        data_uri
+    );
+    let mut doc = donnatella_html::parse(&html);
+    doc.url = Some("https://example.test/page".to_string());
+    let images = donnatella_render::collect_images(&doc, &|u: &str| {
+        match u {
+            "https://example.test/a.png" => Some(png.clone()),
+            u if u.starts_with("data:image/svg+xml;base64,") => donnatella_net::fetch(u).ok().map(|r| r.body),
+            "https://example.test/b.svg" => Some(svg.as_bytes().to_vec()),
+            _ => None,
+        }
+    });
+    assert_eq!(images.len(), 3, "expected 3 images, got {}", images.len());
+    let els = doc.get_elements_by_tag_name("img");
+    let img0 = &images[&els[0]];
+    assert_eq!((img0.width, img0.height), (4, 3));
+    let img1 = &images[&els[1]];
+    assert_eq!((img1.width, img1.height), (6, 6));
+    let svg_img = &images[&els[2]]; // <image> is aliased to <img> by the HTML parser
+    assert_eq!((svg_img.width, svg_img.height), (6, 6));
+}
+
+#[test]
+fn renders_img_pixels() {
+    let png = make_image_bytes("png"); // 4x3 red
+    let html = "<body><img src=\"/red.png\" width=\"40\" height=\"30\"></body>";
+    let mut doc = donnatella_html::parse(html);
+    doc.url = Some("https://example.test/".to_string());
+    let images = donnatella_render::collect_images(&doc, &|u: &str| {
+        if u == "https://example.test/red.png" { Some(png.clone()) } else { None }
+    });
+    assert_eq!(images.len(), 1);
+    let natural: std::collections::HashMap<donnatella_dom::NodeId, (u32, u32)> =
+        images.iter().map(|(k, v)| (*k, (v.width, v.height))).collect();
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_render::layout_with_pango_and_images(&doc, "", 200.0, &metrics, &natural);
+    let height = (tree.root.height.ceil() as i32).max(8);
+    let path = std::env::temp_dir().join(format!("donnatella-img-{}.png", std::process::id()));
+    donnatella_render::render_to_png_with(&path, 200, height, &tree, &images).unwrap();
+    assert!(has_color(&path.to_string_lossy(), 255, 0, 0), "no red image pixels");
+}
+
+#[test]
+fn renders_alt_text_when_image_missing() {
+    let html = "<body><img src=\"/nope.png\" alt=\"REDALT\"></body>";
+    let mut doc = donnatella_html::parse(html);
+    doc.url = Some("https://example.test/".to_string());
+    let images = donnatella_render::collect_images(&doc, &|_| None);
+    assert!(images.is_empty());
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "", 200.0, &metrics);
+    let height = (tree.root.height.ceil() as i32).max(8);
+    let path = std::env::temp_dir().join(format!("donnatella-alt-{}.png", std::process::id()));
+    donnatella_render::render_to_png(&path, 200, height, &tree).unwrap();
+    // alt text painted -> non-white pixels present
+    assert!(count_non_white(&path.to_string_lossy()) > 5);
+}

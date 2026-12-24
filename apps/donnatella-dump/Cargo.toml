@@ -1,0 +1,16 @@
+[package]
+name = "donnatella-dump"
+version = "0.1.0"
+description = "CLI front end: parse an HTML/XHTML file and print its DOM tree or serialized HTML"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+donnatella-dom = { path = "../../crates/donnatella-dom" }
+donnatella-html = { path = "../../crates/donnatella-html" }
+donnatella-xml = { path = "../../crates/donnatella-xml" }
+donnatella-css = { path = "../../crates/donnatella-css" }
+donnatella-layout = { path = "../../crates/donnatella-layout" }
+donnatella-render = { path = "../../crates/donnatella-render" }
+donnatella-js = { path = "../../crates/donnatella-js" }
+donnatella-net = { path = "../../crates/donnatella-net" }

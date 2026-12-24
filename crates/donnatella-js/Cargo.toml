@@ -1,0 +1,13 @@
+[package]
+name = "donnatella-js"
+version = "0.1.0"
+description = "ECMAScript runtime and DOM bindings (phase 5)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+donnatella-dom = { path = "../donnatella-dom" }
+donnatella-html = { path = "../donnatella-html" }
+donnatella-net = { path = "../donnatella-net" }
+boa_engine = "0.22"
+boa_gc = "0.22"

@@ -1,9 +1,0 @@
-[package]
-name = "loom-html"
-version = "0.1.0"
-description = "HTML tokenizer + tree construction (HTML5 and HTML4 modes) building a loom-dom Document"
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-loom-dom = { path = "../loom-dom" }

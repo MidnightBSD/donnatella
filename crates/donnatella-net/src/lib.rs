@@ -1,0 +1,31 @@
+//! # donnatella-net (phase 4)
+//!
+//! Networking stack for donnatella: WHATWG-style URL parsing, and an HTTP client
+//! supporting HTTP/0.9, HTTP/1.0, HTTP/1.1, HTTP/2 (h2c and over TLS via
+//! ALPN) and HTTP/3 over QUIC, with rustls for TLS. No rendering-engine code
+//! here — this crate only moves bytes.
+//!
+//! Modules:
+//! - [`url`] — URL parsing / resolution (independently testable)
+//! - [`http1`] — HTTP/0.9, 1.0, 1.1 wire protocol over any `Read + Write`
+//! - [`h2client`] — HTTP/2 via the `h2` crate (protocol crate, not a browser)
+//! - [`h3`] — HTTP/3 over QUIC via `quinn` + `h3` + `h3-quinn`
+//! - [`client`] — blocking high-level client: TCP, rustls TLS, redirects,
+//!   `file://`
+
+pub mod client;
+pub mod error;
+pub mod h2client;
+pub mod h3;
+pub mod http1;
+pub mod sync_io;
+pub mod url;
+
+pub use client::{fetch, fetch_with, fetch_with_version, Client, FetchResponse};
+pub use error::{Error, Result};
+pub use url::Url;
+
+/// Crate phase marker.
+pub fn phase() -> u8 {
+    4
+}

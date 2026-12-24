@@ -1,0 +1,9 @@
+[package]
+name = "donnatella-xml"
+version = "0.1.0"
+description = "Minimal XML 1.0 parser (used for XHTML) building a donnatella-dom Document with namespace resolution"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+donnatella-dom = { path = "../donnatella-dom" }

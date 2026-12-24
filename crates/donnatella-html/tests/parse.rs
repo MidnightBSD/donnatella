@@ -1,0 +1,364 @@
+//! Integration tests for donnatella-html parsing.
+
+use donnatella_dom::{serialize_document, Namespace, QuirksMode};
+use donnatella_html::{parse, parse_with_mode, ParserMode};
+
+fn body_text(doc: &donnatella_dom::Document) -> String {
+    doc.body().map(|b| doc.text_content(b)).unwrap_or_default()
+}
+
+#[test]
+fn simple_document_structure() {
+    let doc = parse("<!DOCTYPE html><html><head><title>Hi</title></head><body><p>Hello</p></body></html>");
+    assert_eq!(doc.quirks_mode, QuirksMode::NoQuirks);
+    let html = doc.document_element().unwrap();
+    assert_eq!(doc.element_name(html), Some("html"));
+    assert!(doc.head().is_some());
+    assert!(doc.body().is_some());
+    let title = doc.get_elements_by_tag_name("title")[0];
+    assert_eq!(doc.text_content(title), "Hi");
+    assert_eq!(body_text(&doc), "Hello");
+}
+
+#[test]
+fn implied_html_head_body() {
+    let doc = parse("<p>just a paragraph");
+    assert!(doc.document_element().is_some());
+    assert!(doc.head().is_some());
+    assert!(doc.body().is_some());
+    assert_eq!(body_text(&doc), "just a paragraph");
+    assert_eq!(doc.quirks_mode, QuirksMode::Quirks); // no doctype
+}
+
+#[test]
+fn attributes_and_quoting() {
+    let doc = parse(r#"<body><div id="a" class='b c' data-x=plain empty=""></div></body>"#);
+    let div = doc.get_elements_by_tag_name("div")[0];
+    assert_eq!(doc.get_attribute(div, "id"), Some("a"));
+    assert_eq!(doc.get_attribute(div, "class"), Some("b c"));
+    assert_eq!(doc.get_attribute(div, "data-x"), Some("plain"));
+    assert_eq!(doc.get_attribute(div, "empty"), Some(""));
+    // case-insensitive lookup
+    assert_eq!(doc.get_attribute(div, "ID"), Some("a"));
+}
+
+#[test]
+fn duplicate_attribute_first_wins() {
+    let doc = parse(r#"<body><p id="one" id="two">x</p></body>"#);
+    let p = doc.get_elements_by_tag_name("p")[0];
+    assert_eq!(doc.get_attribute(p, "id"), Some("one"));
+}
+
+#[test]
+fn character_references() {
+    let doc = parse("<body><p>a &amp; b &lt;tag&gt; &quot;q&quot; &#65;&#x42; &copy; &nbsp;end</p></body>");
+    assert_eq!(body_text(&doc), "a & b <tag> \"q\" AB \u{A9} \u{A0}end");
+}
+
+#[test]
+fn legacy_reference_without_semicolon() {
+    let doc = parse("<body><p>&copy 2024 &amp x</p></body>");
+    assert_eq!(body_text(&doc), "\u{A9} 2024 & x");
+}
+
+#[test]
+fn reference_not_expanded_in_attribute_when_followed_by_alnum() {
+    let doc = parse("<body><a href=\"?a=1&copy=2\">x</a></body>");
+    let a = doc.get_elements_by_tag_name("a")[0];
+    assert_eq!(doc.get_attribute(a, "href"), Some("?a=1&copy=2"));
+}
+
+#[test]
+fn numeric_reference_remap_and_bad_values() {
+    // 0x80 remaps to EURO SIGN per the spec's Windows-1252 table
+    let doc = parse("<body><p>&#x80; &#0; &#xD800;</p></body>");
+    assert_eq!(body_text(&doc), "\u{20AC} \u{FFFD} \u{FFFD}");
+}
+
+#[test]
+fn comments() {
+    let doc = parse("<body><!-- a comment --><p>x<!-- inner --></p><?bogus pi?></body>");
+    let body = doc.body().unwrap();
+    let comments: Vec<_> = doc
+        .get_elements_by_tag_name("*")
+        .into_iter()
+        .filter(|&n| matches!(doc.kind(n), donnatella_dom::NodeKind::Comment { .. }))
+        .collect();
+    let _ = comments;
+    // walk body children
+    let kinds: Vec<String> = doc
+        .children(body)
+        .iter()
+        .map(|&c| match doc.kind(c) {
+            donnatella_dom::NodeKind::Comment { data } => format!("comment:{}", data),
+            donnatella_dom::NodeKind::Element { name, .. } => format!("el:{}", name),
+            donnatella_dom::NodeKind::Text { .. } => "text".to_string(),
+            _ => "other".to_string(),
+        })
+        .collect();
+    assert_eq!(kinds, vec!["comment: a comment ", "el:p", "comment:bogus pi?"]);
+}
+
+#[test]
+fn void_and_self_closing_elements() {
+    let doc = parse("<body><p>a<br>b<img src=\"x.png\"/>c<hr></p><input type=text></body>");
+    let p = doc.get_elements_by_tag_name("p")[0];
+    assert_eq!(doc.text_content(p), "abc");
+    let kids: Vec<&str> = doc
+        .children(p)
+        .iter()
+        .filter_map(|&c| doc.element_name(c))
+        .collect();
+    assert_eq!(kids, vec!["br", "img", "hr"]);
+    assert_eq!(doc.get_elements_by_tag_name("input").len(), 1);
+}
+
+#[test]
+fn script_is_rawtext() {
+    let doc = parse("<body><script>if (a < b && c > d) { x = \"</div>\"; }</script></body>");
+    let script = doc.get_elements_by_tag_name("script")[0];
+    assert_eq!(
+        doc.text_content(script),
+        "if (a < b && c > d) { x = \"</div>\"; }"
+    );
+    // no div element should exist
+    assert!(doc.get_elements_by_tag_name("div").is_empty());
+}
+
+#[test]
+fn title_is_rcdata() {
+    let doc = parse("<head><title>a &amp; b</title></head>");
+    let title = doc.get_elements_by_tag_name("title")[0];
+    assert_eq!(doc.text_content(title), "a & b");
+}
+
+#[test]
+fn style_is_rawtext() {
+    let doc = parse("<head><style>p > b { color: red; }</style></head>");
+    let style = doc.get_elements_by_tag_name("style")[0];
+    assert_eq!(doc.text_content(style), "p > b { color: red; }");
+}
+
+#[test]
+fn paragraphs_auto_close() {
+    let doc = parse("<body><p>one<p>two<p>three</body>");
+    let ps = doc.get_elements_by_tag_name("p");
+    assert_eq!(ps.len(), 3);
+    assert_eq!(doc.text_content(ps[0]), "one");
+    assert_eq!(doc.text_content(ps[1]), "two");
+    assert_eq!(doc.text_content(ps[2]), "three");
+}
+
+#[test]
+fn list_items_auto_close() {
+    let doc = parse("<body><ul><li>a<li>b<li>c</ul></body>");
+    let lis = doc.get_elements_by_tag_name("li");
+    assert_eq!(lis.len(), 3);
+    assert_eq!(doc.text_content(lis[1]), "b");
+}
+
+#[test]
+fn heading_closes_p() {
+    let doc = parse("<body><p>text<h1>Title</h1></body>");
+    let h1 = doc.get_elements_by_tag_name("h1")[0];
+    assert_eq!(doc.text_content(h1), "Title");
+    let p = doc.get_elements_by_tag_name("p")[0];
+    assert_eq!(doc.text_content(p), "text");
+}
+
+#[test]
+fn table_structure_with_implied_tbody() {
+    let doc = parse("<body><table><tr><td>a<td>b<tr><td>c</table></body>");
+    assert_eq!(doc.get_elements_by_tag_name("table").len(), 1);
+    assert_eq!(doc.get_elements_by_tag_name("tbody").len(), 1);
+    assert_eq!(doc.get_elements_by_tag_name("tr").len(), 2);
+    assert_eq!(doc.get_elements_by_tag_name("td").len(), 3);
+}
+
+#[test]
+fn foster_parenting_moves_text_before_table() {
+    let doc = parse("<body><table>hello<tr><td>x</td></tr></table></body>");
+    let body = doc.body().unwrap();
+    // first child of body should be the text "hello", then the table
+    let first = doc.first_child(body).unwrap();
+    assert!(matches!(doc.kind(first), donnatella_dom::NodeKind::Text { .. }));
+    assert_eq!(doc.text_content(first), "hello");
+    let table = doc.get_elements_by_tag_name("table")[0];
+    assert_eq!(doc.parent(table), Some(body));
+}
+
+#[test]
+fn misnested_formatting_naive_close() {
+    let doc = parse("<body><b>1<p>2</b>3</p></body>");
+    // naive close: <b> wraps 1 and 2; "3" ends up in body
+    let bs = doc.get_elements_by_tag_name("b");
+    assert_eq!(bs.len(), 1);
+    assert!(doc.text_content(bs[0]).contains("1"));
+    assert!(body_text(&doc).contains("3"));
+}
+
+#[test]
+fn anchor_in_active_formatting() {
+    let doc = parse("<body><a href=/1>x</a><a href=/2>y</a></body>");
+    let as_ = doc.get_elements_by_tag_name("a");
+    assert_eq!(as_.len(), 2);
+    assert_eq!(doc.get_attribute(as_[0], "href"), Some("/1"));
+    assert_eq!(doc.get_attribute(as_[1], "href"), Some("/2"));
+}
+
+#[test]
+fn select_options() {
+    let doc = parse("<body><select><option>a<option>b</select></body>");
+    let opts = doc.get_elements_by_tag_name("option");
+    assert_eq!(opts.len(), 2);
+    assert_eq!(doc.text_content(opts[0]), "a");
+    assert_eq!(doc.text_content(opts[1]), "b");
+}
+
+#[test]
+fn svg_foreign_content() {
+    let doc = parse("<body><svg viewBox=\"0 0 10 10\"><foreignObject><p>hi</p></foreignObject><circle/></svg></body>");
+    let svg = doc.get_elements_by_tag_name("svg")[0];
+    assert_eq!(doc.element_namespace(svg), Some(&Namespace::Svg));
+    let fo = doc.get_elements_by_tag_name("foreignObject");
+    assert_eq!(fo.len(), 1);
+    assert_eq!(doc.element_namespace(fo[0]), Some(&Namespace::Svg));
+    // inside foreignObject (integration point) HTML rules apply
+    assert_eq!(doc.get_elements_by_tag_name("p").len(), 1);
+    let circle = doc.get_elements_by_tag_name("circle");
+    assert_eq!(circle.len(), 1);
+}
+
+#[test]
+fn mathml_foreign_content() {
+    let doc = parse("<body><math><mi>x</mi></math></body>");
+    let math = doc.get_elements_by_tag_name("math")[0];
+    assert_eq!(doc.element_namespace(math), Some(&Namespace::MathMl));
+    assert_eq!(doc.get_elements_by_tag_name("mi").len(), 1);
+}
+
+#[test]
+fn cdata_in_html_is_bogus_comment() {
+    let doc = parse("<body><p><![CDATA[not cdata]]></p></body>");
+    let p = doc.get_elements_by_tag_name("p")[0];
+    // the CDATA becomes a comment node inside p
+    let has_comment = doc
+        .children(p)
+        .iter()
+        .any(|&c| matches!(doc.kind(c), donnatella_dom::NodeKind::Comment { .. }));
+    assert!(has_comment);
+}
+
+#[test]
+fn content_after_body_end_tag() {
+    let doc = parse("<html><body><p>x</p></body></html><p>after</p>");
+    // the trailing <p> is reprocessed into body
+    let ps = doc.get_elements_by_tag_name("p");
+    assert_eq!(ps.len(), 2);
+    assert_eq!(doc.text_content(ps[1]), "after");
+}
+
+#[test]
+fn end_br_becomes_start_br() {
+    let doc = parse("<body><p>a</br>b</p></body>");
+    let p = doc.get_elements_by_tag_name("p")[0];
+    let brs = doc.get_elements_by_tag_name("br");
+    assert_eq!(brs.len(), 1);
+    assert_eq!(doc.parent(brs[0]), Some(p));
+}
+
+#[test]
+fn image_renamed_to_img() {
+    let doc = parse("<body><image src=x.png></body>");
+    assert_eq!(doc.get_elements_by_tag_name("img").len(), 1);
+    assert_eq!(doc.get_elements_by_tag_name("image").len(), 0);
+}
+
+#[test]
+fn doctype_public_ids_set_quirks() {
+    let strict = parse(
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><html></html>"#,
+    );
+    assert_eq!(strict.quirks_mode, QuirksMode::NoQuirks);
+    let transitional = parse(
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd"><html></html>"#,
+    );
+    assert_eq!(transitional.quirks_mode, QuirksMode::Quirks);
+    let legacy = parse("<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\"><html></html>");
+    assert_eq!(legacy.quirks_mode, QuirksMode::Quirks);
+    let bad_name = parse("<!DOCTYPE foo><html></html>");
+    assert_eq!(bad_name.quirks_mode, QuirksMode::Quirks);
+}
+
+#[test]
+fn html4_mode_quirks_rules() {
+    let strict = parse_with_mode(
+        r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>x"#,
+        ParserMode::Html4,
+    );
+    assert_eq!(strict.quirks_mode, QuirksMode::NoQuirks);
+    let transitional = parse_with_mode(
+        r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><p>x"#,
+        ParserMode::Html4,
+    );
+    assert_eq!(transitional.quirks_mode, QuirksMode::LimitedQuirks);
+    let none = parse_with_mode("<p>x", ParserMode::Html4);
+    assert_eq!(none.quirks_mode, QuirksMode::Quirks);
+}
+
+#[test]
+fn get_element_by_id_and_tag_name() {
+    let doc = parse(r#"<body><div id="main"><span class="a">1</span><span class="b">2</span></div></body>"#);
+    let main = doc.get_element_by_id("main").unwrap();
+    assert_eq!(doc.element_name(main), Some("div"));
+    assert_eq!(doc.get_elements_by_tag_name("span").len(), 2);
+    // html, head, body, div, span, span
+    assert_eq!(doc.get_elements_by_tag_name("*").len(), 6);
+    assert!(doc.get_element_by_id("nope").is_none());
+}
+
+#[test]
+fn serialize_round_trip() {
+    let src = "<!DOCTYPE html><html><head><title>T &amp; t</title></head><body><p class=\"x\">a &lt; b<br>c</p><!-- note --></body></html>";
+    let doc = parse(src);
+    let out = serialize_document(&doc);
+    assert!(out.contains("<!DOCTYPE html>"));
+    assert!(out.contains("<title>T &amp; t</title>"));
+    assert!(out.contains("<p class=\"x\">a &lt; b<br>c</p>"));
+    assert!(out.contains("<!-- note -->"));
+    // reparse the serialization: structure should be stable
+    let doc2 = parse(&out);
+    assert_eq!(body_text(&doc2), "a < bc");
+}
+
+#[test]
+fn textarea_rcdata_and_leading_newline() {
+    let doc = parse("<body><textarea>\nline1 &amp; line2</textarea></body>");
+    let ta = doc.get_elements_by_tag_name("textarea")[0];
+    assert!(doc.text_content(ta).contains("line1 & line2"));
+}
+
+#[test]
+fn plaintext_consumes_rest() {
+    let doc = parse("<body><plaintext><b>not a tag</b>");
+    let pt = doc.get_elements_by_tag_name("plaintext")[0];
+    assert_eq!(doc.text_content(pt), "<b>not a tag</b>");
+    assert!(doc.get_elements_by_tag_name("b").is_empty());
+}
+
+#[test]
+fn head_elements_in_body_stay_in_body() {
+    // meta inside body is just inserted where it appears
+    let doc = parse("<body><p>a</p><meta name=\"x\" content=\"y\"></body>");
+    let meta = doc.get_elements_by_tag_name("meta")[0];
+    assert_eq!(doc.parent(meta), Some(doc.body().unwrap()));
+}
+
+#[test]
+fn upper_case_tags_lowercased() {
+    let doc = parse("<BODY><DIV CLASS=\"X\">hi</DIV></BODY>");
+    assert_eq!(doc.get_elements_by_tag_name("div").len(), 1);
+    let div = doc.get_elements_by_tag_name("div")[0];
+    // attribute names are lowercased; values keep their case
+    assert_eq!(doc.get_attribute(div, "class"), Some("X"));
+}

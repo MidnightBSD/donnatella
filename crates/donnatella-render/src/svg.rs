@@ -1,0 +1,562 @@
+//! Minimal SVG rasterizer: parses SVG (XML) with `donnatella-xml` and draws the
+//! basic shape set onto a cairo surface (cairo does the actual rasterization
+//! of paths). Supports: svg (width/height/viewBox), g (opacity, transform
+//! translate/scale/matrix), rect, circle, ellipse, line, polyline,
+//! polygon, path (M L H V C S Q T Z; arcs approximated by a line), text is
+//! skipped. Presentation attributes + `style` declarations: fill,
+//! fill-opacity, stroke, stroke-width, stroke-opacity, opacity, display.
+
+use cairo::{Context, Format, ImageSurface};
+use donnatella_css::{parse_color, Tokenizer};
+use donnatella_dom::{Document, NodeId};
+
+use crate::image::Image;
+
+/// Rasterize SVG source to an RGBA8 image. Returns None on parse failure.
+pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
+    let text = std::str::from_utf8(src).ok()?;
+    let doc = donnatella_xml::parse(text).ok()?;
+    let root = doc.document_element()?;
+    if doc.element_name(root)? != "svg" {
+        return None;
+    }
+    let (w, h, vw, vh, vx, vy) = svg_geometry(&doc, root);
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let mut surface = ImageSurface::create(Format::ARgb32, w as i32, h as i32).ok()?;
+    let cr = Context::new(&surface).ok()?;
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+    cr.paint().ok()?; // transparent background
+    if vw > 0.0 && vh > 0.0 {
+        let s = (w / vw).min(h / vh);
+        cr.translate(-vx * s, -vy * s);
+        cr.scale(s, s);
+    }
+    draw_children(&cr, &doc, root, &Paint::default());
+    drop(cr);
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().ok()?;
+    let mut rgba = Vec::with_capacity((w * h * 4.0) as usize);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let i = y * stride + x * 4;
+            let (b, g, r, a) = (data[i], data[i + 1], data[i + 2], data[i + 3]);
+            // un-premultiply
+            let (r, g, b) = if a == 0 {
+                (0, 0, 0)
+            } else {
+                (
+                    ((r as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8,
+                    ((g as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8,
+                    ((b as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8,
+                )
+            };
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    Some(Image {
+        width: w as u32,
+        height: h as u32,
+        rgba,
+    })
+}
+
+fn svg_geometry(doc: &Document, root: NodeId) -> (f64, f64, f64, f64, f64, f64) {
+    let attr = |n: &str| doc.get_attribute(root, n).map(|s| s.to_string());
+    let parse_len = |s: Option<String>| -> f64 {
+        s.and_then(|v| {
+            let v = v.trim().trim_end_matches("px").trim();
+            v.parse::<f64>().ok()
+        })
+        .unwrap_or(0.0)
+    };
+    let (mut w, mut h) = (parse_len(attr("width")), parse_len(attr("height")));
+    let (mut vx, mut vy, mut vw, mut vh) = (0.0, 0.0, 0.0, 0.0);
+    if let Some(vb) = attr("viewBox") {
+        let nums: Vec<f64> = vb
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        if nums.len() == 4 {
+            (vx, vy, vw, vh) = (nums[0], nums[1], nums[2], nums[3]);
+        }
+    }
+    if w <= 0.0 {
+        w = if vw > 0.0 { vw } else { 300.0 };
+    }
+    if h <= 0.0 {
+        h = if vh > 0.0 { vh } else { 150.0 };
+    }
+    (w, h, vw, vh, vx, vy)
+}
+
+#[derive(Clone, Debug)]
+struct Paint {
+    fill: Option<(u8, u8, u8, f64)>, // rgb + opacity
+    stroke: Option<(u8, u8, u8, f64)>,
+    stroke_width: f64,
+    opacity: f64,
+}
+
+impl Default for Paint {
+    fn default() -> Self {
+        Paint {
+            fill: Some((0, 0, 0, 1.0)), // SVG default fill is black
+            stroke: None,
+            stroke_width: 1.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
+    let mut p = parent.clone();
+    let mut apply = |prop: &str, val: &str| {
+        let val = val.trim();
+        match prop {
+            "fill" => {
+                if val == "none" {
+                    p.fill = None;
+                } else {
+                    let toks = Tokenizer::tokenize(val);
+                    if let Some(c) = parse_color(&toks) {
+                        p.fill = Some((c.r, c.g, c.b, c.a));
+                    }
+                }
+            }
+            "fill-opacity" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    if let Some(f) = &mut p.fill {
+                        f.3 *= v;
+                    }
+                }
+            }
+            "stroke" => {
+                if val == "none" {
+                    p.stroke = None;
+                } else {
+                    let toks = Tokenizer::tokenize(val);
+                    if let Some(c) = parse_color(&toks) {
+                        p.stroke = Some((c.r, c.g, c.b, c.a));
+                    }
+                }
+            }
+            "stroke-width" => {
+                if let Ok(v) = val.trim_end_matches("px").parse::<f64>() {
+                    p.stroke_width = v;
+                }
+            }
+            "stroke-opacity" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    if let Some(s) = &mut p.stroke {
+                        s.3 *= v;
+                    }
+                }
+            }
+            "opacity" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    p.opacity *= v;
+                }
+            }
+            "display" => {
+                if val == "none" {
+                    p.fill = None;
+                    p.stroke = None;
+                    p.opacity = 0.0;
+                }
+            }
+            _ => {}
+        }
+    };
+    // presentation attributes first, then style="..." overrides
+    for prop in [
+        "fill",
+        "fill-opacity",
+        "stroke",
+        "stroke-width",
+        "stroke-opacity",
+        "opacity",
+        "display",
+    ] {
+        if let Some(v) = doc.get_attribute(el, prop) {
+            apply(prop, v);
+        }
+    }
+    if let Some(s) = doc.get_attribute(el, "style") {
+        for decl in s.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                apply(k.trim(), v);
+            }
+        }
+    }
+    p
+}
+
+fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint) {
+    for &c in doc.children(el) {
+        if let Some(name) = doc.element_name(c) {
+            let paint = style_of(doc, c, parent);
+            if paint.opacity <= 0.0 {
+                continue;
+            }
+            match name {
+                "g" | "svg" | "a" => {
+                    let mut child_paint = paint.clone();
+                    if let Some(t) = doc.get_attribute(c, "transform") {
+                        apply_transform(cr, t);
+                        draw_children(cr, doc, c, &child_paint);
+                        // undo transform
+                        undo_transform(cr, t);
+                    } else {
+                        draw_children(cr, doc, c, &child_paint);
+                    }
+                    let _ = &mut child_paint;
+                }
+                "rect" => draw_rect(cr, doc, c, &paint),
+                "circle" => draw_circle(cr, doc, c, &paint),
+                "ellipse" => draw_ellipse(cr, doc, c, &paint),
+                "line" => draw_line(cr, doc, c, &paint),
+                "polyline" | "polygon" => draw_poly(cr, doc, c, name == "polygon", &paint),
+                "path" => { let _ = draw_path(cr, doc, c, &paint); }
+                _ => {
+                    // unknown/container-ish elements: recurse so nested shapes work
+                    draw_children(cr, doc, c, &paint);
+                }
+            }
+        }
+    }
+}
+
+fn num(doc: &Document, el: NodeId, attr: &str, default: f64) -> f64 {
+    doc.get_attribute(el, attr)
+        .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+        .unwrap_or(default)
+}
+
+fn set_fill(cr: &Context, paint: &Paint) {
+    if let Some((r, g, b, a)) = paint.fill {
+        cr.set_source_rgba(
+            r as f64 / 255.0,
+            g as f64 / 255.0,
+            b as f64 / 255.0,
+            a * paint.opacity,
+        );
+    }
+}
+
+fn set_stroke(cr: &Context, paint: &Paint) {
+    if let Some((r, g, b, a)) = paint.stroke {
+        cr.set_source_rgba(
+            r as f64 / 255.0,
+            g as f64 / 255.0,
+            b as f64 / 255.0,
+            a * paint.opacity,
+        );
+        cr.set_line_width(paint.stroke_width);
+    }
+}
+
+fn fill_stroke(cr: &Context, paint: &Paint, fill: bool, stroke: bool) {
+    if fill && paint.fill.is_some() {
+        set_fill(cr, paint);
+        let _ = cr.fill_preserve();
+    }
+    if stroke && paint.stroke.is_some() {
+        set_stroke(cr, paint);
+        let _ = cr.stroke();
+    } else if fill && paint.fill.is_some() {
+        // fill_preserve leaves the path; clear it
+        cr.new_path();
+    }
+}
+
+fn draw_rect(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
+    let x = num(doc, el, "x", 0.0);
+    let y = num(doc, el, "y", 0.0);
+    let w = num(doc, el, "width", 0.0);
+    let h = num(doc, el, "height", 0.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    cr.rectangle(x, y, w, h);
+    fill_stroke(cr, paint, true, true);
+}
+
+fn draw_circle(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
+    let cx = num(doc, el, "cx", 0.0);
+    let cy = num(doc, el, "cy", 0.0);
+    let r = num(doc, el, "r", 0.0);
+    if r <= 0.0 {
+        return;
+    }
+    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+    fill_stroke(cr, paint, true, true);
+}
+
+fn draw_ellipse(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
+    let cx = num(doc, el, "cx", 0.0);
+    let cy = num(doc, el, "cy", 0.0);
+    let rx = num(doc, el, "rx", 0.0);
+    let ry = num(doc, el, "ry", 0.0);
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    cr.save().ok();
+    cr.translate(cx, cy);
+    cr.scale(rx, ry);
+    cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+    cr.restore().ok();
+    fill_stroke(cr, paint, true, true);
+}
+
+fn draw_line(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
+    cr.move_to(num(doc, el, "x1", 0.0), num(doc, el, "y1", 0.0));
+    cr.line_to(num(doc, el, "x2", 0.0), num(doc, el, "y2", 0.0));
+    if paint.stroke.is_some() {
+        set_stroke(cr, paint);
+        let _ = cr.stroke();
+    } else if paint.fill.is_some() {
+        set_fill(cr, paint);
+        let _ = cr.stroke();
+    }
+}
+
+fn draw_poly(cr: &Context, doc: &Document, el: NodeId, close: bool, paint: &Paint) {
+    let points = doc.get_attribute(el, "points").unwrap_or("");
+    let nums: Vec<f64> = points
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    if nums.len() < 4 {
+        return;
+    }
+    cr.move_to(nums[0], nums[1]);
+    let mut i = 2;
+    while i + 1 < nums.len() {
+        cr.line_to(nums[i], nums[i + 1]);
+        i += 2;
+    }
+    if close {
+        cr.close_path();
+    }
+    fill_stroke(cr, paint, close, true);
+}
+
+/// Parse SVG path `d` and replay it on the cairo context.
+/// Supports M L H V C S Q T Z (absolute and relative); A is approximated
+/// with a straight line to the endpoint.
+fn draw_path(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) -> Option<()> {
+    let d = match doc.get_attribute(el, "d") {
+        Some(d) => d.to_string(),
+        None => return None,
+    };
+    let mut cur_x = 0.0;
+    let mut cur_y = 0.0;
+    let mut start_x = 0.0;
+    let mut start_y = 0.0;
+    let mut prev_cmd = ' ';
+    let mut i = 0;
+    let bytes = d.as_bytes();
+    let read_num = |i: &mut usize| -> Option<f64> {
+        while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') {
+            *i += 1;
+        }
+        let start = *i;
+        if *i < bytes.len() && (bytes[*i] == b'-' || bytes[*i] == b'+') {
+            *i += 1;
+        }
+        while *i < bytes.len() && (bytes[*i].is_ascii_digit() || bytes[*i] == b'.' || bytes[*i] == b'e' || bytes[*i] == b'E' || ((bytes[*i] == b'-' || bytes[*i] == b'+') && *i > start)) {
+            *i += 1;
+        }
+        if *i == start {
+            return None;
+        }
+        d[start..*i].parse::<f64>().ok()
+    };
+    cr.new_path();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let cmd = if bytes[i].is_ascii_alphabetic() {
+            let c = bytes[i] as char;
+            i += 1;
+            prev_cmd = c;
+            c
+        } else {
+            prev_cmd
+        };
+        match cmd {
+            'M' | 'm' => {
+                let x = read_num(&mut i)?;
+                let y = read_num(&mut i)?;
+                let (x, y) = if cmd == 'm' {
+                    (cur_x + x, cur_y + y)
+                } else {
+                    (x, y)
+                };
+                cr.move_to(x, y);
+                cur_x = x;
+                cur_y = y;
+                start_x = x;
+                start_y = y;
+            }
+            'L' | 'l' => {
+                let x = read_num(&mut i)?;
+                let y = read_num(&mut i)?;
+                let (x, y) = if cmd == 'l' {
+                    (cur_x + x, cur_y + y)
+                } else {
+                    (x, y)
+                };
+                cr.line_to(x, y);
+                cur_x = x;
+                cur_y = y;
+            }
+            'H' | 'h' => {
+                let x = read_num(&mut i)?;
+                let x = if cmd == 'h' { cur_x + x } else { x };
+                cr.line_to(x, cur_y);
+                cur_x = x;
+            }
+            'V' | 'v' => {
+                let y = read_num(&mut i)?;
+                let y = if cmd == 'v' { cur_y + y } else { y };
+                cr.line_to(cur_x, y);
+                cur_y = y;
+            }
+            'C' | 'c' => {
+                let x1 = read_num(&mut i)?;
+                let y1 = read_num(&mut i)?;
+                let x2 = read_num(&mut i)?;
+                let y2 = read_num(&mut i)?;
+                let x = read_num(&mut i)?;
+                let y = read_num(&mut i)?;
+                let (x1, y1, x2, y2, x, y) = if cmd == 'c' {
+                    (cur_x + x1, cur_y + y1, cur_x + x2, cur_y + y2, cur_x + x, cur_y + y)
+                } else {
+                    (x1, y1, x2, y2, x, y)
+                };
+                cr.curve_to(x1, y1, x2, y2, x, y);
+                cur_x = x;
+                cur_y = y;
+            }
+            'S' | 's' | 'Q' | 'q' | 'T' | 't' => {
+                let rel = cmd.is_ascii_lowercase();
+                let (c1x, c1y, x, y) = match cmd.to_ascii_uppercase() {
+                    'S' => {
+                        let x2 = read_num(&mut i)?;
+                        let y2 = read_num(&mut i)?;
+                        let x = read_num(&mut i)?;
+                        let y = read_num(&mut i)?;
+                        let (c2x, c2y) = if rel { (cur_x + x2, cur_y + y2) } else { (x2, y2) };
+                        let (x, y) = if rel { (cur_x + x, cur_y + y) } else { (x, y) };
+                        (2.0 * cur_x - c2x, 2.0 * cur_y - c2y, x, y)
+                    }
+                    _ => {
+                        let x1 = read_num(&mut i)?;
+                        let y1 = read_num(&mut i)?;
+                        let x = read_num(&mut i)?;
+                        let y = read_num(&mut i)?;
+                        let (x1, y1) = if rel { (cur_x + x1, cur_y + y1) } else { (x1, y1) };
+                        let (x, y) = if rel { (cur_x + x, cur_y + y) } else { (x, y) };
+                        (x1, y1, x, y)
+                    }
+                };
+                cr.curve_to(c1x, c1y, x, y, x, y);
+                cur_x = x;
+                cur_y = y;
+            }
+            'A' | 'a' => {
+                // arc: skip params, line to endpoint (approximation)
+                let _ = read_num(&mut i)?;
+                let _ = read_num(&mut i)?;
+                let _ = read_num(&mut i)?;
+                let x = read_num(&mut i)?;
+                let y = read_num(&mut i)?;
+                let (x, y) = if cmd == 'a' {
+                    (cur_x + x, cur_y + y)
+                } else {
+                    (x, y)
+                };
+                cr.line_to(x, y);
+                cur_x = x;
+                cur_y = y;
+            }
+            'Z' | 'z' => {
+                cr.close_path();
+                cur_x = start_x;
+                cur_y = start_y;
+            }
+            _ => {}
+        }
+    }
+    fill_stroke(cr, paint, true, true);
+    Some(())
+}
+
+fn apply_transform(cr: &Context, t: &str) {
+    for part in t.split(')').map(|s| s.trim_start_matches(|c: char| c == '(' || c.is_whitespace())) {
+        let name = part.trim_start();
+        let args: Vec<f64> = name
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| {
+                let end = s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+').unwrap_or(s.len());
+                s[..end].parse().ok()
+            })
+            .collect();
+        let key = name.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>();
+        match key.as_str() {
+            "translate" => cr.translate(args.first().copied().unwrap_or(0.0), args.get(1).copied().unwrap_or(0.0)),
+            "scale" => {
+                let sy = args.get(1).copied().unwrap_or(args[0]);
+                cr.scale(args.first().copied().unwrap_or(1.0), sy);
+            }
+            "matrix" if args.len() == 6 => {
+                cr.transform(cairo::Matrix::new(args[0], args[1], args[2], args[3], args[4], args[5]));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn undo_transform(cr: &Context, t: &str) {
+    // invert by applying the inverse transform in reverse order
+    let parts: Vec<&str> = t.split(')').map(|s| s.trim_start_matches(|c: char| c == '(' || c.is_whitespace())).filter(|s| !s.trim().is_empty()).collect();
+    for part in parts.iter().rev() {
+        let name = part.trim_start();
+        let args: Vec<f64> = name
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| {
+                let end = s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+').unwrap_or(s.len());
+                s[..end].parse().ok()
+            })
+            .collect();
+        let key = name.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>();
+        match key.as_str() {
+            "translate" => cr.translate(-args.first().copied().unwrap_or(0.0), -args.get(1).copied().unwrap_or(0.0)),
+            "scale" => {
+                let sx = args.first().copied().unwrap_or(1.0);
+                let sy = args.get(1).copied().unwrap_or(sx);
+                if sx != 0.0 && sy != 0.0 {
+                    cr.scale(1.0 / sx, 1.0 / sy);
+                }
+            }
+            "matrix" if args.len() == 6 => {
+                let (a, b, c, d, e, f) = (args[0], args[1], args[2], args[3], args[4], args[5]);
+                let det = a * d - b * c;
+                if det.abs() > 1e-12 {
+                    cr.transform(cairo::Matrix::new(d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det));
+                }
+            }
+            _ => {}
+        }
+    }
+}

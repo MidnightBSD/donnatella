@@ -1,0 +1,18 @@
+[package]
+name = "donnatella-browser"
+version = "0.1.0"
+description = "GTK4 browser front end (phase 6)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_22"] }
+cairo = { package = "cairo-rs", version = "0.22" }
+donnatella-dom = { path = "../../crates/donnatella-dom" }
+donnatella-html = { path = "../../crates/donnatella-html" }
+donnatella-xml = { path = "../../crates/donnatella-xml" }
+donnatella-css = { path = "../../crates/donnatella-css" }
+donnatella-layout = { path = "../../crates/donnatella-layout" }
+donnatella-render = { path = "../../crates/donnatella-render" }
+donnatella-net = { path = "../../crates/donnatella-net" }
+donnatella-js = { path = "../../crates/donnatella-js" }

@@ -1,0 +1,13 @@
+[package]
+name = "donnatella-layout"
+version = "0.1.0"
+description = "Box tree generation and block/inline layout for donnatella (phase 3)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+donnatella-dom = { path = "../donnatella-dom" }
+donnatella-css = { path = "../donnatella-css" }
+
+[dev-dependencies]
+donnatella-html = { path = "../donnatella-html" }

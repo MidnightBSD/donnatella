@@ -1,9 +1,0 @@
-[package]
-name = "loom-xml"
-version = "0.1.0"
-description = "Minimal XML 1.0 parser (used for XHTML) building a loom-dom Document with namespace resolution"
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-loom-dom = { path = "../loom-dom" }
