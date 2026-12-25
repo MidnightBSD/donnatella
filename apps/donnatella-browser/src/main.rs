@@ -510,8 +510,22 @@ fn make_tab(
         resize_scheduled: Cell::new(false),
         render_seq: Cell::new(0),
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
+        tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
     }));
     webview.set_page(page.clone());
+
+    // phase 7 interaction: click = link/form navigation, hover = link preview
+    webview.set_click_handler(Box::new({
+        let page = page.clone();
+        let url_entry = url_entry.clone();
+        let status = status.clone();
+        move |x, y| handle_click(&page, x, y, &url_entry, &status)
+    }));
+    webview.set_motion_handler(Box::new({
+        let page = page.clone();
+        let status = status.clone();
+        move |x, y| handle_motion(&page, x, y, &status)
+    }));
 
     // re-render (debounced) when the widget width changes, e.g. on fullscreen
     webview.set_resize_handler(Box::new({
@@ -676,6 +690,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
     let js_cache = page.borrow().js_cache.clone();
     let img_cache = page.borrow().img_cache.clone();
     let dom_slot = page.borrow().dom.clone();
+    let tree_slot = page.borrow().tree.clone();
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
         let mut doc = if ctype.contains("xml")
@@ -886,6 +901,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         // hand the post-script DOM to the devtools inspector (version = render seq)
         *dom_slot.lock().unwrap() = (seq, Some(doc));
+        // and the laid-out box tree for hit testing (clicks / hover)
+        *tree_slot.lock().unwrap() = Some(tree);
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }
@@ -898,4 +915,226 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             title,
         });
     });
+}
+
+// ---------------------------------------------------------------- phase 7: interaction
+
+/// Percent-encode a query component (RFC 3986 unreserved + a few safe marks).
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// Walk up the DOM from `node`; return the first ancestor-or-self element
+/// whose tag is `name`.
+fn ancestor_element(doc: &donnatella_dom::Document, mut node: donnatella_dom::NodeId, name: &str) -> Option<donnatella_dom::NodeId> {
+    loop {
+        if let donnatella_dom::NodeKind::Element { name: n, .. } = doc.kind(node) {
+            if n == name {
+                return Some(node);
+            }
+        }
+        match doc.parent(node) {
+            Some(p) => node = p,
+            None => return None,
+        }
+    }
+}
+
+/// Hit test the last rendered tree at widget coords and act: navigate for
+/// links, submit for form buttons.
+fn handle_click(
+    page: &Rc<RefCell<PageState>>,
+    x: f64,
+    y: f64,
+    url_entry: &Entry,
+    status: &Label,
+) {
+    let hit = {
+        let p = page.borrow();
+        let tree_guard = p.tree.lock().unwrap();
+        let r = tree_guard
+            .as_ref()
+            .and_then(|t| donnatella_layout::hit_test(&t.root, x, y));
+        r
+    };
+    let Some(hit) = hit else { return };
+    // take the DOM snapshot (devtools slot) for ancestor walks
+    let doc = {
+        let dom_slot = page.borrow().dom.clone();
+        let mut guard = dom_slot.lock().unwrap();
+        guard.1.take()
+    };
+    let Some(doc) = doc else {
+        return;
+    };
+    let result = (|| -> Option<String> {
+        // link?
+        if let Some(a) = ancestor_element(&doc, hit, "a") {
+            if let Some(href) = doc.get_attribute(a, "href") {
+                let base = doc.url.clone().unwrap_or_default();
+                return donnatella_net::Url::parse(&base)
+                    .and_then(|b| b.join(href))
+                    .map(|u| u.to_string())
+                    .ok()
+                    .or(Some(href.to_string()));
+            }
+        }
+        // form submit button?
+        let is_submit = |n: donnatella_dom::NodeId| -> bool {
+            match doc.kind(n) {
+                donnatella_dom::NodeKind::Element { name, .. } => {
+                    if name == "button" {
+                        return doc
+                            .get_attribute(n, "type")
+                            .map(|t| t.eq_ignore_ascii_case("submit"))
+                            .unwrap_or(true);
+                    }
+                    if name == "input" {
+                        return doc
+                            .get_attribute(n, "type")
+                            .map(|t| t.eq_ignore_ascii_case("submit") || t.eq_ignore_ascii_case("image"))
+                            .unwrap_or(false);
+                    }
+                    false
+                }
+                _ => false,
+            }
+        };
+        let mut n = hit;
+        let submit_node = loop {
+            if is_submit(n) {
+                break Some(n);
+            }
+            match doc.parent(n) {
+                Some(p) => n = p,
+                None => break None,
+            }
+        };
+        if let Some(sn) = submit_node {
+            if let Some(form) = ancestor_element(&doc, sn, "form") {
+                return Some(form_get_url(&doc, form));
+            }
+        }
+        None
+    })();
+    // put the DOM snapshot back
+    { let dom_slot = page.borrow().dom.clone(); dom_slot.lock().unwrap().1 = Some(doc); }
+    if let Some(url) = result {
+        let tab_id = page.borrow().tab_id;
+        load_url(tab_id, page, url, url_entry, status);
+    }
+}
+
+/// Build the GET submission URL for `form`: action + "?" + encoded fields.
+fn form_get_url(doc: &donnatella_dom::Document, form: donnatella_dom::NodeId) -> String {
+    let base = doc.url.clone().unwrap_or_default();
+    let action = doc.get_attribute(form, "action").unwrap_or("");
+    let mut target = donnatella_net::Url::parse(&base)
+        .and_then(|b| b.join(action))
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| action.to_string());
+    let mut pairs: Vec<String> = Vec::new();
+    let mut controls: Vec<donnatella_dom::NodeId> = Vec::new();
+    for tag in ["input", "textarea", "select"] {
+        controls.extend(doc.get_elements_by_tag_name(tag));
+    }
+    for c in controls {
+        // only controls inside this form
+        if ancestor_element(doc, c, "form") != Some(form) {
+            continue;
+        }
+        let Some(name) = doc.get_attribute(c, "name") else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        let tag = match doc.kind(c) {
+            donnatella_dom::NodeKind::Element { name, .. } => name.clone(),
+            _ => continue,
+        };
+        let ty = doc
+            .get_attribute(c, "type")
+            .map(|t| t.to_ascii_lowercase())
+            .unwrap_or_default();
+        if tag == "input" {
+            if matches!(ty.as_str(), "checkbox" | "radio") && doc.get_attribute(c, "checked").is_none() {
+                continue;
+            }
+            if matches!(ty.as_str(), "submit" | "image" | "button" | "reset") {
+                continue;
+            }
+            // checkbox/radio default to "on" when no value attribute
+            let value = doc
+                .get_attribute(c, "value")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| if matches!(ty.as_str(), "checkbox" | "radio") { "on".to_string() } else { String::new() });
+            pairs.push(format!("{}={}", url_encode(name), url_encode(&value)));
+        } else if tag == "textarea" {
+            pairs.push(format!("{}={}", url_encode(name), url_encode(&doc.text_content(c))));
+        } else if tag == "select" {
+            // first selected option, else first option
+            let mut value = String::new();
+            for &opt in &doc.get_elements_by_tag_name("option") {
+                if ancestor_element(doc, opt, "select") != Some(c) {
+                    continue;
+                }
+                if value.is_empty() {
+                    value = doc.get_attribute(opt, "value").map(|s| s.to_string())
+                        .unwrap_or_else(|| doc.text_content(opt));
+                }
+                if doc.get_attribute(opt, "selected").is_some() {
+                    value = doc.get_attribute(opt, "value").map(|s| s.to_string())
+                        .unwrap_or_else(|| doc.text_content(opt));
+                    break;
+                }
+            }
+            pairs.push(format!("{}={}", url_encode(name), url_encode(&value)));
+        }
+    }
+    if !pairs.is_empty() {
+        let sep = if target.contains('?') { "&" } else { "?" };
+        target.push_str(sep);
+        target.push_str(&pairs.join("&"));
+    }
+    target
+}
+
+/// Hover: show the link target in the status bar.
+fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) {
+    let hit = {
+        let p = page.borrow();
+        let tree_guard = p.tree.lock().unwrap();
+        tree_guard
+            .as_ref()
+            .and_then(|t| donnatella_layout::hit_test(&t.root, x, y))
+    };
+    let Some(hit) = hit else { return };
+    let doc = {
+        let dom_slot = page.borrow().dom.clone();
+        let mut guard = dom_slot.lock().unwrap();
+        guard.1.take()
+    };
+    let Some(doc) = doc else { return };
+    let label = ancestor_element(&doc, hit, "a")
+        .and_then(|a| doc.get_attribute(a, "href"))
+        .map(|href| {
+            let base = doc.url.clone().unwrap_or_default();
+            donnatella_net::Url::parse(&base)
+                .and_then(|b| b.join(href))
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| href.to_string())
+        });
+    { let dom_slot = page.borrow().dom.clone(); dom_slot.lock().unwrap().1 = Some(doc); }
+    if let Some(url) = label {
+        status.set_label(&format!("→ {}", url));
+    }
 }

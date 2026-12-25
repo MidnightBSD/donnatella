@@ -1291,7 +1291,7 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
                 out.push(InlineItem {
                     text: Some(text),
                     replaced: None,
-                    element: None,
+                    element: b.element,
                     alt_text: None,
                     font: b.props.font.clone(),
                     color: b.props.color,
@@ -1521,7 +1521,7 @@ fn layout_inline_run_f(
                                     InlineItem {
                                         text: Some(acc.clone()),
                                         replaced: None,
-                                        element: None,
+                                        element: item.element,
                                         alt_text: None,
                                         font: item.font.clone(),
                                         color: item.color,
@@ -1546,7 +1546,7 @@ fn layout_inline_run_f(
                                 InlineItem {
                                     text: Some(acc),
                                     replaced: None,
-                                    element: None,
+                                    element: item.element,
                                     alt_text: None,
                                     font: item.font.clone(),
                                     color: item.color,
@@ -1566,7 +1566,7 @@ fn layout_inline_run_f(
                             InlineItem {
                                 text: Some(piece),
                                 replaced: None,
-                                element: None,
+                                element: item.element,
                                 alt_text: None,
                                 font: item.font.clone(),
                                 color: item.color,

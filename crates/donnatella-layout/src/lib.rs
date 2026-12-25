@@ -156,6 +156,28 @@ pub fn build_and_layout_with_images_vh(
     tree
 }
 
+/// Hit test: deepest element box whose rect contains `(x, y)` (absolute
+/// coordinates, same space the renderer paints in). `visibility: hidden`
+/// boxes are skipped. Returns the element's `NodeId`, or `None` when the
+/// point is outside the root box. Used by the front end for link clicks,
+/// form submits and devtools hover highlight.
+pub fn hit_test(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
+    if x < b.x || x > b.x + b.width || y < b.y || y > b.y + b.height {
+        return None;
+    }
+    if b.props.visibility == Visibility::Hidden {
+        return None;
+    }
+    // later children paint on top, so the last matching descendant wins
+    let mut found = None;
+    for c in &b.children {
+        if let Some(n) = hit_test(c, x, y) {
+            found = Some(n);
+        }
+    }
+    found.or(b.element)
+}
+
 /// Deterministic mock metrics for tests: every char is `size/2` wide,
 /// line height is `size * 1.2`.
 pub struct MockMetrics;

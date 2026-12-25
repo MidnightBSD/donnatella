@@ -39,6 +39,9 @@ pub struct PageState {
     /// (version, post-script DOM snapshot) shared with the devtools DOM
     /// inspector. Filled by the render worker after JS runs.
     pub dom: std::sync::Arc<std::sync::Mutex<(u64, Option<donnatella_dom::Document>)>>,
+    /// Laid-out box tree of the last render, shared for hit testing
+    /// (link clicks, devtools hover). Filled by the render worker.
+    pub tree: std::sync::Arc<std::sync::Mutex<Option<donnatella_layout::BoxTree>>>,
 }
 
 pub struct WebViewImp {
@@ -48,6 +51,10 @@ pub struct WebViewImp {
     pub page: RefCell<Option<Rc<RefCell<PageState>>>>,
     pub url: Cell<String>,
     pub resize_handler: RefCell<Option<Box<dyn Fn(i32)>>>,
+    /// Click handler (widget coordinates), set by the app for link/form nav.
+    pub click_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
+    /// Pointer-motion handler (widget coordinates), set for hover previews.
+    pub motion_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
 }
 
 impl Default for WebViewImp {
@@ -58,6 +65,8 @@ impl Default for WebViewImp {
             page: RefCell::new(None),
             url: Cell::new(String::new()),
             resize_handler: RefCell::new(None),
+            click_handler: RefCell::new(None),
+            motion_handler: RefCell::new(None),
         }
     }
 }
@@ -132,7 +141,42 @@ glib::wrapper! {
 
 impl WebView {
     pub fn new() -> Self {
-        glib::Object::new()
+        let obj: Self = glib::Object::new();
+        {
+            let weak = obj.downgrade();
+            let click = gtk4::GestureClick::new();
+            click.connect_pressed(move |_, _, x, y| {
+                if let Some(w) = weak.upgrade() {
+                    if let Some(h) = &*w.imp().click_handler.borrow() {
+                        h(x, y);
+                    }
+                }
+            });
+            obj.add_controller(click);
+        }
+        {
+            let weak = obj.downgrade();
+            let motion = gtk4::EventControllerMotion::new();
+            motion.connect_motion(move |_, x, y| {
+                if let Some(w) = weak.upgrade() {
+                    if let Some(h) = &*w.imp().motion_handler.borrow() {
+                        h(x, y);
+                    }
+                }
+            });
+            obj.add_controller(motion);
+        }
+        obj
+    }
+
+    /// Called when the user clicks at widget coordinates `(x, y)`.
+    pub fn set_click_handler(&self, f: Box<dyn Fn(f64, f64)>) {
+        *self.imp().click_handler.borrow_mut() = Some(f);
+    }
+
+    /// Called when the pointer moves to widget coordinates `(x, y)`.
+    pub fn set_motion_handler(&self, f: Box<dyn Fn(f64, f64)>) {
+        *self.imp().motion_handler.borrow_mut() = Some(f);
     }
 
     /// Store a freshly rendered page: upload premultiplied-BGRA pixels to a

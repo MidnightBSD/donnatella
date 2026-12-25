@@ -1007,3 +1007,40 @@ fn misc_props_parse() {
     assert!((d.props.opacity - 0.5).abs() < 0.001);
     assert!(d.props.text_decoration.underline && d.props.text_decoration.line_through && !d.props.text_decoration.overline);
 }
+
+#[test]
+fn hit_test_finds_deepest_element() {
+    let doc = donnatella_html::parse(
+        "<body><p>plain</p><p><a href=\"/x\">linktext</a></p><div style=\"visibility: hidden\">gone</div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    // find the <a> box position via its text run
+    let mut runs = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TextRun && b.text == "linktext", &mut runs);
+    let r = runs[0];
+    let hit = donnatella_layout::hit_test(&tree.root, r.x + 1.0, r.y + 1.0).expect("hit");
+    // the hit element is <a> or <b>; walk up via the DOM to confirm an <a> ancestor
+    let mut n = hit;
+    let mut saw_a = false;
+    loop {
+        if let donnatella_dom::NodeKind::Element { name, .. } = doc.kind(n) {
+            if name == "a" {
+                saw_a = true;
+                break;
+            }
+        }
+        match doc.parent(n) {
+            Some(p) if p != 0 || n != 0 => n = p,
+            _ => break,
+        }
+    }
+    assert!(saw_a, "hit inside <a>");
+    // outside the root box: no hit
+    assert!(donnatella_layout::hit_test(&tree.root, -5.0, -5.0).is_none());
+    // hidden div is not hit: find its text position
+    let mut gone = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TextRun && b.text == "gone", &mut gone);
+    if let Some(g) = gone.first() {
+        assert!(donnatella_layout::hit_test(&tree.root, g.x + 1.0, g.y + 1.0).map(|n| n != g.element.unwrap_or(0)).unwrap_or(true));
+    }
+}

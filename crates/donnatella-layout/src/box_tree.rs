@@ -990,7 +990,7 @@ fn build_children_with(
                 if data.chars().any(|c| !c.is_whitespace()) {
                     let mut b = BoxNode::new(
                         BoxKind::TextRun,
-                        None,
+                        Some(child),
                         ResolvedProps {
                             font: font.clone(),
                             color,

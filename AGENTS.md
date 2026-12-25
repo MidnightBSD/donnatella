@@ -131,6 +131,14 @@ same URL when unsure what "correct" looks like.
   `donnatella_css::expand_imports(css, base_url, resolve, loader)`.
 - Painting: `crates/donnatella-render/src/lib.rs` (`paint_box`, per-side borders
   with dash styles in `border_px`/border painting).
+- Interaction (phase 7): `donnatella_layout::hit_test(&box_tree, x, y)` returns the
+  deepest element box at a point (visibility-aware); text-run boxes carry their
+  originating element. The browser keeps the latest `BoxTree` in
+  `PageState::tree` (filled by the render worker) and handles clicks/motion in
+  `apps/donnatella-browser/src/main.rs` (`handle_click` → ancestor `<a href>` or
+  submit button → `form_get_url`; `handle_motion` → status-bar link preview).
+  HTML valueless attributes (`checked`, `selected`, ...) tokenize to `""`
+  (see `AfterAttributeName` in `donnatella-html/src/tokenizer.rs`).
 - Devtools panel (B1) lives in `apps/donnatella-browser/src/devtools.rs`; toggle
   with F12 or menu → "Developer tools". Console messages flow
   `DomHost::console_log` → `devtools::console_inbox()` → console tab (100 ms UI

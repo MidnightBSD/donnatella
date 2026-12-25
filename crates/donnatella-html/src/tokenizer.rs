@@ -649,6 +649,7 @@ impl Tokenizer {
                 }
                 '/' => {
                     self.bump();
+                    self.commit_attr(); // valueless attr (e.g. `checked`)
                     self.state = State::SelfClosingStartTag;
                 }
                 '=' => {
@@ -657,6 +658,7 @@ impl Tokenizer {
                 }
                 '>' => {
                     self.bump();
+                    self.commit_attr(); // valueless attr gets empty value
                     self.emit_tag();
                     self.state = State::Data;
                 }

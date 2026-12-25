@@ -76,7 +76,7 @@ Target platforms: **MidnightBSD, FreeBSD, Linux**.
 | ID | Requirement |
 |----|-------------|
 | F24 | `donnatella-browser`: GTK4 application (window, address bar, viewport) that loads a URL via `donnatella-net`, parses via `donnatella-html`/`donnatella-xml`, styles via `donnatella-css`, lays out via `donnatella-layout`, paints via `donnatella-render`, runs scripts via `donnatella-js`. Done (`apps/donnatella-browser`: tabs, nav bar, URL entry, menu, status bar, per-tab history, worker-thread pipeline, cairo→gdk texture paint; smoke-tested under Xvfb). |
-| F25 | Basic navigation: link clicks, form submission (GET), back/forward history. Partial: back/forward + URL entry + reload/home done; link-click hit testing and forms deferred (no hit testing in donnatella-layout yet). |
+| F25 | Basic navigation: link clicks, form submission (GET), back/forward history. Done (phase 7): `donnatella-layout::hit_test` (deepest element box, visibility-aware), text runs carry their element, browser click handler walks ancestors to `<a href>` / submit buttons, GET form serialization (checkbox/radio default "on", selected option), hover shows absolute URL in the status bar. Tokenizer fixed so valueless attributes (`checked`, `selected`) get `""`. Live-verified on :0: link click A→B, back button, form submit `?q=hello+world&cb=on&choice=2`. |
 
 ## 3. Non-functional requirements
 
@@ -121,6 +121,7 @@ Data flow: `donnatella-net` fetch → `donnatella-html`/`donnatella-xml` parse �
 | 4 | `donnatella-net` | fetch http/https URLs (0.9/1.0/1.1), then h2 and QUIC; integration test against local test servers |
 | 5 | `donnatella-js` | run a script that mutates the DOM; observe re-render |
 | 6 | `donnatella-browser` | open a URL in a GTK4 window, render, click a link |
+| 7 | Interaction: hit testing (`donnatella-layout::hit_test`), link-click navigation, form GET submission, hover status-bar link preview, devtools node highlight | click a link in the GTK4 window and land on the target page; submit a GET form; hover a link and see the URL in the status bar — **done** |
 
 ## 6. Decisions (resolved)
 
