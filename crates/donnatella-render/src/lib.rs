@@ -20,7 +20,9 @@
 
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{Color, FontSpec};
-use donnatella_layout::{BorderStyle, BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps};
+use donnatella_layout::{
+    BorderStyle, BoxKind, BoxNode, BoxTree, Display, FontMetrics, ListStylePosition, ResolvedProps, Visibility,
+};
 use pango::prelude::*;
 use pango::{FontDescription, SCALE};
 use std::collections::HashMap;
@@ -114,6 +116,21 @@ impl FontMetrics for PangoMetrics {
         w as f64
     }
 
+    fn text_width_spacing(&self, text: &str, font: &FontSpec, letter_spacing: f64, word_spacing: f64) -> f64 {
+        if letter_spacing == 0.0 && word_spacing == 0.0 {
+            return self.text_width(text, font);
+        }
+        let layout = self.layout_for(text, font);
+        if letter_spacing != 0.0 {
+            let attrs = pango::AttrList::new();
+            attrs.insert(pango::AttrInt::new_letter_spacing((letter_spacing * SCALE as f64) as i32));
+            layout.set_attributes(Some(&attrs));
+        }
+        let (w, _) = layout.pixel_size();
+        // pango has no word-spacing attribute; add it arithmetically
+        w as f64 + word_spacing * text.matches(' ').count() as f64
+    }
+
     fn natural_line_height(&self, font: &FontSpec) -> f64 {
         let desc = font_description(font);
         if let Some(f) = self.context.load_font(&desc) {
@@ -205,15 +222,106 @@ pub fn content_height(tree: &BoxTree) -> f64 {
     acc
 }
 
+/// Paint one box. Handles `visibility` (hidden boxes are skipped, but their
+/// children may override back to `visible`) and `opacity` (paints the subtree
+/// into a group, then composites with alpha).
 fn paint_box(
+    cr: &Context,
+    b: &BoxNode,
+    containing: f64,
+    images: &HashMap<donnatella_dom::NodeId, Image>,
+    metrics: Option<&PangoMetrics>,
+) {
+    if b.props.visibility == Visibility::Hidden {
+        for c in &b.children {
+            paint_box(cr, c, b.width, images, metrics);
+        }
+        return;
+    }
+    if b.props.opacity < 1.0 {
+        cr.push_group();
+        paint_box_inner(cr, b, containing, images, metrics);
+        cr.pop_group_to_source();
+        cr.paint_with_alpha(b.props.opacity);
+        return;
+    }
+    paint_box_inner(cr, b, containing, images, metrics);
+}
+
+/// Rounded-rectangle path (corner radii: [tl, tr, br, bl]).
+fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: [f64; 4]) {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let (tl, tr, br, bl) = (r[0].min(w / 2.0).min(h / 2.0), r[1].min(w / 2.0).min(h / 2.0), r[2].min(w / 2.0).min(h / 2.0), r[3].min(w / 2.0).min(h / 2.0));
+    cr.new_path();
+    cr.move_to(x + tl, y);
+    cr.line_to(x + w - tr, y);
+    if tr > 0.0 {
+        cr.arc(x + w - tr, y + tr, tr, -FRAC_PI_2, 0.0);
+    }
+    cr.line_to(x + w, y + h - br);
+    if br > 0.0 {
+        cr.arc(x + w - br, y + h - br, br, 0.0, FRAC_PI_2);
+    }
+    cr.line_to(x + bl, y + h);
+    if bl > 0.0 {
+        cr.arc(x + bl, y + h - bl, bl, FRAC_PI_2, PI);
+    }
+    cr.line_to(x, y + tl);
+    if tl > 0.0 {
+        cr.arc(x + tl, y + tl, tl, PI, 1.5 * PI);
+    }
+    cr.close_path();
+}
+
+fn radius_px(props: &ResolvedProps) -> [f64; 4] {
+    let em = props.font.size_px;
+    [
+        props.border_radius[0].to_px(em, 16.0, None),
+        props.border_radius[1].to_px(em, 16.0, None),
+        props.border_radius[2].to_px(em, 16.0, None),
+        props.border_radius[3].to_px(em, 16.0, None),
+    ]
+}
+
+/// Paint a `display: list-item` marker (bullet / number) just left of (or
+/// inside) the item box.
+fn paint_list_marker(cr: &Context, b: &BoxNode, index: usize, metrics: Option<&PangoMetrics>) {
+    let Some(marker) = b.props.list_style_type.marker(index) else {
+        return;
+    };
+    let em = b.props.font.size_px;
+    let mw = match metrics {
+        Some(m) => m.text_width(&marker, &b.props.font),
+        None => marker.chars().count() as f64 * em / 2.0,
+    };
+    let x = if b.props.list_style_position == ListStylePosition::Inside {
+        b.x + 2.0
+    } else {
+        b.x - mw - em * 0.4
+    };
+    let layout = match metrics {
+        Some(m) => m.paint_layout(cr, &marker, &b.props.font),
+        None => {
+            let layout = pangocairo::functions::create_layout(cr);
+            layout.set_font_description(Some(&font_description(&b.props.font)));
+            layout.set_text(&marker);
+            layout
+        }
+    };
+    set_color(cr, b.props.color);
+    cr.move_to(x, b.y);
+    pangocairo::functions::show_layout(cr, &layout);
+}
+
+fn paint_box_inner(
     cr: &Context,
     b: &BoxNode,
     _containing: f64,
     images: &HashMap<donnatella_dom::NodeId, Image>,
     metrics: Option<&PangoMetrics>,
 ) {
-    let make_layout = |cr: &Context, text: &str, font: &FontSpec| -> pango::Layout {
-        match metrics {
+    let make_layout = |cr: &Context, text: &str, font: &FontSpec, letter: f64, word: f64| -> pango::Layout {
+        let layout = match metrics {
             Some(m) => m.paint_layout(cr, text, font),
             None => {
                 let layout = pangocairo::functions::create_layout(cr);
@@ -221,20 +329,90 @@ fn paint_box(
                 layout.set_text(text);
                 layout
             }
+        };
+        if letter != 0.0 {
+            let attrs = pango::AttrList::new();
+            attrs.insert(pango::AttrInt::new_letter_spacing((letter * SCALE as f64) as i32));
+            layout.set_attributes(Some(&attrs));
         }
+        let _ = word; // word spacing is reserved in layout metrics; pango has no word-spacing attr
+        layout
     };
     match b.kind {
         BoxKind::TextRun => {
             if b.text.is_empty() {
                 return;
             }
-            let layout = make_layout(cr, &b.text, &b.props.font);
+            let em = b.props.font.size_px;
+            let ls = b.props.letter_spacing.to_px(em, 16.0, None);
+            let ws = b.props.word_spacing.to_px(em, 16.0, None);
+            let layout = make_layout(cr, &b.text, &b.props.font, ls, ws);
             set_color(cr, b.props.color);
             cr.move_to(b.x, b.y);
             pangocairo::functions::show_layout(cr, &layout);
+            // text-decoration lines
+            let td = b.props.text_decoration;
+            if td.underline || td.overline || td.line_through {
+                let (w, h) = layout.pixel_size();
+                let (w, h) = (w as f64, h as f64);
+                cr.set_line_width((em / 14.0).max(1.0));
+                let mut line = |y: f64| {
+                    cr.move_to(b.x, y);
+                    cr.line_to(b.x + w, y);
+                    cr.stroke().unwrap();
+                };
+                if td.overline {
+                    line(b.y + 1.0);
+                }
+                if td.line_through {
+                    line(b.y + h / 2.0);
+                }
+                if td.underline {
+                    line(b.y + h - 2.0);
+                }
+            }
             return;
         }
         _ => {}
+    }
+    // `overflow: hidden` clips painting to the border box
+    let border = border_px(&b.props);
+    let clip = b.props.overflow_hidden;
+    if clip {
+        cr.save().unwrap();
+        cr.rectangle(b.x, b.y, b.width, b.height);
+        cr.clip();
+    }
+    let radius = radius_px(&b.props);
+    let any_radius = radius.iter().any(|&r| r > 0.0);
+    // background color, then background image on top (all box kinds except
+    // text runs, which return early above)
+    if let Some(bg) = b.props.background {
+        if bg.a > 0.0 {
+            set_color(cr, bg);
+            if any_radius {
+                rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
+                cr.fill().unwrap();
+            } else {
+                cr.rectangle(b.x, b.y, b.width, b.height);
+                cr.fill().unwrap();
+            }
+        }
+    }
+    if let Some((_, repeat)) = &b.props.background_image {
+        if let Some(el) = b.element {
+            if let Some(img) = images.get(&el) {
+                if any_radius {
+                    cr.save().unwrap();
+                    rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
+                    cr.clip();
+                    paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
+                    cr.restore().unwrap();
+                } else {
+                    paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
+                }
+            }
+        }
     }
     // background color, then background image on top (all box kinds except
     // text runs, which return early above)
@@ -254,9 +432,17 @@ fn paint_box(
     }
     // border: one rectangle per side, each in its own border-<side>-color,
     // honoring border-style (dashed/dotted via dash patterns, double as two
-    // lines; ridge/outset/groove/inset paint as solid — no 3D shading yet)
-    let border = border_px(&b.props);
-    if border.iter().any(|&w| w > 0.0) {
+    // lines; ridge/outset/groove/inset paint as solid — no 3D shading yet).
+    // With uniform widths + equal radii, stroke a rounded outline instead.
+    let uniform_border = border.iter().all(|&w| (w - border[0]).abs() < 0.01) && border[0] > 0.0;
+    let uniform_radius = radius.iter().all(|&r| (r - radius[0]).abs() < 0.01) && radius[0] > 0.0;
+    if uniform_border && uniform_radius && any_radius {
+        set_color(cr, b.props.border_color[0]);
+        cr.set_line_width(border[0]);
+        let inset = border[0] / 2.0;
+        rounded_rect(cr, b.x + inset, b.y + inset, b.width - border[0], b.height - border[0], [radius[0] - inset; 4]);
+        cr.stroke().unwrap();
+    } else if border.iter().any(|&w| w > 0.0) {
         // [top, right, bottom, left]
         let rects = [
             (b.x, b.y, b.width, border[0]),
@@ -308,31 +494,63 @@ fn paint_box(
         if let Some(el) = b.element {
             if let Some(img) = images.get(&el) {
                 paint_image(cr, img, b.x, b.y, b.width, b.height);
+                if clip {
+                    cr.restore().unwrap();
+                }
                 return;
             }
         }
         // no image available: render the alt text if present
         if let Some(alt) = &b.alt_text {
             if !alt.is_empty() {
-                let layout = make_layout(cr, alt, &b.props.font);
+                let layout = make_layout(cr, alt, &b.props.font, 0.0, 0.0);
                 set_color(cr, b.props.color);
                 cr.move_to(b.x, b.y);
                 pangocairo::functions::show_layout(cr, &layout);
+                if clip {
+                    cr.restore().unwrap();
+                }
                 return;
             }
         }
         // form controls and broken images: placeholder fill (bg/border
         // already painted above if styled)
         if b.props.background.map(|c| c.a > 0.0).unwrap_or(false) {
+            if clip {
+                cr.restore().unwrap();
+            }
             return; // styled background already painted
         }
         cr.rectangle(b.x, b.y, b.width, b.height);
         cr.set_source_rgb(0.85, 0.85, 0.85);
         cr.fill().unwrap();
+        if clip {
+            cr.restore().unwrap();
+        }
         return;
     }
-    for c in &b.children {
+    // children: painted in z-index order (stable, so DOM order wins ties);
+    // list-item markers are painted before their item box
+    let mut order: Vec<usize> = (0..b.children.len()).collect();
+    order.sort_by_key(|&i| {
+        let c = &b.children[i];
+        if c.props.position == donnatella_layout::Position::Static {
+            0
+        } else {
+            c.props.z_index.unwrap_or(0)
+        }
+    });
+    let mut li_index = 0usize;
+    for &ci in &order {
+        let c = &b.children[ci];
+        if c.props.display == Display::ListItem {
+            li_index += 1;
+            paint_list_marker(cr, c, li_index, metrics);
+        }
         paint_box(cr, c, b.width, images, metrics);
+    }
+    if clip {
+        cr.restore().unwrap();
     }
 }
 

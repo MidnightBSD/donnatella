@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>CSS props</title>
+<style>
+body { font-family: sans-serif; font-size: 16px; margin: 8px; }
+.u { text-decoration: underline; }
+.s { text-decoration: line-through; }
+.o { text-decoration: overline; }
+.ls { letter-spacing: 3px; }
+.ws { word-spacing: 8px; }
+.ti { text-indent: 40px; width: 300px; }
+.tt { text-transform: uppercase; }
+.hid { visibility: hidden; }
+.rbox { width: 200px; height: 60px; background: #cde; border: 4px solid #369; border-radius: 16px; padding: 8px; }
+.cb { box-sizing: border-box; width: 200px; padding: 20px; border: 5px solid red; background: #fda; }
+.op { opacity: 0.5; background: green; width: 120px; height: 40px; }
+ul { margin-left: 20px; }
+</style>
+</head>
+<body>
+<p><span class="u">under</span> <span class="s">strike</span> <span class="o">over</span></p>
+<p class="ls">letter spaced</p>
+<p class="ws">word spaced out</p>
+<p class="ti">indented first line only aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj</p>
+<p class="tt">uppercase me</p>
+<p class="hid">you cannot see this</p>
+<p>you can see this</p>
+<div class="rbox">rounded box</div>
+<div class="cb">border-box 200px total</div>
+<div class="op">half opacity</div>
+<ul>
+<li>disc item</li>
+<li>another item</li>
+</ul>
+<ol>
+<li>decimal one</li>
+<li>decimal two</li>
+</ol>
+</body>
+</html>

@@ -87,6 +87,8 @@ pub struct StyleEngine {
     /// viewport width used to evaluate `@media` min/max-width; `None`
     /// (the default) applies all media rules unconditionally
     viewport_width: Cell<Option<f64>>,
+    /// viewport height for `@media` height features / orientation
+    viewport_height: Cell<Option<f64>>,
 }
 
 impl StyleEngine {
@@ -95,12 +97,19 @@ impl StyleEngine {
             sheets: Vec::new(),
             flat_rules: Vec::new(),
             viewport_width: Cell::new(None),
+            viewport_height: Cell::new(None),
         }
     }
 
     /// Set the viewport width used for `@media (min-width: ...)` evaluation.
     pub fn set_viewport_width(&self, width: f64) {
         self.viewport_width.set(Some(width));
+    }
+
+    /// Set the viewport height used for `@media (min-height: ...)` and
+    /// `orientation` evaluation.
+    pub fn set_viewport_height(&self, height: f64) {
+        self.viewport_height.set(Some(height));
     }
 
     pub fn add_stylesheet_text(&mut self, css: &str) {
@@ -139,7 +148,7 @@ impl StyleEngine {
             let mut pseudo_matched: Vec<(selector::PseudoElement, MatchedDeclaration)> = Vec::new();
             let mut order: u64 = 0;
             for rule in &self.flat_rules {
-                if !media_all_match(&rule.media, self.viewport_width.get()) {
+                if !media_all_match(&rule.media, self.viewport_width.get(), self.viewport_height.get()) {
                     continue;
                 }
                 let hits = if rule.pseudo.is_some() {
@@ -297,13 +306,13 @@ fn collect_rules(rules: &[Rule], out: &mut Vec<OwnedRule>, media: &mut Vec<Vec<C
 }
 
 /// Do all enclosing `@media` preludes match the current viewport?
-fn media_all_match(preludes: &[Vec<ComponentValue>], vw: Option<f64>) -> bool {
-    preludes.iter().all(|p| media_prelude_matches(p, vw))
+fn media_all_match(preludes: &[Vec<ComponentValue>], vw: Option<f64>, vh: Option<f64>) -> bool {
+    preludes.iter().all(|p| media_prelude_matches(p, vw, vh))
 }
 
 /// One comma-separated media query list (OR). With no viewport width set,
 /// every media block applies (legacy behavior).
-fn media_prelude_matches(prelude: &[ComponentValue], vw: Option<f64>) -> bool {
+fn media_prelude_matches(prelude: &[ComponentValue], vw: Option<f64>, vh: Option<f64>) -> bool {
     let vw = match vw {
         None => return true,
         Some(w) => w,
@@ -316,27 +325,55 @@ fn media_prelude_matches(prelude: &[ComponentValue], vw: Option<f64>) -> bool {
             groups.last_mut().unwrap().push(t.clone());
         }
     }
-    groups.iter().any(|g| media_query_matches(g, vw))
+    groups.iter().any(|g| media_query_matches(g, vw, vh))
 }
 
-/// `screen and (min-width: 768px)` etc. Media types other than screen/all do
-/// not match a screen renderer; unknown features do not match.
-fn media_query_matches(tokens: &[ComponentValue], vw: f64) -> bool {
-    let mut i = 0;
+/// One media query: `[not|only] mediatype? (and feature)*` — a bare feature
+/// list implies media type `all`. Media types other than `all`/`screen`
+/// do not match a screen renderer; unknown features do not match.
+fn media_query_matches(tokens: &[ComponentValue], vw: f64, vh: Option<f64>) -> bool {
     let toks = tokens;
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < toks.len() && matches!(toks[*i], Token::WhiteSpace) {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    let mut negate = false;
+    if let Some(Token::Ident(id)) = toks.get(i) {
+        let l = id.to_ascii_lowercase();
+        if l == "not" {
+            negate = true;
+            i += 1;
+            skip_ws(&mut i);
+        } else if l == "only" {
+            i += 1;
+            skip_ws(&mut i);
+        }
+    }
+    let mut result = true;
+    // optional media type
+    if let Some(Token::Ident(id)) = toks.get(i) {
+        match id.to_ascii_lowercase().as_str() {
+            "all" | "screen" => {
+                i += 1;
+                skip_ws(&mut i);
+            }
+            // print, speech, tv, projection, handheld, ... never match a screen
+            // renderer; unknown identifiers don't match either
+            _ => return if negate { true } else { false },
+        }
+    }
+    // remaining: (and feature)* — bare features without a type imply `all`
     while i < toks.len() {
         match &toks[i] {
             Token::WhiteSpace => i += 1,
-            Token::Ident(id) => {
-                let l = id.to_ascii_lowercase();
-                match l.as_str() {
-                    "only" | "and" | "not" => i += 1, // "not" unsupported: treat as pass-through
-                    "all" | "screen" => i += 1,
-                    _ => return false, // print, tv, ...
-                }
+            Token::Ident(id) if id.eq_ignore_ascii_case("and") => {
+                i += 1;
+                skip_ws(&mut i);
             }
             Token::Delim('(') => {
-                // feature: ( name : value )
                 let mut depth = 1;
                 let mut inner: Vec<Token> = Vec::new();
                 i += 1;
@@ -354,17 +391,25 @@ fn media_query_matches(tokens: &[ComponentValue], vw: f64) -> bool {
                     i += 1;
                 }
                 i += 1; // past ')'
-                if !media_feature_matches(&inner, vw) {
-                    return false;
+                if !media_feature_matches(&inner, vw, vh) {
+                    result = false;
+                    break;
                 }
             }
-            _ => i += 1,
+            _ => {
+                result = false;
+                break;
+            }
         }
     }
-    true
+    if negate {
+        !result
+    } else {
+        result
+    }
 }
 
-fn media_feature_matches(inner: &[Token], vw: f64) -> bool {
+fn media_feature_matches(inner: &[Token], vw: f64, vh: Option<f64>) -> bool {
     let colon = inner.iter().position(|t| matches!(t, Token::Delim(':')));
     let name = inner.iter().find_map(|t| match t {
         Token::Ident(id) => Some(id.to_ascii_lowercase()),
@@ -390,7 +435,24 @@ fn media_feature_matches(inner: &[Token], vw: f64) -> bool {
     match name.as_deref() {
         Some("min-width") | Some("min-device-width") => len.map(|l| vw >= l).unwrap_or(false),
         Some("max-width") | Some("max-device-width") => len.map(|l| vw <= l).unwrap_or(false),
-        Some("width") => len.map(|l| (vw - l).abs() < 0.5).unwrap_or(false),
+        Some("width") | Some("device-width") => len.map(|l| (vw - l).abs() < 0.5).unwrap_or(false),
+        Some("min-height") | Some("min-device-height") => {
+            vh.and_then(|h| len.map(|l| h >= l)).unwrap_or(false)
+        }
+        Some("max-height") | Some("max-device-height") => {
+            vh.and_then(|h| len.map(|l| h <= l)).unwrap_or(false)
+        }
+        Some("height") | Some("device-height") => {
+            vh.and_then(|h| len.map(|l| (h - l).abs() < 0.5)).unwrap_or(false)
+        }
+        Some("orientation") => match vh {
+            Some(h) => match value.to_ascii_lowercase().as_str() {
+                "landscape" => vw >= h,
+                "portrait" => vw < h,
+                _ => false,
+            },
+            None => false,
+        },
         _ => false,
     }
 }

@@ -16,8 +16,9 @@ pub mod box_tree;
 pub mod layout;
 
 pub use box_tree::{
-    build_box_tree, BorderStyle, BoxKind, BoxNode, BoxTree, BgRepeat, CaptionSide, ClearSide, Display, FloatSide,
-    LineHeight, Position, ResolvedProps, TableLayout, TableRules, TextAlign, VAlign,
+    build_box_tree, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, BgRepeat, CaptionSide, ClearSide, Display,
+    FloatSide, LineHeight, ListStylePosition, ListStyleType, Position, ResolvedProps, TableLayout, TableRules,
+    TextAlign, TextDecoration, TextTransform, VAlign, Visibility,
 };
 pub use layout::{layout_inline_run, FloatRect, FontMetrics, Layout};
 
@@ -81,11 +82,25 @@ pub fn style_document_full(
     author_css: &str,
     viewport_width: Option<f64>,
 ) -> (BTreeMap<NodeId, ComputedStyle>, box_tree::PseudoStyles) {
+    style_document_full_vh(doc, author_css, viewport_width, None)
+}
+
+/// Like [`style_document_full`], but `viewport_height` (when `Some`) is also
+/// used for `@media` height features and `orientation`.
+pub fn style_document_full_vh(
+    doc: &Document,
+    author_css: &str,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+) -> (BTreeMap<NodeId, ComputedStyle>, box_tree::PseudoStyles) {
     let mut engine = StyleEngine::new();
     engine.add_stylesheet_text(UA_STYLESHEET);
     engine.add_stylesheet_text(author_css);
     if let Some(w) = viewport_width {
         engine.set_viewport_width(w);
+    }
+    if let Some(h) = viewport_height {
+        engine.set_viewport_height(h);
     }
     engine.compute_all_pseudo(doc)
 }
@@ -135,7 +150,7 @@ pub fn build_and_layout_with_images_vh(
     metrics: &dyn FontMetrics,
     natural: &std::collections::HashMap<NodeId, (u32, u32)>,
 ) -> BoxTree {
-    let (styles, pseudo) = style_document_full(doc, author_css, Some(viewport_width));
+    let (styles, pseudo) = style_document_full_vh(doc, author_css, Some(viewport_width), viewport_height);
     let mut tree = box_tree::build_box_tree_full(doc, &styles, &pseudo, natural);
     Layout::new(metrics).run_with_viewport(&mut tree, viewport_width, viewport_height);
     tree

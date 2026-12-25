@@ -226,3 +226,43 @@ Still approximate: `vertical-align: baseline` in cells (treated as top),
 `rules=groups` only draws lines between row groups, `table-layout: fixed`
 ignores colspan>1 cells in the first row, and cell `width` attributes only
 fix columns under `table-layout: fixed`.
+
+## Update: phase 2 CSS property coverage + @media
+
+Newly supported in the cascade → box tree → layout → paint pipeline
+(`donnatella-css`, `donnatella-layout`, `donnatella-render`):
+
+- **Text**: `text-decoration` (underline/overline/line-through, painted as
+  cairo lines over the pango text), `text-indent` (first line only),
+  `letter-spacing` (pango letter-spacing attribute at paint time, counted in
+  layout metrics), `word-spacing` (counted in layout metrics; pango has no
+  word-spacing attribute so paint relies on layout width), `text-transform`
+  (uppercase/lowercase/capitalize applied to run text at box-tree time).
+- **Box**: `box-sizing: content-box|border-box` (border-box honored in block
+  layout; `b.width`/`b.height` are uniformly border-box now),
+  `border-radius` (background, background-image and uniform borders clipped /
+  stroked to the rounded rect), `overflow: hidden` (cairo clip to the border
+  box), `opacity` (cairo group + `paint_with_alpha`), `visibility`
+  (hidden boxes skipped at paint, children still painted; inherits),
+  `z-index` (children painted in stable z order, static = 0).
+- **Lists**: `display: list-item`, `list-style-type`
+  (disc/circle/square/decimal/lower-alpha/upper-roman/... via `marker(n)`),
+  `list-style-position: inside|outside`; markers painted left of the item at
+  the first-line top.
+- **`@media`**: proper `not`/`only`/`and` prelude logic, media types
+  (`all`/`screen` match, others don't), and features `min/max-width`,
+  `width`, `min/max-height`, `height` (viewport height threaded through
+  `style_document_full_vh` / `build_and_layout_with_images_vh`),
+  `orientation`, `device-width/height` aliases.
+- **Bug fix**: inline content inside `<span>` etc. was dropped at layout
+  (anonymous-block flattening didn't recurse); fixed — inline children of
+  anonymous blocks now reach the line builder.
+
+Known approximations: word-spacing is not painted by pango (only layout
+width), z-index is a paint-order sort (no real stacking contexts),
+border-radius strokes the border rounded only when all four radii match the
+border widths uniformly, and `text-decoration` lines span the whole run
+(not per-glyph).
+
+Quirks note (F10): unitless lengths in the parser parse as px, which matches the
+quirks-mode unit rule and is applied unconditionally for now.

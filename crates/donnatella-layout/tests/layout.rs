@@ -900,3 +900,110 @@ fn table_frame_attribute_limits_outer_border() {
     assert_eq!(table[0].props.border_width[2], Length::Px(0.0));
     assert_eq!(table[0].props.border_width[3], Length::Px(0.0));
 }
+
+#[test]
+fn text_indent_shifts_first_line_only() {
+    let doc = donnatella_html::parse(
+        "<body><p style=\"text-indent: 20px; width: 100px\">aaaa bbbb cccc dddd eeee ffff gggg</p></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let mut lines = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Line, &mut lines);
+    assert!(lines.len() >= 2, "wraps to multiple lines, got {}", lines.len());
+    let first_text = find(&lines[0], &|b| b.kind == donnatella_layout::BoxKind::TextRun).unwrap();
+    let second_text = find(&lines[1], &|b| b.kind == donnatella_layout::BoxKind::TextRun).unwrap();
+    // body x=8, p margin 16px vertical only; p content x = 8; first line indented 20
+    assert!((first_text.x - 28.0).abs() < 0.01, "first line x=28, got {}", first_text.x);
+    assert!((second_text.x - 8.0).abs() < 0.01, "second line x=8, got {}", second_text.x);
+}
+
+#[test]
+fn letter_and_word_spacing_widen_text() {
+    let doc = donnatella_html::parse(
+        "<body><p><span style=\"letter-spacing: 2px\">abcd</span><span style=\"word-spacing: 5px\">a b</span></p></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let mut runs = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TextRun, &mut runs);
+    // "abcd": 4 chars * 8 + 2 * 3 = 38
+    assert!((runs[0].width - 38.0).abs() < 0.01, "letter-spacing width 38, got {}", runs[0].width);
+    // "a b" is split at the space into runs "a" (8) and " b" (2*8 + 5 = 21); total 29
+    let rest: f64 = runs[1..].iter().map(|r| r.width).sum();
+    assert!((rest - 29.0).abs() < 0.01, "word-spacing total 29, got {}", rest);
+}
+
+#[test]
+fn text_transform_changes_text_content() {
+    let doc = donnatella_html::parse(
+        "<body><p style=\"text-transform: uppercase\">hello</p><p style=\"text-transform: capitalize\">hi there</p></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let p1 = &body(&tree).children[0];
+    let p2 = &body(&tree).children[1];
+    let text_of = |b: &BoxNode| -> String {
+        let mut runs = Vec::new();
+        collect(b, &|c| c.kind == donnatella_layout::BoxKind::TextRun && !c.text.is_empty(), &mut runs);
+        runs.iter().map(|r| r.text.as_str()).collect()
+    };
+    assert_eq!(text_of(p1), "HELLO");
+    assert_eq!(text_of(p2), "Hi There");
+}
+
+#[test]
+fn visibility_and_z_index_props() {
+    let doc = donnatella_html::parse(
+        "<body><div style=\"visibility: hidden\">a</div><div style=\"position: absolute; z-index: 5\">b</div><div style=\"visibility: visible\">c</div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    // innermost block containing a given text (deepest ancestor = last match in pre-order)
+    let block_with = |s: &str| {
+        let mut found = Vec::new();
+        collect(&tree.root, &|b| {
+            if b.kind != donnatella_layout::BoxKind::Block || b.element.is_none() {
+                return false;
+            }
+            let mut runs = Vec::new();
+            collect(b, &|c| c.kind == donnatella_layout::BoxKind::TextRun && c.text == s, &mut runs);
+            !runs.is_empty()
+        }, &mut found);
+        *found.last().expect("block found")
+    };
+    assert_eq!(block_with("a").props.visibility, donnatella_layout::Visibility::Hidden);
+    assert_eq!(block_with("b").props.z_index, Some(5));
+    assert_eq!(block_with("c").props.visibility, donnatella_layout::Visibility::Visible);
+    // visibility inherits: a child of the hidden div is hidden too
+    let mut texts = Vec::new();
+    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TextRun, &mut texts);
+    assert_eq!(texts[0].props.visibility, donnatella_layout::Visibility::Hidden, "inherited");
+}
+
+#[test]
+fn box_sizing_border_box_vs_content_box() {
+    let mk = |css: &str| {
+        let doc = donnatella_html::parse(&format!(
+            "<body><div style=\"width: 100px; padding: 10px; border: 5px solid black; {}\">x</div></body>",
+            css
+        ));
+        donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics)
+    };
+    let t1 = mk("box-sizing: border-box");
+    let d1 = &body(&t1).children[0];
+    assert!((d1.width - 100.0).abs() < 0.01, "border-box: total width 100, got {}", d1.width);
+    let t2 = mk("");
+    let d2 = &body(&t2).children[0];
+    assert!((d2.width - 130.0).abs() < 0.01, "content-box: 100 + 20 pad + 10 border = 130, got {}", d2.width);
+}
+
+#[test]
+fn misc_props_parse() {
+    let doc = donnatella_html::parse(
+        "<body><ul><li style=\"list-style-type: decimal\">a</li></ul><div style=\"border-radius: 8px; overflow: hidden; opacity: 0.5; text-decoration: underline line-through\">x</div></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let li = find(&tree.root, &|b| b.props.display == donnatella_layout::Display::ListItem).unwrap();
+    assert_eq!(li.props.list_style_type, donnatella_layout::ListStyleType::Decimal);
+    let d = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Block && b.element.is_some() && b.props.overflow_hidden).unwrap();
+    assert_eq!(d.props.border_radius[0], donnatella_css::Length::Px(8.0));
+    assert!((d.props.opacity - 0.5).abs() < 0.001);
+    assert!(d.props.text_decoration.underline && d.props.text_decoration.line_through && !d.props.text_decoration.overline);
+}

@@ -48,6 +48,14 @@ pub trait FontMetrics {
     fn text_width(&self, text: &str, font: &FontSpec) -> f64;
     /// natural line height in px for the font
     fn natural_line_height(&self, font: &FontSpec) -> f64;
+    /// width of `text` with `letter-spacing`/`word-spacing` (px) applied.
+    /// Default: arithmetic on top of `text_width`.
+    fn text_width_spacing(&self, text: &str, font: &FontSpec, letter_spacing: f64, word_spacing: f64) -> f64 {
+        let base = self.text_width(text, font);
+        let chars = text.chars().count() as f64;
+        let spaces = text.matches(' ').count() as f64;
+        base + letter_spacing * (chars - 1.0).max(0.0) + word_spacing * spaces
+    }
 }
 
 pub struct Layout<'a> {
@@ -184,13 +192,21 @@ fn layout_block_f(
         l.resolve_len(&props.border_width[3], &props, None),
     ];
 
-    // width
+    // width. `b.width` is the border-box width: with `box-sizing: content-box`
+    // (the default) a specified `width` is the content width and padding and
+    // border are added on top; with `border-box` the specified width already
+    // includes them.
     let specified_width = props
         .width
         .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
     let (width, ml, _mr) = match specified_width {
         Some(w) => {
-            let total = containing_width - w;
+            let bw = if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
+                w
+            } else {
+                w + padding[1] + padding[3] + border[1] + border[3]
+            };
+            let total = containing_width - bw;
             let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
                 (total / 2.0, total / 2.0)
             } else if matches!(props.margin[3], Length::Auto) {
@@ -200,13 +216,9 @@ fn layout_block_f(
             } else {
                 (margin[3], margin[1])
             };
-            (w, ml, mr)
+            (bw, ml, mr)
         }
-        None => (
-            containing_width - margin[1] - margin[3] - padding[1] - padding[3] - border[1] - border[3],
-            margin[3],
-            margin[1],
-        ),
+        None => (containing_width - margin[1] - margin[3], margin[3], margin[1]),
     };
 
     b.x = x + ml;
@@ -247,6 +259,7 @@ fn layout_block_f(
 
     // lay out children
     let mut cursor_y = content_y;
+    let mut first_content = true;
     let mut i = 0;
     while i < b.children.len() {
         if b.children[i].props.float != FloatSide::None
@@ -270,6 +283,7 @@ fn layout_block_f(
                 translate(&mut b.children[i], dx, dy);
             }
             cursor_y += h;
+            first_content = false;
             i += 1;
         } else {
             // gather inline run
@@ -282,6 +296,13 @@ fn layout_block_f(
             }
             let run: Vec<BoxNode> = b.children[start..i].to_vec();
             b.children.splice(start..i, Vec::new());
+            // `text-indent` applies to the first line of the block only
+            let indent = if first_content {
+                l.resolve_len(&props.text_indent, &props, Some(containing_width))
+            } else {
+                0.0
+            };
+            first_content = false;
             let (lines, run_height) = layout_inline_run_f(
                 run,
                 content_x,
@@ -290,6 +311,7 @@ fn layout_block_f(
                 l,
                 b.props.text_align,
                 floats,
+                indent,
             );
             let line_count = lines.len();
             b.children.splice(start..start, lines);
@@ -301,7 +323,14 @@ fn layout_block_f(
     let content_height = cursor_y - content_y;
     let specified_height = props
         .height
-        .and_then(|h| l.resolve_height(&h, &props, containing_width));
+        .and_then(|h| l.resolve_height(&h, &props, containing_width))
+        .map(|h| {
+            if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
+                (h - padding[0] - padding[2] - border[0] - border[2]).max(0.0)
+            } else {
+                h
+            }
+        });
     let used_height = l.clamp_height(
         specified_height.unwrap_or(content_height),
         &props,
@@ -340,10 +369,12 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
     };
     match b.kind {
         BoxKind::TextRun => {
+            let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
+            let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
             let longest = b
                 .text
                 .split_whitespace()
-                .map(|w| l.metrics.text_width(w, &b.props.font))
+                .map(|w| l.metrics.text_width_spacing(w, &b.props.font, ls, ws))
                 .fold(0.0, f64::max);
             longest + pad_border(&b.props)
         }
@@ -835,15 +866,8 @@ fn layout_table_f(
         for (i, cell) in rows[r].children.iter_mut().enumerate() {
             let (col, cs, _rs) = placements[r][i];
             let cw = cell_w_of(col, cs);
-            let cp = cell.props.clone();
-            let cml = l.resolve_len(&cp.margin[3], &cp, Some(cw));
-            let cmr = l.resolve_len(&cp.margin[1], &cp, Some(cw));
-            let cpl = l.resolve_len(&cp.padding[3], &cp, Some(cw));
-            let cpr = l.resolve_len(&cp.padding[1], &cp, Some(cw));
-            let cbl = l.resolve_len(&cp.border_width[3], &cp, None);
-            let cbr = l.resolve_len(&cp.border_width[1], &cp, None);
-            let containing = cw + cml + cmr + cpl + cpr + cbl + cbr;
-            let h = layout_block_f(cell, cell_x_of(col), 0.0, containing, l, floats, cb);
+            // the cell's border-box width is exactly the column width
+            let h = layout_block_f(cell, cell_x_of(col), 0.0, cw, l, floats, cb);
             cell.width = cw;
             hs_row.push(h);
         }
@@ -1094,7 +1118,9 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
             } else {
                 collapse_ws(&b.text)
             };
-            l.metrics.text_width(&t, &b.props.font) + pad_border(&b.props)
+            let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
+            let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
+            l.metrics.text_width_spacing(&t, &b.props.font, ls, ws) + pad_border(&b.props)
         }
         BoxKind::Replaced => {
             let (w, _) = replaced_size(b, l);
@@ -1212,12 +1238,16 @@ struct InlineItem {
     color: donnatella_css::Color,
     line_height: f64,
     force_break: bool, // <br>
+    letter_spacing: f64,
+    word_spacing: f64,
+    text_decoration: crate::box_tree::TextDecoration,
+    visibility: crate::box_tree::Visibility,
 }
 
 impl InlineItem {
     fn width(&self, l: &Layout) -> f64 {
         match &self.text {
-            Some(t) => l.metrics.text_width(t, &self.font),
+            Some(t) => l.metrics.text_width_spacing(t, &self.font, self.letter_spacing, self.word_spacing),
             None => self.replaced.map(|(w, _)| w).unwrap_or(0.0),
         }
     }
@@ -1228,6 +1258,11 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
     for b in boxes {
         match b.kind {
             BoxKind::TextRun => {
+                let spacing = (
+                    l.resolve_len(&b.props.letter_spacing, &b.props, None),
+                    l.resolve_len(&b.props.word_spacing, &b.props, None),
+                );
+                let deco = b.props.text_decoration;
                 if b.text == "\n" {
                     out.push(InlineItem {
                         text: None,
@@ -1238,6 +1273,10 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
                         color: b.props.color,
                         line_height: l.line_height_px(&b.props),
                         force_break: true,
+                        letter_spacing: spacing.0,
+                        word_spacing: spacing.1,
+                        text_decoration: deco,
+                        visibility: b.props.visibility,
                     });
                     continue;
                 }
@@ -1258,6 +1297,10 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props),
                     force_break: false,
+                    letter_spacing: spacing.0,
+                    word_spacing: spacing.1,
+                    text_decoration: deco,
+                    visibility: b.props.visibility,
                 });
             }
             BoxKind::Replaced => {
@@ -1271,9 +1314,15 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props).max(h),
                     force_break: false,
+                    letter_spacing: 0.0,
+                    word_spacing: 0.0,
+                    text_decoration: Default::default(),
+                    visibility: b.props.visibility,
                 });
             }
-            BoxKind::Inline => {
+            BoxKind::Inline | BoxKind::AnonymousBlock => {
+                // inline elements wrap their text runs in an anonymous block;
+                // flatten through both
                 flatten_inline(&b.children, l, out);
             }
             _ => {}
@@ -1308,10 +1357,12 @@ struct LineBuilder<'f> {
     width: f64,
     align: TextAlign,
     floats: &'f [FloatRect],
+    /// `text-indent`: extra space at the start of the first line only
+    first_indent: f64,
 }
 
 impl<'f> LineBuilder<'f> {
-    fn new(x: f64, y: f64, width: f64, align: TextAlign, floats: &'f [FloatRect]) -> Self {
+    fn new(x: f64, y: f64, width: f64, align: TextAlign, floats: &'f [FloatRect], first_indent: f64) -> Self {
         LineBuilder {
             lines: Vec::new(),
             cur: Vec::new(),
@@ -1322,6 +1373,7 @@ impl<'f> LineBuilder<'f> {
             width,
             align,
             floats,
+            first_indent,
         }
     }
 
@@ -1332,7 +1384,12 @@ impl<'f> LineBuilder<'f> {
     }
 
     fn fits(&self, w: f64) -> bool {
-        self.cur_width + w <= self.width || self.cur_width == 0.0
+        let avail = if self.lines.is_empty() {
+            (self.width - self.first_indent).max(0.0)
+        } else {
+            self.width
+        };
+        self.cur_width + w <= avail || self.cur_width == 0.0
     }
 
     fn flush(&mut self) {
@@ -1343,8 +1400,9 @@ impl<'f> LineBuilder<'f> {
         // shrink the line box around floats intruding into this line's band
         let left_intr = float_intrusion(self.floats, self.line_y, self.line_y + h, FloatSide::Left);
         let right_intr = float_intrusion(self.floats, self.line_y, self.line_y + h, FloatSide::Right);
-        let line_x = self.x + left_intr;
-        let line_w = (self.width - left_intr - right_intr).max(0.0);
+        let first = self.lines.is_empty();
+        let line_x = self.x + left_intr + if first { self.first_indent } else { 0.0 };
+        let line_w = (self.width - left_intr - right_intr - if first { self.first_indent } else { 0.0 }).max(0.0);
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
         line.x = line_x;
         line.y = self.line_y;
@@ -1368,6 +1426,10 @@ impl<'f> LineBuilder<'f> {
                 ResolvedProps {
                     font: item.font,
                     color: item.color,
+                    text_decoration: item.text_decoration,
+                    letter_spacing: Length::Px(item.letter_spacing),
+                    word_spacing: Length::Px(item.word_spacing),
+                    visibility: item.visibility,
                     ..Default::default()
                 },
             );
@@ -1405,7 +1467,7 @@ pub fn layout_inline_run(
     l: &Layout,
     align: TextAlign,
 ) -> (Vec<BoxNode>, f64) {
-    layout_inline_run_f(run, x, y, width, l, align, &[])
+    layout_inline_run_f(run, x, y, width, l, align, &[], 0.0)
 }
 
 fn layout_inline_run_f(
@@ -1416,10 +1478,11 @@ fn layout_inline_run_f(
     l: &Layout,
     align: TextAlign,
     floats: &[FloatRect],
+    first_indent: f64,
 ) -> (Vec<BoxNode>, f64) {
     let mut items = Vec::new();
     flatten_inline(&run, l, &mut items);
-    let mut lb = LineBuilder::new(x, y, width, align, floats);
+    let mut lb = LineBuilder::new(x, y, width, align, floats, first_indent);
 
     for item in items {
         if item.force_break {
@@ -1441,7 +1504,7 @@ fn layout_inline_run_f(
                     if piece.is_empty() {
                         continue;
                     }
-                    let pw = l.metrics.text_width(&piece, &item.font);
+                    let pw = l.metrics.text_width_spacing(&piece, &item.font, item.letter_spacing, item.word_spacing);
                     if !lb.fits(pw) {
                         lb.flush();
                     }
@@ -1450,8 +1513,10 @@ fn layout_inline_run_f(
                         let mut acc = String::new();
                         for c in piece.chars() {
                             let cand = format!("{}{}", acc, c);
-                            if l.metrics.text_width(&cand, &item.font) > width && !acc.is_empty() {
-                                let w = l.metrics.text_width(&acc, &item.font);
+                            if l.metrics.text_width_spacing(&cand, &item.font, item.letter_spacing, item.word_spacing) > width
+                                && !acc.is_empty()
+                            {
+                                let w = l.metrics.text_width_spacing(&acc, &item.font, item.letter_spacing, item.word_spacing);
                                 lb.cur.push((
                                     InlineItem {
                                         text: Some(acc.clone()),
@@ -1462,6 +1527,10 @@ fn layout_inline_run_f(
                                         color: item.color,
                                         line_height: item.line_height,
                                         force_break: false,
+                                        letter_spacing: item.letter_spacing,
+                                        word_spacing: item.word_spacing,
+                                        text_decoration: item.text_decoration,
+                                        visibility: item.visibility,
                                     },
                                     w,
                                 ));
@@ -1483,6 +1552,10 @@ fn layout_inline_run_f(
                                     color: item.color,
                                     line_height: item.line_height,
                                     force_break: false,
+                                    letter_spacing: item.letter_spacing,
+                                    word_spacing: item.word_spacing,
+                                    text_decoration: item.text_decoration,
+                                    visibility: item.visibility,
                                 },
                                 l,
                             );
@@ -1499,6 +1572,10 @@ fn layout_inline_run_f(
                                 color: item.color,
                                 line_height: item.line_height,
                                 force_break: false,
+                                letter_spacing: item.letter_spacing,
+                                word_spacing: item.word_spacing,
+                                text_decoration: item.text_decoration,
+                                visibility: item.visibility,
                             },
                             l,
                         );

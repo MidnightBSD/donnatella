@@ -434,3 +434,53 @@ fn font_family_keeps_full_list() {
     assert_eq!(font.family, "Slabo 27px, Oxygen, sans-serif");
     assert_eq!(font.size_px, 20.0);
 }
+
+
+#[test]
+fn media_types_not_only_and() {
+    let d = doc("<body><p id=\"a\">x</p></body>");
+    let el = d.get_elements_by_tag_name("p")[0];
+    let mut engine = StyleEngine::new();
+    engine.add_stylesheet_text(
+        "@media screen { #a { color: red } }
+         @media print { #a { color: blue } }
+         @media not screen { #a { background-color: green } }
+         @media only screen and (min-width: 100px) { #a { text-align: center } }
+         @media screen and (orientation: landscape) { #a { float: right } }
+         @media (min-height: 500px) { #a { clear: both } }",
+    );
+    engine.set_viewport_width(800.0);
+    engine.set_viewport_height(600.0);
+    let s = engine.compute_all(&d);
+    let p = &s[&el];
+    assert_eq!(p.get("color"), Some("red"), "screen matches, print does not");
+    assert_eq!(p.get("background-color"), None, "not screen is false on screen");
+    assert_eq!(p.get("text-align"), Some("center"), "only screen and (min-width:100) at 800");
+    assert_eq!(p.get("float"), Some("right"), "orientation landscape (800x600)");
+    assert_eq!(p.get("clear"), Some("both"), "min-height 500 <= 600");
+    // portrait + min-width fails: orientation and only-screen rules drop out
+    engine.set_viewport_width(400.0);
+    engine.set_viewport_height(900.0);
+    let s = engine.compute_all(&d);
+    let p = &s[&el];
+    assert_eq!(p.get("float"), None, "portrait: orientation landscape false");
+    assert_eq!(p.get("text-align"), Some("center"), "400 >= 100 so only-rule still applies");
+    assert_eq!(p.get("clear"), Some("both"), "900 >= 500");
+    engine.set_viewport_width(50.0);
+    let s = engine.compute_all(&d);
+    assert_eq!(s[&el].get("text-align"), None, "50 < 100: only-rule drops out");
+}
+
+#[test]
+fn media_not_negates_feature_query() {
+    let d = doc("<body><p id=\"a\">x</p></body>");
+    let el = d.get_elements_by_tag_name("p")[0];
+    let mut engine = StyleEngine::new();
+    engine.add_stylesheet_text("@media not (max-width: 500px) { #a { color: red } }");
+    engine.set_viewport_width(800.0);
+    let s = engine.compute_all(&d);
+    assert_eq!(s[&el].get("color"), Some("red"), "800 > 500 so not(max-width:500) matches");
+    engine.set_viewport_width(400.0);
+    let s = engine.compute_all(&d);
+    assert_eq!(s[&el].get("color"), None);
+}

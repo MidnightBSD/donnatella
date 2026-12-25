@@ -13,6 +13,7 @@ pub enum Display {
     Block,
     Inline,
     InlineBlock,
+    ListItem,
     None,
     Table,
     TableRowGroup,
@@ -147,6 +148,83 @@ pub enum TableRules {
     All,
 }
 
+/// `text-decoration` flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextDecoration {
+    pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
+}
+
+/// `text-transform` (inherited).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+/// `visibility` (inherited).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Visible,
+    Hidden,
+}
+
+/// `list-style-type` (inherited).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListStyleType {
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    LowerAlpha,
+    UpperAlpha,
+    None,
+}
+
+impl ListStyleType {
+    pub fn parse(s: &str) -> ListStyleType {
+        match s.to_ascii_lowercase().as_str() {
+            "circle" => ListStyleType::Circle,
+            "square" => ListStyleType::Square,
+            "decimal" => ListStyleType::Decimal,
+            "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
+            "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
+            "none" => ListStyleType::None,
+            _ => ListStyleType::Disc,
+        }
+    }
+
+    /// Marker text for the n-th (1-based) list item.
+    pub fn marker(&self, n: usize) -> Option<String> {
+        match self {
+            ListStyleType::None => None,
+            ListStyleType::Disc => Some("\u{2022}".to_string()),
+            ListStyleType::Circle => Some("\u{25E6}".to_string()),
+            ListStyleType::Square => Some("\u{25AA}".to_string()),
+            ListStyleType::Decimal => Some(format!("{}.", n)),
+            ListStyleType::LowerAlpha => Some(format!("{}.,", (b'a' + ((n - 1) % 26) as u8) as char)),
+            ListStyleType::UpperAlpha => Some(format!("{}.,", (b'A' + ((n - 1) % 26) as u8) as char)),
+        }
+    }
+}
+
+/// `list-style-position` (inherited).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListStylePosition {
+    Outside,
+    Inside,
+}
+
+/// `box-sizing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxSizing {
+    ContentBox,
+    BorderBox,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineHeight {
     Normal,
@@ -194,6 +272,32 @@ pub struct ResolvedProps {
     pub table_layout: TableLayout,
     /// `caption-side` (caption boxes)
     pub caption_side: CaptionSide,
+    /// `text-decoration` flags
+    pub text_decoration: TextDecoration,
+    /// `text-indent` (inherited)
+    pub text_indent: Length,
+    /// `letter-spacing` (inherited; `normal` = 0)
+    pub letter_spacing: Length,
+    /// `word-spacing` (inherited; `normal` = 0)
+    pub word_spacing: Length,
+    /// `text-transform` (inherited)
+    pub text_transform: TextTransform,
+    /// `visibility` (inherited)
+    pub visibility: Visibility,
+    /// `z-index` (`None` = auto)
+    pub z_index: Option<i32>,
+    /// `list-style-type` (inherited)
+    pub list_style_type: ListStyleType,
+    /// `list-style-position` (inherited)
+    pub list_style_position: ListStylePosition,
+    /// `box-sizing`
+    pub box_sizing: BoxSizing,
+    /// `overflow: hidden`/`clip` clips painting to the border box
+    pub overflow_hidden: bool,
+    /// `border-radius` per corner: [top-left, top-right, bottom-right, bottom-left]
+    pub border_radius: [Length; 4],
+    /// `opacity` (0..1)
+    pub opacity: f64,
 }
 
 impl Default for ResolvedProps {
@@ -227,6 +331,19 @@ impl Default for ResolvedProps {
             vertical_align: VAlign::Baseline,
             table_layout: TableLayout::Auto,
             caption_side: CaptionSide::Top,
+            text_decoration: TextDecoration::default(),
+            text_indent: Length::Px(0.0),
+            letter_spacing: Length::Px(0.0),
+            word_spacing: Length::Px(0.0),
+            text_transform: TextTransform::None,
+            visibility: Visibility::Visible,
+            z_index: None,
+            list_style_type: ListStyleType::Disc,
+            list_style_position: ListStylePosition::Outside,
+            box_sizing: BoxSizing::ContentBox,
+            overflow_hidden: false,
+            border_radius: [Length::Px(0.0); 4],
+            opacity: 1.0,
         }
     }
 }
@@ -325,7 +442,8 @@ const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base
 fn display_of(style: &ComputedStyle) -> Display {
     match style.get("display").unwrap_or("inline") {
         "none" | "table-column" | "table-column-group" => Display::None,
-        "block" | "list-item" | "flex" | "grid" => Display::Block,
+        "block" | "flex" | "grid" => Display::Block,
+        "list-item" => Display::ListItem,
         "inline-block" => Display::InlineBlock,
         "table" | "inline-table" => Display::Table,
         "table-row" => Display::TableRow,
@@ -607,7 +725,146 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     } else {
         CaptionSide::Top
     };
+    // text-decoration
+    if let Some(v) = get("text-decoration") {
+        let mut d = TextDecoration::default();
+        for t in v.split_whitespace() {
+            match t.to_ascii_lowercase().as_str() {
+                "underline" => d.underline = true,
+                "overline" => d.overline = true,
+                "line-through" => d.line_through = true,
+                "none" => d = TextDecoration::default(),
+                _ => {}
+            }
+        }
+        p.text_decoration = d;
+    }
+    let len_prop = |name: &str| get(name).and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
+    p.text_indent = len_prop("text-indent").unwrap_or(Length::Px(0.0));
+    p.letter_spacing = len_prop("letter-spacing").unwrap_or(Length::Px(0.0)); // "normal" -> 0
+    p.word_spacing = len_prop("word-spacing").unwrap_or(Length::Px(0.0));
+    p.text_transform = match get("text-transform").unwrap_or("none") {
+        "uppercase" => TextTransform::Uppercase,
+        "lowercase" => TextTransform::Lowercase,
+        "capitalize" => TextTransform::Capitalize,
+        _ => TextTransform::None,
+    };
+    p.visibility = if get("visibility") == Some("hidden") {
+        Visibility::Hidden
+    } else {
+        Visibility::Visible
+    };
+    p.z_index = get("z-index").and_then(|v| {
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            v.parse::<i32>().ok()
+        }
+    });
+    // list-style shorthand: type and/or position idents (url() ignored)
+    let ls_short = get("list-style");
+    p.list_style_type = get("list-style-type")
+        .map(ListStyleType::parse)
+        .or_else(|| {
+            ls_short.and_then(|v| {
+                v.split_whitespace()
+                    .map(|t| t.to_ascii_lowercase())
+                    .find(|t| {
+                        matches!(
+                            t.as_str(),
+                            "disc" | "circle" | "square" | "decimal" | "lower-alpha" | "lower-latin"
+                                | "upper-alpha" | "upper-latin" | "none"
+                        )
+                    })
+                    .map(|t| ListStyleType::parse(&t))
+            })
+        })
+        .unwrap_or(ListStyleType::Disc);
+    p.list_style_position = get("list-style-position")
+        .or(ls_short)
+        .map(|v| {
+            if v.split_whitespace().any(|t| t.eq_ignore_ascii_case("inside")) {
+                ListStylePosition::Inside
+            } else {
+                ListStylePosition::Outside
+            }
+        })
+        .unwrap_or(ListStylePosition::Outside);
+    p.box_sizing = if get("box-sizing") == Some("border-box") {
+        BoxSizing::BorderBox
+    } else {
+        BoxSizing::ContentBox
+    };
+    p.overflow_hidden = matches!(get("overflow"), Some("hidden") | Some("clip"));
+    // border-radius: values before any `/` (elliptical) expanded per corner
+    p.border_radius = get("border-radius")
+        .map(|v| {
+            let horiz = v.split('/').next().unwrap_or(v);
+            let raw = Tokenizer::tokenize(horiz);
+            let parts = donnatella_css::split_shorthand(&raw);
+            let parsed: Vec<Length> = parts.iter().filter_map(|p| parse_length_raw(p)).collect();
+            if parsed.is_empty() {
+                [Length::Px(0.0); 4]
+            } else {
+                donnatella_css::expand_box(&parsed)
+            }
+        })
+        .unwrap_or([Length::Px(0.0); 4]);
+    p.opacity = get("opacity")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|o| o.clamp(0.0, 1.0))
+        .unwrap_or(1.0);
     p
+}
+
+/// Like [`resolve_props`], but inherited properties (CSS 2.1 §6.4:
+/// `visibility`, `list-style-*`, `letter-spacing`, `word-spacing`,
+/// `text-indent`, `text-transform`) fall back to the parent's computed value.
+pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) -> ResolvedProps {
+    let mut p = resolve_props(style, &parent.font, parent.color);
+    if style.get("visibility").is_none() {
+        p.visibility = parent.visibility;
+    }
+    if style.get("list-style-type").is_none() && style.get("list-style").is_none() {
+        p.list_style_type = parent.list_style_type;
+    }
+    if style.get("list-style-position").is_none() && style.get("list-style").is_none() {
+        p.list_style_position = parent.list_style_position;
+    }
+    if style.get("letter-spacing").is_none() {
+        p.letter_spacing = parent.letter_spacing;
+    }
+    if style.get("word-spacing").is_none() {
+        p.word_spacing = parent.word_spacing;
+    }
+    if style.get("text-indent").is_none() {
+        p.text_indent = parent.text_indent;
+    }
+    if style.get("text-transform").is_none() {
+        p.text_transform = parent.text_transform;
+    }
+    p
+}
+
+/// Apply `text-transform` to a text run's content.
+fn apply_transform(s: &str, t: TextTransform) -> String {
+    match t {
+        TextTransform::None => s.to_string(),
+        TextTransform::Uppercase => s.to_uppercase(),
+        TextTransform::Lowercase => s.to_lowercase(),
+        TextTransform::Capitalize => s
+            .split(' ')
+            .map(|w| {
+                let mut c = w.chars();
+                match c.next() {
+                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 fn is_inline_level(kind: &BoxKind) -> bool {
@@ -663,16 +920,7 @@ pub fn build_box_tree_full(
                 Some(body),
                 resolve_props(style, &FontSpec::default(), Color::BLACK),
             );
-            b.children = build_children_with(
-                doc,
-                body,
-                styles,
-                pseudo,
-                &b.props.font,
-                b.props.color,
-                b.props.text_align,
-                natural,
-            );
+            b.children = build_children_with(doc, body, styles, pseudo, &b.props, natural);
             root.children = vec![b];
         }
     }
@@ -680,18 +928,18 @@ pub fn build_box_tree_full(
 }
 
 /// Build a `:before`/`:after` box from its computed style + `content`.
-fn pseudo_box(pcs: &ComputedStyle, parent_font: &FontSpec, parent_color: Color) -> Option<BoxNode> {
+fn pseudo_box(pcs: &ComputedStyle, parent: &ResolvedProps) -> Option<BoxNode> {
     let content = pcs.get("content")?;
     let c = content.trim();
     if c == "none" || c == "normal" {
         return None;
     }
-    let props = resolve_props(pcs, parent_font, parent_color);
+    let props = resolve_props_inherited(pcs, parent);
     if props.display == Display::None {
         return None;
     }
     let kind = match props.display {
-        Display::Block | Display::TableRowGroup | Display::TableCaption => BoxKind::Block,
+        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption => BoxKind::Block,
         Display::InlineBlock => BoxKind::Replaced,
         Display::Table => BoxKind::Table,
         Display::TableRow => BoxKind::TableRow,
@@ -712,10 +960,13 @@ fn pseudo_box(pcs: &ComputedStyle, parent_font: &FontSpec, parent_color: Color) 
             ResolvedProps {
                 font: b.props.font.clone(),
                 color: b.props.color,
+                text_decoration: b.props.text_decoration,
+                letter_spacing: b.props.letter_spacing,
+                word_spacing: b.props.word_spacing,
                 ..Default::default()
             },
         );
-        t.text = text;
+        t.text = apply_transform(&text, b.props.text_transform);
         b.children.push(t);
     }
     Some(b)
@@ -726,23 +977,32 @@ fn build_children_with(
     node: NodeId,
     styles: &BTreeMap<NodeId, ComputedStyle>,
     pseudo: &PseudoStyles,
-    font: &FontSpec,
-    color: Color,
-    align: TextAlign,
+    parent: &ResolvedProps,
     natural: &std::collections::HashMap<NodeId, (u32, u32)>,
 ) -> Vec<BoxNode> {
+    let font = &parent.font;
+    let color = parent.color;
+    let align = parent.text_align;
     let mut out = Vec::new();
     for &child in doc.children(node) {
         match doc.kind(child) {
             NodeKind::Text { data } => {
                 if data.chars().any(|c| !c.is_whitespace()) {
-                    let mut b = BoxNode::new(BoxKind::TextRun, None, ResolvedProps {
-                        font: font.clone(),
-                        color,
-                        text_align: align,
-                        ..Default::default()
-                    });
-                    b.text = data.clone();
+                    let mut b = BoxNode::new(
+                        BoxKind::TextRun,
+                        None,
+                        ResolvedProps {
+                            font: font.clone(),
+                            color,
+                            text_align: align,
+                            text_decoration: parent.text_decoration,
+                            letter_spacing: parent.letter_spacing,
+                            word_spacing: parent.word_spacing,
+                            visibility: parent.visibility,
+                            ..Default::default()
+                        },
+                    );
+                    b.text = apply_transform(data, parent.text_transform);
                     out.push(b);
                 }
             }
@@ -752,7 +1012,7 @@ fn build_children_with(
                     continue;
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
-                let props = resolve_props(&style, font, color);
+                let props = resolve_props_inherited(&style, parent);
                 if props.display == Display::None {
                     continue;
                 }
@@ -767,7 +1027,7 @@ fn build_children_with(
                     BoxKind::Replaced
                 } else {
                     match props.display {
-                        Display::Block | Display::TableRowGroup | Display::TableCaption => BoxKind::Block,
+                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption => BoxKind::Block,
                         Display::InlineBlock => BoxKind::Replaced, // sized box in inline flow
                         Display::Table => BoxKind::Table,
                         Display::TableRow => BoxKind::TableRow,
@@ -910,16 +1170,7 @@ fn build_children_with(
                     }
                 }
                 if has_children {
-                    b.children = build_children_with(
-                        doc,
-                        child,
-                        styles,
-                        pseudo,
-                        &b.props.font,
-                        b.props.color,
-                        b.props.text_align,
-                        natural,
-                    );
+                    b.children = build_children_with(doc, child, styles, pseudo, &b.props, natural);
                 }
                 if is_row {
                     // HTML4 presentational attributes on rows (CSS wins);
@@ -1060,12 +1311,12 @@ fn build_children_with(
                 }
                 // generated content: :before prepends, :after appends
                 if let Some(pcs) = pseudo.get(&(child, PseudoElement::Before)) {
-                    if let Some(pb) = pseudo_box(pcs, &props.font, props.color) {
+                    if let Some(pb) = pseudo_box(pcs, &b.props) {
                         b.children.insert(0, pb);
                     }
                 }
                 if let Some(pcs) = pseudo.get(&(child, PseudoElement::After)) {
-                    if let Some(pb) = pseudo_box(pcs, &props.font, props.color) {
+                    if let Some(pb) = pseudo_box(pcs, &b.props) {
                         b.children.push(pb);
                     }
                 }
@@ -1077,13 +1328,14 @@ fn build_children_with(
     // group inline-level runs inside block containers into anonymous blocks;
     // inside table parts, generate anonymous rows/cells instead
     let parent_display = styles.get(&node).map(display_of).unwrap_or(Display::Block);
-    fixup_children(out, parent_display, align)
+    fixup_children(out, parent_display, parent)
 }
 
 /// Fix up children of a box according to the parent's display type: inline
 /// runs in normal containers become anonymous blocks; in tables, stray
 /// children become anonymous rows/cells (CSS 2.1 §17.2.1).
-fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, align: TextAlign) -> Vec<BoxNode> {
+fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, parent: &ResolvedProps) -> Vec<BoxNode> {
+    let align = parent.text_align;
     match parent_display {
         Display::Table | Display::TableRowGroup => {
             let mut out: Vec<BoxNode> = Vec::new();
@@ -1094,7 +1346,7 @@ fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, align: TextAlign
                     || b.props.display == Display::TableCaption
                 {
                     if !run.is_empty() {
-                        out.push(make_anonymous_row(std::mem::take(&mut run), align));
+                        out.push(make_anonymous_row(std::mem::take(&mut run), parent));
                     }
                     out.push(b);
                 } else {
@@ -1102,12 +1354,12 @@ fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, align: TextAlign
                 }
             }
             if !run.is_empty() {
-                out.push(make_anonymous_row(run, align));
+                out.push(make_anonymous_row(run, parent));
             }
             out
         }
-        Display::TableRow => wrap_runs_into_cells(boxes, align),
-        _ => group_inline_runs(boxes, align),
+        Display::TableRow => wrap_runs_into_cells(boxes, parent),
+        _ => group_inline_runs(boxes, parent),
     }
 }
 
@@ -1173,13 +1425,14 @@ fn collect_col_widths(doc: &Document, table: NodeId, styles: &BTreeMap<NodeId, C
     out
 }
 
-fn wrap_runs_into_cells(boxes: Vec<BoxNode>, align: TextAlign) -> Vec<BoxNode> {
+fn wrap_runs_into_cells(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode> {
+    let align = parent.text_align;
     let mut out: Vec<BoxNode> = Vec::new();
     let mut run: Vec<BoxNode> = Vec::new();
     for b in boxes {
         if b.kind == BoxKind::TableCell {
             if !run.is_empty() {
-                out.push(make_anonymous_cell(std::mem::take(&mut run), align));
+                out.push(make_anonymous_cell(std::mem::take(&mut run), parent));
             }
             out.push(b);
         } else {
@@ -1187,40 +1440,51 @@ fn wrap_runs_into_cells(boxes: Vec<BoxNode>, align: TextAlign) -> Vec<BoxNode> {
         }
     }
     if !run.is_empty() {
-        out.push(make_anonymous_cell(run, align));
+        out.push(make_anonymous_cell(run, parent));
     }
     out
 }
 
-fn make_anonymous_row(children: Vec<BoxNode>, align: TextAlign) -> BoxNode {
+fn make_anonymous_row(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode {
+    let align = parent.text_align;
     let mut b = BoxNode::new(
         BoxKind::TableRow,
         None,
         ResolvedProps {
             display: Display::TableRow,
             text_align: align,
+            text_indent: parent.text_indent,
+            letter_spacing: parent.letter_spacing,
+            word_spacing: parent.word_spacing,
+            visibility: parent.visibility,
             ..Default::default()
         },
     );
-    b.children = wrap_runs_into_cells(children, align);
+    b.children = wrap_runs_into_cells(children, parent);
     b
 }
 
-fn make_anonymous_cell(children: Vec<BoxNode>, align: TextAlign) -> BoxNode {
+fn make_anonymous_cell(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode {
+    let align = parent.text_align;
     let mut b = BoxNode::new(
         BoxKind::TableCell,
         None,
         ResolvedProps {
             display: Display::TableCell,
             text_align: align,
+            text_indent: parent.text_indent,
+            letter_spacing: parent.letter_spacing,
+            word_spacing: parent.word_spacing,
+            visibility: parent.visibility,
             ..Default::default()
         },
     );
-    b.children = group_inline_runs(children, align);
+    b.children = group_inline_runs(children, parent);
     b
 }
 
-fn group_inline_runs(boxes: Vec<BoxNode>, align: TextAlign) -> Vec<BoxNode> {
+fn group_inline_runs(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode> {
+    let align = parent.text_align;
     let mut out: Vec<BoxNode> = Vec::new();
     let mut run: Vec<BoxNode> = Vec::new();
     for b in boxes {
@@ -1229,21 +1493,26 @@ fn group_inline_runs(boxes: Vec<BoxNode>, align: TextAlign) -> Vec<BoxNode> {
             run.push(b);
         } else {
             if !run.is_empty() {
-                out.push(make_anonymous_block(std::mem::take(&mut run), align));
+                out.push(make_anonymous_block(std::mem::take(&mut run), parent));
             }
             out.push(b);
         }
     }
     if !run.is_empty() {
-        out.push(make_anonymous_block(run, align));
+        out.push(make_anonymous_block(run, parent));
     }
     out
 }
 
-fn make_anonymous_block(run: Vec<BoxNode>, align: TextAlign) -> BoxNode {
+fn make_anonymous_block(run: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode {
+    let align = parent.text_align;
     let mut b = BoxNode::new(BoxKind::AnonymousBlock, None, ResolvedProps {
         display: Display::Block,
         text_align: align,
+        text_indent: parent.text_indent,
+        letter_spacing: parent.letter_spacing,
+        word_spacing: parent.word_spacing,
+        visibility: parent.visibility,
         ..Default::default()
     });
     b.children = run;

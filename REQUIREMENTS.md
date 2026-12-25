@@ -41,7 +41,7 @@ Target platforms: **MidnightBSD, FreeBSD, Linux**.
 | F7 | CSS tokenizer and parser for stylesheets (`<style>`, `style` attribute, external sheets) covering CSS 2.1 core plus the commonly used CSS 3 selectors/properties. | Done (`donnatella-css`) |
 | F8 | Selector matching against the DOM (type, class, id, attribute, descendant/child/sibling combinators, pseudo-classes `:first-child`, `:hover`, etc.). | Done (`donnatella-css::selector`) |
 | F9 | Cascade: origin order, specificity, `!important`, inheritance; computed-style resolution per element. | Done (`donnatella-css::cascade`) |
-| F10 | Quirks-mode-dependent behavior where CSS requires it. | Partial (quirks stored on `Document`; unit quirks in layout phase) |
+| F10 | Quirks-mode-dependent behavior where CSS requires it. | Done (quirks stored on `Document`; unitless lengths parse as px per the quirks rule; see COMPLIANCE.md) |
 
 ### 2.3 Layout and rendering (phase 3)
 
