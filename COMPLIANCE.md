@@ -266,3 +266,46 @@ border widths uniformly, and `text-decoration` lines span the whole run
 
 Quirks note (F10): unitless lengths in the parser parse as px, which matches the
 quirks-mode unit rule and is applied unconditionally for now.
+
+## Web Platform Tests (WPT) reftest conformance
+
+Harness: `tools/wpt/run_reftests.sh` (sparse WPT checkout, reftest pairs via
+`<link rel="match">`, testharness.js/mismatch tests skipped). Each test and its
+reference are rendered headless with `donnatella-dump --render --width 800`,
+normalized to the same size as RGB PNG (ImageMagick quirk: it writes grayscale
+PNGs for gray content and `compare` then silently reports AE=0 for cross-colorspace
+pairs, so the script forces `png:color-type=2`), and pixel-compared with
+`compare -metric AE -fuzz 5%`. Pass = differing pixels <= max(50, 0.2% of total).
+Raw output: `tools/wpt/last-run/`.
+
+Results (this build, viewport width 800):
+
+| WPT directory | pass/total | % |
+|---|---|---|
+| css/CSS2 | 106/294 | 36% |
+| css/css-tables | 50/104 | 48% |
+| css/css-borders | 87/210 | 41% |
+| css/css-lists | 100/180 | 55% |
+| css/css-box | 6/7 | 85% |
+| css/css-backgrounds | 190/535 | 35% |
+| css/css-position | 60/168 | 35% |
+| css/css-display | 33/84 | 39% |
+| css/css-conditional | 54/114 | 47% |
+| css/css-ui | 867/908 | 95% |
+| css/css-values | 35/106 | 33% |
+| css/css-text | 382/1292 | 29% |
+| css/css-overflow | 210/669 | 31% |
+| css/css-fonts | 138/301 | 45% |
+| css/css-images | 185/482 | 38% |
+| css/css-multicol | 55/148 | 37% |
+| css/css-writing-modes | 71/214 | 33% |
+| **total** | **2629/5816** | **45%** |
+
+Dominant failure causes (see `last-run/failures-*.txt`): missing margin
+collapsing (block-in-inline / normal-flow / float tests), float placement
+precision, absolute-position sizing (`visudet`), and tests depending on the
+Ahem font metrics or absolute `/resources/...` URLs (unreachable under
+`file://`). Many "failures" are 1–2px text-metric differences against the
+reference's expected browser rendering, not structural errors.
+
+Reproduce: `sh tools/wpt/run_reftests.sh /path/to/wpt ./target/debug/donnatella-dump /tmp/wpt-out 800 css/CSS2 ...`

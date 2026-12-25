@@ -1,0 +1,108 @@
+#!/bin/sh
+# run_reftests.sh WPT_ROOT DUMP_BIN OUT_DIR WIDTH [CSS_DIR...]
+#
+# Runs Web Platform Tests reftest pairs (HTML files with <link rel="match">)
+# through donnatella-dump --render and pixel-compares test vs reference with
+# ImageMagick `compare -metric AE` (fuzz 5%). Files using testharness.js or
+# rel="mismatch" are skipped (they are not visual reftests).
+#
+# Output: $OUT_DIR/results.tsv (dir, test, ref, ae, pass) and
+#         $OUT_DIR/failures.txt, plus a per-directory summary on stdout.
+#
+# WPT layout assumes an ~800px wide viewport, so pass WIDTH=800.
+# Tests referencing absolute paths (/resources/...) cannot load support
+# files under file:// and will typically fail; they are counted, not hidden.
+
+set -u
+
+WPT=$1
+DUMP=$2
+OUT=$3
+WIDTH=$4
+shift 4
+if [ $# -eq 0 ]; then
+    set -- css/CSS2
+fi
+
+mkdir -p "$OUT"
+RESULTS="$OUT/results.tsv"
+FAILS="$OUT/failures.txt"
+: > "$RESULTS"
+: > "$FAILS"
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+# extract first rel="match" (or rel='match') href from a file
+match_href() {
+    sed -n -e 's/.*rel="match"[^>]*href="\([^"]*\)".*/\1/p' \
+           -e 's/.*href="\([^"]*\)"[^>]*rel="match".*/\1/p' \
+           -e "s/.*rel='match'[^>]*href='\([^']*\)'.*/\1/p" \
+           -e "s/.*href='\([^']*\)'[^>]*rel='match'.*/\1/p" "$1" | head -1
+}
+
+grand_total=0
+grand_pass=0
+
+for d in "$@"; do
+    total=0
+    pass=0
+    [ -d "$WPT/$d" ] || { echo "SKIP $d (not present)"; continue; }
+    for f in $(find "$WPT/$d" -name '*.html' -o -name '*.xhtml' | sort); do
+        case "$f" in *-ref.html|*-ref.xhtml|*/support/*|*/resources/*) continue;; esac
+        grep -q 'rel="match"' "$f" 2>/dev/null || grep -q "rel='match'" "$f" 2>/dev/null || continue
+        grep -q 'testharness' "$f" && continue
+        grep -q 'rel="mismatch"' "$f" && continue
+        href=$(match_href "$f")
+        [ -n "$href" ] || continue
+        dir=$(dirname "$f")
+        ref="$dir/$href"
+        [ -f "$ref" ] || continue
+        total=$((total + 1))
+
+        a="$WORK/a.png"; b="$WORK/b.png"
+        "$DUMP" --render "$a" --width "$WIDTH" "$f" >/dev/null 2>&1
+        "$DUMP" --render "$b" --width "$WIDTH" "$ref" >/dev/null 2>&1
+        if [ ! -s "$a" ] || [ ! -s "$b" ]; then
+            echo "$d|$f|render-failed|0" >> "$RESULTS"
+            echo "$f (render failed)" >> "$FAILS"
+            continue
+        fi
+        ha=$(identify -format '%h' "$a"); hb=$(identify -format '%h' "$b")
+        wa=$(identify -format '%w' "$a"); wb=$(identify -format '%w' "$b")
+        h=$ha; [ "$hb" -gt "$h" ] && h=$hb
+        w=$wa; [ "$wb" -gt "$w" ] && w=$wb
+        # force RGB (png:color-type=2) on both: ImageMagick otherwise writes
+        # grayscale PNGs for gray content and `compare` then silently returns
+        # AE=0 for cross-colorspace pairs (false pass)
+        convert "$a" -background white -alpha remove -gravity northwest -extent "${w}x${h}" -define png:color-type=2 "$WORK/an.png" 2>/dev/null
+        convert "$b" -background white -alpha remove -gravity northwest -extent "${w}x${h}" -define png:color-type=2 "$WORK/bn.png" 2>/dev/null
+        ae=$(compare -metric AE -fuzz 5% "$WORK/an.png" "$WORK/bn.png" null: 2>&1)
+        case "$ae" in (*[!0-9.]*|"") ae=999999999;; esac
+        # pass threshold: 0.2% of pixels, minimum 50
+        thresh=$(( w * h / 500 ))
+        [ "$thresh" -lt 50 ] && thresh=50
+        ok=0
+        if [ "$(echo "$ae <= $thresh" | bc 2>/dev/null || echo 1)" = "1" ]; then
+            ok=1
+            pass=$((pass + 1))
+        else
+            echo "$f ae=$ae (thresh $thresh)" >> "$FAILS"
+        fi
+        echo "$d|$f|$ref|$ae|$ok" >> "$RESULTS"
+    done
+    grand_total=$((grand_total + total))
+    grand_pass=$((grand_pass + pass))
+    if [ "$total" -gt 0 ]; then
+        pct=$(( pass * 100 / total ))
+        echo "$d: $pass/$total pass (${pct}%)"
+    else
+        echo "$d: no reftest pairs found"
+    fi
+done
+
+echo "TOTAL: $grand_pass/$grand_total pass"
+if [ "$grand_total" -gt 0 ]; then
+    echo "TOTAL: $(( grand_pass * 100 / grand_total ))% pass"
+fi
+echo "results: $RESULTS  failures: $FAILS"
