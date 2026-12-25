@@ -165,3 +165,9 @@ front-end extensions once phases 2–5 land.
 - Full ECMAScript conformance suite; ES5-level support first.
 - HTTP/3 server side; push; WebRTC; service workers.
 - Windows/macOS ports (design keeps them possible).
+
+## 8. Backlog
+
+| ID | Item | Notes |
+|----|------|-------|
+| B1 | **Developer tools inside `donnatella-browser`** to debug rendering issues easier: (a) **console** panel showing JS `console.log/warn/error` output and uncaught exceptions from the boa runtime, plus engine diagnostics (CSS parse errors, failed resource loads); (b) **DOM inspector** — live tree view of the current document (expand/collapse, highlight hovered node in the page, show computed styles per node); (c) **storage viewer** — cookies and `localStorage`/`sessionStorage` for the current origin, backed by the sqlite store in `donnatella-storage`, with delete/clear actions. | Front-end only; needs a small bridge from `donnatella-js` (console hook + exception reporting) and read APIs on `donnatella-storage`. GTK4 paned/sidebar UI in the browser app, toggled from a menu/shortcut (e.g. F12-style). Acceptance: open a page that logs to console and throws, see both in the console; inspect DOM and edit nothing but see computed style; view/clear cookies for a visited origin. |
