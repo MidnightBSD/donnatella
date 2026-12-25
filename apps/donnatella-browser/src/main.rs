@@ -12,6 +12,7 @@
 //! a global inbox (`Arc<Mutex<Vec<...>>>`); a 100 ms main-context timeout
 //! drains it and updates widgets.
 
+mod devtools;
 mod webview;
 
 use std::cell::{Cell, RefCell};
@@ -62,7 +63,7 @@ fn inbox() -> &'static Mutex<Vec<InboxMsg>> {
 
 /// Shared cookie jar + localStorage store (sqlite at the default path,
 /// in-memory fallback).
-fn store() -> std::sync::Arc<donnatella_storage::Store> {
+pub(crate) fn store() -> std::sync::Arc<donnatella_storage::Store> {
     static STORE: OnceLock<std::sync::Arc<donnatella_storage::Store>> = OnceLock::new();
     STORE
         .get_or_init(|| {
@@ -96,7 +97,7 @@ fn main() {
 }
 
 #[derive(Clone)]
-struct Tab {
+pub(crate) struct Tab {
     id: usize,
     webview: WebView,
     tab_title: Label,
@@ -180,15 +181,35 @@ fn build_ui(app: &Application) {
     let private_mode = Rc::new(Cell::new(false));
     let next_id = Rc::new(Cell::new(0usize));
 
+    // ---- developer tools panel (B1): console / DOM / storage ----
+    let devtools = Rc::new(devtools::Devtools::build(&tabs, &notebook));
+    vbox.insert_child_after(&devtools.root, Some(&notebook));
+    // F12 toggles the developer tools panel
+    {
+        let devtools = devtools.clone();
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk4::gdk::Key::F12 {
+                let now = !devtools.is_visible();
+                devtools.set_visible(now);
+                return gtk4::glib::Propagation::Stop;
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+    }
+
     // ---- menu popover ----
     let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let mi_new_tab = Button::with_label("New tab");
     let mi_close_tab = Button::with_label("Close tab");
     let mi_private = gtk4::ToggleButton::with_label("Private mode");
+    let mi_devtools = gtk4::ToggleButton::with_label("Developer tools (F12)");
     let mi_about = Button::with_label("About");
     menu_box.append(&mi_new_tab);
     menu_box.append(&mi_close_tab);
     menu_box.append(&mi_private);
+    menu_box.append(&mi_devtools);
     menu_box.append(&mi_about);
     let popover = gtk4::Popover::new();
     popover.set_child(Some(&menu_box));
@@ -231,6 +252,10 @@ fn build_ui(app: &Application) {
             private_mode.set(on);
             status.set_label(if on { "private mode on" } else { "private mode off" });
         }
+    });
+    mi_devtools.connect_toggled({
+        let devtools = devtools.clone();
+        move |b| devtools.set_visible(b.is_active())
     });
     mi_about.connect_clicked({
         let window = window.clone();
@@ -336,7 +361,9 @@ fn build_ui(app: &Application) {
         let tabs = tabs.clone();
         let status = status.clone();
         let url_entry = url_entry.clone();
+        let devtools = devtools.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            devtools.tick();
             let msgs: Vec<InboxMsg> = std::mem::take(&mut *inbox().lock().unwrap());
             for msg in msgs {
                 match msg {
@@ -423,7 +450,7 @@ fn build_ui(app: &Application) {
     window.present();
 }
 
-fn current_tab(tabs: &Rc<RefCell<Vec<Tab>>>, notebook: &Notebook) -> Option<Tab> {
+pub(crate) fn current_tab(tabs: &Rc<RefCell<Vec<Tab>>>, notebook: &Notebook) -> Option<Tab> {
     let n = notebook.current_page()?;
     let page_widget = notebook.nth_page(Some(n))?;
     let scrolled = page_widget.downcast::<ScrolledWindow>().ok()?;
@@ -482,6 +509,7 @@ fn make_tab(
         pending_width: Cell::new(None),
         resize_scheduled: Cell::new(false),
         render_seq: Cell::new(0),
+        dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
     }));
     webview.set_page(page.clone());
 
@@ -647,6 +675,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
     let css_cache = page.borrow().css_cache.clone();
     let js_cache = page.borrow().js_cache.clone();
     let img_cache = page.borrow().img_cache.clone();
+    let dom_slot = page.borrow().dom.clone();
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
         let mut doc = if ctype.contains("xml")
@@ -746,12 +775,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[donnatella] script error: {}", e);
         }
+        // forward console output / uncaught exceptions to the devtools panel
+        for m in engine.host.take_console() {
+            devtools::console_inbox().lock().unwrap().push(m);
+        }
         // run chained zero-delay timers too (e.g. jQuery's ready callback)
         let _ = engine.pump_timers_until_quiet(50);
         // fire DOMContentLoaded / load for document-level listeners
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_timers_until_quiet(50);
+        for m in engine.host.take_console() {
+            devtools::console_inbox().lock().unwrap().push(m);
+        }
         if let Some(nav) = engine.take_navigation() {
             inbox().lock().unwrap().push(InboxMsg::Navigate { tab_id, url: nav });
         }
@@ -848,6 +884,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             .map(|&t| doc.text_content(t))
             .unwrap_or_default();
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
+        // hand the post-script DOM to the devtools inspector (version = render seq)
+        *dom_slot.lock().unwrap() = (seq, Some(doc));
+        for m in engine.host.take_console() {
+            devtools::console_inbox().lock().unwrap().push(m);
+        }
         inbox().lock().unwrap().push(InboxMsg::Rendered {
             tab_id,
             seq,

@@ -1140,7 +1140,13 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     for name in ["log", "info", "warn", "error", "debug"] {
         console.create_data_property_or_throw(
             js_string!(name),
-            nf(NativeFunction::from_fn_ptr(console_log), ctx),
+            nf(
+                NativeFunction::from_copy_closure_with_captures(
+                    console_with_level,
+                    (name, cap.clone()),
+                ),
+                ctx,
+            ),
             ctx,
         )?;
     }
@@ -1423,7 +1429,12 @@ fn get_computed_style(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
     Ok(JsValue::from(style))
 }
 
-fn console_log(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+fn console_with_level(
+    _this: &JsValue,
+    args: &[JsValue],
+    (level, cap): &(&'static str, Cap),
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
     let parts: Vec<String> = args
         .iter()
         .map(|a| {
@@ -1432,7 +1443,9 @@ fn console_log(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
                 .unwrap_or_default()
         })
         .collect();
-    eprintln!("[console] {}", parts.join(" "));
+    let msg = parts.join(" ");
+    eprintln!("[console.{}] {}", level, msg);
+    cap.host.push_console(level, msg);
     Ok(JsValue::undefined())
 }
 
@@ -1454,9 +1467,10 @@ fn clear_timeout(_t: &JsValue, args: &[JsValue], cap: &Cap, _ctx: &mut Context) 
     Ok(JsValue::undefined())
 }
 
-fn alert(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+fn alert(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let msg = arg_string(args, 0, ctx)?;
     eprintln!("[alert] {}", msg);
+    cap.host.push_console("alert", msg);
     Ok(JsValue::undefined())
 }
 

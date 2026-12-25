@@ -46,6 +46,10 @@ pub struct DomHost {
     /// and `sessionStorage`. `None` = storage disabled.
     #[unsafe_ignore_trace]
     pub store: Option<Arc<donnatella_storage::Store>>,
+    /// Console messages captured from `console.*` calls and uncaught
+    /// exceptions: (level, text). Drained by the front end's devtools.
+    #[unsafe_ignore_trace]
+    pub console_log: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl DomHost {
@@ -69,7 +73,18 @@ impl DomHost {
             document_obj: GcRefCell::new(None),
             current_script: Cell::new(None),
             store,
+            console_log: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Record a console message (level like "log"/"warn"/"error").
+    pub fn push_console(&self, level: &str, msg: String) {
+        self.console_log.lock().unwrap().push((level.to_string(), msg));
+    }
+
+    /// Drain captured console messages (devtools console panel).
+    pub fn take_console(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.console_log.lock().unwrap())
     }
 
     pub fn mark_dirty(&self) {

@@ -93,6 +93,20 @@ struct Cookie {
     created: i64,
 }
 
+/// A cookie record for the devtools storage viewer.
+#[derive(Debug, Clone)]
+pub struct CookieInfo {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    /// unix seconds; `None` = session cookie
+    pub expires: Option<i64>,
+    pub host_only: bool,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
 /// Parse a `Set-Cookie` header value (also usable for `document.cookie=`).
 fn parse_set_cookie(header: &str) -> Option<Cookie> {
     let mut parts = header.split(';');
@@ -437,6 +451,90 @@ impl Store {
         self.store_set_cookie(url, value);
     }
 
+    fn into_info(c: Cookie) -> CookieInfo {
+        CookieInfo {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            expires: c.expires,
+            host_only: c.host_only,
+            secure: c.secure,
+            http_only: c.http_only,
+        }
+    }
+
+    /// All cookies that apply to the host of `url` (including HttpOnly and
+    /// ones whose path doesn't match), for the devtools storage viewer.
+    pub fn cookies_for_url(&self, url: &str) -> Vec<CookieInfo> {
+        let Some((_, host, _, _)) = split_url(url) else {
+            return Vec::new();
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT name, value, domain, path, expires, host_only, secure, http_only, created
+             FROM cookies ORDER BY domain, path, name",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows: Vec<Cookie> = stmt
+            .query_map([], |r| {
+                Ok(Cookie {
+                    name: r.get(0)?,
+                    value: r.get(1)?,
+                    domain: r.get(2)?,
+                    path: r.get(3)?,
+                    expires: r.get(4)?,
+                    host_only: r.get(5)?,
+                    secure: r.get(6)?,
+                    http_only: r.get(7)?,
+                    created: r.get(8)?,
+                })
+            })
+            .ok()
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default();
+        rows.into_iter()
+            .filter(|c| domain_match(&host, &c.domain))
+            .map(Self::into_info)
+            .collect()
+    }
+
+    /// Delete all cookies applying to the host of `url` (devtools "clear").
+    pub fn cookies_clear_for_url(&self, url: &str) {
+        let Some((_, host, _, _)) = split_url(url) else { return };
+        let conn = self.conn.lock().unwrap();
+        let domains: Vec<String> = {
+            let mut stmt = match conn.prepare("SELECT DISTINCT domain FROM cookies") {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            stmt.query_map([], |r| r.get(0))
+                .ok()
+                .map(|it| it.filter_map(|r| r.ok()).collect())
+                .unwrap_or_default()
+        };
+        for d in domains {
+            if domain_match(&host, &d) {
+                let _ = conn.execute(
+                    "DELETE FROM cookies WHERE domain=?1",
+                    rusqlite::params![d],
+                );
+            }
+        }
+    }
+
+    /// Delete a single cookie by name for the host of `url`.
+    pub fn cookie_delete(&self, url: &str, name: &str) {
+        let Some((_, host, _, _)) = split_url(url) else { return };
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM cookies WHERE name=?1 AND (domain=?2 OR domain=?3)",
+            rusqlite::params![name, host, format!(".{}", host)],
+        );
+    }
+
     // ---- localStorage (persistent) ----------------------------------------
 
     pub fn local_get(&self, origin: &str, key: &str) -> Option<String> {
@@ -541,6 +639,37 @@ impl Store {
             .collect();
         keys.sort();
         keys.into_iter().nth(index)
+    }
+
+    // ---- devtools listing ---------------------------------------------------
+
+    /// All localStorage items for `origin` as sorted (key, value) pairs.
+    pub fn local_items(&self, origin: &str) -> Vec<(String, String)> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT key, value FROM local_storage WHERE origin=?1 ORDER BY key",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(rusqlite::params![origin], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok()
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// All sessionStorage items for `origin` as sorted (key, value) pairs.
+    pub fn session_items(&self, origin: &str) -> Vec<(String, String)> {
+        let mut items: Vec<(String, String)> = self
+            .session
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((o, _), _)| o == origin)
+            .map(|((_, k), v)| (k.clone(), v.clone()))
+            .collect();
+        items.sort();
+        items
     }
 }
 
@@ -652,5 +781,61 @@ mod tests {
         assert_eq!(origin_of("https://example.com/x"), "https://example.com");
         assert_eq!(origin_of("http://example.com:8080/x"), "http://example.com:8080");
         assert_eq!(origin_of("file:///x"), "null");
+    }
+}
+
+#[cfg(test)]
+mod devtools_tests {
+    use super::*;
+
+    #[test]
+    fn cookies_for_url_lists_all_matching_with_flags() {
+        let s = Store::in_memory().unwrap();
+        s.store_set_cookie("https://example.com/", "SID=abc; Path=/; HttpOnly");
+        s.store_set_cookie("https://example.com/", "pref=dark; Path=/; Secure");
+        s.store_set_cookie("https://other.org/", "x=1; Path=/");
+        let all = s.cookies_for_url("https://example.com/page");
+        assert_eq!(all.len(), 2);
+        let sid = all.iter().find(|c| c.name == "SID").unwrap();
+        assert_eq!(sid.value, "abc");
+        assert!(sid.http_only);
+        assert!(!sid.secure);
+        let pref = all.iter().find(|c| c.name == "pref").unwrap();
+        assert!(pref.secure);
+        assert_eq!(pref.domain, "example.com");
+        // other host's cookies are not listed
+        assert!(s.cookies_for_url("https://other.org/").iter().any(|c| c.name == "x"));
+        assert_eq!(s.cookies_for_url("https://unrelated.net/").len(), 0);
+    }
+
+    #[test]
+    fn cookie_delete_and_clear_for_url() {
+        let s = Store::in_memory().unwrap();
+        s.store_set_cookie("https://example.com/", "a=1; Path=/");
+        s.store_set_cookie("https://example.com/", "b=2; Path=/");
+        s.cookie_delete("https://example.com/", "a");
+        assert_eq!(s.cookie_header("https://example.com/"), Some("b=2".to_string()));
+        s.cookies_clear_for_url("https://example.com/");
+        assert_eq!(s.cookie_header("https://example.com/"), None);
+        assert_eq!(s.cookies_for_url("https://example.com/").len(), 0);
+    }
+
+    #[test]
+    fn local_and_session_items_sorted() {
+        let s = Store::in_memory().unwrap();
+        s.local_set("https://example.com", "b", "2");
+        s.local_set("https://example.com", "a", "1");
+        s.local_set("https://other.org", "z", "9");
+        s.session_set("https://example.com", "s2", "y");
+        s.session_set("https://example.com", "s1", "x");
+        assert_eq!(
+            s.local_items("https://example.com"),
+            vec![("a".to_string(), "1".to_string()), ("b".to_string(), "2".to_string())]
+        );
+        assert_eq!(
+            s.session_items("https://example.com"),
+            vec![("s1".to_string(), "x".to_string()), ("s2".to_string(), "y".to_string())]
+        );
+        assert_eq!(s.local_items("https://other.org"), vec![("z".to_string(), "9".to_string())]);
     }
 }

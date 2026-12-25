@@ -36,6 +36,9 @@ pub struct PageState {
     pub resize_scheduled: Cell<bool>,
     /// Monotonic render generation; stale worker results are dropped.
     pub render_seq: Cell<u64>,
+    /// (version, post-script DOM snapshot) shared with the devtools DOM
+    /// inspector. Filled by the render worker after JS runs.
+    pub dom: std::sync::Arc<std::sync::Mutex<(u64, Option<donnatella_dom::Document>)>>,
 }
 
 pub struct WebViewImp {

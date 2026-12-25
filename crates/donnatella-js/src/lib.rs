@@ -55,9 +55,14 @@ impl JsEngine {
         Ok(JsEngine { ctx, host })
     }
 
-    /// Evaluate ECMAScript source in the global scope.
+    /// Evaluate ECMAScript source in the global scope. Uncaught exceptions
+    /// are also recorded in the host console sink (devtools console panel).
     pub fn eval(&mut self, src: &str) -> JsResult<JsValue> {
-        self.ctx.eval(Source::from_bytes(src))
+        let r = self.ctx.eval(Source::from_bytes(src));
+        if let Err(e) = &r {
+            self.host.push_console("error", format!("Uncaught {}", e));
+        }
+        r
     }
 
     /// Run all `<script>` elements in document order: inline bodies, and

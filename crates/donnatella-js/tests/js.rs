@@ -261,3 +261,29 @@ fn document_cookie_and_web_storage() {
     e.eval("sessionStorage.clear()").unwrap();
     assert_eq!(store.session_len("https://example.com"), 0);
 }
+
+#[test]
+fn console_messages_captured_with_levels_and_errors() {
+    let mut e = engine_with("<html><body></body></html>");
+    e.eval("console.log('hello', 42)").unwrap();
+    e.eval("console.warn('careful')").unwrap();
+    e.eval("console.error('boom')").unwrap();
+    let msgs = e.host.take_console();
+    assert_eq!(
+        msgs,
+        vec![
+            ("log".to_string(), "hello 42".to_string()),
+            ("warn".to_string(), "careful".to_string()),
+            ("error".to_string(), "boom".to_string()),
+        ]
+    );
+    // uncaught exceptions land in the console sink too
+    let r = e.eval("throw new Error('nope')");
+    assert!(r.is_err());
+    let msgs = e.host.take_console();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].0, "error");
+    assert!(msgs[0].1.contains("nope"), "got: {}", msgs[0].1);
+    // drained: nothing left
+    assert!(e.host.take_console().is_empty());
+}

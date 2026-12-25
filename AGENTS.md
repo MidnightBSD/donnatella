@@ -131,3 +131,9 @@ same URL when unsure what "correct" looks like.
   `donnatella_css::expand_imports(css, base_url, resolve, loader)`.
 - Painting: `crates/donnatella-render/src/lib.rs` (`paint_box`, per-side borders
   with dash styles in `border_px`/border painting).
+- Devtools panel (B1) lives in `apps/donnatella-browser/src/devtools.rs`; toggle
+  with F12 or menu → "Developer tools". Console messages flow
+  `DomHost::console_log` → `devtools::console_inbox()` → console tab (100 ms UI
+  tick). DOM inspector reads the per-page snapshot `PageState::dom`
+  (Arc<Mutex<(version, Option<Document>)>>, filled by the render worker).
+  Storage tab uses `Store::cookies_for_url` / `local_items` / `session_items`.
