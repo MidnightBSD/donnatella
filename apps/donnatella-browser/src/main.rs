@@ -145,6 +145,9 @@ fn build_ui(app: &Application) {
         let window = window.clone();
         let url_entry = url_entry.clone();
         let keys = gtk4::EventControllerKey::new();
+        // capture phase: see the key before the focused widget (e.g. the
+        // URL entry) can consume it
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         keys.connect_key_pressed(move |_, key, _, mods| {
             if key == gtk4::gdk::Key::l
                 && mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
@@ -203,11 +206,13 @@ fn build_ui(app: &Application) {
     let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let mi_new_tab = Button::with_label("New tab");
     let mi_close_tab = Button::with_label("Close tab");
+    let mi_source = Button::with_label("View source (Ctrl+U)");
     let mi_private = gtk4::ToggleButton::with_label("Private mode");
     let mi_devtools = gtk4::ToggleButton::with_label("Developer tools (F12)");
     let mi_about = Button::with_label("About");
     menu_box.append(&mi_new_tab);
     menu_box.append(&mi_close_tab);
+    menu_box.append(&mi_source);
     menu_box.append(&mi_private);
     menu_box.append(&mi_devtools);
     menu_box.append(&mi_about);
@@ -257,6 +262,35 @@ fn build_ui(app: &Application) {
         let devtools = devtools.clone();
         move |b| devtools.set_visible(b.is_active())
     });
+    mi_source.connect_clicked({
+        let window = window.clone();
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        let popover = popover.clone();
+        move |_| {
+            popover.popdown();
+            show_source(&window, &tabs, &notebook);
+        }
+    });
+    // Ctrl+U opens the raw source view for the current tab
+    {
+        let win2 = window.clone();
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        let keys = gtk4::EventControllerKey::new();
+        // capture phase so the URL entry can't swallow Ctrl+U
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            if key == gtk4::gdk::Key::u
+                && mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+            {
+                show_source(&win2, &tabs, &notebook);
+                return gtk4::glib::Propagation::Stop;
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+    }
     mi_about.connect_clicked({
         let window = window.clone();
         move |_| {
@@ -1137,4 +1171,55 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) 
     if let Some(url) = label {
         status.set_label(&format!("→ {}", url));
     }
+}
+
+// ---------------------------------------------------------------- B2: view source
+
+/// Open a read-only monospace window showing the raw response body of the
+/// current tab. `PageState::html` is the pre-parse source exactly as fetched
+/// (lossy UTF-8), stored by the load path — no re-serialization.
+fn show_source(window: &ApplicationWindow, tabs: &Rc<RefCell<Vec<Tab>>>, notebook: &Notebook) {
+    let Some(tab) = current_tab(tabs, notebook) else {
+        return;
+    };
+    let (url, html) = {
+        let p = tab.page.borrow();
+        (p.url.clone(), p.html.clone())
+    };
+    let win = gtk4::Window::builder()
+        .title(format!("View source — {url}"))
+        .transient_for(window)
+        .default_width(880)
+        .default_height(640)
+        .build();
+    let text = if html.is_empty() {
+        format!("(no source yet — {url} is still loading)")
+    } else {
+        html
+    };
+    let tv = gtk4::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .wrap_mode(gtk4::WrapMode::WordChar)
+        .left_margin(8)
+        .right_margin(8)
+        .top_margin(6)
+        .bottom_margin(6)
+        .build();
+    tv.buffer().set_text(&text);
+    let sw = ScrolledWindow::new();
+    sw.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
+    sw.set_child(Some(&tv));
+    sw.set_vexpand(true);
+    let head = Label::new(Some(&format!("{url}  —  {} bytes, raw source", text.len())));
+    head.set_xalign(0.0);
+    head.set_margin_start(8);
+    head.set_margin_top(4);
+    head.set_margin_bottom(4);
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    vbox.append(&head);
+    vbox.append(&sw);
+    win.set_child(Some(&vbox));
+    win.present();
 }

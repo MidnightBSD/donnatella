@@ -139,6 +139,10 @@ same URL when unsure what "correct" looks like.
   submit button → `form_get_url`; `handle_motion` → status-bar link preview).
   HTML valueless attributes (`checked`, `selected`, ...) tokenize to `""`
   (see `AfterAttributeName` in `donnatella-html/src/tokenizer.rs`).
+- View source (B2): menu → "View source" or Ctrl+U opens a read-only monospace
+  window with the raw response body (`PageState::html`, the pre-parse source);
+  `show_source` in `apps/donnatella-browser/src/main.rs`. The Ctrl+U / Ctrl+L
+  key controllers use capture phase so the URL entry can't consume them.
 - Devtools panel (B1) lives in `apps/donnatella-browser/src/devtools.rs`; toggle
   with F12 or menu → "Developer tools". Console messages flow
   `DomHost::console_log` → `devtools::console_inbox()` → console tab (100 ms UI
