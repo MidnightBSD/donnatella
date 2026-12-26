@@ -354,6 +354,7 @@ fn build_ui(app: &Application) {
                 return glib::Propagation::Proceed;
             }
             if key == gtk4::gdk::Key::Escape && close_datalist(&tab.page) {
+                tab.webview.grab_focus();
                 return glib::Propagation::Stop;
             }
             if key == gtk4::gdk::Key::Escape {
@@ -380,14 +381,27 @@ fn build_ui(app: &Application) {
                     glib::Propagation::Proceed
                 };
             }
+            if tab.page.borrow().datalist.is_some() {
+                return glib::Propagation::Proceed;
+            }
             let (path, modal) = with_document(&tab.page, |doc| {
                 let state = tab.page.borrow();
                 let path = state.forms.focus_target(doc).map(|node| node_path(doc, node));
                 (path, doc.active_modal_dialog().is_some())
             }).unwrap_or_default();
             if let Some(focus) = focused_frame(&tab.page) {
+                let suggestions = focused_child_datalist(&tab.page, focus);
+                if let Some(target) = suggestions.as_ref().filter(|_| matches!(key, gtk4::gdk::Key::Down | gtk4::gdk::Key::Up)) {
+                    let initial = if key == gtk4::gdk::Key::Down { 0 } else { usize::MAX };
+                    show_datalist_for_target(&tab.page, &tab.webview, target.clone(), Some(initial));
+                    return glib::Propagation::Stop;
+                }
                 if let Some(action) = child_control_key(&tab.page, focus, key) {
+                    let changed = matches!(action, ControlAction::Refresh);
                     perform_child_control_action(action, &tab.page, &tab.webview, focus, &url_entry, &status);
+                    if let Some(target) = suggestions.filter(|_| changed) {
+                        show_datalist_for_target(&tab.page, &tab.webview, target, None);
+                    }
                     return glib::Propagation::Stop;
                 }
                 if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter) {
@@ -427,9 +441,6 @@ fn build_ui(app: &Application) {
             let is_datalist_input = with_document(&tab.page, |doc| {
                 path_to_node(doc, &path).is_some_and(|node| datalist::is_suggestible_input(doc, node))
             }).unwrap_or(false);
-            if is_datalist_input && tab.page.borrow().datalist.as_ref().is_some_and(|state| state.input == path) {
-                return glib::Propagation::Proceed;
-            }
             if is_datalist_input && matches!(key, gtk4::gdk::Key::Down | gtk4::gdk::Key::Up) {
                 let forward = key == gtk4::gdk::Key::Down;
                 show_datalist_popup(&tab.page, &tab.webview, &path, Some(if forward { 0 } else { usize::MAX }));
@@ -2165,66 +2176,160 @@ fn edit_focused_value(page: &Rc<RefCell<PageState>>, path: &[usize], edit: impl 
 fn close_datalist(page: &Rc<RefCell<PageState>>) -> bool {
     let active = page.borrow_mut().datalist.take();
     if let Some(active) = active {
-        active.popup.close();
+        active.close();
         true
     } else {
         false
     }
 }
 
+#[derive(Clone)]
+struct DatalistTarget {
+    path: NodePath,
+    child: Option<ChildDatalist>,
+}
+
+#[derive(Clone)]
+struct ChildDatalist {
+    focus: frames::Focus,
+    host: frames::InlineTarget,
+    token: Arc<()>,
+}
+
+impl DatalistTarget {
+    fn with_control<T>(
+        &self,
+        page: &Rc<RefCell<PageState>>,
+        action: impl FnOnce(&Document, &mut FormState, NodeId) -> T,
+    ) -> Option<T> {
+        let Some(child) = &self.child else {
+            return with_document(page, |doc| {
+                let node = path_to_node(doc, &self.path)?;
+                datalist::is_suggestible_input(doc, node)
+                    .then(|| action(doc, &mut page.borrow_mut().forms, node))
+            }).flatten();
+        };
+        let host = child.focus.node();
+        if !with_document(page, |doc| {
+            child.host.resolve(doc) == Some(host) && disclosure_visible(doc, host)
+        }).unwrap_or(false) {
+            return None;
+        }
+        let page = page.borrow();
+        if page.frame_focus != Some(child.focus) {
+            return None;
+        }
+        let mut state = page.child_frames(child.focus).lock().unwrap();
+        if !state.child_document_is_current(host, &child.token) {
+            return None;
+        }
+        let selected = state.focused_control(host)?;
+        let frame = state.child_mut(host)?;
+        let node = path_to_node(&frame.document, &self.path)?;
+        (node == selected && datalist::is_suggestible_input(&frame.document, node))
+            .then(|| action(&frame.document, &mut frame.forms, node))
+    }
+
+    fn repaint(&self, page: &Rc<RefCell<PageState>>, view: &WebView) {
+        if let Some(child) = &self.child {
+            repaint_child_controls(page, view, child.focus);
+        } else {
+            rerender_page(page);
+        }
+    }
+}
+
+fn focused_child_datalist(page: &Rc<RefCell<PageState>>, focus: frames::Focus) -> Option<DatalistTarget> {
+    let host = with_document(page, |doc| frames::InlineTarget::from_document(doc, focus.node())).flatten()?;
+    let page = page.borrow();
+    let state = page.child_frames(focus).lock().unwrap();
+    let node = state.focused_control(focus.node())?;
+    let frame = state.child(focus.node())?;
+    datalist::is_suggestible_input(&frame.document, node).then(|| DatalistTarget {
+        path: node_path(&frame.document, node),
+        child: Some(ChildDatalist { focus, host, token: frame.document_token.clone() }),
+    })
+}
+
 fn show_datalist_popup(page: &Rc<RefCell<PageState>>, view: &WebView, path: &[usize], initial: Option<usize>) {
-    close_datalist(page);
-    let found = with_document(page, |doc| {
-        let node = path_to_node(doc, path)?;
-        if !datalist::is_suggestible_input(doc, node) { return None; }
-        let value = page.borrow().forms.current_value(doc, node);
-        let suggestions = datalist::suggestions(doc, node, &value);
-        (!suggestions.is_empty()).then_some((node, suggestions))
-    }).flatten();
-    let Some((node, suggestions)) = found else { return };
-    let Some((x, y, _, height)) = control_rect(page, node) else { return };
+    show_datalist_for_target(page, view, DatalistTarget { path: path.to_vec(), child: None }, initial);
+}
+
+fn show_datalist_for_target(
+    page: &Rc<RefCell<PageState>>,
+    view: &WebView,
+    target: DatalistTarget,
+    initial: Option<usize>,
+) {
+    if close_datalist(page) {
+        view.grab_focus();
+    }
+    let Some((node, suggestions)) = target.with_control(page, |doc, forms, node| {
+        let suggestions = datalist::suggestions(doc, node, &forms.current_value(doc, node));
+        (node, suggestions)
+    }) else { return };
+    if suggestions.is_empty() {
+        return;
+    }
+    let anchor = if let Some(child) = &target.child {
+        let page = page.borrow();
+        let state = page.child_frames(child.focus).lock().unwrap();
+        state.focus_rects(child.focus.node()).and_then(|([left, top, width, height], rects)| {
+            let [x, y, w, h] = *rects.first()?;
+            (x < left + width && y < top + height && x + w > left && y + h > top)
+                .then_some((x.max(left), (y + h).min(top + height)))
+        })
+    } else {
+        control_rect(page, node).map(|(x, y, _, height)| (x, y + height))
+    };
+    let Some((x, y)) = anchor else { return };
     let seq = page.borrow().navigation_seq;
     let page_for_click = Rc::downgrade(page);
     let page_for_close = Rc::downgrade(page);
     let page_for_key = Rc::downgrade(page);
     let view_for_key = view.downgrade();
-    let input_path = path.to_vec();
-    let input_key_path = path.to_vec();
+    let click_target = target.clone();
+    let view_for_click = view.downgrade();
     let values: Vec<_> = suggestions.iter().map(|suggestion| suggestion.value.clone()).collect();
     let Some(popup) = form_widgets::show_datalist(
         view,
         x,
-        y + height,
+        y,
         &suggestions,
         move |index| {
-            let Some(page) = page_for_click.upgrade() else { return };
+            let (Some(page), Some(view)) = (page_for_click.upgrade(), view_for_click.upgrade()) else { return };
             if page.borrow().navigation_seq != seq { return; }
-            let Some(value) = values.get(index).cloned() else { return };
-            let changed = with_document(&page, |doc| {
-                let Some(node) = path_to_node(doc, &input_path) else { return false };
-                page.borrow_mut().forms.set_value(doc, node, value)
-            }).unwrap_or(false);
+            let Some(value) = values.get(index).cloned() else { return; };
+            let changed = click_target.with_control(&page, |doc, forms, node| forms.set_value(doc, node, value));
             close_datalist(&page);
-            if changed { rerender_page(&page); }
+            view.grab_focus();
+            if changed == Some(true) { click_target.repaint(&page, &view); }
         },
         move |key| {
-            let (Some(page), Some(view)) = (page_for_key.upgrade(), view_for_key.upgrade()) else {
-                return;
-            };
-            if key == gtk4::gdk::Key::Escape {
+            let (Some(page), Some(view)) = (page_for_key.upgrade(), view_for_key.upgrade()) else { return };
+            if key == gtk4::gdk::Key::Escape || page.borrow().navigation_seq != seq {
                 close_datalist(&page);
-            } else if key == gtk4::gdk::Key::BackSpace {
-                edit_focused_value(&page, &input_key_path, |value| { value.pop(); });
-                show_datalist_popup(&page, &view, &input_key_path, None);
-            } else if let Some(ch) = key.to_unicode().filter(|ch| !ch.is_control()) {
-                edit_focused_value(&page, &input_key_path, |value| value.push(ch));
-                show_datalist_popup(&page, &view, &input_key_path, None);
+                if key == gtk4::gdk::Key::Escape {
+                    view.grab_focus();
+                }
+                return;
             }
+            let changed = target.with_control(&page, |doc, forms, _| {
+                forms.edit(doc, &target.path, |value| {
+                    if key == gtk4::gdk::Key::BackSpace {
+                        value.pop();
+                    } else if let Some(ch) = key.to_unicode().filter(|ch| !ch.is_control()) {
+                        value.push(ch);
+                    }
+                })
+            });
+            if changed == Some(true) { target.repaint(&page, &view); }
+            show_datalist_for_target(&page, &view, target.clone(), None);
         },
         move |popover| {
             if let Some(page) = page_for_close.upgrade() {
                 let mut state = page.borrow_mut();
-                if state.datalist.as_ref().is_some_and(|active| active.popup.is_popover(popover)) {
+                if state.datalist.as_ref().is_some_and(|active| active.is_popover(popover)) {
                     state.datalist = None;
                 }
             }
@@ -2234,10 +2339,7 @@ fn show_datalist_popup(page: &Rc<RefCell<PageState>>, view: &WebView, path: &[us
         let selected = if index == usize::MAX { suggestions.len().saturating_sub(1) } else { index };
         popup.select(Some(selected));
     }
-    page.borrow_mut().datalist = Some(datalist::ActivePopup {
-        input: path.to_vec(),
-        popup,
-    });
+    page.borrow_mut().datalist = Some(popup);
 }
 
 fn focus_next_control(tab: &Tab, backward: bool) -> bool {

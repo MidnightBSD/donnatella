@@ -52,7 +52,7 @@ pub struct PageState {
     pub(crate) frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) frame_focus: Option<crate::frames::Focus>,
     pub(crate) forms: crate::form_state::FormState,
-    pub(crate) datalist: Option<crate::datalist::ActivePopup>,
+    pub(crate) datalist: Option<crate::form_widgets::DatalistPopup>,
     /// Sequence of the most recently requested navigation.
     pub(crate) navigation_seq: u64,
     /// Child browsing contexts created by ordinary `<iframe>` elements.

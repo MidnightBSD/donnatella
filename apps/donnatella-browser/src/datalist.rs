@@ -4,18 +4,11 @@ use std::collections::HashSet;
 
 use donnatella_dom::{Document, NodeId};
 
-use crate::form_state::NodePath;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Suggestion {
     pub(crate) option: NodeId,
     pub(crate) value: String,
     pub(crate) label: String,
-}
-
-pub(crate) struct ActivePopup {
-    pub(crate) input: NodePath,
-    pub(crate) popup: crate::form_widgets::DatalistPopup,
 }
 
 pub(crate) fn is_suggestible_input(doc: &Document, input: NodeId) -> bool {
