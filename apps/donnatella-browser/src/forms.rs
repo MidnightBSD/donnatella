@@ -19,6 +19,14 @@ pub(crate) enum Submission {
     },
 }
 
+impl Submission {
+    pub(crate) fn url(&self) -> &str {
+        match self {
+            Self::Get { url } | Self::Post { url, .. } => url,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Submitter {
     pub(crate) node: NodeId,
@@ -639,6 +647,11 @@ pub(crate) fn dialog_submission(
     Some((dialog, value))
 }
 
+pub(crate) fn submission_target(doc: &Document, form: NodeId, submitter: Option<Submitter>) -> Option<&str> {
+    let override_target = submitter.and_then(|submitter| doc.get_attribute(submitter.node, "formtarget"));
+    crate::frames::element_target(doc, form, override_target)
+}
+
 #[cfg(test)]
 pub(crate) fn build_submission(
     doc: &Document,
@@ -886,6 +899,33 @@ mod tests {
                 body: b"q=caf\xc3\xa9\r\ngo=selected\r\n".to_vec(),
             })
         );
+    }
+
+    #[test]
+    fn form_targets_prefer_the_submitter_then_form_then_first_base() {
+        let (mut doc, form) = document(
+            "<base href='/assets/'><base target=first><base target=ignored>
+             <form id=f action=/save><input name=q value=hello></form>
+             <button id=override form=f formtarget=receipt formmethod=post name=go value=send>Save</button>
+             <button id=empty form=f formtarget=''>Current</button>",
+        );
+        let external = Some(submitter(&doc, "override"));
+        let empty = Some(submitter(&doc, "empty"));
+        assert_eq!(default_submitter(&doc, form), external.map(|button| button.node));
+        assert_eq!(submission_target(&doc, form, None), Some("first"));
+        doc.set_attribute(form, "target", "FormTab");
+        assert_eq!(submission_target(&doc, form, None), Some("FormTab"));
+        assert_eq!(submission_target(&doc, form, external), Some("receipt"));
+        assert_eq!(submission_target(&doc, form, empty), Some(""));
+        assert_eq!(build_submission(&doc, form, external), Some(Submission::Post {
+            url: "https://example.test/save".into(),
+            content_type: "application/x-www-form-urlencoded".into(),
+            body: b"q=hello&go=send".to_vec(),
+        }));
+        doc.set_attribute(form, "target", "");
+        assert_eq!(submission_target(&doc, form, None), Some(""));
+        doc.set_attribute(form, "rel", "noopener");
+        assert_eq!(submission_target(&doc, form, external), Some("_blank"));
     }
 
     #[test]

@@ -1053,10 +1053,20 @@ matched 23. Both new matches cover border gaps.
   GET and POST with URL-encoded, multipart, and plain-text POST bodies.
   POST uses HTTP/1.x, and redirects preserve or change the method according
   to the response status.
+- Form navigation honors the activated submitter's `formtarget`, the form's
+  `target`, and the first HTML `base target`, in that order. An explicit
+  empty target uses the current tab. GET and POST can open a new tab or
+  reuse a named tab in the same browsing group while preserving the request.
+  GET can target a named rendered iframe and may be re-fetched by its
+  existing relayout path. POST to an embedded frame reports an unsupported
+  operation and sends no request. Forms inside embedded documents lack
+  interactive submission.
 - Verified in isolated GTK/Xvfb against a loopback server. Tests covered
   GET escaping, multipart POST, textarea edits, disabled/readonly state,
   labels, single-choice radio grouping, multiple selected values, and
-  reset. Render and transport tests cover password masks and HTTPS POST.
+  reset. A separate loopback run verified named and new tab routing, POST
+  bodies, Enter submission, iframe GET, and the blocked iframe POST.
+  Render and transport tests cover password masks and HTTPS POST.
   Native validation and the full scripted form-event lifecycle remain open.
 
 ## Update: yahoo.com renders (parser + layout fixes)

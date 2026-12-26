@@ -88,7 +88,7 @@ enum InboxMsg {
     },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, url: String },
-    OpenLink { tab_id: usize, navigation: u64, url: String, name: Option<String> },
+    OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
 fn inbox() -> &'static Mutex<Vec<InboxMsg>> {
@@ -439,7 +439,8 @@ fn build_ui(app: &Application) {
         move || {
             let id = next_id.get();
             next_id.set(id + 1);
-            make_tab(&notebook, &url_entry, &status, &tabs, id, "about:home", None, id);
+            let request = Submission::Get { url: "about:home".to_owned() };
+            make_tab(&notebook, &url_entry, &status, &tabs, id, request, None, id);
         }
     };
     mi_new_tab.connect_clicked({
@@ -673,7 +674,7 @@ fn build_ui(app: &Application) {
                             load_url(tab.id, &tab.page, url, &url_entry, &status);
                         }
                     }
-                    InboxMsg::OpenLink { tab_id, navigation, url, name } => {
+                    InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
                         let group = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).map(|tab| tab.context_group);
@@ -687,12 +688,12 @@ fn build_ui(app: &Application) {
                             if let Some(panel) = tab.webview.ancestor(ScrolledWindow::static_type()) {
                                 notebook.set_current_page(notebook.page_num(&panel));
                             }
-                            load_url(tab.id, &tab.page, url, &url_entry, &status);
+                            load_request(tab.id, &tab.page, request, &url_entry, &status);
                         } else {
                             let id = next_id.get();
                             next_id.set(id + 1);
                             let group = if name.is_some() { group } else { id };
-                            make_tab(&notebook, &url_entry, &status, &tabs, id, &url, name, group);
+                            make_tab(&notebook, &url_entry, &status, &tabs, id, request, name, group);
                         }
                     }
                     InboxMsg::LoadError { tab_id, seq, message } => {
@@ -843,10 +844,11 @@ fn make_tab(
     status: &Label,
     tabs: &Rc<RefCell<Vec<Tab>>>,
     id: usize,
-    url: &str,
+    request: Submission,
     target_name: Option<String>,
     context_group: usize,
 ) {
+    let url = request.url();
     let webview = WebView::new();
     let scrolled = ScrolledWindow::new();
     scrolled.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
@@ -995,9 +997,7 @@ fn make_tab(
         tab_icon: icon,
         page: page.clone(),
     });
-    url_entry.set_text(url);
-    status.set_label(&format!("loading {}", url));
-    load_url(id, &page, url.to_string(), url_entry, status);
+    load_request(id, &page, request, url_entry, status);
 }
 
 /// Spawn a worker thread with a large stack: parsing, CSS cascade and layout
@@ -1037,12 +1037,10 @@ fn load_request(
     url_entry: &Entry,
     status: &Label,
 ) {
-    let url = match &request {
-        Submission::Get { url } | Submission::Post { url, .. } => url,
-    };
+    let url = request.url();
     url_entry.set_text(url);
     status.set_label(&format!("loading {url}…"));
-    let requested_url = url.clone();
+    let requested_url = url.to_owned();
     let seq = {
         let mut page = page.borrow_mut();
         page.navigation_seq += 1;
@@ -1595,7 +1593,10 @@ fn submit_form(
     state.apply(doc);
     build_submission_with_files(doc, form, submitter, |node| {
         state.files.get(&node_path(doc, node)).map(|files| files.as_ref())
-    }).map_or(ControlAction::None, ControlAction::Submit)
+    }).map_or(ControlAction::None, |request| {
+        let target = forms::submission_target(doc, form, submitter);
+        navigation_action(doc, request, target)
+    })
 }
 
 fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
@@ -1623,10 +1624,7 @@ fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entr
         Some(submit_form(doc, &mut page.borrow_mut().forms, form, submitter))
     }).flatten();
     match action {
-        Some(ControlAction::Submit(request)) => {
-            let tab_id = page.borrow().tab_id;
-            load_request(tab_id, page, request, entry, status);
-        }
+        Some(ControlAction::Navigate { request, target }) => follow_target(page, request, target, entry, status),
         Some(ControlAction::Refresh) => rerender_page(page),
         _ => {}
     }
@@ -1739,9 +1737,8 @@ fn image_map_hit<'a>(page: &Rc<RefCell<PageState>>, doc: &'a Document, node: Nod
 
 enum ControlAction {
     None,
-    FollowLink { url: String, target: Option<String> },
+    Navigate { request: Submission, target: Option<String> },
     Refresh,
-    Submit(Submission),
     Select { path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
     Upload { path: NodePath, multiple: bool, accept: Option<String> },
 }
@@ -1803,12 +1800,8 @@ fn perform_control_action(
 ) {
     match action {
         ControlAction::None => {}
-        ControlAction::FollowLink { url, target } => follow_link(page, url, target, entry, status),
+        ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status),
         ControlAction::Refresh => rerender_page(page),
-        ControlAction::Submit(request) => {
-            let tab_id = page.borrow().tab_id;
-            load_request(tab_id, page, request, entry, status);
-        }
         ControlAction::Select { path, choices, multiple } => {
             let seq = page.borrow().navigation_seq;
             let page = Rc::downgrade(page);
@@ -1897,50 +1890,57 @@ fn move_select(tab: &Tab, path: &[usize], forward: bool) {
 }
 
 fn link_action(doc: &Document, node: NodeId, url: String) -> ControlAction {
-    if donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file")
+    navigation_action(doc, Submission::Get { url }, frames::link_target(doc, node))
+}
+
+fn navigation_action(doc: &Document, request: Submission, target: Option<&str>) -> ControlAction {
+    if donnatella_net::Url::parse(request.url()).is_ok_and(|url| url.scheme() == "file")
         && !doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok())
             .is_some_and(|url| url.scheme() == "file")
     {
         return ControlAction::None;
     }
-    ControlAction::FollowLink { url, target: frames::link_target(doc, node).map(str::to_owned) }
+    ControlAction::Navigate { request, target: target.map(str::to_owned) }
 }
 
-fn open_link(page: &Rc<RefCell<PageState>>, url: String, name: Option<String>) {
+fn open_target(page: &Rc<RefCell<PageState>>, request: Submission, name: Option<String>) {
     let page = page.borrow();
-    inbox().lock().unwrap().push(InboxMsg::OpenLink {
+    inbox().lock().unwrap().push(InboxMsg::OpenTarget {
         tab_id: page.tab_id,
         navigation: page.navigation_seq,
-        url,
+        request,
         name,
     });
 }
 
-fn follow_link(
+fn open_link(page: &Rc<RefCell<PageState>>, url: String, name: Option<String>) {
+    open_target(page, Submission::Get { url }, name);
+}
+
+fn follow_target(
     page: &Rc<RefCell<PageState>>,
-    url: String,
+    request: Submission,
     target: Option<String>,
     entry: &Entry,
     status: &Label,
 ) {
-    let Some(name) = target.filter(|name| !name.is_empty() && !frames::same_top_level(name)) else {
-        let id = page.borrow().tab_id;
-        load_url(id, page, url, entry, status);
-        return;
-    };
-    if name.eq_ignore_ascii_case("_blank") {
-        open_link(page, url, None);
-        return;
-    }
     let state = page.borrow().iframe_frames.clone();
-    let existing = state.lock().unwrap().slots.iter()
-        .find(|slot| slot.name.as_deref() == Some(name.as_str()))
-        .map(|slot| slot.node);
-    if let Some(node) = existing {
-        state.lock().unwrap().urls.insert(node, url);
-        rerender_page(page);
-    } else {
-        open_link(page, url, Some(name));
+    let destination = frames::top_level_target(&state.lock().unwrap().slots, target.as_deref());
+    match destination {
+        frames::Target::Top => {
+            let id = page.borrow().tab_id;
+            load_request(id, page, request, entry, status);
+        }
+        frames::Target::Frame(node) => match request {
+            Submission::Get { url } => {
+                state.lock().unwrap().urls.insert(node, url);
+                rerender_page(page);
+            }
+            // Embedded documents are re-fetched with GET on relayout. A POST
+            // needs its own navigation lifecycle and cached response.
+            Submission::Post { .. } => status.set_label("POST to an embedded frame is not supported"),
+        },
+        frames::Target::New(name) => open_target(page, request, name),
     }
 }
 

@@ -163,17 +163,30 @@ mod geometry_tests {
 pub(crate) enum Target { Frame(NodeId), Top, New(Option<String>) }
 
 pub(crate) fn target(slots: &[FrameSlot], current: NodeId, name: Option<&str>) -> Target {
-    let Some(name) = name.filter(|name| !name.is_empty()) else { return Target::Frame(current) };
-    if name.eq_ignore_ascii_case("_self") { return Target::Frame(current); }
+    target_from(slots, name, Target::Frame(current))
+}
+
+pub(crate) fn top_level_target(slots: &[FrameSlot], name: Option<&str>) -> Target {
+    target_from(slots, name, Target::Top)
+}
+
+fn target_from(slots: &[FrameSlot], name: Option<&str>, current: Target) -> Target {
+    let Some(name) = name.filter(|name| !name.is_empty()) else { return current };
+    if name.eq_ignore_ascii_case("_self") { return current; }
     if name.eq_ignore_ascii_case("_parent") || name.eq_ignore_ascii_case("_top") { return Target::Top; }
     if name.eq_ignore_ascii_case("_blank") { return Target::New(None); }
     slots.iter().find(|slot| slot.name.as_deref() == Some(name))
         .map_or_else(|| Target::New(Some(name.to_owned())), |slot| Target::Frame(slot.node))
 }
 
-/// Explicit targets, including an empty one, override the first HTML base target.
 pub(crate) fn link_target(doc: &Document, node: NodeId) -> Option<&str> {
-    let name = doc.get_attribute(node, "target").or_else(|| {
+    element_target(doc, node, None)
+}
+
+/// A submitter override or an element target, including an empty one,
+/// takes precedence over the first HTML base target.
+pub(crate) fn element_target<'a>(doc: &'a Document, node: NodeId, override_target: Option<&'a str>) -> Option<&'a str> {
+    let name = override_target.or_else(|| doc.get_attribute(node, "target")).or_else(|| {
         doc.get_elements_by_tag_name("base")
             .into_iter()
             .filter(|&base| doc.is_html_element(base, "base"))
@@ -229,6 +242,12 @@ mod target_tests {
         assert_eq!(target(&slots, menu, Some("_parent")), Target::Top);
         assert_eq!(target(&slots, menu, Some("_TOP")), Target::Top);
         assert_eq!(target(&slots, menu, Some("_blank")), Target::New(None));
+        assert_eq!(top_level_target(&slots, None), Target::Top);
+        assert_eq!(top_level_target(&slots, Some("")), Target::Top);
+        assert_eq!(top_level_target(&slots, Some("_SELF")), Target::Top);
+        assert_eq!(top_level_target(&slots, Some("_BLANK")), Target::New(None));
+        assert_eq!(top_level_target(&slots, Some("Main")), Target::Frame(main));
+        assert_eq!(top_level_target(&slots, Some("main")), Target::New(Some("main".into())));
     }
 }
 
