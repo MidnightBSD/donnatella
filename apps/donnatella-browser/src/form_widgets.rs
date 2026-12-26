@@ -6,6 +6,134 @@ use donnatella_dom::NodeId;
 use gtk4::{gdk, gio, glib, prelude::*};
 use std::{cell::RefCell, path::Path, rc::Rc};
 
+pub(crate) struct DatalistPopup {
+    popover: gtk4::Popover,
+    list: gtk4::ListBox,
+    rows: Vec<gtk4::ListBoxRow>,
+}
+
+impl DatalistPopup {
+    pub(crate) fn select(&self, index: Option<usize>) {
+        let row = index.and_then(|index| self.rows.get(index));
+        self.list.select_row(row);
+    }
+
+    pub(crate) fn close(&self) {
+        self.popover.popdown();
+        if self.popover.parent().is_some() {
+            self.popover.unparent();
+        }
+    }
+}
+
+pub(crate) fn show_datalist(
+    widget: &WebView,
+    x: f64,
+    y: f64,
+    suggestions: &[crate::datalist::Suggestion],
+    callback: impl Fn(usize) + 'static,
+    on_key: impl Fn(gdk::Key) + 'static,
+    on_close: impl Fn() + 'static,
+) -> Option<DatalistPopup> {
+    if suggestions.is_empty() || widget.root().is_none() {
+        return None;
+    }
+    let popover = gtk4::Popover::new();
+    popover.set_parent(widget);
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(
+        x.round() as i32,
+        y.round() as i32,
+        1,
+        1,
+    )));
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_propagate_natural_width(true);
+    scroller.set_max_content_height(240);
+    let list = gtk4::ListBox::new();
+    list.set_selection_mode(gtk4::SelectionMode::Single);
+    list.set_activate_on_single_click(true);
+    let mut rows = Vec::with_capacity(suggestions.len());
+    for suggestion in suggestions {
+        let row = gtk4::ListBoxRow::new();
+        row.set_activatable(true);
+        let label_text = if suggestion.label.is_empty() || suggestion.label == suggestion.value {
+            suggestion.value.clone()
+        } else {
+            format!("{}    {}", suggestion.value, suggestion.label)
+        };
+        row.set_child(Some(&option_label(&label_text)));
+        list.append(&row);
+        rows.push(row);
+    }
+    let callback = Rc::new(callback);
+    let on_key = Rc::new(on_key);
+    let list_for_key = list.clone();
+    let rows_for_key = rows.clone();
+    let callback_for_key = Rc::clone(&callback);
+    let on_key_for_key = Rc::clone(&on_key);
+    let keys = gtk4::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        match key {
+            gdk::Key::Down | gdk::Key::Up => {
+                let count = rows_for_key.len();
+                if count == 0 { return glib::Propagation::Stop; }
+                let selected = list_for_key.selected_row().map(|row| row.index() as usize);
+                let next = match (selected, key == gdk::Key::Down) {
+                    (None, true) => 0,
+                    (None, false) => count - 1,
+                    (Some(index), true) => (index + 1) % count,
+                    (Some(index), false) => index.checked_sub(1).unwrap_or(count - 1),
+                };
+                list_for_key.select_row(rows_for_key.get(next));
+                glib::Propagation::Stop
+            }
+            gdk::Key::Return | gdk::Key::KP_Enter => {
+                if let Some(index) = list_for_key.selected_row().map(|row| row.index() as usize) {
+                    callback_for_key(index);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }
+            gdk::Key::Escape | gdk::Key::BackSpace => {
+                on_key_for_key(key);
+                glib::Propagation::Stop
+            }
+            _ => {
+                if key.to_unicode().is_some_and(|ch| !ch.is_control()) {
+                    on_key_for_key(key);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }
+        }
+    });
+    list.add_controller(keys);
+    list.connect_row_activated(move |_, row| {
+        if let Ok(index) = usize::try_from(row.index()) {
+            callback(index);
+        }
+    });
+    scroller.set_child(Some(&list));
+    popover.set_child(Some(&scroller));
+    let weak_popover = popover.downgrade();
+    let on_close = Rc::new(on_close);
+    let on_close_for_signal = Rc::clone(&on_close);
+    popover.connect_closed(move |popover| {
+        if weak_popover.upgrade().is_some() && popover.parent().is_some() {
+            popover.unparent();
+        }
+        on_close_for_signal();
+    });
+    popover.popup();
+    popover.present();
+    list.grab_focus();
+    Some(DatalistPopup { popover, list, rows })
+}
+
 pub(crate) fn show_select(
     widget: &WebView,
     x: f64,

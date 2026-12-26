@@ -14,6 +14,7 @@
 
 mod blink;
 mod bookmarks;
+mod datalist;
 mod devtools;
 mod embedded;
 mod favicon;
@@ -293,6 +294,7 @@ fn build_ui(app: &Application) {
         let focus = gtk4::EventControllerFocus::new();
         focus.connect_enter(move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
+                close_datalist(&tab.page);
                 tab.page.borrow_mut().forms.focus = None;
             }
         });
@@ -318,8 +320,11 @@ fn build_ui(app: &Application) {
             let Some(tab) = current_tab(&tabs, &notebook) else {
                 return gtk4::glib::Propagation::Proceed;
             };
-            if !tab.webview.has_focus() {
+            if !tab.webview.has_focus() && tab.page.borrow().datalist.is_none() {
                 return glib::Propagation::Proceed;
+            }
+            if key == gtk4::gdk::Key::Escape && close_datalist(&tab.page) {
+                return glib::Propagation::Stop;
             }
             if key == gtk4::gdk::Key::Escape {
                 let closed = with_document(&tab.page, |doc| {
@@ -336,6 +341,7 @@ fn build_ui(app: &Application) {
                 }
             }
             if key == gtk4::gdk::Key::Tab || key == gtk4::gdk::Key::ISO_Left_Tab {
+                close_datalist(&tab.page);
                 let backward = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
                     || key == gtk4::gdk::Key::ISO_Left_Tab;
                 return if focus_next_control(&tab, backward) {
@@ -394,9 +400,34 @@ fn build_ui(app: &Application) {
             let Some((tag, is_text)) = control else {
                 return glib::Propagation::Proceed;
             };
+            let is_datalist_input = with_document(&tab.page, |doc| {
+                path_to_node(doc, &path).is_some_and(|node| datalist::is_suggestible_input(doc, node))
+            }).unwrap_or(false);
+            if is_datalist_input && tab.page.borrow().datalist.as_ref().is_some_and(|state| state.input == path) {
+                return glib::Propagation::Proceed;
+            }
+            if is_datalist_input {
+                match key {
+                    gtk4::gdk::Key::Down | gtk4::gdk::Key::Up => {
+                        if tab.page.borrow().datalist.as_ref().is_some_and(|state| state.input == path) {
+                            return glib::Propagation::Proceed;
+                        }
+                        let forward = key == gtk4::gdk::Key::Down;
+                        show_datalist_popup(&tab, &path, Some(if forward { 0 } else { usize::MAX }));
+                        return glib::Propagation::Stop;
+                    }
+                    gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter
+                        if tab.page.borrow().datalist.as_ref().is_some_and(|state| state.input == path) =>
+                    {
+                        return glib::Propagation::Proceed;
+                    }
+                    _ => {}
+                }
+            }
             match key {
                 gtk4::gdk::Key::BackSpace if is_text => {
                     edit_focused_value(&tab.page, &path, |value| { value.pop(); });
+                    if is_datalist_input { show_datalist_popup(&tab, &path, None); }
                 }
                 gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
                     if tag == "textarea" {
@@ -420,6 +451,7 @@ fn build_ui(app: &Application) {
                 _ => {
                     if let Some(ch) = key.to_unicode().filter(|ch| is_text && !ch.is_control()) {
                         edit_focused_value(&tab.page, &path, |value| value.push(ch));
+                        if is_datalist_input { show_datalist_popup(&tab, &path, None); }
                     } else {
                         return glib::Propagation::Proceed;
                     }
@@ -640,6 +672,7 @@ fn build_ui(app: &Application) {
                     } => {
                         eprintln!("[donnatella] inbox Loaded tab={} url={} bytes={} ctype={}", tab_id, url, html.len(), content_type);
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
+                            close_datalist(&tab.page);
                             {
                                 let mut p = tab.page.borrow_mut();
                                 if p.navigation_seq != seq {
@@ -997,6 +1030,7 @@ fn make_tab(
         frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         forms: FormState::default(),
+        datalist: None,
         navigation_seq: 0,
     }));
     webview.set_page(page.clone());
@@ -2036,6 +2070,78 @@ fn edit_focused_value(page: &Rc<RefCell<PageState>>, path: &[usize], edit: impl 
     }
 }
 
+fn close_datalist(page: &Rc<RefCell<PageState>>) -> bool {
+    let active = page.borrow_mut().datalist.take();
+    if let Some(active) = active {
+        active.popup.close();
+        true
+    } else {
+        false
+    }
+}
+
+fn show_datalist_popup(tab: &Tab, path: &[usize], initial: Option<usize>) {
+    close_datalist(&tab.page);
+    let found = with_document(&tab.page, |doc| {
+        let node = path_to_node(doc, path)?;
+        if !datalist::is_suggestible_input(doc, node) { return None; }
+        let value = tab.page.borrow().forms.current_value(doc, node);
+        let suggestions = datalist::suggestions(doc, node, &value);
+        (!suggestions.is_empty()).then_some((node, suggestions))
+    }).flatten();
+    let Some((node, suggestions)) = found else { return };
+    let Some((x, y, _, height)) = control_rect(&tab.page, node) else { return };
+    let seq = tab.page.borrow().navigation_seq;
+    let page = Rc::downgrade(&tab.page);
+    let page_for_close = Rc::downgrade(&tab.page);
+    let tab_for_key = tab.clone();
+    let input_path = path.to_vec();
+    let input_key_path = path.to_vec();
+    let values: Vec<_> = suggestions.iter().map(|suggestion| suggestion.value.clone()).collect();
+    let Some(popup) = form_widgets::show_datalist(
+        &tab.webview,
+        x,
+        y + height,
+        &suggestions,
+        move |index| {
+            let Some(page) = page.upgrade() else { return };
+            if page.borrow().navigation_seq != seq { return; }
+            let Some(value) = values.get(index).cloned() else { return };
+            let changed = with_document(&page, |doc| {
+                let Some(node) = path_to_node(doc, &input_path) else { return false };
+                page.borrow_mut().forms.set_value(doc, node, value)
+            }).unwrap_or(false);
+            close_datalist(&page);
+            if changed { rerender_page(&page); }
+        },
+        move |key| {
+            let page = &tab_for_key.page;
+            if key == gtk4::gdk::Key::Escape {
+                close_datalist(&page);
+            } else if key == gtk4::gdk::Key::BackSpace {
+                edit_focused_value(&page, &input_key_path, |value| { value.pop(); });
+                show_datalist_popup(&tab_for_key, &input_key_path, None);
+            } else if let Some(ch) = key.to_unicode().filter(|ch| !ch.is_control()) {
+                edit_focused_value(&page, &input_key_path, |value| value.push(ch));
+                show_datalist_popup(&tab_for_key, &input_key_path, None);
+            }
+        },
+        move || {
+            if let Some(page) = page_for_close.upgrade() {
+                let _ = page.borrow_mut().datalist.take();
+            }
+        },
+    ) else { return };
+    if let Some(index) = initial {
+        let selected = if index == usize::MAX { suggestions.len().saturating_sub(1) } else { index };
+        popup.select(Some(selected));
+    }
+    tab.page.borrow_mut().datalist = Some(datalist::ActivePopup {
+        input: path.to_vec(),
+        popup,
+    });
+}
+
 fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     let page = &tab.page;
     let (target, modal, link_rect) = with_document(page, |doc| {
@@ -2409,6 +2515,7 @@ fn handle_click(
     url_entry: &Entry,
     status: &Label,
 ) {
+    close_datalist(page);
     let frame_action = {
         let state = page.borrow().frames.clone();
         let state = state.lock().unwrap();

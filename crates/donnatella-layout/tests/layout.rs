@@ -148,6 +148,21 @@ fn display_none_removes_box() {
 }
 
 #[test]
+fn datalist_options_are_not_rendered_as_fallback_content() {
+    let doc = donnatella_html::parse(
+        "<body><input list='hints'><datalist id='hints'><option value='alpha'>alpha fallback</option><option>beta fallback</option></datalist><p>visible</p></body>",
+    );
+    let list = doc.get_element_by_id("hints").unwrap();
+    let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+    assert!(find(&tree.root, &|node| node.element == Some(list)).is_none());
+    assert!(find(&tree.root, &|node| {
+        node.text.contains("alpha fallback") || node.text.contains("beta fallback")
+    })
+    .is_none());
+    assert!(find(&tree.root, &|node| node.text == "visible").is_some());
+}
+
+#[test]
 fn headings_use_ua_font_sizes() {
     let tree = layout("<body><h1>big</h1><p>small</p></body>", "", 400.0);
     let h1 = find(&tree.root, &|b| {

@@ -1070,6 +1070,12 @@ matched 23. Both new matches cover border gaps.
   disabled controls including fieldset descendants, radio groups, and
   reset. File inputs use a GTK file chooser. Uploads carry the selected
   file's basename and contents.
+- `input[list]` can show prefix-matched datalist options in a GTK popup;
+  Up/Down moves the highlighted option, Enter accepts it, and Escape closes
+  the popup. `input.list` resolves the associated datalist and
+  `datalist.options` returns the current option snapshot. Filtering is a
+  case-insensitive prefix match; the options property is an array snapshot,
+  not a live `HTMLOptionsCollection`.
 - Successful controls are collected in document order, including externally
   associated controls and the activated submitter. HTTP(S) forms support
   GET and POST with URL-encoded, multipart, and plain-text POST bodies.

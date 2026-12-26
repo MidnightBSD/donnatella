@@ -51,6 +51,7 @@ pub struct PageState {
     pub tree: std::sync::Arc<std::sync::Mutex<Option<donnatella_layout::BoxTree>>>,
     pub(crate) frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) forms: crate::form_state::FormState,
+    pub(crate) datalist: Option<crate::datalist::ActivePopup>,
     /// Sequence of the most recently requested navigation.
     pub(crate) navigation_seq: u64,
     /// Child browsing contexts created by ordinary `<iframe>` elements.

@@ -80,7 +80,10 @@ struct ImagePrototype(JsObject);
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
-    let (is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter, is_video, is_output, is_form, is_label) = {
+    let (
+        is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter, is_video,
+        is_output, is_form, is_label, is_input, is_datalist,
+    ) = {
         let doc = host.doc.borrow();
         let is_dialog = doc.is_html_element(node, "dialog");
         (
@@ -95,6 +98,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "output"),
             doc.is_html_element(node, "form"),
             doc.is_html_element(node, "label"),
+            doc.is_html_element(node, "input"),
+            doc.is_html_element(node, "datalist"),
         )
     };
     let key = (Rc::as_ptr(host) as usize, node);
@@ -230,6 +235,12 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if metadata == Some(metadata::Interface::Object) {
             accessor("form", output::form, None)?;
+        }
+        if is_input {
+            accessor("list", el_get_datalist, None)?;
+        }
+        if is_datalist {
+            accessor("options", el_get_datalist_options, None)?;
         }
         if is_progress || is_meter {
             use crate::gauge;
@@ -925,6 +936,12 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
     if let Some(value) = crate::gauge::value(&doc, cap.node) {
         return Ok(value.into());
     }
+    if doc.is_html_element(cap.node, "option") {
+        let value = doc.get_attribute(cap.node, "value")
+            .map(str::to_owned)
+            .unwrap_or_else(|| doc.text_content(cap.node).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
+        return Ok(JsValue::from(JsString::from(value)));
+    }
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, "value").unwrap_or(""),
     )))
@@ -994,6 +1011,40 @@ fn el_get_src(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> 
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, "src").unwrap_or(""),
     )))
+}
+
+fn el_get_datalist(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let list = {
+        let doc = cap.host.doc.borrow();
+        doc.get_attribute(cap.node, "list")
+            .filter(|id| !id.is_empty())
+            .and_then(|id| doc.get_element_by_id(id))
+            .filter(|&node| doc.is_html_element(node, "datalist"))
+    };
+    match list {
+        Some(node) => node_to_js(&cap.host, node, ctx),
+        None => Ok(JsValue::null()),
+    }
+}
+
+/// The current `datalist.options` snapshot. A live HTMLCollection is not
+/// implemented yet, but entries are wrapped as stable option element objects.
+fn el_get_datalist_options(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let options = {
+        let doc = cap.host.doc.borrow();
+        if !doc.is_html_element(cap.node, "datalist") {
+            Vec::new()
+        } else {
+            doc.get_elements_by_tag_name("option")
+                .into_iter()
+                .filter(|&option| doc.is_in_subtree(option, cap.node))
+                .collect::<Vec<_>>()
+        }
+    };
+    let values = options.into_iter()
+        .map(|node| node_to_js(&cap.host, node, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(JsValue::from(JsArray::from_iter(values, ctx)))
 }
 
 fn el_get_poster(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {

@@ -158,6 +158,22 @@ fn template_table_fragment_clones_and_inserts_without_losing_parser_structure() 
 }
 
 #[test]
+fn input_list_and_datalist_options_expose_associated_elements() {
+    let mut e = engine_with(
+        "<html><body><input id='city' list='cities'><input id='orphan' list='wrong'><datalist id='cities'><option value='London'>London</option><option>Paris</option></datalist><div id='wrong'></div></body></html>",
+    );
+    let value = e.eval(
+        "const input = document.getElementById('city');\n\
+         const list = document.getElementById('cities');\n\
+         input.list === list && list.options.length === 2 &&\n\
+         list.options[0].value === 'London' && list.options[1].value === 'Paris' &&\n\
+         input.list === input.list && list.options[0] === list.options[0] &&\n\
+         document.getElementById('orphan').list === null",
+    ).unwrap();
+    assert!(value.to_boolean(), "input.list and datalist.options IDL accessors");
+}
+
+#[test]
 fn style_binding_writes_style_attribute() {
     let mut e = engine_with("<html><body><p id='p'></p></body></html>");
     e.eval("var p = document.getElementById('p'); p.style.setProperty('color', 'red');")

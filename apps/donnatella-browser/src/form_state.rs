@@ -235,6 +235,22 @@ impl FormState {
         self.map_image = None;
     }
 
+    pub(crate) fn current_value(&self, doc: &Document, node: NodeId) -> String {
+        self.values.get(&node_path(doc, node)).cloned().unwrap_or_else(|| initial_value(doc, node))
+    }
+
+    pub(crate) fn set_value(&mut self, doc: &Document, node: NodeId, value: String) -> bool {
+        if !text_like(doc, node) || is_disabled(doc, node) || doc.has_attribute(node, "readonly") {
+            return false;
+        }
+        let path = node_path(doc, node);
+        if self.current_value(doc, node) == value {
+            return false;
+        }
+        self.values.insert(path, value);
+        true
+    }
+
     pub fn edit(&mut self, doc: &Document, path: &[usize], edit: impl FnOnce(&mut String)) -> bool {
         let Some(node) = path_to_node(doc, path) else { return false };
         if !text_like(doc, node) || is_disabled(doc, node) || doc.has_attribute(node, "readonly") {
