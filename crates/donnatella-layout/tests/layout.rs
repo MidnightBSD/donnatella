@@ -2084,3 +2084,53 @@ fn bdo_direction_follows_author_css_and_css_override_applies_to_inline_spans() {
     assert_eq!(runs[0].props.bidi_overrides.last().unwrap().1, donnatella_layout::box_tree::Direction::Ltr);
     assert_eq!(runs[2].props.bidi_overrides.last().unwrap().1, donnatella_layout::box_tree::Direction::Rtl);
 }
+
+#[test]
+fn wbr_wraps_only_at_a_real_opportunity_and_has_no_glyph() {
+    let line_text = |markup, css| {
+        let tree = layout(markup, css, 240.0);
+        let mut lines = Vec::new();
+        find_all(&tree.root, &|b| b.kind == BoxKind::Line, &mut lines);
+        lines.iter().map(|line| {
+            line.children.iter().map(|run| run.text.as_str()).collect::<String>()
+        }).collect::<Vec<_>>()
+    };
+    let narrow = "p {width: 36px}";
+    assert_eq!(line_text("<p><wbr>ab<wbr><span>cd</span><wbr>ef<wbr></p>", narrow), ["abcd", "ef"]);
+    assert_eq!(line_text("<p>ab<span></span><b>cd</b>ef</p>", narrow), ["abcdef"]);
+    assert_eq!(line_text("<p>ab<wbr>cd<wbr>ef</p>", "p {width: 0}"), ["ab", "cd", "ef"]);
+    assert_eq!(line_text("<p>ab <wbr> cd</p>", ""), ["ab cd"]);
+    assert_eq!(line_text("<p>ab <wbr> cd</p>", narrow), ["ab", "cd"]);
+    assert_eq!(line_text("<p>abc<wbr>def</p>", "p {width: 36px;white-space:nowrap}"), ["abcdef"]);
+    assert_eq!(line_text("<pre>abc<wbr>def</pre>", "pre {width: 36px}"), ["abcdef"]);
+    assert_eq!(line_text("<pre>abc<wbr>def</pre>", "pre {width: 36px;white-space:pre-wrap}"), ["abc", "def"]);
+    assert_eq!(line_text("<p>abc<wbr>def</p>", "p {width: 36px} wbr {display:none}"), ["abcdef"]);
+    assert_eq!(line_text("<p>abc<wbr>def</p>", "p {width: 36px} wbr {display:block;float:left}"), ["abc", "def"]);
+}
+
+#[test]
+fn wbr_limits_min_content_width_in_html_and_xhtml() {
+    let html = "<html xmlns='http://www.w3.org/1999/xhtml'><body><p id='a'>ab<wbr/>cde</p><p id='b'>ab<span/>cde</p><p id='c'>ab<wbr/>cde</p><p id='d'>ab<wbr/>cde</p></body></html>";
+    let css = "body {display:grid;grid-template-columns:min-content min-content min-content max-content} p {margin:0} #c {white-space:nowrap}";
+    // HTML's span is not void, so give the HTML version an explicit end tag.
+    let html_document = donnatella_html::parse(&html.replace("<span/>", "<span></span>"));
+    let xhtml_document = donnatella_xml::parse(html).unwrap();
+    for document in [html_document, xhtml_document] {
+        let tree = build_and_layout(&document, css, 240.0, &MockMetrics);
+        let widths: Vec<_> = document.get_elements_by_tag_name("p").into_iter()
+            .map(|id| find(&tree.root, &|b| b.element == Some(id)).unwrap().width)
+            .collect();
+        assert_eq!(widths, [24.0, 40.0, 40.0, 40.0]);
+    }
+}
+
+#[test]
+fn auto_block_width_honors_content_box_min_and_max() {
+    let doc = donnatella_html::parse("<p>A</p><p>B</p><p>C</p>");
+    let css = "body,p {margin:0} p {max-width:60px;padding:0 5px} p:nth-child(2) {min-width:80px} p:nth-child(3) {box-sizing:border-box; width:auto}";
+    let tree = build_and_layout(&doc, css, 240.0, &MockMetrics);
+    let widths: Vec<_> = doc.get_elements_by_tag_name("p").into_iter()
+        .map(|id| find(&tree.root, &|node| node.element == Some(id)).unwrap().width)
+        .collect();
+    assert_eq!(widths, [70.0, 90.0, 60.0]);
+}

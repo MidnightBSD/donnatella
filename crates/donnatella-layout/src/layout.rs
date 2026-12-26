@@ -292,7 +292,20 @@ fn layout_block_with_child_height(
     let specified_width = props
         .width
         .filter(|width| b.fieldset.is_none() || *width != Length::Auto)
-        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
+        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width))
+        .or_else(|| {
+            if props.min_width.is_none() && props.max_width.is_none() {
+                return None;
+            }
+            let insets = if props.box_sizing == crate::box_tree::BoxSizing::ContentBox {
+                padding[1] + padding[3] + border[1] + border[3]
+            } else {
+                0.0
+            };
+            let automatic = (containing_width - margin[1] - margin[3] - insets).max(0.0);
+            let clamped = l.clamp_width(automatic, &props, containing_width);
+            (clamped != automatic).then_some(clamped)
+        });
     let (width, ml, _mr) = match specified_width {
         Some(w) => {
             let bw = if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
@@ -1790,11 +1803,6 @@ fn area_size(sizes: &[f64], offsets: &[f64], start: usize, span: usize, gap: f64
 
 /// Minimum content width: the widest unbreakable word (plus padding/border).
 fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
-    let pad_border = |p: &ResolvedProps| -> f64 {
-        let em = p.font.size_px;
-        let s = |x: &Length| x.to_px(em, l.root_font_size, None);
-        s(&p.padding[1]) + s(&p.padding[3]) + s(&p.border_width[1]) + s(&p.border_width[3])
-    };
     match b.kind {
         BoxKind::Marker => {
             let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
@@ -1805,22 +1813,20 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
             }
         }
         BoxKind::TextRun => {
-            let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
-            let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
-            let longest = b
-                .text
-                .split_whitespace()
-                .map(|w| l.metrics.text_width_override(w, &b.props.font, ls, ws, b.props.bidi_overrides.last().map(|scope| scope.1)))
-                .fold(0.0, f64::max);
-            longest + pad_border(&b.props)
+            measure_inline_width(std::slice::from_ref(b), l, true)
+                + inline_padding_and_border(&b.props, l)
         }
         BoxKind::Replaced => {
             let (w, _) = replaced_size(b, l);
-            w + pad_border(&b.props)
+            w + inline_padding_and_border(&b.props, l)
         }
         _ => {
-            let inner = b.children.iter().map(|c| min_content_width(c, l)).fold(0.0, f64::max);
-            inner + pad_border(&b.props)
+            let inner = if has_only_inline_children(b) {
+                measure_inline_width(&b.children, l, true)
+            } else {
+                b.children.iter().map(|c| min_content_width(c, l)).fold(0.0, f64::max)
+            };
+            inner + inline_padding_and_border(&b.props, l)
         }
     }
 }
@@ -3175,6 +3181,7 @@ fn inline_padding_and_border(props: &ResolvedProps, l: &Layout) -> f64 {
 
 #[derive(Default)]
 struct PreferredInlineWidth {
+    minimum: bool,
     line: f64,
     widest_line: f64,
     pending_space: Option<f64>,
@@ -3195,30 +3202,54 @@ impl PreferredInlineWidth {
     fn measure(&mut self, b: &BoxNode, l: &Layout) {
         match b.kind {
             BoxKind::TextRun if b.forced_break => self.end_line(),
+            BoxKind::TextRun if b.soft_break => {
+                if self.minimum && b.props.white_space.wraps() {
+                    self.end_line();
+                }
+            }
             BoxKind::TextRun => {
                 let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
                 let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
-                let width = |text| l.metrics.text_width_override(text, &b.props.font, ls, ws, b.props.bidi_overrides.last().map(|scope| scope.1));
-                if b.props.white_space_pre {
-                    for segment in b.text.split_inclusive('\n') {
-                        let text = segment.strip_suffix('\n').unwrap_or(segment);
-                        if !text.is_empty() {
+                let width = |text: &str| l.metrics.text_width_override(text, &b.props.font, ls, ws, b.props.bidi_overrides.last().map(|scope| scope.1));
+                let wrap = self.minimum && b.props.white_space.wraps();
+                let preserves_newlines = b.props.white_space.preserves_newlines();
+                for segment in b.text.split_inclusive(|ch| preserves_newlines && ch == '\n') {
+                    let text = segment.strip_suffix('\n').filter(|_| preserves_newlines).unwrap_or(segment);
+                    if b.props.white_space_pre {
+                        if wrap {
+                            for word in text.split_inclusive([' ', '\t']) {
+                                let break_after = word.ends_with([' ', '\t']);
+                                let visible = if b.props.white_space == crate::box_tree::WhiteSpace::PreWrap {
+                                    word.trim_end_matches([' ', '\t'])
+                                } else {
+                                    word
+                                };
+                                self.push(width(visible));
+                                if break_after {
+                                    self.end_line();
+                                }
+                            }
+                        } else if !text.is_empty() {
                             self.push(width(text));
                         }
-                        if text.len() != segment.len() {
-                            self.end_line();
+                    } else {
+                        let text = collapse_ws(text);
+                        let mut words = text.split(' ').peekable();
+                        while let Some(word) = words.next() {
+                            if !word.is_empty() {
+                                self.push(width(word));
+                            }
+                            if words.peek().is_some() {
+                                if wrap {
+                                    self.end_line();
+                                } else {
+                                    self.pending_space.get_or_insert_with(|| width(" "));
+                                }
+                            }
                         }
                     }
-                } else {
-                    let text = collapse_ws(&b.text);
-                    let mut words = text.split(' ').peekable();
-                    while let Some(word) = words.next() {
-                        if !word.is_empty() {
-                            self.push(width(word));
-                        }
-                        if words.peek().is_some() {
-                            self.pending_space.get_or_insert_with(|| width(" "));
-                        }
+                    if text.len() != segment.len() {
+                        self.end_line();
                     }
                 }
             }
@@ -3229,13 +3260,18 @@ impl PreferredInlineWidth {
                     self.measure(child, l);
                 }
             }
+            _ if self.minimum => {
+                self.end_line();
+                self.push(min_content_width(b, l));
+                self.end_line();
+            }
             _ => self.push(max_content_width(b, l)),
         }
     }
 }
 
-fn preferred_inline_width(boxes: &[BoxNode], l: &Layout) -> f64 {
-    let mut measure = PreferredInlineWidth::default();
+fn measure_inline_width(boxes: &[BoxNode], l: &Layout, minimum: bool) -> f64 {
+    let mut measure = PreferredInlineWidth { minimum, ..Default::default() };
     for b in boxes {
         measure.measure(b, l);
     }
@@ -3263,7 +3299,7 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
             let (width, _) = b.natural_size.unwrap();
             return width + marker_image_gap(l, &b.props);
         }
-        BoxKind::TextRun => preferred_inline_width(std::slice::from_ref(b), l),
+        BoxKind::TextRun => measure_inline_width(std::slice::from_ref(b), l, false),
         BoxKind::Marker => {
             let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
             let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
@@ -3271,20 +3307,23 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
         }
         BoxKind::Replaced => replaced_size(b, l).0,
         _ => {
-            let inline = b.children.iter().all(|child| {
-                matches!(
-                    child.kind,
-                    BoxKind::Inline | BoxKind::TextRun | BoxKind::Marker | BoxKind::Replaced | BoxKind::InlineBlock
-                ) && child.props.float == FloatSide::None
-            });
-            if inline {
-                preferred_inline_width(&b.children, l)
+            if has_only_inline_children(b) {
+                measure_inline_width(&b.children, l, false)
             } else {
                 block_max_content_width(b, l)
             }
         }
     };
     inner + inline_padding_and_border(&b.props, l)
+}
+
+fn has_only_inline_children(b: &BoxNode) -> bool {
+    b.children.iter().all(|child| {
+        matches!(
+            child.kind,
+            BoxKind::Inline | BoxKind::TextRun | BoxKind::Marker | BoxKind::Replaced | BoxKind::InlineBlock
+        ) && child.props.float == FloatSide::None
+    })
 }
 
 /// Widest line of block-level children. Adjacent floats share a line, as do
@@ -3556,6 +3595,7 @@ struct InlineItem {
     color: donnatella_css::Color,
     line_height: f64,
     force_break: bool, // <br>
+    soft_break: bool,  // <wbr>
     inside_marker: bool,
     preserve_whitespace: bool,
     letter_spacing: f64,
@@ -3581,6 +3621,7 @@ impl InlineItem {
             color: self.color,
             line_height: self.line_height,
             force_break: false,
+            soft_break: false,
             inside_marker: self.inside_marker,
             preserve_whitespace: self.preserve_whitespace,
             letter_spacing: self.letter_spacing,
@@ -3658,6 +3699,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         color: b.props.color,
                         line_height: l.line_height_px(&b.props).max(h),
                         force_break: false,
+                        soft_break: false,
                         inside_marker,
                         preserve_whitespace: true,
                         letter_spacing: 0.0,
@@ -3683,6 +3725,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props),
                     force_break: b.forced_break,
+                    soft_break: b.soft_break,
                     inside_marker,
                     preserve_whitespace: b.props.white_space_pre,
                     letter_spacing: spacing.0,
@@ -3693,7 +3736,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     visibility: b.props.visibility,
                     bidi_overrides: b.props.bidi_overrides.clone(),
                 };
-                if item.force_break {
+                if item.force_break || item.soft_break && b.props.white_space.wraps() {
                     out.push(item);
                 } else if b.props.white_space.preserves_newlines() && !inside_marker {
                     for segment in b.text.split_inclusive('\n') {
@@ -3730,6 +3773,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props).max(h),
                     force_break: false,
+                    soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
                     letter_spacing: 0.0,
@@ -3777,6 +3821,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     color,
                     line_height: lh,
                     force_break: false,
+                    soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
                     letter_spacing: 0.0,
@@ -3829,6 +3874,8 @@ fn reorder_overrides(items: &mut [(InlineItem, f64)], depth: usize, parent: crat
 struct LineBuilder<'f> {
     lines: Vec<BoxNode>,
     cur: Vec<(InlineItem, f64)>,
+    /// Styled pieces between wrap opportunities form one unbreakable word.
+    word: Vec<(InlineItem, f64)>,
     cur_width: f64,
     cur_height: f64,
     line_y: f64,
@@ -3868,6 +3915,7 @@ impl<'f> LineBuilder<'f> {
         LineBuilder {
             lines: Vec::new(),
             cur: Vec::new(),
+            word: Vec::new(),
             cur_width: 0.0,
             cur_height: 0.0,
             line_y: y,
@@ -4121,34 +4169,35 @@ impl<'f> LineBuilder<'f> {
         }
     }
 
-    fn push_word(&mut self, item: &InlineItem, word: &str, pending: &mut Option<InlineItem>, l: &Layout, cb: Cb) {
-        let piece = item.text_piece(word.to_owned());
-        let width = piece.width(l);
-        if !self.can_wrap {
-            // nowrap / pre: overflow rather than break
-            if let Some(g) = pending.take().filter(|_| self.cur_width > 0.0) {
-                self.push(g, l);
-            }
-            self.push(piece, l);
+    fn flush_word(&mut self, pending: &mut Option<InlineItem>, l: &Layout, cb: Cb) {
+        if self.word.is_empty() {
             return;
         }
-        // gap handling (same as prepare_item), but with break-all/break-spaces
-        // a word that doesn't fit is broken mid-word instead of flushing
-        let gap = pending.take().filter(|_| self.cur_width > 0.0);
-        let gap_width = gap.as_ref().map_or(0.0, |g| g.width(l));
-        let may_break_word =
-            self.break_all || self.white_space == crate::box_tree::WhiteSpace::BreakSpaces;
-        let fits = self.fits(width + gap_width);
-        if !fits && !may_break_word {
-            self.flush(l, cb, None);
-        } else if let Some(g) = gap {
-            self.push(g, l);
+        let width = self.word.iter().map(|(_, width)| width).sum();
+        self.prepare_item(width, pending, l, cb);
+        for (piece, width) in self.word.drain(..) {
+            self.cur_height = self.cur_height.max(piece.line_height);
+            self.cur.push((piece, width));
+            self.cur_width += width;
+        }
+    }
+
+    fn push_word(&mut self, item: &InlineItem, word: &str, pending: &mut Option<InlineItem>, l: &Layout, cb: Cb) {
+        let piece = item.text_piece(word.to_owned());
+        let may_break_word = self.can_wrap
+            && (self.break_all || self.white_space == crate::box_tree::WhiteSpace::BreakSpaces);
+        let width = piece.width(l);
+        if !may_break_word {
+            self.word.push((piece, width));
+            return;
+        }
+        if let Some(gap) = pending.take().filter(|_| self.cur_width > 0.0) {
+            self.push(gap, l);
         }
         let first = self.lines.is_empty();
         let indent = if first { self.first_indent } else { 0.0 };
         let avail = (self.width - indent - self.cur_width).max(0.0);
-        let hard = may_break_word && width > avail;
-        if !hard {
+        if width <= avail {
             // push whole; a word alone on a line overflows rather than breaks
             self.push(piece, l);
             return;
@@ -4234,13 +4283,19 @@ fn layout_inline_run_f(
     let mut pending_space = None;
     for item in items {
         if item.force_break {
+            lb.flush_word(&mut pending_space, l, cb);
             pending_space = None;
             lb.flush(l, cb, Some(item.line_height));
+        } else if item.soft_break {
+            if can_wrap {
+                lb.flush_word(&mut pending_space, l, cb);
+            }
         } else if let Some(text) = item.text.as_deref().filter(|_| !item.inside_marker) {
             if item.preserve_whitespace {
                 // pre / pre-wrap / break-spaces: keep every space; wrap at
                 // spaces (pre-wrap, break-spaces) — pre/nowrap never wrap
                 if !can_wrap {
+                    lb.flush_word(&mut pending_space, l, cb);
                     // push the whole segment: pango then aligns tabs to tab
                     // stops relative to the run origin (the line start)
                     lb.push(item.text_piece(text.to_owned()), l);
@@ -4252,6 +4307,7 @@ fn layout_inline_run_f(
                             lb.push_word(&item, &word, &mut pending_space, l, cb);
                             word.clear();
                         }
+                        lb.flush_word(&mut pending_space, l, cb);
                         // a preserved space is a real item; it hangs at a
                         // line edge (pre-wrap) or counts toward wrapping
                         // (break-spaces) — either way it is never dropped.
@@ -4288,16 +4344,21 @@ fn layout_inline_run_f(
                     if !word.is_empty() {
                         lb.push_word(&item, word, &mut pending_space, l, cb);
                     }
-                    if words.peek().is_some() && pending_space.is_none() {
-                        pending_space = Some(item.text_piece(" ".to_owned()));
+                    if words.peek().is_some() {
+                        lb.flush_word(&mut pending_space, l, cb);
+                        if pending_space.is_none() {
+                            pending_space = Some(item.text_piece(" ".to_owned()));
+                        }
                     }
                 }
             }
         } else {
+            lb.flush_word(&mut pending_space, l, cb);
             lb.prepare_item(item.width(l), &mut pending_space, l, cb);
             lb.push(item, l);
         }
     }
+    lb.flush_word(&mut pending_space, l, cb);
     lb.flush_last(l, cb, None);
     let total = lb.total_height(y);
     (lb.lines, total)

@@ -1457,3 +1457,19 @@ remaining mixed-direction cases need broader bidi work. The implementation does
 not yet run the full Unicode bidi algorithm over whole paragraphs, preserve
 all explicit control sequences across styled runs, or implement complete bidi
 isolation and line-breaking behavior.
+
+## HTML optional line breaks
+
+HTML5 and XHTML `wbr` provide an optional wrap point without adding a glyph,
+space, hyphen, or line height. Text split across styled inline runs stays
+together between wrap opportunities. Inherited `white-space: nowrap` and
+`pre` suppress the break. Min-content measurement accounts for the optional
+break, and max-content measures through it. Auto-width blocks now honor their
+min/max-width constraints, including the width limit in the WPT fixture.
+
+At WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, both
+`wbr-element.html` and `br-and-wbr-with-non-inline-display.html` matched
+their references with zero differing pixels in the reftest runner (5% fuzz).
+The baseline matched neither. Unicode line-breaking and phrase segmentation
+remain separate gaps.
+[HTML phrasing content rendering](https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3).

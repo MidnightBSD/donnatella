@@ -1047,6 +1047,8 @@ pub struct BoxNode {
     pub text: String,
     /// This text-run placeholder represents an HTML line break.
     pub(crate) forced_break: bool,
+    /// A zero-width wrapping opportunity from HTML's wbr element.
+    pub(crate) soft_break: bool,
     /// An outside marker sits beside the item and takes no space in its flow.
     pub outside_marker: Option<Box<BoxNode>>,
     /// intrinsic (natural) size of replaced content, e.g. an <img>'s pixels
@@ -1119,6 +1121,7 @@ impl BoxNode {
             props,
             text: String::new(),
             forced_break: false,
+            soft_break: false,
             outside_marker: None,
             natural_size: None,
             attr_size: None,
@@ -2537,6 +2540,15 @@ fn build_children_with(
                 if is_gauge && props.display == Display::Inline {
                     props.display = Display::InlineBlock;
                 }
+                if props.display != Display::None && (name == "br" || doc.is_html_element(child, "wbr")) {
+                    props.display = Display::Inline;
+                    props.float = FloatSide::None;
+                    let mut b = BoxNode::new(BoxKind::TextRun, Some(child), props);
+                    b.forced_break = name == "br";
+                    b.soft_break = !b.forced_break;
+                    out.push(b);
+                    continue;
+                }
                 if matches!(props.display, Display::None | Display::TableColumn | Display::TableColumnGroup) {
                     // Columns are metadata on the surrounding table box.
                     continue;
@@ -2551,12 +2563,6 @@ fn build_children_with(
                     out.extend(generated_box(child, PseudoElement::Before, &props, pseudo, counters));
                     out.extend(build_children_with(doc, child, styles, pseudo, &props, images, counters, counter_styles));
                     out.extend(generated_box(child, PseudoElement::After, &props, pseudo, counters));
-                    continue;
-                }
-                if name == "br" {
-                    let mut b = BoxNode::new(BoxKind::TextRun, Some(child), props);
-                    b.forced_break = true;
-                    out.push(b);
                     continue;
                 }
                 let canvas = doc.is_html_element(child, "canvas");
@@ -3303,7 +3309,7 @@ pub(crate) fn is_collapsible_space(character: char) -> bool {
 
 fn only_collapsible_whitespace(run: &[BoxNode]) -> bool {
     run.iter().all(|b| {
-        b.kind == BoxKind::TextRun && !b.forced_break && !b.props.white_space_pre
+        b.kind == BoxKind::TextRun && !b.forced_break && !b.soft_break && !b.props.white_space_pre
             && b.text.chars().all(is_collapsible_space)
     })
 }
