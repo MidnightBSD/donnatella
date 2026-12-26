@@ -1,7 +1,7 @@
 //! Box tree: built from the DOM + computed styles, then positioned by
 //! [`crate::layout`].
 
-use donnatella_css::{Color, ComputedStyle, FontSpec, Length, PseudoElement};
+use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Tokenizer};
 use donnatella_dom::{Document, NodeId, NodeKind};
 use std::collections::BTreeMap;
 
@@ -24,6 +24,10 @@ pub enum Display {
     Flex,
     /// `display: inline-flex` (phase 8; currently block-level like `flex`)
     InlineFlex,
+    /// `display: grid` (phase 9)
+    Grid,
+    /// `display: inline-grid` (phase 9; currently block-level like `grid`)
+    InlineGrid,
 }
 
 /// CSS `flex-direction` (phase 8).
@@ -88,6 +92,247 @@ pub enum AlignSelf {
     Auto,
     Items(AlignItems),
 }
+
+// ---- CSS Grid (phase 9) ----------------------------------------------------
+
+/// One track of a grid template (`grid-template-columns/rows`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridTrack {
+    Length(Length),
+    /// `<n>fr`
+    Fr(f64),
+    Auto,
+    MinContent,
+    MaxContent,
+    MinMax(Box<GridTrack>, Box<GridTrack>),
+    /// `repeat(<n>, <tracks>)` with a numeric count
+    Repeat(u32, Vec<GridTrack>),
+    /// `repeat(auto-fill|auto-fit, <tracks>)` — count resolved at layout time
+    RepeatAuto(bool, Vec<GridTrack>), // bool = is_fit
+}
+
+/// A grid line reference (`grid-column-start` etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridLine {
+    Auto,
+    /// 1-based line number; negative counts back from the end of the explicit grid
+    Line(i64),
+    /// `span N`
+    Span(i64),
+}
+
+/// CSS `grid-auto-flow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridAutoFlow {
+    Row,
+    Column,
+    RowDense,
+    ColumnDense,
+}
+
+/// CSS `justify-items`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JustifyItems {
+    Start,
+    End,
+    Center,
+    Stretch,
+}
+
+/// Parse one track size from a token run (`12px`, `50%`, `1fr`, `auto`, …).
+fn parse_single_track(toks: &[donnatella_css::Token]) -> GridTrack {
+    use donnatella_css::Token;
+    match toks {
+        [Token::Ident(w)] => match w.to_ascii_lowercase().as_str() {
+            "auto" => GridTrack::Auto,
+            "min-content" => GridTrack::MinContent,
+            "max-content" => GridTrack::MaxContent,
+            _ => GridTrack::Auto,
+        },
+        [Token::Dimension(v, u)] if u.eq_ignore_ascii_case("fr") => GridTrack::Fr(*v),
+        other => parse_length_raw(other).map(GridTrack::Length).unwrap_or(GridTrack::Auto),
+    }
+}
+
+/// Collect the argument tokens of a `fn(...)` starting at `toks[i]`
+/// (Token::Function); returns (args, index just past the closing paren).
+fn collect_fn_args(toks: &[donnatella_css::Token], i: usize) -> (Vec<donnatella_css::Token>, usize) {
+    use donnatella_css::Token;
+    let mut depth = 0usize;
+    let mut j = i + 1;
+    let mut args = Vec::new();
+    while j < toks.len() {
+        match &toks[j] {
+            Token::Function(_) => {
+                depth += 1;
+                args.push(toks[j].clone());
+            }
+            Token::Delim(')') => {
+                if depth == 0 {
+                    return (args, j + 1);
+                }
+                depth -= 1;
+                args.push(toks[j].clone());
+            }
+            t => args.push(t.clone()),
+        }
+        j += 1;
+    }
+    (args, j)
+}
+
+/// Split a token run on top-level commas.
+fn split_commas(toks: &[donnatella_css::Token]) -> Vec<Vec<donnatella_css::Token>> {
+    use donnatella_css::Token;
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut depth = 0usize;
+    for t in toks {
+        match t {
+            Token::Function(_) => {
+                depth += 1;
+                cur.push(t.clone());
+            }
+            Token::Delim(')') => {
+                depth = depth.saturating_sub(1);
+                cur.push(t.clone());
+            }
+            Token::Delim(',') if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(t.clone()),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Parse a `grid-template-columns/rows` track list: lengths, %, fr, auto,
+/// min-content/max-content, `minmax()`, `repeat()`, and `[line-names]`
+/// (names are skipped).
+pub fn parse_track_list(value: &str) -> Vec<GridTrack> {
+    use donnatella_css::Token;
+    let toks: Vec<Token> = Tokenizer::tokenize(value)
+        .into_iter()
+        .filter(|t| !matches!(t, Token::WhiteSpace | Token::Eof))
+        .collect();
+    parse_tracks(&toks)
+}
+
+fn parse_tracks(toks: &[donnatella_css::Token]) -> Vec<GridTrack> {
+    use donnatella_css::Token;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i] {
+            Token::Function(name) if name.eq_ignore_ascii_case("repeat") => {
+                let (args, next) = collect_fn_args(toks, i);
+                let parts = split_commas(&args);
+                if parts.len() >= 2 {
+                    let count_toks: Vec<Token> = parts[0].clone();
+                    let inner = parse_tracks(&parts[1..].concat());
+                    match count_toks.as_slice() {
+                        [Token::Number(n)] if *n >= 1.0 => {
+                            out.push(GridTrack::Repeat(*n as u32, inner));
+                        }
+                        [Token::Ident(w)] if w.eq_ignore_ascii_case("auto-fill") => {
+                            out.push(GridTrack::RepeatAuto(false, inner));
+                        }
+                        [Token::Ident(w)] if w.eq_ignore_ascii_case("auto-fit") => {
+                            out.push(GridTrack::RepeatAuto(true, inner));
+                        }
+                        _ => {}
+                    }
+                }
+                i = next;
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("minmax") => {
+                let (args, next) = collect_fn_args(toks, i);
+                let parts = split_commas(&args);
+                if parts.len() == 2 {
+                    out.push(GridTrack::MinMax(
+                        Box::new(parse_single_track(&parts[0])),
+                        Box::new(parse_single_track(&parts[1])),
+                    ));
+                }
+                i = next;
+            }
+            Token::Delim('[') => {
+                // line names: skip to matching ]
+                let mut depth = 1;
+                i += 1;
+                while i < toks.len() && depth > 0 {
+                    match &toks[i] {
+                        Token::Delim('[') => depth += 1,
+                        Token::Delim(']') => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            t => {
+                out.push(parse_single_track(std::slice::from_ref(t)));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Parse one side of a `grid-column`/`grid-row` value into a [`GridLine`].
+fn parse_grid_line(s: &str) -> GridLine {
+    use donnatella_css::Token;
+    let toks: Vec<Token> = Tokenizer::tokenize(s)
+        .into_iter()
+        .filter(|t| !matches!(t, Token::WhiteSpace | Token::Eof))
+        .collect();
+    parse_grid_line_tokens(&toks)
+}
+
+/// Parse a `grid-column`/`grid-row` shorthand ("a / b") into (start, end).
+fn parse_grid_axis(s: &str) -> (GridLine, GridLine) {
+    use donnatella_css::Token;
+    let toks: Vec<Token> = Tokenizer::tokenize(s)
+        .into_iter()
+        .filter(|t| !matches!(t, Token::WhiteSpace | Token::Eof))
+        .collect();
+    let mut start = Vec::new();
+    let mut end = Vec::new();
+    let mut cur = &mut start;
+    for t in &toks {
+        if matches!(t, Token::Delim('/')) {
+            cur = &mut end;
+        } else {
+            cur.push(t.clone());
+        }
+    }
+    let s_line = if start.is_empty() {
+        GridLine::Auto
+    } else {
+        parse_grid_line_tokens(&start)
+    };
+    let e_line = if end.is_empty() {
+        GridLine::Auto
+    } else {
+        parse_grid_line_tokens(&end)
+    };
+    (s_line, e_line)
+}
+
+fn parse_grid_line_tokens(toks: &[donnatella_css::Token]) -> GridLine {
+    use donnatella_css::Token;
+    match toks {
+        [Token::Ident(w), Token::Number(n)] if w.eq_ignore_ascii_case("span") => GridLine::Span(*n as i64),
+        [Token::Ident(w)] if w.eq_ignore_ascii_case("auto") => GridLine::Auto,
+        [Token::Ident(w)] if w.eq_ignore_ascii_case("span") => GridLine::Span(1),
+        [Token::Number(n)] => GridLine::Line(*n as i64),
+        [Token::Ident(_w), Token::Number(n)] => GridLine::Line(*n as i64), // named line + number
+        _ => GridLine::Auto,
+    }
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAlign {
@@ -377,6 +622,21 @@ pub struct ResolvedProps {
     pub flex_basis: FlexBasis,
     pub align_self: AlignSelf,
     pub order: i64,
+    // ---- grid (phase 9); container properties ----
+    pub grid_template_columns: Vec<GridTrack>,
+    pub grid_template_rows: Vec<GridTrack>,
+    /// `grid-auto-columns`/`grid-auto-rows` (implicit track sizes; cycled)
+    pub grid_auto_columns: Vec<GridTrack>,
+    pub grid_auto_rows: Vec<GridTrack>,
+    pub grid_auto_flow: GridAutoFlow,
+    /// `gap` split: [row-gap, column-gap]
+    pub gap: [Length; 2],
+    pub justify_items: JustifyItems,
+    // ---- grid item placement ----
+    pub grid_column_start: GridLine,
+    pub grid_column_end: GridLine,
+    pub grid_row_start: GridLine,
+    pub grid_row_end: GridLine,
 }
 
 impl Default for ResolvedProps {
@@ -433,6 +693,17 @@ impl Default for ResolvedProps {
             flex_basis: FlexBasis::Auto,
             align_self: AlignSelf::Auto,
             order: 0,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
+            grid_auto_columns: vec![GridTrack::Auto],
+            grid_auto_rows: vec![GridTrack::Auto],
+            grid_auto_flow: GridAutoFlow::Row,
+            gap: [Length::Px(0.0); 2],
+            justify_items: JustifyItems::Stretch,
+            grid_column_start: GridLine::Auto,
+            grid_column_end: GridLine::Auto,
+            grid_row_start: GridLine::Auto,
+            grid_row_end: GridLine::Auto,
         }
     }
 }
@@ -542,7 +813,9 @@ const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base
 fn display_of(style: &ComputedStyle) -> Display {
     match style.get("display").unwrap_or("inline") {
         "none" | "table-column" | "table-column-group" => Display::None,
-        "block" | "grid" => Display::Block,
+        "block" => Display::Block,
+        "grid" => Display::Grid,
+        "inline-grid" => Display::InlineGrid,
         "flex" => Display::Flex,
         "inline-flex" => Display::InlineFlex,
         "list-item" => Display::ListItem,
@@ -1027,6 +1300,100 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.order = get("order")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .unwrap_or(0);
+    // ---- grid (phase 9) ----
+    p.grid_template_columns = get("grid-template-columns")
+        .map(parse_track_list)
+        .unwrap_or_default();
+    p.grid_template_rows = get("grid-template-rows")
+        .map(parse_track_list)
+        .unwrap_or_default();
+    p.grid_auto_columns = get("grid-auto-columns")
+        .map(parse_track_list)
+        .unwrap_or_else(|| vec![GridTrack::Auto]);
+    p.grid_auto_rows = get("grid-auto-rows")
+        .map(parse_track_list)
+        .unwrap_or_else(|| vec![GridTrack::Auto]);
+    p.grid_auto_flow = match get("grid-auto-flow").unwrap_or("row") {
+        f => {
+            let col = f.contains("column");
+            let dense = f.contains("dense");
+            match (col, dense) {
+                (false, false) => GridAutoFlow::Row,
+                (true, false) => GridAutoFlow::Column,
+                (false, true) => GridAutoFlow::RowDense,
+                (true, true) => GridAutoFlow::ColumnDense,
+            }
+        }
+    };
+    p.gap = [Length::Px(0.0); 2];
+    if let Some(v) = get("gap") {
+        let parts = donnatella_css::split_shorthand(&Tokenizer::tokenize(v));
+        let parsed: Vec<Length> = parts.iter().filter_map(|q| parse_length_raw(q)).collect();
+        if !parsed.is_empty() {
+            p.gap = [parsed[0], parsed.get(1).copied().unwrap_or(parsed[0])];
+        }
+    }
+    if let Some(v) = get("row-gap") {
+        if let Some(l) = parse_length_raw(&Tokenizer::tokenize(v)) {
+            p.gap[0] = l;
+        }
+    }
+    if let Some(v) = get("column-gap") {
+        if let Some(l) = parse_length_raw(&Tokenizer::tokenize(v)) {
+            p.gap[1] = l;
+        }
+    }
+    p.justify_items = match get("justify-items").unwrap_or("stretch") {
+        "start" | "left" => JustifyItems::Start,
+        "end" | "right" => JustifyItems::End,
+        "center" => JustifyItems::Center,
+        _ => JustifyItems::Stretch,
+    };
+    // item placement: shorthands first, then longhands override
+    let (cs, ce) = get("grid-column").map(parse_grid_axis).unwrap_or((GridLine::Auto, GridLine::Auto));
+    p.grid_column_start = cs;
+    p.grid_column_end = ce;
+    let (rs, re) = get("grid-row").map(parse_grid_axis).unwrap_or((GridLine::Auto, GridLine::Auto));
+    p.grid_row_start = rs;
+    p.grid_row_end = re;
+    // grid-area: <row-start> / <col-start> / <row-end> / <col-end>
+    if let Some(v) = get("grid-area") {
+        use donnatella_css::Token;
+        let toks: Vec<Token> = Tokenizer::tokenize(v)
+            .into_iter()
+            .filter(|t| !matches!(t, Token::WhiteSpace | Token::Eof))
+            .collect();
+        let mut parts: Vec<Vec<Token>> = vec![Vec::new()];
+        for t in &toks {
+            if matches!(t, Token::Delim('/')) {
+                parts.push(Vec::new());
+            } else {
+                parts.last_mut().unwrap().push(t.clone());
+            }
+        }
+        let line = |p: &[Token]| if p.is_empty() { GridLine::Auto } else { parse_grid_line_tokens(p) };
+        if parts.len() >= 4 {
+            p.grid_row_start = line(&parts[0]);
+            p.grid_column_start = line(&parts[1]);
+            p.grid_row_end = line(&parts[2]);
+            p.grid_column_end = line(&parts[3]);
+        } else if parts.len() == 1 && !parts[0].is_empty() {
+            // single value: row-start / col-start span / ... simplified to line
+            p.grid_row_start = line(&parts[0]);
+        }
+    }
+    if let Some(v) = get("grid-column-start") {
+        p.grid_column_start = parse_grid_line(v);
+    }
+    if let Some(v) = get("grid-column-end") {
+        p.grid_column_end = parse_grid_line(v);
+    }
+    if let Some(v) = get("grid-row-start") {
+        p.grid_row_start = parse_grid_line(v);
+    }
+    if let Some(v) = get("grid-row-end") {
+        p.grid_row_end = parse_grid_line(v);
+    }
     p
 }
 
@@ -1151,7 +1518,7 @@ fn pseudo_box(pcs: &ComputedStyle, parent: &ResolvedProps) -> Option<BoxNode> {
         return None;
     }
     let kind = match props.display {
-        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex => BoxKind::Block,
+        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => BoxKind::Block,
         Display::InlineBlock => BoxKind::InlineBlock,
         Display::Table => BoxKind::Table,
         Display::TableRow => BoxKind::TableRow,
@@ -1239,7 +1606,7 @@ fn build_children_with(
                     BoxKind::Replaced
                 } else {
                     match props.display {
-                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex => BoxKind::Block,
+                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => BoxKind::Block,
                         Display::InlineBlock => BoxKind::InlineBlock, // shrink-to-fit box in inline flow
                         Display::Table => BoxKind::Table,
                         Display::TableRow => BoxKind::TableRow,

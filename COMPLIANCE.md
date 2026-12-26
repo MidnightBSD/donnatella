@@ -302,7 +302,8 @@ Results (this build, viewport width 800):
 | css/css-multicol | 55/148 | 37% |
 | css/css-writing-modes | 71/214 | 33% |
 | css/css-flexbox | 147/629 | 23% |
-| **total** | **2776/6445** | **43%** |
+| css/css-grid | 297/1483 | 20% |
+| **total** | **3073/7928** | **39%** |
 
 Dominant failure causes (see `last-run/failures-*.txt`): missing margin
 collapsing (block-in-inline / normal-flow / float tests), float placement
@@ -451,3 +452,38 @@ blue image markers. These cases count as pixel matches in the table.
   renders headless (1498x9268 PNG) and live on :0 (1024x10884). Known gap:
   CSS grid (`display: grid`, Tailwind `grid-cols-*`) is not supported, so
   the lg+ two-column layout falls back to single column.
+
+## Update: phase 9 — CSS grid + horizontal scrolling
+
+- **CSS grid** (`display: grid` / `inline-grid`): `layout_grid_f` in
+  `crates/donnatella-layout/src/layout.rs` with track parsing
+  (`parse_track_list` / `GridTrack` / `GridLine` / `GridAutoFlow` /
+  `JustifyItems` in `box_tree.rs`). Supports `grid-template-columns/rows`
+  (px/%/auto/minmax/min-content/max-content/repeat incl. auto-fill/auto-fit),
+  `grid-auto-columns/rows`, `grid-auto-flow` (row/column/dense), `gap` /
+  `row-gap` / `column-gap`, `justify-items`, and item placement
+  (`grid-column`/`grid-row` start/end, spans, negative lines, spec-ordered
+  auto-placement with the sparse cursor). Anonymous grid items wrap bare
+  text runs. 8 unit tests in `crates/donnatella-layout/tests/layout.rs`.
+  WPT `css/css-grid`: 297/1483 reftest pairs pass (20%) — remaining
+  failures are mostly subgrid, baseline alignment, intrinsic track sizing
+  and dense-packing edge cases (checked: sampled failures do not use
+  `/resources/` support files, they are genuine rendering gaps).
+- **Horizontal scrolling** (content wider than the viewport): the
+  `WebView` widget reports the natural content width from `measure` and
+  `set_size_request`, so the enclosing `GtkScrolledWindow` shows a
+  horizontal scrollbar; the render worker paints at
+  `max(viewport_width, content_width).min(16384)` and the resize handler
+  re-renders at the *visible* viewport width (read from the scrolled
+  window, not the webview's overflowed allocation) so overflow does not
+  feed back into layout width. Scrolling itself is done by GTK's
+  `GtkViewport` translation; additionally the window capture-phase key
+  controller maps arrows / PageUp/PageDown / Home / End to the viewport
+  adjustments when no form control is focused (the webview is
+  `can_focus`, but GTK focus is unreliable here, so keys are handled
+  explicitly). Live-verified on :0 with a 2000px-wide striped page
+  (`/tmp/hstripes.html`): mouse wheel-right, h-scrollbar thumb drag, and
+  keyboard Right all move the content; vertical wheel/PageDown scroll
+  confirmed on `/tmp/stripes.html` (3400px tall). Unit test:
+  `content_width_detects_horizontal_overflow` in
+  `crates/donnatella-render/tests/render.rs`. Workspace tests: 258 green.

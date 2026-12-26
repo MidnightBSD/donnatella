@@ -56,6 +56,9 @@ pub struct WebViewImp {
     /// Rendered page as a gdk texture (uploaded from the cairo surface).
     pub texture: RefCell<Option<gtk4::gdk::Texture>>,
     pub content_height: Cell<i32>,
+    /// natural content width (may exceed the visible viewport → horizontal
+    /// scrollbar)
+    pub content_width: Cell<i32>,
     pub page: RefCell<Option<Rc<RefCell<PageState>>>>,
     pub url: Cell<String>,
     pub resize_handler: RefCell<Option<Box<dyn Fn(i32)>>>,
@@ -70,6 +73,7 @@ impl Default for WebViewImp {
         Self {
             texture: RefCell::new(None),
             content_height: Cell::new(0),
+            content_width: Cell::new(0),
             page: RefCell::new(None),
             url: Cell::new(String::new()),
             resize_handler: RefCell::new(None),
@@ -101,7 +105,10 @@ mod imp {
                 let h = self.content_height.get().max(1);
                 (h, h, -1, -1)
             } else {
-                (0, 0, -1, -1)
+                // horizontal: the natural content width, so the
+                // ScrolledWindow shows a scrollbar when content overflows
+                let w = self.content_width.get().max(1);
+                (w, w, -1, -1)
             }
         }
 
@@ -150,11 +157,15 @@ glib::wrapper! {
 impl WebView {
     pub fn new() -> Self {
         let obj: Self = glib::Object::new();
+        // focusable so the enclosing ScrolledWindow's key bindings
+        // (arrows, Page Up/Down, Home/End) scroll the page
+        obj.set_can_focus(true);
         {
             let weak = obj.downgrade();
             let click = gtk4::GestureClick::new();
             click.connect_pressed(move |_, _, x, y| {
                 if let Some(w) = weak.upgrade() {
+                    w.grab_focus();
                     if let Some(h) = &*w.imp().click_handler.borrow() {
                         h(x, y);
                     }
@@ -201,7 +212,8 @@ impl WebView {
         );
         self.imp().texture.replace(Some(tex.upcast()));
         self.imp().content_height.set(height);
-        self.set_size_request(-1, height);
+        self.imp().content_width.set(width);
+        self.set_size_request(width, height);
         self.queue_resize();
         self.queue_draw();
     }

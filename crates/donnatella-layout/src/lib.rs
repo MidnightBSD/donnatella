@@ -16,12 +16,12 @@ pub mod box_tree;
 pub mod layout;
 
 pub use box_tree::{
-    build_box_tree, AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree,
-    BgRepeat, CaptionSide, ClearSide, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent,
-    LineHeight, ListStylePosition, ListStyleType, Position, ResolvedProps, TableLayout, TableRules, TextAlign,
-    TextDecoration, TextTransform, VAlign, Visibility,
+    build_box_tree, parse_track_list, AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing,
+    BoxTree, BgRepeat, CaptionSide, ClearSide, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, GridAutoFlow,
+    GridLine, GridTrack, JustifyContent, JustifyItems, LineHeight, ListStylePosition, ListStyleType, Position,
+    ResolvedProps, TableLayout, TableRules, TextAlign, TextDecoration, TextTransform, VAlign, Visibility,
 };
-pub use layout::{layout_inline_run, FloatRect, FontMetrics, Layout};
+pub use layout::{layout_inline_run, resolve_grid_line, FloatRect, FontMetrics, Layout};
 
 
 use donnatella_css::{ComputedStyle, StyleEngine};

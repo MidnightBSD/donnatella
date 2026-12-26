@@ -1359,3 +1359,106 @@ fn form_control_label_captured() {
     assert_eq!(repl[0].control_label.as_deref(), Some("Google Search"));
     assert_eq!(repl[1].control_label.as_deref(), Some(""));
 }
+
+// ---------------------------------------------------------------- phase 9: CSS grid
+
+#[test]
+fn grid_track_list_parsing() {
+    use donnatella_layout::{parse_track_list, GridTrack};
+    use donnatella_css::Length;
+    let t = parse_track_list("100px 1fr 2fr");
+    assert_eq!(t, vec![GridTrack::Length(Length::Px(100.0)), GridTrack::Fr(1.0), GridTrack::Fr(2.0)]);
+    let t = parse_track_list("repeat(2, 50px 1fr) auto");
+    assert_eq!(
+        t,
+        vec![
+            GridTrack::Repeat(2, vec![GridTrack::Length(Length::Px(50.0)), GridTrack::Fr(1.0)]),
+            GridTrack::Auto
+        ]
+    );
+    let t = parse_track_list("minmax(100px, 1fr) [a] max-content 25%");
+    assert_eq!(
+        t,
+        vec![
+            GridTrack::MinMax(Box::new(GridTrack::Length(Length::Px(100.0))), Box::new(GridTrack::Fr(1.0))),
+            GridTrack::MaxContent,
+            GridTrack::Length(Length::Percent(25.0))
+        ]
+    );
+    let t = parse_track_list("repeat(auto-fill, minmax(80px, 1fr))");
+    assert!(matches!(&t[0], GridTrack::RepeatAuto(false, inner) if inner.len() == 1));
+}
+
+#[test]
+fn grid_basic_2x2_positions_and_fr() {
+    let doc = donnatella_html::parse(
+        "<body><div id=g><div id=a>A</div><div id=b>B</div><div id=c>C</div><div id=d>D</div></div></body>",
+    );
+    let css = "#g { display: grid; grid-template-columns: 100px 1fr; grid-template-rows: 40px 30px; gap: 10px; width: 500px; }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &donnatella_layout::MockMetrics);
+    let g = find(&tree.root, &|b| b.element.is_some() && b.props.display == donnatella_layout::Display::Grid).unwrap();
+    assert_eq!((g.width, g.height), (500.0, 80.0)); // 40 + 10 + 30
+    let pos = |id: &str| {
+        let el = doc.get_elements_by_tag_name("div").into_iter().find(|&e| doc.get_attribute(e, "id") == Some(id)).unwrap();
+        let b = find(&tree.root, &|b| b.element == Some(el)).unwrap();
+        (b.x, b.y, b.width, b.height)
+    };
+    // MockMetrics: char = size/2 = 8px at 16px font; body margin 8
+    assert_eq!(pos("a"), (8.0, 8.0, 100.0, 40.0));
+    assert_eq!(pos("b"), (118.0, 8.0, 390.0, 40.0));
+    assert_eq!(pos("c"), (8.0, 58.0, 100.0, 30.0));
+    assert_eq!(pos("d"), (118.0, 58.0, 390.0, 30.0));
+}
+
+#[test]
+fn grid_span_and_auto_placement() {
+    let doc = donnatella_html::parse(
+        "<body><div id=g><div id=a>A</div><div id=b>B</div><div id=c>C</div><div id=d>D</div><div id=e>E</div></div></body>",
+    );
+    let css = "#g { display: grid; grid-template-columns: 100px 1fr 2fr; gap: 10px; width: 600px; } #d { grid-column: 1 / 3; }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &donnatella_layout::MockMetrics);
+    let pos = |id: &str| {
+        let el = doc.get_elements_by_tag_name("div").into_iter().find(|&e| doc.get_attribute(e, "id") == Some(id)).unwrap();
+        let b = find(&tree.root, &|b| b.element == Some(el)).unwrap();
+        (b.x, b.y)
+    };
+    assert_eq!(pos("a"), (8.0, 8.0));
+    assert_eq!(pos("b"), (118.0, 8.0));
+    assert_eq!(pos("c"), (288.0, 8.0)); // 8 + 100+10+160+10 = 288
+    // d spans cols 1-2 on row 2; e lands at col 3 row 2
+    assert_eq!(pos("d"), (8.0, pos("d").1));
+    assert!(pos("d").1 > 8.0, "d must be on the second row");
+    assert_eq!(pos("e").1, pos("d").1, "e shares d's row");
+    assert_eq!(pos("e").0, pos("c").0, "e is in the third column (same x as c)");
+}
+
+#[test]
+fn grid_negative_line_and_span_shorthand() {
+    use donnatella_layout::resolve_grid_line;
+    // explicit grid with 3 tracks has 4 lines; -1 = last line
+    assert_eq!(resolve_grid_line(donnatella_layout::GridLine::Line(-1), 3), Some(4));
+    assert_eq!(resolve_grid_line(donnatella_layout::GridLine::Line(2), 3), Some(2));
+}
+
+#[test]
+fn grid_justify_items_center() {
+    let doc = donnatella_html::parse("<body><div id=g><div id=a style=\"width:50px\">A</div></div></body>");
+    let css = "#g { display: grid; grid-template-columns: 200px; width: 200px; justify-items: center; }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &donnatella_layout::MockMetrics);
+    let el = doc.get_elements_by_tag_name("div").into_iter().find(|&e| doc.get_attribute(e, "id") == Some("a")).unwrap();
+    let b = find(&tree.root, &|b| b.element == Some(el)).unwrap();
+    assert_eq!(b.width, 50.0);
+    assert_eq!(b.x, 8.0 + (200.0 - 50.0) / 2.0, "centered in its 200px track");
+}
+
+#[test]
+fn grid_anonymous_text_item() {
+    let doc = donnatella_html::parse("<body><div id=g>hello<div id=a>A</div></div></body>");
+    let css = "#g { display: grid; grid-template-columns: 100px 100px; width: 300px; }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &donnatella_layout::MockMetrics);
+    let g = find(&tree.root, &|b| b.element.is_some() && b.props.display == donnatella_layout::Display::Grid).unwrap();
+    assert_eq!(g.children.len(), 2, "text run + div = two grid items");
+    assert_eq!(g.children[0].kind, BoxKind::AnonymousBlock);
+    assert_eq!(g.children[0].x, 8.0);
+    assert_eq!(g.children[1].x, 108.0);
+}

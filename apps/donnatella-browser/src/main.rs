@@ -218,6 +218,39 @@ fn build_ui(app: &Application) {
             };
             let path = tab.page.borrow().focus_path.borrow().clone();
             let Some(path) = path else {
+                // no focused form control: drive the viewport with scroll keys
+                if let Some(sw) = tab
+                    .webview
+                    .ancestor(ScrolledWindow::static_type())
+                    .and_then(|w| w.downcast::<ScrolledWindow>().ok())
+                {
+                    let va = sw.vadjustment();
+                    let ha = sw.hadjustment();
+                    let scroll = |adj: &gtk4::Adjustment, delta: f64| {
+                        let max = (adj.upper() - adj.page_size()).max(0.0);
+                        adj.set_value((adj.value() + delta).clamp(0.0, max));
+                    };
+                    let step_v = (va.page_size() * 0.9).max(40.0);
+                    let step_h = (ha.page_size() * 0.9).max(40.0);
+                    match key {
+                        k if k == gtk4::gdk::Key::Page_Down || k == gtk4::gdk::Key::Next => {
+                            scroll(&va, step_v)
+                        }
+                        k if k == gtk4::gdk::Key::Page_Up || k == gtk4::gdk::Key::Prior => {
+                            scroll(&va, -step_v)
+                        }
+                        k if k == gtk4::gdk::Key::Down => scroll(&va, 40.0),
+                        k if k == gtk4::gdk::Key::Up => scroll(&va, -40.0),
+                        k if k == gtk4::gdk::Key::Right => scroll(&ha, 40.0),
+                        k if k == gtk4::gdk::Key::Left => scroll(&ha, -40.0),
+                        k if k == gtk4::gdk::Key::Home => va.set_value(0.0),
+                        k if k == gtk4::gdk::Key::End => {
+                            va.set_value((va.upper() - va.page_size()).max(0.0))
+                        }
+                        _ => return gtk4::glib::Propagation::Proceed,
+                    }
+                    return gtk4::glib::Propagation::Stop;
+                }
                 return gtk4::glib::Propagation::Proceed;
             };
             match key {
@@ -494,7 +527,10 @@ fn build_ui(app: &Application) {
                                 p.checked_paths.borrow_mut().clear();
                             }
                             status.set_label(&format!("loaded {}", url));
-                            let w = gtk4::prelude::WidgetExt::width(&tab.webview) as f64;
+                            // render at the visible viewport width (the webview's
+                            // parent is the GtkViewport inside the ScrolledWindow)
+                            let vp = tab.webview.parent().unwrap_or_else(|| tab.webview.upcast());
+                            let w = gtk4::prelude::WidgetExt::width(&vp) as f64;
                             let w = if w > 0.0 { w } else { 960.0 };
                             // remember the render width so the resize handler
                             // doesn't immediately re-render at the same width
@@ -641,8 +677,15 @@ fn make_tab(
         // percentage heights (height: 100%) and fixed containing blocks
         // resolve against the real viewport, not the full page
         let scrolled_h = scrolled.clone();
+        let scrolled_w = scrolled.clone();
         move |width| {
-            let w = width as f64;
+            // render at the *visible* viewport width, not the webview's own
+            // (possibly overflowed) allocation — otherwise horizontal overflow
+            // would feed back into the layout width
+            let w = {
+                let sw = scrolled_w.width();
+                if sw > 0 { sw as f64 } else { width as f64 }
+            };
             if w <= 0.0 {
                 return;
             }
@@ -995,9 +1038,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             &natural,
         );
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
-        // content may overflow a height:100% root box; size the surface to fit
+        // content may overflow a height:100% root box; size the surface to fit.
+        // Horizontal overflow: paint at the full content width so the
+        // ScrolledWindow's horizontal scrollbar can reveal it (layout itself
+        // is done at the viewport width).
         let height = (donnatella_render::content_height(&tree).ceil() as i32).max(8);
-        let mut surface = match donnatella_render::render_to_surface_with_metrics(width as i32, height, &tree, &images, &metrics) {
+        let paint_width = (donnatella_render::content_width(&tree).ceil() as i32)
+            .max(width as i32)
+            .min(16384);
+        let mut surface = match donnatella_render::render_to_surface_with_metrics(paint_width, height, &tree, &images, &metrics) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[donnatella] render error: {}", e);

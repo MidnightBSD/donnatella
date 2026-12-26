@@ -222,6 +222,20 @@ pub fn content_height(tree: &BoxTree) -> f64 {
     acc
 }
 
+/// Widest right edge of any box (content that overflows the viewport width
+/// horizontally).
+pub fn content_width(tree: &BoxTree) -> f64 {
+    fn max_right(b: &BoxNode, acc: &mut f64) {
+        *acc = acc.max(b.x + b.width);
+        for c in &b.children {
+            max_right(c, acc);
+        }
+    }
+    let mut acc = tree.root.width;
+    max_right(&tree.root, &mut acc);
+    acc
+}
+
 /// Paint one box. Handles `visibility` (hidden boxes are skipped, but their
 /// children may override back to `visible`) and `opacity` (paints the subtree
 /// into a group, then composites with alpha).

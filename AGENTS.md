@@ -191,3 +191,21 @@ same URL when unsure what "correct" looks like.
   tick). DOM inspector reads the per-page snapshot `PageState::dom`
   (Arc<Mutex<(version, Option<Document>)>>, filled by the render worker).
   Storage tab uses `Store::cookies_for_url` / `local_items` / `session_items`.
+- CSS grid (phase 9): `layout_grid_f` in `crates/donnatella-layout/src/layout.rs`;
+  track/line/flow types + `parse_track_list` in `box_tree.rs` (re-exported from
+  `donnatella_layout`). Grid boxes map to `BoxKind::Block` containers.
+  WPT css-grid: 297/1483 reftests pass — subgrid/baseline/intrinsic-sizing are
+  the main remaining gaps.
+- Horizontal scrolling (phase 9): the webview reports natural content width
+  (`measure` + `set_size_request` in `show_pixels`, `content_width` Cell), the
+  render worker paints at `max(viewport, content_width).min(16384)`, and the
+  resize handler re-renders at the *scrolled window's* width (not the
+  webview allocation) to avoid overflow feedback. Scroll keys (arrows,
+  PageUp/Down, Home/End) are applied to the viewport adjustments in the window
+  capture-phase key controller when no form control is focused — do not rely
+  on GTK focus for the webview (`grab_focus` was unreliable), the explicit
+  key handling is the mechanism. Scrolling visually works via GtkViewport
+  translation; wheel + thumb drag + keys all verified on :0.
+- Background processes started with `&` from a vibe bash call are reaped when
+  the call/turn ends — for live browser testing, launch + interact + screenshot
+  inside a SINGLE bash call, or launch from the user's own terminal.

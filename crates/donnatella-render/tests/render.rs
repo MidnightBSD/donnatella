@@ -229,3 +229,17 @@ fn renders_alt_text_when_image_missing() {
     // alt text painted -> non-white pixels present
     assert!(count_non_white(&path.to_string_lossy()) > 5);
 }
+
+#[test]
+fn content_width_detects_horizontal_overflow() {
+    // a 2000px-wide fixed div in a 400px viewport: layout stays at 400px
+    // (viewport), but content_width reports the overflowing right edge
+    let doc = donnatella_html::parse("<body><div style=\"width:2000px;height:50px;background:red\">x</div></body>");
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &metrics);
+    assert_eq!(tree.root.width, 400.0, "layout width is the viewport");
+    let cw = donnatella_render::content_width(&tree);
+    assert!(cw >= 2000.0, "content_width must include the overflow, got {}", cw);
+    let ch = donnatella_render::content_height(&tree);
+    assert!(ch.is_finite() && ch >= 50.0);
+}
