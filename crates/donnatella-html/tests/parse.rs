@@ -279,6 +279,75 @@ fn table_structure_with_implied_tbody() {
 }
 
 #[test]
+fn explicit_row_group_end_tags_preserve_the_enclosing_table() {
+    for mode in [ParserMode::Html4, ParserMode::Html5] {
+        let doc = parse_with_mode(
+            "<table id=first><thead><tr><th>H</th></tr></thead>\
+             <tbody><tr><td>B</td></tr></tbody><tfoot><tr><td>F</td></tr></tfoot></table>\
+             <table id=second><tr><td>Next</td></tr></table><p>After</p>",
+            mode,
+        );
+        let body = doc.body().unwrap();
+        let first = doc.get_element_by_id("first").unwrap();
+        let second = doc.get_element_by_id("second").unwrap();
+        let groups: Vec<_> = doc
+            .children(first)
+            .iter()
+            .filter_map(|&child| doc.element_name(child))
+            .collect();
+        assert_eq!(groups, ["thead", "tbody", "tfoot"]);
+        assert_eq!(doc.parent(first), Some(body));
+        assert_eq!(doc.parent(second), Some(body));
+        assert_eq!(doc.text_content(first), "HBF");
+        assert_eq!(doc.text_content(second), "Next");
+    }
+}
+
+#[test]
+fn legacy_table_groups_and_mixed_cells_close_when_end_tags_are_omitted() {
+    for mode in [ParserMode::Html4, ParserMode::Html5] {
+        let doc = parse_with_mode(
+            "<table><thead><tr><th>A<td>B<tfoot><tr><td>C<th>D<tbody><tr><td>E<td>F</table>",
+            mode,
+        );
+        let table = doc.get_elements_by_tag_name("table")[0];
+        let groups: Vec<_> = doc
+            .children(table)
+            .iter()
+            .map(|&group| (doc.element_name(group).unwrap(), doc.text_content(group)))
+            .collect();
+        assert_eq!(
+            groups,
+            [("thead", "AB".into()), ("tfoot", "CD".into()), ("tbody", "EF".into())]
+        );
+        let cells: Vec<_> = doc
+            .get_elements_by_tag_name("tr")
+            .into_iter()
+            .map(|row| {
+                doc.children(row)
+                    .iter()
+                    .filter_map(|&cell| doc.element_name(cell))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            cells,
+            [vec!["th", "td"], vec!["td", "th"], vec!["td", "td"]]
+        );
+    }
+}
+
+#[test]
+fn unmatched_row_group_end_tag_does_not_close_a_cell_or_row() {
+    let doc = parse("<table><tbody><tr><td>A</thead>B</td><td>C</td></tr></tbody></table>");
+    let cells = doc.get_elements_by_tag_name("td");
+    assert_eq!(cells.len(), 2);
+    assert_eq!(doc.parent(cells[0]), doc.parent(cells[1]));
+    assert_eq!(doc.text_content(cells[0]), "AB");
+    assert_eq!(doc.text_content(cells[1]), "C");
+}
+
+#[test]
 fn foster_parenting_moves_text_before_table() {
     let doc = parse("<body><table>hello<tr><td>x</td></tr></table></body>");
     let body = doc.body().unwrap();

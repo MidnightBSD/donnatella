@@ -4,6 +4,21 @@ use super::*;
 use crate::tokenizer::Token;
 
 impl TreeBuilder {
+    fn in_table_scope(&self, targets: &[&str]) -> bool {
+        for &node in self.stack.iter().rev() {
+            if self.is_html_element(node) {
+                let name = self.doc.element_name(node).unwrap_or("");
+                if targets.contains(&name) {
+                    return true;
+                }
+                if matches!(name, "html" | "table" | "template") {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
     pub fn in_table(&mut self, tok: Token) {
         match tok {
             Token::Character(s) => {
@@ -53,7 +68,7 @@ impl TreeBuilder {
                     });
                 }
                 "table" => {
-                    if self.in_scope(&["table"]) {
+                    if self.in_table_scope(&["table"]) {
                         self.pop_until("table");
                         self.reset_insertion_mode();
                         self.process(Token::StartTag {
@@ -98,7 +113,7 @@ impl TreeBuilder {
             },
             Token::EndTag { name } => match name.as_str() {
                 "table" => {
-                    if self.in_scope(&["table"]) {
+                    if self.in_table_scope(&["table"]) {
                         self.pop_until("table");
                         self.reset_insertion_mode();
                     }
@@ -159,7 +174,7 @@ impl TreeBuilder {
                         | "tr"
                 ) =>
             {
-                if self.in_scope(&["caption"]) {
+                if self.in_table_scope(&["caption"]) {
                     self.generate_implied_end_tags(None);
                     self.pop_until("caption");
                     self.clear_afe_to_marker();
@@ -168,7 +183,7 @@ impl TreeBuilder {
                 }
             }
             Token::EndTag { name } if name == "caption" => {
-                if self.in_scope(&["caption"]) {
+                if self.in_table_scope(&["caption"]) {
                     self.generate_implied_end_tags(None);
                     self.pop_until("caption");
                     self.clear_afe_to_marker();
@@ -176,7 +191,7 @@ impl TreeBuilder {
                 }
             }
             Token::EndTag { name } if name == "table" => {
-                if self.in_scope(&["caption"]) {
+                if self.in_table_scope(&["caption"]) {
                     self.generate_implied_end_tags(None);
                     self.pop_until("caption");
                     self.clear_afe_to_marker();
@@ -264,28 +279,22 @@ impl TreeBuilder {
                 self.mode = InsertionMode::InRow;
                 self.process(tok.clone());
             }
-            Token::EndTag { name }
-                if matches!(name.as_str(), "tbody" | "tfoot" | "thead") =>
-            {
-                if self.in_scope(&[name]) {
-                    self.clear_stack_to_table_context();
-                    self.stack.pop();
-                    self.mode = InsertionMode::InTable;
+            Token::EndTag { name } if matches!(name.as_str(), "tbody" | "tfoot" | "thead") => {
+                if self.in_table_scope(&[name]) {
+                    self.close_row_group();
                 }
             }
-            Token::StartTag { name, .. } if name == "table" => {
-                if self.in_scope(&["tbody", "tfoot", "thead"]) {
-                    // pop the row group only; the reprocessed token lands in
-                    // "in table" with the table still on the stack
-                    self.clear_stack_to_table_context();
-                    self.mode = InsertionMode::InTable;
+            Token::StartTag { name, .. }
+                if matches!(name.as_str(), "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead") =>
+            {
+                if self.in_table_scope(&["tbody", "tfoot", "thead"]) {
+                    self.close_row_group();
                     self.process(tok.clone());
                 }
             }
             Token::EndTag { name } if name == "table" => {
-                if self.in_scope(&["tbody", "tfoot", "thead"]) {
-                    self.clear_stack_to_table_context();
-                    self.mode = InsertionMode::InTable;
+                if self.in_table_scope(&["tbody", "tfoot", "thead"]) {
+                    self.close_row_group();
                     self.process(tok.clone());
                 }
             }
@@ -294,10 +303,14 @@ impl TreeBuilder {
                     name.as_str(),
                     "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr"
                 ) => {}
-            _ => {
-                self.in_row(tok);
-            }
+            _ => self.in_table(tok),
         }
+    }
+
+    fn close_row_group(&mut self) {
+        self.clear_stack_to_table_body_context();
+        self.stack.pop();
+        self.mode = InsertionMode::InTable;
     }
 
     pub fn in_row(&mut self, tok: Token) {
@@ -318,7 +331,7 @@ impl TreeBuilder {
                 });
             }
             Token::EndTag { name } if name == "tr" => {
-                if self.in_scope(&["tr"]) {
+                if self.in_table_scope(&["tr"]) {
                     self.clear_stack_to_table_row_context();
                     self.pop_until("tr");
                     self.mode = InsertionMode::InTableBody;
@@ -330,7 +343,7 @@ impl TreeBuilder {
                     "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr"
                 ) =>
             {
-                if self.in_scope(&["tr"]) {
+                if self.in_table_scope(&["tr"]) {
                     self.clear_stack_to_table_row_context();
                     self.pop_until("tr");
                     self.mode = InsertionMode::InTableBody;
@@ -340,7 +353,9 @@ impl TreeBuilder {
             Token::EndTag { name }
                 if matches!(name.as_str(), "table" | "tbody" | "tfoot" | "thead") =>
             {
-                if self.in_scope(&["tr"]) {
+                if self.in_table_scope(&["tr"])
+                    && (name == "table" || self.in_table_scope(&[name]))
+                {
                     self.clear_stack_to_table_row_context();
                     self.pop_until("tr");
                     self.mode = InsertionMode::InTableBody;
@@ -367,18 +382,13 @@ impl TreeBuilder {
                         | "tr"
                 ) =>
             {
-                let cell = if name == "td" || name == "th" {
-                    self.in_scope(&[name])
-                } else {
-                    self.in_scope(&["td", "th"])
-                };
-                if cell {
+                if self.in_table_scope(&["td", "th"]) {
                     self.close_cell();
                     self.process(tok.clone());
                 }
             }
             Token::EndTag { name } if name == "td" || name == "th" => {
-                if self.in_scope(&[name]) {
+                if self.in_table_scope(&[name]) {
                     self.close_cell();
                 }
             }
@@ -387,7 +397,7 @@ impl TreeBuilder {
             Token::EndTag { name }
                 if matches!(name.as_str(), "table" | "tbody" | "tfoot" | "thead" | "tr") =>
             {
-                if self.in_scope(&["td", "th"]) {
+                if self.in_table_scope(&[name]) && self.in_table_scope(&["td", "th"]) {
                     self.close_cell();
                     self.process(tok.clone());
                 }

@@ -477,6 +477,30 @@ exactly. Scripted coverage and 36 static differences remain open.
   nearly empty until boa can run that script — pre-existing JS limitation,
   not a layout regression.
 
+## HTML table verification
+
+A valid table with a caption, columns, row groups, spanning cells, and a
+following table renders pixel-identically in HTML 4.01, HTML5, and XHTML
+mode. The HTML parser now preserves explicit and implied row groups and
+mixed header/data cells. The XHTML parser keeps the element order supplied
+by the XML document.
+
+At WPT `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, the fixed-viewport
+headless runner matched 28/155 accepted static `css/css-tables` cases,
+with zero render or resource errors. The screen subset excluding four print
+fixtures matched 26/151. Before the parser fix that subset matched 29/151.
+Inspection showed that the three former matches omitted table content in
+both the test and reference. The parser now retains that content and
+exposes differences in row-group spans and borders. Scripted, assertion,
+crash, and manual cases were outside the static run.
+
+Remaining gaps include zero row spans, limiting spans to a row group,
+visual footer order, right-to-left columns, inline table flow, legacy bottom
+captions, parts of group and column painting and sizing, and table-specific
+DOM and accessibility interfaces.
+[HTML 4.01 tables](https://www.w3.org/TR/html401/struct/tables.html) ·
+[CSS table layout](https://www.w3.org/TR/CSS22/tables.html).
+
 ## Basic HTML text elements
 
 Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically
