@@ -31,6 +31,16 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use host::{DomHost, ImageRequest, Loader};
 
+/// Keep a page that did not come from disk from loading local files through
+/// its scripts and stylesheets.
+fn confine_to_origin_kind(document_url: Option<&str>, loader: host::Loader) -> host::Loader {
+    let is_file = |url: &str| donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file");
+    if document_url.is_none_or(is_file) {
+        return loader;
+    }
+    Box::new(move |url: &str| if is_file(url) { None } else { loader(url) })
+}
+
 /// A JS engine bound to one DOM document.
 pub struct JsEngine {
     pub ctx: Context,
@@ -55,6 +65,7 @@ impl JsEngine {
         loader: Option<Loader>,
         store: Option<std::sync::Arc<donnatella_storage::Store>>,
     ) -> JsResult<JsEngine> {
+        let loader = loader.map(|loader| confine_to_origin_kind(doc.url.as_deref(), loader));
         let host = DomHost::with_storage(doc, loader, store);
         let mut ctx = Context::default();
         bindings::install(&host, &mut ctx)?;

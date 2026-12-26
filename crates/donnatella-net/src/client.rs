@@ -139,6 +139,10 @@ fn request_with(
         if resp.is_redirect() {
             if let Some(loc) = resp.header("location") {
                 let next = current.join(loc)?;
+                // a server must not be able to point a request at local data
+                if matches!(current.scheme(), "http" | "https") && next.scheme() == "file" {
+                    return Err(Error::UnsupportedScheme(next.scheme().into()));
+                }
                 crossed_origin |= !current.same_http_origin(&next);
                 current = next;
                 if matches!(resp.status, 301 | 302 | 303) {

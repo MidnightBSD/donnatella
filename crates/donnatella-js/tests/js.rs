@@ -866,3 +866,23 @@ fn scripts_measure_the_laid_out_page() {
     assert_eq!(read("a.style.width = '200px'; a.getBoundingClientRect().width"), "230");
     assert_eq!(read("a.style.display = 'none'; [a.offsetWidth, a.getClientRects().length]"), "0,0");
 }
+
+#[test]
+fn remote_pages_cannot_load_local_files() {
+    for (page, allowed) in [("https://example.org/", false), ("file:///srv/page.html", true)] {
+        let mut doc = donnatella_html::parse(
+            "<head><link rel='stylesheet' href='file:///etc/sheet.css'></head><body><div id='d'></div><script src='file:///etc/script.js'></script></body>",
+        );
+        doc.url = Some(page.to_string());
+        let loader = |url: &str| {
+            Some(if url.ends_with(".css") { b"div { width: 7px }".to_vec() } else { b"var ran = true".to_vec() })
+        };
+        let mut e = JsEngine::with_loader(doc, Some(Box::new(loader))).unwrap();
+        e.run_document_scripts().unwrap();
+        let v = e
+            .eval("(typeof ran) + ' ' + (document.getElementById('d').offsetWidth === 7)")
+            .unwrap();
+        let expected = if allowed { "boolean true" } else { "undefined false" };
+        assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), expected, "{page}");
+    }
+}
