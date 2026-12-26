@@ -811,14 +811,15 @@ constraints on auto-width flex boxes.
 HTML 4 mode supports `basefont size` as the baseline for relative
 `font[size="+n"]` and `font[size="-n"]` values. The baseline starts at 3,
 invalid base values are ignored, and relative sizes clamp to 1–7. The base
-size applies to subsequent normal text but not headings; relative `font`
-sizing still applies inside headings. Absolute
+size applies to subsequent normal text. Headings keep their default sizing,
+and a relative `font` size still applies inside them. Absolute
 `font size` values use the common 1–7 browser scale (10, 13, 16, 18, 24, 32,
 48 CSS pixels); HTML4 leaves the exact metrics to each user agent. XHTML 1.0
 Transitional and Frameset documents use the same behavior. HTML5 and XHTML
 Strict keep these obsolete hints inert. Layout tests cover ordinary text,
-headings, relative font sizing, and author CSS precedence.
-Deprecated `basefont color` and `basefont face` behavior is not implemented.
+headings, relative font sizing, and author CSS precedence. The dump renders
+matched CSS equivalents exactly in HTML4 and XHTML Transitional.
+Deprecated `basefont color` and `basefont face` remain open.
 
 In top-level documents, the GTK browser shows advisory `title` text when the
 pointer rests over rendered content, including `abbr` and `acronym`.
@@ -1279,6 +1280,8 @@ source URLs, inline source markup, frame names, dimensions, scrolling,
 legacy border and margin attributes, and frameset rows and columns.
 Iframe policy attributes reflect their values. Child window and document
 objects, the sandbox token list, and iframe loading policies remain open.
+An isolated GTK test verified that scripted `src` and `srcdoc` assignments
+repainted both child documents. The fetched child received one GET.
 [HTML iframe interfaces](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element).
 
 HTML frameset parsing keeps nested `frameset` and void `frame` siblings in
