@@ -91,16 +91,36 @@ pub(super) fn install(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Collection {
     TableRows,
     SectionRows,
     Cells,
     Bodies,
+    Classes(Vec<String>),
 }
 
 impl Collection {
-    fn members(self, doc: &Document, root: NodeId) -> Vec<NodeId> {
+    fn members(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
+        if let Self::Classes(classes) = self {
+            if classes.is_empty() {
+                return Vec::new();
+            }
+            let mut result = Vec::new();
+            let mut nodes: Vec<_> = doc.children(root).iter().rev().copied().collect();
+            let quirks = doc.quirks_mode == donnatella_dom::QuirksMode::Quirks;
+            while let Some(node) = nodes.pop() {
+                if doc.get_attribute(node, "class").is_some_and(|value| {
+                    classes.iter().all(|class| value.split(is_html_space).any(|token| {
+                        token == class || (quirks && token.eq_ignore_ascii_case(class))
+                    }))
+                }) {
+                    result.push(node);
+                }
+                nodes.extend(doc.children(node).iter().rev());
+            }
+            return result;
+        }
         if matches!(self, Self::TableRows) {
             let mut result = Vec::new();
             // Each group keeps tree order. Header rows precede body rows,
@@ -170,6 +190,15 @@ impl CollectionBinding {
             None => Ok(missing),
         }
     }
+}
+
+fn is_html_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+pub(super) fn class_collection(cap: &ElCap, name: &str, ctx: &mut Context) -> JsResult2<JsValue> {
+    let classes = name.split(is_html_space).filter(|class| !class.is_empty()).map(str::to_owned).collect();
+    new_collection(cap, Collection::Classes(classes), ctx)
 }
 
 fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {

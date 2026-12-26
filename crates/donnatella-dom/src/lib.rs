@@ -22,6 +22,7 @@
 mod canvas;
 mod dialog;
 pub mod document;
+mod forms;
 mod gauge;
 mod interactive;
 pub mod node;

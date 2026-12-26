@@ -106,7 +106,7 @@ pub(crate) fn labels(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    let labels = cap.host.doc.borrow().gauge_labels(cap.node);
+    let labels = cap.host.doc.borrow().labels_for(cap.node);
     let objects = labels
         .into_iter()
         .map(|node| element_obj(&cap.host, node, ctx).map(JsValue::from))

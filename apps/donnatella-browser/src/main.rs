@@ -1253,6 +1253,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             donnatella_dom::Document::new(),
         );
         forms.apply_other_controls(&mut doc);
+        forms.apply_output_resets(&mut doc);
         // Reapply live form state. Load listeners may have changed the image
         // markup, so use the final selection for layout and paint.
         if let Some(navigation) = icon_navigation {

@@ -838,6 +838,25 @@ autoplay, and the `HTMLMediaElement` JS interface are still open.
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).
 
+## HTML form output
+
+`output` displays its text content. Setting `value` replaces that content
+and retains the original default. Setting `defaultValue` updates the
+displayed text until a script sets a value. Programmatic form reset and the
+GTK reset control restore the default, including for outputs associated
+through a `form` attribute. Scripted form resets honor a canceled
+`reset` event. Native reset still uses the browser's reconstructed page
+state. Outputs are excluded from submitted entries and from constraint
+validation. Custom validity is reflected in `validity` without affecting
+validation or displaying an error message.
+
+`htmlFor` is a stable token list with live value and indexed access. The
+`labels` getter returns a snapshot. All 11 assertions across the four
+output WPT fixtures at revision `078ddfbdf5` passed with the headless script
+adapter. This includes a live `getElementsByClassName()` regression after
+removing a descendant. An isolated GTK check verified that clicking
+Reset restored the original displayed text after a script changed it.
+
 ## Progress and meter
 
 `progress` and `meter` are atomic inline widgets by default. Progress

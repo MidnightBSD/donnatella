@@ -57,55 +57,12 @@ fn ancestor(doc: &Document, node: NodeId, name: &str) -> Option<NodeId> {
         .find(|&parent| html_name(doc, parent) == Some(name))
 }
 
-fn form_by_id(doc: &Document, id: &str) -> Option<NodeId> {
-    doc.get_elements_by_tag_name("*")
-        .into_iter()
-        .find(|&element| {
-            doc.get_attribute(element, "id") == Some(id)
-                && ancestor(doc, element, "template").is_none()
-        })
-        .filter(|&element| html_name(doc, element) == Some("form"))
-}
-
-fn owner_with_lookup(
-    doc: &Document,
-    control: NodeId,
-    find_form: impl FnOnce(&str) -> Option<NodeId>,
-) -> Option<NodeId> {
-    if !matches!(
-        html_name(doc, control)?,
-        "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
-    ) {
-        return None;
-    }
-    // The HTML parser currently represents template contents as children.
-    // They do not belong to the template element's document tree for forms.
-    if ancestor(doc, control, "template").is_some() {
-        return None;
-    }
-    match doc.get_attribute(control, "form") {
-        Some("") => None,
-        Some(id) => find_form(id),
-        None => ancestor(doc, control, "form"),
-    }
-}
-
 pub(crate) fn form_owner(doc: &Document, control: NodeId) -> Option<NodeId> {
-    owner_with_lookup(doc, control, |id| form_by_id(doc, id))
+    doc.form_owner(control)
 }
 
-/// Listed controls in document order, including controls outside the form.
 pub(crate) fn form_controls(doc: &Document, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    // Resolve the form ID once, including the first-match rule for duplicate
-    // IDs. No other explicit form ID can refer to the requested form.
-    let form_id = doc
-        .get_attribute(form, "id")
-        .filter(|id| !id.is_empty() && form_by_id(doc, id) == Some(form));
-    doc.get_elements_by_tag_name("*")
-        .into_iter()
-        .filter(move |&node| {
-            owner_with_lookup(doc, node, |id| (form_id == Some(id)).then_some(form)) == Some(form)
-        })
+    doc.form_controls(form)
 }
 
 pub(crate) fn is_disabled(doc: &Document, control: NodeId) -> bool {

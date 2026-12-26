@@ -12,6 +12,7 @@ pub struct Document {
     template_contents: BTreeMap<NodeId, NodeId>,
     pub(crate) pending_details_toggles: Vec<(NodeId, bool, bool)>,
     pub(crate) modal_dialogs: Vec<NodeId>,
+    pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
     pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
     /// URL the document was loaded from, if any (used for relative links,
@@ -40,6 +41,7 @@ impl Document {
             template_contents: BTreeMap::new(),
             pending_details_toggles: Vec::new(),
             modal_dialogs: Vec::new(),
+            output_states: BTreeMap::new(),
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
             url: None,
@@ -434,8 +436,10 @@ impl Document {
         for c in children {
             self.remove_child(target, c);
         }
-        let t = self.create_text(text);
-        self.append_child(id, t);
+        if !text.is_empty() {
+            let t = self.create_text(text);
+            self.append_child(id, t);
+        }
     }
 
     /// The root element (`<html>`), i.e. first element child of the document.

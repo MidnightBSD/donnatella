@@ -1,6 +1,7 @@
 //! JS bindings: builds the `document`, element, `console`, `location` and
 //! timer objects on top of a [`DomHost`].
 
+mod output;
 mod table;
 
 use std::cell::RefCell;
@@ -27,7 +28,7 @@ pub struct Cap {
     pub host: Rc<DomHost>,
 }
 
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace, Finalize, JsData)]
 pub struct ElCap {
     #[unsafe_ignore_trace]
     pub host: Rc<DomHost>,
@@ -71,7 +72,7 @@ struct StableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
-    let (is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter, is_video) = {
+    let (is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter, is_video, is_output, is_form, is_label) = {
         let doc = host.doc.borrow();
         let is_dialog = doc.is_html_element(node, "dialog");
         (
@@ -83,9 +84,12 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "progress"),
             doc.is_html_element(node, "meter"),
             doc.is_html_element(node, "video"),
+            doc.is_html_element(node, "output"),
+            doc.is_html_element(node, "form"),
+            doc.is_html_element(node, "label"),
         )
     };
-    let object_key = (part.is_some() || is_canvas).then_some((Rc::as_ptr(host) as usize, node));
+    let object_key = (part.is_some() || is_canvas || is_output || is_form || is_label).then_some((Rc::as_ptr(host) as usize, node));
     if let Some(key) = object_key {
         if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
             return Ok(cached);
@@ -142,6 +146,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("focus", el_noop)?;
         add("blur", el_noop)?;
         add("click", el_click)?;
+        if is_form {
+            add("reset", output::reset)?;
+        }
         if is_canvas {
             add("getContext", crate::canvas::get_context)?;
             use crate::canvas::export;
@@ -255,11 +262,17 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
 
         accessor("name", el_get_name, Some(el_set_name))?;
+        if is_form {
+            accessor("onreset", output::get_reset_handler, Some(output::set_reset_handler))?;
+        }
         accessor("type", el_get_type, Some(el_set_type))?;
         if host.doc.borrow().template_content(node).is_some() {
             accessor("content", el_get_template_content, None)?;
         }
         accessor("title", el_get_title, Some(el_set_title))?;
+    }
+    if is_output {
+        output::install(&obj, &cap, ctx)?;
     }
     if let Some(part) = part {
         table::install(&obj, &cap, part, ctx)?;
@@ -974,10 +987,22 @@ fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsR
     if crate::dispatch_click(ctx, &cap.host, cap.node)? {
         return Ok(JsValue::undefined());
     }
-    let mut doc = cap.host.doc.borrow_mut();
-    if let Some(details) = doc.summary_details(cap.node) {
-        doc.toggle_details(details);
-        cap.host.mark_dirty();
+    let form = {
+        let doc = cap.host.doc.borrow();
+        (doc.is_html_element(cap.node, "input") || doc.is_html_element(cap.node, "button"))
+            .then(|| doc.get_attribute(cap.node, "type"))
+            .flatten()
+            .filter(|kind| kind.eq_ignore_ascii_case("reset"))
+            .and_then(|_| doc.form_owner(cap.node))
+    };
+    if let Some(node) = form {
+        output::reset_form(&ElCap { host: cap.host.clone(), node }, ctx)?;
+    } else {
+        let mut doc = cap.host.doc.borrow_mut();
+        if let Some(details) = doc.summary_details(cap.node) {
+            doc.toggle_details(details);
+            cap.host.mark_dirty();
+        }
     }
     Ok(JsValue::undefined())
 }
@@ -1852,15 +1877,7 @@ fn doc_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: 
 
 fn doc_get_elements_by_class_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let cls = arg_string(args, 0, ctx)?;
-    let nodes = cap.host.doc.borrow().get_elements_by_class_name(&cls);
-    let arr = JsArray::from_iter(
-        nodes
-            .into_iter()
-            .map(|n| node_to_js(&cap.host, n, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
-        ctx,
-    );
-    Ok(JsValue::from(arr))
+    table::class_collection(&ElCap { host: cap.host.clone(), node: DOCUMENT_NODE }, &cls, ctx)
 }
 
 fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

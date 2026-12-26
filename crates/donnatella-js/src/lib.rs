@@ -306,12 +306,23 @@ pub fn dispatch_event(
 
 /// Dispatch a cancelable click, returning whether its default was prevented.
 pub(crate) fn dispatch_click(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<bool> {
+    dispatch_cancelable_event(ctx, host, node, "click")
+}
+
+/// Dispatch a bubbling, cancelable event and report whether it was canceled.
+pub(crate) fn dispatch_cancelable_event(
+    ctx: &mut Context,
+    host: &Rc<DomHost>,
+    node: NodeId,
+    ty: &str,
+) -> JsResult<bool> {
     use boa_engine::{object::FunctionObjectBuilder, NativeFunction};
     let target = bindings::element_obj(host, node, ctx)?;
     let event = boa_engine::JsObject::with_null_proto();
-    event.create_data_property_or_throw(js_string!("type"), js_string!("click"), ctx)?;
+    event.create_data_property_or_throw(js_string!("type"), js_string!(ty), ctx)?;
     event.create_data_property_or_throw(js_string!("target"), target.clone(), ctx)?;
     event.create_data_property_or_throw(js_string!("cancelable"), true, ctx)?;
+    event.create_data_property_or_throw(js_string!("bubbles"), true, ctx)?;
     event.create_data_property_or_throw(js_string!("defaultPrevented"), false, ctx)?;
     let prevent = NativeFunction::from_copy_closure(|this, _, ctx| {
         if let Some(event) = this.as_object() {
@@ -325,7 +336,9 @@ pub(crate) fn dispatch_click(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId
     while let Some(id) = current {
         let receiver = bindings::element_obj(host, id, ctx)?;
         event.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
-        for listener in host.listeners_for(id, "click") {
+        let mut listeners = host.listeners_for(id, ty);
+        listeners.push(host.element_handler(id, ty));
+        for listener in listeners {
             if let Some(callback) = listener.as_callable() {
                 if let Err(error) = callback.call(&JsValue::from(receiver.clone()), &[JsValue::from(event.clone())], ctx) {
                     host.push_console("error", format!("Uncaught {error}"));

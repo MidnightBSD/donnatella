@@ -110,55 +110,6 @@ impl Document {
     }
 }
 
-impl Document {
-    /// Snapshot of labels associated with an HTML progress or meter element.
-    pub fn gauge_labels(&self, node: NodeId) -> Vec<NodeId> {
-        let root = std::iter::successors(Some(node), |node| self.parent(*node))
-            .last()
-            .unwrap_or(node);
-        let mut nodes = vec![root];
-        let mut labels = Vec::new();
-        let first_id_match = self
-            .get_attribute(node, "id")
-            .and_then(|id| (!id.is_empty()).then_some(id));
-        let mut first_match = None;
-        while let Some(current) = nodes.pop() {
-            if first_match.is_none()
-                && first_id_match.is_some_and(|id| self.get_attribute(current, "id") == Some(id))
-            {
-                first_match = Some(current);
-            }
-            if self.is_html_element(current, "label") {
-                labels.push(current);
-            }
-            nodes.extend(self.children(current).iter().rev());
-        }
-        labels.retain(|&label| {
-            if let Some(target) = self.get_attribute(label, "for") {
-                return first_match == Some(node) && first_id_match == Some(target);
-            }
-            let mut descendants: Vec<_> = self.children(label).iter().rev().copied().collect();
-            while let Some(child) = descendants.pop() {
-                if [
-                    "button", "meter", "output", "progress", "select", "textarea",
-                ]
-                .iter()
-                .any(|name| self.is_html_element(child, name))
-                    || (self.is_html_element(child, "input")
-                        && !self
-                            .get_attribute(child, "type")
-                            .is_some_and(|value| value.eq_ignore_ascii_case("hidden")))
-                {
-                    return child == node;
-                }
-                descendants.extend(self.children(child).iter().rev());
-            }
-            false
-        });
-        labels
-    }
-}
-
 /// Parse the numeric prefix used by HTML's floating-point microsyntax.
 fn parse_float(input: &str) -> Option<f64> {
     let input = input.trim_start_matches(['\t', '\n', '\x0C', '\r', ' ']);

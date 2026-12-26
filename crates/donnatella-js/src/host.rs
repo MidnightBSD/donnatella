@@ -2,7 +2,7 @@
 //! listeners, timers, the dirty flag, and the external-resource loader.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -48,6 +48,8 @@ pub struct DomHost {
     pub(crate) canvases: GcRefCell<HashMap<NodeId, crate::canvas::Canvas>>,
     pub(crate) canvas_blob_tasks: GcRefCell<Vec<crate::canvas::export::BlobTask>>,
     pub(crate) canvas_contexts: GcRefCell<Vec<(NodeId, JsObject)>>,
+    #[unsafe_ignore_trace]
+    pub(crate) resetting_forms: RefCell<HashSet<NodeId>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
     #[unsafe_ignore_trace]
@@ -91,6 +93,7 @@ impl DomHost {
             canvases: GcRefCell::new(HashMap::new()),
             canvas_blob_tasks: GcRefCell::new(Vec::new()),
             canvas_contexts: GcRefCell::new(Vec::new()),
+            resetting_forms: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
             document_obj: GcRefCell::new(None),

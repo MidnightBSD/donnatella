@@ -133,6 +133,7 @@ pub(crate) struct FormState {
     pub focus: Option<NodePath>,
     map_image: Option<NodePath>,
     values: HashMap<NodePath, String>,
+    output_resets: HashMap<NodePath, String>,
     checked: HashMap<NodePath, bool>,
     disclosure_open: HashMap<NodePath, bool>,
     pub(crate) pending_disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
@@ -253,6 +254,7 @@ impl FormState {
             return false;
         }
         *value = edited;
+        self.clear_output_resets_for_control(doc, node);
         true
     }
 
@@ -279,6 +281,7 @@ impl FormState {
             let checked = self.checked.entry(path).or_insert_with(|| doc.has_attribute(node, "checked"));
             *checked = !*checked;
         }
+        self.clear_output_resets_for_control(doc, node);
     }
 
     pub fn select(&mut self, doc: &Document, select: NodeId, option: NodeId, active: bool) {
@@ -302,6 +305,15 @@ impl FormState {
         } else {
             selection.remove(&path);
         }
+        self.clear_output_resets_for_control(doc, select);
+    }
+
+    fn clear_output_resets_for_control(&mut self, doc: &Document, control: NodeId) {
+        if let Some(owner) = form_owner(doc, control) {
+            self.output_resets.retain(|path, _| {
+                path_to_node(doc, path).is_some_and(|node| form_owner(doc, node) != Some(owner))
+            });
+        }
     }
 
     pub fn reset(&mut self, doc: &Document, form: NodeId) {
@@ -310,6 +322,18 @@ impl FormState {
         self.checked.retain(|path, _| keep(path));
         self.selections.retain(|path, _| keep(path));
         self.files.retain(|path, _| keep(path));
+        self.output_resets.retain(|path, _| keep(path));
+        self.output_resets.extend(doc.form_controls(form)
+            .filter(|&node| doc.is_html_element(node, "output"))
+            .map(|node| (node_path(doc, node), doc.output_default_value(node))));
+    }
+
+    pub(crate) fn apply_output_resets(&self, doc: &mut Document) {
+        for (path, value) in &self.output_resets {
+            if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "output")) {
+                doc.restore_output_default(node, value);
+            }
+        }
     }
 
     pub fn apply(&self, doc: &mut Document) {
