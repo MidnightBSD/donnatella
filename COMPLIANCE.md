@@ -569,12 +569,16 @@ interfaces remain open.
 The GTK browser exposes visible HTML tables with rows, data cells, and
 row and column headers. It uses accessible labels or captions for table
 names, carries row and column counts and spans, and links data cells to
-explicit `headers` and common scoped headers. The GTK accessibility tree
+explicit `headers` and row, column, row-group, and column-group headers.
+Explicit references take the first matching document ID, and exclude
+self-references and empty cells. The GTK accessibility tree
 and header relations passed an isolated Xvfb check. An AT-SPI client also
 queried the table, rows, row header, data cell, and its header relations.
-The tested GTK backend exposed column headers as fillers despite their
-GTK roles. Complete HTML/ARIA header assignment, screen reader navigation,
-and accessibility for the surrounding page still need coverage.
+GTK 4.24.0 exposed column headers as fillers through AT-SPI. GTK upstream
+has added the column-header mapping. The header-block scan for automatic
+associations, screen reader navigation, and accessibility for the rest of
+the page still need coverage.
+[GTK upstream AT-SPI role mapping](https://github.com/GNOME/gtk/blob/main/gtk/a11y/gtkatspiutils.c).
 [HTML accessibility mappings](https://www.w3.org/TR/html-aam-1.0/) ·
 [GTK accessibility relations](https://docs.gtk.org/gtk4/enum.AccessibleRelation.html).
 

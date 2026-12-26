@@ -1,6 +1,6 @@
 //! Expose painted HTML tables through GTK's accessibility tree.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind};
 use donnatella_layout::{BoxKind, BoxNode, BoxTree, Visibility};
@@ -256,58 +256,119 @@ fn table(doc: &Document, id: NodeId, node: &BoxNode) -> Table {
         });
     }
 
-    associate_headers(doc, &mut rows, &groups);
+    let column_groups = column_group_ends(doc, id);
+    associate_headers(doc, &mut rows, &groups, &column_groups);
     Table {
         bounds: node.into(),
         name,
         description,
         rows,
-        columns: occupied.len(),
+        columns: occupied
+            .len()
+            .max(column_groups.last().copied().unwrap_or(0)),
     }
 }
 
-fn associate_headers(doc: &Document, rows: &mut [Row], groups: &[Option<NodeId>]) {
-    // Per-row and per-column candidates keep the ordinary case local.
-    let mut row_headers = HashMap::<usize, Vec<NodeId>>::new();
-    let mut row_group_headers = HashMap::<Option<NodeId>, Vec<NodeId>>::new();
-    let mut column_headers = HashMap::<usize, Vec<(usize, NodeId)>>::new();
-    let mut named_headers = HashMap::new();
+fn column_group_ends(doc: &Document, table: NodeId) -> Vec<usize> {
+    let span = |node| {
+        let value = doc.get_attribute(node, "span").unwrap_or("").trim_start();
+        let value = value.strip_prefix('+').unwrap_or(value);
+        value
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .fold(0usize, |span, digit| {
+                (span * 10 + usize::from(digit - b'0')).min(1000)
+            })
+            .max(1)
+    };
+    let mut ends = Vec::new();
+    let mut end = 0;
+    for &group in doc.children(table) {
+        if html_name(doc, group) != Some("colgroup") {
+            continue;
+        }
+        let columns: usize = doc
+            .children(group)
+            .iter()
+            .filter(|&&child| html_name(doc, child) == Some("col"))
+            .map(|&column| span(column))
+            .sum();
+        end += if columns == 0 { span(group) } else { columns };
+        ends.push(end);
+    }
+    ends
+}
+
+fn has_cell_content(doc: &Document, node: NodeId) -> bool {
+    doc.children(node)
+        .iter()
+        .any(|&child| match doc.kind(child) {
+            NodeKind::Element { .. } => true,
+            NodeKind::Text { data } => data
+                .bytes()
+                .any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)),
+            _ => false,
+        })
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    node: NodeId,
+    row: usize,
+    column: usize,
+}
+
+fn associate_headers(
+    doc: &Document,
+    rows: &mut [Row],
+    groups: &[Option<NodeId>],
+    column_groups: &[usize],
+) {
+    // Index candidates by the tracks they cover so ordinary cells only visit
+    // headers from their own rows, columns, and groups.
+    let mut row_headers = HashMap::<usize, Vec<Header>>::new();
+    let mut row_group_headers = HashMap::<NodeId, Vec<Header>>::new();
+    let mut column_headers = HashMap::<usize, Vec<Header>>::new();
+    let mut column_group_headers = HashMap::<usize, Vec<Header>>::new();
+    let mut nonempty = HashSet::new();
+    let column_group = |column| {
+        let index = column_groups.partition_point(|&end| end <= column);
+        (index < column_groups.len()).then_some(index)
+    };
+
     for (index, row) in rows.iter().enumerate() {
         for cell in &row.cells {
-            if cell.role == CellRole::Data {
+            if !has_cell_content(doc, cell.node) {
                 continue;
             }
-            if let Some(id) = doc
-                .get_attribute(cell.node, "id")
-                .filter(|id| !id.is_empty())
-            {
-                named_headers.entry(id).or_insert(cell.node);
-            }
+            nonempty.insert(cell.node);
+            let header = Header {
+                node: cell.node,
+                row: index,
+                column: cell.column,
+            };
+            let scope = doc.get_attribute(cell.node, "scope").unwrap_or("");
             match cell.role {
-                CellRole::RowHeader
-                    if doc
-                        .get_attribute(cell.node, "scope")
-                        .is_some_and(|scope| scope.eq_ignore_ascii_case("rowgroup")) =>
-                {
-                    row_group_headers
-                        .entry(groups[index])
-                        .or_default()
-                        .push(cell.node);
+                CellRole::RowHeader if scope.eq_ignore_ascii_case("rowgroup") => {
+                    if let Some(group) = groups[index].filter(|&id| {
+                        matches!(html_name(doc, id), Some("thead" | "tbody" | "tfoot"))
+                    }) {
+                        row_group_headers.entry(group).or_default().push(header);
+                    }
                 }
                 CellRole::RowHeader => {
-                    for offset in 0..cell.rows {
-                        row_headers
-                            .entry(index + offset)
-                            .or_default()
-                            .push(cell.node);
+                    for row in index..index + cell.rows {
+                        row_headers.entry(row).or_default().push(header);
+                    }
+                }
+                CellRole::ColumnHeader if scope.eq_ignore_ascii_case("colgroup") => {
+                    if let Some(group) = column_group(cell.column) {
+                        column_group_headers.entry(group).or_default().push(header);
                     }
                 }
                 CellRole::ColumnHeader => {
-                    for offset in 0..cell.columns {
-                        column_headers
-                            .entry(cell.column + offset)
-                            .or_default()
-                            .push((index, cell.node));
+                    for col in cell.column..cell.column + cell.columns {
+                        column_headers.entry(col).or_default().push(header);
                     }
                 }
                 CellRole::Data => {}
@@ -315,46 +376,51 @@ fn associate_headers(doc: &Document, rows: &mut [Row], groups: &[Option<NodeId>]
         }
     }
 
+    let mut id_cache = HashMap::new();
     for (index, row) in rows.iter_mut().enumerate() {
         for cell in &mut row.cells {
-            if cell.role != CellRole::Data {
-                continue;
-            }
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
+            let mut add = |node| {
+                if node != cell.node && seen.insert(node) {
+                    cell.headers.push(node);
+                }
+            };
             if let Some(names) = doc.get_attribute(cell.node, "headers") {
-                cell.headers.extend(
-                    names
-                        .split_ascii_whitespace()
-                        .filter_map(|name| named_headers.get(name))
-                        .copied()
-                        .filter(|header| seen.insert(*header)),
-                );
+                for name in names.split_ascii_whitespace() {
+                    let target = id_cache
+                        .entry(name)
+                        .or_insert_with(|| doc.get_element_by_id(name));
+                    if let Some(node) = target.filter(|node| nonempty.contains(node)) {
+                        add(node);
+                    }
+                }
                 continue;
             }
+
             for col in cell.column..cell.column + cell.columns {
                 if let Some(headers) = column_headers.get(&col) {
-                    cell.headers.extend(
-                        headers
-                            .iter()
-                            .take_while(|(row, _)| *row < index)
-                            .map(|&(_, header)| header)
-                            .filter(|header| seen.insert(*header)),
-                    );
+                    for header in headers.iter().take_while(|header| header.row < index) {
+                        add(header.node);
+                    }
                 }
             }
-            for candidates in [
-                row_group_headers.get(&groups[index]),
-                row_headers.get(&index),
-            ]
-            .into_iter()
-            .flatten()
+            for row in index..index + cell.rows {
+                if let Some(headers) = row_headers.get(&row) {
+                    for header in headers.iter().filter(|header| header.column < cell.column) {
+                        add(header.node);
+                    }
+                }
+            }
+            let row_group = groups[index].and_then(|id| row_group_headers.get(&id));
+            let col_group = column_group(cell.column).and_then(|id| column_group_headers.get(&id));
+            for header in [row_group, col_group]
+                .into_iter()
+                .flatten()
+                .flat_map(|headers| headers.iter())
             {
-                cell.headers.extend(
-                    candidates
-                        .iter()
-                        .copied()
-                        .filter(|header| seen.insert(*header)),
-                );
+                if header.column < cell.column + cell.columns && header.row < index + cell.rows {
+                    add(header.node);
+                }
             }
         }
     }
@@ -497,6 +563,35 @@ mod tests {
             assert_eq!(score.column, 1);
             assert_eq!(score.headers, [points.node, ada.node]);
         }
+    }
+
+    #[test]
+    fn associates_group_headers_and_uses_first_document_id() {
+        let doc = donnatella_html::parse(
+            "<div id=duplicate></div>
+             <table>
+               <colgroup span=1></colgroup>
+               <colgroup><col span=2></colgroup>
+               <thead><tr><td></td><th id=group scope=colgroup>Time</th><td></td></tr></thead>
+               <tbody>
+                 <tr><th id=station scope=rowgroup rowspan=2>Station</th>
+                     <td>morning</td><td>night</td></tr>
+                 <tr><td id=duplicate>10</td><th id=explicit scope=col headers='duplicate group explicit group'>11</th></tr>
+               </tbody>
+               <tbody><tr><td>next station</td><td>15</td><td>20</td></tr></tbody>
+             </table>",
+        );
+        let models = tables(&doc, &build_and_layout(&doc, "", 500.0, &MockMetrics));
+        let table = &models[0];
+        let group = table.rows[0].cells[1].node;
+        let station = table.rows[1].cells[0].node;
+        assert_eq!(table.columns, 3);
+        for morning_or_night in &table.rows[1].cells[1..] {
+            assert_eq!(morning_or_night.headers, [station, group]);
+        }
+        assert_eq!(table.rows[2].cells[1].headers, [group]);
+        assert!(table.rows[3].cells[0].headers.is_empty());
+        assert_eq!(table.rows[3].cells[1].headers, [group]);
     }
 
     #[test]
