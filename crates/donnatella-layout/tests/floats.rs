@@ -30,6 +30,27 @@ fn xs(boxes: &[(f64, f64, f64, f64)]) -> Vec<f64> {
 }
 
 #[test]
+fn line_break_clearance_respects_float_side_and_author_css() {
+    let css = "body { line-height: 0 } .left { float: left; width: 30px; height: 25px }
+        .right { float: right; width: 30px; height: 45px }
+        .m { height: 10px } :where(br.override) { clear: none }";
+    for (attributes, expected_y) in [
+        ("clear=LEFT", 25.0),
+        ("clear=right", 45.0),
+        ("clear=all", 45.0),
+        ("clear=both", 45.0),
+        ("clear=invalid", 0.0),
+        ("clear=all class=override", 0.0),
+        ("style='clear:RIGHT'", 45.0),
+    ] {
+        let html = format!(
+            "<div class=left></div><div class=right></div><br {attributes}><div class=m></div>"
+        );
+        assert_eq!(boxes(css, &html)[0].1, expected_y, "{attributes}");
+    }
+}
+
+#[test]
 fn auto_width_floats_shrink_to_fit_across_sibling_lists() {
     let found = boxes(
         "ul { margin: 0; padding: 0 } li { float: left; margin-left: 43px } a { float: left }",

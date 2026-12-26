@@ -216,18 +216,16 @@ impl StyleEngine {
         for el in doc.get_elements_by_tag_name("*") {
             let mut matched: Vec<MatchedDeclaration> = Vec::new();
             let mut pseudo_matched: Vec<(selector::PseudoElement, MatchedDeclaration)> = Vec::new();
-            if doc.is_html_element(el, "hr") {
-                matched.extend(crate::presentational::horizontal_rule(doc, el).into_iter().map(|decl| {
-                    MatchedDeclaration {
-                        decl,
-                        specificity: Specificity::ZERO,
-                        order: 0,
-                        important: false,
-                        inline: false,
-                        user_agent: false,
-                    }
-                }));
-            }
+            matched.extend(crate::presentational::for_element(doc, el).into_iter().map(|decl| {
+                MatchedDeclaration {
+                    decl,
+                    specificity: Specificity::ZERO,
+                    order: 0,
+                    important: false,
+                    inline: false,
+                    user_agent: false,
+                }
+            }));
             let mut order: u64 = 1;
             for rule in &self.flat_rules {
                 if !media_all_match(&rule.media, self.viewport_width.get(), self.viewport_height.get()) {

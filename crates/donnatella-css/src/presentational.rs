@@ -4,7 +4,28 @@ use donnatella_dom::{Document, NodeId};
 
 use crate::{colors::NAMED_COLORS, tokenizer::Token, values::Declaration};
 
-pub(crate) fn horizontal_rule(doc: &Document, node: NodeId) -> Vec<Declaration> {
+pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
+    if doc.is_html_element(node, "hr") {
+        horizontal_rule(doc, node)
+    } else if doc.is_html_element(node, "br") {
+        let clear = doc.get_attribute(node, "clear").unwrap_or_default();
+        let clear = match clear.to_ascii_lowercase().as_str() {
+            "left" => "left",
+            "right" => "right",
+            "all" | "both" => "both",
+            _ => return Vec::new(),
+        };
+        vec![Declaration {
+            name: "clear".into(),
+            value: vec![Token::Ident(clear.into())],
+            important: false,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+fn horizontal_rule(doc: &Document, node: NodeId) -> Vec<Declaration> {
     let mut hints = Vec::new();
     let mut add = |name: &str, value| {
         hints.push(Declaration {

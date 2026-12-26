@@ -794,6 +794,14 @@ reftests for these attributes matched exactly at 800 CSS px, with scripts
 enabled for the alignment fixture.
 [HTML horizontal-rule rendering](https://html.spec.whatwg.org/multipage/rendering.html#the-hr-element-2).
 
+The legacy `br clear` attribute moves the next line or block below floats
+on the requested side. The HTML hint accepts left, right, all, and both.
+Author CSS can override it, and scripts can read and write the attribute
+through `HTMLBRElement.clear`. The pinned `br-clear-presentational-hints.html`
+reftest matched exactly. Its flex container also exercises min/max-width
+constraints on auto-width flex boxes.
+[HTML line-break rendering](https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3).
+
 In top-level documents, the GTK browser shows advisory `title` text when the
 pointer rests over rendered content, including `abbr` and `acronym`.
 Descendants inherit the nearest title unless an element supplies its own,

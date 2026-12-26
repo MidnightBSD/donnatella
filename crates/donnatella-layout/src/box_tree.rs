@@ -1595,10 +1595,10 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         "relative" => Position::Relative,
         _ => Position::Static,
     };
-    p.clear = match get("clear").unwrap_or("none") {
-        "left" => ClearSide::Left,
-        "right" => ClearSide::Right,
-        "both" => ClearSide::Both,
+    p.clear = match get("clear").map(str::to_ascii_lowercase).as_deref() {
+        Some("left") => ClearSide::Left,
+        Some("right") => ClearSide::Right,
+        Some("both") => ClearSide::Both,
         _ => ClearSide::None,
     };
     let offset_len = |name: &str| get(name).and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
@@ -2567,11 +2567,12 @@ fn build_children_with(
                 if is_gauge && props.display == Display::Inline {
                     props.display = Display::InlineBlock;
                 }
-                if props.display != Display::None && (name == "br" || doc.is_html_element(child, "wbr")) {
+                let is_br = doc.is_html_element(child, "br");
+                if props.display != Display::None && (is_br || doc.is_html_element(child, "wbr")) {
                     props.display = Display::Inline;
                     props.float = FloatSide::None;
                     let mut b = BoxNode::new(BoxKind::TextRun, Some(child), props);
-                    b.forced_break = name == "br";
+                    b.forced_break = is_br;
                     b.soft_break = !b.forced_break;
                     out.push(b);
                     continue;

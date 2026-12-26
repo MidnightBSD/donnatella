@@ -706,7 +706,18 @@ fn layout_flex_f(
     ];
     let specified_width = props
         .width
-        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
+        .filter(|width| *width != Length::Auto)
+        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width))
+        .or_else(|| {
+            let insets = if props.box_sizing == BoxSizing::ContentBox {
+                padding[1] + padding[3] + border[1] + border[3]
+            } else {
+                0.0
+            };
+            let automatic = (containing_width - margin[1] - margin[3] - insets).max(0.0);
+            let clamped = l.clamp_width(automatic, &props, containing_width);
+            (clamped != automatic).then_some(clamped)
+        });
     let (width, ml, _mr) = match specified_width {
         Some(w) => {
             let bw = if props.box_sizing == BoxSizing::BorderBox {
@@ -3594,7 +3605,7 @@ struct InlineItem {
     font: FontSpec,
     color: donnatella_css::Color,
     line_height: f64,
-    force_break: bool, // <br>
+    break_clear: Option<ClearSide>, // forced break from <br> or a preserved newline
     soft_break: bool,  // <wbr>
     inside_marker: bool,
     preserve_whitespace: bool,
@@ -3620,7 +3631,7 @@ impl InlineItem {
             font: self.font.clone(),
             color: self.color,
             line_height: self.line_height,
-            force_break: false,
+            break_clear: None,
             soft_break: false,
             inside_marker: self.inside_marker,
             preserve_whitespace: self.preserve_whitespace,
@@ -3698,7 +3709,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         font: b.props.font.clone(),
                         color: b.props.color,
                         line_height: l.line_height_px(&b.props).max(h),
-                        force_break: false,
+                        break_clear: None,
                         soft_break: false,
                         inside_marker,
                         preserve_whitespace: true,
@@ -3724,7 +3735,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     font: b.props.font.clone(),
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props),
-                    force_break: b.forced_break,
+                    break_clear: b.forced_break.then_some(b.props.clear),
                     soft_break: b.soft_break,
                     inside_marker,
                     preserve_whitespace: b.props.white_space_pre,
@@ -3736,7 +3747,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     visibility: b.props.visibility,
                     bidi_overrides: b.props.bidi_overrides.clone(),
                 };
-                if item.force_break || item.soft_break && b.props.white_space.wraps() {
+                if item.break_clear.is_some() || item.soft_break && b.props.white_space.wraps() {
                     out.push(item);
                 } else if b.props.white_space.preserves_newlines() && !inside_marker {
                     for segment in b.text.split_inclusive('\n') {
@@ -3746,7 +3757,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         }
                         if text.len() != segment.len() {
                             let mut line_break = item.text_piece(String::new());
-                            line_break.force_break = true;
+                            line_break.break_clear = Some(ClearSide::None);
                             out.push(line_break);
                         }
                     }
@@ -3772,7 +3783,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     font: b.props.font.clone(),
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props).max(h),
-                    force_break: false,
+                    break_clear: None,
                     soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
@@ -3820,7 +3831,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     style: None,
                     color,
                     line_height: lh,
-                    force_break: false,
+                    break_clear: None,
                     soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
@@ -4282,10 +4293,17 @@ fn layout_inline_run_f(
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, white_space, floats, first_indent);
     let mut pending_space = None;
     for item in items {
-        if item.force_break {
+        if let Some(clear) = item.break_clear {
             lb.flush_word(&mut pending_space, l, cb);
             pending_space = None;
             lb.flush(l, cb, Some(item.line_height));
+            lb.line_y = floats.iter()
+                .filter(|float| matches!((clear, float.side),
+                    (ClearSide::Left, FloatSide::Left)
+                    | (ClearSide::Right, FloatSide::Right)
+                    | (ClearSide::Both, _)))
+                .map(|float| float.y + float.h)
+                .fold(lb.line_y, f64::max);
         } else if item.soft_break {
             if can_wrap {
                 lb.flush_word(&mut pending_space, l, cb);
