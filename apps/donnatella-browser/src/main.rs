@@ -702,6 +702,7 @@ fn make_tab(
         content_type: String::new(),
         last_width: Cell::new(0.0),
         viewport_height: Cell::new(0.0),
+        device_pixel_ratio: Cell::new(f64::from(scrolled.scale_factor())),
         tab_id: id,
         css_cache: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
         js_cache: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -715,6 +716,15 @@ fn make_tab(
         navigation_seq: 0,
     }));
     webview.set_page(page.clone());
+    scrolled.connect_scale_factor_notify({
+        let page = Rc::downgrade(&page);
+        move |scrolled| {
+            if let Some(page) = page.upgrade() {
+                page.borrow().device_pixel_ratio.set(f64::from(scrolled.scale_factor()));
+                rerender_page(&page);
+            }
+        }
+    });
 
     // phase 7 interaction: click = link/form navigation, hover = link preview
     webview.set_click_handler(Box::new({
@@ -911,7 +921,7 @@ fn load_request(
 
 /// Parse + style + JS + layout + paint a stored page at `width`, then show it.
 fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
-    let (url, html, ctype, seq, vh) = {
+    let (url, html, ctype, seq, vh, dpr) = {
         let p = page.borrow();
         let seq = p.render_seq.get() + 1;
         p.render_seq.set(seq);
@@ -921,6 +931,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             p.content_type.clone(),
             seq,
             p.viewport_height.get(),
+            p.device_pixel_ratio.get(),
         )
     };
     if html.is_empty() {
@@ -1038,8 +1049,24 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         }
         // run chained zero-delay timers too (e.g. jQuery's ready callback)
         let _ = engine.pump_timers_until_quiet(50);
-        // fire DOMContentLoaded / load for document-level listeners
+        let viewport = donnatella_render::ImageViewport {
+            width,
+            height: (vh > 0.0).then_some(vh),
+            device_pixel_ratio: dpr,
+        };
+        let image_loader = |url: &str| {
+            let mut cache = img_cache.lock().unwrap();
+            cache.entry(url.to_owned()).or_insert_with(|| {
+                fetch_url(url).and_then(|response| donnatella_render::decode_image(&response.body))
+            }).clone()
+        };
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
+        let mut sources = donnatella_render::select_image_sources(&engine.host.doc.borrow(), viewport);
+        let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        let _ = engine.update_image_requests(sources.iter().map(|(&node, source)| {
+            let natural_size = images.get(&node).map(|image| source.intrinsic_size(image.width, image.height));
+            (node, donnatella_js::ImageRequest { url: source.url.clone(), natural_size })
+        }));
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_timers_until_quiet(50);
         for m in engine.host.take_console() {
@@ -1052,50 +1079,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             &mut *engine.host.doc.borrow_mut(),
             donnatella_dom::Document::new(),
         );
-        // re-apply interactive control state (typed values, toggled
-        // checkboxes, focus ring) onto the post-script DOM so it survives
-        // re-renders; keyed by DOM path, which is stable for identical HTML
+        // Reapply live form state. Load listeners may have changed the image
+        // markup, so use the final selection for layout and paint.
         forms.apply(&mut doc);
-        eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
-
-        // fetch + decode <img> resources (http(s)/file/data:), cached per tab
-        let mut images: std::collections::HashMap<donnatella_dom::NodeId, donnatella_render::Image> =
-            std::collections::HashMap::new();
-        {
-            let base = doc.url.clone();
-            let mut els = doc.get_elements_by_tag_name("img");
-            els.extend(doc.get_elements_by_tag_name("image"));
-            for &el in &els {
-                let src = ["src", "href", "xlink:href"]
-                    .iter()
-                    .find_map(|a| doc.get_attribute(el, a).filter(|s| !s.is_empty()))
-                    .map(|s| s.to_string());
-                let src = match src {
-                    Some(s) => s,
-                    None => continue,
-                };
-                let abs = match &base {
-                    Some(b) => donnatella_net::Url::parse(b)
-                        .and_then(|u| u.join(&src))
-                        .map(|u| u.to_string())
-                        .unwrap_or(src.clone()),
-                    None => src.clone(),
-                };
-                let mut cache = img_cache.lock().unwrap();
-                let img = match cache.get(&abs) {
-                    Some(cached) => cached.clone(),
-                    None => {
-                        let fetched = fetch_url(&abs).and_then(|r| donnatella_render::decode_image(&r.body));
-                        cache.insert(abs.clone(), fetched.clone());
-                        fetched
-                    }
-                };
-                drop(cache);
-                if let Some(img) = img {
-                    images.insert(el, img);
-                }
-            }
+        let final_sources = donnatella_render::select_image_sources(&doc, viewport);
+        if final_sources != sources {
+            images = donnatella_render::load_selected_images(&final_sources, &image_loader);
+            sources = final_sources;
         }
+        eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
         // CSS background-image: url(...) per element
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
             fetch_url(u).map(|r| r.body)
@@ -1110,13 +1102,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         });
         eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
-        let (tree, markers) = donnatella_render::layout_with_pango_and_marker_images_vh(
+        let element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
+        let (tree, markers) = donnatella_render::layout_with_responsive_images(
             &doc,
             &css,
             width,
             if vh > 0.0 { Some(vh) } else { None },
             &metrics,
-            &images,
+            &element_sizes,
             &|u| fetch_url(u).map(|r| r.body),
         );
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);

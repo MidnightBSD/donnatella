@@ -473,6 +473,11 @@ fn media_all_match(preludes: &[Vec<ComponentValue>], vw: Option<f64>, vh: Option
     preludes.iter().all(|p| media_prelude_matches(p, vw, vh))
 }
 
+/// Whether a media query list matches the screen viewport.
+pub fn matches_screen_media(prelude: &[Token], width: f64, height: Option<f64>) -> bool {
+    media_prelude_matches(prelude, Some(width), height)
+}
+
 /// One comma-separated media query list (OR). With no viewport width set,
 /// every media block applies (legacy behavior).
 fn media_prelude_matches(prelude: &[ComponentValue], vw: Option<f64>, vh: Option<f64>) -> bool {

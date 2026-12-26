@@ -64,33 +64,40 @@ pub fn collect_images(
     doc: &Document,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> HashMap<NodeId, Image> {
-    let mut out = HashMap::new();
-    let base = doc.url.as_deref();
-    let mut els = doc.get_elements_by_tag_name("img");
-    els.extend(doc.get_elements_by_tag_name("image"));
-    for &img in &els {
-        let src = ["src", "href", "xlink:href"]
-            .iter()
-            .find_map(|a| doc.get_attribute(img, a).filter(|s| !s.is_empty()))
-            .map(|s| s.to_string());
-        let src = match src {
-            Some(s) => s,
-            None => continue,
-        };
-        let abs = match base {
-            Some(b) => donnatella_net::Url::parse(b)
-                .and_then(|u| u.join(&src))
-                .map(|u| u.to_string())
-                .unwrap_or(src.clone()),
-            None => src.clone(),
-        };
-        if let Some(bytes) = loader(&abs) {
-            if let Some(image) = decode_image(&bytes) {
-                out.insert(img, image);
-            }
-        }
-    }
-    out
+    let sources = crate::select_image_sources(doc, crate::ImageViewport {
+        width: 800.0,
+        height: None,
+        device_pixel_ratio: 1.0,
+    });
+    load_selected_images(&sources, &|url| loader(url).and_then(|bytes| decode_image(&bytes)))
+}
+
+/// Load only the winning resource for each element. The loader may reuse
+/// decoded resources across elements and viewport changes.
+pub fn load_selected_images(
+    sources: &HashMap<NodeId, crate::SelectedImage>,
+    loader: &dyn Fn(&str) -> Option<Image>,
+) -> HashMap<NodeId, Image> {
+    let mut requests: Vec<_> = sources.iter().collect();
+    requests.sort_unstable_by_key(|&(node, _)| *node);
+    requests.into_iter().filter_map(|(&node, source)| {
+        loader(&source.url).map(|image| (node, image))
+    }).collect()
+}
+
+/// CSS-pixel intrinsic sizes. Keep decoded bitmaps at their original
+/// resolution for paint, even when a density descriptor shrinks layout.
+pub fn image_intrinsic_sizes(
+    images: &HashMap<NodeId, Image>,
+    sources: &HashMap<NodeId, crate::SelectedImage>,
+) -> HashMap<NodeId, (u32, u32)> {
+    images.iter().map(|(&node, image)| {
+        let size = sources.get(&node).map_or_else(
+            || image.natural_size(),
+            |source| source.intrinsic_size(image.width, image.height),
+        );
+        (node, size)
+    }).collect()
 }
 
 /// Convert RGBA8 to cairo's native ARGB32 premultiplied format

@@ -31,9 +31,11 @@ mod gradient;
 pub mod image;
 pub mod svg;
 mod table_border;
+mod responsive_image;
+pub use responsive_image::{ImageViewport, SelectedImage, select_image_sources};
 pub mod webfont;
 
-pub use image::{collect_background_images, collect_images, decode_image, image_dimensions, paint_background, paint_image, Image, MarkerImages};
+pub use image::{collect_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_image, image_dimensions, paint_background, paint_image, Image, MarkerImages};
 
 // ---------------------------------------------------------------- metrics
 
@@ -980,12 +982,25 @@ pub fn layout_with_pango_and_marker_images_vh(
     elements: &HashMap<donnatella_dom::NodeId, Image>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
+    let element_sizes = elements.iter().map(|(&id, image)| (id, image.natural_size())).collect();
+    layout_with_responsive_images(doc, css, width, viewport_height, metrics, &element_sizes, loader)
+}
+
+/// Lay out with CSS-pixel image dimensions and decoded marker images.
+pub fn layout_with_responsive_images(
+    doc: &donnatella_dom::Document,
+    css: &str,
+    width: f64,
+    viewport_height: Option<f64>,
+    metrics: &PangoMetrics,
+    element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> (BoxTree, MarkerImages) {
     let page = donnatella_layout::style_page(doc, css, Some(width), viewport_height);
     let markers = image::collect_marker_images(doc, &page.elements, loader);
-    let element_sizes = elements.iter().map(|(&id, image)| (id, image.natural_size())).collect();
     let marker_sizes = markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
     let sizes = donnatella_layout::box_tree::ImageSizes {
-        replaced: &element_sizes,
+        replaced: element_sizes,
         markers: &marker_sizes,
     };
     let mut tree = page.build_box_tree(doc, sizes);

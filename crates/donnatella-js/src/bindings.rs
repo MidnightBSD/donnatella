@@ -71,9 +71,13 @@ struct TableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
-    let has_open = {
+    let (has_open, is_image, is_source) = {
         let doc = host.doc.borrow();
-        doc.is_html_element(node, "details") || doc.is_html_element(node, "dialog")
+        (
+            doc.is_html_element(node, "details") || doc.is_html_element(node, "dialog"),
+            doc.is_html_element(node, "img"),
+            doc.is_html_element(node, "source"),
+        )
     };
     let table_key = part.map(|_| (Rc::as_ptr(host) as usize, node));
     if let Some(key) = table_key {
@@ -183,6 +187,21 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
         accessor("href", el_get_href, Some(el_set_href))?;
         accessor("src", el_get_src, Some(el_set_src))?;
+        if is_image || is_source {
+            accessor("srcset", el_get_srcset, Some(el_set_srcset))?;
+            accessor("sizes", el_get_sizes, Some(el_set_sizes))?;
+        }
+        if is_source {
+            accessor("media", el_get_media, Some(el_set_media))?;
+        }
+        if is_image {
+            accessor("currentSrc", el_get_current_src, None)?;
+            accessor("naturalWidth", el_get_natural_width, None)?;
+            accessor("naturalHeight", el_get_natural_height, None)?;
+            accessor("onload", el_get_image_load, Some(el_set_image_load))?;
+            accessor("onerror", el_get_image_error, Some(el_set_image_error))?;
+        }
+
         accessor("name", el_get_name, Some(el_set_name))?;
         accessor("type", el_get_type, Some(el_set_type))?;
         accessor("title", el_get_title, Some(el_set_title))?;
@@ -967,6 +986,67 @@ fn el_get_attr(_t: &JsValue, _a: &[JsValue], cap: &ElCap, attr: &str) -> JsResul
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, attr).unwrap_or(""),
     )))
+}
+
+fn el_get_srcset(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    el_get_attr(t, a, cap, "srcset")
+}
+
+fn el_set_srcset(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_set_attr_string("srcset", a, cap, ctx)
+}
+
+fn el_get_sizes(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    el_get_attr(t, a, cap, "sizes")
+}
+
+fn el_set_sizes(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_set_attr_string("sizes", a, cap, ctx)
+}
+
+fn el_get_media(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    el_get_attr(t, a, cap, "media")
+}
+
+fn el_set_media(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_set_attr_string("media", a, cap, ctx)
+}
+
+fn el_get_current_src(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let requests = cap.host.image_requests.borrow();
+    let src = requests.get(&cap.node).map_or("", |request| request.url.as_str());
+    Ok(JsValue::from(JsString::from(src)))
+}
+
+fn natural_image_size(cap: &ElCap) -> (u32, u32) {
+    cap.host.image_requests.borrow().get(&cap.node)
+        .and_then(|request| request.natural_size).unwrap_or_default()
+}
+
+fn el_get_natural_width(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsValue::from(natural_image_size(cap).0))
+}
+
+fn el_get_natural_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsValue::from(natural_image_size(cap).1))
+}
+
+fn el_get_image_load(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.image_handler(cap.node, "load"))
+}
+
+fn el_set_image_load(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    cap.host.set_image_handler(cap.node, "load", args.first().cloned().unwrap_or_else(JsValue::null));
+    Ok(JsValue::undefined())
+}
+
+fn el_get_image_error(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.image_handler(cap.node, "error"))
+}
+
+fn el_set_image_error(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    cap.host.set_image_handler(cap.node, "error", args.first().cloned().unwrap_or_else(JsValue::null));
+    Ok(JsValue::undefined())
 }
 
 fn el_get_name(_t: &JsValue, a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {

@@ -23,7 +23,7 @@ use std::time::Instant;
 use boa_engine::{js_string, Context, JsResult, JsValue, Source};
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
-pub use host::{DomHost, Loader};
+pub use host::{DomHost, ImageRequest, Loader};
 
 /// A JS engine bound to one DOM document.
 pub struct JsEngine {
@@ -185,6 +185,31 @@ impl JsEngine {
         dispatch_event(&mut self.ctx, &self.host, node, ty)
     }
 
+    /// Install the current image requests and deliver newly completed image events.
+    pub fn update_image_requests(
+        &mut self,
+        requests: impl IntoIterator<Item = (NodeId, ImageRequest)>,
+    ) -> JsResult<()> {
+        let requests: std::collections::HashMap<_, _> = requests.into_iter().collect();
+        let previous = self.host.image_requests.replace(requests);
+        let mut events: Vec<_> = self.host.image_requests.borrow().iter()
+            .filter(|(node, request)| previous.get(node).is_none_or(|old| old.url != request.url))
+            .map(|(&node, request)| (node, if request.natural_size.is_some() { "load" } else { "error" }))
+            .collect();
+        events.sort_unstable_by_key(|&(node, _)| node);
+        for (node, event) in events {
+            self.dispatch_image_event(node, event)?;
+        }
+        Ok(())
+    }
+
+    /// Load and error signals on images do not bubble to document listeners.
+    pub fn dispatch_image_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
+        let mut listeners = self.host.listeners_for(node, ty);
+        listeners.push(self.host.image_handler(node, ty));
+        call_event_listeners(&mut self.ctx, &self.host, node, ty, listeners)
+    }
+
     /// Whether any DOM mutation happened since the last `take_dirty`.
     pub fn take_dirty(&self) -> bool {
         self.host.dirty.replace(false)
@@ -204,7 +229,19 @@ pub fn dispatch_event(
     ty: &str,
 ) -> JsResult<()> {
     let mut listeners = host.listeners_for(node, ty);
-    listeners.extend(host.listeners_for(DOCUMENT_NODE, ty));
+    if node != DOCUMENT_NODE {
+        listeners.extend(host.listeners_for(DOCUMENT_NODE, ty));
+    }
+    call_event_listeners(ctx, host, node, ty, listeners)
+}
+
+fn call_event_listeners(
+    ctx: &mut Context,
+    host: &Rc<DomHost>,
+    node: NodeId,
+    ty: &str,
+    listeners: Vec<JsValue>,
+) -> JsResult<()> {
     if listeners.is_empty() {
         return Ok(());
     }

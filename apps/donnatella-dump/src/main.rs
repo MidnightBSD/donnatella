@@ -13,6 +13,7 @@
 //!   --css <file.css>           extra author stylesheet for --render
 //!   --width <px>               viewport width for --render (default 800)
 //!   --height <px>              fixed viewport and PNG height for --render
+//!   --device-pixel-ratio <n>   device pixel ratio for responsive images (default 1)
 //!   --run-scripts              execute <script> elements (boa) before output
 
 use donnatella_dom::{debug_tree, serialize_document, Document};
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
     let mut css_file: Option<String> = None;
     let mut width: f64 = 800.0;
     let mut viewport_height = None;
+    let mut device_pixel_ratio = 1.0;
     let mut run_scripts = false;
     let mut file: Option<String> = None;
 
@@ -71,9 +73,17 @@ fn main() -> ExitCode {
                 };
                 viewport_height = Some(height);
             }
+            "--device-pixel-ratio" => {
+                let ratio = args.next().and_then(|s| s.parse::<f64>().ok());
+                let Some(ratio) = ratio.filter(|ratio| ratio.is_finite() && *ratio > 0.0) else {
+                    eprintln!("error: --device-pixel-ratio requires a positive number");
+                    return ExitCode::from(2);
+                };
+                device_pixel_ratio = ratio;
+            }
             "--run-scripts" => run_scripts = true,
             "-h" | "--help" => {
-                eprintln!("usage: donnatella-dump [--mode html5|html4|xhtml] [--serialize] [--url URL] [--no-scripting] [--run-scripts] [--render out.png [--css file.css] [--width px] [--height px]] <file|->");
+                eprintln!("usage: donnatella-dump [--mode html5|html4|xhtml] [--serialize] [--url URL] [--no-scripting] [--run-scripts] [--render out.png [--css file.css] [--width px] [--height px] [--device-pixel-ratio n]] <file|->");
                 return ExitCode::from(2);
             }
             _ => file = Some(a),
@@ -121,6 +131,18 @@ fn main() -> ExitCode {
     doc.url = url;
     doc.scripting_enabled = scripting;
 
+    let viewport = donnatella_render::ImageViewport {
+        width,
+        height: viewport_height.map(f64::from),
+        device_pixel_ratio,
+    };
+    let image_cache = std::cell::RefCell::new(std::collections::HashMap::new());
+    let image_loader = |url: &str| {
+        image_cache.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
+            fetch_url(url).and_then(|response| donnatella_render::decode_image(&response.body))
+        }).clone()
+    };
+
     if run_scripts && scripting {
         // run inline + external <script> elements (external resolved against --url)
         let page_url = doc.url.clone().unwrap_or_default();
@@ -145,6 +167,15 @@ fn main() -> ExitCode {
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[script error: {}]", e);
         }
+        let _ = engine.pump_timers();
+        let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
+        let sources = donnatella_render::select_image_sources(&engine.host.doc.borrow(), viewport);
+        let images = donnatella_render::load_selected_images(&sources, &image_loader);
+        let _ = engine.update_image_requests(sources.iter().map(|(&node, source)| {
+            let natural_size = images.get(&node).map(|image| source.intrinsic_size(image.width, image.height));
+            (node, donnatella_js::ImageRequest { url: source.url.clone(), natural_size })
+        }));
+        let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_timers();
         for (level, text) in engine.host.take_console() {
             eprintln!("[console.{}] {}", level, text);
@@ -201,7 +232,8 @@ fn main() -> ExitCode {
             }
         }
         // fetch + decode <img> resources (http(s), file, data: URIs)
-        let mut images = donnatella_render::collect_images(&doc, &|u| fetch_url(u).map(|r| r.body));
+        let sources = donnatella_render::select_image_sources(&doc, viewport);
+        let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
             fetch_url(u).map(|r| r.body)
         }) {
@@ -215,13 +247,14 @@ fn main() -> ExitCode {
         });
         eprintln!("[{} webfonts installed]", nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
-        let (tree, markers) = donnatella_render::layout_with_pango_and_marker_images_vh(
+        let element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
+        let (tree, markers) = donnatella_render::layout_with_responsive_images(
             &doc,
             &css,
             width,
             viewport_height.map(f64::from),
             &metrics,
-            &images,
+            &element_sizes,
             &|u| fetch_url(u).map(|r| r.body),
         );
         // cairo image surfaces max out at 32767px — clamp (bottom is clipped)

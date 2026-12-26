@@ -655,6 +655,29 @@ Layout, JS, and browser state tests cover these behaviors. The
 and queued `toggle` events remain open.
 [HTML disclosure elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element).
 
+## Responsive HTML images
+
+The browser and dump share image selection for `picture`, `source` and
+`img`. Selection considers preceding picture sources in document order,
+screen media conditions, supported image MIME types, width and density
+descriptors, and source sizes. It resolves the selected URL against the
+document base. Layout uses density-corrected intrinsic dimensions while
+painting keeps the original bitmap. The browser reevaluates selection at
+viewport and scale changes and caches decoded URLs per tab.
+
+JavaScript sees `currentSrc`, `naturalWidth` and `naturalHeight` on the
+selected request during the page's image load phase. The headless dump
+accepts `--device-pixel-ratio` for selection tests. Supported source sizes
+include CSS lengths, viewport units, media conditions, and additive
+`calc()` expressions. Lazy-loading deferral, `sizes="auto"`, source-specific
+dimension hints, and the asynchronous request lifecycle remain open.
+
+A direct selection check used all 236 cases from the pinned WPT
+[srcset parsing fixture](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/semantics/embedded-content/the-img-element/srcset/parse-a-srcset-attribute.html).
+All matched their expected candidates. A loopback dump test checked
+art direction at 320 and 800 CSS pixels with a 2× device pixel ratio, one
+request per render, `currentSrc`, intrinsic dimensions, and output pixels.
+
 ## Legacy HTML blink element
 
 The browser alternates HTML `blink` contents about every 500 ms. Both phases

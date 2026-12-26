@@ -143,6 +143,33 @@ fn events_add_and_dispatch() {
 }
 
 #[test]
+fn responsive_image_properties_reflect_the_current_request_and_load_once() {
+    let mut e = engine_with("<picture><source id=source><img id=art></picture>");
+    e.eval(
+        "var image = document.getElementById('art');
+         document.getElementById('source').srcset = 'wide.png 2x';
+         image.sizes = '200px';
+         var fields = '';
+         var documentLoads = 0;
+         document.addEventListener('load', () => documentLoads++);
+         image.onload = function() { fields += this.currentSrc + ' ' + this.naturalWidth; };",
+    ).unwrap();
+    let node = e.host.doc.borrow().get_element_by_id("art").unwrap();
+    for _ in 0..2 {
+        e.update_image_requests([(node, donnatella_js::ImageRequest {
+            url: "https://example.test/wide.png".into(),
+            natural_size: Some((200, 100)),
+        })]).unwrap();
+    }
+    let value = e.eval("fields + ' ' + documentLoads + ' ' + image.sizes").unwrap();
+    assert_eq!(value.to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
+               "https://example.test/wide.png 200 0 200px");
+    let doc = e.host.doc.borrow();
+    let source = doc.get_element_by_id("source").unwrap();
+    assert_eq!(doc.get_attribute(source, "srcset"), Some("wide.png 2x"));
+}
+
+#[test]
 fn set_timeout_pump() {
     let mut e = engine_with("<html><body></body></html>");
     e.eval("var n = 0; setTimeout(function() { n = 42; }, 0);")

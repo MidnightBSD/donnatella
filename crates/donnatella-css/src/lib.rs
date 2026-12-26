@@ -25,7 +25,7 @@ pub mod selector;
 pub mod tokenizer;
 pub mod values;
 
-pub use cascade::{compute_styles, ComputedStyle, StyleEngine};
+pub use cascade::{compute_styles, matches_screen_media, ComputedStyle, StyleEngine};
 pub use parse::{
     expand_box, font_from_props, normalize_family_list, parse_color, parse_length, parse_length_raw,
     split_shorthand, Color, FontSpec, Length,

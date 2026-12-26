@@ -2,6 +2,7 @@
 //! listeners, timers, the dirty flag, and the external-resource loader.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,6 +14,12 @@ use donnatella_dom::{Document, NodeId};
 /// Fetches an external resource (script src, etc.) by URL. Returns the raw
 /// bytes, or `None` if unavailable (offline mode).
 pub type Loader = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
+
+/// The current image request reported by the front end.
+pub struct ImageRequest {
+    pub url: String,
+    pub natural_size: Option<(u32, u32)>,
+}
 
 /// State shared between the JS context and the Rust DOM. Stored in an `Rc`
 /// and also reachable from the GC heap as `JsData`, so GC-traced fields
@@ -33,6 +40,9 @@ pub struct DomHost {
     pub dirty: Cell<bool>,
     #[unsafe_ignore_trace]
     pub loader: Option<Loader>,
+    #[unsafe_ignore_trace]
+    pub image_requests: RefCell<HashMap<NodeId, ImageRequest>>,
+    pub(crate) image_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
     #[unsafe_ignore_trace]
     pub navigated_to: RefCell<Option<String>>,
@@ -69,6 +79,8 @@ impl DomHost {
             next_timer: Cell::new(1),
             dirty: Cell::new(false),
             loader,
+            image_requests: RefCell::new(HashMap::new()),
+            image_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
             document_obj: GcRefCell::new(None),
             current_script: Cell::new(None),
@@ -111,6 +123,20 @@ impl DomHost {
             .filter(|(n, t, _)| *n == node && t == ty)
             .map(|(_, _, f)| f.clone())
             .collect()
+    }
+
+    pub(crate) fn image_handler(&self, node: NodeId, event: &str) -> JsValue {
+        self.image_handlers.borrow().iter()
+            .find(|(target, kind, _)| *target == node && kind == event)
+            .map_or_else(JsValue::null, |(_, _, handler)| handler.clone())
+    }
+
+    pub(crate) fn set_image_handler(&self, node: NodeId, event: &str, handler: JsValue) {
+        let mut handlers = self.image_handlers.borrow_mut();
+        handlers.retain(|(target, kind, _)| *target != node || kind != event);
+        if handler.as_callable().is_some() {
+            handlers.push((node, event.to_owned(), handler));
+        }
     }
 
     pub fn schedule_timer(&self, delay_ms: u64, f: JsValue) -> u64 {
