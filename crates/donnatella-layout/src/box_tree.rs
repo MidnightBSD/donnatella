@@ -885,6 +885,10 @@ pub enum BoxKind {
 pub enum ControlKind {
     #[default]
     Text,
+    /// A push button, sized to its label.
+    Button,
+    /// A single-line text field, `size` characters wide.
+    Field { size: u32 },
     Checkbox { checked: bool },
     Radio { checked: bool },
     Textarea { cols: u32, rows: u32 },
@@ -895,6 +899,8 @@ pub enum ControlKind {
 pub struct ControlAppearance {
     pub kind: ControlKind,
     pub disabled: bool,
+    /// The label is the field's `placeholder`, not its value.
+    pub placeholder: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2384,15 +2390,27 @@ fn select_label(doc: &Document, select: NodeId, multiple: bool, dropdown: bool) 
 }
 
 fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut BoxNode) {
-    let (kind, label) = match name {
+    let mut placeholder = false;
+    let (mut kind, mut label) = match name {
+        "button" => (ControlKind::Button, doc.text_content(node).split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
         "input" => {
             let value = doc.get_attribute(node, "value").unwrap_or("");
             let checked = doc.has_attribute(node, "checked");
             match doc.get_attribute(node, "type").unwrap_or("").to_ascii_lowercase().as_str() {
                 "checkbox" => (ControlKind::Checkbox { checked }, String::new()),
                 "radio" => (ControlKind::Radio { checked }, String::new()),
-                "password" => (ControlKind::Text, "\u{2022}".repeat(value.chars().count())),
-                _ => (ControlKind::Text, value.to_owned()),
+                "password" => (ControlKind::Field { size: 20 }, "\u{2022}".repeat(value.chars().count())),
+                kind @ ("button" | "submit" | "reset") => {
+                    let fallback = match kind {
+                        "submit" => "Submit",
+                        "reset" => "Reset",
+                        _ => "",
+                    };
+                    (ControlKind::Button, doc.get_attribute(node, "value").unwrap_or(fallback).to_owned())
+                }
+                "file" => (ControlKind::Button, "Choose file".to_owned()),
+                "image" => (ControlKind::Text, value.to_owned()),
+                _ => (ControlKind::Field { size: 20 }, value.to_owned()),
             }
         }
         "textarea" => {
@@ -2410,8 +2428,17 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
     };
     let disabled = matches!(name, "input" | "textarea" | "select" | "button")
         && is_control_disabled(doc, node);
+    if let ControlKind::Field { size } = &mut kind {
+        *size = positive_control_attr(doc, node, "size", 20);
+    }
+    if label.is_empty() && matches!(kind, ControlKind::Field { .. } | ControlKind::Textarea { .. }) {
+        if let Some(text) = doc.get_attribute(node, "placeholder") {
+            label = text.to_owned();
+            placeholder = true;
+        }
+    }
     b.control_label = Some(label);
-    b.control_appearance = ControlAppearance { kind, disabled };
+    b.control_appearance = ControlAppearance { kind, disabled, placeholder };
     b.focused = !disabled && doc.has_attribute(node, "focused");
 }
 
@@ -2821,7 +2848,10 @@ fn build_children_with(
                             c.kind,
                             BoxKind::Block | BoxKind::Table
                                 | BoxKind::TableRow | BoxKind::TableCell
-                        )
+                        ) || (c.kind == BoxKind::AnonymousBlock
+                            && c.children.iter().any(|image| {
+                                image.kind == BoxKind::Replaced && image.props.display == Display::Block
+                            }))
                     })
                 {
                     b.kind = BoxKind::Block;
@@ -3284,7 +3314,19 @@ fn group_inline_runs(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode
     for b in boxes {
         if b.kind == BoxKind::Replaced && b.props.display == Display::Block && b.props.float == FloatSide::None {
             flush(std::mem::take(&mut run), &mut out);
-            out.push(make_anonymous_block(vec![b], parent));
+            // auto side margins position a block-level image within its line
+            let auto = |side: usize| matches!(b.props.margin[side], Length::Auto);
+            let align = match (auto(3), auto(1)) {
+                (true, true) => Some(TextAlign::Center),
+                (true, false) => Some(TextAlign::Right),
+                (false, true) => Some(TextAlign::Left),
+                (false, false) => None,
+            };
+            let mut block = make_anonymous_block(vec![b], parent);
+            if let Some(align) = align {
+                block.props.text_align = align;
+            }
+            out.push(block);
         } else if is_inline_level(&b.kind) && b.props.float == FloatSide::None {
             run.push(b);
         } else {

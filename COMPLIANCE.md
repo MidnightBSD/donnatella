@@ -184,6 +184,18 @@ and the browser does not keep a page's scripts running after the first
 render, so the HTML5 Gallery on midnightbsd.org/screenshots draws but does
 not respond to clicks.
 
+### Form controls ignored their CSS
+
+On justjournal.com, buttons drew as blank 300x150 boxes. Inline controls now
+keep their backgrounds, borders, padding and radius; buttons and text fields
+take their size from their label or `size` and their padding; placeholders
+are drawn; and a block image inside a link is centred by auto margins.
+
+Not covered: `::placeholder` styling, `line-height` from the `font`
+shorthand, `<select>` width from its options (still 300px), styled child
+elements inside `<button>`, and parent/child margin collapsing, which leaves
+the justjournal.com header stripes misaligned.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin

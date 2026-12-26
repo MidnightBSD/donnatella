@@ -148,3 +148,29 @@ fn an_absolute_box_stretches_between_left_and_right() {
     );
     assert_eq!((found[0].0, found[0].2), (15.0, 550.0));
 }
+
+#[test]
+fn inline_buttons_fit_their_label_and_keep_their_style() {
+    let (_, tree) = layout(
+        "button { padding: 6px 12px; border: 1px solid red; background: blue }",
+        "<div><button>Go</button></div>",
+    );
+    fn find(node: &BoxNode) -> Option<&BoxNode> {
+        if node.control_label.is_some() {
+            return Some(node);
+        }
+        node.children.iter().find_map(find)
+    }
+    let button = find(&tree.root).expect("button box");
+    assert_eq!(button.width, 2.0 * 8.0 + 26.0);
+    assert!(button.props.background.is_some(), "style lost on the line");
+}
+
+#[test]
+fn a_linked_block_image_is_centred_by_auto_margins() {
+    let found = boxes(
+        "img { display: block; margin-left: auto; margin-right: auto }",
+        "<div><a href=/><img class=m width=100 height=20></a></div>",
+    );
+    assert_eq!((found[0].0, found[0].2), (250.0, 100.0));
+}

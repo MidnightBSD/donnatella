@@ -2911,6 +2911,35 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         }
         ControlKind::Select { rows, .. } => Some((300.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0)),
         ControlKind::Text => None,
+        ControlKind::Button | ControlKind::Field { .. } => {
+            let extra = |a: usize, b_side: usize| {
+                let padding: f64 = [a, b_side]
+                    .iter()
+                    .map(|&i| l.resolve_len(&b.props.padding[i], &b.props, l.containing_width))
+                    .sum();
+                let border: f64 = [a, b_side]
+                    .iter()
+                    .map(|&i| l.resolve_len(&b.props.border_width[i], &b.props, None))
+                    .sum();
+                // without a styled border the control is stroked with 1px
+                padding + if border > 0.0 { border } else { 2.0 }
+            };
+            let (across, down) = (extra(1, 3), extra(0, 2));
+            let text = match b.control_appearance.kind {
+                ControlKind::Field { size } => l.metrics.text_width("0", &b.props.font) * f64::from(size),
+                _ => l.metrics.text_width(b.control_label.as_deref().unwrap_or(""), &b.props.font),
+            };
+            // buttons are sized by their border box; fields by their content
+            // unless the author says otherwise
+            let field_content_box = matches!(b.control_appearance.kind, ControlKind::Field { .. })
+                && b.props.box_sizing != crate::box_tree::BoxSizing::BorderBox;
+            let css_w = css_w.map(|w| if field_content_box { w + across } else { w });
+            let css_h = css_h.map(|h| if field_content_box { h + down } else { h });
+            return (
+                css_w.unwrap_or(text + across),
+                css_h.unwrap_or(l.line_height_px(&b.props) + down),
+            );
+        }
     };
     if let Some((width, height)) = control_size {
         return (css_w.unwrap_or(width), css_h.unwrap_or(height));
@@ -3516,6 +3545,8 @@ struct InlineItem {
     element: Option<NodeId>,
     alt_text: Option<String>,
     control: Option<(String, ControlAppearance, bool)>,
+    /// Replaced boxes keep their whole style: backgrounds, borders, padding.
+    style: Option<Box<ResolvedProps>>,
     font: FontSpec,
     color: donnatella_css::Color,
     line_height: f64,
@@ -3539,6 +3570,7 @@ impl InlineItem {
             element: self.element,
             alt_text: None,
             control: None,
+            style: None,
             font: self.font.clone(),
             color: self.color,
             line_height: self.line_height,
@@ -3614,6 +3646,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         element: b.element,
                         alt_text: None,
                         control: None,
+                        style: None,
                         font: b.props.font.clone(),
                         color: b.props.color,
                         line_height: l.line_height_px(&b.props).max(h),
@@ -3637,6 +3670,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     element: b.element,
                     alt_text: None,
                     control: None,
+                    style: None,
                     font: b.props.font.clone(),
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props),
@@ -3682,6 +3716,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     element: b.element,
                     alt_text: b.alt_text.clone(),
                     control: b.control_label.map(|label| (label, b.control_appearance, b.focused)),
+                    style: Some(Box::new(b.props.clone())),
                     font: b.props.font.clone(),
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props).max(h),
@@ -3727,6 +3762,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     alt_text: None,
                     font,
                     control: None,
+                    style: None,
                     color,
                     line_height: lh,
                     force_break: false,
@@ -3989,7 +4025,7 @@ impl<'f> LineBuilder<'f> {
                 let mut b = BoxNode::new(
                     kind,
                     item.element,
-                    ResolvedProps {
+                    item.style.map(|style| *style).unwrap_or(ResolvedProps {
                         font: item.font,
                         color: item.color,
                         text_decoration: item.text_decoration,
@@ -3997,7 +4033,7 @@ impl<'f> LineBuilder<'f> {
                         word_spacing: Length::Px(item.word_spacing),
                         visibility: item.visibility,
                         ..Default::default()
-                    },
+                    }),
                 );
                 b.x = cx;
                 b.y = self.line_y;

@@ -459,8 +459,20 @@ fn paint_form_control(
         _ => {}
     }
 
-    if !control.props.background.is_some_and(|color| color.a > 0.0) {
+    let styled = control.props.background.is_some_and(|color| color.a > 0.0);
+    if styled && focused {
         cr.rectangle(x, y, w, h);
+        cr.set_source_rgb(accent.0, accent.1, accent.2);
+        cr.set_line_width(2.0);
+        cr.stroke().unwrap();
+    }
+    if !styled {
+        // the default face goes inside any styled border, which stands in
+        // for the default outline
+        let [top, right, bottom, left] = border_px(&control.props);
+        let outline = top + right + bottom + left == 0.0;
+        let surface = if appearance.kind == ControlKind::Button && !disabled { 0.91 } else { surface };
+        cr.rectangle(x + left, y + top, w - left - right, h - top - bottom);
         cr.set_source_rgb(surface, surface, surface);
         cr.fill_preserve().unwrap();
         if focused {
@@ -469,13 +481,19 @@ fn paint_form_control(
             cr.set_source_rgb(0.46, 0.46, 0.46);
         }
         cr.set_line_width(if focused { 2.0 } else { 1.0 });
-        cr.stroke().unwrap();
+        if outline || focused {
+            cr.stroke().unwrap();
+        } else {
+            cr.new_path();
+        }
     }
 
     let dropdown = matches!(appearance.kind, ControlKind::Select { dropdown: true, .. });
     let textarea = matches!(appearance.kind, ControlKind::Textarea { .. });
     let multiline = textarea || matches!(appearance.kind, ControlKind::Select { dropdown: false, .. });
-    if disabled {
+    if appearance.placeholder {
+        cr.set_source_rgb(0.6, 0.6, 0.6);
+    } else if disabled {
         cr.set_source_rgb(0.42, 0.42, 0.42);
     } else {
         set_color(cr, control.props.color);
@@ -493,8 +511,13 @@ fn paint_form_control(
         return;
     }
     let layout = layout_for(label);
-    let inset = if dropdown { 18.0 } else { 4.0 };
-    let label_width = (w - inset - 4.0).max(0.0);
+    // the label sits inside the styled border and padding
+    let border = border_px(&control.props);
+    let padding = padding_px(&control.props, w);
+    let button = appearance.kind == ControlKind::Button;
+    let start = if button { 0.0 } else { (border[3] + padding[3]).max(4.0) };
+    let end = if dropdown { 14.0 } else if button { 0.0 } else { (border[1] + padding[1]).max(4.0) };
+    let label_width = (w - start - end).max(0.0);
     if textarea {
         layout.set_width((label_width * f64::from(SCALE)) as i32);
         layout.set_wrap(pango::WrapMode::WordChar);
@@ -505,10 +528,15 @@ fn paint_form_control(
         let (_, text_height) = layout.pixel_size();
         y + ((h - f64::from(text_height)) / 2.0).max(0.0)
     };
+    let indent = if button {
+        ((label_width - f64::from(layout.pixel_size().0)) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
     cr.save().unwrap();
-    cr.rectangle(x + 4.0, y, label_width, h);
+    cr.rectangle(x + start, y, label_width, h);
     cr.clip();
-    cr.move_to(x + 4.0, text_y);
+    cr.move_to(x + start + indent, text_y);
     pangocairo::functions::show_layout(cr, &layout);
     cr.restore().unwrap();
 }
