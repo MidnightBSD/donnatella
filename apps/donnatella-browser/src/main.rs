@@ -1195,10 +1195,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             height: (vh > 0.0).then_some(vh),
             device_pixel_ratio: dpr,
         };
+        let image_client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
         let image_loader = |url: &str| {
             let mut cache = img_cache.lock().unwrap();
             cache.entry(url.to_owned()).or_insert_with(|| {
-                fetch_url(url).and_then(|response| donnatella_render::decode_image(&response.body))
+                donnatella_render::fetch_paint_resource(&image_client, url)
+                .and_then(|bytes| donnatella_render::decode_image(&bytes))
             }).clone()
         };
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
@@ -1251,7 +1253,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     body: response.body,
                 })
             },
-            &|u| fetch_url(u).map(|response| response.body),
+            &|u| donnatella_render::fetch_paint_resource(&image_client, u),
         );
         images.extend(iframe_documents.iter().map(|(&node, child)| (node, child.image.clone())));
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
@@ -1274,7 +1276,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         });
         eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
-        let element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
+        let posters = donnatella_render::load_selected_images(
+            &donnatella_render::select_video_posters(&doc), &image_loader,
+        );
+        let mut element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
+        element_sizes.retain(|&node, _| !doc.is_html_element(node, "video"));
+        element_sizes.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
         let (tree, markers) = donnatella_render::layout_with_responsive_images(
             &doc,
             &css,
@@ -1299,7 +1306,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             .max(width as i32)
             .min(16384);
         let paint = |tree: &donnatella_layout::BoxTree| {
-            let resources = donnatella_render::ImageResources { elements: &images, markers: &markers };
+            let resources = donnatella_render::ImageResources { elements: &images, markers: &markers, posters: &posters };
             let surface = donnatella_render::render_to_surface_with_resources(paint_width, height, tree, resources, &metrics)?;
             if let Some(area) = forms.focus_target(&doc) {
                 if let Some(image) = forms.map_area_image(&doc, area) {

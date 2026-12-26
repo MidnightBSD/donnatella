@@ -71,7 +71,7 @@ struct StableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
-    let (is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter) = {
+    let (is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter, is_video) = {
         let doc = host.doc.borrow();
         let is_dialog = doc.is_html_element(node, "dialog");
         (
@@ -82,6 +82,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "canvas"),
             doc.is_html_element(node, "progress"),
             doc.is_html_element(node, "meter"),
+            doc.is_html_element(node, "video"),
         )
     };
     let object_key = (part.is_some() || is_canvas).then_some((Rc::as_ptr(host) as usize, node));
@@ -221,6 +222,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
         accessor("href", el_get_href, Some(el_set_href))?;
         accessor("src", el_get_src, Some(el_set_src))?;
+        if is_video {
+            accessor("poster", el_get_poster, Some(el_set_poster))?;
+        }
         if is_image || is_source {
             accessor("srcset", el_get_srcset, Some(el_set_srcset))?;
             accessor("sizes", el_get_sizes, Some(el_set_sizes))?;
@@ -1045,6 +1049,27 @@ fn el_get_src(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> 
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, "src").unwrap_or(""),
     )))
+}
+
+fn el_get_poster(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let Some(value) = doc.get_attribute(cap.node, "poster") else {
+        return Ok(js_string!("").into());
+    };
+    let document_url = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+    let base = doc.get_elements_by_tag_name("base").into_iter()
+        .filter(|&node| doc.is_html_element(node, "base"))
+        .find_map(|node| doc.get_attribute(node, "href"))
+        .and_then(|url| donnatella_net::Url::parse_with_base(url, document_url.as_ref()).ok())
+        .or(document_url);
+    let url = donnatella_net::Url::parse_with_base(value, base.as_ref())
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| value.to_owned());
+    Ok(JsString::from(url).into())
+}
+
+fn el_set_poster(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_set_attr_string("poster", args, cap, ctx)
 }
 
 fn el_set_attr_string(

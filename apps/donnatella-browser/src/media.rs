@@ -290,7 +290,9 @@ impl Player {
         }
         let bounds = graphene::Rect::new(x, y, width, height);
         snapshot.push_clip(&bounds);
-        snapshot.append_color(&gdk::RGBA::BLACK, &bounds);
+        if self.kind == Kind::Audio || self.texture.is_some() {
+            snapshot.append_color(&gdk::RGBA::BLACK, &bounds);
+        }
         if let Some(texture) = &self.texture {
             let natural_width = texture.width() as f32;
             let natural_height = texture.height() as f32;

@@ -346,13 +346,7 @@ pub fn select_image_sources(
     viewport: ImageViewport,
 ) -> HashMap<NodeId, SelectedImage> {
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-    let base = doc
-        .get_elements_by_tag_name("base")
-        .into_iter()
-        .filter(|&node| is_html(doc, node, "base"))
-        .find_map(|node| doc.get_attribute(node, "href"))
-        .and_then(|href| Url::parse_with_base(href, document_url.as_ref()).ok())
-        .or(document_url);
+    let base = document_base(doc, document_url.as_ref());
     let mut sources = HashMap::new();
     for node in doc.get_elements_by_tag_name("img") {
         if !is_html(doc, node, "img") {
@@ -378,6 +372,36 @@ pub fn select_image_sources(
         }
     }
     sources
+}
+
+fn document_base(doc: &Document, document_url: Option<&Url>) -> Option<Url> {
+    doc.get_elements_by_tag_name("base")
+        .into_iter()
+        .filter(|&node| is_html(doc, node, "base"))
+        .find_map(|node| doc.get_attribute(node, "href"))
+        .and_then(|href| Url::parse_with_base(href, document_url).ok())
+        .or_else(|| document_url.cloned())
+}
+
+/// Resolve video posters separately from image-element requests and events.
+pub fn select_video_posters(doc: &Document) -> HashMap<NodeId, SelectedImage> {
+    let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+    let base = document_base(doc, document_url.as_ref());
+    doc.get_elements_by_tag_name("video")
+        .into_iter()
+        .filter(|&node| is_html(doc, node, "video"))
+        .filter_map(|node| {
+            let raw = doc.get_attribute(node, "poster")?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let url = Url::parse_with_base(raw, base.as_ref()).ok()?;
+            let allowed = matches!(url.scheme(), "http" | "https" | "data")
+                || url.scheme() == "file"
+                    && document_url.as_ref().is_none_or(|page| page.scheme() == "file");
+            allowed.then(|| (node, SelectedImage { url: url.to_string(), density: 1.0 }))
+        })
+        .collect()
 }
 
 fn resolve_url(url: &str, base: Option<&Url>) -> Option<String> {

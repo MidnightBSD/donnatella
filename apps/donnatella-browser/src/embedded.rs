@@ -112,7 +112,13 @@ pub(crate) fn render_embedded_document(
     }
 
     let metrics = PangoMetrics::new();
-    let natural = donnatella_render::image_intrinsic_sizes(&images, &sources);
+    let posters = donnatella_render::load_selected_images(
+        &donnatella_render::select_video_posters(&doc),
+        &|url| safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes)),
+    );
+    let mut natural = donnatella_render::image_intrinsic_sizes(&images, &sources);
+    natural.retain(|&node, _| !doc.is_html_element(node, "video"));
+    natural.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
     let (tree, markers) = donnatella_render::layout_with_responsive_images(
         &doc,
         &css,
@@ -122,7 +128,7 @@ pub(crate) fn render_embedded_document(
         &natural,
         &|url| safe_load(url),
     );
-    let resources = ImageResources { elements: &images, markers: &markers };
+    let resources = ImageResources { elements: &images, markers: &markers, posters: &posters };
     let mut surface = donnatella_render::render_to_surface_with_resources(
         width as i32,
         height as i32,

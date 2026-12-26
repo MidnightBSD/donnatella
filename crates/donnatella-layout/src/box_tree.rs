@@ -2643,7 +2643,19 @@ fn build_children_with(
                     if doc.is_html_element(child, "video") {
                         let dimension = |name| doc.get_attribute(child, name)
                             .and_then(|value| value.trim().parse::<u32>().ok()).map_or(0.0, f64::from);
-                        b.attr_size = Some((dimension("width"), dimension("height")));
+                        let (width, height) = (dimension("width"), dimension("height"));
+                        if let Some(&(poster_width, poster_height)) = images.replaced.get(&child) {
+                            b.natural_size = Some((f64::from(poster_width), f64::from(poster_height)));
+                            b.control_label = None;
+                            if b.props.width.is_none() && width > 0.0 {
+                                b.props.width = Some(Length::Px(width));
+                            }
+                            if b.props.height.is_none() && height > 0.0 {
+                                b.props.height = Some(Length::Px(height));
+                            }
+                        } else {
+                            b.attr_size = Some((width, height));
+                        }
                     }
                     if doc.has_attribute(child, "controls") {
                         b.control_label = Some("▶".into());

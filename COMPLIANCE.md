@@ -756,6 +756,14 @@ direct `src` and child `source` URLs, feeds downloaded bytes through
 It honors initial `muted` and `loop` attributes. Playback is stopped
 when leaving the page. Only one player per page is active at a time.
 
+The browser and headless renderer show a decoded `poster` before the first
+video frame. Poster URLs resolve through the document base, including script
+updates via `video.poster`. The poster provides intrinsic size until video
+data is available and is centered with its aspect ratio preserved when the
+box has an explicit size. Lazy poster loading and CSS object-fit overrides
+remain open. An isolated video-only GTK fixture showed the poster before
+playback and the decoded frame after activation.
+
 Video displays the first default WebVTT subtitles or captions track. A
 worker fetches it independently of playback, through the document base
 URL. Supported sources are same-origin HTTP(S) with `text/vtt`, or local
@@ -766,7 +774,7 @@ track selection, cue styling, and text-track DOM APIs are open.
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
 after their cue ended. Both file and loopback HTTP fixtures passed.
-Streaming manifests, parallel playback, seeking controls, posters,
+Streaming manifests, parallel playback, seeking controls,
 autoplay, and the `HTMLMediaElement` JS interface are still open.
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).

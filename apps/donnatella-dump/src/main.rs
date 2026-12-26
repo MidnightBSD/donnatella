@@ -154,9 +154,11 @@ fn main() -> ExitCode {
         device_pixel_ratio,
     };
     let image_cache = std::cell::RefCell::new(std::collections::HashMap::new());
+    let image_client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
     let image_loader = |url: &str| {
         image_cache.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
-            fetch_url(url).and_then(|response| donnatella_render::decode_image(&response.body))
+            donnatella_render::fetch_paint_resource(&image_client, url)
+                .and_then(|bytes| donnatella_render::decode_image(&bytes))
         }).clone()
     };
 
@@ -274,7 +276,12 @@ fn main() -> ExitCode {
         });
         eprintln!("[{} webfonts installed]", nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
-        let element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
+        let posters = donnatella_render::load_selected_images(
+            &donnatella_render::select_video_posters(&doc), &image_loader,
+        );
+        let mut element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
+        element_sizes.retain(|&node, _| !doc.is_html_element(node, "video"));
+        element_sizes.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
         let (tree, markers) = donnatella_render::layout_with_responsive_images(
             &doc,
             &css,
@@ -292,7 +299,7 @@ fn main() -> ExitCode {
                     .max(8)
                     .min(32000)
             });
-        let resources = donnatella_render::ImageResources { elements: &images, markers: &markers };
+        let resources = donnatella_render::ImageResources { elements: &images, markers: &markers, posters: &posters };
         match donnatella_render::render_to_png_with_resources(&png, width as i32, height, &tree, resources, &metrics) {
             Ok(()) => eprintln!(
                 "[rendered {}x{} -> {} ({} bytes of layout, quirks {:?})]",

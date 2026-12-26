@@ -32,10 +32,10 @@ pub mod image;
 pub mod svg;
 mod table_border;
 mod responsive_image;
-pub use responsive_image::{ImageViewport, SelectedImage, select_image_sources};
+pub use responsive_image::{ImageViewport, SelectedImage, select_image_sources, select_video_posters};
 pub mod webfont;
 
-pub use image::{collect_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_favicon, decode_image, image_dimensions, paint_background, paint_image, Image, MarkerImages};
+pub use image::{collect_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_favicon, decode_image, fetch_paint_resource, image_dimensions, paint_background, paint_image, Image, MarkerImages};
 
 // ---------------------------------------------------------------- metrics
 
@@ -198,6 +198,7 @@ fn paint_canvas(cr: &Context, tree: &BoxTree) {
 pub struct ImageResources<'a> {
     pub elements: &'a HashMap<donnatella_dom::NodeId, Image>,
     pub markers: &'a MarkerImages,
+    pub posters: &'a HashMap<donnatella_dom::NodeId, Image>,
 }
 
 /// Paint the whole tree into a cairo context. Origin is the context origin.
@@ -208,7 +209,7 @@ pub fn render_tree(cr: &Context, tree: &BoxTree) {
 /// Paint the tree, drawing decoded images for `<img>` replaced boxes.
 /// `images` maps element `NodeId` -> decoded image (see [`collect_images`]).
 pub fn render_tree_with(cr: &Context, tree: &BoxTree, images: &HashMap<donnatella_dom::NodeId, Image>) {
-    let resources = ImageResources { elements: images, markers: &HashMap::new() };
+    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new() };
     paint_box(cr, &tree.root, tree.root.width, &resources, None);
 }
 
@@ -220,7 +221,7 @@ pub fn render_tree_with_metrics(
     images: &HashMap<donnatella_dom::NodeId, Image>,
     metrics: &PangoMetrics,
 ) {
-    let resources = ImageResources { elements: images, markers: &HashMap::new() };
+    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new() };
     paint_box(cr, &tree.root, tree.root.width, &resources, Some(metrics));
 }
 
@@ -367,6 +368,34 @@ fn paint_gauge(
     cr.rectangle(x + w * offset, y, w * width, h);
     cr.fill().unwrap();
     cr.restore().unwrap();
+}
+
+fn paint_video_poster(
+    cr: &Context,
+    b: &BoxNode,
+    poster: &Image,
+    layout_for: &dyn Fn(&str) -> pango::Layout,
+) {
+    if b.width <= 0.0 || b.height <= 0.0 || poster.width == 0 || poster.height == 0 {
+        return;
+    }
+    let width = f64::from(poster.width);
+    let height = f64::from(poster.height);
+    let scale = (b.width / width).min(b.height / height);
+    let (width, height) = (width * scale, height * scale);
+    paint_image(cr, poster, b.x + (b.width - width) / 2.0, b.y + (b.height - height) / 2.0, width, height);
+    if let Some(label) = &b.control_label {
+        let bar = b.height.min(28.0);
+        let top = b.y + b.height - bar;
+        cr.rectangle(b.x, top, b.width, bar);
+        cr.set_source_rgba(0.12, 0.12, 0.12, 0.82);
+        cr.fill().unwrap();
+        let layout = layout_for(label);
+        let (_, label_height) = layout.pixel_size();
+        cr.move_to(b.x + 8.0, top + (bar - f64::from(label_height)) / 2.0);
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        pangocairo::functions::show_layout(cr, &layout);
+    }
 }
 
 fn paint_form_control(
@@ -775,6 +804,15 @@ fn paint_box_inner(
         }
     }
     if b.kind == BoxKind::Replaced {
+        if let Some(poster) = b.element.and_then(|el| images.posters.get(&el)) {
+            paint_video_poster(cr, b, poster, &|label| {
+                make_layout(cr, label, &b.props.font, 0.0, 0.0)
+            });
+            if clip {
+                cr.restore().unwrap();
+            }
+            return;
+        }
         if let Some(el) = b.element {
             if let Some(img) = images.elements.get(&el) {
                 paint_image(cr, img, b.x, b.y, b.width, b.height);
@@ -917,7 +955,7 @@ pub fn render_to_surface_with_metrics(
     metrics: &PangoMetrics,
 ) -> Result<ImageSurface, cairo::Error> {
     render_to_surface_with_resources(
-        width, height, tree, ImageResources { elements: images, markers: &HashMap::new() }, metrics,
+        width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new() }, metrics,
     )
 }
 
@@ -946,7 +984,7 @@ pub fn render_to_png_with_metrics<P: AsRef<std::path::Path>>(
     metrics: &PangoMetrics,
 ) -> std::io::Result<()> {
     render_to_png_with_resources(
-        path, width, height, tree, ImageResources { elements: images, markers: &HashMap::new() }, metrics,
+        path, width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new() }, metrics,
     )
 }
 

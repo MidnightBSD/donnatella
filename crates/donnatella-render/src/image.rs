@@ -97,6 +97,17 @@ pub fn collect_images(
     load_selected_images(&sources, &|url| loader(url).and_then(|bytes| decode_image(&bytes)))
 }
 
+/// Fetch a paint resource while keeping HTTP redirects within HTTP(S).
+pub fn fetch_paint_resource(client: &donnatella_net::Client, url: &str) -> Option<Vec<u8>> {
+    let parsed = donnatella_net::Url::parse(url).ok()?;
+    let response = match parsed.scheme() {
+        "http" | "https" => donnatella_net::fetch_http_with(client, url),
+        "file" | "data" => donnatella_net::fetch_with(client, url),
+        _ => return None,
+    }.ok()?;
+    (200..300).contains(&response.status).then_some(response.body)
+}
+
 /// Load only the winning resource for each element. The loader may reuse
 /// decoded resources across elements and viewport changes.
 pub fn load_selected_images(
