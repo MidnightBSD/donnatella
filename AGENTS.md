@@ -36,7 +36,7 @@ toolkit-free.
 
 ```sh
 cargo build --workspace
-cargo test --workspace --no-fail-fast     # full suite (currently 240 tests)
+cargo test --workspace --no-fail-fast     # full suite (currently 243 tests)
 cargo test -p donnatella-layout             # per-crate
 ```
 
@@ -131,6 +131,12 @@ same URL when unsure what "correct" looks like.
   `donnatella_css::expand_imports(css, base_url, resolve, loader)`.
 - Painting: `crates/donnatella-render/src/lib.rs` (`paint_box`, per-side borders
   with dash styles in `border_px`/border painting).
+- `display: inline-block` on non-replaced elements = `BoxKind::InlineBlock`,
+  shrink-to-fit in `LineBuilder::flush` via `InlineItem.ibox` (was `Replaced`
+  300x150 before the google.com fix). Form controls paint as white bordered
+  fields with `BoxNode::control_label`. Debug box tree:
+  `cargo run -p donnatella-layout --example boxes -- page.html --width 1024
+  --css page.css --filter input`.
 - Flexbox (phase 8): `layout_flex_f` in `crates/donnatella-layout/src/layout.rs`
   (dispatched from `layout_block_f` for `Display::Flex`/`InlineFlex`);
   flex props parsed in `resolve_props` (`flex` shorthand, `flex-*`,

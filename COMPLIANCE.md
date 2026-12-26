@@ -346,3 +346,20 @@ Reproduce: `sh tools/wpt/run_reftests.sh /path/to/wpt ./target/debug/donnatella-
 - `donnatella-dump --run-scripts` now loads external `src=` scripts (resolved
   against `--url`) and prints captured console messages as
   `[console.<level>] …`.
+- **`display: inline-block` on non-replaced elements** now works: new
+  `BoxKind::InlineBlock`, laid out shrink-to-fit (clamp of max-content /
+  min-content / available) in `LineBuilder::flush`, carried through
+  `InlineItem.ibox`. Previously such elements were mapped to `Replaced` and
+  rendered as 300x150 grey placeholders — this is why google.com's header
+  links and search box didn't render. 3 regression tests.
+- **Form controls** (`input`/`button`/`select`/`textarea`) paint as white
+  bordered fields with their label (input `value` / element text, stored in
+  `BoxNode::control_label`, clipped to the box) instead of grey boxes — unless
+  a background is styled. google.com now shows its search field and the
+  "Google Search" / "I'm Feeling Lucky" buttons (live-verified on :0,
+  logo + header + footer render too). Note: with scripts enabled, google's
+  own JS mutates styles and the button labels can garble — that is the
+  post-script DOM, reproduced headlessly with `--run-scripts`.
+- New debug tool: `cargo run -p donnatella-layout --example boxes --
+  page.html --width 1024 --css style.css --filter substr` prints the laid-out
+  box tree (kind/tag/x/y/w/h/display/control-label).

@@ -1258,3 +1258,53 @@ fn hidden_inputs_and_hidden_attr_not_rendered() {
     collect(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text.contains("secret"), &mut runs);
     assert!(runs.is_empty(), "[hidden] content must not be laid out");
 }
+
+#[test]
+fn inline_block_shrink_to_fit() {
+    // display:inline-block on a non-replaced element must size to content,
+    // not render as a 300x150 replaced placeholder (google.com regression)
+    let tree = layout(
+        "<body><p>before <span style=\"display:inline-block\">hello</span> after</p></body>",
+        "",
+        400.0,
+    );
+    let mut ibs = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::InlineBlock, &mut ibs);
+    assert_eq!(ibs.len(), 1);
+    // "hello" = 5 chars * 8px = 40 wide, one 19.2px line tall
+    assert!((ibs[0].width - 40.0).abs() < 0.01, "w={}", ibs[0].width);
+    assert!((ibs[0].height - 19.2).abs() < 0.01, "h={}", ibs[0].height);
+    // inline flow: text after it continues on the same line
+    let mut runs = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text.contains("after"), &mut runs);
+    assert!(!runs.is_empty());
+    assert!((runs[0].y - ibs[0].y).abs() < 0.01, "same line expected");
+}
+
+#[test]
+fn inline_block_with_specified_width() {
+    let tree = layout(
+        "<body><div style=\"display:inline-block;width:120px;height:40px\">x</div></body>",
+        "",
+        400.0,
+    );
+    let mut ibs = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::InlineBlock, &mut ibs);
+    assert_eq!(ibs.len(), 1);
+    assert!((ibs[0].width - 120.0).abs() < 0.01, "w={}", ibs[0].width);
+    assert!((ibs[0].height - 40.0).abs() < 0.01, "h={}", ibs[0].height);
+}
+
+#[test]
+fn form_control_label_captured() {
+    let doc = donnatella_html::parse(
+        "<body><input type=\"submit\" value=\"Google Search\"><input type=\"text\" name=\"q\"></body>",
+    );
+    let styles = donnatella_layout::style_document(&doc, "");
+    let tree = donnatella_layout::box_tree::build_box_tree(&doc, &styles);
+    let mut repl = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::Replaced, &mut repl);
+    assert_eq!(repl.len(), 2);
+    assert_eq!(repl[0].control_label.as_deref(), Some("Google Search"));
+    assert_eq!(repl[1].control_label.as_deref(), Some(""));
+}

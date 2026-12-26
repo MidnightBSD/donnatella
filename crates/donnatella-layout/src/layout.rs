@@ -316,6 +316,7 @@ fn layout_block_f(
                 b.props.text_align,
                 floats,
                 indent,
+                cb,
             );
             let line_count = lines.len();
             b.children.splice(start..start, lines);
@@ -1671,8 +1672,10 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
             let inline = !b.children.is_empty()
                 && b.children
                     .iter()
-                    .all(|c| matches!(c.kind, BoxKind::Inline | BoxKind::TextRun | BoxKind::Replaced)
-                        && c.props.float == FloatSide::None);
+                    .all(|c| matches!(
+                        c.kind,
+                        BoxKind::Inline | BoxKind::TextRun | BoxKind::Replaced | BoxKind::InlineBlock
+                    ) && c.props.float == FloatSide::None);
             let inner = if inline {
                 b.children.iter().map(|c| max_content_width(c, l)).sum()
             } else {
@@ -1773,8 +1776,15 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
 struct InlineItem {
     text: Option<String>,
     replaced: Option<(f64, f64)>, // (w, h)
+    /// `display: inline-block` box (non-replaced): carried whole so its
+    /// children can be laid out shrink-to-fit when the line is flushed
+    ibox: Option<BoxNode>,
+    /// precomputed width for `ibox` items (shrink-to-fit result)
+    fixed_w: f64,
     element: Option<NodeId>,
     alt_text: Option<String>,
+    /// form-control label (input value / button text), carried from the box
+    control_label: Option<String>,
     font: FontSpec,
     color: donnatella_css::Color,
     line_height: f64,
@@ -1789,13 +1799,19 @@ impl InlineItem {
     fn width(&self, l: &Layout) -> f64 {
         match &self.text {
             Some(t) => l.metrics.text_width_spacing(t, &self.font, self.letter_spacing, self.word_spacing),
-            None => self.replaced.map(|(w, _)| w).unwrap_or(0.0),
+            None => self
+                .replaced
+                .map(|(w, _)| w)
+                .or_else(|| if self.ibox.is_some() { Some(self.fixed_w) } else { None })
+                .unwrap_or(0.0),
         }
     }
 }
 
-/// Flatten inline-level boxes into measurable items.
-fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
+/// Flatten inline-level boxes into measurable items. `avail` is the available
+/// inline width (used for inline-block shrink-to-fit). Consumes the boxes so
+/// inline-block boxes can be carried into the line for layout.
+fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<InlineItem>) {
     for b in boxes {
         match b.kind {
             BoxKind::TextRun => {
@@ -1808,8 +1824,11 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
                     out.push(InlineItem {
                         text: None,
                         replaced: None,
+                        ibox: None,
+                        fixed_w: 0.0,
                         element: None,
                         alt_text: None,
+                        control_label: None,
                         font: b.props.font.clone(),
                         color: b.props.color,
                         line_height: l.line_height_px(&b.props),
@@ -1832,9 +1851,12 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
                 out.push(InlineItem {
                     text: Some(text),
                     replaced: None,
+                    ibox: None,
+                    fixed_w: 0.0,
                     element: b.element,
                     alt_text: None,
-                    font: b.props.font.clone(),
+                    font: b.props.font.clone(),                    control_label: None,
+
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props),
                     force_break: false,
@@ -1845,12 +1867,15 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
                 });
             }
             BoxKind::Replaced => {
-                let (w, h) = replaced_size(b, l);
+                let (w, h) = replaced_size(&b, l);
                 out.push(InlineItem {
                     text: None,
                     replaced: Some((w, h)),
+                    ibox: None,
+                    fixed_w: 0.0,
                     element: b.element,
                     alt_text: b.alt_text.clone(),
+                    control_label: b.control_label.clone(),
                     font: b.props.font.clone(),
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props).max(h),
@@ -1861,10 +1886,41 @@ fn flatten_inline(boxes: &[BoxNode], l: &Layout, out: &mut Vec<InlineItem>) {
                     visibility: b.props.visibility,
                 });
             }
+            BoxKind::InlineBlock => {
+                // shrink-to-fit: clamp(preferred=max-content, min, available)
+                let element = b.element;
+                let font = b.props.font.clone();
+                let color = b.props.color;
+                let lh = l.line_height_px(&b.props);
+                let vis = b.props.visibility;
+                let min_c = min_content_width(&b, l);
+                let max_c = max_content_width(&b, l);
+                let w = match b.props.width {
+                    Some(w) => l.resolve_len(&w, &b.props, Some(avail)).clamp(min_c.min(avail), avail.max(0.0)),
+                    None => max_c.clamp(min_c.min(avail), avail.max(0.0)),
+                };
+                out.push(InlineItem {
+                    text: None,
+                    replaced: None,
+                    ibox: Some(b),
+                    fixed_w: w,
+                    element,
+                    alt_text: None,
+                    font,
+                    control_label: None,
+                    color,
+                    line_height: lh,
+                    force_break: false,
+                    letter_spacing: 0.0,
+                    word_spacing: 0.0,
+                    text_decoration: Default::default(),
+                    visibility: vis,
+                });
+            }
             BoxKind::Inline | BoxKind::AnonymousBlock => {
                 // inline elements wrap their text runs in an anonymous block;
                 // flatten through both
-                flatten_inline(&b.children, l, out);
+                flatten_inline(b.children, l, avail, out);
             }
             _ => {}
         }
@@ -1933,58 +1989,87 @@ impl<'f> LineBuilder<'f> {
         self.cur_width + w <= avail || self.cur_width == 0.0
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, l: &Layout, cb: Cb) {
         if self.cur.is_empty() {
             return;
         }
-        let h = self.cur_height;
+        let h0 = self.cur_height;
         // shrink the line box around floats intruding into this line's band
-        let left_intr = float_intrusion(self.floats, self.line_y, self.line_y + h, FloatSide::Left);
-        let right_intr = float_intrusion(self.floats, self.line_y, self.line_y + h, FloatSide::Right);
+        let left_intr = float_intrusion(self.floats, self.line_y, self.line_y + h0, FloatSide::Left);
+        let right_intr = float_intrusion(self.floats, self.line_y, self.line_y + h0, FloatSide::Right);
         let first = self.lines.is_empty();
         let line_x = self.x + left_intr + if first { self.first_indent } else { 0.0 };
         let line_w = (self.width - left_intr - right_intr - if first { self.first_indent } else { 0.0 }).max(0.0);
-        let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
-        line.x = line_x;
-        line.y = self.line_y;
-        line.width = line_w;
-        line.height = h;
         let offset = match self.align {
             TextAlign::Center => (line_w - self.cur_width) / 2.0,
             TextAlign::Right => line_w - self.cur_width,
             _ => 0.0,
         };
         let mut cx = line_x + offset.max(0.0);
+        let mut h = h0;
+        let mut placed: Vec<BoxNode> = Vec::new();
         for (item, w) in self.cur.drain(..) {
-            let kind = if item.replaced.is_some() {
-                BoxKind::Replaced
+            if let Some(mut ib) = item.ibox {
+                // lay out the inline-block's contents shrink-to-fit at width w
+                let p = ib.props.clone();
+                let hpb = l.resolve_len(&p.padding[3], &p, Some(w))
+                    + l.resolve_len(&p.padding[1], &p, Some(w))
+                    + l.resolve_len(&p.border_width[3], &p, None)
+                    + l.resolve_len(&p.border_width[1], &p, None);
+                ib.props.margin = [Length::Px(0.0); 4];
+                ib.props.width = Some(Length::Px((w - hpb).max(0.0)));
+                let mut tmp_floats = Vec::new();
+                layout_block_f(&mut ib, cx, self.line_y, w, l, &mut tmp_floats, cb);
+                ib.kind = BoxKind::InlineBlock;
+                ib.x = cx;
+                ib.y = self.line_y;
+                h = h.max(ib.height);
+                placed.push(ib);
             } else {
-                BoxKind::TextRun
-            };
-            let mut b = BoxNode::new(
-                kind,
-                item.element,
-                ResolvedProps {
-                    font: item.font,
-                    color: item.color,
-                    text_decoration: item.text_decoration,
-                    letter_spacing: Length::Px(item.letter_spacing),
-                    word_spacing: Length::Px(item.word_spacing),
-                    visibility: item.visibility,
-                    ..Default::default()
-                },
-            );
-            b.x = cx;
-            b.y = self.line_y;
-            b.width = w;
-            b.height = h;
-            b.text = item.text.unwrap_or_default();
-            b.alt_text = item.alt_text;
-            if let Some((rw, rh)) = item.replaced {
-                b.width = rw;
-                b.height = rh;
+                let kind = if item.replaced.is_some() {
+                    BoxKind::Replaced
+                } else {
+                    BoxKind::TextRun
+                };
+                let mut b = BoxNode::new(
+                    kind,
+                    item.element,
+                    ResolvedProps {
+                        font: item.font,
+                        color: item.color,
+                        text_decoration: item.text_decoration,
+                        letter_spacing: Length::Px(item.letter_spacing),
+                        word_spacing: Length::Px(item.word_spacing),
+                        visibility: item.visibility,
+                        ..Default::default()
+                    },
+                );
+                b.x = cx;
+                b.y = self.line_y;
+                b.width = w;
+                b.height = h0;
+                b.text = item.text.unwrap_or_default();
+                b.alt_text = item.alt_text;
+                b.control_label = item.control_label;
+                if let Some((rw, rh)) = item.replaced {
+                    b.width = rw;
+                    b.height = rh;
+                }
+                placed.push(b);
             }
             cx += w;
+        }
+        let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
+        line.x = line_x;
+        line.y = self.line_y;
+        line.width = line_w;
+        line.height = h;
+        for mut b in placed {
+            // text runs take the (possibly inline-block-grown) line height;
+            // replaced/inline-block boxes keep their own height
+            if b.kind == BoxKind::TextRun {
+                b.height = h;
+            }
             line.children.push(b);
         }
         self.lines.push(line);
@@ -2008,7 +2093,7 @@ pub fn layout_inline_run(
     l: &Layout,
     align: TextAlign,
 ) -> (Vec<BoxNode>, f64) {
-    layout_inline_run_f(run, x, y, width, l, align, &[], 0.0)
+    layout_inline_run_f(run, x, y, width, l, align, &[], 0.0, (0.0, 0.0, width, f64::INFINITY))
 }
 
 fn layout_inline_run_f(
@@ -2020,14 +2105,15 @@ fn layout_inline_run_f(
     align: TextAlign,
     floats: &[FloatRect],
     first_indent: f64,
+    cb: Cb,
 ) -> (Vec<BoxNode>, f64) {
     let mut items = Vec::new();
-    flatten_inline(&run, l, &mut items);
+    flatten_inline(run, l, width, &mut items);
     let mut lb = LineBuilder::new(x, y, width, align, floats, first_indent);
 
     for item in items {
         if item.force_break {
-            lb.flush();
+            lb.flush(l, cb);
             continue;
         }
         match item.text.clone() {
@@ -2047,7 +2133,7 @@ fn layout_inline_run_f(
                     }
                     let pw = l.metrics.text_width_spacing(&piece, &item.font, item.letter_spacing, item.word_spacing);
                     if !lb.fits(pw) {
-                        lb.flush();
+                        lb.flush(l, cb);
                     }
                     if lb.cur_width == 0.0 && pw > width {
                         // single piece wider than the line: hard-break by chars
@@ -2062,7 +2148,10 @@ fn layout_inline_run_f(
                                     InlineItem {
                                         text: Some(acc.clone()),
                                         replaced: None,
-                                        element: item.element,
+                                        ibox: None,
+                                        fixed_w: 0.0,
+                                        control_label: item.control_label.clone(),
+element: item.element,
                                         alt_text: None,
                                         font: item.font.clone(),
                                         color: item.color,
@@ -2077,7 +2166,7 @@ fn layout_inline_run_f(
                                 ));
                                 lb.cur_width += w;
                                 lb.cur_height = lb.cur_height.max(item.line_height);
-                                lb.flush();
+                                lb.flush(l, cb);
                                 acc.clear();
                             }
                             acc.push(c);
@@ -2087,7 +2176,10 @@ fn layout_inline_run_f(
                                 InlineItem {
                                     text: Some(acc),
                                     replaced: None,
-                                    element: item.element,
+                                    ibox: None,
+                                    fixed_w: 0.0,
+                                    control_label: item.control_label.clone(),
+element: item.element,
                                     alt_text: None,
                                     font: item.font.clone(),
                                     color: item.color,
@@ -2107,7 +2199,10 @@ fn layout_inline_run_f(
                             InlineItem {
                                 text: Some(piece),
                                 replaced: None,
-                                element: item.element,
+                                ibox: None,
+                                fixed_w: 0.0,
+                                control_label: item.control_label.clone(),
+element: item.element,
                                 alt_text: None,
                                 font: item.font.clone(),
                                 color: item.color,
@@ -2127,14 +2222,14 @@ fn layout_inline_run_f(
             None => {
                 let w = item.width(l);
                 if !lb.fits(w) {
-                    lb.flush();
+                    lb.flush(l, cb);
                 }
                 lb.cur_height = lb.cur_height.max(item.line_height);
                 lb.push(item, l);
             }
         }
     }
-    lb.flush();
+    lb.flush(l, cb);
     let total = lb.total_height(y);
     (lb.lines, total)
 }

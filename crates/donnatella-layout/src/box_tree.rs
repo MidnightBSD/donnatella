@@ -448,6 +448,10 @@ pub enum BoxKind {
     TextRun,
     /// replaced content (img, input, …)
     Replaced,
+    /// `display: inline-block` on a non-replaced element: an inline-level
+    /// box sized shrink-to-fit around its contents (phase 8 fix; previously
+    /// mapped to `Replaced` and rendered as a 300x150 placeholder)
+    InlineBlock,
     /// `display: table`
     Table,
     /// `display: table-row` (real or anonymous)
@@ -475,6 +479,8 @@ pub struct BoxNode {
     pub attr_size: Option<(f64, f64)>,
     /// alt text of an <img> (rendered when the image is unavailable)
     pub alt_text: Option<String>,
+    /// label of a form control (input `value`, button/select/textarea text)
+    pub control_label: Option<String>,
     /// `colspan` of a table cell (1 = normal)
     pub colspan: usize,
     /// `rowspan` of a table cell (1 = normal)
@@ -508,6 +514,7 @@ impl BoxNode {
             natural_size: None,
             attr_size: None,
             alt_text: None,
+            control_label: None,
             colspan: 1,
             rowspan: 1,
             col_widths: Vec::new(),
@@ -1069,7 +1076,7 @@ fn apply_transform(s: &str, t: TextTransform) -> String {
 }
 
 fn is_inline_level(kind: &BoxKind) -> bool {
-    matches!(kind, BoxKind::Inline | BoxKind::TextRun | BoxKind::Replaced)
+    matches!(kind, BoxKind::Inline | BoxKind::TextRun | BoxKind::Replaced | BoxKind::InlineBlock)
 }
 
 /// Build the box tree for a document given computed styles.
@@ -1141,7 +1148,7 @@ fn pseudo_box(pcs: &ComputedStyle, parent: &ResolvedProps) -> Option<BoxNode> {
     }
     let kind = match props.display {
         Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex => BoxKind::Block,
-        Display::InlineBlock => BoxKind::Replaced,
+        Display::InlineBlock => BoxKind::InlineBlock,
         Display::Table => BoxKind::Table,
         Display::TableRow => BoxKind::TableRow,
         Display::TableCell => BoxKind::TableCell,
@@ -1229,7 +1236,7 @@ fn build_children_with(
                 } else {
                     match props.display {
                         Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex => BoxKind::Block,
-                        Display::InlineBlock => BoxKind::Replaced, // sized box in inline flow
+                        Display::InlineBlock => BoxKind::InlineBlock, // shrink-to-fit box in inline flow
                         Display::Table => BoxKind::Table,
                         Display::TableRow => BoxKind::TableRow,
                         Display::TableCell => BoxKind::TableCell,
@@ -1238,7 +1245,13 @@ fn build_children_with(
                 };
                 let has_children = matches!(
                     kind,
-                    BoxKind::Block | BoxKind::Inline | BoxKind::Replaced | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell
+                    BoxKind::Block
+                        | BoxKind::Inline
+                        | BoxKind::InlineBlock
+                        | BoxKind::Replaced
+                        | BoxKind::Table
+                        | BoxKind::TableRow
+                        | BoxKind::TableCell
                 );
                 let is_img = kind == BoxKind::Replaced && name == "img";
                 let is_cell = kind == BoxKind::TableCell;
@@ -1330,6 +1343,18 @@ fn build_children_with(
                             }
                         }
                     }
+                }
+                if b.kind == BoxKind::Replaced && name != "img" {
+                    // form control label: input value, or the element's text
+                    // (button label, textarea content, select text)
+                    // always Some: even an empty label marks the box as a form
+                    // control (so it paints as a white field, not a grey placeholder)
+                    let label: Option<String> = if name == "input" {
+                        Some(doc.get_attribute(child, "value").unwrap_or("").to_string())
+                    } else {
+                        Some(doc.text_content(child).trim().to_string())
+                    };
+                    b.control_label = label;
                 }
                 if is_img {
                     if let Some(&(nw, nh)) = natural.get(&child) {

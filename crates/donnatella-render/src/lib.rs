@@ -513,8 +513,37 @@ fn paint_box_inner(
                 return;
             }
         }
-        // form controls and broken images: placeholder fill (bg/border
-        // already painted above if styled)
+        // form controls: white field with a border (unless a background is
+        // styled), plus the control's label clipped to the box
+        if let Some(label) = &b.control_label {
+            let has_bg = b.props.background.map(|c| c.a > 0.0).unwrap_or(false);
+            if !has_bg {
+                cr.rectangle(b.x, b.y, b.width, b.height);
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.fill_preserve().unwrap();
+                cr.set_source_rgb(0.46, 0.46, 0.46);
+                cr.set_line_width(1.0);
+                cr.stroke().unwrap();
+            }
+            if !label.is_empty() {
+                let layout = make_layout(cr, label, &b.props.font, 0.0, 0.0);
+                let (_, lh) = layout.pixel_size();
+                let lh = lh as f64;
+                set_color(cr, b.props.color);
+                cr.save().unwrap();
+                cr.rectangle(b.x + 2.0, b.y, (b.width - 4.0).max(0.0), b.height);
+                cr.clip();
+                cr.move_to(b.x + 4.0, b.y + ((b.height - lh) / 2.0).max(0.0));
+                pangocairo::functions::show_layout(cr, &layout);
+                cr.restore().unwrap();
+            }
+            if clip {
+                cr.restore().unwrap();
+            }
+            return;
+        }
+        // broken images: placeholder fill (bg/border already painted above
+        // if styled)
         if b.props.background.map(|c| c.a > 0.0).unwrap_or(false) {
             if clip {
                 cr.restore().unwrap();
