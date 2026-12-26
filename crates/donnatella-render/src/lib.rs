@@ -30,6 +30,7 @@ use std::collections::HashMap;
 mod gradient;
 pub mod image;
 pub mod svg;
+mod table_border;
 pub mod webfont;
 
 pub use image::{collect_background_images, collect_images, decode_image, image_dimensions, paint_background, paint_image, Image, MarkerImages};
@@ -130,6 +131,10 @@ impl FontMetrics for PangoMetrics {
         let (w, _) = layout.pixel_size();
         // pango has no word-spacing attribute; add it arithmetically
         w as f64 + word_spacing * text.matches(' ').count() as f64
+    }
+
+    fn text_baseline(&self, text: &str, font: &FontSpec) -> f64 {
+        self.layout_for(text, font).baseline() as f64 / SCALE as f64
     }
 
     fn natural_line_height(&self, font: &FontSpec) -> f64 {
@@ -497,7 +502,7 @@ fn paint_box_inner(
         _ => {}
     }
     // `overflow: hidden` clips painting to the border box
-    let border = border_px(&b.props);
+    let border = if b.suppress_border_paint { [0.0; 4] } else { border_px(&b.props) };
     let clip = b.props.overflow_hidden;
     if clip {
         cr.save().unwrap();
@@ -508,15 +513,25 @@ fn paint_box_inner(
     let any_radius = radius.iter().any(|&r| r > 0.0);
     // background color, then background image on top (all box kinds except
     // text runs, which return early above)
-    if let Some(bg) = b.props.background {
+    let background_color = if b.table_paints_row_color { None } else { b.props.background };
+    if let Some(bg) = background_color {
         if bg.a > 0.0 {
             set_color(cr, bg);
             if any_radius {
                 rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
                 cr.fill().unwrap();
             } else {
+                let antialias = (b.kind == BoxKind::TableCell).then(|| cr.antialias());
+                if antialias.is_some() {
+                    // Nearby cells share fractional track boundaries. Their
+                    // rectangular fills must meet on the same device pixel.
+                    cr.set_antialias(cairo::Antialias::None);
+                }
                 cr.rectangle(b.x, b.y, b.width, b.height);
                 cr.fill().unwrap();
+                if let Some(antialias) = antialias {
+                    cr.set_antialias(antialias);
+                }
             }
         }
     }
@@ -535,21 +550,42 @@ fn paint_box_inner(
             }
         }
     }
-    // background color, then background image on top (all box kinds except
-    // text runs, which return early above)
-    if let Some(bg) = b.props.background {
-        if bg.a > 0.0 {
-            set_color(cr, bg);
-            cr.rectangle(b.x, b.y, b.width, b.height);
-            cr.fill().unwrap();
-        }
-    }
-    if let Some((_, repeat)) = &b.props.background_image {
-        if let Some(el) = b.element {
-            if let Some(img) = images.elements.get(&el) {
-                paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
+    // Table background layers must each composite only once. Keep the
+    // existing second background pass outside the table paint path.
+    if !matches!(b.props.display,
+        donnatella_layout::Display::Table
+        | donnatella_layout::Display::InlineTable
+        | donnatella_layout::Display::TableRow
+        | donnatella_layout::Display::TableRowGroup
+        | donnatella_layout::Display::TableCell
+        | donnatella_layout::Display::TableCaption
+    ) {
+        if let Some(bg) = background_color {
+            if bg.a > 0.0 {
+                set_color(cr, bg);
+                cr.rectangle(b.x, b.y, b.width, b.height);
+                cr.fill().unwrap();
             }
         }
+        if let Some((_, repeat)) = &b.props.background_image {
+            if let Some(el) = b.element {
+                if let Some(img) = images.elements.get(&el) {
+                    paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
+                }
+            }
+        }
+    }
+    if !b.table_cell_backgrounds.is_empty() {
+        let antialias = cr.antialias();
+        cr.set_antialias(cairo::Antialias::None);
+        for background in &b.table_cell_backgrounds {
+            for color in background.layers.iter().flatten() {
+                set_color(cr, *color);
+                cr.rectangle(background.x, background.y, background.width, background.height);
+                cr.fill().unwrap();
+            }
+        }
+        cr.set_antialias(antialias);
     }
     // border: one rectangle per side, each in its own border-<side>-color,
     // honoring border-style (dashed/dotted via dash patterns, double as two
@@ -670,6 +706,7 @@ fn paint_box_inner(
     for &ci in &order {
         paint_box(cr, &b.children[ci], b.width, images, metrics);
     }
+    table_border::paint(cr, b);
     if clip {
         cr.restore().unwrap();
     }

@@ -16,6 +16,7 @@ pub mod box_tree;
 mod counter_style;
 mod counters;
 pub mod layout;
+mod table_border;
 
 pub use box_tree::{
     build_box_tree, parse_track_list, AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing,
@@ -43,7 +44,8 @@ tfoot { display: table-footer-group }
 tr { display: table-row }
 td, th { display: table-cell }
 th { font-weight: bold; text-align: center }
-col, colgroup { display: none }
+col { display: table-column }
+colgroup { display: table-column-group }
 head, title, script, style, meta, link, base, template, noscript { display: none }
 li { display: list-item }
 ol { list-style-type: decimal }

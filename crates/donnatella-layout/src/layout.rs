@@ -11,8 +11,10 @@ use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
     ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Position,
-    ResolvedProps, TableLayout, TableRowGroupKind, TableRules, TextAlign, VAlign,
+    ResolvedProps, TableCellBackground, TableColumnStyle, TableLayout, TableRowGroupKind, TableRules,
+    TableTrackStyle, TextAlign, VAlign, Visibility,
 };
+use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
 use donnatella_css::{Color, FontSpec, Length};
 use donnatella_dom::NodeId;
 use std::cell::Cell;
@@ -50,6 +52,10 @@ pub trait FontMetrics {
     fn text_width(&self, text: &str, font: &FontSpec) -> f64;
     /// natural line height in px for the font
     fn natural_line_height(&self, font: &FontSpec) -> f64;
+    /// Position of the painted text baseline relative to the top of the run.
+    fn text_baseline(&self, _text: &str, font: &FontSpec) -> f64 {
+        self.natural_line_height(font) * 0.8
+    }
     /// width of `text` with `letter-spacing`/`word-spacing` (px) applied.
     /// Default: arithmetic on top of `text_width`.
     fn text_width_spacing(&self, text: &str, font: &FontSpec, letter_spacing: f64, word_spacing: f64) -> f64 {
@@ -1646,11 +1652,16 @@ fn collect_table_rows(children: Vec<BoxNode>) -> TableRows {
                 if !anonymous.is_empty() {
                     bodies.push(std::mem::take(&mut anonymous));
                 }
-                let rows = child
+                let mut rows: Vec<_> = child
                     .children
                     .into_iter()
                     .filter(|row| row.props.display == Display::TableRow)
                     .collect();
+                if let Some(first) = rows.first_mut() {
+                    first.table_row_group_style = Some(std::sync::Arc::new(TableTrackStyle {
+                        props: child.props,
+                    }));
+                }
                 match child.table_row_group_kind {
                     TableRowGroupKind::Header if header.is_none() => header = Some(rows),
                     TableRowGroupKind::Footer if footer.is_none() => footer = Some(rows),
@@ -1700,6 +1711,64 @@ fn collect_table_rows(children: Vec<BoxNode>) -> TableRows {
     TableRows { rows, groups, captions }
 }
 
+fn table_height_value(
+    value: Option<Length>,
+    props: &ResolvedProps,
+    percentage_base: Option<f64>,
+    l: &Layout,
+) -> Option<f64> {
+    match value? {
+        Length::Auto => None,
+        Length::Percent(_) if percentage_base.is_none() => None,
+        value => Some(l.resolve_len(&value, props, percentage_base).max(0.0)),
+    }
+}
+
+fn cell_vertical_edges(cell: &BoxNode, l: &Layout) -> f64 {
+    [0, 2].into_iter().map(|side| {
+        l.resolve_len(&cell.props.padding[side], &cell.props, Some(cell.width))
+            + l.resolve_len(&cell.props.border_width[side], &cell.props, None)
+    }).sum()
+}
+
+fn first_table_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
+    if matches!(node.props.position, Position::Absolute | Position::Fixed)
+        || node.props.float != FloatSide::None
+    {
+        return None;
+    }
+    if node.kind == BoxKind::Line {
+        let baseline = node.children.iter().filter_map(|child| match child.kind {
+            BoxKind::TextRun | BoxKind::Marker if !child.text.is_empty() => {
+                Some(child.y + l.metrics.text_baseline(&child.text, &child.props.font))
+            }
+            BoxKind::Replaced => Some(child.y + child.height),
+            BoxKind::InlineBlock => {
+                Some(last_inline_baseline(child, l).unwrap_or(child.y + child.height))
+            }
+            _ => None,
+        }).reduce(f64::max);
+        return baseline.or(Some(node.y + node.height));
+    }
+    if node.kind == BoxKind::TableRow {
+        return node.children.iter().filter_map(|cell| first_table_baseline(cell, l)).reduce(f64::max)
+            .or(Some(node.y + node.height));
+    }
+    node.children.iter().find_map(|child| first_table_baseline(child, l))
+}
+
+fn last_inline_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
+    if matches!(node.props.position, Position::Absolute | Position::Fixed)
+        || node.props.float != FloatSide::None
+    {
+        return None;
+    }
+    if node.kind == BoxKind::Line || node.props.display == Display::InlineTable {
+        return first_table_baseline(node, l);
+    }
+    node.children.iter().rev().find_map(|child| last_inline_baseline(child, l))
+}
+
 /// Lay out a `display: table` box (CSS 2.1 §17.5): automatic or fixed table
 /// layout, `colspan`/`rowspan`, `border-collapse` with full conflict
 /// resolution (§17.6.2.1), `border-spacing`, `caption-side`, and the HTML
@@ -1714,6 +1783,8 @@ fn layout_table_f(
     floats: &mut Vec<FloatRect>,
     cb: Cb,
 ) -> f64 {
+    b.table_cell_backgrounds.clear();
+    CollapsedGrid::restore(b);
     let props = b.props.clone();
     let margin = [
         l.resolve_len(&props.margin[0], &props, Some(containing_width)),
@@ -1759,6 +1830,11 @@ fn layout_table_f(
     let TableRows { mut rows, groups, captions } =
         collect_table_rows(std::mem::take(&mut b.children));
     let group_starts: Vec<_> = groups.iter().map(|group| group.start).collect();
+    if collapse {
+        for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
+            CollapsedGrid::restore(cell);
+        }
+    }
     // HTML cellpadding: default padding for cells without CSS padding
     if let Some(cp) = b.cell_padding {
         for row in &mut rows {
@@ -1836,6 +1912,63 @@ fn layout_table_f(
             placements.push(pl);
         }
     }
+
+    // Resolve collapsed edges before measuring cell widths. Only winning
+    // borders contribute to the cells' intrinsic sizes.
+    let collapsed_grid = if collapse {
+        let mut grid = CollapsedGrid::new(nrows, ncols, props.direction_rtl);
+        let resolve = |width: &Length, style: &ResolvedProps| l.resolve_len(width, style, None);
+        grid.offer(0..nrows, 0..ncols, BorderOrigin::Table, &props, resolve);
+        let column_range = |start, end| {
+            if props.direction_rtl { ncols - end..ncols - start } else { start..end }
+        };
+        let column_styles = &b.table_columns[..b.table_columns.len().min(ncols)];
+        for (column, track) in column_styles.iter().enumerate() {
+            if let Some(style) = &track.column {
+                grid.offer(0..nrows, column_range(column, column + 1), BorderOrigin::Column, &style.props, resolve);
+            }
+        }
+        let mut start = 0;
+        while start < column_styles.len() {
+            let mut end = start + 1;
+            if let Some(group) = &column_styles[start].group {
+                while column_styles.get(end).and_then(|track| track.group.as_ref())
+                    .is_some_and(|next| std::sync::Arc::ptr_eq(group, next))
+                {
+                    end += 1;
+                }
+                grid.offer(0..nrows, column_range(start, end), BorderOrigin::ColumnGroup, &group.props, resolve);
+            }
+            start = end;
+        }
+        for (index, &start) in group_starts.iter().enumerate() {
+            if let Some(group) = &rows[start].table_row_group_style {
+                let end = group_starts.get(index + 1).copied().unwrap_or(nrows);
+                grid.offer(start..end, 0..ncols, BorderOrigin::RowGroup, &group.props, resolve);
+            }
+        }
+        for (r, (row, placement)) in rows.iter().zip(&placements).enumerate() {
+            grid.offer(r..r + 1, 0..ncols, BorderOrigin::Row, &row.props, resolve);
+            for (cell, &(col, cs, rs)) in row.children.iter().zip(placement) {
+                grid.offer(r..r + rs, column_range(col, col + cs), BorderOrigin::Cell, &cell.props, resolve);
+            }
+        }
+        for (r, placement) in placements.iter().enumerate() {
+            for &(col, cs, rs) in placement {
+                grid.suppress_interior(r..r + rs, column_range(col, col + cs));
+            }
+        }
+        grid.apply_table(b);
+        for (r, (row, placement)) in rows.iter_mut().zip(&placements).enumerate() {
+            row.suppress_border_paint = true;
+            for (cell, &(col, cs, rs)) in row.children.iter_mut().zip(placement) {
+                grid.apply_cell(cell, r..r + rs, column_range(col, col + cs));
+            }
+        }
+        Some(grid)
+    } else {
+        None
+    };
 
     // pass 2: column widths
     let spacing_total = (ncols + 1) as f64 * hs;
@@ -1971,132 +2104,7 @@ fn layout_table_f(
         }
     }
 
-    // pass 3: borders.
-    // A candidate border on one grid line; in collapse mode the winner per
-    // line is picked by CSS 2.1 §17.6.2.1: `hidden` beats everything, then
-    // wider beats narrower, then style rank (double > solid > dashed >
-    // dotted > ridge > outset > groove > inset), then source priority
-    // (cell > row > table; row groups are flattened away here).
-    #[derive(Clone, Copy)]
-    struct Cand {
-        width: f64,
-        style: BorderStyle,
-        color: Color,
-        prio: u8,
-    }
-    fn beats(a: &Cand, b: &Cand) -> bool {
-        if a.style == BorderStyle::Hidden {
-            return b.style != BorderStyle::Hidden;
-        }
-        if b.style == BorderStyle::Hidden {
-            return false;
-        }
-        if (a.width - b.width).abs() > 0.001 {
-            return a.width > b.width;
-        }
-        if a.style.rank() != b.style.rank() {
-            return a.style.rank() > b.style.rank();
-        }
-        a.prio > b.prio
-    }
-    if collapse {
-        let mut vert = vec![
-            Cand { width: 0.0, style: BorderStyle::None, color: props.border_color[3], prio: 0 };
-            ncols + 1
-        ];
-        let mut horiz = vec![
-            Cand { width: 0.0, style: BorderStyle::None, color: props.border_color[0], prio: 0 };
-            nrows + 1
-        ];
-        // table borders (priority 0)
-        vert[0] = Cand { width: border[3], style: props.border_style[3], color: props.border_color[3], prio: 0 };
-        vert[ncols] = Cand { width: border[1], style: props.border_style[1], color: props.border_color[1], prio: 0 };
-        horiz[0] = Cand { width: border[0], style: props.border_style[0], color: props.border_color[0], prio: 0 };
-        horiz[nrows] = Cand { width: border[2], style: props.border_style[2], color: props.border_color[2], prio: 0 };
-        // row borders (priority 3)
-        for r in 0..nrows {
-            let rp = &rows[r].props;
-            let ct = Cand {
-                width: l.resolve_len(&rp.border_width[0], rp, None),
-                style: rp.border_style[0],
-                color: rp.border_color[0],
-                prio: 3,
-            };
-            if beats(&ct, &horiz[r]) {
-                horiz[r] = ct;
-            }
-            let cb2 = Cand {
-                width: l.resolve_len(&rp.border_width[2], rp, None),
-                style: rp.border_style[2],
-                color: rp.border_color[2],
-                prio: 3,
-            };
-            if beats(&cb2, &horiz[r + 1]) {
-                horiz[r + 1] = cb2;
-            }
-        }
-        // cell borders (priority 4)
-        for r in 0..nrows {
-            for (i, &(col, cs, rs)) in placements[r].iter().enumerate() {
-                let cp = &rows[r].children[i].props;
-                let mut offer = |side: usize, line: &mut Cand| {
-                    let c = Cand {
-                        width: l.resolve_len(&cp.border_width[side], cp, None),
-                        style: cp.border_style[side],
-                        color: cp.border_color[side],
-                        prio: 4,
-                    };
-                    if beats(&c, line) {
-                        *line = c;
-                    }
-                };
-                offer(3, &mut vert[col]);
-                offer(1, &mut vert[col + cs]);
-                offer(0, &mut horiz[r]);
-                offer(2, &mut horiz[(r + rs).min(nrows)]);
-            }
-        }
-        // none/hidden winners paint nothing
-        for c in vert.iter_mut().chain(horiz.iter_mut()) {
-            if matches!(c.style, BorderStyle::None | BorderStyle::Hidden) {
-                c.width = 0.0;
-            }
-        }
-        // outer lines go to the table box at full width; internal lines are
-        // centered on the grid line: half onto each adjacent cell
-        b.props.border_width = [
-            Length::Px(horiz[0].width),
-            Length::Px(vert[ncols].width),
-            Length::Px(horiz[nrows].width),
-            Length::Px(vert[0].width),
-        ];
-        b.props.border_style = [horiz[0].style, vert[ncols].style, horiz[nrows].style, vert[0].style];
-        b.props.border_color = [horiz[0].color, vert[ncols].color, horiz[nrows].color, vert[0].color];
-        for r in 0..nrows {
-            for (i, &(col, cs, rs)) in placements[r].iter().enumerate() {
-                let cell = &mut rows[r].children[i];
-                let bottom = (r + rs).min(nrows);
-                cell.props.border_width = [
-                    Length::Px(if r == 0 { 0.0 } else { horiz[r].width / 2.0 }),
-                    Length::Px(if col + cs == ncols { 0.0 } else { vert[col + cs].width / 2.0 }),
-                    Length::Px(if bottom == nrows { 0.0 } else { horiz[bottom].width / 2.0 }),
-                    Length::Px(if col == 0 { 0.0 } else { vert[col].width / 2.0 }),
-                ];
-                cell.props.border_style = [
-                    if r == 0 { BorderStyle::None } else { horiz[r].style },
-                    if col + cs == ncols { BorderStyle::None } else { vert[col + cs].style },
-                    if bottom == nrows { BorderStyle::None } else { horiz[bottom].style },
-                    if col == 0 { BorderStyle::None } else { vert[col].style },
-                ];
-                cell.props.border_color = [
-                    if r == 0 { cell.props.border_color[0] } else { horiz[r].color },
-                    if col + cs == ncols { cell.props.border_color[1] } else { vert[col + cs].color },
-                    if bottom == nrows { cell.props.border_color[2] } else { horiz[bottom].color },
-                    if col == 0 { cell.props.border_color[3] } else { vert[col].color },
-                ];
-            }
-        }
-    } else {
+    if !collapse {
         // separate-borders model: the HTML `rules` attribute draws 1px
         // interior lines on cells that have no CSS border of their own
         let one = Length::Px(1.0);
@@ -2174,60 +2182,118 @@ fn layout_table_f(
         cols[col..(col + cs).min(ncols)].iter().sum::<f64>() + (cs.saturating_sub(1)) as f64 * hs
     };
     let cell_x_of = |col: usize| -> f64 { content_x + cols[..col].iter().sum::<f64>() + col as f64 * hs };
-    let mut cell_h: Vec<Vec<f64>> = Vec::with_capacity(nrows);
-    for r in 0..nrows {
-        let mut hs_row = Vec::new();
-        for (i, cell) in rows[r].children.iter_mut().enumerate() {
-            let (col, cs, _rs) = placements[r][i];
+    let mut cell_baselines = Vec::with_capacity(nrows);
+    let mut row_baselines = Vec::with_capacity(nrows);
+    for (row, placement) in rows.iter_mut().zip(&placements) {
+        let mut baselines = Vec::with_capacity(placement.len());
+        for (cell, &(col, cs, _)) in row.children.iter_mut().zip(placement) {
             let cw = cell_w_of(col, cs);
-            // the cell's border-box width is exactly the column width
-            let h = layout_block_f(cell, cell_x_of(col), 0.0, cw, l, floats, cb);
+            // Specified cell heights constrain row sizing, not the natural
+            // height used for vertical alignment.
+            let height = cell.props.height.take();
+            let min_height = cell.props.min_height.take();
+            let max_height = cell.props.max_height.take();
+            layout_block_f(cell, cell_x_of(col), 0.0, cw, l, floats, cb);
+            cell.props.height = height;
+            cell.props.min_height = min_height;
+            cell.props.max_height = max_height;
             cell.width = cw;
-            hs_row.push(h);
+            let baseline = if cell.props.vertical_align == VAlign::Baseline {
+                let baseline = first_table_baseline(cell, l).map(|baseline| baseline - cell.y);
+                baseline.or_else(|| {
+                    cell.children.iter().any(|child| {
+                        child.props.float == FloatSide::None
+                            && !matches!(child.props.position, Position::Absolute | Position::Fixed)
+                    }).then(|| cell.height
+                        - l.resolve_len(&cell.props.padding[2], &cell.props, Some(cell.width))
+                        - l.resolve_len(&cell.props.border_width[2], &cell.props, None))
+                })
+            } else {
+                None
+            };
+            baselines.push(baseline);
         }
-        cell_h.push(hs_row);
+        row_baselines.push(baselines.iter().flatten().copied().fold(0.0, f64::max));
+        cell_baselines.push(baselines);
     }
-    // row heights: rowspan==1 cells set them; rowspan>1 cells stretch rows
-    let mut row_h: Vec<_> = rows.iter().map(|row| {
-        row.props.height
-            .filter(|value| !matches!(value, Length::Percent(_) | Length::Auto))
-            .map_or(0.0, |value| l.resolve_len(&value, &row.props, None).max(0.0))
-    }).collect();
-    for r in 0..nrows {
-        for (i, &(_col, _cs, rs)) in placements[r].iter().enumerate() {
-            if rs == 1 {
-                row_h[r] = row_h[r].max(cell_h[r][i]);
-            }
-        }
-    }
-    for r in 0..nrows {
-        for (i, &(_col, _cs, rs)) in placements[r].iter().enumerate() {
-            if rs > 1 {
-                let end = (r + rs).min(nrows);
-                let spanned: f64 = (r..end).map(|x| row_h[x]).sum();
-                if cell_h[r][i] > spanned {
-                    let deficit = (cell_h[r][i] - spanned) / (end - r) as f64;
-                    for rr in r..end {
-                        row_h[rr] += deficit;
-                    }
+    let baseline_offset = |row: usize, cell: usize| {
+        cell_baselines[row][cell].map_or(0.0, |baseline| (row_baselines[row] - baseline).max(0.0))
+    };
+
+    let grid_edges = vs * (nrows + 1) as f64 + border[0] + border[2] + padding[0] + padding[2];
+    let row_budget = (table_min_height - grid_edges).max(0.0);
+    let definite_height = resolve_table_height(props.height).map(|_| row_budget);
+    let measure_rows = |percentage_base| {
+        let mut heights: Vec<_> = rows.iter().map(|row| {
+            table_height_value(row.props.height, &row.props, percentage_base, l).unwrap_or(0.0)
+        }).collect();
+        let mut spans = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            for (i, cell) in row.children.iter().enumerate() {
+                let (_, _, rs) = placements[r][i];
+                let extra = cell_vertical_edges(cell, l);
+                let height = |value| table_height_value(value, &cell.props, percentage_base, l)
+                    .map(|h| match cell.props.box_sizing {
+                        crate::box_tree::BoxSizing::BorderBox => h.max(extra),
+                        _ => h + extra,
+                    });
+                let mut specified = height(cell.props.height).unwrap_or(0.0);
+                if let Some(maximum) = height(cell.props.max_height) {
+                    specified = specified.min(maximum);
+                }
+                specified = specified.max(height(cell.props.min_height).unwrap_or(0.0));
+                let minimum = specified.max(cell.height + baseline_offset(r, i));
+                if rs == 1 {
+                    heights[r] = heights[r].max(minimum);
+                } else {
+                    spans.push((r, rs, minimum));
                 }
             }
         }
+        for (start, span, minimum) in spans {
+            let covered = &mut heights[start..start + span];
+            let spanned = covered.iter().sum::<f64>() + vs * (span - 1) as f64;
+            let extra = ((minimum - spanned) / span as f64).max(0.0);
+            for height in covered {
+                *height += extra;
+            }
+        }
+        heights
+    };
+    let mut row_h = measure_rows(None);
+    let base_total = row_h.iter().sum::<f64>();
+    if let Some(base) = definite_height {
+        let reference = measure_rows(Some(base));
+        let growth = reference.iter().zip(&row_h).map(|(target, old)| (target - old).max(0.0)).sum::<f64>();
+        if growth > 0.0 {
+            let fraction = ((row_budget - base_total) / growth).clamp(0.0, 1.0);
+            for (old, target) in row_h.iter_mut().zip(reference) {
+                *old += (target - *old).max(0.0) * fraction;
+            }
+        }
     }
-    let grid_height = row_h.iter().sum::<f64>() + vs * nrows as f64
-        + border[0] + border[2] + padding[0] + padding[2];
-    if table_min_height > grid_height {
-        let mut auto_rows: Vec<_> = rows.iter().enumerate()
-            .filter(|&(_, row)| matches!(row.props.height, None | Some(Length::Auto))
-                && row.children.iter().all(|cell| matches!(cell.props.height, None | Some(Length::Auto))))
+    let extra = row_budget - row_h.iter().sum::<f64>();
+    if extra > 0.0 {
+        let has_height = |props: &ResolvedProps| {
+            table_height_value(props.height, props, definite_height, l).is_some()
+        };
+        let auto_rows: Vec<_> = rows.iter().enumerate()
+            .filter(|(_, row)| !has_height(&row.props) && !row.children.iter().any(|cell| has_height(&cell.props)))
             .map(|(index, _)| index)
             .collect();
         if auto_rows.is_empty() {
-            auto_rows.extend(0..nrows);
-        }
-        let extra = (table_min_height - grid_height) / auto_rows.len() as f64;
-        for index in auto_rows {
-            row_h[index] += extra;
+            // Weight the extra space by the existing row heights when every
+            // row has a height. Empty rows split it equally if all are empty.
+            let total = row_budget - extra;
+            for height in &mut row_h {
+                let share = if total > 0.0 { *height / total } else { 1.0 / nrows as f64 };
+                *height += extra * share;
+            }
+        } else {
+            let share = extra / auto_rows.len() as f64;
+            for index in auto_rows {
+                row_h[index] += share;
+            }
         }
     }
     // pass 5: final positions — captions above/below, rows top-to-bottom, and
@@ -2272,22 +2338,19 @@ fn layout_table_f(
             let end = (r + rs).min(nrows);
             let spanned = (r..end).map(|x| row_h[x]).sum::<f64>() + vs * (end - r - 1) as f64;
             // vertical-align: shift the cell's content inside the spanned height
-            let cp = cell.props.clone();
-            let cpad_t = l.resolve_len(&cp.padding[0], &cp, Some(cell.width));
-            let cpad_b = l.resolve_len(&cp.padding[2], &cp, Some(cell.width));
-            let cb_t = l.resolve_len(&cp.border_width[0], &cp, None);
-            let cb_b = l.resolve_len(&cp.border_width[2], &cp, None);
-            let avail = (spanned - cpad_t - cpad_b - cb_t - cb_b).max(0.0);
-            let inner = (cell.height - cpad_t - cpad_b - cb_t - cb_b).max(0.0);
-            let dy = match cp.vertical_align {
-                VAlign::Top | VAlign::Baseline => 0.0, // baseline ≈ top (approximation)
-                VAlign::Middle => ((avail - inner) / 2.0).max(0.0),
-                VAlign::Bottom => (avail - inner).max(0.0),
+            let extra = (spanned - cell.height).max(0.0);
+            let dy = match cell.props.vertical_align {
+                VAlign::Top => 0.0,
+                VAlign::Baseline => baseline_offset(r, i),
+                VAlign::Middle => extra / 2.0,
+                VAlign::Bottom => extra,
             };
             translate(cell, cx - cell.x, row_y - cell.y);
             if dy > 0.0 {
-                for c in &mut cell.children {
-                    translate(c, 0.0, dy);
+                for child in &mut cell.children {
+                    if !matches!(child.props.position, Position::Absolute | Position::Fixed) {
+                        translate(child, 0.0, dy);
+                    }
                 }
             }
             cell.height = spanned;
@@ -2298,18 +2361,62 @@ fn layout_table_f(
         rows[r].height = row_h[r];
         cursor_y += row_h[r] + vs;
     }
+    if let Some(grid) = collapsed_grid {
+        b.collapsed_borders = grid.paint_segments(
+            &cols, &row_h, content_x - b.x, rows[0].y - b.y, border,
+        );
+    }
     // bottom captions below the grid
-    let mut cap_end = cursor_y - vs;
+    let mut cap_end = cursor_y;
     for cap in &mut cap_bottom {
         let h = layout_block_f(cap, b.x, cap_end, b.width, l, floats, cb);
         cap_end += h;
     }
     cursor_y = cap_end + vs;
+    b.table_cell_backgrounds = table_cell_backgrounds(&mut rows, &placements, &b.table_columns);
     b.children = cap_top;
     b.children.extend(rows);
     b.children.extend(cap_bottom);
     b.height = (cursor_y - vs - b.y) + padding[2] + border[2];
     (b.y - y) + b.height + margin[2]
+}
+
+/// Collect the lower solid-color layers at each originating cell. The
+/// cell bounds include its spans and leave separated border gaps unpainted.
+fn table_cell_backgrounds(
+    rows: &mut [BoxNode],
+    placements: &[Vec<(usize, usize, usize)>],
+    columns: &[TableColumnStyle],
+) -> Vec<TableCellBackground> {
+    fn color(props: &ResolvedProps) -> Option<Color> {
+        props.background.filter(|color| props.visibility == Visibility::Visible && color.a > 0.0)
+    }
+
+    let mut backgrounds = Vec::new();
+    let mut group_color = None;
+    for (row, placements) in rows.iter_mut().zip(placements) {
+        if row.table_row_group_start {
+            group_color = row.table_row_group_style.as_ref().and_then(|style| color(&style.props));
+        }
+        let row_color = color(&row.props);
+        row.table_paints_row_color = true;
+        for (cell, &(col, _, _)) in row.children.iter().zip(placements) {
+            let column = columns.get(col);
+            let group = column.and_then(|track| track.group.as_ref()).and_then(|style| color(&style.props));
+            let column = column.and_then(|track| track.column.as_ref()).and_then(|style| color(&style.props));
+            let layers = [group, column, group_color, row_color];
+            if layers.iter().any(Option::is_some) && cell.width > 0.0 && cell.height > 0.0 {
+                backgrounds.push(TableCellBackground {
+                    x: cell.x,
+                    y: cell.y,
+                    width: cell.width,
+                    height: cell.height,
+                    layers,
+                });
+            }
+        }
+    }
+    backgrounds
 }
 
 /// Compute the (w, h) of a replaced box: CSS width/height > HTML width/height
@@ -2434,6 +2541,10 @@ fn translate(b: &mut BoxNode, dx: f64, dy: f64) {
     if let Some(marker) = &mut b.outside_marker {
         marker.x += dx;
         marker.y += dy;
+    }
+    for background in &mut b.table_cell_backgrounds {
+        background.x += dx;
+        background.y += dy;
     }
     for c in &mut b.children {
         translate(c, dx, dy);

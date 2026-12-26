@@ -1,8 +1,8 @@
 //! Parsing and shorthand expansion for the CSS list-style properties.
 
 use crate::counters::{parse_counter_values, CounterProperty};
+use crate::values::{css_wide, top_level_components};
 use crate::{Declaration, Token};
-use std::ops::Range;
 
 pub(crate) const LONGHANDS: [(&str, &str); 3] = [
     ("list-style-type", "disc"),
@@ -15,39 +15,6 @@ fn ident(token: &Token) -> Option<String> {
         Token::Ident(value) => Some(value.to_ascii_lowercase()),
         _ => None,
     }
-}
-
-fn css_wide(value: &str) -> bool {
-    matches!(
-        value,
-        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-    )
-}
-
-// Split a flat token run into top-level components. Function arguments
-// (including spaces between gradient stops) belong to the same component.
-fn components(tokens: &[Token]) -> Option<Vec<Range<usize>>> {
-    let mut values = Vec::new();
-    let mut start = 0;
-    let mut depth = 0usize;
-    for (index, token) in tokens.iter().enumerate() {
-        if depth == 0 {
-            if matches!(token, Token::WhiteSpace) {
-                continue;
-            }
-            start = index;
-        }
-        match token {
-            Token::Function(_) | Token::Delim('(') => depth += 1,
-            Token::Delim(')') => depth = depth.checked_sub(1)?,
-            Token::BadString | Token::BadUrl => return None,
-            _ => {}
-        }
-        if depth == 0 {
-            values.push(start..index + 1);
-        }
-    }
-    (depth == 0).then_some(values)
 }
 
 fn valid_type(value: &[Token]) -> bool {
@@ -126,7 +93,7 @@ fn shorthand(decl: &Declaration) -> Option<Vec<Declaration>> {
     }
     let mut values = [None, None, None];
     let mut none = 0;
-    for part in components(&decl.value)? {
+    for part in top_level_components(&decl.value)? {
         let value = &decl.value[part];
         let slot = if matches!(value, [Token::Ident(v)] if v.eq_ignore_ascii_case("none")) {
             none += 1;
@@ -191,7 +158,7 @@ pub(crate) fn cascade_declarations(decl: Declaration) -> Vec<Declaration> {
             return vec![decl];
         }
     }
-    if components(&decl.value).is_some_and(|parts| parts.len() == 1) && validator(&decl.value) {
+    if top_level_components(&decl.value).is_some_and(|parts| parts.len() == 1) && validator(&decl.value) {
         vec![decl]
     } else {
         Vec::new()

@@ -2,6 +2,7 @@
 
 use crate::tokenizer::Token;
 use std::fmt::Write;
+use std::ops::Range;
 
 /// A component value is just a token (plus simple blocks handled by the
 /// parser as nested token runs).
@@ -102,6 +103,39 @@ pub fn serialize_declaration(d: &Declaration, out: &mut String) {
         out.push_str(" !important");
     }
     out.push_str("; ");
+}
+
+pub(crate) fn css_wide(value: &str) -> bool {
+    matches!(
+        value,
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+    )
+}
+
+/// Split a flat token run into top-level components. Function arguments
+/// (including spaces between gradient stops) belong to the same component.
+pub(crate) fn top_level_components(tokens: &[Token]) -> Option<Vec<Range<usize>>> {
+    let mut values = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        if depth == 0 {
+            if matches!(token, Token::WhiteSpace) {
+                continue;
+            }
+            start = index;
+        }
+        match token {
+            Token::Function(_) | Token::Delim('(') => depth += 1,
+            Token::Delim(')') => depth = depth.checked_sub(1)?,
+            Token::BadString | Token::BadUrl => return None,
+            _ => {}
+        }
+        if depth == 0 {
+            values.push(start..index + 1);
+        }
+    }
+    (depth == 0).then_some(values)
 }
 
 /// Render a token run back to CSS text (lossy but stable).

@@ -583,3 +583,98 @@ fn invalid_counter_values_do_not_enter_the_cascade() {
         assert_eq!(values[0].integer, Some(expected));
     }
 }
+
+#[test]
+fn physical_border_shorthands_compete_in_the_longhand_cascade() {
+    let doc = donnatella_html::parse(
+        "<p id=early></p><p id=late></p><p id=inline style='border: thin solid lime'></p>",
+    );
+    let styles = compute_styles(
+        &doc,
+        r#"
+        #early { border-top: 2px solid red; border: 4px dotted blue }
+        #late { border: 4px dotted blue; border-left-width: thick; border-width: 1px 2px 3px }
+        #late { border-right: double; border-top-color: green }
+        #inline { border-bottom: thick dashed red !important; border-right-color: blue }
+        "#,
+    );
+    let get = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+    let early = get("early");
+    assert_eq!(early.get("border-top-width"), Some("4px"));
+    assert_eq!(early.get("border-top-style"), Some("dotted"));
+    assert_eq!(early.get("border-top-color"), Some("blue"));
+
+    let late = get("late");
+    assert_eq!(late.get("border-left-width"), Some("2px"));
+    assert_eq!(late.get("border-bottom-width"), Some("3px"));
+    assert_eq!(late.get("border-right-width"), Some("3px"));
+    assert_eq!(late.get("border-right-style"), Some("double"));
+    assert_eq!(late.get("border-right-color"), Some("currentcolor"));
+    assert_eq!(late.get("border-top-color"), Some("green"));
+
+    let inline = get("inline");
+    assert_eq!(inline.get("border-bottom-width"), Some("5px"));
+    assert_eq!(inline.get("border-bottom-style"), Some("dashed"));
+    assert_eq!(inline.get("border-bottom-color"), Some("red"));
+    assert_eq!(inline.get("border-right-color"), Some("lime"));
+    assert_eq!(inline.get("border-left-width"), Some("1px"));
+}
+
+#[test]
+fn border_shorthand_parses_color_functions_and_ignores_invalid_declarations() {
+    let doc = donnatella_html::parse("<p id=border></p>");
+    let styles = compute_styles(
+        &doc,
+        r#"p {
+            border-left: rgba(20, 40, 60, 0.5) currentColor dashed;
+            border-left: RGB(20, 40, 60) DOUBLE 2px;
+            border-left: -3px solid red !important;
+            border-left: 10% solid red !important;
+            border-left: dashed dotted cyan !important;
+            border-left: solid bogus !important;
+            border-left: inherit solid !important;
+            border-left-width: auto !important;
+            border-left-color: red blue !important;
+            border-width: 1px invalid 2px !important;
+            border-top: transparent;
+        }"#,
+    );
+    let border = &styles[&doc.get_element_by_id("border").unwrap()];
+    assert_eq!(border.get("border-left-width"), Some("2px"));
+    assert_eq!(border.get("border-left-style"), Some("double"));
+    assert_eq!(
+        donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(
+            border.get("border-left-color").unwrap(),
+        )),
+        Some(donnatella_css::Color { r: 20, g: 40, b: 60, a: 1.0 }),
+    );
+    assert_eq!(border.get("border-top-width"), Some("3px"));
+    assert_eq!(border.get("border-top-style"), Some("none"));
+    assert_eq!(border.get("border-top-color"), Some("transparent"));
+    assert_eq!(border.get("border-bottom-style"), None);
+}
+
+#[test]
+fn border_shorthand_css_wide_keywords_apply_to_every_component() {
+    let doc = donnatella_html::parse("<div><p id=border></p></div>");
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.set_user_agent_stylesheet_text("#border { border-bottom: thin dotted gray }");
+    engine.add_stylesheet_text(
+        r#"div { border-top: thin dashed red }
+           p { border: 5px solid blue; border-top: inherit;
+               border-right: unset; border-left: initial; border-bottom: revert }"#,
+    );
+    let styles = engine.compute_all(&doc);
+    let border = &styles[&doc.get_element_by_id("border").unwrap()];
+    assert_eq!(border.get("border-top-width"), Some("1px"));
+    assert_eq!(border.get("border-top-style"), Some("dashed"));
+    assert_eq!(border.get("border-top-color"), Some("red"));
+    for edge in ["right", "left"] {
+        assert_eq!(border.get(&format!("border-{edge}-width")), Some("3px"));
+        assert_eq!(border.get(&format!("border-{edge}-style")), Some("none"));
+        assert_eq!(border.get(&format!("border-{edge}-color")), Some("currentcolor"));
+    }
+    assert_eq!(border.get("border-bottom-width"), Some("1px"));
+    assert_eq!(border.get("border-bottom-style"), Some("dotted"));
+    assert_eq!(border.get("border-bottom-color"), Some("gray"));
+}

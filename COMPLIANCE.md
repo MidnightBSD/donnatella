@@ -530,6 +530,30 @@ positioning approximations.
 [CSS table layout](https://drafts.csswg.org/css-tables-3/) ·
 [HTML table model](https://html.spec.whatwg.org/multipage/tables.html#table-model).
 
+### Table paint and row sizing
+
+- Collapsed-border conflicts are resolved per grid segment across cells,
+  rows, row groups, columns, column groups, and the table. Edges inside
+  spanning cells are suppressed. Physical side border shorthands cascade
+  with the corresponding longhands.
+- Solid colors paint in table, column-group, column, row-group, row, and
+  cell order. Both HTML column elements and CSS-generated columns can
+  contribute these layers. Separated spacing shows the table background.
+- Baseline-aligned cells use the first in-flow content baseline. Definite
+  row and cell heights are combined with their content minimums. Percentage
+  heights on rows and cells contribute when the table height is definite.
+
+On the pinned WPT revision above, exact static CSS Tables matches rose
+from 35/155 to 50/155. The screen subset improved from 33/151 to 48/151.
+CSS Lists improved from 124/160 to 125/160, with all three independent
+controls passing. Both runs reported zero HTTP resource errors.
+
+Open rendering cases include collapsed-border joins and relief styles,
+some collapsed visibility and paint ordering, track background images,
+empty-cell and missing-cell backgrounds, absolute positioning in baseline
+cells, and percentage heights on cell descendants and row groups.
+[CSS table layout](https://drafts.csswg.org/css-tables-3/).
+
 ### Table DOM operations
 
 The JavaScript bindings expose live table and section `rows`, table
@@ -546,9 +570,11 @@ The GTK browser exposes visible HTML tables with rows, data cells, and
 row and column headers. It uses accessible labels or captions for table
 names, carries row and column counts and spans, and links data cells to
 explicit `headers` and common scoped headers. The GTK accessibility tree
-and header relations passed an isolated Xvfb check. Complete HTML/ARIA
-header assignment, native assistive-technology navigation, and accessibility
-for the surrounding page still need coverage.
+and header relations passed an isolated Xvfb check. An AT-SPI client also
+queried the table, rows, row header, data cell, and its header relations.
+The tested GTK backend exposed column headers as fillers despite their
+GTK roles. Complete HTML/ARIA header assignment, screen reader navigation,
+and accessibility for the surrounding page still need coverage.
 [HTML accessibility mappings](https://www.w3.org/TR/html-aam-1.0/) ·
 [GTK accessibility relations](https://docs.gtk.org/gtk4/enum.AccessibleRelation.html).
 

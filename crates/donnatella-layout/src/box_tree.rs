@@ -19,6 +19,8 @@ pub enum Display {
     Table,
     InlineTable,
     TableRowGroup,
+    TableColumn,
+    TableColumnGroup,
     TableRow,
     TableCell,
     TableCaption,
@@ -798,6 +800,49 @@ impl TableRowGroupKind {
     }
 }
 
+/// Style of a table track or group that does not have its own paint box.
+#[derive(Clone, Debug)]
+pub(crate) struct TableTrackStyle {
+    pub(crate) props: ResolvedProps,
+}
+
+/// A grid column identifies its originating column and group, where authored.
+#[derive(Clone, Debug)]
+pub(crate) struct TableColumnStyle {
+    pub(crate) column: Option<std::sync::Arc<TableTrackStyle>>,
+    pub(crate) group: Option<std::sync::Arc<TableTrackStyle>>,
+}
+
+/// Lower table background layers clipped to an originating cell's border box.
+#[derive(Clone, Debug)]
+pub struct TableCellBackground {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    /// Column group, column, row group, and row, ordered back to front.
+    pub layers: [Option<Color>; 4],
+}
+
+/// One winning border run, in coordinates relative to the table box.
+#[derive(Clone, Debug)]
+pub struct CollapsedBorderSegment {
+    pub horizontal: bool,
+    pub center: f64,
+    pub start: f64,
+    pub end: f64,
+    pub width: f64,
+    pub style: BorderStyle,
+    pub color: Color,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TableBorderStyle {
+    pub(crate) width: [Length; 4],
+    pub(crate) style: [BorderStyle; 4],
+    pub(crate) color: [Color; 4],
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
@@ -833,6 +878,12 @@ pub struct BoxNode {
     pub rowspan: usize,
     pub(crate) table_row_group_kind: TableRowGroupKind,
     pub(crate) table_row_group_start: bool,
+    pub(crate) table_row_group_style: Option<std::sync::Arc<TableTrackStyle>>,
+    pub(crate) table_columns: Vec<TableColumnStyle>,
+    /// Solid-color backgrounds beneath the cells of a laid-out table.
+    pub table_cell_backgrounds: Vec<TableCellBackground>,
+    /// The table has already located this row's color under its origin cells.
+    pub table_paints_row_color: bool,
     /// `<col>`/`<colgroup>` widths collected on a table box
     pub col_widths: Vec<Length>,
     /// the element's computed style set a `border*` property (cells: the
@@ -845,6 +896,9 @@ pub struct BoxNode {
     pub cell_padding: Option<f64>,
     /// `<table rules>` mode, collected on a table box
     pub table_rules: TableRules,
+    pub collapsed_borders: Vec<CollapsedBorderSegment>,
+    pub suppress_border_paint: bool,
+    pub(crate) table_border_style: Option<Box<TableBorderStyle>>,
 }
 
 impl BoxNode {
@@ -871,11 +925,18 @@ impl BoxNode {
             rowspan: 1,
             table_row_group_kind: TableRowGroupKind::Body,
             table_row_group_start: false,
+            table_row_group_style: None,
+            table_columns: Vec::new(),
+            table_cell_backgrounds: Vec::new(),
+            table_paints_row_color: false,
             col_widths: Vec::new(),
             css_border: false,
             css_padding: false,
             cell_padding: None,
             table_rules: TableRules::None,
+            collapsed_borders: Vec::new(),
+            suppress_border_paint: false,
+            table_border_style: None,
         }
     }
 }
@@ -928,7 +989,9 @@ fn display_of(style: &ComputedStyle) -> Display {
         _ => return Display::Inline,
     };
     match value {
-        "none" | "table-column" | "table-column-group" => Display::None,
+        "none" => Display::None,
+        "table-column" => Display::TableColumn,
+        "table-column-group" => Display::TableColumnGroup,
         "block" => Display::Block,
         "grid" => Display::Grid,
         "inline-grid" => Display::InlineGrid,
@@ -1118,10 +1181,6 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             p.border_width[i] = Length::Px(0.0);
         }
     }
-    let bc_default = bc.unwrap_or(Color::BLACK);
-    p.border_color = ident4_opt(style, "border-color")
-        .map(|cols| cols.map(|c| parse_color(&Tokenizer::tokenize(&c)).unwrap_or(bc_default)))
-        .unwrap_or([bc_default; 4]);
     p.background = get("background-color")
         .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
         .or_else(|| {
@@ -1136,16 +1195,29 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.border_collapse = matches!(get("border-collapse"), Some("collapse"));
     p.border_spacing = match get("border-spacing") {
         Some(v) => {
-            let toks = Tokenizer::tokenize(v);
-            let h = parse_length_raw(&toks).unwrap_or(Length::Px(0.0));
-            let vv = if toks.len() > 1 { parse_length_raw(&toks[1..]).unwrap_or(h) } else { h };
-            [h, vv]
+            let tokens = Tokenizer::tokenize(v);
+            let parts = donnatella_css::split_shorthand(&tokens);
+            let horizontal = parts.first().and_then(|value| parse_length_raw(value))
+                .unwrap_or(Length::Px(0.0));
+            let vertical = parts.get(1).and_then(|value| parse_length_raw(value))
+                .unwrap_or(horizontal);
+            [horizontal, vertical]
         }
         None => [Length::Px(0.0); 2],
     };
     p.color = get("color")
         .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
         .unwrap_or(parent_color);
+    let bc_default = bc.unwrap_or(p.color);
+    p.border_color = ident4_opt(style, "border-color")
+        .map(|colors| colors.map(|value| {
+            if value.eq_ignore_ascii_case("currentcolor") {
+                p.color
+            } else {
+                parse_color(&Tokenizer::tokenize(&value)).unwrap_or(bc_default)
+            }
+        }))
+        .unwrap_or([bc_default; 4]);
     p.font = font_from_props(&|n| get(n));
     if p.font.size_px == 16.0 && parent_font.size_px != 16.0 {
         // font-size not set on this element but parent changed: inherit
@@ -1680,7 +1752,7 @@ fn pseudo_box(
         return None;
     }
     let props = resolve_props_inherited(pcs, parent);
-    if props.display == Display::None {
+    if matches!(props.display, Display::None | Display::TableColumn | Display::TableColumnGroup) {
         return None;
     }
     let kind = match props.display {
@@ -1979,7 +2051,8 @@ fn build_children_with(
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let props = resolve_props_inherited(&style, parent);
-                if props.display == Display::None {
+                if matches!(props.display, Display::None | Display::TableColumn | Display::TableColumnGroup) {
+                    // Columns are metadata on the surrounding table box.
                     continue;
                 }
                 if style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"))
@@ -2223,27 +2296,32 @@ fn build_children_with(
                             }
                         }
                     }
-                    if style.get("vertical-align").is_none() {
-                        if let Some(v) = doc.get_attribute(child, "valign") {
-                            let va = match v.to_ascii_lowercase().as_str() {
+                    if style.get("height").is_none() {
+                        b.props.height = doc
+                            .get_attribute(child, "height")
+                            .and_then(|value| parse_html_length(&value));
+                    }
+                    let row_align = if style.get("vertical-align").is_some() {
+                        Some(b.props.vertical_align)
+                    } else {
+                        doc.get_attribute(child, "valign").map(|value| {
+                            match value.to_ascii_lowercase().as_str() {
                                 "top" => VAlign::Top,
                                 "middle" => VAlign::Middle,
                                 "bottom" => VAlign::Bottom,
                                 _ => VAlign::Baseline,
-                            };
-                            for c in &mut b.children {
-                                if c.kind == BoxKind::TableCell {
-                                    let own = match c.element {
-                                        Some(e) => {
-                                            doc.get_attribute(e, "valign").is_some()
-                                                || styles.get(&e).map(|s| s.get("vertical-align").is_some()).unwrap_or(false)
-                                        }
-                                        None => false,
-                                    };
-                                    if !own {
-                                        c.props.vertical_align = va;
-                                    }
-                                }
+                            }
+                        })
+                    };
+                    if let Some(align) = row_align {
+                        for cell in b.children.iter_mut().filter(|cell| cell.kind == BoxKind::TableCell) {
+                            let own = cell.element.is_some_and(|element| {
+                                doc.get_attribute(element, "valign").is_some()
+                                    || styles.get(&element)
+                                        .is_some_and(|style| style.get("vertical-align").is_some())
+                            });
+                            if !own {
+                                cell.props.vertical_align = align;
                             }
                         }
                     }
@@ -2256,7 +2334,7 @@ fn build_children_with(
                     b.props.caption_side = CaptionSide::Bottom;
                 }
                 if is_table {
-                    b.col_widths = collect_col_widths(doc, child, styles);
+                    (b.col_widths, b.table_columns) = collect_table_columns(doc, child, styles, &b.props);
                     // HTML presentational attrs (CSS wins when present)
                     if style.get("border-spacing").is_none() {
                         if let Some(sp) = doc.get_attribute(child, "cellspacing") {
@@ -2269,7 +2347,7 @@ fn build_children_with(
                         .get_attribute(child, "border")
                         .and_then(|v| v.trim().parse::<f64>().ok())
                         .unwrap_or(0.0);
-                    if style.get("border").is_none() && style.get("border-width").is_none() {
+                    if ["border", "border-width", "border-style"].iter().all(|property| style.get(property).is_none()) {
                         // `frame` picks which outer edges get the border
                         // (default: all of them when border > 0)
                         let mut sides = [border_attr > 0.0; 4]; // [t, r, b, l]
@@ -2287,8 +2365,11 @@ fn build_children_with(
                             };
                         }
                         let w = if border_attr > 0.0 { border_attr } else { 1.0 };
-                        for i in 0..4 {
-                            if sides[i] {
+                        for (i, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
+                            if sides[i]
+                                && style.get(&format!("border-{side}-width")).is_none()
+                                && style.get(&format!("border-{side}-style")).is_none()
+                            {
                                 b.props.border_width[i] = Length::Px(w);
                                 b.props.border_style[i] = BorderStyle::Solid;
                             }
@@ -2409,57 +2490,80 @@ fn parse_html_length(a: &str) -> Option<Length> {
     t.trim_end_matches("px").parse::<f64>().ok().map(Length::Px)
 }
 
-/// Collect `<col>`/`<colgroup>` widths (CSS `width` or `width` attr, with
-/// `span`) in document order; entries are `Length::Auto` when unspecified.
-fn collect_col_widths(doc: &Document, table: NodeId, styles: &BTreeMap<NodeId, ComputedStyle>) -> Vec<Length> {
-    let width_of = |el: NodeId| -> Option<Length> {
-        styles
-            .get(&el)
-            .and_then(|s| s.get("width"))
-            .and_then(|v| donnatella_css::parse_length_raw(&donnatella_css::Tokenizer::tokenize(v)))
-            .or_else(|| doc.get_attribute(el, "width").and_then(|a| parse_html_length(&a)))
+/// Collect the width hints and paint styles of explicit table columns.
+fn collect_table_columns(
+    doc: &Document,
+    table: NodeId,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    table_props: &ResolvedProps,
+) -> (Vec<Length>, Vec<TableColumnStyle>) {
+    use std::sync::Arc;
+
+    let legacy_track = |node| {
+        matches!(doc.element_name(node), Some("col" | "colgroup"))
+            && doc.element_namespace(node) == Some(&donnatella_dom::Namespace::Html)
     };
-    let mut out = Vec::new();
-    // NB: the HTML5 parser wraps a bare <col> in an implicit <colgroup>
-    for &c in doc.children(table) {
-        let name = match doc.kind(c) {
-            NodeKind::Element { ref name, .. } => name.clone(),
-            _ => continue,
-        };
-        let span_of = |el: NodeId| -> usize {
-            doc.get_attribute(el, "span")
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(1)
-                .max(1)
-        };
-        if name == "col" {
-            let w = width_of(c).unwrap_or(Length::Auto);
-            for _ in 0..span_of(c) {
-                out.push(w.clone());
-            }
-        } else if name == "colgroup" {
-            let gw = width_of(c).unwrap_or(Length::Auto);
-            let cols: Vec<NodeId> = doc
-                .children(c)
-                .iter()
-                .copied()
-                .filter(|&k| matches!(doc.kind(k), NodeKind::Element { ref name, .. } if name == "col"))
-                .collect();
-            if cols.is_empty() {
-                for _ in 0..span_of(c) {
-                    out.push(gw.clone());
-                }
-            } else {
-                for &col in &cols {
-                    let w = width_of(col).unwrap_or_else(|| gw.clone());
-                    for _ in 0..span_of(col) {
-                        out.push(w.clone());
+    let width_of = |node| {
+        styles
+            .get(&node)
+            .and_then(|style| style.get("width"))
+            .and_then(|value| donnatella_css::parse_length_raw(&donnatella_css::Tokenizer::tokenize(value)))
+            .or_else(|| doc.get_attribute(node, "width")
+                .filter(|_| legacy_track(node))
+                .and_then(parse_html_length))
+    };
+    let span_of = |node| {
+        if !legacy_track(node) {
+            return 1;
+        }
+        doc.get_attribute(node, "span")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 1000)
+    };
+    let track_style = |node| {
+        let props = styles.get(&node)
+            .map(|style| resolve_props_inherited(style, table_props))
+            .unwrap_or_default();
+        Arc::new(TableTrackStyle { props })
+    };
+    let mut widths = Vec::new();
+    let mut columns = Vec::new();
+    let mut push_columns = |width, span, column, group| {
+        widths.extend(std::iter::repeat_n(width, span));
+        columns.extend(std::iter::repeat_n(TableColumnStyle { column, group }, span));
+    };
+    for &node in doc.children(table) {
+        match styles.get(&node).map(display_of) {
+            Some(Display::TableColumn) => push_columns(
+                width_of(node).unwrap_or(Length::Auto),
+                span_of(node),
+                Some(track_style(node)),
+                None,
+            ),
+            Some(Display::TableColumnGroup) => {
+                let group = track_style(node);
+                let width = width_of(node).unwrap_or(Length::Auto);
+                let mut children = doc.children(node).iter().copied()
+                    .filter(|child| styles.get(child).is_some_and(|style| display_of(style) == Display::TableColumn))
+                    .peekable();
+                if children.peek().is_none() {
+                    push_columns(width, span_of(node), None, Some(group));
+                } else {
+                    for child in children {
+                        push_columns(
+                            width_of(child).unwrap_or(width),
+                            span_of(child),
+                            Some(track_style(child)),
+                            Some(Arc::clone(&group)),
+                        );
                     }
                 }
             }
+            _ => {}
         }
     }
-    out
+    (widths, columns)
 }
 
 fn wrap_runs_into_cells(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode> {

@@ -1,0 +1,300 @@
+//! Resolve collapsed borders on individual grid edges. The sparse lines hold
+//! only edges that have an explicit border candidate.
+
+use crate::box_tree::{
+    BorderStyle, BoxNode, CollapsedBorderSegment, ResolvedProps, TableBorderStyle,
+};
+use donnatella_css::{Color, Length};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Origin {
+    Table,
+    ColumnGroup,
+    Column,
+    RowGroup,
+    Row,
+    Cell,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    width: f64,
+    style: BorderStyle,
+    color: Color,
+    origin: Origin,
+    row: usize,
+    logical_col: usize,
+}
+
+impl Candidate {
+    fn strength(&self, other: &Self) -> Ordering {
+        (self.style == BorderStyle::Hidden)
+            .cmp(&(other.style == BorderStyle::Hidden))
+            .then(self.width.total_cmp(&other.width))
+            .then(self.style.rank().cmp(&other.style.rank()))
+            .then(self.origin.cmp(&other.origin))
+    }
+
+    fn compare(&self, other: &Self, horizontal: bool) -> Ordering {
+        self.strength(other).then_with(|| {
+            if horizontal {
+                (other.row, other.logical_col).cmp(&(self.row, self.logical_col))
+            } else {
+                (other.logical_col, other.row).cmp(&(self.logical_col, self.row))
+            }
+        })
+    }
+
+    fn paint_width(&self) -> f64 {
+        if self.style == BorderStyle::Hidden {
+            0.0
+        } else {
+            self.width
+        }
+    }
+}
+
+type Line = BTreeMap<usize, Candidate>;
+
+pub(crate) struct CollapsedGrid {
+    horizontal: Vec<Line>,
+    vertical: Vec<Line>,
+    rtl: bool,
+}
+
+impl CollapsedGrid {
+    pub(crate) fn new(rows: usize, cols: usize, rtl: bool) -> Self {
+        Self {
+            horizontal: vec![Line::new(); rows + 1],
+            vertical: vec![Line::new(); cols + 1],
+            rtl,
+        }
+    }
+
+    pub(crate) fn offer(
+        &mut self,
+        rows: Range<usize>,
+        cols: Range<usize>,
+        origin: Origin,
+        props: &ResolvedProps,
+        resolve: impl Fn(&Length, &ResolvedProps) -> f64,
+    ) {
+        let logical_col = if self.rtl {
+            self.vertical.len() - 1 - cols.end
+        } else {
+            cols.start
+        };
+        let candidate = |side: usize| Candidate {
+            width: resolve(&props.border_width[side], props).max(0.0),
+            style: props.border_style[side],
+            color: props.border_color[side],
+            origin,
+            row: rows.start,
+            logical_col,
+        };
+        Self::offer_side(
+            &mut self.horizontal[rows.start],
+            cols.clone(),
+            candidate(0),
+            true,
+        );
+        Self::offer_side(
+            &mut self.vertical[cols.end],
+            rows.clone(),
+            candidate(1),
+            false,
+        );
+        Self::offer_side(
+            &mut self.horizontal[rows.end],
+            cols.clone(),
+            candidate(2),
+            true,
+        );
+        Self::offer_side(
+            &mut self.vertical[cols.start],
+            rows.clone(),
+            candidate(3),
+            false,
+        );
+    }
+
+    fn offer_side(line: &mut Line, span: Range<usize>, candidate: Candidate, horizontal: bool) {
+        if candidate.style == BorderStyle::None {
+            return;
+        }
+        for segment in span {
+            line.entry(segment)
+                .and_modify(|winner| {
+                    if candidate.compare(winner, horizontal).is_gt() {
+                        *winner = candidate;
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+
+    pub(crate) fn suppress_interior(&mut self, rows: Range<usize>, cols: Range<usize>) {
+        fn remove(line: &mut Line, range: Range<usize>) {
+            let keys: Vec<_> = line.range(range).map(|(&key, _)| key).collect();
+            for key in keys {
+                line.remove(&key);
+            }
+        }
+        for line in &mut self.horizontal[rows.start + 1..rows.end] {
+            remove(line, cols.clone());
+        }
+        for line in &mut self.vertical[cols.start + 1..cols.end] {
+            remove(line, rows.clone());
+        }
+    }
+
+    fn side_props(&self, rows: Range<usize>, cols: Range<usize>) -> [Option<Candidate>; 4] {
+        fn widest(line: &Line, span: Range<usize>) -> Option<Candidate> {
+            line.range(span).map(|(_, &winner)| winner).max_by(|a, b| {
+                a.paint_width()
+                    .total_cmp(&b.paint_width())
+                    .then(a.strength(b))
+            })
+        }
+        [
+            widest(&self.horizontal[rows.start], cols.clone()),
+            widest(&self.vertical[cols.end], rows.clone()),
+            widest(&self.horizontal[rows.end], cols.clone()),
+            widest(&self.vertical[cols.start], rows),
+        ]
+    }
+
+    pub(crate) fn apply_table(&self, table: &mut BoxNode) {
+        let winners = self.side_props(0..self.horizontal.len() - 1, 0..self.vertical.len() - 1);
+        Self::apply(table, winners, 1.0);
+    }
+
+    pub(crate) fn apply_cell(&self, cell: &mut BoxNode, rows: Range<usize>, cols: Range<usize>) {
+        let outer = [
+            rows.start == 0,
+            cols.end == self.vertical.len() - 1,
+            rows.end == self.horizontal.len() - 1,
+            cols.start == 0,
+        ];
+        let mut winners = self.side_props(rows, cols);
+        for (winner, is_outer) in winners.iter_mut().zip(outer) {
+            if is_outer {
+                *winner = None;
+            }
+        }
+        Self::apply(cell, winners, 0.5);
+    }
+
+    pub(crate) fn restore(b: &mut BoxNode) {
+        if let Some(author) = b.table_border_style.take() {
+            b.props.border_width = author.width;
+            b.props.border_style = author.style;
+            b.props.border_color = author.color;
+        }
+    }
+
+    fn apply(b: &mut BoxNode, winners: [Option<Candidate>; 4], fraction: f64) {
+        b.table_border_style = Some(Box::new(TableBorderStyle {
+            width: b.props.border_width,
+            style: b.props.border_style,
+            color: b.props.border_color,
+        }));
+        b.suppress_border_paint = true;
+        for (side, winner) in winners.into_iter().enumerate() {
+            b.props.border_width[side] =
+                Length::Px(winner.map_or(0.0, |w| w.paint_width() * fraction));
+            b.props.border_style[side] = winner.map_or(BorderStyle::None, |w| w.style);
+            if let Some(winner) = winner {
+                b.props.border_color[side] = winner.color;
+            }
+        }
+    }
+
+    pub(crate) fn paint_segments(
+        &self,
+        cols: &[f64],
+        rows: &[f64],
+        x: f64,
+        y: f64,
+        border: [f64; 4],
+    ) -> Vec<CollapsedBorderSegment> {
+        fn edges(start: f64, sizes: &[f64], before: f64, after: f64) -> Vec<f64> {
+            let mut positions = Vec::with_capacity(sizes.len() + 1);
+            positions.push(start);
+            let mut position = start;
+            for size in sizes {
+                position += size;
+                positions.push(position);
+            }
+            positions[0] -= before / 2.0;
+            positions[sizes.len()] += after / 2.0;
+            positions
+        }
+        let xs = edges(x, cols, border[3], border[1]);
+        let ys = edges(y, rows, border[0], border[2]);
+        let mut segments = Vec::new();
+        for (lines, along, across, horizontal) in [
+            (&self.horizontal, &xs, &ys, true),
+            (&self.vertical, &ys, &xs, false),
+        ] {
+            for (line_index, line) in lines.iter().enumerate() {
+                let center = across[line_index];
+                let mut entries = line.iter().peekable();
+                while let Some((&start, &winner)) = entries.next() {
+                    if winner.paint_width() == 0.0 {
+                        continue;
+                    }
+                    let mut end = start + 1;
+                    while let Some(&(&next, successor)) = entries.peek() {
+                        if next != end
+                            || winner.strength(successor) != Ordering::Equal
+                            || winner.color != successor.color
+                        {
+                            break;
+                        }
+                        entries.next();
+                        end += 1;
+                    }
+                    let mut from = along[start];
+                    let mut to = along[end];
+                    // Join the outer horizontal edges to the outside of the
+                    // adjacent vertical borders, filling the corner quadrant.
+                    if horizontal && (line_index == 0 || line_index == rows.len()) {
+                        let row = line_index.min(rows.len() - 1);
+                        if start == 0 {
+                            from -= self.vertical[0]
+                                .get(&row)
+                                .map_or(0.0, Candidate::paint_width)
+                                / 2.0;
+                        }
+                        if end == cols.len() {
+                            to += self.vertical[end]
+                                .get(&row)
+                                .map_or(0.0, Candidate::paint_width)
+                                / 2.0;
+                        }
+                    }
+                    segments.push((
+                        winner,
+                        CollapsedBorderSegment {
+                            horizontal,
+                            center,
+                            start: from,
+                            end: to,
+                            width: winner.width,
+                            style: winner.style,
+                            color: winner.color,
+                        },
+                    ));
+                }
+            }
+        }
+        // At intersections paint weaker edges first so the stronger edge
+        // owns their overlap.
+        segments.sort_by(|(a, _), (b, _)| a.strength(b));
+        segments.into_iter().map(|(_, segment)| segment).collect()
+    }
+}

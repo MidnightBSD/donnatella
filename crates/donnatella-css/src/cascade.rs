@@ -5,7 +5,8 @@
 //! (importance, inline-style, specificity, source order), then applies
 //! inheritance for inherited properties.
 
-use crate::lists::{cascade_declarations, LONGHANDS};
+use crate::lists::LONGHANDS;
+use crate::{borders, lists};
 use crate::parser;
 use crate::selector::{self, PseudoElement, PseudoState, Selector, Specificity};
 use crate::tokenizer::Token;
@@ -58,8 +59,8 @@ type Rank = (u8, bool, Specificity, u64);
 
 impl MatchedDeclaration {
     fn rank(&self) -> Rank {
-        // Preserve the existing ranking for properties outside the lists cascade.
-        let origin = match (self.important, self.user_agent && is_list_longhand(&self.decl.name)) {
+        // Expanded border and list longhands cascade across stylesheet origins.
+        let origin = match (self.important, self.user_agent && has_origin_rank(&self.decl.name)) {
             (false, true) => 0,
             (false, false) => 1,
             (true, false) => 2,
@@ -338,21 +339,27 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
         }
     }
     winners.into_iter().filter_map(|(name, mut winner)| {
-        if is_list_longhand(name) && is_revert(winner) {
-            if winner.user_agent {
-                return None;
-            }
-            winner = ua_winners.get(name)?;
-            if is_revert(winner) {
-                return None;
+        if has_origin_rank(name) && is_revert(winner) {
+            let initial = || borders::initial(name).map(|value| (name.into(), value.into()));
+            match ua_winners.get(name) {
+                Some(ua) if !winner.user_agent && !is_revert(ua) => winner = ua,
+                _ => return initial(),
             }
         }
         Some((name.into(), tokens_to_string(&winner.decl.value)))
     }).collect()
 }
 
-fn is_list_longhand(name: &str) -> bool {
-    LONGHANDS.iter().any(|(property, _)| name == *property)
+fn has_origin_rank(name: &str) -> bool {
+    borders::initial(name).is_some() || LONGHANDS.iter().any(|(property, _)| name == *property)
+}
+
+fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
+    if declaration.name.starts_with("border") {
+        borders::cascade_declarations(declaration)
+    } else {
+        lists::cascade_declarations(declaration)
+    }
 }
 
 fn is_revert(declaration: &MatchedDeclaration) -> bool {
@@ -372,6 +379,15 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
             _ => continue,
         };
         style.props.insert(name.into(), resolved.into());
+    }
+    for (name, value) in &mut style.props {
+        let Some(initial) = borders::initial(name) else { continue };
+        let resolved = match value.to_ascii_lowercase().as_str() {
+            "initial" | "unset" => initial,
+            "inherit" => parent.and_then(|parent| parent.get(name)).unwrap_or(initial),
+            _ => continue,
+        };
+        *value = resolved.into();
     }
 }
 
