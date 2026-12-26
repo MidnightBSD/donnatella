@@ -15,6 +15,8 @@
 //!   `clearTimeout` pumped with [`JsEngine::pump_timers`].
 
 pub mod bindings;
+mod canvas;
+pub use canvas::CanvasBitmap;
 pub mod host;
 
 use std::rc::Rc;
@@ -208,6 +210,11 @@ impl JsEngine {
         let mut listeners = self.host.listeners_for(node, ty);
         listeners.push(self.host.image_handler(node, ty));
         call_event_listeners(&mut self.ctx, &self.host, node, ty, listeners)
+    }
+
+    /// Rasterized HTML canvas bitmaps for page painting.
+    pub fn canvas_bitmaps(&self) -> Vec<(NodeId, CanvasBitmap)> {
+        canvas::bitmaps(&self.host)
     }
 
     /// Whether any DOM mutation happened since the last `take_dirty`.

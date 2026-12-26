@@ -19,6 +19,7 @@
 //! assert_eq!(doc.text_content(body), "hello");
 //! ```
 
+mod canvas;
 pub mod document;
 mod interactive;
 pub mod node;

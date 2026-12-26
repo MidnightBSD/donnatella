@@ -759,11 +759,11 @@ fn paint_box_inner(
                 set_color(cr, b.props.color);
                 cr.move_to(b.x, b.y);
                 pangocairo::functions::show_layout(cr, &layout);
-                if clip {
-                    cr.restore().unwrap();
-                }
-                return;
             }
+            if clip {
+                cr.restore().unwrap();
+            }
+            return;
         }
         if let Some(label) = &b.control_label {
             paint_form_control(cr, b, label, &|label| make_layout(cr, label, &b.props.font, 0.0, 0.0));

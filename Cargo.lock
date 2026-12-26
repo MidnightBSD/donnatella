@@ -502,6 +502,8 @@ version = "0.1.0"
 dependencies = [
  "boa_engine",
  "boa_gc",
+ "cairo-rs",
+ "donnatella-css",
  "donnatella-dom",
  "donnatella-html",
  "donnatella-net",

@@ -696,6 +696,23 @@ parallel playback, seeking controls, text tracks, posters, autoplay,
 and the `HTMLMediaElement` JS interface are still open.
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html).
 
+## HTML canvas
+
+Canvas elements have a transparent bitmap with intrinsic dimensions from
+`width` and `height`. Without scripting, they display their fallback
+content. With scripting, `getContext("2d")` exposes solid-color fills and
+strokes, rectangle drawing and clearing, paths including curves and arcs,
+clipping, transforms, saved state, opacity, and pixel readback through
+`getImageData()`. The GTK browser and dump paint the bitmap at the CSS
+box dimensions. Setting either bitmap dimension resets the context and
+clears its contents.
+
+Layout and JS tests cover sizing, fallback, context identity, drawing,
+clipping, readback, and reset. A headless script verified clear, fill, and
+path colors after CSS scaling. Gradients, patterns, image drawing, canvas
+text, image export, and WebGL remain open.
+[HTML canvas](https://html.spec.whatwg.org/multipage/canvas.html).
+
 ## Legacy HTML blink element
 
 The browser alternates HTML `blink` contents about every 500 ms. Both phases

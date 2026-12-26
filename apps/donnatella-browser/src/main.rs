@@ -1137,6 +1137,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             images = donnatella_render::load_selected_images(&final_sources, &image_loader);
             sources = final_sources;
         }
+        images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
+            (node, donnatella_render::Image {
+                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba,
+            })
+        }));
         eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
         // CSS background-image: url(...) per element
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {

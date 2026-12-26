@@ -66,22 +66,23 @@ fn js_to_node(v: &JsValue) -> Option<NodeId> {
 // Table methods and collections must return the same objects for identical
 // nodes. Keep the cache in the JS context, whose lifetime bounds the wrappers.
 #[derive(Default)]
-struct TableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
+struct StableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
-    let (has_open, is_image, is_source) = {
+    let (has_open, is_image, is_source, is_canvas) = {
         let doc = host.doc.borrow();
         (
             doc.is_html_element(node, "details") || doc.is_html_element(node, "dialog"),
             doc.is_html_element(node, "img"),
             doc.is_html_element(node, "source"),
+            doc.is_html_element(node, "canvas"),
         )
     };
-    let table_key = part.map(|_| (Rc::as_ptr(host) as usize, node));
-    if let Some(key) = table_key {
-        if let Some(cached) = ctx.get_data::<TableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
+    let object_key = (part.is_some() || is_canvas).then_some((Rc::as_ptr(host) as usize, node));
+    if let Some(key) = object_key {
+        if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
             return Ok(cached);
         }
     }
@@ -131,6 +132,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("focus", el_noop)?;
         add("blur", el_noop)?;
         add("click", el_click)?;
+        if is_canvas {
+            add("getContext", crate::canvas::get_context)?;
+        }
     }
 
     {
@@ -181,6 +185,10 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("style", el_get_style, None)?;
         accessor("value", el_get_value, Some(el_set_value))?;
         accessor("checked", el_get_checked, Some(el_set_checked))?;
+        if is_canvas {
+            accessor("width", crate::canvas::width, Some(crate::canvas::set_width))?;
+            accessor("height", crate::canvas::height, Some(crate::canvas::set_height))?;
+        }
         if has_open {
             accessor("open", el_get_open, Some(el_set_open))?;
         }
@@ -209,12 +217,14 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         accessor("title", el_get_title, Some(el_set_title))?;
     }
-    if let (Some(part), Some(key)) = (part, table_key) {
+    if let Some(part) = part {
         table::install(&obj, &cap, part, ctx)?;
-        if !ctx.has_data::<TableNodes>() {
-            ctx.insert_data(TableNodes::default());
+    }
+    if let Some(key) = object_key {
+        if !ctx.has_data::<StableNodes>() {
+            ctx.insert_data(StableNodes::default());
         }
-        let nodes = ctx.get_data::<TableNodes>().expect("table wrapper cache");
+        let nodes = ctx.get_data::<StableNodes>().expect("stable wrapper cache");
         nodes.0.borrow_mut().insert(key, obj.clone());
     }
     Ok(obj)
@@ -235,6 +245,7 @@ fn el_set_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
     let name = arg_string(args, 0, ctx)?;
     let value = arg_string(args, 1, ctx)?;
     cap.host.doc.borrow_mut().set_attribute(cap.node, &name, &value);
+    crate::canvas::attribute_changed(cap, &name);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -246,7 +257,9 @@ fn el_has_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
 
 fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
-    cap.host.doc.borrow_mut().remove_attribute(cap.node, &name);
+    if cap.host.doc.borrow_mut().remove_attribute(cap.node, &name) {
+        crate::canvas::attribute_changed(cap, &name);
+    }
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }

@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cairo = { package = "cairo-rs", version = "0.22" }
+donnatella-css = { path = "../donnatella-css" }
 donnatella-dom = { path = "../donnatella-dom" }
 donnatella-html = { path = "../donnatella-html" }
 donnatella-net = { path = "../donnatella-net" }

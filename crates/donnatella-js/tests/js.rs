@@ -510,3 +510,41 @@ fn details_reflect_open_and_only_first_summary_activates() {
     ").unwrap();
     assert_eq!(result.as_boolean(), Some(true));
 }
+
+#[test]
+fn canvas_draws_clips_and_resets_its_bitmap_and_context() {
+    let doc = donnatella_html::parse("<canvas id=c width=6 height=4></canvas>");
+    let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+    let result = engine.eval("
+        var c = document.querySelector('canvas');
+        var g = c.getContext('2d');
+        var identity = c === document.getElementById('c') && g === c.getContext('2d') &&
+                       g.canvas === c && c.getContext('webgl') === null;
+        g.fillStyle = '#ff0000';
+        g.fillRect(0, 0, 6, 4);
+        c.width = 6;
+        var reset = g.fillStyle === '#000000' && g.getImageData(0, 0, 1, 1).data[3] === 0;
+        g.fillStyle = '#00f';
+        g.save();
+        g.translate(2, 1);
+        g.beginPath();
+        g.rect(0, 0, 2, 2);
+        g.clip();
+        g.fillRect(-1, -1, 6, 4);
+        g.clearRect(0, 0, 1, 1);
+        g.restore();
+        g.strokeStyle = '#f00';
+        g.lineWidth = 2;
+        g.beginPath();
+        g.moveTo(5, 0);
+        g.lineTo(5, 4);
+        g.stroke();
+        var pixels = g.getImageData(-1, 1, 5, 2);
+        identity && reset && pixels.width === 5 && pixels.data instanceof Uint8ClampedArray &&
+          pixels.data[3] === 0 && pixels.data[15] === 0 && pixels.data[18] === 255;
+    ").unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+    let canvases = engine.canvas_bitmaps();
+    assert_eq!((canvases[0].1.width, canvases[0].1.height), (6, 4));
+    assert_eq!(&canvases[0].1.rgba[20..24], &[255, 0, 0, 255]);
+}

@@ -143,6 +143,7 @@ fn main() -> ExitCode {
         }).clone()
     };
 
+    let mut canvas_bitmaps = Vec::new();
     if run_scripts && scripting {
         // run inline + external <script> elements (external resolved against --url)
         let page_url = doc.url.clone().unwrap_or_default();
@@ -179,6 +180,9 @@ fn main() -> ExitCode {
         let _ = engine.pump_timers();
         for (level, text) in engine.host.take_console() {
             eprintln!("[console.{}] {}", level, text);
+        }
+        if render.is_some() {
+            canvas_bitmaps = engine.canvas_bitmaps();
         }
         doc = std::mem::replace(&mut engine.host.doc.borrow_mut(), Document::new());
     }
@@ -234,6 +238,11 @@ fn main() -> ExitCode {
         // fetch + decode <img> resources (http(s), file, data: URIs)
         let sources = donnatella_render::select_image_sources(&doc, viewport);
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        images.extend(canvas_bitmaps.into_iter().map(|(node, bitmap)| {
+            (node, donnatella_render::Image {
+                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba,
+            })
+        }));
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
             fetch_url(u).map(|r| r.body)
         }) {

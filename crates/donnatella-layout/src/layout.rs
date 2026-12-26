@@ -2756,11 +2756,11 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     };
     let mut w = css_w
         .or(if has_attr_w { Some(attr_w) } else { None })
-        .or(if nat_w > 0.0 { Some(nat_w) } else { None })
+        .or(b.natural_size.map(|(width, _)| width))
         .unwrap_or(300.0);
     let mut h = css_h
         .or(if has_attr_h { Some(attr_h) } else { None })
-        .or(if nat_h > 0.0 { Some(nat_h) } else { None })
+        .or(b.natural_size.map(|(_, height)| height))
         .unwrap_or(150.0);
     if css_w.is_some() && css_h.is_none() && !has_attr_h {
         if let Some(a) = aspect {

@@ -2251,7 +2251,8 @@ fn build_children_with(
                     out.push(b);
                     continue;
                 }
-                let kind = if REPLACED.contains(&name.as_str()) {
+                let canvas = doc.is_html_element(child, "canvas");
+                let kind = if REPLACED.contains(&name.as_str()) && (!canvas || doc.scripting_enabled) {
                     BoxKind::Replaced
                 } else {
                     match props.display {
@@ -2361,7 +2362,11 @@ fn build_children_with(
                         }
                     }
                 }
-                if b.kind == BoxKind::Replaced && name != "img" {
+                if b.kind == BoxKind::Replaced && canvas {
+                    let (width, height) = doc.canvas_dimensions(child);
+                    b.natural_size = Some((f64::from(width), f64::from(height)));
+                    b.alt_text = Some(String::new());
+                } else if b.kind == BoxKind::Replaced && name != "img" {
                     apply_control_appearance(doc, child, name, &mut b);
                 }
                 if b.kind == BoxKind::Replaced

@@ -1775,3 +1775,23 @@ fn details_hide_closed_content_and_supply_a_fallback_summary() {
     }
     assert!(find(&tree.root, &|b| b.text.contains("Hidden default")).is_none());
 }
+
+#[test]
+fn canvas_uses_bitmap_size_and_retains_fallback_without_scripting() {
+    let html = "<canvas id=draw width=18 height=12><span id=fallback>Fallback</span></canvas>
+                <canvas id=empty width=0 height=10></canvas>";
+    let mut doc = donnatella_html::parse(html);
+    let canvas = doc.get_element_by_id("draw").unwrap();
+    let empty = doc.get_element_by_id("empty").unwrap();
+    let fallback = doc.get_element_by_id("fallback").unwrap();
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &MockMetrics);
+    let node = find(&tree.root, &|b| b.element == Some(canvas) && b.kind == BoxKind::Replaced).unwrap();
+    assert_eq!((node.width, node.height), (18.0, 12.0));
+    let node = find(&tree.root, &|b| b.element == Some(empty) && b.kind == BoxKind::Replaced).unwrap();
+    assert_eq!((node.width, node.height), (0.0, 10.0));
+    assert!(find(&tree.root, &|b| b.element == Some(fallback)).is_none());
+
+    doc.scripting_enabled = false;
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &MockMetrics);
+    assert!(find(&tree.root, &|b| b.text == "Fallback").is_some());
+}
