@@ -743,11 +743,20 @@ direct `src` and child `source` URLs, feeds downloaded bytes through
 It honors initial `muted` and `loop` attributes. Playback is stopped
 when leaving the page. Only one player per page is active at a time.
 
-An isolated Xvfb check played and paused a WebM file containing only a
-video stream. Audio output was outside this check. Streaming manifests,
-parallel playback, seeking controls, text tracks, posters, autoplay,
-and the `HTMLMediaElement` JS interface are still open.
-[GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html).
+Video displays the first default WebVTT subtitles or captions track. A
+worker fetches it independently of playback, through the document base
+URL. Supported sources are same-origin HTTP(S) with `text/vtt`, or local
+files on local pages. Captions follow the playback clock and use plain
+text with wrapping and overlap handling. Redirects, cross-origin tracks,
+track selection, cue styling, and text-track DOM APIs are open.
+
+Isolated Xvfb checks played and paused a video-only WebM, verified that
+captions remained visible during pause, and verified that they cleared
+after their cue ended. Both file and loopback HTTP fixtures passed.
+Streaming manifests, parallel playback, seeking controls, posters,
+autoplay, and the `HTMLMediaElement` JS interface are still open.
+[GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
+· [WebVTT](https://www.w3.org/TR/webvtt1/).
 
 ## Progress and meter
 

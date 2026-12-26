@@ -1,5 +1,5 @@
 //! GStreamer playback for media resources fetched by Donnatella.
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_net::{Client, Url};
@@ -11,6 +11,8 @@ use gtk4::{gdk, glib, graphene, prelude::*};
 
 use crate::form_state::{node_path, NodePath};
 
+mod captions;
+
 #[derive(Clone)]
 pub(crate) struct Request {
     pub(crate) path: NodePath,
@@ -18,6 +20,7 @@ pub(crate) struct Request {
     kind: Kind,
     muted: bool,
     looped: bool,
+    caption_url: Option<Url>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +103,11 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
         kind,
         muted: doc.has_attribute(node, "muted"),
         looped: doc.has_attribute(node, "loop"),
+        caption_url: if !embedded && kind == Kind::Video {
+            captions::default_track(doc, node, &base)
+        } else {
+            None
+        },
     })
 }
 
@@ -193,6 +201,9 @@ pub(crate) struct Player {
     kind: Kind,
     looped: bool,
     ended: bool,
+    pending_captions: Option<mpsc::Receiver<Option<Vec<captions::Cue>>>>,
+    captions: Vec<captions::Cue>,
+    caption_text: String,
 }
 
 impl Player {
@@ -238,8 +249,18 @@ impl Player {
             kind: request.kind,
             looped: request.looped,
             ended: false,
+            pending_captions: None,
+            captions: Vec::new(),
+            caption_text: String::new(),
         };
         player.toggle()?;
+        if let Some(url) = request.caption_url {
+            let (sender, receiver) = mpsc::channel();
+            crate::spawn_worker(move || {
+                let _ = sender.send(captions::fetch(&url));
+            });
+            player.pending_captions = Some(receiver);
+        }
         Ok(player)
     }
 
@@ -292,6 +313,32 @@ impl Player {
             height.min(28.0)
         };
         let top = y + height - bar;
+        if !self.caption_text.is_empty() && width > 24.0 && top > y + 8.0 {
+            let layout = widget.create_pango_layout(Some(&self.caption_text));
+            let font_size = (height / 12.0).clamp(11.0, 24.0);
+            let mut font = gtk4::pango::FontDescription::from_string("Sans");
+            font.set_absolute_size(f64::from(font_size) * f64::from(gtk4::pango::SCALE));
+            layout.set_font_description(Some(&font));
+            layout.set_width(((width - 24.0) * gtk4::pango::SCALE as f32) as i32);
+            layout.set_height(-3);
+            layout.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            layout.set_alignment(gtk4::pango::Alignment::Center);
+            layout.set_wrap(gtk4::pango::WrapMode::WordChar);
+            let (_, logical) = layout.pixel_extents();
+            let layout_x = x + 12.0;
+            let text_left = layout_x + logical.x() as f32;
+            let text_width = logical.width() as f32;
+            let text_height = logical.height() as f32;
+            let text_top = (top - text_height - 8.0).max(y);
+            snapshot.append_color(
+                &gdk::RGBA::new(0.0, 0.0, 0.0, 0.8),
+                &graphene::Rect::new(text_left - 6.0, text_top - 2.0, text_width + 12.0, text_height + 4.0),
+            );
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(layout_x, text_top - logical.y() as f32));
+            snapshot.append_layout(&layout, &gdk::RGBA::WHITE);
+            snapshot.restore();
+        }
         snapshot.append_color(
             &gdk::RGBA::new(0.12, 0.12, 0.12, 0.82),
             &graphene::Rect::new(x, top, width, bar),
@@ -336,6 +383,29 @@ impl Player {
         {
             self.texture = Some(texture);
             redraw = true;
+        }
+        if let Some(receiver) = &self.pending_captions {
+            match receiver.try_recv() {
+                Ok(cues) => {
+                    self.captions = cues.unwrap_or_default();
+                    self.pending_captions = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending_captions = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !self.captions.is_empty() {
+            let text = if self.ended {
+                String::new()
+            } else {
+                self.pipeline
+                    .query_position::<gst::ClockTime>()
+                    .map_or_else(String::new, |time| captions::active_text(&self.captions, time.mseconds()))
+            };
+            if text != self.caption_text {
+                self.caption_text = text;
+                redraw = true;
+            }
         }
         Ok(redraw)
     }
