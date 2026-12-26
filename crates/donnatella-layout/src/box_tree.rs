@@ -881,9 +881,17 @@ pub(crate) struct TableBorderStyle {
     pub(crate) color: [Color; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialogBox {
+    Modeless,
+    Modal,
+    Backdrop,
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
+    pub(crate) dialog_box: Option<DialogBox>,
     pub element: Option<NodeId>,
     pub children: Vec<BoxNode>,
     /// absolute position/size, filled in by layout
@@ -948,9 +956,14 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
+    pub fn is_dialog_backdrop(&self) -> bool {
+        self.dialog_box == Some(DialogBox::Backdrop)
+    }
+
     pub fn new(kind: BoxKind, element: Option<NodeId>, props: ResolvedProps) -> Self {
         BoxNode {
             kind,
+            dialog_box: None,
             element,
             children: Vec::new(),
             x: 0.0,
@@ -1887,7 +1900,43 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             root.children = vec![b];
         }
     }
+    if !doc.modal_dialogs().is_empty() {
+        let mut dialogs = BTreeMap::new();
+        take_modal_boxes(doc, &mut root, &mut dialogs);
+        for &node in doc.modal_dialogs() {
+            let Some(mut dialog) = dialogs.remove(&node) else { continue };
+            if let Some(style) = pseudo.get(&(node, PseudoElement::Backdrop)) {
+                if style.get("display") != Some("none") {
+                    let mut backdrop = BoxNode::new(
+                        BoxKind::Block,
+                        None,
+                        resolve_props(style, &FontSpec::default(), Color::BLACK),
+                    );
+                    backdrop.dialog_box = Some(DialogBox::Backdrop);
+                    backdrop.props.display = Display::Block;
+                    backdrop.props.position = Position::Fixed;
+                    backdrop.props.z_index = Some(i32::MAX);
+                    root.children.push(backdrop);
+                }
+            }
+            dialog.dialog_box = Some(DialogBox::Modal);
+            dialog.props.position = Position::Fixed;
+            dialog.props.z_index = Some(i32::MAX);
+            root.children.push(dialog);
+        }
+    }
     BoxTree { root }
+}
+
+fn take_modal_boxes(doc: &Document, parent: &mut BoxNode, dialogs: &mut BTreeMap<NodeId, BoxNode>) {
+    for mut child in std::mem::take(&mut parent.children) {
+        take_modal_boxes(doc, &mut child, dialogs);
+        if let Some(node) = child.element.filter(|&node| child.dialog_box.is_some() && doc.is_modal_dialog(node)) {
+            dialogs.insert(node, child);
+        } else {
+            parent.children.push(child);
+        }
+    }
 }
 
 /// Build a `:before`/`:after` box from its computed style + `content`.
@@ -2279,6 +2328,10 @@ fn build_children_with(
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                if doc.is_html_element(child, "dialog") {
+                    b.dialog_box = Some(DialogBox::Modeless);
+                }
+
                 b.table_row_group_kind = TableRowGroupKind::from_style(&style);
                 if is_cell {
                     let border_keys = [

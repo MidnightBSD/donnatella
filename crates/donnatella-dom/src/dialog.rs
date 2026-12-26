@@ -1,0 +1,126 @@
+use crate::{DOCUMENT_NODE, Document, NodeId};
+
+impl Document {
+    /// Connected ancestry, including the node itself.
+    pub fn is_in_subtree(&self, mut node: NodeId, root: NodeId) -> bool {
+        loop {
+            if node == root {
+                return true;
+            }
+            let Some(parent) = self.parent(node) else {
+                return false;
+            };
+            node = parent;
+        }
+    }
+
+    pub fn is_modal_dialog(&self, node: NodeId) -> bool {
+        self.modal_dialogs.contains(&node)
+    }
+
+    /// Modal dialogs in top-layer paint order, oldest first.
+    pub fn modal_dialogs(&self) -> &[NodeId] {
+        &self.modal_dialogs
+    }
+
+    pub fn active_modal_dialog(&self) -> Option<NodeId> {
+        self.modal_dialogs.last().copied()
+    }
+
+    /// The top modal makes the rest of the document inert.
+    pub fn dialog_allows_interaction(&self, node: NodeId) -> bool {
+        self.active_modal_dialog()
+            .is_none_or(|dialog| self.is_in_subtree(node, dialog))
+    }
+
+    pub fn show_dialog(&mut self, node: NodeId, modal: bool) -> Result<(), &'static str> {
+        if !self.is_html_element(node, "dialog") {
+            return Err("The element is not a dialog.");
+        }
+        if self.has_attribute(node, "open") {
+            return if self.is_modal_dialog(node) == modal {
+                Ok(())
+            } else {
+                Err("The dialog is already open in the other mode.")
+            };
+        }
+        if modal && !self.is_in_subtree(node, DOCUMENT_NODE) {
+            return Err("A modal dialog must be connected to the document.");
+        }
+        self.set_attribute(node, "open", "");
+        if modal {
+            self.modal_dialogs.retain(|&dialog| dialog != node);
+            self.modal_dialogs.push(node);
+        }
+        Ok(())
+    }
+
+    /// Close an open dialog, updating its return value only if supplied.
+    pub fn close_dialog(&mut self, node: NodeId, result: Option<String>) -> bool {
+        if !self.is_html_element(node, "dialog") || !self.remove_attribute(node, "open") {
+            return false;
+        }
+        self.modal_dialogs.retain(|&dialog| dialog != node);
+        if let Some(result) = result {
+            self.set_dialog_return_value(node, result);
+        }
+        true
+    }
+
+    pub fn dialog_return_value(&self, node: NodeId) -> &str {
+        self.dialog_return_values
+            .get(&node)
+            .map_or("", String::as_str)
+    }
+
+    pub fn set_dialog_return_value(&mut self, node: NodeId, value: String) {
+        if self.is_html_element(node, "dialog") {
+            self.dialog_return_values.insert(node, value);
+        }
+    }
+
+    pub(crate) fn remove_detached_modals(&mut self) {
+        if !self.modal_dialogs.is_empty() {
+            let mut dialogs = std::mem::take(&mut self.modal_dialogs);
+            dialogs.retain(|&node| self.is_in_subtree(node, DOCUMENT_NODE));
+            self.modal_dialogs = dialogs;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Namespace;
+
+    #[test]
+    fn modal_mode_connectivity_and_inertness() {
+        let mut doc = Document::new();
+        let page = doc.create_element("main", Namespace::Html);
+        let first = doc.create_element("dialog", Namespace::Html);
+        let next = doc.create_element("dialog", Namespace::Html);
+        let child = doc.create_element("button", Namespace::Html);
+        doc.append_child(DOCUMENT_NODE, page);
+        assert!(doc.show_dialog(first, true).is_err());
+        doc.show_dialog(first, false).unwrap();
+        assert!(doc.show_dialog(first, true).is_err());
+        assert!(doc.close_dialog(first, None));
+        doc.append_child(page, first);
+        doc.append_child(page, next);
+        doc.append_child(next, child);
+        doc.show_dialog(first, true).unwrap();
+        doc.show_dialog(next, true).unwrap();
+        doc.show_dialog(next, true).unwrap();
+        assert!(doc.show_dialog(next, false).is_err());
+        assert_eq!(doc.modal_dialogs(), &[first, next]);
+        assert!(doc.dialog_allows_interaction(child));
+        assert!(!doc.dialog_allows_interaction(first));
+        assert!(doc.close_dialog(next, Some("confirm".into())));
+        assert!(!doc.close_dialog(next, Some("unused".into())));
+        assert_eq!(doc.dialog_return_value(next), "confirm");
+        assert_eq!(doc.active_modal_dialog(), Some(first));
+        doc.remove_child(page, first);
+        assert_eq!(doc.active_modal_dialog(), None);
+        assert!(!doc.is_modal_dialog(first));
+    }
+}

@@ -7,6 +7,7 @@
 //! static/relative/absolute/fixed. No margin collapsing or table layout
 //! yet (documented deviations).
 
+use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
@@ -102,6 +103,10 @@ impl<'a> Layout<'a> {
     pub fn run_with_viewport(&self, tree: &mut BoxTree, viewport_width: f64, viewport_height: Option<f64>) {
         self.viewport_width.set(viewport_width);
         self.viewport_height.set(viewport_height);
+        let top_layer_start = tree.root.children.iter()
+            .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Backdrop)))
+            .unwrap_or(tree.root.children.len());
+        let mut top_layer = tree.root.children.split_off(top_layer_start);
         let mut floats = Vec::new();
         let context = self.with_containing_height(viewport_height);
         layout_block_with_child_height(
@@ -114,6 +119,19 @@ impl<'a> Layout<'a> {
             (0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY)),
             Some(viewport_height),
         );
+        if !top_layer.is_empty() {
+            let height = viewport_height.unwrap_or(tree.root.height);
+            let mut extent = height;
+            for dialog in top_layer.iter_mut().filter(|child| child.dialog_box == Some(DialogBox::Modal)) {
+                layout_modal_dialog(dialog, viewport_width, height, &context);
+                extent = extent.max(dialog.y + dialog.height);
+            }
+            for backdrop in top_layer.iter_mut().filter(|child| child.is_dialog_backdrop()) {
+                layout_dialog_backdrop(backdrop, viewport_width, viewport_height.unwrap_or(extent), &context);
+            }
+            tree.root.height = tree.root.height.max(extent);
+            tree.root.children.extend(top_layer);
+        }
     }
 
     fn with_containing_height(&self, height: Option<f64>) -> Self {
@@ -3095,6 +3113,65 @@ fn layout_abs_with_static(
     };
     let context = l.with_containing_height(h_base);
     layout_block_f(b, x, y, width, &context, floats, cb);
+    if b.dialog_box == Some(DialogBox::Modeless)
+        && matches!(props.margin[3], Length::Auto)
+        && matches!(props.margin[1], Length::Auto)
+    {
+        if let (Some(left), Some(right)) = (left, right) {
+            let centered = cbx + left + ((cbw - left - right - b.width) / 2.0).max(0.0);
+            translate(b, centered - b.x, 0.0);
+        }
+    }
+
+}
+
+fn layout_dialog_backdrop(backdrop: &mut BoxNode, width: f64, height: f64, l: &Layout) {
+    let props = &backdrop.props;
+    let axis = |extent: f64, length: Option<Length>, start: usize, end: usize| {
+        let offset = |side: usize| props.offset[side].map(|value| l.resolve_len(&value, props, Some(extent)));
+        let before = offset(start);
+        let after = offset(end);
+        let size = length.filter(|length| *length != Length::Auto)
+            .map_or_else(|| extent - before.unwrap_or(0.0) - after.unwrap_or(0.0),
+                         |length| l.resolve_len(&length, props, Some(extent)))
+            .max(0.0);
+        let position = before.or_else(|| after.map(|after| extent - after - size)).unwrap_or(0.0);
+        (position, size)
+    };
+    (backdrop.x, backdrop.width) = axis(width, props.width, 3, 1);
+    (backdrop.y, backdrop.height) = axis(height, props.height, 0, 2);
+}
+
+fn layout_modal_dialog(dialog: &mut BoxNode, width: f64, height: f64, l: &Layout) {
+    let props = dialog.props.clone();
+    let width_auto = matches!(props.width, None | Some(Length::Auto));
+    let containing_width = if width_auto {
+        dialog.props.width = None;
+        max_content_width(dialog, l).min(width)
+    } else {
+        width
+    };
+    dialog.props.margin = [Length::Px(0.0); 4];
+    layout_block_f(dialog, 0.0, 0.0, containing_width, l, &mut Vec::new(), (0.0, 0.0, width, height));
+    dialog.props.width = props.width;
+    dialog.props.margin = props.margin;
+    let place = |extent: f64, size: f64, start: usize, end: usize| {
+        let offset = |side: usize| props.offset[side].map(|value| l.resolve_len(&value, &props, Some(extent)));
+        let margin = |side: usize| l.resolve_len(&props.margin[side], &props, Some(width));
+        match (offset(start), offset(end)) {
+            (Some(before), Some(after))
+                if matches!(props.margin[start], Length::Auto) && matches!(props.margin[end], Length::Auto) =>
+            {
+                before + ((extent - before - after - size) / 2.0).max(0.0)
+            }
+            (Some(before), _) => before + margin(start),
+            (_, Some(after)) => extent - after - size - margin(end),
+            _ => margin(start),
+        }
+    };
+    let x = place(width, dialog.width, 3, 1);
+    let y = place(height, dialog.height, 0, 2);
+    translate(dialog, x - dialog.x, y - dialog.y);
 }
 
 /// One inline item: a text run or a replaced box.

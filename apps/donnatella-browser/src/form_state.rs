@@ -101,9 +101,17 @@ pub(crate) fn hit_disclosure(doc: &Document, hit: NodeId) -> Option<(NodeId, Nod
 }
 
 pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
+    if !doc.dialog_allows_interaction(node) {
+        return false;
+    }
     while let Some(parent) = doc.parent(node) {
         if doc.is_html_element(parent, "details") && !doc.has_attribute(parent, "open")
             && doc.details_summary(parent) != Some(node)
+        {
+            return false;
+        }
+        if doc.has_attribute(node, "hidden") || doc.has_attribute(parent, "hidden")
+            || doc.is_html_element(parent, "dialog") && !doc.has_attribute(parent, "open")
         {
             return false;
         }
@@ -126,6 +134,7 @@ pub(crate) struct FormState {
     values: HashMap<NodePath, String>,
     checked: HashMap<NodePath, bool>,
     disclosure_open: HashMap<NodePath, bool>,
+    closed_dialogs: HashMap<NodePath, String>,
     selections: HashMap<NodePath, HashSet<NodePath>>,
     pub files: HashMap<NodePath, Arc<[UploadedFile]>>,
 }
@@ -141,6 +150,40 @@ impl FormState {
                     self.disclosure_open.insert(node_path(doc, peer), doc.has_attribute(peer, "open"));
                 }
             }
+        }
+    }
+
+    pub fn close_dialog(&mut self, doc: &mut Document, dialog: NodeId, result: Option<String>) -> bool {
+        if !doc.close_dialog(dialog, result) {
+            return false;
+        }
+        self.closed_dialogs.insert(node_path(doc, dialog), doc.dialog_return_value(dialog).to_owned());
+        if self.focus.as_deref().and_then(|path| path_to_node(doc, path))
+            .is_some_and(|node| doc.is_in_subtree(node, dialog))
+        {
+            self.focus = None;
+        }
+        true
+    }
+
+    /// Resolve the current keyboard target, defaulting to the active modal's
+    /// autofocus control or its first visible enabled control.
+    pub fn focus_target(&self, doc: &Document) -> Option<NodeId> {
+        let current = self.focus.as_deref().and_then(|path| path_to_node(doc, path))
+            .filter(|&node| disclosure_visible(doc, node) && !is_disabled(doc, node));
+        if current.is_some() {
+            return current;
+        }
+        let modal = doc.active_modal_dialog()?;
+        let mut controls = doc.get_elements_by_tag_name("*").into_iter().filter(|&node| {
+            doc.is_in_subtree(node, modal) && disclosure_visible(doc, node)
+                && labelable(doc, node) && !is_disabled(doc, node)
+        });
+        let first = controls.next()?;
+        if doc.has_attribute(first, "autofocus") {
+            Some(first)
+        } else {
+            controls.find(|&node| doc.has_attribute(node, "autofocus")).or(Some(first))
         }
     }
 
@@ -234,6 +277,12 @@ impl FormState {
     }
 
     pub fn apply(&self, doc: &mut Document) {
+        for (path, value) in &self.closed_dialogs {
+            if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "dialog")) {
+                doc.close_dialog(node, None);
+                doc.set_dialog_return_value(node, value.clone());
+            }
+        }
         for (path, &open) in &self.disclosure_open {
             if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "details")) {
                 set_boolean(doc, node, "open", open);
@@ -277,7 +326,7 @@ impl FormState {
                 doc.set_attribute(node, "value", &file.name);
             }
         }
-        if let Some(node) = self.focus.as_deref().and_then(|path| path_to_node(doc, path)) {
+        if let Some(node) = self.focus_target(doc) {
             doc.set_attribute(node, "focused", "");
         }
     }
@@ -348,5 +397,48 @@ mod disclosure_tests {
         forms.apply(&mut rebuilt);
         assert!(!rebuilt.has_attribute(a, "open"));
         assert!(rebuilt.has_attribute(b, "open"));
+    }
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+    use crate::forms::{Submitter, dialog_submission};
+
+    #[test]
+    fn modal_submission_closes_and_survives_a_page_rerender() {
+        let html = "<button id=outside>Outside</button><dialog id=dialog>
+                    <form method=dialog><button id=ok value=accept>OK</button>
+                    <input id=preferred autofocus></form></dialog>";
+        let mut doc = donnatella_html::parse(html);
+        let dialog = doc.get_element_by_id("dialog").unwrap();
+        let button = doc.get_element_by_id("ok").unwrap();
+        let outside = doc.get_element_by_id("outside").unwrap();
+        let form = form_owner(&doc, button).unwrap();
+        doc.show_dialog(dialog, true).unwrap();
+        assert!(disclosure_visible(&doc, button));
+        assert!(!disclosure_visible(&doc, outside));
+        let (subject, value) = dialog_submission(
+            &doc,
+            form,
+            Some(Submitter { node: button, image_coordinates: (0, 0) }),
+        ).unwrap();
+        let mut state = FormState::default();
+        assert_eq!(state.focus_target(&doc), doc.get_element_by_id("preferred"));
+        state.focus_control(&doc, button);
+        assert_eq!(state.focus_target(&doc), Some(button));
+        assert!(state.close_dialog(&mut doc, subject, value));
+        assert!(state.focus.is_none());
+        assert_eq!(doc.dialog_return_value(dialog), "accept");
+        assert!(disclosure_visible(&doc, outside));
+        assert!(!disclosure_visible(&doc, button));
+
+        let mut rerender = donnatella_html::parse(html);
+        let dialog = rerender.get_element_by_id("dialog").unwrap();
+        rerender.show_dialog(dialog, true).unwrap();
+        state.apply(&mut rerender);
+        assert!(!rerender.has_attribute(dialog, "open"));
+        assert_eq!(rerender.active_modal_dialog(), None);
+        assert_eq!(rerender.dialog_return_value(dialog), "accept");
     }
 }

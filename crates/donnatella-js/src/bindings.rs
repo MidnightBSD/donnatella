@@ -71,10 +71,12 @@ struct StableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
-    let (has_open, is_image, is_source, is_canvas) = {
+    let (is_dialog, has_open, is_image, is_source, is_canvas) = {
         let doc = host.doc.borrow();
+        let is_dialog = doc.is_html_element(node, "dialog");
         (
-            doc.is_html_element(node, "details") || doc.is_html_element(node, "dialog"),
+            is_dialog,
+            is_dialog || doc.is_html_element(node, "details"),
             doc.is_html_element(node, "img"),
             doc.is_html_element(node, "source"),
             doc.is_html_element(node, "canvas"),
@@ -116,6 +118,11 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("appendChild", el_append_child)?;
         add("removeChild", el_remove_child)?;
         add("insertBefore", el_insert_before)?;
+        if is_dialog {
+            add("show", el_dialog_show)?;
+            add("showModal", el_dialog_show_modal)?;
+            add("close", el_dialog_close)?;
+        }
         add("addEventListener", el_add_event_listener)?;
         add("removeEventListener", el_remove_event_listener)?;
         add("dispatchEvent", el_dispatch_event)?;
@@ -188,6 +195,10 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if is_canvas {
             accessor("width", crate::canvas::width, Some(crate::canvas::set_width))?;
             accessor("height", crate::canvas::height, Some(crate::canvas::set_height))?;
+        }
+        if is_dialog {
+            accessor("returnValue", el_get_dialog_return, Some(el_set_dialog_return))?;
+            accessor("onclose", el_get_dialog_close, Some(el_set_dialog_close))?;
         }
         if has_open {
             accessor("open", el_get_open, Some(el_set_open))?;
@@ -676,6 +687,20 @@ fn matches_compound(doc: &Document, el: NodeId, sel: &str) -> bool {
                 return false;
             }
             rest = tail;
+        } else if let Some(t) = rest.strip_prefix(':') {
+            let (pseudo, tail) = split_token(t);
+            let matches = if pseudo.eq_ignore_ascii_case("modal") {
+                doc.is_modal_dialog(el)
+            } else if pseudo.eq_ignore_ascii_case("open") {
+                (doc.is_html_element(el, "dialog") || doc.is_html_element(el, "details"))
+                    && doc.has_attribute(el, "open")
+            } else {
+                false
+            };
+            if !matches {
+                return false;
+            }
+            rest = tail;
         } else {
             // unsupported token (attribute selector, pseudo, ...) -> no match
             return false;
@@ -1026,6 +1051,64 @@ fn el_get_attr(_t: &JsValue, _a: &[JsValue], cap: &ElCap, attr: &str) -> JsResul
     )))
 }
 
+fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue> {
+    if let Err(message) = cap.host.doc.borrow_mut().show_dialog(cap.node, modal) {
+        let error = JsNativeError::error().with_message(message).into_opaque(ctx);
+        error.set(js_string!("name"), js_string!("InvalidStateError"), true, ctx)?;
+        return Err(JsError::from_opaque(JsValue::from(error)));
+    }
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn el_dialog_show(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    show_dialog(cap, false, ctx)
+}
+
+fn el_dialog_show_modal(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    show_dialog(cap, true, ctx)
+}
+
+fn el_dialog_close(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let result = args.first().filter(|arg| !arg.is_undefined())
+        .map(|arg| arg.to_string(ctx).map(|value| value.to_std_string_escaped()))
+        .transpose()?;
+    if cap.host.doc.borrow_mut().close_dialog(cap.node, result) {
+        cap.host.mark_dirty();
+        let callback = NativeFunction::from_copy_closure_with_captures(
+            |_, _, cap, ctx| {
+                let mut listeners = cap.host.listeners_for(cap.node, "close");
+                listeners.push(cap.host.element_handler(cap.node, "close"));
+                crate::call_event_listeners(ctx, &cap.host, cap.node, "close", listeners)?;
+                Ok(JsValue::undefined())
+            },
+            cap.clone(),
+        );
+        cap.host.schedule_timer(0, nf(callback, ctx));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn el_get_dialog_return(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    Ok(JsValue::from(JsString::from(doc.dialog_return_value(cap.node))))
+}
+
+fn el_set_dialog_return(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let value = arg_string(args, 0, ctx)?;
+    cap.host.doc.borrow_mut().set_dialog_return_value(cap.node, value);
+    Ok(JsValue::undefined())
+}
+
+fn el_get_dialog_close(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.element_handler(cap.node, "close"))
+}
+
+fn el_set_dialog_close(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    cap.host.set_element_handler(cap.node, "close", args.first().cloned().unwrap_or_else(JsValue::null));
+    Ok(JsValue::undefined())
+}
+
 fn el_get_srcset(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     el_get_attr(t, a, cap, "srcset")
 }
@@ -1070,20 +1153,20 @@ fn el_get_natural_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Contex
 }
 
 fn el_get_image_load(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(cap.host.image_handler(cap.node, "load"))
+    Ok(cap.host.element_handler(cap.node, "load"))
 }
 
 fn el_set_image_load(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    cap.host.set_image_handler(cap.node, "load", args.first().cloned().unwrap_or_else(JsValue::null));
+    cap.host.set_element_handler(cap.node, "load", args.first().cloned().unwrap_or_else(JsValue::null));
     Ok(JsValue::undefined())
 }
 
 fn el_get_image_error(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(cap.host.image_handler(cap.node, "error"))
+    Ok(cap.host.element_handler(cap.node, "error"))
 }
 
 fn el_set_image_error(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    cap.host.set_image_handler(cap.node, "error", args.first().cloned().unwrap_or_else(JsValue::null));
+    cap.host.set_element_handler(cap.node, "error", args.first().cloned().unwrap_or_else(JsValue::null));
     Ok(JsValue::undefined())
 }
 

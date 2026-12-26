@@ -27,10 +27,11 @@ impl ComputedStyle {
     }
 }
 
-const BOX_PSEUDOS: [PseudoElement; 3] = [
+const BOX_PSEUDOS: [PseudoElement; 4] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
+    PseudoElement::Backdrop,
 ];
 
 struct OwnedRule {
@@ -300,6 +301,12 @@ impl StyleEngine {
                                 | "font-style" | "font-weight" | "quotes" | "counter-reset" | "counter-increment" | "counter-set"
                         ) && !matches!(value.to_ascii_lowercase().as_str(), "inherit" | "unset")
                     });
+                    pseudo_out.insert((el, pe), pcs);
+                    continue;
+                }
+                if pe == PseudoElement::Backdrop {
+                    // The backdrop has no originating-element inheritance.
+                    resolve_inherited_keywords(&mut pcs, None);
                     pseudo_out.insert((el, pe), pcs);
                     continue;
                 }

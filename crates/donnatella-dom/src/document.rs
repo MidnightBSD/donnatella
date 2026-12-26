@@ -10,6 +10,8 @@ pub struct Document {
     arena: Vec<Node>,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
+    pub(crate) modal_dialogs: Vec<NodeId>,
+    pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
     /// URL the document was loaded from, if any (used for relative links,
     /// CSS `url()` resolution and the JS `document.URL` property).
@@ -35,6 +37,8 @@ impl Document {
                 children: Vec::new(),
             }],
             template_contents: BTreeMap::new(),
+            modal_dialogs: Vec::new(),
+            dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
             url: None,
             scripting_enabled: true,
@@ -154,6 +158,7 @@ impl Document {
             }
         }
         self.arena[child as usize].parent = None;
+        self.remove_detached_modals();
     }
 
     /// Append `child` to `parent`. Returns `child`.
@@ -200,6 +205,7 @@ impl Document {
         let pos = children.iter().position(|&c| c == child)?;
         children.remove(pos);
         self.arena[child as usize].parent = None;
+        self.remove_detached_modals();
         Some(child)
     }
 

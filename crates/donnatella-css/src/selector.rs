@@ -75,6 +75,8 @@ pub enum PseudoClass {
     NthLastOfType(AnPlusB),
     Empty,
     Root,
+    Modal,
+    Open,
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
@@ -95,6 +97,7 @@ pub enum PseudoElement {
     Marker,
     FirstLine,
     FirstLetter,
+    Backdrop,
 }
 
 impl Selector {
@@ -415,6 +418,7 @@ fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorErro
             "marker" => Ok(PseudoElement::Marker),
             "first-line" => Ok(PseudoElement::FirstLine),
             "first-letter" => Ok(PseudoElement::FirstLetter),
+            "backdrop" => Ok(PseudoElement::Backdrop),
             other => Err(SelectorError(format!("unknown pseudo-element ::{}", other))),
         },
         t => Err(SelectorError(format!("expected pseudo-element, got {:?}", t))),
@@ -464,6 +468,8 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "only-of-type" => PseudoClass::OnlyOfType,
         "empty" => PseudoClass::Empty,
         "root" => PseudoClass::Root,
+        "modal" => PseudoClass::Modal,
+        "open" => PseudoClass::Open,
         "hover" => PseudoClass::Hover,
         "active" => PseudoClass::Active,
         "focus" => PseudoClass::Focus,
@@ -749,6 +755,9 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
             })
         }
         PseudoClass::Root => doc.parent(el) == Some(donnatella_dom::DOCUMENT_NODE),
+        PseudoClass::Modal => doc.is_modal_dialog(el),
+        PseudoClass::Open => (doc.is_html_element(el, "details") || doc.is_html_element(el, "dialog"))
+            && doc.has_attribute(el, "open"),
         PseudoClass::Not(sels) => !sels
             .iter()
             .any(|s| matches_selector(doc, el, s, state)),

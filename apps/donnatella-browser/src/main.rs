@@ -32,7 +32,7 @@ use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
 use donnatella_dom::{Document, NodeId};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
-use forms::{build_submission_with_files, default_submitter, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
+use forms::{build_submission_with_files, default_submitter, dialog_submission, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
 
 const HOME_HTML: &str = "<!DOCTYPE html><html><head><title>Donnatella home</title>\
@@ -243,6 +243,20 @@ fn build_ui(app: &Application) {
             if !tab.webview.has_focus() {
                 return glib::Propagation::Proceed;
             }
+            if key == gtk4::gdk::Key::Escape {
+                let closed = with_document(&tab.page, |doc| {
+                    let modal = doc.active_modal_dialog()?;
+                    let allows_close = !doc.get_attribute(modal, "closedby")
+                        .is_some_and(|closed_by| closed_by.eq_ignore_ascii_case("none"));
+                    Some(allows_close && tab.page.borrow_mut().forms.close_dialog(doc, modal, None))
+                }).flatten();
+                if let Some(closed) = closed {
+                    if closed {
+                        rerender_page(&tab.page);
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
             if key == gtk4::gdk::Key::Tab || key == gtk4::gdk::Key::ISO_Left_Tab {
                 let backward = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
                     || key == gtk4::gdk::Key::ISO_Left_Tab;
@@ -252,8 +266,15 @@ fn build_ui(app: &Application) {
                     glib::Propagation::Proceed
                 };
             }
-            let path = tab.page.borrow().forms.focus.clone();
+            let (path, modal) = with_document(&tab.page, |doc| {
+                let state = tab.page.borrow();
+                let path = state.forms.focus_target(doc).map(|node| node_path(doc, node));
+                (path, doc.active_modal_dialog().is_some())
+            }).unwrap_or_default();
             let Some(path) = path else {
+                if modal {
+                    return glib::Propagation::Stop;
+                }
                 // no focused form control: drive the viewport with scroll keys
                 if let Some(sw) = tab
                     .webview
@@ -290,7 +311,7 @@ fn build_ui(app: &Application) {
             };
             let control = with_document(&tab.page, |doc| {
                 let node = path_to_node(doc, &path)?;
-                (!is_disabled(doc, node)).then(|| {
+                (disclosure_visible(doc, node) && !is_disabled(doc, node)).then(|| {
                     (doc.element_name(node).unwrap_or("").to_owned(), text_like(doc, node))
                 })
             }).flatten();
@@ -1275,20 +1296,27 @@ fn with_document<T>(
     guard.1.as_mut().map(action)
 }
 
-fn submission(
+fn submit_form(
     doc: &mut Document,
-    state: &FormState,
+    state: &mut FormState,
     form: NodeId,
     submitter: Option<Submitter>,
-) -> Option<Submission> {
+) -> ControlAction {
+    if let Some((dialog, value)) = dialog_submission(doc, form, submitter) {
+        return if state.close_dialog(doc, dialog, value) {
+            ControlAction::Refresh
+        } else {
+            ControlAction::None
+        };
+    }
     state.apply(doc);
     build_submission_with_files(doc, form, submitter, |node| {
         state.files.get(&node_path(doc, node)).map(|files| files.as_ref())
-    })
+    }).map_or(ControlAction::None, ControlAction::Submit)
 }
 
 fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
-    let request = with_document(page, |doc| {
+    let action = with_document(page, |doc| {
         let control = path_to_node(doc, path)?;
         if is_disabled(doc, control) {
             return None;
@@ -1309,11 +1337,15 @@ fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entr
             }
             None
         };
-        submission(doc, &page.borrow().forms, form, submitter)
+        Some(submit_form(doc, &mut page.borrow_mut().forms, form, submitter))
     }).flatten();
-    if let Some(request) = request {
-        let tab_id = page.borrow().tab_id;
-        load_request(tab_id, page, request, entry, status);
+    match action {
+        Some(ControlAction::Submit(request)) => {
+            let tab_id = page.borrow().tab_id;
+            load_request(tab_id, page, request, entry, status);
+        }
+        Some(ControlAction::Refresh) => rerender_page(page),
+        _ => {}
     }
 }
 
@@ -1325,7 +1357,8 @@ fn edit_focused_value(page: &Rc<RefCell<PageState>>, path: &[usize], edit: impl 
 
 fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     let page = &tab.page;
-    let target = with_document(page, |doc| {
+    let (target, modal) = with_document(page, |doc| {
+        let modal = doc.active_modal_dialog().is_some();
         let mut controls: Vec<_> = doc.get_elements_by_tag_name("*").into_iter()
             .filter(|&node| {
                 disclosure_visible(doc, node) && (
@@ -1343,17 +1376,19 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
         if backward {
             controls.reverse();
         }
-        let current = page.borrow().forms.focus.as_deref().and_then(|path| path_to_node(doc, path));
+        let current = page.borrow().forms.focus_target(doc);
         let next = current.and_then(|node| controls.iter().position(|entry| entry.2 == node))
             .map_or(0, |index| index + 1);
-        if let Some(&(_, _, node)) = controls.get(next) {
+        let next = if modal && next == controls.len() { 0 } else { next };
+        let target = if let Some(&(_, _, node)) = controls.get(next) {
             page.borrow_mut().forms.focus_control(doc, node);
             Some(node)
         } else {
             page.borrow_mut().forms.focus = None;
             None
-        }
-    }).flatten();
+        };
+        (target, modal)
+    }).unwrap_or_default();
 
     rerender_page(page);
     if let Some(node) = target {
@@ -1370,7 +1405,7 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
         }
         true
     } else {
-        false
+        modal
     }
 }
 
@@ -1442,10 +1477,11 @@ fn activate_control(
             state.reset(doc, form);
         }
     } else if is_submit_button(doc, node) {
-        if let Some(request) = form_owner(doc, node).and_then(|form| {
-            submission(doc, state, form, Some(Submitter { node, image_coordinates }))
-        }) {
-            return ControlAction::Submit(request);
+        if let Some(form) = form_owner(doc, node) {
+            let action = submit_form(doc, state, form, Some(Submitter { node, image_coordinates }));
+            if !matches!(action, ControlAction::None) {
+                return action;
+            }
         }
     }
     ControlAction::Refresh
@@ -1583,6 +1619,9 @@ fn handle_click(
         return;
     }
     let action = with_document(page, |doc| {
+        if !doc.dialog_allows_interaction(hit) {
+            return ControlAction::None;
+        }
         if let Some(control) = hit_control(doc, hit) {
             let image_coordinates = control_rect(page, control)
                 .map_or((0, 0), |(left, top, _, _)| ((x - left).max(0.0) as u32, (y - top).max(0.0) as u32));
@@ -1630,6 +1669,10 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) 
         guard.1.take()
     };
     let Some(doc) = doc else { return };
+    if !doc.dialog_allows_interaction(hit) {
+        page.borrow().dom.lock().unwrap().1 = Some(doc);
+        return;
+    }
     let href = match image_map_hit(page, &doc, hit, x, y) {
         Some(image_map::MapHit::Link(href)) => Some(href),
         Some(image_map::MapHit::NoLink) => None,

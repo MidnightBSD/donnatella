@@ -578,7 +578,7 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
     }
     // Table background layers must each composite only once. Keep the
     // existing second background pass outside the table paint path.
-    if !matches!(b.props.display,
+    if !b.is_dialog_backdrop() && !matches!(b.props.display,
         donnatella_layout::Display::Table
         | donnatella_layout::Display::InlineTable
         | donnatella_layout::Display::TableRow

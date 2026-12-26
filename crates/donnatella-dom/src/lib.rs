@@ -20,6 +20,7 @@
 //! ```
 
 mod canvas;
+mod dialog;
 pub mod document;
 mod interactive;
 pub mod node;

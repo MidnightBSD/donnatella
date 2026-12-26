@@ -665,6 +665,28 @@ fn action_url(doc: &Document, action: &str) -> Option<Url> {
     Url::parse_with_base(action, base.as_ref().or(document_url.as_ref())).ok()
 }
 
+pub(crate) fn dialog_submission(
+    doc: &Document,
+    form: NodeId,
+    submitter: Option<Submitter>,
+) -> Option<(NodeId, Option<String>)> {
+    let method = submitter.and_then(|submitter| doc.get_attribute(submitter.node, "formmethod"))
+        .or_else(|| doc.get_attribute(form, "method"))?;
+    if !method.eq_ignore_ascii_case("dialog") {
+        return None;
+    }
+    let dialog = ancestor(doc, form, "dialog")?;
+    let value = submitter.and_then(|submitter| {
+        if html_name(doc, submitter.node) == Some("input") && field_type(doc, submitter.node) == "image" {
+            let (x, y) = submitter.image_coordinates;
+            Some(format!("{x},{y}"))
+        } else {
+            doc.get_attribute(submitter.node, "value").map(str::to_owned)
+        }
+    });
+    Some((dialog, value))
+}
+
 #[cfg(test)]
 pub(crate) fn build_submission(
     doc: &Document,

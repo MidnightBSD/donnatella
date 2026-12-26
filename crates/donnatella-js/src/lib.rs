@@ -208,7 +208,7 @@ impl JsEngine {
     /// Load and error signals on images do not bubble to document listeners.
     pub fn dispatch_image_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
         let mut listeners = self.host.listeners_for(node, ty);
-        listeners.push(self.host.image_handler(node, ty));
+        listeners.push(self.host.element_handler(node, ty));
         call_event_listeners(&mut self.ctx, &self.host, node, ty, listeners)
     }
 

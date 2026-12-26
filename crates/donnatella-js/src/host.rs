@@ -45,7 +45,7 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) canvases: RefCell<HashMap<NodeId, crate::canvas::Canvas>>,
     pub(crate) canvas_contexts: GcRefCell<Vec<(NodeId, JsObject)>>,
-    pub(crate) image_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
+    pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
     #[unsafe_ignore_trace]
     pub navigated_to: RefCell<Option<String>>,
@@ -85,7 +85,7 @@ impl DomHost {
             image_requests: RefCell::new(HashMap::new()),
             canvases: RefCell::new(HashMap::new()),
             canvas_contexts: GcRefCell::new(Vec::new()),
-            image_handlers: GcRefCell::new(Vec::new()),
+            element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
             document_obj: GcRefCell::new(None),
             current_script: Cell::new(None),
@@ -130,14 +130,14 @@ impl DomHost {
             .collect()
     }
 
-    pub(crate) fn image_handler(&self, node: NodeId, event: &str) -> JsValue {
-        self.image_handlers.borrow().iter()
+    pub(crate) fn element_handler(&self, node: NodeId, event: &str) -> JsValue {
+        self.element_handlers.borrow().iter()
             .find(|(target, kind, _)| *target == node && kind == event)
             .map_or_else(JsValue::null, |(_, _, handler)| handler.clone())
     }
 
-    pub(crate) fn set_image_handler(&self, node: NodeId, event: &str, handler: JsValue) {
-        let mut handlers = self.image_handlers.borrow_mut();
+    pub(crate) fn set_element_handler(&self, node: NodeId, event: &str, handler: JsValue) {
+        let mut handlers = self.element_handlers.borrow_mut();
         handlers.retain(|(target, kind, _)| *target != node || kind != event);
         if handler.as_callable().is_some() {
             handlers.push((node, event.to_owned(), handler));

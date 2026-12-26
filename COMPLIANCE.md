@@ -655,6 +655,29 @@ Layout, JS, and browser state tests cover these behaviors. The
 and queued `toggle` events remain open.
 [HTML disclosure elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element).
 
+## HTML dialog elements
+
+Closed dialogs are hidden by default. JavaScript can reflect `open`, call
+`show()`, `showModal()` and `close()`, and read or write `returnValue`.
+`close()` queues an element-level close callback. CSS supports `:open`
+on dialogs and disclosures and `:modal` on modal dialogs.
+
+Modal dialogs paint above ordinary document content in opening order.
+Their viewport backdrop accepts author size, position, and background
+styling. The GTK view limits pointer and Tab interaction to the top
+modal, prefers its autofocus control, and closes it on Escape unless
+`closedby="none"`. A `method="dialog"` form closes its dialog with the
+submitter's value instead of sending a request. Browser focus restoration,
+light dismiss, the full cancel/toggle event lifecycle, and scroll-aware
+fixed positioning remain open.
+
+The workspace suite covers dialog state, modal layout, backdrop
+stacking, and form activation. Six of seven pinned WPT dialog render
+pairs matched exactly. The failing pair changes its backdrop in an
+animation frame that the headless dump does not run during the render.
+The original `dialog-return-value.html` assertions also passed with a
+minimal test-harness adapter. [HTML dialog elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element).
+
 ## Responsive HTML images
 
 The browser and dump share image selection for `picture`, `source` and

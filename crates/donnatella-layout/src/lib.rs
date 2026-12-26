@@ -36,6 +36,23 @@ pub const UA_STYLESHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre,
 listing, xmp, menu, dir, form, fieldset, section, article, header, footer, nav, aside, main, figure,
 figcaption, address, center, details, summary, dialog { display: block }
+dialog:not([open]) { display: none }
+dialog {
+    position: absolute;
+    left: 0;
+    right: 0;
+    margin: auto;
+    padding: 1em;
+    border: 3px solid;
+    background: white;
+    color: black;
+}
+dialog:modal {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+}
+dialog::backdrop { background: rgba(0, 0, 0, 0.1); }
 details > summary:first-of-type {
     display: list-item;
     counter-increment: list-item 0;

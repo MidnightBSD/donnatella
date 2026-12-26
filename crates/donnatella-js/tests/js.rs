@@ -580,3 +580,30 @@ fn canvas_draws_clips_and_resets_its_bitmap_and_context() {
     assert_eq!((canvases[0].1.width, canvases[0].1.height), (6, 4));
     assert_eq!(&canvases[0].1.rgba[20..24], &[255, 0, 0, 255]);
 }
+
+#[test]
+fn dialog_bindings_reflect_state_and_deliver_queued_close() {
+    let mut engine = engine_with("<dialog id=dialog><button>Accept</button></dialog>");
+    let value = engine.eval(r#"
+        var d = document.getElementById("dialog");
+        var events = [];
+        d.addEventListener("close", event => events.push(event.target.returnValue));
+        d.show();
+        var mismatch = "";
+        try { d.showModal(); } catch (error) { mismatch = error.name; }
+        var firstOpen = d.open;
+        d.close("modeless");
+        d.showModal();
+        var modal = d.matches(":modal");
+        d.returnValue = "accepted";
+        d.close();
+        [firstOpen, mismatch, modal, d.open, d.returnValue, events.length].join("|")
+    "#).unwrap();
+    assert_eq!(value.to_string(&mut engine.ctx).unwrap().to_std_string_escaped(),
+        "true|InvalidStateError|true|false|accepted|0");
+    engine.pump_timers().unwrap();
+    let value = engine.eval("events.join('|')").unwrap();
+    // Both queued events read the current returnValue at dispatch.
+    assert_eq!(value.to_string(&mut engine.ctx).unwrap().to_std_string_escaped(),
+        "accepted|accepted");
+}
