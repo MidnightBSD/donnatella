@@ -601,3 +601,24 @@ while the adjacent text stayed pixel-identical.
   confirmed on `/tmp/stripes.html` (3400px tall). Unit test:
   `content_width_detects_horizontal_overflow` in
   `crates/donnatella-render/tests/render.rs`. Workspace tests: 258 green.
+
+## Update: grid regression fixes (post phase 9)
+
+- **Crash**: pages taller than cairo's 32767px surface limit (or gdk's
+  16384px texture limit) failed paint with "Invalid Size" — e.g. yahoo.com
+  fixture at any width once `display:grid` engaged. Both `donnatella-dump`
+  and the browser now clamp the paint height (bottom clipped, still
+  scrollable within the painted area).
+- **repeat() track count**: auto-placement counted raw
+  `grid-template-columns` entries, so `repeat(2, minmax(0,1fr))` looked
+  like ONE column and every item wrapped to its own row (pages several
+  times too tall). Explicit counts now use the expanded track list.
+  Regression test: `grid_repeat_template_auto_places_across_columns`.
+- **fr in minmax**: `minmax(0, 1fr)` was sized to its min (0) because only
+  bare `fr` tracks received leftover space. A fr max now participates in
+  leftover distribution. Regression test:
+  `grid_minmax_fr_max_participates_in_leftover`.
+- Remaining known gap: with images unreachable (file:// fixture), icon
+  tracks size to 0 and text columns get narrow, so yahoo renders taller
+  than a networked browser — fidelity gap, not a crash. Workspace tests:
+  334 green.
