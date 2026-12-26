@@ -16,6 +16,7 @@
 
 pub mod bindings;
 mod canvas;
+mod gauge;
 pub use canvas::CanvasBitmap;
 pub mod host;
 

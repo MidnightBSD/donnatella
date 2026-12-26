@@ -3,7 +3,7 @@
 
 use crate::counter_style::CounterStyles;
 use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Tokenizer};
-use donnatella_dom::{Document, NodeId, NodeKind};
+use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind};
 use std::collections::BTreeMap;
 
 /// Styles for generated pseudo-elements, keyed by (element, pseudo).
@@ -888,6 +888,13 @@ pub(crate) enum DialogBox {
     Backdrop,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct GaugeAppearance {
+    /// Indeterminate progress has no fraction.
+    pub fraction: Option<f64>,
+    pub accent: Color,
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
@@ -915,6 +922,7 @@ pub struct BoxNode {
     /// label of a form control (input `value`, button/select/textarea text)
     pub control_label: Option<String>,
     pub control_appearance: ControlAppearance,
+    pub gauge: Option<GaugeAppearance>,
     /// the element currently has focus (browser sets the `focused`
     /// attribute on the element); painted as a focus ring on controls
     pub focused: bool,
@@ -979,6 +987,7 @@ impl BoxNode {
             alt_text: None,
             control_label: None,
             control_appearance: ControlAppearance::default(),
+            gauge: None,
             focused: false,
             colspan: 1,
             rowspan: 1,
@@ -2281,7 +2290,13 @@ fn build_children_with(
                     continue;
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
-                let props = resolve_props_inherited(&style, parent);
+                let mut props = resolve_props_inherited(&style, parent);
+                let progress = doc.progress(child);
+                let meter = doc.meter(child);
+                let is_gauge = progress.is_some() || meter.is_some();
+                if is_gauge && props.display == Display::Inline {
+                    props.display = Display::InlineBlock;
+                }
                 if matches!(props.display, Display::None | Display::TableColumn | Display::TableColumnGroup) {
                     // Columns are metadata on the surrounding table box.
                     continue;
@@ -2289,6 +2304,9 @@ fn build_children_with(
                 if style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"))
                     && !REPLACED.contains(&name.as_str())
                 {
+                    if is_gauge {
+                        continue;
+                    }
                     out.extend(generated_box(child, PseudoElement::Before, &props, pseudo, counters));
                     out.extend(build_children_with(doc, child, styles, pseudo, &props, images, counters, counter_styles));
                     out.extend(generated_box(child, PseudoElement::After, &props, pseudo, counters));
@@ -2313,7 +2331,7 @@ fn build_children_with(
                         _ => BoxKind::Inline,
                     }
                 };
-                let has_children = matches!(
+                let has_children = !is_gauge && matches!(
                     kind,
                     BoxKind::Block
                         | BoxKind::Inline
@@ -2328,6 +2346,28 @@ fn build_children_with(
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                if style.get("appearance") != Some("none") {
+                    if let Some(progress) = progress {
+                        let accent = style.get("accent-color").and_then(|value| {
+                            if value.eq_ignore_ascii_case("currentcolor") {
+                                Some(props.color)
+                            } else {
+                                donnatella_css::parse_color(&Tokenizer::tokenize(value))
+                            }
+                        }).unwrap_or(Color { r: 26, g: 115, b: 232, a: 1.0 });
+                        b.gauge = Some(GaugeAppearance { fraction: progress.position(), accent });
+                    } else if let Some(meter) = meter {
+                        let (r, g, blue) = match meter.region() {
+                            MeterRegion::Optimum => (40, 128, 65),
+                            MeterRegion::Suboptimal => (184, 115, 0),
+                            MeterRegion::LeastGood => (182, 45, 51),
+                        };
+                        b.gauge = Some(GaugeAppearance {
+                            fraction: Some(meter.position()),
+                            accent: Color { r, g, b: blue, a: 1.0 },
+                        });
+                    }
+                }
                 if doc.is_html_element(child, "dialog") {
                     b.dialog_box = Some(DialogBox::Modeless);
                 }

@@ -80,6 +80,7 @@ ol[type="I"] { list-style-type: upper-roman }
 a, span, b, i, em, strong, code, kbd, samp, tt, cite, dfn, var, small, big, u, s,
 strike, del, ins, q, abbr, acronym { display: inline }
 img, input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
+progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
 audio:not([controls]), source, track { display: none }
 audio { width: 300px; height: 32px }
 input[type=hidden] { display: none }

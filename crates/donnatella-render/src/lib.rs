@@ -340,6 +340,35 @@ fn radius_px(props: &ResolvedProps) -> [f64; 4] {
     ]
 }
 
+fn paint_gauge(
+    cr: &Context,
+    b: &BoxNode,
+    gauge: donnatella_layout::box_tree::GaugeAppearance,
+    containing: f64,
+) {
+    let border = border_px(&b.props);
+    let padding = padding_px(&b.props, containing);
+    let [top, right, bottom, left] = std::array::from_fn(|side| border[side] + padding[side]);
+    let (x, y, w, h) = (b.x + left, b.y + top, b.width - left - right, b.height - top - bottom);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    cr.save().unwrap();
+    rounded_rect(cr, x, y, w, h, [h.min(w) / 4.0; 4]);
+    cr.clip();
+    cr.set_source_rgb(0.86, 0.87, 0.89);
+    cr.paint().unwrap();
+    let (offset, width) = match gauge.fraction {
+        Some(fraction) if b.props.direction_rtl => (1.0 - fraction, fraction),
+        Some(fraction) => (0.0, fraction),
+        None => (0.32, 0.36),
+    };
+    set_color(cr, gauge.accent);
+    cr.rectangle(x + w * offset, y, w * width, h);
+    cr.fill().unwrap();
+    cr.restore().unwrap();
+}
+
 fn paint_form_control(
     cr: &Context,
     control: &BoxNode,
@@ -663,7 +692,7 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
 fn paint_box_inner(
     cr: &Context,
     b: &BoxNode,
-    _containing: f64,
+    containing: f64,
     images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
     decorate: bool,
@@ -741,6 +770,9 @@ fn paint_box_inner(
     }
     if decorate {
         paint_box_decoration(cr, b, images);
+        if let Some(gauge) = b.gauge {
+            paint_gauge(cr, b, gauge, containing);
+        }
     }
     if b.kind == BoxKind::Replaced {
         if let Some(el) = b.element {

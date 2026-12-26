@@ -749,6 +749,26 @@ parallel playback, seeking controls, text tracks, posters, autoplay,
 and the `HTMLMediaElement` JS interface are still open.
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html).
 
+## Progress and meter
+
+`progress` and `meter` are atomic inline widgets by default. Progress
+supports determinate and indeterminate states, a normalized `position`,
+`:indeterminate`, and CSS `accent-color`. Meter renders its clamped value
+over the configured range and uses distinct colors for the three quality
+regions. Both honor CSS dimensions and direction, and `appearance: none`
+suppresses their widget painting. Scripts can read or set their numeric
+attributes. The `labels` getter returns an array snapshot of the associated
+explicit and implicit labels.
+
+At WPT revision `078ddfbdf5`, three static gauge reftest pairs matched
+pixel-for-pixel and four appearance mismatch pairs were distinct. The six
+progress and meter IDL fixtures passed under a minimal script test adapter.
+The adapter supplied named element globals for one legacy fixture.
+A headless color check covered RTL fill, indeterminate fill, the three meter
+regions, and suppression with `appearance: none`. Indeterminate progress
+uses a static indicator, and the GTK accessibility tree has no gauge
+widgets yet.
+
 ## HTML canvas
 
 Canvas elements have a transparent bitmap with intrinsic dimensions from

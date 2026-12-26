@@ -86,6 +86,7 @@ pub enum PseudoClass {
     Link,
     Visited,
     Checked,
+    Indeterminate,
     Disabled,
     Enabled,
 }
@@ -476,6 +477,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "link" => PseudoClass::Link,
         "visited" => PseudoClass::Visited,
         "checked" => PseudoClass::Checked,
+        "indeterminate" => PseudoClass::Indeterminate,
         "disabled" => PseudoClass::Disabled,
         "enabled" => PseudoClass::Enabled,
         other => return Err(SelectorError(format!("unknown pseudo-class :{}", other))),
@@ -772,6 +774,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                 && doc.has_attribute(el, "href")
         }
         PseudoClass::Visited => state.visited,
+        PseudoClass::Indeterminate => doc.progress(el).is_some_and(|progress| progress.value.is_none()),
         PseudoClass::Checked => {
             (matches!(doc.element_name(el), Some("input"))
                 && doc

@@ -76,6 +76,7 @@ pub fn is_inherited_property(name: &str) -> bool {
     matches!(
         name,
         "color"
+            | "accent-color"
             | "font-family"
             | "font-size"
             | "font-style"

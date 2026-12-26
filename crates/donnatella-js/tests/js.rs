@@ -678,3 +678,36 @@ fn canvas_text_measures_paints_and_preserves_drawing_state() {
     "#).unwrap();
     assert_eq!(result.as_boolean(), Some(true));
 }
+
+#[test]
+fn progress_and_meter_expose_numeric_state_and_labels() {
+    let mut engine = engine_with(
+        "<label id=outside for=p>Download</label><label id=inside>
+         <progress id=p max=10>fallback</progress></label>
+         <meter id=m min=-10 max=+10 low=-2 high=2 optimum=0 value=+5>fallback</meter>",
+    );
+    let result = engine.eval(r#"
+        const p = document.getElementById('p');
+        const m = document.getElementById('m');
+        const initial = p.max === 10 && p.value === 0 && p.position === -1 &&
+            p.matches(':indeterminate') && p.labels.map(label => label.id).join() === 'outside,inside';
+        p.value = 20;
+        p.max = -1;
+        const clamped = p.value === 10 && p.position === 1 && !p.matches(':indeterminate') &&
+            p.getAttribute('max') === '10' && p.getAttribute('value') === '20';
+        p.removeAttribute('value');
+        const reset = p.position === -1 && p.matches(':indeterminate');
+        p.setAttribute('value', 'invalid');
+        const invalid = p.value === 0 && p.position === 0 && !p.matches(':indeterminate');
+        const meter = m.min === -10 && m.max === 10 && m.low === -2 && m.high === 2 &&
+            m.optimum === 0 && m.value === 5;
+        m.high = -7;
+        m.optimum = -30;
+        m.value = 30;
+        let rejected = false;
+        try { m.min = Infinity; } catch (error) { rejected = error.name === 'TypeError'; }
+        initial && clamped && reset && invalid && meter && rejected &&
+            m.high === -2 && m.optimum === -10 && m.value === 10 && m.getAttribute('value') === '30';
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}

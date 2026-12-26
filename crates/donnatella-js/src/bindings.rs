@@ -71,7 +71,7 @@ struct StableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
-    let (is_dialog, has_open, is_image, is_source, is_canvas) = {
+    let (is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter) = {
         let doc = host.doc.borrow();
         let is_dialog = doc.is_html_element(node, "dialog");
         (
@@ -80,6 +80,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "img"),
             doc.is_html_element(node, "source"),
             doc.is_html_element(node, "canvas"),
+            doc.is_html_element(node, "progress"),
+            doc.is_html_element(node, "meter"),
         )
     };
     let object_key = (part.is_some() || is_canvas).then_some((Rc::as_ptr(host) as usize, node));
@@ -191,6 +193,19 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("classList", el_get_class_list, None)?;
         accessor("style", el_get_style, None)?;
         accessor("value", el_get_value, Some(el_set_value))?;
+        if is_progress || is_meter {
+            use crate::gauge;
+            accessor("max", gauge::max, Some(gauge::set_max))?;
+            accessor("labels", gauge::labels, None)?;
+            if is_progress {
+                accessor("position", gauge::position, None)?;
+            } else {
+                accessor("min", gauge::min, Some(gauge::set_min))?;
+                accessor("low", gauge::low, Some(gauge::set_low))?;
+                accessor("high", gauge::high, Some(gauge::set_high))?;
+                accessor("optimum", gauge::optimum, Some(gauge::set_optimum))?;
+            }
+        }
         accessor("checked", el_get_checked, Some(el_set_checked))?;
         if is_canvas {
             accessor("width", crate::canvas::width, Some(crate::canvas::set_width))?;
@@ -694,6 +709,8 @@ fn matches_compound(doc: &Document, el: NodeId, sel: &str) -> bool {
             } else if pseudo.eq_ignore_ascii_case("open") {
                 (doc.is_html_element(el, "dialog") || doc.is_html_element(el, "details"))
                     && doc.has_attribute(el, "open")
+            } else if pseudo.eq_ignore_ascii_case("indeterminate") {
+                doc.progress(el).is_some_and(|progress| progress.value.is_none())
             } else {
                 false
             };
@@ -962,12 +979,18 @@ fn el_set_open(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) 
 
 fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
+    if let Some(value) = crate::gauge::value(&doc, cap.node) {
+        return Ok(value.into());
+    }
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, "value").unwrap_or(""),
     )))
 }
 
 fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if crate::gauge::value(&cap.host.doc.borrow(), cap.node).is_some() {
+        return crate::gauge::set_number(args, cap, ctx, "value");
+    }
     let v = arg_string(args, 0, ctx)?;
     cap.host.doc.borrow_mut().set_attribute(cap.node, "value", &v);
     cap.host.mark_dirty();
