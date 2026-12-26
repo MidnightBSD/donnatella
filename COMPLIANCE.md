@@ -196,6 +196,15 @@ shorthand, `<select>` width from its options (still 300px), styled child
 elements inside `<button>`, and parent/child margin collapsing, which leaves
 the justjournal.com header stripes misaligned.
 
+### Passwords in form addresses
+
+A form with no `method` whose script sends it by hand (the justjournal.com
+login) fell back to a `GET`, putting the password in the address. A web
+`GET` submission with a filled password field is now refused with a status
+message. Such logins still do not work: that needs page scripts that keep
+running, `submit` events and a request API (`XMLHttpRequest`/`fetch`), none
+of which exist yet.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin

@@ -652,6 +652,34 @@ pub(crate) fn submission_target(doc: &Document, form: NodeId, submitter: Option<
     crate::frames::element_target(doc, form, override_target)
 }
 
+fn has_filled_password(doc: &Document, form: NodeId) -> bool {
+    form_controls(doc, form).any(|node| {
+        html_name(doc, node) == Some("input")
+            && field_type(doc, node) == "password"
+            && !is_disabled(doc, node)
+            && doc.get_attribute(node, "name").is_some_and(|name| !name.is_empty())
+            && doc.get_attribute(node, "value").is_some_and(|value| !value.is_empty())
+    })
+}
+
+/// A web form that would put a password in the address, where history and
+/// server logs keep it. Such submissions are not built. This usually means a
+/// page script was meant to send the form itself.
+pub(crate) fn exposes_password(doc: &Document, form: NodeId, submitter: Option<Submitter>) -> bool {
+    let attribute = |key, override_key| {
+        submitter
+            .and_then(|submitter| doc.get_attribute(submitter.node, override_key))
+            .or_else(|| doc.get_attribute(form, key))
+            .unwrap_or_default()
+    };
+    let method = attribute("method", "formmethod");
+    !method.eq_ignore_ascii_case("post")
+        && !method.eq_ignore_ascii_case("dialog")
+        && action_url(doc, attribute("action", "formaction"))
+            .is_some_and(|url| matches!(url.scheme.as_str(), "http" | "https"))
+        && has_filled_password(doc, form)
+}
+
 #[cfg(test)]
 pub(crate) fn build_submission(
     doc: &Document,
@@ -700,6 +728,9 @@ pub(crate) fn build_submission_with_files<'a>(
         return Some(Submission::Get {
             url: url.to_string(),
         });
+    }
+    if !post && http && has_filled_password(doc, form) {
+        return None;
     }
     let entries = collect_entries(doc, form, submitter, files);
     if !post {
@@ -783,6 +814,23 @@ mod tests {
                 url: "https://example.test/start?inside=yes#document".into()
             })
         );
+    }
+
+    #[test]
+    fn a_password_is_never_put_in_a_web_address() {
+        let filled = "<form><input name=u value=me><input type=password name=p value=secret></form>";
+        let (doc, form) = document(filled);
+        assert!(exposes_password(&doc, form, None));
+        assert_eq!(build_submission(&doc, form, None), None);
+        for safe in [
+            "<form method=post><input type=password name=p value=secret></form>",
+            "<form><input type=password name=p value=''></form>",
+            "<form><input type=password value=unnamed></form>",
+        ] {
+            let (doc, form) = document(safe);
+            assert!(!exposes_password(&doc, form, None), "{safe}");
+            assert!(build_submission(&doc, form, None).is_some(), "{safe}");
+        }
     }
 
     #[test]

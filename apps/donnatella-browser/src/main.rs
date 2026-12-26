@@ -1577,6 +1577,9 @@ fn with_document<T>(
     guard.1.as_mut().map(action)
 }
 
+const PASSWORD_BLOCKED: &str =
+    "Not sent: this form would put your password in the address. It relies on page scripts that Donnatella cannot run yet.";
+
 fn submit_form(
     doc: &mut Document,
     state: &mut FormState,
@@ -1591,6 +1594,9 @@ fn submit_form(
         };
     }
     state.apply(doc);
+    if forms::exposes_password(doc, form, submitter) {
+        return ControlAction::Blocked(PASSWORD_BLOCKED);
+    }
     build_submission_with_files(doc, form, submitter, |node| {
         state.files.get(&node_path(doc, node)).map(|files| files.as_ref())
     }).map_or(ControlAction::None, |request| {
@@ -1626,6 +1632,7 @@ fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entr
     match action {
         Some(ControlAction::Navigate { request, target }) => follow_target(page, request, target, entry, status),
         Some(ControlAction::Refresh) => rerender_page(page),
+        Some(ControlAction::Blocked(reason)) => status.set_label(reason),
         _ => {}
     }
 }
@@ -1741,6 +1748,8 @@ enum ControlAction {
     Refresh,
     Select { path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
     Upload { path: NodePath, multiple: bool, accept: Option<String> },
+    /// The submission was refused; the text says why.
+    Blocked(&'static str),
 }
 
 fn activate_control(
@@ -1800,6 +1809,7 @@ fn perform_control_action(
 ) {
     match action {
         ControlAction::None => {}
+        ControlAction::Blocked(reason) => status.set_label(reason),
         ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status),
         ControlAction::Refresh => rerender_page(page),
         ControlAction::Select { path, choices, multiple } => {
