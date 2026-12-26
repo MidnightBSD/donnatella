@@ -50,6 +50,7 @@ pub struct PageState {
     /// (link clicks, devtools hover). Filled by the render worker.
     pub tree: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<donnatella_layout::BoxTree>>>>,
     pub(crate) frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
+    pub(crate) frame_focus: Option<crate::frames::Focus>,
     pub(crate) forms: crate::form_state::FormState,
     pub(crate) datalist: Option<crate::datalist::ActivePopup>,
     /// Sequence of the most recently requested navigation.
@@ -57,6 +58,18 @@ pub struct PageState {
     /// Child browsing contexts created by ordinary `<iframe>` elements.
     pub(crate) iframe_frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
 
+}
+
+impl PageState {
+    pub(crate) fn child_frames(
+        &self,
+        focus: crate::frames::Focus,
+    ) -> &std::sync::Mutex<crate::frames::FrameState> {
+        match focus {
+            crate::frames::Focus::Frameset(_) => &self.frames,
+            crate::frames::Focus::Inline(_) => &self.iframe_frames,
+        }
+    }
 }
 
 struct BlinkFrame {
@@ -195,6 +208,15 @@ mod imp {
             if let Some(player) = self.media.borrow().as_ref() {
                 player.snapshot(snapshot, &*obj);
             }
+            if obj.has_focus() {
+                let bounds = obj.page().and_then(|page| crate::focused_frame_bounds(&page));
+                if let Some([x, y, width, height]) = bounds {
+                    let rect = gtk4::graphene::Rect::new(x as f32, y as f32, width as f32, height as f32);
+                    let outline = gtk4::gsk::RoundedRect::from_rect(rect, 0.0);
+                    let color = gtk4::gdk::RGBA::new(0.15, 0.45, 1.0, 1.0);
+                    snapshot.append_border(&outline, &[2.0; 4], &[color; 4]);
+                }
+            }
         }
     }
 }
@@ -212,6 +234,7 @@ impl WebView {
         // focusable so the enclosing ScrolledWindow's key bindings
         // (arrows, Page Up/Down, Home/End) scroll the page
         obj.set_focusable(true);
+        obj.connect_has_focus_notify(|widget| widget.queue_draw());
         {
             let weak = obj.downgrade();
             let click = gtk4::GestureClick::new();

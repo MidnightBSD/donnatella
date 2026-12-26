@@ -322,6 +322,8 @@ fn build_ui(app: &Application) {
             if let Some(tab) = current_tab(&tabs, &notebook) {
                 close_datalist(&tab.page);
                 tab.page.borrow_mut().forms.focus = None;
+                tab.page.borrow_mut().frame_focus = None;
+                tab.webview.queue_draw();
             }
         });
         url_entry.add_controller(focus);
@@ -381,43 +383,22 @@ fn build_ui(app: &Application) {
                 let path = state.forms.focus_target(doc).map(|node| node_path(doc, node));
                 (path, doc.active_modal_dialog().is_some())
             }).unwrap_or_default();
+            if let Some(focus) = focused_frame(&tab.page) {
+                let Some(motion) = frame_scroll::Motion::from_key(key) else {
+                    return glib::Propagation::Proceed;
+                };
+                if scroll_focused_frame(&tab, focus, motion) || modal {
+                    return glib::Propagation::Stop;
+                }
+                return scroll_outer(&tab.webview, motion);
+            }
             let Some(path) = path else {
                 if modal {
                     return glib::Propagation::Stop;
                 }
-                // no focused form control: drive the viewport with scroll keys
-                if let Some(sw) = tab
-                    .webview
-                    .ancestor(ScrolledWindow::static_type())
-                    .and_then(|w| w.downcast::<ScrolledWindow>().ok())
-                {
-                    let va = sw.vadjustment();
-                    let ha = sw.hadjustment();
-                    let scroll = |adj: &gtk4::Adjustment, delta: f64| {
-                        let max = (adj.upper() - adj.page_size()).max(0.0);
-                        adj.set_value((adj.value() + delta).clamp(0.0, max));
-                    };
-                    let step_v = (va.page_size() * 0.9).max(40.0);
-                    match key {
-                        k if k == gtk4::gdk::Key::Page_Down || k == gtk4::gdk::Key::Next => {
-                            scroll(&va, step_v)
-                        }
-                        k if k == gtk4::gdk::Key::Page_Up || k == gtk4::gdk::Key::Prior => {
-                            scroll(&va, -step_v)
-                        }
-                        k if k == gtk4::gdk::Key::Down => scroll(&va, 40.0),
-                        k if k == gtk4::gdk::Key::Up => scroll(&va, -40.0),
-                        k if k == gtk4::gdk::Key::Right => scroll(&ha, 40.0),
-                        k if k == gtk4::gdk::Key::Left => scroll(&ha, -40.0),
-                        k if k == gtk4::gdk::Key::Home => va.set_value(0.0),
-                        k if k == gtk4::gdk::Key::End => {
-                            va.set_value((va.upper() - va.page_size()).max(0.0))
-                        }
-                        _ => return gtk4::glib::Propagation::Proceed,
-                    }
-                    return gtk4::glib::Propagation::Stop;
-                }
-                return gtk4::glib::Propagation::Proceed;
+                return frame_scroll::Motion::from_key(key).map_or(glib::Propagation::Proceed, |motion| {
+                    scroll_outer(&tab.webview, motion)
+                });
             };
             let control = with_document(&tab.page, |doc| {
                 let node = path_to_node(doc, &path)?;
@@ -704,6 +685,7 @@ fn build_ui(app: &Application) {
                                 p.img_cache.lock().unwrap().clear();
                                 *p.frames.lock().unwrap() = frames::FrameState::default();
                                 *p.iframe_frames.lock().unwrap() = frames::FrameState::default();
+                                p.frame_focus = None;
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
                                 // the old page's scripts stop with its thread
@@ -1048,6 +1030,7 @@ fn make_tab(
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
         tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
         frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
+        frame_focus: None,
         iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         forms: FormState::default(),
         datalist: None,
@@ -1993,11 +1976,28 @@ fn packed_pixels(mut surface: gtk4::cairo::ImageSurface) -> Vec<u8> {
     pixels
 }
 
-fn embedded_box_bounds(box_node: &donnatella_layout::BoxNode, node: NodeId) -> Option<[f64; 4]> {
-    if box_node.element == Some(node) && box_node.kind == donnatella_layout::BoxKind::Replaced {
-        return Some([box_node.x, box_node.y, box_node.width, box_node.height]);
+fn embedded_box_bounds(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<[f64; 4]> {
+    let embedded = embedded_box(root, node)?;
+    Some([embedded.x, embedded.y, embedded.width, embedded.height])
+}
+
+fn embedded_box(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<&donnatella_layout::BoxNode> {
+    if root.element == Some(node) && root.kind == donnatella_layout::BoxKind::Replaced {
+        return Some(root);
     }
-    box_node.children.iter().find_map(|child| embedded_box_bounds(child, node))
+    root.children.iter().find_map(|child| embedded_box(child, node))
+}
+
+fn focusable_frame(doc: &Document, tree: Option<&donnatella_layout::BoxTree>, focus: frames::Focus) -> bool {
+    let node = focus.node();
+    if !doc.is_html_element(node, focus.element_name()) || !disclosure_visible(doc, node) {
+        return false;
+    }
+    match focus {
+        frames::Focus::Frameset(_) => true,
+        frames::Focus::Inline(_) => tree.and_then(|tree| embedded_box(&tree.root, node))
+            .is_some_and(|embedded| embedded.props.visibility == donnatella_layout::Visibility::Visible),
+    }
 }
 
 // ---------------------------------------------------------------- phase 7: interaction
@@ -2190,18 +2190,40 @@ fn show_datalist_popup(page: &Rc<RefCell<PageState>>, view: &WebView, path: &[us
 
 fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     let page = &tab.page;
-    let (target, modal, link_rect) = with_document(page, |doc| {
+    // Do not hold the document lock while collecting frame bounds. The
+    // render worker publishes frame state before taking the document lock.
+    let frames: HashMap<_, _> = {
+        let state = page.borrow();
+        let mut targets = HashMap::new();
+        for (child, make_focus) in [
+            (&state.frames, frames::Focus::Frameset as fn(NodeId) -> frames::Focus),
+            (&state.iframe_frames, frames::Focus::Inline),
+        ] {
+            for frame in &child.lock().unwrap().content {
+                let [x, y, width, height] = frame.slot.bounds;
+                if width > 0.0 && height > 0.0 {
+                    targets.insert(frame.slot.node, (make_focus(frame.slot.node), (x, y, width, height)));
+                }
+            }
+        }
+        targets
+    };
+    let (target, modal, rect, repaint) = with_document(page, |doc| {
         let modal = doc.active_modal_dialog().is_some();
-        let (target, link_rect) = {
+        let (target, frame, rect, previous_control) = {
             let state = page.borrow();
             let tree = state.tree.lock().unwrap();
             let links = tree.as_ref().map(|tree| link_focus::fragments(doc, &tree.root)).unwrap_or_default();
+            let frame_at = |node| {
+                let &(focus, rect) = frames.get(&node)?;
+                focusable_frame(doc, tree.as_deref(), focus).then_some((focus, rect))
+            };
             let mut controls = Vec::new();
             for node in doc.get_elements_by_tag_name("*") {
                 if !disclosure_visible(doc, node) {
                     continue;
                 }
-                if links.contains_key(&node) || labelable(doc, node) && !is_disabled(doc, node)
+                if frame_at(node).is_some() || links.contains_key(&node) || labelable(doc, node) && !is_disabled(doc, node)
                     || doc.summary_details(node).is_some()
                     || doc.is_html_element(node, "details") && doc.details_summary(node).is_none()
                 {
@@ -2223,28 +2245,36 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
             if backward {
                 controls.reverse();
             }
-            let current = state.forms.focus_target(doc).map(|node| (node, state.forms.map_area_image(doc, node)));
+            let previous_control = state.forms.focus_target(doc).map(|node| (node, state.forms.map_area_image(doc, node)));
+            let current = state.frame_focus.map(|focus| (focus.node(), None)).or(previous_control);
             let next = current.and_then(|target| controls.iter().position(|entry| entry.2 == target))
                 .map_or(0, |index| index + 1);
             let next = if modal && next == controls.len() { 0 } else { next };
             let target = controls.get(next).map(|entry| entry.2);
-            let rect = target.and_then(|(node, _)| links.get(&node)?.first().copied());
-            (target, rect)
+            let frame = target.and_then(|(node, _)| frame_at(node));
+            let rect = frame.map(|(_, rect)| rect)
+                .or_else(|| target.and_then(|(node, _)| links.get(&node)?.first().copied()));
+            (target, frame.map(|(focus, _)| focus), rect, previous_control.is_some())
         };
         let mut state = page.borrow_mut();
-        match target {
-            Some((area, Some(image))) => state.forms.focus_map_area(doc, area, image),
-            Some((node, None)) => state.forms.focus_control(doc, node),
-            None => state.forms.focus = None,
+        state.frame_focus = frame;
+        match (frame, target) {
+            (None, Some((area, Some(image)))) => state.forms.focus_map_area(doc, area, image),
+            (None, Some((node, None))) => state.forms.focus_control(doc, node),
+            _ => state.forms.focus = None,
         }
+        let repaint = previous_control || frame.is_none() && target.is_some();
         let target = target.map(|(node, image)| image.unwrap_or(node));
-        (target, modal, link_rect)
+        (target, modal, rect, repaint)
     }).unwrap_or_default();
 
-    rerender_page(page);
+    if repaint {
+        rerender_page(page);
+    }
+    tab.webview.queue_draw();
     if let Some(node) = target {
         if let (Some((_, y, _, height)), Some(scrolled)) = (
-            link_rect.or_else(|| control_rect(page, node)),
+            rect.or_else(|| control_rect(page, node)),
             tab.webview.ancestor(ScrolledWindow::static_type()).and_then(|w| w.downcast::<ScrolledWindow>().ok()),
         ) {
             let adjustment = scrolled.vadjustment();
@@ -2592,11 +2622,87 @@ fn scroll_child(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
         Some(hit)
     };
     let state = if is_frameset { frames } else { iframes };
-    let scrolled = frame_scroll::repaint(&mut state.lock().unwrap(), hit, x, y, delta);
-    let Some((surface, blink)) = scrolled else { return false };
+    let mut state = state.lock().unwrap();
+    let Some(frame) = state.content.iter().find(|frame| {
+        hit.is_none_or(|node| frame.slot.node == node) && frame.contains(x, y)
+    }) else { return false };
+    let node = frame.slot.node;
+    let surfaces = frame_scroll::repaint(&mut state, node, frame_scroll::Motion::By(delta));
+    drop(state);
+    show_frame_repaint(widget, surfaces)
+}
+
+fn focused_frame(page: &Rc<RefCell<PageState>>) -> Option<frames::Focus> {
+    let focus = page.borrow().frame_focus?;
+    with_document(page, |doc| {
+        let page = page.borrow();
+        let tree = page.tree.lock().unwrap();
+        focusable_frame(doc, tree.as_deref(), focus).then_some(focus)
+    }).flatten()
+}
+
+fn focused_frame_bounds(page: &Rc<RefCell<PageState>>) -> Option<[f64; 4]> {
+    let focus = focused_frame(page)?;
+    let page = page.borrow();
+    let state = page.child_frames(focus).lock().unwrap();
+    if state.presented != state.generation {
+        return None;
+    }
+    state.content.iter().find(|frame| frame.slot.node == focus.node())
+        .map(|frame| frame.slot.bounds)
+}
+
+fn scroll_focused_frame(tab: &Tab, focus: frames::Focus, motion: frame_scroll::Motion) -> bool {
+    let surfaces = {
+        let page = tab.page.borrow();
+        let mut state = page.child_frames(focus).lock().unwrap();
+        if state.presented != state.generation {
+            // Keep the outer scroll position while the focused viewport changes.
+            return true;
+        }
+        frame_scroll::repaint(&mut state, focus.node(), motion)
+    };
+    show_frame_repaint(&tab.webview, surfaces)
+}
+
+fn show_frame_repaint(
+    widget: &WebView,
+    surfaces: Option<(cairo::ImageSurface, Option<cairo::ImageSurface>)>,
+) -> bool {
+    let Some((surface, blink)) = surfaces else { return false };
     let (width, height) = (surface.width(), surface.height());
     widget.show_pixels(packed_pixels(surface), width, height, blink.map(packed_pixels));
     true
+}
+
+fn scroll_outer(widget: &WebView, motion: frame_scroll::Motion) -> glib::Propagation {
+    let Some(scrolled) = widget.ancestor(ScrolledWindow::static_type())
+        .and_then(|widget| widget.downcast::<ScrolledWindow>().ok()) else {
+        return glib::Propagation::Proceed;
+    };
+    let horizontal = scrolled.hadjustment();
+    let vertical = scrolled.vadjustment();
+    let current = [horizontal.value(), vertical.value()];
+    let target = motion.target(current, vertical.page_size());
+    for (adj, value) in [horizontal, vertical].into_iter().zip(target) {
+        adj.set_value(value.clamp(0.0, (adj.upper() - adj.page_size()).max(0.0)));
+    }
+    glib::Propagation::Stop
+}
+
+/// A frame takes over from a focused parent control. The caller can keep an
+/// already scheduled render for that control's blur instead of fetching again.
+fn set_frame_focus(page: &Rc<RefCell<PageState>>, widget: &WebView, focus: Option<frames::Focus>) -> bool {
+    let (changed, blurred_form) = {
+        let mut state = page.borrow_mut();
+        let changed = state.frame_focus != focus;
+        state.frame_focus = focus;
+        (changed, focus.is_some() && state.forms.focus.take().is_some())
+    };
+    if changed {
+        widget.queue_draw();
+    }
+    blurred_form
 }
 
 fn handle_click(
@@ -2611,10 +2717,16 @@ fn handle_click(
     let frame_action = {
         let state = page.borrow().frames.clone();
         let state = state.lock().unwrap();
-        if state.slots.is_empty() { None }
-        else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
+        if state.slots.is_empty() {
+            None
+        } else {
+            let focus = state.content.iter().find(|frame| frame.contains(x, y))
+                .map(|frame| frames::Focus::Frameset(frame.slot.node));
+            Some((focus, frames::link_at(&state.slots, &state.content, x, y)))
+        }
     };
-    if let Some(action) = frame_action {
+    if let Some((focus, action)) = frame_action {
+        set_frame_focus(page, widget, focus);
         match action {
             Some((frames::Target::Frame(node), url)) => {
                 page.borrow().frames.lock().unwrap().navigate_get(node, url);
@@ -2634,8 +2746,15 @@ fn handle_click(
         let guard = state.tree.lock().unwrap();
         guard.as_ref().and_then(|tree| donnatella_layout::hit_test(&tree.root, x, y))
     };
-    let Some(hit) = hit else { return };
+    let Some(hit) = hit else {
+        set_frame_focus(page, widget, None);
+        return;
+    };
     if let Some(action) = inline_child_link(page, hit, x, y) {
+        let focus = with_document(page, |doc| {
+            doc.is_html_element(hit, "iframe").then_some(frames::Focus::Inline(hit))
+        }).flatten();
+        let blurred_form = set_frame_focus(page, widget, focus);
         match action {
             Some((frames::Target::Frame(node), url)) => {
                 page.borrow().iframe_frames.lock().unwrap().navigate_inline_get(node, url);
@@ -2652,10 +2771,16 @@ fn handle_click(
                 if !sandboxed {
                     open_link(page, url, name);
                 }
+                if blurred_form { rerender_page(page); }
             }
-            None => {}
+            None => {
+                if blurred_form { rerender_page(page); }
+            }
         }
         return;
+    }
+    if with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false) {
+        set_frame_focus(page, widget, None);
     }
     #[cfg(feature = "media")]
     if let Some(request) = with_document(page, |doc| {

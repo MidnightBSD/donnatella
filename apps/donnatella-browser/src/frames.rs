@@ -362,6 +362,28 @@ pub(crate) struct FrameState {
     pub reset_on_render: HashSet<NodeId>,
 }
 
+/// The child document receiving viewport keys in a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Frameset(NodeId),
+    Inline(NodeId),
+}
+
+impl Focus {
+    pub(crate) fn element_name(self) -> &'static str {
+        match self {
+            Self::Frameset(_) => "frame",
+            Self::Inline(_) => "iframe",
+        }
+    }
+
+    pub(crate) fn node(self) -> NodeId {
+        match self {
+            Self::Frameset(node) | Self::Inline(node) => node,
+        }
+    }
+}
+
 /// A hyperlink activation inside a child frame. Coordinates are in the
 /// enclosing viewport; the hit test runs in child viewport coordinates.
 pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y: f64) -> Option<(Target, String)> {

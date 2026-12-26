@@ -563,7 +563,7 @@ exactly. Scripted coverage and 36 static differences remain open.
   page when the child has reached its limit. Painting and hit testing use
   the same offset inside the child's bounds. Wheel repaints reuse the child
   response and decoded resources, including cached POST responses. Child
-  scrollbars, keyboard scrolling, scripts, nested embedding, history, and
+  scrollbars, scripts, nested embedding, history, and
   some popup targets remain open.
 - **Form controls** (`input`/`button`/`select`/`textarea`) paint as white
   bordered fields with their label (input `value` / element text, stored in
@@ -1271,14 +1271,21 @@ under the pointer independently and honors the legacy `scrolling=no`
 attribute on frames and iframes. A resize retains and clamps the offset of
 an unchanged child document, and child navigation starts at the origin.
 Frame rendering uses the shared embedded-document pipeline and its resource
-and size limits. Child scripts, forms, scrollbars, keyboard scrolling,
-draggable borders, and frame history remain open.
+and size limits. Click or Tab focuses a rendered frame or iframe. The focused
+viewport handles arrow keys, Page Up, Page Down, Home, and End. Scroll keys
+pass to the parent at the child's limit and when `scrolling=no` applies.
+Frame and iframe Tab stops currently focus their viewports. Child controls
+and links need their own keyboard focus support. Child scripts, forms,
+scrollbars, draggable borders, and frame history remain open.
 
 An isolated GTK/Xvfb fixture verified viewport clipping and links after
 scrolling in both iframe and frameset documents. It also verified wheel
 handoff at the iframe's bottom, legacy `scrolling=no`, and offset retention
 when resizing an iframe displaying a one-shot POST receipt. The receipt
-endpoint received one POST and no GET.
+endpoint received one POST and no GET. A keyboard fixture verified click,
+Tab and Shift-Tab focus, independent frame scrolling, link activation at a
+scrolled position, parent datalist and URL-bar key handling, and retention of
+the one-shot POST receipt through keyboard scrolling and resize.
 
 ## Object and embed media
 

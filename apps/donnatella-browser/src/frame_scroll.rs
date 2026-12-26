@@ -1,4 +1,4 @@
-//! Repaint retained frame viewports after wheel input without reloading documents.
+//! Repaint retained frame viewports after wheel or keyboard input without reloading documents.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,6 +12,41 @@ use crate::frames::{FrameContent, FrameState};
 
 pub(crate) type Offsets = HashMap<NodeId, (Option<String>, [f64; 2])>;
 pub(crate) type Rect = (f64, f64, f64, f64);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Motion {
+    By([f64; 2]),
+    Page(f64),
+    Start,
+    End,
+}
+
+impl Motion {
+    pub(crate) fn from_key(key: gtk4::gdk::Key) -> Option<Self> {
+        use gtk4::gdk::Key;
+        Some(match key {
+            Key::Down => Self::By([0.0, 40.0]),
+            Key::Up => Self::By([0.0, -40.0]),
+            Key::Right => Self::By([40.0, 0.0]),
+            Key::Left => Self::By([-40.0, 0.0]),
+            Key::Page_Down => Self::Page(1.0),
+            Key::Page_Up => Self::Page(-1.0),
+            Key::Home => Self::Start,
+            Key::End => Self::End,
+            _ => return None,
+        })
+    }
+
+    /// Unclamped destination in the viewport's coordinate space.
+    pub(crate) fn target(self, [x, y]: [f64; 2], viewport_height: f64) -> [f64; 2] {
+        match self {
+            Self::By([dx, dy]) => [x + dx, y + dy],
+            Self::Page(direction) => [x, y + direction * (viewport_height * 0.9).max(40.0)],
+            Self::Start => [x, 0.0],
+            Self::End => [x, f64::MAX],
+        }
+    }
+}
 
 pub(crate) struct Scene {
     pub(crate) width: i32,
@@ -77,20 +112,16 @@ impl Scene {
 /// testing always uses the offset of the displayed child image.
 pub(crate) fn repaint(
     state: &mut FrameState,
-    hit: Option<NodeId>,
-    x: f64,
-    y: f64,
-    delta: [f64; 2],
+    node: NodeId,
+    motion: Motion,
 ) -> Option<(ImageSurface, Option<ImageSurface>)> {
     if state.presented != state.generation {
         return None;
     }
     let scene = state.scene.as_ref()?;
-    let index = state.content.iter().position(|frame| {
-        hit.is_none_or(|node| frame.slot.node == node) && frame.contains(x, y)
-    })?;
+    let index = state.content.iter().position(|frame| frame.slot.node == node)?;
     let frame = &mut state.content[index];
-    let target = destination(frame, delta)?;
+    let target = destination(frame, motion)?;
     let metrics = PangoMetrics::new();
     let previous = (frame.offset, frame.image.clone());
     if !move_to(frame, target, &metrics) {
@@ -118,18 +149,20 @@ pub(crate) fn restore(
     }
 }
 
-fn destination(frame: &FrameContent, delta: [f64; 2]) -> Option<[f64; 2]> {
-    if !frame.scrolling || delta.iter().any(|axis| !axis.is_finite()) {
-        return None;
-    }
+fn destination(frame: &FrameContent, motion: Motion) -> Option<[f64; 2]> {
     let [_, _, width, height] = frame.slot.bounds;
-    if width <= 0.0 || height <= 0.0 {
+    if !frame.scrolling || width <= 0.0 || height <= 0.0 {
         return None;
     }
-    let target = frame.paint.constrain([
-        frame.offset[0] + delta[0] * f64::from(frame.image.width) / width,
-        frame.offset[1] + delta[1] * f64::from(frame.image.height) / height,
-    ]);
+    let motion = match motion {
+        Motion::By([dx, dy]) if dx.is_finite() && dy.is_finite() => Motion::By([
+            dx * f64::from(frame.image.width) / width,
+            dy * f64::from(frame.image.height) / height,
+        ]),
+        Motion::By(_) => return None,
+        motion => motion,
+    };
+    let target = frame.paint.constrain(motion.target(frame.offset, f64::from(frame.image.height)));
     (target != frame.offset).then_some(target)
 }
 
@@ -164,14 +197,18 @@ mod tests {
         };
 
         assert_eq!(pixel(&frame.image, 40, 20), [255, 0, 0, 255]);
-        assert!(destination(&frame, [-20.0, -20.0]).is_none());
-        let target = destination(&frame, [400.0, 400.0]).unwrap();
+        assert!(destination(&frame, Motion::By([-20.0, -20.0])).is_none());
+        assert_eq!(destination(&frame, Motion::Page(1.0)), Some([0.0, 40.0]));
+        assert_eq!(destination(&frame, Motion::End), Some([0.0, 80.0]));
+        assert_eq!(destination(&frame, Motion::By([40.0, 0.0])), Some([20.0, 0.0]));
+        let target = destination(&frame, Motion::By([400.0, 400.0])).unwrap();
         assert_eq!(target, [80.0, 80.0]);
         let metrics = PangoMetrics::new();
         assert!(move_to(&mut frame, target, &metrics));
         assert_eq!([frame.image.width, frame.image.height], [80, 40]);
         assert_eq!(pixel(&frame.image, 40, 20), [0, 255, 0, 255]);
-        assert!(destination(&frame, [400.0, 400.0]).is_none());
+        assert!(destination(&frame, Motion::By([400.0, 400.0])).is_none());
+        assert_eq!(destination(&frame, Motion::Start), Some([80.0, 0.0]));
         state.content.push(frame);
         assert_eq!(
             state.inline_link_at(1, 100.0, 70.0),
@@ -179,6 +216,7 @@ mod tests {
         );
         assert_eq!(state.inline_link_at(1, 100.0, 110.0), Some(None));
         state.content[0].scrolling = false;
-        assert!(destination(&state.content[0], [0.0, -20.0]).is_none());
+        assert!(destination(&state.content[0], Motion::By([0.0, -20.0])).is_none());
+        assert!(destination(&state.content[0], Motion::Start).is_none());
     }
 }
