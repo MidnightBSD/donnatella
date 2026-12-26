@@ -2025,7 +2025,13 @@ fn list_marker(
     } else if let Some(name) = custom_name {
         counter_styles.marker(name, ordinal)
     } else {
-        let mut text = item.props.list_style_type.marker_for_ordinal(ordinal)?;
+        let mut text = match &item.props.list_style_type {
+            ListStyleType::CounterStyle(name) if name.eq_ignore_ascii_case("disclosure-open") => "▾".into(),
+            ListStyleType::CounterStyle(name) if name.eq_ignore_ascii_case("disclosure-closed") => {
+                if item.props.direction_rtl { "◂".into() } else { "▸".into() }
+            }
+            style => style.marker_for_ordinal(ordinal)?,
+        };
         if !matches!(item.props.list_style_type, ListStyleType::String(_)) {
             text.push(' ');
         }
@@ -2171,7 +2177,33 @@ fn build_children_with(
     let color = parent.color;
     let align = parent.text_align;
     let mut out = Vec::new();
-    for &child in doc.children(node) {
+    let details = doc.is_html_element(node, "details");
+    let summary = doc.details_summary(node);
+    let open = doc.has_attribute(node, "open");
+    if details && summary.is_none() {
+        let props = ResolvedProps {
+            display: Display::Block,
+            font: font.clone(),
+            color,
+            direction_rtl: parent.direction_rtl,
+            visibility: parent.visibility,
+            ..Default::default()
+        };
+        let mut fallback = BoxNode::new(BoxKind::Block, Some(node), props.clone());
+        let mut label = BoxNode::new(BoxKind::TextRun, None, props.clone());
+        label.text = if open {
+            "▾ Details"
+        } else if parent.direction_rtl {
+            "◂ Details"
+        } else {
+            "▸ Details"
+        }.into();
+        fallback.children = group_inline_runs(vec![label], &props);
+        out.push(fallback);
+    }
+    let children = summary.into_iter().chain(doc.children(node).iter().copied()
+        .filter(|&child| Some(child) != summary && (!details || open)));
+    for child in children {
         match doc.kind(child) {
             NodeKind::Text { data } => {
                 if !data.is_empty() {

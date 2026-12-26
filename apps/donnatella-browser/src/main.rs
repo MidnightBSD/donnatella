@@ -27,7 +27,7 @@ use std::sync::{Mutex, OnceLock};
 use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
 use donnatella_dom::{Document, NodeId};
-use form_state::{hit_control, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
+use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, default_submitter, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
 
@@ -1274,7 +1274,13 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     let page = &tab.page;
     let target = with_document(page, |doc| {
         let mut controls: Vec<_> = doc.get_elements_by_tag_name("*").into_iter()
-            .filter(|&node| labelable(doc, node) && !is_disabled(doc, node))
+            .filter(|&node| {
+                disclosure_visible(doc, node) && (
+                    labelable(doc, node) && !is_disabled(doc, node)
+                    || doc.summary_details(node).is_some()
+                    || doc.is_html_element(node, "details") && doc.details_summary(node).is_none()
+                )
+            })
             .filter_map(|node| {
                 let index = doc.get_attribute(node, "tabindex")
                     .and_then(|value| value.trim().parse::<i32>().ok()).unwrap_or(0);
@@ -1438,7 +1444,16 @@ fn activate_focused_control(tab: &Tab, path: &[usize], entry: &Entry, status: &L
     let action = with_document(&tab.page, |doc| {
         let node = path_to_node(doc, path)?;
         let rect = control_rect(&tab.page, node);
-        let action = activate_control(doc, &mut tab.page.borrow_mut().forms, node, (0, 0));
+        let mut state = tab.page.borrow_mut();
+        let details = doc.summary_details(node).or_else(|| {
+            (doc.is_html_element(node, "details") && doc.details_summary(node).is_none()).then_some(node)
+        });
+        let action = if let Some(details) = details {
+            state.forms.toggle_disclosure(doc, node, details);
+            ControlAction::Refresh
+        } else {
+            activate_control(doc, &mut state.forms, node, (0, 0))
+        };
         Some((action, rect))
     }).flatten();
     if let Some((action, rect)) = action {
@@ -1494,6 +1509,10 @@ fn handle_click(
             let url = donnatella_net::Url::parse(base).and_then(|base| base.join(href))
                 .map_or_else(|_| href.to_owned(), |url| url.to_string());
             return ControlAction::Submit(Submission::Get { url });
+        }
+        if let Some((control, details)) = hit_disclosure(doc, hit) {
+            page.borrow_mut().forms.toggle_disclosure(doc, control, details);
+            return ControlAction::Refresh;
         }
         if focused { ControlAction::Refresh } else { ControlAction::None }
     }).unwrap_or(ControlAction::None);

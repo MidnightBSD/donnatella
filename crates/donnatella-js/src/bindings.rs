@@ -71,6 +71,10 @@ struct TableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
+    let has_open = {
+        let doc = host.doc.borrow();
+        doc.is_html_element(node, "details") || doc.is_html_element(node, "dialog")
+    };
     let table_key = part.map(|_| (Rc::as_ptr(host) as usize, node));
     if let Some(key) = table_key {
         if let Some(cached) = ctx.get_data::<TableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
@@ -173,6 +177,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("style", el_get_style, None)?;
         accessor("value", el_get_value, Some(el_set_value))?;
         accessor("checked", el_get_checked, Some(el_set_checked))?;
+        if has_open {
+            accessor("open", el_get_open, Some(el_set_open))?;
+        }
         accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
         accessor("href", el_get_href, Some(el_set_href))?;
         accessor("src", el_get_src, Some(el_set_src))?;
@@ -848,6 +855,26 @@ fn el_noop(_t: &JsValue, _a: &[JsValue], _cap: &ElCap, _ctx: &mut Context) -> Js
 
 fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     crate::dispatch_event(ctx, &cap.host, cap.node, "click")?;
+    let mut doc = cap.host.doc.borrow_mut();
+    if let Some(details) = doc.summary_details(cap.node) {
+        doc.toggle_details(details);
+        cap.host.mark_dirty();
+    }
+    Ok(JsValue::undefined())
+}
+
+fn el_get_open(_t: &JsValue, _args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsValue::from(cap.host.doc.borrow().has_attribute(cap.node, "open")))
+}
+
+fn el_set_open(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    let mut doc = cap.host.doc.borrow_mut();
+    if args.first().is_some_and(JsValue::to_boolean) {
+        doc.set_attribute(cap.node, "open", "");
+    } else {
+        doc.remove_attribute(cap.node, "open");
+    }
+    cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
 

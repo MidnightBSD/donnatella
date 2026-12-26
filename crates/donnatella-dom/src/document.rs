@@ -127,6 +127,7 @@ impl Document {
         self.detach(child);
         self.arena[child as usize].parent = Some(parent);
         self.arena[parent as usize].children.push(child);
+        self.enforce_inserted_details(child);
         child
     }
 
@@ -140,6 +141,7 @@ impl Document {
             Some(pos) => children.insert(pos, child),
             None => children.push(child),
         }
+        self.enforce_inserted_details(child);
     }
 
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Option<NodeId> {
@@ -255,20 +257,28 @@ impl Document {
 
     /// Set (or add) an attribute on an element. Returns true if replaced.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> bool {
-        if let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind {
-            let name_lc = name.to_ascii_lowercase();
-            if let Some(a) = attributes.iter_mut().find(|a| a.name == name_lc || a.name == name) {
-                a.value = value.to_string();
-                return true;
-            }
+        let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind else {
+            return false;
+        };
+        let name_lc = name.to_ascii_lowercase();
+        let replaced = if let Some(attribute) = attributes.iter_mut().find(|a| a.name == name_lc || a.name == name) {
+            attribute.value = value.to_owned();
+            true
+        } else {
             attributes.push(Attribute {
-                name: name_lc,
+                name: name_lc.clone(),
                 prefix: None,
                 namespace: None,
-                value: value.to_string(),
+                value: value.to_owned(),
             });
+            false
+        };
+        if name_lc == "open" && !replaced {
+            self.enforce_details_group(id, true);
+        } else if name_lc == "name" {
+            self.enforce_details_group(id, false);
         }
-        false
+        replaced
     }
 
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {

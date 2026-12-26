@@ -642,6 +642,19 @@ monospace code terms, small/big text, underline and deletion/strikethrough,
 and the legacy `address`, `center`, `listing`, `xmp`, `menu`, and `dir` blocks.
 Layout tests check those defaults with HTML 4, HTML5, and XHTML parsing.
 
+## HTML disclosure elements
+
+Closed `details` elements display their first `summary` or a default
+“Details” label. Open elements also display their contents. The disclosure
+marker follows the open state. The GTK browser supports click and keyboard
+activation. Scripts can reflect `open` and activate the first summary with
+`click()`. Named groups keep one disclosure open at a time.
+
+Layout, JS, and browser state tests cover these behaviors. The
+`::details-content` pseudo-element, full activation event cancellation,
+and queued `toggle` events remain open.
+[HTML disclosure elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element).
+
 ## Legacy HTML blink element
 
 The browser alternates HTML `blink` contents about every 500 ms. Both phases

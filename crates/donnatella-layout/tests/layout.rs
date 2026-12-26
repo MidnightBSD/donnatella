@@ -1752,3 +1752,26 @@ fn grid_minmax_fr_max_participates_in_leftover() {
     assert_eq!(w("a"), 100.0);
     assert_eq!(w("b"), 400.0);
 }
+
+#[test]
+fn details_hide_closed_content_and_supply_a_fallback_summary() {
+    let doc = donnatella_html::parse(
+        "<details id=closed><p id=secret>Hidden</p><summary id=summary>Summary</summary>
+         <summary id=extra>Second summary</summary></details>
+         <details open><p id=shown>Shown</p><summary id=other>Second</summary></details>
+         <details><p>Hidden default content</p></details>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &MockMetrics);
+    let node = |id| {
+        let dom = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(dom))
+    };
+    assert!(node("secret").is_none());
+    assert!(node("extra").is_none());
+    assert!(node("summary").is_some());
+    assert!(node("other").unwrap().y < node("shown").unwrap().y);
+    for label in ["▸", "▾", "Details"] {
+        assert!(find(&tree.root, &|b| b.text.contains(label)).is_some(), "{label}");
+    }
+    assert!(find(&tree.root, &|b| b.text.contains("Hidden default")).is_none());
+}

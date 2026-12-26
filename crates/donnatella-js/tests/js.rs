@@ -408,3 +408,25 @@ fn table_row_and_cell_mutations_follow_index_and_parent_rules() {
     assert_eq!(checks.as_boolean(), Some(true));
     assert!(e.take_dirty());
 }
+
+#[test]
+fn details_reflect_open_and_only_first_summary_activates() {
+    let doc = donnatella_html::parse(
+        "<details id=a name=accordion open><summary id=s>One</summary><summary id=extra>Extra</summary></details>
+         <details id=b name=accordion open><summary id=t>Two</summary></details>",
+    );
+    let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+    let result = engine.eval("
+        var a = document.getElementById('a'), b = document.getElementById('b');
+        var initial = a.open && !b.open;
+        document.getElementById('extra').click();
+        var ignored = a.open;
+        document.getElementById('t').click();
+        var switched = !a.open && b.open;
+        a.open = true;
+        var reflected = a.hasAttribute('open') && !b.hasAttribute('open');
+        document.getElementById('s').click();
+        initial && ignored && switched && reflected && !a.open;
+    ").unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}

@@ -83,6 +83,35 @@ pub(crate) fn hit_control(doc: &Document, mut node: NodeId) -> Option<NodeId> {
     }
 }
 
+/// Resolve a click on the first summary, or on a generated default summary.
+pub(crate) fn hit_disclosure(doc: &Document, hit: NodeId) -> Option<(NodeId, NodeId)> {
+    if doc.is_html_element(hit, "details") && doc.details_summary(hit).is_none() {
+        return Some((hit, hit));
+    }
+    let mut node = hit;
+    loop {
+        if let Some(details) = doc.summary_details(node) {
+            return Some((node, details));
+        }
+        if doc.is_html_element(node, "details") {
+            return None;
+        }
+        node = doc.parent(node)?;
+    }
+}
+
+pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
+    while let Some(parent) = doc.parent(node) {
+        if doc.is_html_element(parent, "details") && !doc.has_attribute(parent, "open")
+            && doc.details_summary(parent) != Some(node)
+        {
+            return false;
+        }
+        node = parent;
+    }
+    true
+}
+
 fn initial_value(doc: &Document, node: NodeId) -> String {
     if doc.element_name(node) == Some("textarea") {
         doc.text_content(node)
@@ -96,11 +125,25 @@ pub(crate) struct FormState {
     pub focus: Option<NodePath>,
     values: HashMap<NodePath, String>,
     checked: HashMap<NodePath, bool>,
+    disclosure_open: HashMap<NodePath, bool>,
     selections: HashMap<NodePath, HashSet<NodePath>>,
     pub files: HashMap<NodePath, Arc<[UploadedFile]>>,
 }
 
 impl FormState {
+    pub fn toggle_disclosure(&mut self, doc: &mut Document, control: NodeId, details: NodeId) {
+        self.focus_control(doc, control);
+        doc.toggle_details(details);
+        self.disclosure_open.insert(node_path(doc, details), doc.has_attribute(details, "open"));
+        if let Some(name) = doc.get_attribute(details, "name").filter(|name| !name.is_empty()) {
+            for peer in doc.get_elements_by_tag_name("details") {
+                if doc.is_html_element(peer, "details") && doc.get_attribute(peer, "name") == Some(name) {
+                    self.disclosure_open.insert(node_path(doc, peer), doc.has_attribute(peer, "open"));
+                }
+            }
+        }
+    }
+
     pub fn focus_control(&mut self, doc: &Document, node: NodeId) {
         if is_disabled(doc, node) {
             return;
@@ -191,6 +234,11 @@ impl FormState {
     }
 
     pub fn apply(&self, doc: &mut Document) {
+        for (path, &open) in &self.disclosure_open {
+            if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "details")) {
+                set_boolean(doc, node, "open", open);
+            }
+        }
         for (path, value) in &self.values {
             if let Some(node) = path_to_node(doc, path) {
                 if doc.element_name(node) == Some("textarea") {
@@ -275,5 +323,30 @@ mod tests {
         assert_eq!(doc.text_content(comments), "seed");
         assert!(doc.has_attribute(one, "checked"));
         assert!(!doc.has_attribute(two, "checked"));
+    }
+}
+
+#[cfg(test)]
+mod disclosure_tests {
+    use super::*;
+
+    #[test]
+    fn disclosure_activation_survives_page_layout_and_hides_unreachable_controls() {
+        let html = "<details id=a name=group open><summary>A</summary></details>
+                    <details id=b name=group><summary id=s><b id=hit>B</b></summary>
+                    <input id=inside></details>";
+        let mut doc = donnatella_html::parse(html);
+        let id = |name| doc.get_element_by_id(name).unwrap();
+        let (control, details) = hit_disclosure(&doc, id("hit")).unwrap();
+        let (a, b, inside) = (id("a"), id("b"), id("inside"));
+        assert_eq!((control, details), (id("s"), b));
+        assert!(!disclosure_visible(&doc, inside));
+        let mut forms = FormState::default();
+        forms.toggle_disclosure(&mut doc, control, details);
+        assert!(disclosure_visible(&doc, inside));
+        let mut rebuilt = donnatella_html::parse(html);
+        forms.apply(&mut rebuilt);
+        assert!(!rebuilt.has_attribute(a, "open"));
+        assert!(rebuilt.has_attribute(b, "open"));
     }
 }

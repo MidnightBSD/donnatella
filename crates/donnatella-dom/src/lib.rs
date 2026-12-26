@@ -20,6 +20,7 @@
 //! ```
 
 pub mod document;
+mod interactive;
 pub mod node;
 pub mod serialize;
 
