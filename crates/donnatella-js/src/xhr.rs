@@ -61,6 +61,13 @@ fn forbidden_header(name: &str) -> bool {
         | "user-agent" | "via")
 }
 
+/// A header name must be a token and a value must stay on its line.
+fn valid_header(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
 /// Resolve and check a script's request against the document's URL.
 fn prepare(document_url: &str, mut request: ScriptRequest) -> Option<ScriptRequest> {
     let base = donnatella_net::Url::parse(document_url).ok()?;
@@ -71,6 +78,10 @@ fn prepare(document_url: &str, mut request: ScriptRequest) -> Option<ScriptReque
     request.url = url.to_string();
     request.method = request.method.to_ascii_uppercase();
     if !matches!(request.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        return None;
+    }
+    // checked first, so a malformed name cannot slip past the list below
+    if !request.headers.iter().all(|(name, value)| valid_header(name, value)) {
         return None;
     }
     request.headers.retain(|(name, _)| !forbidden_header(name));
@@ -217,4 +228,30 @@ pub(crate) fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
         prelude.call(&JsValue::undefined(), &[global.into(), send.into()], ctx)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_header(name: &str, value: &str) -> Option<ScriptRequest> {
+        prepare("https://example.test/", ScriptRequest {
+            method: "GET".into(),
+            url: "/a".into(),
+            headers: vec![(name.into(), value.into())],
+            body: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_malformed_header_refuses_the_whole_request() {
+        for (name, value) in [
+            ("X\r\nCookie", "1"), ("Cookie ", "1"), ("Cookie:x", "1"), ("", "1"),
+            ("X-A", "1\r\nCookie: forged"), ("X-A", "1\n"), ("X-A", "1\0"),
+        ] {
+            assert_eq!(with_header(name, value), None, "{name:?}: {value:?}");
+        }
+        assert_eq!(with_header("X-A", "a b").unwrap().headers.len(), 1);
+        assert!(with_header("Cookie", "1").unwrap().headers.is_empty());
+    }
 }
