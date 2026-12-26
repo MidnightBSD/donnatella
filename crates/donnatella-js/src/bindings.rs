@@ -384,10 +384,18 @@ fn el_insert_before(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Cont
     Ok(args[0].clone())
 }
 
+fn listener_once(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<bool> {
+    match options.and_then(JsValue::as_object) {
+        Some(options) => Ok(options.get(js_string!("once"), ctx)?.to_boolean()),
+        None => Ok(false),
+    }
+}
+
 fn el_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        cap.host.add_listener(cap.node, &ty, f.clone());
+        let once = listener_once(args.get(2), ctx)?;
+        cap.host.add_listener(cap.node, &ty, f.clone(), once);
     }
     Ok(JsValue::undefined())
 }
@@ -401,6 +409,16 @@ fn el_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &m
 }
 
 fn el_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if let Some(event) = args.first().and_then(JsValue::as_object) {
+        if let Some(toggle) = event.downcast_ref::<crate::toggle_event::ToggleEvent>() {
+            if toggle.is_dispatching() {
+                return Err(JsNativeError::typ().with_message("Event is already being dispatched").into());
+            }
+            toggle.mark_untrusted();
+            drop(toggle);
+            return Ok(crate::toggle_event::dispatch(&cap.host, cap.node, &event, ctx)?.into());
+        }
+    }
     let ty = arg_string(args, 0, ctx)?;
     crate::dispatch_event(ctx, &cap.host, cap.node, &ty)?;
     Ok(JsValue::from(true))
@@ -1748,6 +1766,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
 
     // Event constructor: function Event(type) { this.type = type }
     ctx.register_global_callable(js_string!("Event"), 1, NativeFunction::from_fn_ptr(event_ctor))?;
+    crate::toggle_event::install(ctx)?;
 
     Ok(document)
 }
@@ -1947,7 +1966,8 @@ fn append_fragment_to_body(host: &Rc<DomHost>, html: &str) {
 fn doc_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        cap.host.add_listener(DOCUMENT_NODE, &ty, f.clone());
+        let once = listener_once(args.get(2), ctx)?;
+        cap.host.add_listener(DOCUMENT_NODE, &ty, f.clone(), once);
     }
     Ok(JsValue::undefined())
 }

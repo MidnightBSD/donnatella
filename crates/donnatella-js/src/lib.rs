@@ -18,6 +18,7 @@ pub mod bindings;
 mod blob;
 mod canvas;
 mod gauge;
+mod toggle_event;
 pub use canvas::CanvasBitmap;
 pub mod host;
 mod style;
@@ -208,23 +209,10 @@ impl JsEngine {
 
     /// Dispatch a non-bubbling details toggle task with its coalesced states.
     fn dispatch_toggle_event(&mut self, node: NodeId, old: bool, new: bool) -> JsResult<()> {
-        let mut listeners = self.host.listeners_for(node, "toggle");
-        listeners.push(self.host.element_handler(node, "toggle"));
+        use boa_engine::class::Class;
         let target = bindings::element_obj(&self.host, node, &mut self.ctx)?;
-        let event = boa_engine::JsObject::with_null_proto();
-        for (key, value) in [("type", "toggle"), ("oldState", if old { "open" } else { "closed" }), ("newState", if new { "open" } else { "closed" })] {
-            event.create_data_property_or_throw(js_string!(key), JsValue::from(js_string!(value)), &mut self.ctx)?;
-        }
-        event.create_data_property_or_throw(js_string!("target"), JsValue::from(target.clone()), &mut self.ctx)?;
-        event.create_data_property_or_throw(js_string!("bubbles"), JsValue::from(false), &mut self.ctx)?;
-        event.create_data_property_or_throw(js_string!("cancelable"), JsValue::from(false), &mut self.ctx)?;
-        for listener in listeners {
-            if let Some(callback) = listener.as_callable() {
-                if let Err(error) = callback.call(&JsValue::from(target.clone()), &[JsValue::from(event.clone())], &mut self.ctx) {
-                    self.host.push_console("error", format!("Uncaught {error}"));
-                }
-            }
-        }
+        let event = toggle_event::ToggleEvent::from_data(toggle_event::ToggleEvent::trusted(old, new, target.clone()), &mut self.ctx)?;
+        toggle_event::dispatch(&self.host, node, &event, &mut self.ctx)?;
         Ok(())
     }
 

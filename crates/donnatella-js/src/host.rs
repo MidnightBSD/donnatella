@@ -32,7 +32,7 @@ pub struct DomHost {
     pub doc: Rc<RefCell<Document>>,
     /// (node, event type, listener) triples — a Vec in a GcRefCell so the GC can
     /// trace the listener `JsValue`s.
-    pub listeners: GcRefCell<Vec<(NodeId, String, JsValue)>>,
+    pub listeners: GcRefCell<Vec<(NodeId, String, JsValue, bool)>>,
     /// (id, deadline, callback, repeat_ms) — `repeat_ms` Some = setInterval.
     #[unsafe_ignore_trace]
     pub timers: RefCell<Vec<(u64, Instant, JsValue, Option<u64>)>>,
@@ -130,26 +130,26 @@ impl DomHost {
         self.layout_stale.set(true);
     }
 
-    pub fn add_listener(&self, node: NodeId, ty: &str, f: JsValue) {
-        self.listeners
-            .borrow_mut()
-            .push((node, ty.to_string(), f));
+    pub fn add_listener(&self, node: NodeId, ty: &str, f: JsValue, once: bool) {
+        let mut listeners = self.listeners.borrow_mut();
+        if !listeners.iter().any(|(n, t, x, _)| *n == node && t == ty && same_value(x, &f)) {
+            listeners.push((node, ty.to_string(), f, once));
+        }
         self.mark_dirty();
     }
 
     pub fn remove_listener(&self, node: NodeId, ty: &str, f: &JsValue) {
         self.listeners
             .borrow_mut()
-            .retain(|(n, t, x)| !(*n == node && t == ty && same_value(x, f)));
+            .retain(|(n, t, x, _)| !(*n == node && t == ty && same_value(x, f)));
     }
 
     pub fn listeners_for(&self, node: NodeId, ty: &str) -> Vec<JsValue> {
-        self.listeners
-            .borrow()
-            .iter()
-            .filter(|(n, t, _)| *n == node && t == ty)
-            .map(|(_, _, f)| f.clone())
-            .collect()
+        let mut listeners = self.listeners.borrow_mut();
+        let found = listeners.iter().filter(|(n, t, _, _)| *n == node && t == ty)
+            .map(|(_, _, f, _)| f.clone()).collect();
+        listeners.retain(|(n, t, _, once)| !(*n == node && t == ty && *once));
+        found
     }
 
     pub(crate) fn element_handler(&self, node: NodeId, event: &str) -> JsValue {

@@ -1242,6 +1242,25 @@ generated-text boundaries. The dynamic language test matches with explicit
 `getElementById` access because the engine lacks named window properties.
 The CSS Lists marker quote reftest still matches.
 
+## ToggleEvent interface
+
+Details toggle tasks now deliver `ToggleEvent` objects with trusted status,
+state, source, target, and dispatch metadata. Script-created `ToggleEvent`
+objects are untrusted, accept the standard state/source/options, and can be
+dispatched to an element. Redispatching a trusted event makes it untrusted.
+The `isTrusted` property is non-configurable; details toggles have null source.
+Event listeners support `{once: true}` for ordinary dispatch.
+
+Focused assertions adapted from WPT's
+[`toggleEvent.html`](https://github.com/web-platform-tests/wpt/blob/master/html/semantics/interactive-elements/the-details-element/toggleEvent.html)
+and [`details-toggle-source.html`](https://github.com/web-platform-tests/wpt/blob/master/html/semantics/interactive-elements/the-details-element/details-toggle-source.html)
+cover parser-open, hidden and detached details, coalesced state changes, and
+property/summary activation source. The full WPT harness was not run. An
+isolated Xvfb click also checked trusted event metadata in a listener. General
+Event construction and dispatch remain incomplete, including capture-phase,
+passive and abort-signal options and precise listener-list mutation behavior;
+inline event-handler attributes and physical-click cancellation remain open.
+
 ## Hyperlink targets
 
 Browser navigation from `a` and image-map `area` honors the element's

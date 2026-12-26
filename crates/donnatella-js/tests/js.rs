@@ -904,3 +904,83 @@ fn remote_pages_cannot_navigate_to_local_files() {
         }
     }
 }
+
+#[test]
+fn toggle_event_constructor_and_trusted_details_metadata() {
+    let mut e = engine_with("<details id=d open><summary>S</summary></details><div id=source></div>");
+    e.eval("var d=document.getElementById('d'), source=document.getElementById('source'), saved; d.addEventListener('toggle', e=>saved=e, {once:true});").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    let ok = e.eval("saved instanceof ToggleEvent && saved instanceof Event && saved.isTrusted === true && saved.oldState === 'closed' && saved.newState === 'open' && saved.source === null && saved.target === d && saved.currentTarget === null && saved.eventPhase === 0 && !saved.bubbles && !saved.cancelable && !saved.composed && !saved.defaultPrevented").unwrap();
+    assert_eq!(ok.as_boolean(), Some(true));
+    let ok = e.eval("var synthetic = new ToggleEvent('custom', {oldState:'before',newState:'after',source:source,bubbles:true,cancelable:true,composed:true}); synthetic instanceof ToggleEvent && synthetic instanceof Event && !synthetic.isTrusted && synthetic.source===source && synthetic.oldState==='before' && synthetic.newState==='after' && synthetic.bubbles && synthetic.cancelable && synthetic.composed").unwrap();
+    assert_eq!(ok.as_boolean(), Some(true));
+    assert_eq!(e.eval("new ToggleEvent('x').oldState === '' && new ToggleEvent('x').source === null").unwrap().as_boolean(), Some(true));
+    assert_eq!(e.eval("Object.getPrototypeOf(ToggleEvent.prototype) === Event.prototype && typeof Object.getOwnPropertyDescriptor(ToggleEvent.prototype,'source').get === 'function' && Object.prototype.toString.call(synthetic) === '[object ToggleEvent]'").unwrap().as_boolean(), Some(true));
+    assert_eq!(e.eval("try {Object.defineProperty(saved,'isTrusted',{value:false}); false} catch(e) {true}").unwrap().as_boolean(), Some(true));
+    assert_eq!(e.eval("saved.preventDefault(); !saved.defaultPrevented && Object.getOwnPropertyDescriptor(saved,'isTrusted').configurable === false").unwrap().as_boolean(), Some(true));
+}
+
+#[test]
+fn toggle_once_listener_runs_only_on_first_task_and_can_rearm() {
+    let mut e = engine_with("<details id=d></details>");
+    e.eval("var d=document.getElementById('d'), calls=0; function f(){calls++}; d.addEventListener('toggle',f,{once:true}); d.open=true").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    e.eval("d.open=false").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    assert_eq!(e.eval("calls").unwrap().as_number(), Some(1.0));
+    e.eval("d.addEventListener('toggle',f,{once:true}); d.open=true").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    assert_eq!(e.eval("calls").unwrap().as_number(), Some(2.0));
+}
+
+#[test]
+fn script_created_toggle_event_dispatch_is_untrusted_and_cancelable() {
+    let mut e = engine_with("<details id=d></details>");
+    let result = e.eval("var d=document.getElementById('d'), targetOK=false, trust=true; d.addEventListener('toggle', function(e){targetOK=e.target===d && e.currentTarget===d && e.eventPhase===2; trust=e.isTrusted; e.preventDefault()}); var ev=new ToggleEvent('toggle',{cancelable:true,oldState:'a',newState:'b'}); var dispatched=d.dispatchEvent(ev); targetOK && trust===false && dispatched===false && ev.defaultPrevented && ev.currentTarget===null && ev.eventPhase===0").unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
+fn redispatching_a_trusted_toggle_event_clears_its_trust() {
+    let mut e = engine_with("<details id=d open></details>");
+    e.eval("var d=document.getElementById('d'), saved, trusts=[]; d.addEventListener('toggle',e=>{saved=e;trusts.push(e.isTrusted)},{once:true});").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    let ok = e.eval("d.addEventListener('toggle',e=>trusts.push(e.isTrusted),{once:true}); d.dispatchEvent(saved); trusts.join(',')==='true,false' && saved.isTrusted===false").unwrap();
+    assert_eq!(ok.as_boolean(), Some(true));
+}
+
+#[test]
+fn toggle_event_source_must_be_an_element_or_null() {
+    let mut e = engine_with("<div id='x'></div>");
+    let ok = e.eval("var x=document.getElementById('x'); var e=new ToggleEvent('toggle',{source:x}); var rejects; try {new ToggleEvent('toggle',{source:{}}); rejects=false} catch(error){rejects=error instanceof TypeError}; e.source===x && new ToggleEvent('toggle',{source:null}).source===null && rejects").unwrap();
+    assert_eq!(ok.as_boolean(), Some(true));
+}
+
+#[test]
+fn redispatch_during_listener_cannot_change_trust_or_phase() {
+    let mut e = engine_with("<details id=d open></details>");
+    e.eval("var d=document.getElementById('d'), ok=false; d.addEventListener('toggle',e=>{try { d.dispatchEvent(e) } catch(err) {ok=e.isTrusted && e.eventPhase===2 && e.currentTarget===d}});").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    assert_eq!(e.eval("ok").unwrap().as_boolean(), Some(true));
+}
+
+// WPT toggleEvent.html: detached, display:none and coalesced state changes.
+#[test]
+fn wpt_details_toggle_hidden_detached_and_coalesced() {
+    let mut e = engine_with("<details id=hidden style='display:none'></details><details id=coalesced></details>");
+    e.eval("var seen=[], hidden=document.getElementById('hidden'), c=document.getElementById('coalesced'), detached=document.createElement('details'); for (let item of [hidden,c,detached]) item.ontoggle=ev=>seen.push([ev.target===item,ev.oldState,ev.newState,ev.isTrusted,Object.getPrototypeOf(ev)===ToggleEvent.prototype].join(':')); hidden.open=true; c.open=true; c.open=false; detached.open=true;").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    let seen = e.eval("seen.join(',')").unwrap().to_string(&mut e.ctx).unwrap().to_std_string_escaped();
+    assert_eq!(seen, "true:closed:open:true:true,true:closed:closed:true:true,true:closed:open:true:true");
+}
+
+// WPT details-toggle-source.html: .open and summary.click() have null source.
+#[test]
+fn wpt_details_toggle_source_is_null_for_property_and_summary_click() {
+    let mut e = engine_with("<details id=d><summary id=s>S</summary></details>");
+    e.eval("var d=document.getElementById('d'), s=document.getElementById('s'), sources=[]; d.addEventListener('toggle',e=>sources.push(e.source===null && e.isTrusted)); d.open=true;").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    e.eval("s.click()").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    assert_eq!(e.eval("sources.join(',')==='true,true'").unwrap().as_boolean(), Some(true));
+}
