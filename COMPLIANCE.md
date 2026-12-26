@@ -1180,8 +1180,14 @@ An isolated Xvfb check verified a green SVG object, a blue HTML document object,
 and visible fallback for an invalid image. A separate video-only WebM check
 verified object playback and pause with GStreamer enabled; audio output was not
 tested. Object documents currently use width/height attributes (or 300×150)
-for their rendering viewport, even if CSS changes the painted object size;
-child interaction, scripts, navigation, and nested embedded content remain open.
+for their rendering viewport, even if CSS changes the painted object size.
+Pointer coordinates scale from the painted box to the child viewport. Links
+in embedded documents navigate within the object by default and can target
+the parent or another named inline child. Parent links and controls remain
+interactive alongside inline objects and iframes. An isolated GTK/Xvfb test
+followed a relative link inside a CSS-scaled object and a parent link while
+an iframe was present. Child scripts, keyboard focus, history, new targets,
+and nested embedded content remain open.
 
 ## Quotation, edit, date and data DOM attributes
 

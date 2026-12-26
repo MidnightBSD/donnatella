@@ -20,6 +20,18 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) image: Image,
 }
 
+impl EmbeddedDocument {
+    pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
+        crate::frames::FrameContent {
+            slot,
+            base_url: self.base_url,
+            document: self.document,
+            tree: self.tree,
+            viewport: [f64::from(self.image.width), f64::from(self.image.height)],
+        }
+    }
+}
+
 /// Fetched child source after redirects, with the response's effective URL
 /// retained for the child document's base URL.
 pub(crate) struct EmbeddedResponse {
@@ -236,25 +248,29 @@ pub(crate) fn load_iframe_documents(
         .collect()
 }
 
+#[derive(Default)]
+pub(crate) struct ObjectResources {
+    pub(crate) images: HashMap<NodeId, Image>,
+    pub(crate) documents: HashMap<NodeId, EmbeddedDocument>,
+}
+
 /// Load renderable object resources. Failed and unsupported objects are not
 /// returned, leaving their fallback children in the parent layout.
 pub(crate) fn load_object_resources(
     parent: &Document,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
-) -> HashMap<NodeId, Image> {
+    navigated_urls: &HashMap<NodeId, String>,
+) -> ObjectResources {
     let base_url = parent.url.as_deref().unwrap_or("about:blank");
-    let effective_base = parent.get_elements_by_tag_name("base").into_iter()
-        .find_map(|node| parent.get_attribute(node, "href"))
-        .and_then(|href| donnatella_net::Url::parse(base_url).ok()?.join(href).ok())
-        .map(|url| url.to_string()).unwrap_or_else(|| base_url.to_owned());
-    let mut images = HashMap::new();
+    let effective_base = document_base_url(parent);
+    let mut resources = ObjectResources::default();
     for node in parent.get_elements_by_tag_name("object") {
         if !parent.is_html_element(node, "object") { continue; }
         let mut ancestor = parent.parent(node);
         let mut hidden = false;
         while let Some(id) = ancestor {
-            if images.contains_key(&id) { hidden = true; break; }
+            if resources.images.contains_key(&id) { hidden = true; break; }
             ancestor = parent.parent(id);
         }
         if hidden { continue; }
@@ -264,12 +280,19 @@ pub(crate) fn load_object_resources(
             continue;
         }
         let Some(src) = parent.get_attribute(node, "data").filter(|src| !src.trim().is_empty()) else { continue };
-        let Ok(url) = donnatella_net::Url::parse(&effective_base).and_then(|base| base.join(src.trim())) else { continue };
-        let url = url.to_string();
+        let navigated = navigated_urls.get(&node);
+        let url = if let Some(url) = navigated {
+            url.clone()
+        } else {
+            let Ok(url) = donnatella_net::Url::parse(&effective_base)
+                .and_then(|base| base.join(src.trim())) else { continue };
+            url.to_string()
+        };
         if !allowed_from(base_url, &url) { continue; }
         let Some(response) = fetch(&url) else { continue };
         if !allowed_from(base_url, &response.url) { continue; }
         let response_type = response.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let declared = if navigated.is_some() { "" } else { &declared };
         let inferred = if declared.is_empty() && response_type.is_empty() {
             donnatella_net::Url::parse(&response.url).ok().and_then(|url| {
                 let path = url.path.to_ascii_lowercase();
@@ -278,21 +301,26 @@ pub(crate) fn load_object_resources(
                 else { None }
             }).unwrap_or("")
         } else { "" };
-        let kind = if !declared.is_empty() { declared.as_str() }
+        let kind = if !declared.is_empty() { declared }
             else if !response_type.is_empty() { response_type.as_str() } else { inferred };
-        let image = if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
-            donnatella_render::decode_image(&response.body)
-        } else if is_object_document(kind) {
+        if is_object_document(kind) || (navigated.is_some() && kind.is_empty()) {
             let source = String::from_utf8_lossy(&response.body);
-            if kind == "application/xhtml+xml" && donnatella_xml::parse(&source).is_err() { None } else {
-                render_embedded_document(&source, &response.url, kind,
-                    dimension(parent.get_attribute(node, "width"), 300),
-                    dimension(parent.get_attribute(node, "height"), 150), load).map(|child| child.image)
+            if kind == "application/xhtml+xml" && donnatella_xml::parse(&source).is_err() {
+                continue;
             }
-        } else { None };
-        if let Some(image) = image { images.insert(node, image); }
+            let width = dimension(parent.get_attribute(node, "width"), 300);
+            let height = dimension(parent.get_attribute(node, "height"), 150);
+            if let Some(child) = render_embedded_document(&source, &response.url, kind, width, height, load) {
+                resources.images.insert(node, child.image.clone());
+                resources.documents.insert(node, child);
+            }
+        } else if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
+            if let Some(image) = donnatella_render::decode_image(&response.body) {
+                resources.images.insert(node, image);
+            }
+        }
     }
-    images
+    resources
 }
 
 fn is_object_document(mime: &str) -> bool {
@@ -446,7 +474,7 @@ mod tests {
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
         let child = children.remove(&iframe).unwrap();
         let slot = crate::frames::FrameSlot { node: iframe, name: Some("remote".into()), src: None, bounds: [0.0, 0.0, 300.0, 150.0] };
-        let content = [crate::frames::FrameContent { slot: slot.clone(), base_url: child.base_url, document: child.document, tree: child.tree }];
+        let content = [child.into_frame(slot.clone())];
         assert_eq!(crate::frames::link_at(&[slot], &content, 10.0, 10.0), None);
     }
 
@@ -506,7 +534,7 @@ mod tests {
         ];
         let content = slots.iter().map(|slot| {
             let child = children.remove(&slot.node).unwrap();
-            crate::frames::FrameContent { slot: slot.clone(), base_url: child.base_url, document: child.document, tree: child.tree }
+            child.into_frame(slot.clone())
         }).collect::<Vec<_>>();
         assert_eq!(
             crate::frames::link_at(&slots, &content, 10.0, 10.0),
@@ -529,7 +557,7 @@ mod object_tests {
                 else if url.ends_with("image.svg") { b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>".to_vec() }
                 else { b"not valid content".to_vec() };
             Some(EmbeddedResponse { url: url.into(), content_type: "application/octet-stream".into(), body })
-        }, &|_| None);
+        }, &|_| None, &HashMap::new()).images;
         assert_eq!((images[&doc.get_element_by_id("html").unwrap()].width, images[&doc.get_element_by_id("html").unwrap()].height), (96, 48));
         assert_eq!((images[&doc.get_element_by_id("image").unwrap()].width, images[&doc.get_element_by_id("image").unwrap()].height), (7, 5));
         for id in ["bad", "xml", "media", "file"] { assert!(!images.contains_key(&doc.get_element_by_id(id).unwrap())); }
@@ -543,10 +571,59 @@ mod object_tests {
         let images = load_object_resources(&doc, &|url| Some(EmbeddedResponse {
             url: if url.ends_with("remote") { "file:///tmp/private".into() } else { url.into() },
             content_type: "text/html; charset=utf-8".into(), body: b"<p>hello</p>".to_vec(),
-        }), &|_| None);
+        }), &|_| None, &HashMap::new()).images;
         assert!(images.contains_key(&doc.get_element_by_id("inferred").unwrap()));
         assert!(!images.contains_key(&doc.get_element_by_id("redirect").unwrap()));
     }
+    #[test]
+    fn object_links_navigate_the_scaled_child_without_intercepting_parent_links() {
+        use crate::frames::{FrameSlot, FrameState, Target};
+        let mut doc = donnatella_html::parse(
+            "<a id='parent' href='/parent'>parent</a>
+             <object id='child' name='child' type='text/html' data='/start' width='100' height='50'>
+               fallback
+             </object>",
+        );
+        doc.url = Some("https://example.test/page.html".into());
+        let child = doc.get_element_by_id("child").unwrap();
+        let fetch = |url: &str| Some(EmbeddedResponse {
+            url: url.into(),
+            content_type: "text/html".into(),
+            body: if url.ends_with("/start") {
+                b"<base href='/paths/'><a href='next'>next</a>".to_vec()
+            } else {
+                b"<p>destination</p>".to_vec()
+            },
+        });
+        let load = |_: &str| None;
+        let mut resources = load_object_resources(&doc, &fetch, &load, &HashMap::new());
+        let slot = FrameSlot {
+            node: child,
+            name: Some("child".into()),
+            src: None,
+            bounds: [20.0, 30.0, 200.0, 100.0],
+        };
+        let frame = resources.documents.remove(&child).unwrap().into_frame(slot.clone());
+        let mut state = FrameState {
+            slots: vec![slot],
+            content: vec![frame],
+            ..FrameState::default()
+        };
+        let parent_link = doc.get_element_by_id("parent").unwrap();
+        assert_eq!(state.inline_link_at(parent_link, 39.0, 52.0), None);
+        assert_eq!(state.inline_link_at(child, 210.0, 110.0), Some(None));
+        let Some(Some((Target::Frame(target), url))) = state.inline_link_at(child, 39.0, 52.0) else {
+            panic!("expected the child link at scaled viewport coordinates");
+        };
+        assert_eq!(target, child);
+        assert_eq!(url, "https://example.test/paths/next");
+        state.urls.insert(target, url);
+        let resources = load_object_resources(&doc, &fetch, &load, &state.urls);
+        let loaded = &resources.documents[&child];
+        assert_eq!(loaded.url, "https://example.test/paths/next");
+        assert!(loaded.document.text_content(donnatella_dom::DOCUMENT_NODE).contains("destination"));
+    }
+
     #[test]
     fn xhtml_object_document_renders() {
         let mut doc = donnatella_html::parse("<object id='x' type='application/xhtml+xml' data='child.xhtml' width='50' height='30'>fallback</object>");
@@ -554,7 +631,7 @@ mod object_tests {
         let images = load_object_resources(&doc, &|url| Some(EmbeddedResponse {
             url: url.into(), content_type: "application/xhtml+xml".into(),
             body: b"<html xmlns='http://www.w3.org/1999/xhtml'><body><p>child</p></body></html>".to_vec(),
-        }), &|_| None);
+        }), &|_| None, &HashMap::new()).images;
         let image = &images[&doc.get_element_by_id("x").unwrap()];
         assert_eq!((image.width, image.height), (50, 30));
     }

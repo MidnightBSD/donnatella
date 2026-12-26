@@ -195,6 +195,7 @@ pub(crate) struct FrameContent {
     pub base_url: String,
     pub document: Document,
     pub tree: donnatella_layout::BoxTree,
+    pub viewport: [f64; 2],
 }
 
 #[derive(Default)]
@@ -212,24 +213,44 @@ pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y:
         let [left, top, width, height] = frame.slot.bounds;
         x >= left && x < left + width && y >= top && y < top + height
     })?;
-    let doc = &content.document;
-    let mut node = donnatella_layout::hit_test(&content.tree.root, x - content.slot.bounds[0], y - content.slot.bounds[1])?;
-    let (href, name) = loop {
-        if doc.is_html_element(node, "a") {
-            if let Some(href) = doc.get_attribute(node, "href") {
-                let default = doc.get_elements_by_tag_name("base").into_iter()
-                    .find_map(|base| doc.get_attribute(base, "target"));
-                break (href, doc.get_attribute(node, "target").or(default));
-            }
+    content.link_at(slots, x, y)
+}
+
+impl FrameState {
+    /// Only a child that owns the parent hit can intercept normal page input.
+    pub(crate) fn inline_link_at(&self, hit: NodeId, x: f64, y: f64) -> Option<Option<(Target, String)>> {
+        let content = self.content.iter().find(|frame| frame.slot.node == hit)?;
+        Some(content.link_at(&self.slots, x, y))
+    }
+}
+
+impl FrameContent {
+    fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<(Target, String)> {
+        let [left, top, width, height] = self.slot.bounds;
+        if x < left || x >= left + width || y < top || y >= top + height {
+            return None;
         }
-        node = doc.parent(node)?;
-    };
-    let document_url = donnatella_net::Url::parse(doc.url.as_deref()?).ok()?;
-    let base = donnatella_net::Url::parse(&content.base_url).ok().unwrap_or_else(|| document_url.clone());
-    let destination = base.join(href).ok()?;
-    if destination.scheme() == "file" && document_url.scheme() != "file" { return None; }
-    let url = destination.to_string();
-    Some((target(slots, content.slot.node, name), url))
+        let child_x = (x - left) * self.viewport[0] / width;
+        let child_y = (y - top) * self.viewport[1] / height;
+        let doc = &self.document;
+        let mut node = donnatella_layout::hit_test(&self.tree.root, child_x, child_y)?;
+        let (href, name) = loop {
+            if doc.is_html_element(node, "a") {
+                if let Some(href) = doc.get_attribute(node, "href") {
+                    let default = doc.get_elements_by_tag_name("base").into_iter()
+                        .find_map(|base| doc.get_attribute(base, "target"));
+                    break (href, doc.get_attribute(node, "target").or(default));
+                }
+            }
+            node = doc.parent(node)?;
+        };
+        let document_url = donnatella_net::Url::parse(doc.url.as_deref()?).ok()?;
+        let base = donnatella_net::Url::parse(&self.base_url).ok().unwrap_or_else(|| document_url.clone());
+        let destination = base.join(href).ok()?;
+        if destination.scheme() == "file" && document_url.scheme() != "file" { return None; }
+        let url = destination.to_string();
+        Some((target(slots, self.slot.node, name), url))
+    }
 }
 
 #[cfg(test)]
@@ -244,7 +265,7 @@ mod navigation_tests {
         let left_tree = donnatella_layout::build_and_layout(&left, "", 200., &donnatella_layout::MockMetrics);
         let right = donnatella_html::parse("<body>right</body>");
         let right_tree = donnatella_layout::build_and_layout(&right, "", 200., &donnatella_layout::MockMetrics);
-        let content = vec![FrameContent { slot: slots[0].clone(), base_url: "https://example.test/assets/".into(), document: left, tree: left_tree }, FrameContent { slot: slots[1].clone(), base_url: "about:blank".into(), document: right, tree: right_tree }];
+        let content = vec![FrameContent { slot: slots[0].clone(), base_url: "https://example.test/assets/".into(), document: left, tree: left_tree, viewport: [200., 200.] }, FrameContent { slot: slots[1].clone(), base_url: "about:blank".into(), document: right, tree: right_tree, viewport: [200., 200.] }];
         assert_eq!(link_at(&slots, &content, 10., 10.), Some((Target::Frame(slots[1].node), "https://example.test/assets/next.html".into())));
         assert_eq!(link_at(&slots, &content, 410., 10.), None);
     }
