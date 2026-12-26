@@ -84,15 +84,33 @@ fn paint_root_background(cr: &Context, doc: &Document, root: NodeId) {
 
 /// Rasterize SVG source to an RGBA8 image. Returns None on parse failure.
 pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
+    rasterize_svg_thumbnail(src, None)
+}
+
+pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Image> {
     let SvgImage { doc, root } = SvgImage::parse(src)?;
     let (w, h, vw, vh, vx, vy) = svg_geometry(&doc, root);
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let mut surface = ImageSurface::create(Format::ARgb32, w as i32, h as i32).ok()?;
+    let (pixel_width, pixel_height) = if let Some(max) = max {
+        let scale = (f64::from(max) / w.max(h)).min(1.0);
+        ((w * scale).round().max(1.0) as i32, (h * scale).round().max(1.0) as i32)
+    } else {
+        (w as i32, h as i32)
+    };
+    let mut surface = ImageSurface::create(Format::ARgb32, pixel_width, pixel_height).ok()?;
     let cr = Context::new(&surface).ok()?;
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
     cr.paint().ok()?; // transparent background
+    if max.is_some() {
+        let sx = f64::from(pixel_width) / w;
+        let sy = f64::from(pixel_height) / h;
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        cr.scale(sx, sy);
+    }
     paint_root_background(&cr, &doc, root);
     if vw > 0.0 && vh > 0.0 {
         let s = (w / vw).min(h / vh);
@@ -104,9 +122,9 @@ pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
     surface.flush();
     let stride = surface.stride() as usize;
     let data = surface.data().ok()?;
-    let mut rgba = Vec::with_capacity((w * h * 4.0) as usize);
-    for y in 0..h as usize {
-        for x in 0..w as usize {
+    let mut rgba = Vec::with_capacity(pixel_width as usize * pixel_height as usize * 4);
+    for y in 0..pixel_height as usize {
+        for x in 0..pixel_width as usize {
             let i = y * stride + x * 4;
             let (b, g, r, a) = (data[i], data[i + 1], data[i + 2], data[i + 3]);
             // un-premultiply
@@ -123,8 +141,8 @@ pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
         }
     }
     Some(Image {
-        width: w as u32,
-        height: h as u32,
+        width: pixel_width as u32,
+        height: pixel_height as u32,
         rgba,
     })
 }

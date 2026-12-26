@@ -35,7 +35,7 @@ mod responsive_image;
 pub use responsive_image::{ImageViewport, SelectedImage, select_image_sources};
 pub mod webfont;
 
-pub use image::{collect_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_image, image_dimensions, paint_background, paint_image, Image, MarkerImages};
+pub use image::{collect_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_favicon, decode_image, image_dimensions, paint_background, paint_image, Image, MarkerImages};
 
 // ---------------------------------------------------------------- metrics
 

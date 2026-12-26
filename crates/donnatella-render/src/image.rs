@@ -1,7 +1,7 @@
 //! Image decoding and painting support for `donnatella-render`.
 //!
 //! Decoding uses the `image` crate's codecs (PNG/JPEG/GIF first frame/
-//! WebP/BMP). Fetching is *not* done here: callers hand us a loader closure
+//! WebP/BMP/ICO). Fetching is *not* done here: callers hand us a loader closure
 //! (e.g. `donnatella_net::fetch`), so this crate stays usable offline and in tests.
 
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ impl Image {
     }
 }
 
-/// Decode image bytes (PNG/JPEG/GIF/WebP/BMP via the `image` codecs, or SVG
+/// Decode image bytes (PNG/JPEG/GIF/WebP/BMP/ICO via the `image` codecs, or SVG
 /// via our own rasterizer) into RGBA8.
 pub fn decode_image(bytes: &[u8]) -> Option<Image> {
     if looks_like_svg(bytes) {
@@ -37,6 +37,31 @@ pub fn decode_image(bytes: &[u8]) -> Option<Image> {
         height: h,
         rgba: rgba.into_raw(),
     })
+}
+
+/// Decode a tab icon into a small, aspect-preserving bitmap. Bound raster
+/// allocation and draw SVG directly at icon size.
+pub fn decode_favicon(bytes: &[u8], size: u32) -> Option<Image> {
+    if size == 0 || bytes.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    if looks_like_svg(bytes) {
+        return crate::svg::rasterize_svg_thumbnail(bytes, Some(size));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let rgba = if image.width().max(image.height()) > size {
+        image.thumbnail(size, size).into_rgba8()
+    } else {
+        image.into_rgba8()
+    };
+    let (width, height) = rgba.dimensions();
+    (width > 0 && height > 0).then(|| Image { width, height, rgba: rgba.into_raw() })
 }
 
 /// SVG detection: leading whitespace/XML decl followed by an `<svg` tag

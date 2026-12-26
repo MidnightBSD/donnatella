@@ -15,6 +15,7 @@
 mod blink;
 mod bookmarks;
 mod devtools;
+mod favicon;
 mod form_state;
 #[cfg(feature = "media")]
 mod media;
@@ -57,6 +58,11 @@ enum InboxMsg {
         tab_id: usize,
         seq: u64,
         message: String,
+    },
+    FaviconLoaded {
+        tab_id: usize,
+        navigation: u64,
+        icon: donnatella_render::Image,
     },
     Rendered {
         tab_id: usize,
@@ -126,6 +132,7 @@ pub(crate) struct Tab {
     id: usize,
     webview: WebView,
     tab_title: Label,
+    tab_icon: gtk4::Image,
     page: Rc<RefCell<PageState>>,
 }
 
@@ -440,10 +447,10 @@ fn build_ui(app: &Application) {
         let notebook = notebook.clone();
         let tabs = tabs.clone();
         move |_| {
-            if let Some(page) = notebook.current_page() {
-                if notebook.n_pages() > 1 {
-                    notebook.remove_page(Some(page));
-                    tabs.borrow_mut().retain(|t| t.id != page as usize);
+            if notebook.n_pages() > 1 {
+                if let (Some(index), Some(tab)) = (notebook.current_page(), current_tab(&tabs, &notebook)) {
+                    notebook.remove_page(Some(index));
+                    tabs.borrow_mut().retain(|candidate| candidate.id != tab.id);
                 }
             }
         }
@@ -631,6 +638,8 @@ fn build_ui(app: &Application) {
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
                             }
+                            tab.tab_icon.clear();
+                            tab.tab_icon.set_visible(false);
                             tab.webview.clear_blink();
                             #[cfg(feature = "media")]
                             tab.webview.clear_media();
@@ -649,7 +658,7 @@ fn build_ui(app: &Application) {
                             // remember the render width so the resize handler
                             // doesn't immediately re-render at the same width
                             tab.page.borrow().last_width.set(w);
-                            render_page(tab.id, &tab.page, w);
+                            render_page(tab.id, &tab.page, w, Some(seq));
                         }
                     }
                     InboxMsg::Navigate { tab_id, url } => {
@@ -682,6 +691,20 @@ fn build_ui(app: &Application) {
                             tab.webview.start_media(request, bytes, [bounds.0, bounds.1, bounds.2, bounds.3])
                         });
                         status.set_label(&result.err().unwrap_or_else(|| "Playing media".into()));
+                    }
+                    InboxMsg::FaviconLoaded { tab_id, navigation, icon } => {
+                        let tab = tabs.borrow().iter().find(|tab| tab.id == tab_id).cloned();
+                        if let Some(tab) = tab.filter(|tab| tab.page.borrow().navigation_seq == navigation) {
+                            let width = icon.width as i32;
+                            let height = icon.height as i32;
+                            let bytes = glib::Bytes::from_owned(icon.rgba);
+                            let texture = gtk4::gdk::MemoryTexture::new(
+                                width, height, gtk4::gdk::MemoryFormat::R8g8b8a8, &bytes,
+                                width as usize * 4,
+                            );
+                            tab.tab_icon.set_paintable(Some(&texture));
+                            tab.tab_icon.set_visible(true);
+                        }
                     }
                     InboxMsg::Rendered {
                         tab_id,
@@ -895,16 +918,19 @@ fn make_tab(
                 };
                 if let Some(w) = w {
                     let tab_id = page2.borrow().tab_id;
-                    render_page(tab_id, &page2, w);
+                    render_page(tab_id, &page2, w, None);
                 }
             });
         }
     }));
 
     let tab_label = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let icon = gtk4::Image::new();
+    icon.set_visible(false);
     let lbl = Label::new(Some("new tab"));
     let close = Button::with_label("×");
     close.set_has_frame(false);
+    tab_label.append(&icon);
     tab_label.append(&lbl);
     tab_label.append(&close);
     let page_num = notebook.append_page(&scrolled, Some(&tab_label));
@@ -912,13 +938,13 @@ fn make_tab(
     close.connect_clicked({
         let notebook = notebook.clone();
         let tabs = tabs.clone();
-        let page = page.clone();
+        let scrolled = scrolled.downgrade();
         move |_| {
             if notebook.n_pages() > 1 {
-                if let Some(pn) = notebook.current_page() {
-                    notebook.remove_page(Some(pn));
+                if let Some(index) = scrolled.upgrade().and_then(|panel| notebook.page_num(&panel)) {
+                    notebook.remove_page(Some(index));
+                    tabs.borrow_mut().retain(|tab| tab.id != id);
                 }
-                tabs.borrow_mut().retain(|t| !Rc::ptr_eq(&t.page, &page));
             }
         }
     });
@@ -927,6 +953,7 @@ fn make_tab(
         id,
         webview: webview.clone(),
         tab_title: lbl.clone(),
+        tab_icon: icon,
         page: page.clone(),
     });
     url_entry.set_text(url);
@@ -1022,7 +1049,7 @@ fn load_request(
 }
 
 /// Parse + style + JS + layout + paint a stored page at `width`, then show it.
-fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
+fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) {
     let (url, html, ctype, seq, vh, dpr) = {
         let p = page.borrow();
         let seq = p.render_seq.get() + 1;
@@ -1189,6 +1216,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         // Reapply live form state. Load listeners may have changed the image
         // markup, so use the final selection for layout and paint.
         forms.apply(&mut doc);
+        if let Some(navigation) = icon_navigation {
+            // Only an accepted page load schedules icon work. Resizes
+            // and control state re-renders leave that request alone.
+            let candidates = favicon::candidates(&doc, width, viewport.height, dpr);
+            if !candidates.is_empty() {
+                spawn_worker(move || {
+                    if let Some(icon) = favicon::load(candidates, store()) {
+                        inbox().lock().unwrap().push(InboxMsg::FaviconLoaded { tab_id, navigation, icon });
+                    }
+                });
+            }
+        }
+
         let final_sources = donnatella_render::select_image_sources(&doc, viewport);
         if final_sources != sources {
             images = donnatella_render::load_selected_images(&final_sources, &image_loader);
@@ -1315,7 +1355,7 @@ fn rerender_page(page: &Rc<RefCell<PageState>>) {
         let p = page.borrow();
         (p.tab_id, p.last_width.get())
     };
-    render_page(tab_id, page, if width > 0.0 { width } else { 960.0 });
+    render_page(tab_id, page, if width > 0.0 { width } else { 960.0 }, None);
 }
 
 fn with_document<T>(

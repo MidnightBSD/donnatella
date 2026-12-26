@@ -15,8 +15,8 @@ cairo = { package = "cairo-rs", version = "0.22", features = ["png"] }
 pango = "0.22"
 pangocairo = "0.22"
 glib = "0.22"
-# image *codecs* only (PNG/JPEG/GIF/WebP/BMP decoding) — not a rendering engine
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# image *codecs* only (PNG/JPEG/GIF/WebP/BMP/ICO decoding) — not a rendering engine
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 
 [dev-dependencies]
 donnatella-html = { path = "../donnatella-html" }

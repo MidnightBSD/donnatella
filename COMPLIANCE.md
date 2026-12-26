@@ -637,6 +637,18 @@ and persist across restarts. Saving the same URL refreshes its title.
 Storage tests cover existing-profile migration, duplicate URLs, and reopening
 the database after a removal.
 
+## Browser favicons
+
+GTK tabs display the selected `link rel="icon"` image. The loader resolves
+icons against the document base, considers type, media, and size, tries
+another candidate if decoding fails, and falls back to `/favicon.ico`
+for HTTP(S) pages. ICO and SVG icons are decoded to a small tab bitmap.
+The browser performs selection once per accepted navigation and drops
+results from obsolete navigations or closed tabs.
+
+Tests cover declaration ordering, data and local URL handling, ICO and
+SVG decoding, and the fallback request against a loopback server.
+
 ## Basic HTML text elements
 
 Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically
