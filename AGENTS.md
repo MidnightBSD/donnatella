@@ -183,6 +183,12 @@ same URL when unsure what "correct" looks like.
   through the same worker and cookie jar. `form_widgets.rs` provides the
   GTK options popup and file chooser. The password mask is produced in the
   box tree so submission retains the typed value.
+- Page lifetime: `render_page` in the browser's `main.rs` starts one thread per
+  page that owns the `JsEngine` (boa is not `Send`) and receives `PageCmd`s.
+  Rendering paints a clone of the live document. User actions go to the page
+  first (`page_runtime::activate`); the UI performs the default action when
+  `InboxMsg::Activated` says it was not canceled. Typed values are written into
+  the live document as changes only (`page_runtime::LiveForms`).
 - View source (B2): menu → "View source" or Ctrl+U opens a read-only monospace
   window with the raw response body (`PageState::html`, the pre-parse source);
   `show_source` in `apps/donnatella-browser/src/main.rs`. The Ctrl+U / Ctrl+L

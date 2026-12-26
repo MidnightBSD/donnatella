@@ -1,0 +1,121 @@
+//! Events raised by the user: they bubble from the target to the document and
+//! window, and handlers may cancel the default action.
+
+use std::rc::Rc;
+
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
+use boa_engine::property::Attribute;
+use boa_engine::{js_string, Context, JsResult, JsString, JsValue, NativeFunction, Source};
+use donnatella_dom::{NodeId, DOCUMENT_NODE};
+
+use crate::host::DomHost;
+
+/// A user action to report to the page.
+#[derive(Clone, Copy, Debug)]
+pub struct UiEvent {
+    pub kind: &'static str,
+    pub bubbles: bool,
+    pub cancelable: bool,
+}
+
+impl UiEvent {
+    /// An event that bubbles and can be canceled.
+    pub const fn cancelable(kind: &'static str) -> Self {
+        UiEvent { kind, bubbles: true, cancelable: true }
+    }
+
+    /// A notification of something that has already happened.
+    pub const fn notification(kind: &'static str) -> Self {
+        UiEvent { kind, bubbles: true, cancelable: false }
+    }
+}
+
+pub(crate) fn dispatch(
+    ctx: &mut Context,
+    host: &Rc<DomHost>,
+    node: NodeId,
+    event: UiEvent,
+) -> JsResult<bool> {
+    let target = target_object(ctx, host, node)?;
+    let object = ObjectInitializer::new(ctx)
+        .property(js_string!("type"), js_string!(event.kind), Attribute::all())
+        .property(js_string!("target"), target, Attribute::all())
+        .property(js_string!("currentTarget"), JsValue::null(), Attribute::all())
+        .property(js_string!("bubbles"), event.bubbles, Attribute::all())
+        .property(js_string!("cancelable"), event.cancelable, Attribute::all())
+        .property(js_string!("defaultPrevented"), false, Attribute::all())
+        .property(js_string!("cancelBubble"), false, Attribute::all())
+        .property(js_string!("button"), 0, Attribute::all())
+        .build();
+    for (name, method) in [
+        ("preventDefault", NativeFunction::from_fn_ptr(|this, _, ctx| {
+            if let Some(event) = this.as_object() {
+                if event.get(js_string!("cancelable"), ctx)?.to_boolean() {
+                    event.set(js_string!("defaultPrevented"), true, true, ctx)?;
+                }
+            }
+            Ok(JsValue::undefined())
+        })),
+        ("stopPropagation", NativeFunction::from_fn_ptr(|this, _, ctx| {
+            if let Some(event) = this.as_object() {
+                event.set(js_string!("cancelBubble"), true, true, ctx)?;
+            }
+            Ok(JsValue::undefined())
+        })),
+    ] {
+        let function = FunctionObjectBuilder::new(ctx.realm(), method).build();
+        object.create_data_property_or_throw(JsString::from(name), function, ctx)?;
+    }
+
+    let mut current = Some(node);
+    while let Some(id) = current {
+        let receiver = target_object(ctx, host, id)?;
+        object.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
+        let mut listeners = host.listeners_for(id, event.kind);
+        if id != DOCUMENT_NODE {
+            listeners.push(host.element_handler(id, event.kind));
+            listeners.push(attribute_handler(ctx, host, id, event.kind));
+        }
+        for listener in listeners {
+            let Some(callback) = listener.as_callable() else { continue };
+            match callback.call(&receiver, &[JsValue::from(object.clone())], ctx) {
+                // `return false` from an attribute or property handler cancels
+                Ok(result) if result.as_boolean() == Some(false) && event.cancelable => {
+                    object.set(js_string!("defaultPrevented"), true, true, ctx)?;
+                }
+                Ok(_) => {}
+                Err(error) => host.push_console("error", format!("Uncaught {error}")),
+            }
+        }
+        if !event.bubbles || object.get(js_string!("cancelBubble"), ctx)?.to_boolean() {
+            break;
+        }
+        current = host.doc.borrow().parent(id);
+    }
+    Ok(object.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
+}
+
+fn target_object(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<JsValue> {
+    if node == DOCUMENT_NODE {
+        if let Some(document) = host.document_obj.borrow().clone() {
+            return Ok(document.into());
+        }
+    }
+    Ok(crate::bindings::element_obj(host, node, ctx)?.into())
+}
+
+/// Compile an `on…="…"` content attribute.
+fn attribute_handler(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId, kind: &str) -> JsValue {
+    let code = {
+        let doc = host.doc.borrow();
+        doc.scripting_enabled
+            .then(|| doc.get_attribute(node, &format!("on{kind}")).map(str::to_owned))
+            .flatten()
+    };
+    let Some(code) = code else { return JsValue::null() };
+    ctx.eval(Source::from_bytes(&format!("(function (event) {{\n{code}\n}})")))
+        .unwrap_or_else(|error| {
+            host.push_console("error", format!("Uncaught {error}"));
+            JsValue::null()
+        })
+}

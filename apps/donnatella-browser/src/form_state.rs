@@ -131,15 +131,15 @@ fn initial_value(doc: &Document, node: NodeId) -> String {
 #[derive(Clone, Default)]
 pub(crate) struct FormState {
     pub focus: Option<NodePath>,
-    map_image: Option<NodePath>,
-    values: HashMap<NodePath, String>,
-    output_resets: HashMap<NodePath, String>,
-    checked: HashMap<NodePath, bool>,
-    disclosure_open: HashMap<NodePath, bool>,
+    pub(crate) map_image: Option<NodePath>,
+    pub(crate) values: HashMap<NodePath, String>,
+    pub(crate) output_resets: HashMap<NodePath, String>,
+    pub(crate) checked: HashMap<NodePath, bool>,
+    pub(crate) disclosure_open: HashMap<NodePath, bool>,
     pub(crate) pending_disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
-    disclosure_toggle_sequence: u64,
-    closed_dialogs: HashMap<NodePath, String>,
-    selections: HashMap<NodePath, HashSet<NodePath>>,
+    pub(crate) disclosure_toggle_sequence: u64,
+    pub(crate) closed_dialogs: HashMap<NodePath, String>,
+    pub(crate) selections: HashMap<NodePath, HashSet<NodePath>>,
     pub files: HashMap<NodePath, Arc<[UploadedFile]>>,
 }
 

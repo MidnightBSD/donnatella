@@ -198,12 +198,25 @@ the justjournal.com header stripes misaligned.
 
 ### Passwords in form addresses
 
-A form with no `method` whose script sends it by hand (the justjournal.com
-login) fell back to a `GET`, putting the password in the address. A web
-`GET` submission with a filled password field is now refused with a status
-message. Such logins still do not work: that needs page scripts that keep
-running, `submit` events and a request API (`XMLHttpRequest`/`fetch`), none
-of which exist yet.
+A form with no `method` whose script sends it by hand fell back to a `GET`,
+putting the password in the address. A web `GET` submission with a filled
+password field is refused with a status message.
+
+### Scripts stay alive with the page
+
+Each page has a thread that keeps its script engine and live document until
+the tab navigates away. Clicks and form submits reach `addEventListener`,
+`on…` property and attribute handlers, bubble to the document, and can be
+canceled. Typing raises `input`/`keyup`, then `change` on leaving the field.
+Timers keep running; script changes repaint at most four times a second.
+`XMLHttpRequest` is asynchronous and limited to the page's own origin,
+redirects included.
+
+Deviations: `keydown`/`keypress` and mouse movement events are not raised and
+keys cannot be canceled; a checkbox toggles after its `click` handlers run;
+`fetch`, synchronous XHR, cross-origin requests (CORS) and `form.submit()`
+are not supported; a script that never returns stops its page responding.
+`donnatella-dump` still runs scripts once and has no `XMLHttpRequest` network.
 
 ## Known deviations (phase 3 scope)
 

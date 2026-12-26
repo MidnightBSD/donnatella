@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 /// A DOM document. Owns every node in a flat arena; all access goes through
 /// `NodeId` handles.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Document {
     arena: Vec<Node>,
     /// HTML template elements keep their contents in detached fragments.

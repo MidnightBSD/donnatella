@@ -23,6 +23,8 @@ pub use canvas::CanvasBitmap;
 pub mod host;
 mod style;
 mod geometry;
+mod events;
+mod xhr;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -30,7 +32,9 @@ use std::time::Instant;
 use boa_engine::{js_string, Context, JsResult, JsValue, Source};
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
+pub use events::UiEvent;
 pub use host::{DomHost, ImageRequest, Loader};
+pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
 
 /// Keep a page that did not come from disk from loading local files through
 /// its scripts and stylesheets.
@@ -73,6 +77,7 @@ impl JsEngine {
         let host = DomHost::with_storage(doc, loader, store);
         let mut ctx = Context::default();
         bindings::install(&host, &mut ctx)?;
+        xhr::install(&host, &mut ctx)?;
         Ok(JsEngine { ctx, host })
     }
 
@@ -334,11 +339,34 @@ impl JsEngine {
         self.host.dirty.replace(false)
     }
 
+    /// Let scripts' `XMLHttpRequest`s reach the network.
+    pub fn set_requester(&self, requester: Requester) {
+        *self.host.requester.borrow_mut() = Some(requester);
+    }
+
+    /// How long until the next timer is due, if any is pending.
+    pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
+        let now = Instant::now();
+        self.host.timers.borrow().iter().map(|timer| timer.1.saturating_duration_since(now)).min()
+    }
+
+    /// Deliver a user's action to the page's handlers. Returns whether one of
+    /// them canceled the default action.
+    pub fn dispatch_ui_event(&mut self, node: NodeId, event: UiEvent) -> JsResult<bool> {
+        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event)?;
+        self.ctx.run_jobs()?;
+        Ok(canceled)
+    }
+
     /// A navigation requested via `location.href = ...` / `location.assign`.
     pub fn take_navigation(&self) -> Option<String> {
         let target = self.host.navigated_to.borrow_mut().take()?;
         // only a local page may send the browser to a local file
-        let page_is_local = self.host.doc.borrow().url.as_deref().is_none_or(is_file_url);
+        let document_url = self.host.doc.borrow().url.clone();
+        let target = document_url.as_deref()
+            .and_then(|base| donnatella_net::Url::parse(base).ok()?.join(&target).ok())
+            .map_or(target, |url| url.to_string());
+        let page_is_local = document_url.as_deref().is_none_or(is_file_url);
         (page_is_local || !is_file_url(&target)).then_some(target)
     }
 }

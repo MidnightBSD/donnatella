@@ -104,6 +104,72 @@ pub fn post_with(
     request_with(client, url, Some(PostBody { content_type, body }), true)
 }
 
+/// Send a request made by a page script. The URL must be HTTP(S), and every
+/// redirect must stay on its origin: nothing is sent anywhere else.
+pub fn request_same_origin(
+    client: &Client,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<FetchResponse> {
+    let origin = Url::parse(url)?;
+    let mut current = origin.clone();
+    let mut method = method.to_owned();
+    let mut body = body;
+    for _ in 0..=client.max_redirects {
+        if !matches!(current.scheme(), "http" | "https") {
+            return Err(Error::UnsupportedScheme(current.scheme().into()));
+        }
+        let cookie = client
+            .cookies
+            .as_ref()
+            .and_then(|store| store.cookie_header(&current.to_string()));
+        let version = client.forced_version.unwrap_or(Version::Http11);
+        let mut req = http1_req(&method, &current.request_target(), version, client, cookie.as_deref());
+        for (name, value) in headers {
+            http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| Error::Http("invalid request header".into()))?;
+            http::HeaderValue::from_str(value)
+                .map_err(|_| Error::Http("invalid request header".into()))?;
+            req.headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+            req.header(name, value);
+        }
+        let authority = current.authority();
+        let response = if current.scheme() == "https" {
+            let stream = tls_connect(&current, client, &[b"http/1.1"])?;
+            http1::send_with_body(stream, &req, &authority, body)?
+        } else {
+            let stream = connect_tcp(&current, client.timeout)?;
+            http1::send_with_body(stream, &req, &authority, body)?
+        };
+        let response = into_fetch(response, current.clone(), current.scheme());
+        if let Some(store) = &client.cookies {
+            for (k, v) in &response.headers {
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    store.store_set_cookie(&current.to_string(), v);
+                }
+            }
+        }
+        if response.is_redirect() {
+            if let Some(location) = response.header("location") {
+                let next = current.join(location)?;
+                if !origin.same_http_origin(&next) {
+                    return Err(Error::Http("cross-origin redirect refused".into()));
+                }
+                current = next;
+                if matches!(response.status, 301..=303) && method != "HEAD" {
+                    method = "GET".into();
+                    body = &[];
+                }
+                continue;
+            }
+        }
+        return Ok(response);
+    }
+    Err(Error::TooManyRedirects)
+}
+
 #[derive(Clone, Copy)]
 struct PostBody<'a> {
     content_type: &'a str,

@@ -21,6 +21,7 @@ mod form_state;
 #[cfg(feature = "media")]
 mod media;
 mod form_widgets;
+mod page_runtime;
 mod forms;
 mod frames;
 mod image_map;
@@ -38,6 +39,11 @@ use donnatella_dom::{Document, NodeId};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, default_submitter, dialog_submission, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
+use donnatella_js::UiEvent;
+use page_runtime::{Activation, LiveForms};
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender};
+use std::time::{Duration, Instant};
 
 const HOME_HTML: &str = "<!DOCTYPE html><html><head><title>Donnatella home</title>\
 <style>body{font-family:sans-serif;margin:2em}h1{color:#a33}a{color:#36c}</style></head>\
@@ -79,6 +85,8 @@ enum InboxMsg {
         title: String,
         disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
         disclosure_states: Vec<(NodePath, bool)>,
+        /// Fields a script rewrote: (path, what was typed, what it is now).
+        script_values: Vec<(NodePath, String, String)>,
     },
     #[cfg(feature = "media")]
     MediaLoaded {
@@ -88,7 +96,7 @@ enum InboxMsg {
         bytes: Result<Vec<u8>, String>,
     },
     /// A script navigated via `location.href` / `location.assign`.
-    Navigate { tab_id: usize, url: String },
+    Navigate { tab_id: usize, navigation: u64, url: String },
     InlinePostLoaded {
         tab_id: usize,
         navigation: u64,
@@ -96,6 +104,10 @@ enum InboxMsg {
         ticket: u64,
         result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
     },
+    /// Timers or requests changed a page.
+    Rerender { tab_id: usize, navigation: u64 },
+    /// A page's handlers have run for the user's action.
+    Activated { tab_id: usize, navigation: u64, activation: Activation, canceled: bool },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
@@ -652,6 +664,8 @@ fn build_ui(app: &Application) {
                                 *p.iframe_frames.lock().unwrap() = frames::FrameState::default();
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
+                                // the old page's scripts stop with its thread
+                                p.live = None;
                             }
                             tab.tab_icon.clear();
                             tab.tab_icon.set_visible(false);
@@ -676,9 +690,12 @@ fn build_ui(app: &Application) {
                             render_page(tab.id, &tab.page, w, Some(seq));
                         }
                     }
-                    InboxMsg::Navigate { tab_id, url } => {
-                        eprintln!("[donnatella] inbox Navigate tab={} url={}", tab_id, url);
-                        if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
+                    InboxMsg::Navigate { tab_id, navigation, url } => {
+                        eprintln!("[donnatella] inbox Navigate tab={}", tab_id);
+                        let current = tabs.borrow().iter()
+                            .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
+                            .cloned();
+                        if let Some(tab) = current {
                             load_url(tab.id, &tab.page, url, &url_entry, &status);
                         }
                     }
@@ -701,6 +718,34 @@ fn build_ui(app: &Application) {
                         }
                         if repaint {
                             rerender_page(&tab.page);
+                        }
+                    }
+                    InboxMsg::Rerender { tab_id, navigation } => {
+                        let tab = tabs.borrow().iter()
+                            .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
+                            .cloned();
+                        if let Some(tab) = tab {
+                            rerender_page(&tab.page);
+                        }
+                    }
+                    InboxMsg::Activated { tab_id, navigation, activation, canceled } => {
+                        let tab = tabs.borrow().iter()
+                            .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
+                            .cloned();
+                        let Some(tab) = tab else { continue };
+                        if canceled {
+                            continue;
+                        }
+                        match activation {
+                            Activation::Click { hit, x, y } => {
+                                click_default(&tab.page, &tab.webview, hit, x, y, &url_entry, &status);
+                            }
+                            Activation::Keyboard { path } => {
+                                activate_focused_default(&tab, &path, &url_entry, &status);
+                            }
+                            Activation::ImplicitSubmit { path } => {
+                                submit_implicitly_default(&tab.page, &path, &url_entry, &status);
+                            }
                         }
                     }
                     InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
@@ -775,6 +820,7 @@ fn build_ui(app: &Application) {
                         title,
                         disclosure_toggles,
                         disclosure_states,
+                        script_values,
                     } => {
                         eprintln!("[donnatella] inbox Rendered tab={} seq={} {}x{} title={:?}", tab_id, seq, width, height, title);
                         let tab = tabs.borrow().iter().find(|t| t.id == tab_id).cloned();
@@ -792,6 +838,13 @@ fn build_ui(app: &Application) {
                                 !disclosure_toggles.iter().any(|sent| sent.0 == pending.0 && sent.3 == pending.3)
                             });
                             tab.page.borrow_mut().forms.update_disclosure_states(disclosure_states);
+                            for (path, typed, now) in script_values {
+                                let mut page = tab.page.borrow_mut();
+                                // unless the user has typed since
+                                if page.forms.values.get(&path) == Some(&typed) {
+                                    page.forms.values.insert(path, now);
+                                }
+                            }
                             tab.webview.set_accessible_tables(tables);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
                             #[cfg(feature = "media")]
@@ -895,6 +948,7 @@ fn make_tab(
         viewport_height: Cell::new(0.0),
         device_pixel_ratio: Cell::new(f64::from(scrolled.scale_factor())),
         tab_id: id,
+        live: None,
         css_cache: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
         js_cache: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         img_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -1118,24 +1172,83 @@ fn post_navigation(url: &str, content_type: &str, body: &[u8]) -> donnatella_net
     donnatella_net::post_with(&client, url, content_type, body)
 }
 
-/// Parse + style + JS + layout + paint a stored page at `width`, then show it.
-fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) {
-    let (url, html, ctype, seq, vh, dpr) = {
-        let p = page.borrow();
-        let seq = p.render_seq.get() + 1;
-        p.render_seq.set(seq);
-        (
-            p.url.clone(),
-            p.html.clone(),
-            p.content_type.clone(),
-            seq,
-            p.viewport_height.get(),
-            p.device_pixel_ratio.get(),
-        )
+/// Forward what a round of script execution produced.
+fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) {
+    for m in engine.host.take_console() {
+        devtools::console_inbox().lock().unwrap().push(m);
+    }
+    if let Some(url) = engine.take_navigation() {
+        inbox().lock().unwrap().push(InboxMsg::Navigate { tab_id, navigation, url });
+    }
+}
+
+/// One paint of a page at the size and form state the UI has now.
+struct RenderRequest {
+    seq: u64,
+    width: f64,
+    vh: f64,
+    dpr: f64,
+    icon_navigation: Option<u64>,
+    iframe_urls: HashMap<NodeId, String>,
+    inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
+    forms: FormState,
+}
+
+enum PageCmd {
+    Render(RenderRequest),
+    /// Run the page's handlers, then let the UI do what was not canceled.
+    Activate(FormState, Activation),
+}
+
+/// Handle to the thread that owns a page's scripts and live document.
+struct LivePage {
+    navigation: u64,
+    sender: Sender<PageCmd>,
+}
+
+fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) -> RenderRequest {
+    let p = page.borrow();
+    let seq = p.render_seq.get() + 1;
+    p.render_seq.set(seq);
+    p.frames.lock().unwrap().generation = seq;
+    let (iframe_urls, inline_posts) = {
+        let mut state = p.iframe_frames.lock().unwrap();
+        state.generation = seq;
+        (state.urls.clone(), state.inline_posts.snapshot())
     };
-    if html.is_empty() {
+    RenderRequest {
+        seq,
+        width,
+        vh: p.viewport_height.get(),
+        dpr: p.device_pixel_ratio.get(),
+        icon_navigation,
+        iframe_urls,
+        inline_posts,
+        forms: p.forms.clone(),
+    }
+}
+
+/// Paint a page, starting its thread (parse, scripts, load events) if needed.
+fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) {
+    if page.borrow().html.is_empty() {
         return;
     }
+    let mut request = render_request(page, width, icon_navigation);
+    if let Some(live) = &page.borrow().live {
+        match live.sender.send(PageCmd::Render(request)) {
+            Ok(()) => return,
+            // framesets have no lasting thread; start again
+            Err(SendError(PageCmd::Render(returned))) => request = returned,
+            Err(_) => return,
+        }
+    }
+    let (sender, receiver) = channel();
+    let (url, html, ctype, navigation) = {
+        let mut p = page.borrow_mut();
+        let navigation = p.navigation_seq;
+        p.live = Some(LivePage { navigation, sender });
+        (p.url.clone(), p.html.clone(), p.content_type.clone(), navigation)
+    };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
     let js_cache = page.borrow().js_cache.clone();
@@ -1143,14 +1256,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     let dom_slot = page.borrow().dom.clone();
     let tree_slot = page.borrow().tree.clone();
     let frame_state = page.borrow().frames.clone();
-    frame_state.lock().unwrap().generation = seq;
     let iframe_state = page.borrow().iframe_frames.clone();
-    let (iframe_urls, inline_posts) = {
-        let mut state = iframe_state.lock().unwrap();
-        state.generation = seq;
-        (state.urls.clone(), state.inline_posts.snapshot())
-    };
-    let forms = page.borrow().forms.clone();
+
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
         let mut is_xml = ctype.contains("xml")
@@ -1168,6 +1275,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         } else {
             donnatella_html::parse(&html)
         };
+        let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
+        let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
             doc.url = Some(url.clone());
             render_frameset(tab_id, seq, doc, width, vh, &url, &frame_state, &dom_slot, &tree_slot);
@@ -1264,6 +1373,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         eprintln!("[donnatella] render tab={} phase=js css_bytes={}", tab_id, css.len());
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
+        engine.set_requester(donnatella_js::network_requester(store()));
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[donnatella] script error: {}", e);
         }
@@ -1294,28 +1404,91 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_image_tasks(viewport, &load_image);
-        {
-            let mut doc = engine.host.doc.borrow_mut();
-            for (path, old, new, _) in &forms.pending_disclosure_toggles {
-                if let Some(node) = path_to_node(&doc, path).filter(|&node| doc.is_html_element(node, "details")) {
-                    doc.queue_details_toggle(node, *old, *new);
-                }
-            }
-        }
         let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.pump_animation_frame();
         let _ = engine.pump_image_tasks(viewport, &load_image);
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }
-        if let Some(nav) = engine.take_navigation() {
-            inbox().lock().unwrap().push(InboxMsg::Navigate { tab_id, url: nav });
+        let mut live = LiveForms::default();
+        // fetched once per page, not on every keystroke
+        let resources = RefCell::new(HashMap::<String, Option<Vec<u8>>>::new());
+        let resource = |u: &str| {
+            resources.borrow_mut().entry(u.to_owned())
+                .or_insert_with(|| fetch_url(u).map(|r| r.body))
+                .clone()
+        };
+        let mut fonts_installed = false;
+        let mut pending = Some(request);
+        let mut size = (width, vh);
+        let mut shown = seq;
+        // a script changed the page and a repaint has not been asked for yet
+        let mut repaint = false;
+        let mut asked = Instant::now();
+        engine.take_dirty();
+        'page: loop {
+        let request = match pending.take() {
+            Some(request) => request,
+            None => {
+                let mut wait = engine.next_timer_delay().map(|d| d.max(Duration::from_millis(10)));
+                if repaint {
+                    let due = Duration::from_millis(250).saturating_sub(asked.elapsed());
+                    wait = Some(wait.map_or(due, |wait| wait.min(due)));
+                }
+                let command = match wait {
+                    Some(wait) => receiver.recv_timeout(wait),
+                    None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match command {
+                    Ok(PageCmd::Render(request)) => request,
+                    Ok(PageCmd::Activate(forms, activation)) => {
+                        live.apply(&mut engine, &forms);
+                        let canceled = page_runtime::activate(&mut engine, &activation);
+                        let _ = engine.pump_timers();
+                        // the default action reads the document the handlers left
+                        *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                        report(&mut engine, tab_id, navigation);
+                        inbox().lock().unwrap().push(InboxMsg::Activated { tab_id, navigation, activation, canceled });
+                        repaint |= engine.take_dirty();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        let _ = engine.pump_timers_until_quiet(50);
+                        report(&mut engine, tab_id, navigation);
+                        repaint |= engine.take_dirty();
+                        if repaint && asked.elapsed() >= Duration::from_millis(250) {
+                            repaint = false;
+                            asked = Instant::now();
+                            inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        };
+        let RenderRequest { seq, width, vh, dpr, icon_navigation, iframe_urls, inline_posts, forms } = request;
+        shown = seq;
+        repaint = false;
+        engine.set_viewport(width, (vh > 0.0).then_some(vh));
+        live.apply(&mut engine, &forms);
+        if size != (width, vh) {
+            size = (width, vh);
+            let _ = engine.dispatch_ui_event(donnatella_dom::DOCUMENT_NODE, UiEvent::notification("resize"));
         }
-        let mut doc = std::mem::replace(
-            &mut *engine.host.doc.borrow_mut(),
-            donnatella_dom::Document::new(),
-        );
-        forms.apply_other_controls(&mut doc);
+        let viewport = donnatella_render::ImageViewport {
+            width,
+            height: (vh > 0.0).then_some(vh),
+            device_pixel_ratio: dpr,
+        };
+        let _ = engine.pump_timers_until_quiet(50);
+        let _ = engine.pump_animation_frame();
+        let _ = engine.pump_image_tasks(viewport, &load_image);
+        report(&mut engine, tab_id, navigation);
+        engine.take_dirty();
+        // paint a copy; the live document stays with the scripts
+        let script_values = live.script_values(&engine.host.doc.borrow());
+        let mut doc = engine.host.doc.borrow().clone();
         forms.apply_output_resets(&mut doc);
         // Reapply live form state. Load listeners may have changed the image
         // markup, so use the final selection for layout and paint.
@@ -1383,17 +1556,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
         // CSS background-image: url(...) per element
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
-            fetch_url(u).map(|r| r.body)
+            resource(u)
         }) {
             images.entry(el).or_insert(img);
         }
         eprintln!("[donnatella] render tab={} images={}", tab_id, images.len());
         // @font-face webfonts: download + register with fontconfig *before*
         // creating the pango metrics so the fresh fontmap sees them
-        let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
-            fetch_url(u).map(|r| r.body)
-        });
-        eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
+        if !std::mem::replace(&mut fonts_installed, true) {
+            let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
+                resource(u)
+            });
+            eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
+        }
         let metrics = donnatella_render::PangoMetrics::new();
         let posters = donnatella_render::load_selected_images(
             &donnatella_render::select_video_posters(&doc), &image_loader,
@@ -1409,7 +1584,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &metrics,
             &element_sizes,
             &loaded_objects,
-            &|u| fetch_url(u).map(|r| r.body),
+            &|u| resource(u),
         );
         child_documents.extend(object_documents);
         let mut child_slots = Vec::new();
@@ -1466,7 +1641,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             Ok(surface) => surface,
             Err(e) => {
                 eprintln!("[donnatella] render error: {}", e);
-                return;
+                continue 'page;
             }
         };
         let w = surface.width();
@@ -1491,7 +1666,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             // accepted render. An older worker must not retarget a submission.
             let mut state = iframe_state.lock().unwrap();
             if state.generation != seq {
-                return;
+                continue 'page;
             }
             state.inline_posts.update_targets(&doc, &child_slots);
             state.slots = child_slots;
@@ -1513,7 +1688,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             title,
             disclosure_toggles: forms.pending_disclosure_toggles.clone(),
             disclosure_states,
+            script_values,
         });
+        }
     });
 }
 
@@ -1574,6 +1751,7 @@ fn render_frameset(
     inbox().lock().unwrap().push(InboxMsg::Rendered {
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: None,
         tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
+        script_values: Vec::new(),
     });
 }
 
@@ -1627,7 +1805,7 @@ fn with_document<T>(
 }
 
 const PASSWORD_BLOCKED: &str =
-    "Not sent: this form would put your password in the address. It relies on page scripts that Donnatella cannot run yet.";
+    "Not sent: this form would put your password in the address.";
 
 fn submit_form(
     doc: &mut Document,
@@ -1654,7 +1832,23 @@ fn submit_form(
     })
 }
 
+/// Give the page's handlers the action first. False if the page has no thread,
+/// in which case the caller performs the default itself.
+fn offer_to_page(page: &Rc<RefCell<PageState>>, activation: Activation) -> bool {
+    let p = page.borrow();
+    p.live.as_ref().is_some_and(|live| {
+        live.navigation == p.navigation_seq
+            && live.sender.send(PageCmd::Activate(p.forms.clone(), activation)).is_ok()
+    })
+}
+
 fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
+    if !offer_to_page(page, Activation::ImplicitSubmit { path: path.to_vec() }) {
+        submit_implicitly_default(page, path, entry, status);
+    }
+}
+
+fn submit_implicitly_default(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
     let action = with_document(page, |doc| {
         let control = path_to_node(doc, path)?;
         if is_disabled(doc, control) {
@@ -1902,6 +2096,12 @@ fn perform_control_action(
 }
 
 fn activate_focused_control(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
+    if !offer_to_page(&tab.page, Activation::Keyboard { path: path.to_vec() }) {
+        activate_focused_default(tab, path, entry, status);
+    }
+}
+
+fn activate_focused_default(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
     let action = with_document(&tab.page, |doc| {
         let node = path_to_node(doc, path)?;
         if link_focus::is_link(doc, node) {
@@ -2135,6 +2335,22 @@ fn handle_click(
         }
         return;
     }
+    let interactive = with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false);
+    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y }) {
+        click_default(page, widget, hit, x, y, url_entry, status);
+    }
+}
+
+/// What a click does when the page's handlers let it.
+fn click_default(
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    hit: NodeId,
+    x: f64,
+    y: f64,
+    url_entry: &Entry,
+    status: &Label,
+) {
     let action = with_document(page, |doc| {
         if !doc.dialog_allows_interaction(hit) {
             return ControlAction::None;

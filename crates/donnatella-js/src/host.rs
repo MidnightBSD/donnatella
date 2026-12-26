@@ -73,6 +73,9 @@ pub struct DomHost {
     /// and `sessionStorage`. `None` = storage disabled.
     #[unsafe_ignore_trace]
     pub store: Option<Arc<donnatella_storage::Store>>,
+    /// Sends scripts' `XMLHttpRequest`s. `None` = offline.
+    #[unsafe_ignore_trace]
+    pub(crate) requester: RefCell<Option<crate::xhr::Requester>>,
     /// Console messages captured from `console.*` calls and uncaught
     /// exceptions: (level, text). Drained by the front end's devtools.
     #[unsafe_ignore_trace]
@@ -110,6 +113,7 @@ impl DomHost {
             navigated_to: RefCell::new(None),
             document_obj: GcRefCell::new(None),
             current_script: Cell::new(None),
+            requester: RefCell::new(None),
             store,
             console_log: std::sync::Mutex::new(Vec::new()),
         })

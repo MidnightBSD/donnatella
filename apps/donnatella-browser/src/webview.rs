@@ -13,6 +13,8 @@ use gtk4::subclass::prelude::*;
 
 /// One loaded page's state (kept on the UI side after the worker finishes).
 pub struct PageState {
+    /// The thread running this page's scripts, once it has been painted.
+    pub(crate) live: Option<crate::LivePage>,
     pub url: String,
     pub title: String,
     pub history: Vec<String>,

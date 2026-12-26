@@ -2,7 +2,7 @@
 
 use crate::{DOCUMENT_NODE, Document, Namespace, NodeId};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct OutputState {
     default_value: Option<String>,
 }
