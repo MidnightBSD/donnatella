@@ -206,6 +206,8 @@ impl<'a> Parser<'a> {
 
     fn parse_doctype(&mut self) -> Result<()> {
         self.pos += "<!DOCTYPE".len();
+        let mut root_name = None;
+        let mut public = false;
         loop {
             self.skip_ws();
             if self.eof() {
@@ -223,9 +225,15 @@ impl<'a> Parser<'a> {
             // skip name / external ids / quoted strings
             let c = self.peek().unwrap();
             if c == '"' || c == '\'' {
-                self.parse_quoted()?;
+                let value = self.parse_quoted()?;
+                if public && root_name.as_deref() == Some("html") && value == "-//W3C//DTD XHTML 1.0 Transitional//EN" {
+                    self.doc.set_legacy_xhtml_transitional();
+                }
+                public = false;
             } else {
-                self.parse_name()?;
+                let name = self.parse_name()?;
+                if root_name.is_none() { root_name = Some(name); }
+                else { public = name == "PUBLIC"; }
             }
         }
     }

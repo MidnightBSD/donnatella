@@ -2159,3 +2159,18 @@ fn auto_block_width_honors_content_box_min_and_max() {
         .collect();
     assert_eq!(widths, [70.0, 90.0, 60.0]);
 }
+
+#[test]
+fn xhtml_transitional_isindex_head_and_body_render_without_dom_expansion() {
+    for inside in ["head", "body"] {
+        let head = if inside == "head" { "<isindex prompt='Search: '/>" } else { "" };
+        let body = if inside == "body" { "<isindex prompt='Search: '/>" } else { "" };
+        let source = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'x'><html xmlns='http://www.w3.org/1999/xhtml'><head>{head}</head><body>{body}</body></html>");
+        let doc = donnatella_xml::parse(&source).unwrap();
+        let node = doc.get_elements_by_tag_name("isindex")[0];
+        let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+        assert!(find(&tree.root, &|b| b.text.contains("Search:")).is_some());
+        let field = find(&tree.root, &|b| b.element == Some(node) && b.control_label.is_some()).unwrap();
+        assert!(field.width > 0.0 && field.height > 0.0);
+    }
+}

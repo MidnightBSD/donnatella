@@ -1493,9 +1493,15 @@ regular HTML5 parser and ordinary inputs named `isindex` retain modern
 behavior. Encoding currently uses the engine's UTF-8 form encoding rather
 than historical document-dependent encodings.
 
-An isolated GTK test rendered the prompt and submitted `?cats+and+dogs`
-after typing and pressing Enter. XHTML 1.0 Transitional rendering and
-submission remain open.
+In XHTML 1.0 Transitional documents, an XHTML-namespace `isindex` in the
+head or body keeps its original XML element and receives a generated prompt
+and text field for layout and interaction. It submits the same bare query
+value through the browser's form pipeline. Strict XHTML, other namespaces,
+and documents without the Transitional public identifier do not enable this
+compatibility behavior. As with the existing browser form controls, live
+field values are reflected into the document's value attribute; XHTML form
+encoding remains UTF-8. Isolated GTK tests for HTML4 and XHTML Transitional
+rendered the prompt and submitted `?cats+and+dogs` after typing and Enter.
 [HTML 4.01 section 17.8](https://www.w3.org/TR/html4/interact/forms.html#h-17.8),
 [2014 HTML5 parsing algorithm](https://www.w3.org/TR/2014/REC-html5-20141028/syntax.html),
 and [XHTML 1.0 Transitional schema](https://www.w3.org/TR/xhtml1-schema/).

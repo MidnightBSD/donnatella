@@ -35,6 +35,7 @@ pub(crate) fn input_type(doc: &Document, node: NodeId) -> String {
 }
 
 pub(crate) fn text_like(doc: &Document, node: NodeId) -> bool {
+    if doc.is_legacy_xhtml_isindex(node) { return true; }
     match doc.element_name(node) {
         Some("textarea") => true,
         Some("input") => matches!(
@@ -46,6 +47,7 @@ pub(crate) fn text_like(doc: &Document, node: NodeId) -> bool {
 }
 
 pub(crate) fn labelable(doc: &Document, node: NodeId) -> bool {
+    if doc.is_legacy_xhtml_isindex(node) { return true; }
     match doc.element_name(node) {
         Some("input") => input_type(doc, node) != "hidden",
         Some("button" | "textarea" | "select") => true,

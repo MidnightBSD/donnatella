@@ -2106,7 +2106,16 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                 Some(body),
                 resolve_props(style, &FontSpec::default(), Color::BLACK),
             );
-            let children = build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles);
+            let mut children = Vec::new();
+            if let Some(head) = doc.head() {
+                for &node in doc.children(head) {
+                    if doc.is_legacy_xhtml_isindex(node)
+                        && styles.get(&node).and_then(|style| style.get("display")) != Some("none") {
+                        children.extend(legacy_isindex_boxes(doc, node, &b.props));
+                    }
+                }
+            }
+            children.extend(build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles));
             b.children = fixup_children(children, display_of(style), &b.props);
             root.children = vec![b];
         }
@@ -2446,6 +2455,18 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
     b.focused = !disabled && doc.has_attribute(node, "focused");
 }
 
+/// XHTML isindex has a generated prompt and text field, but remains one XML
+/// element in the DOM. The field points back to that element for hit testing.
+fn legacy_isindex_boxes(doc: &Document, node: NodeId, parent: &ResolvedProps) -> Vec<BoxNode> {
+    let mut label = BoxNode::new(BoxKind::TextRun, None, parent.clone());
+    label.text = doc.get_attribute(node, "prompt")
+        .unwrap_or("This is a searchable index. Enter search keywords: ").to_owned();
+    let mut field = BoxNode::new(BoxKind::Replaced, Some(node), parent.clone());
+    field.props.display = Display::Inline;
+    apply_control_appearance(doc, node, "input", &mut field);
+    vec![label, field]
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
@@ -2523,6 +2544,12 @@ fn build_children_with(
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let mut props = resolve_props_inherited(&style, parent);
+                if doc.is_legacy_xhtml_isindex(child) {
+                    if props.display != Display::None {
+                        out.extend(legacy_isindex_boxes(doc, child, &props));
+                    }
+                    continue;
+                }
                 let css_override = props.display == Display::Inline && style.get("unicode-bidi").is_some_and(|value| value.eq_ignore_ascii_case("bidi-override"));
                 let html_override = doc.is_html_element(child, "bdo")
                     && doc.get_attribute(child, "dir").is_some_and(|dir| dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl"))

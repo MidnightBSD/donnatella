@@ -100,3 +100,19 @@ fn comments_and_pis() {
     assert!(matches!(inner[0], NodeKind::ProcessingInstruction { target, .. } if target == "php"));
     assert!(matches!(inner[1], NodeKind::Comment { .. }));
 }
+
+#[test]
+fn transitional_isindex_remains_an_xml_element() {
+    let source = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><isindex prompt="Find:" /></head><body /></html>"#;
+    let doc = parse(source).unwrap();
+    let node = doc.get_elements_by_tag_name("isindex")[0];
+    assert!(doc.is_legacy_xhtml_isindex(node));
+    assert_eq!(doc.element_namespace(node), Some(&Namespace::Html));
+    assert_eq!(doc.parent(node), doc.head());
+    assert!(doc.get_elements_by_tag_name("form").is_empty());
+    assert!(doc.get_elements_by_tag_name("input").is_empty());
+    let strict = parse(&source.replace("XHTML 1.0 Transitional", "XHTML 1.0 Strict")).unwrap();
+    assert!(!strict.is_legacy_xhtml_isindex(strict.get_elements_by_tag_name("isindex")[0]));
+    let other = parse(&source.replace("http://www.w3.org/1999/xhtml", "urn:other")).unwrap();
+    assert!(!other.is_legacy_xhtml_isindex(other.get_elements_by_tag_name("isindex")[0]));
+}

@@ -66,11 +66,12 @@ fn ancestor(doc: &Document, node: NodeId, name: &str) -> Option<NodeId> {
 }
 
 pub(crate) fn form_owner(doc: &Document, control: NodeId) -> Option<NodeId> {
-    doc.form_owner(control)
+    if doc.is_legacy_xhtml_isindex(control) { Some(control) } else { doc.form_owner(control) }
 }
 
 pub(crate) fn form_controls(doc: &Document, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    doc.form_controls(form)
+    std::iter::once(form).filter(move |&node| doc.is_legacy_xhtml_isindex(node))
+        .chain(doc.form_controls(form).filter(move |_| !doc.is_legacy_xhtml_isindex(form)))
 }
 
 pub(crate) fn is_disabled(doc: &Document, control: NodeId) -> bool {
@@ -363,6 +364,11 @@ fn collect_entries<'a>(
     submitter: Option<Submitter>,
     files: impl Fn(NodeId) -> Option<&'a [UploadedFile]>,
 ) -> Vec<Entry<'a>> {
+    if doc.is_legacy_xhtml_isindex(form) {
+        let mut entry = Entry::text("isindex", doc.get_attribute(form, "value").unwrap_or_default());
+        entry.legacy_isindex = true;
+        return vec![entry];
+    }
     let controls: Vec<_> = form_controls(doc, form).collect();
     // Attribute-backed control state has no separate checkedness store. The
     // final checked radio in a named group supplies its initial value.
@@ -704,7 +710,7 @@ pub(crate) fn build_submission_with_files<'a>(
     submitter: Option<Submitter>,
     files: impl Fn(NodeId) -> Option<&'a [UploadedFile]>,
 ) -> Option<Submission> {
-    if html_name(doc, form) != Some("form") {
+    if html_name(doc, form) != Some("form") && !doc.is_legacy_xhtml_isindex(form) {
         return None;
     }
     if submitter.is_some_and(|submitter| {
@@ -786,6 +792,18 @@ mod tests {
             node: doc.get_element_by_id(id).unwrap(),
             image_coordinates: (0, 0),
         }
+    }
+
+    #[test]
+    fn xhtml_transitional_isindex_uses_existing_form_submission() {
+        let mut doc = donnatella_xml::parse(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "x"><html xmlns="http://www.w3.org/1999/xhtml"><head><isindex prompt="Find:" /></head><body /></html>"#).unwrap();
+        doc.url = Some("https://example.test/search".into());
+        let node = doc.get_elements_by_tag_name("isindex")[0];
+        doc.set_attribute(node, "value", "cats & dogs");
+        assert_eq!(form_owner(&doc, node), Some(node));
+        assert_eq!(build_submission(&doc, node, None), Some(Submission::Get {
+            url: "https://example.test/search?cats+%26+dogs".into(),
+        }));
     }
 
     #[test]
