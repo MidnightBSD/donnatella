@@ -770,8 +770,10 @@ pub struct BoxNode {
     pub width: f64,
     pub height: f64,
     pub props: ResolvedProps,
-    /// text content for TextRun boxes
+    /// Text content for TextRun boxes.
     pub text: String,
+    /// This text-run placeholder represents an HTML line break.
+    pub(crate) forced_break: bool,
     /// An outside marker sits beside the item and takes no space in its flow.
     pub outside_marker: Option<Box<BoxNode>>,
     /// intrinsic (natural) size of replaced content, e.g. an <img>'s pixels
@@ -815,6 +817,7 @@ impl BoxNode {
             height: 0.0,
             props,
             text: String::new(),
+            forced_break: false,
             outside_marker: None,
             natural_size: None,
             attr_size: None,
@@ -1647,6 +1650,7 @@ fn pseudo_box(
                 text_decoration: b.props.text_decoration,
                 letter_spacing: b.props.letter_spacing,
                 word_spacing: b.props.word_spacing,
+                white_space_pre: b.props.white_space_pre,
                 ..Default::default()
             },
         );
@@ -1791,7 +1795,7 @@ fn build_children_with(
     for &child in doc.children(node) {
         match doc.kind(child) {
             NodeKind::Text { data } => {
-                if data.chars().any(|c| !c.is_whitespace()) {
+                if !data.is_empty() {
                     let mut b = BoxNode::new(
                         BoxKind::TextRun,
                         Some(child),
@@ -1802,6 +1806,7 @@ fn build_children_with(
                             text_decoration: parent.text_decoration,
                             letter_spacing: parent.letter_spacing,
                             word_spacing: parent.word_spacing,
+                            white_space_pre: parent.white_space_pre,
                             visibility: parent.visibility,
                             ..Default::default()
                         },
@@ -1829,9 +1834,8 @@ fn build_children_with(
                     continue;
                 }
                 if name == "br" {
-                    // line break marker
                     let mut b = BoxNode::new(BoxKind::TextRun, Some(child), props);
-                    b.text = "\n".to_string();
+                    b.forced_break = true;
                     out.push(b);
                     continue;
                 }
@@ -2018,10 +2022,19 @@ fn build_children_with(
                 }
                 if has_children {
                     b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles);
-                    if inside_marker.is_none() {
-                        b.children = fixup_children(b.children, display_of(&style), &b.props);
-                    }
                 }
+                // Group generated and ordinary inline children together in
+                // their document order, including the initial inside marker.
+                if let Some(before) = generated_box(child, PseudoElement::Before, &b.props, pseudo, counters) {
+                    b.children.insert(0, before);
+                }
+                if let Some(after) = generated_box(child, PseudoElement::After, &b.props, pseudo, counters) {
+                    b.children.push(after);
+                }
+                if let Some(marker) = inside_marker {
+                    b.children.insert(0, marker);
+                }
+                b.children = fixup_children(b.children, b.props.display, &b.props);
                 // block-in-inline: CSS 2.1 §9.2.1.1 splits the inline box around
                 // block children; we approximate by making the element
                 // block-level so its block children are actually laid out
@@ -2177,17 +2190,6 @@ fn build_children_with(
                         }
                     };
                 }
-                // Generated content brackets the originating element's children.
-                if let Some(before) = generated_box(child, PseudoElement::Before, &b.props, pseudo, counters) {
-                    b.children.insert(0, before);
-                }
-                if let Some(after) = generated_box(child, PseudoElement::After, &b.props, pseudo, counters) {
-                    b.children.push(after);
-                }
-                if let Some(marker) = inside_marker {
-                    b.children.insert(0, marker);
-                    b.children = fixup_children(b.children, b.props.display, &b.props);
-                }
                 out.push(b);
             }
             _ => {}
@@ -2210,15 +2212,16 @@ fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, parent: &Resolve
                     || b.props.display == Display::TableRowGroup
                     || b.props.display == Display::TableCaption
                 {
-                    if !run.is_empty() {
-                        out.push(make_anonymous_row(std::mem::take(&mut run), parent));
+                    let run = std::mem::take(&mut run);
+                    if !only_collapsible_whitespace(&run) {
+                        out.push(make_anonymous_row(run, parent));
                     }
                     out.push(b);
                 } else {
                     run.push(b);
                 }
             }
-            if !run.is_empty() {
+            if !only_collapsible_whitespace(&run) {
                 out.push(make_anonymous_row(run, parent));
             }
             out
@@ -2296,15 +2299,16 @@ fn wrap_runs_into_cells(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxN
     let mut run: Vec<BoxNode> = Vec::new();
     for b in boxes {
         if b.kind == BoxKind::TableCell {
-            if !run.is_empty() {
-                out.push(make_anonymous_cell(std::mem::take(&mut run), parent));
+            let run = std::mem::take(&mut run);
+            if !only_collapsible_whitespace(&run) {
+                out.push(make_anonymous_cell(run, parent));
             }
             out.push(b);
         } else {
             run.push(b);
         }
     }
-    if !run.is_empty() {
+    if !only_collapsible_whitespace(&run) {
         out.push(make_anonymous_cell(run, parent));
     }
     out
@@ -2348,24 +2352,38 @@ fn make_anonymous_cell(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNod
     b
 }
 
+pub(crate) fn is_collapsible_space(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\n' | '\r' | '\x0C')
+}
+
+fn only_collapsible_whitespace(run: &[BoxNode]) -> bool {
+    run.iter().all(|b| {
+        b.kind == BoxKind::TextRun && !b.forced_break && !b.props.white_space_pre
+            && b.text.chars().all(is_collapsible_space)
+    })
+}
+
 fn group_inline_runs(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode> {
-    let align = parent.text_align;
     let mut out: Vec<BoxNode> = Vec::new();
     let mut run: Vec<BoxNode> = Vec::new();
+    let flush = |run: Vec<BoxNode>, out: &mut Vec<BoxNode>| {
+        // An inline wrapper containing only whitespace can still separate
+        // neighboring content after flattening into the surrounding line.
+        if !run.is_empty()
+            && (parent.display == Display::Inline || !only_collapsible_whitespace(&run))
+        {
+            out.push(make_anonymous_block(run, parent));
+        }
+    };
     for b in boxes {
-        // floated boxes are taken out of the inline flow entirely
         if is_inline_level(&b.kind) && b.props.float == FloatSide::None {
             run.push(b);
         } else {
-            if !run.is_empty() {
-                out.push(make_anonymous_block(std::mem::take(&mut run), parent));
-            }
+            flush(std::mem::take(&mut run), &mut out);
             out.push(b);
         }
     }
-    if !run.is_empty() {
-        out.push(make_anonymous_block(run, parent));
-    }
+    flush(run, &mut out);
     out
 }
 

@@ -388,6 +388,17 @@ The other former matches are `list-item-definition.html`,
 quote content, and remaining layout and script gaps are tracked in the
 [CSS Lists plan](CSS-LISTS-PLAN.md).
 
+### CSS Lists follow-up
+
+The pinned static suite increased from 103/160 to **124/160 (77.5%)**.
+All 21 changed outcomes became matches, with zero render or resource errors.
+The run includes corrected child-selector indexing and leading HTML BOM
+handling. Counter and marker references now retain spaces across inline
+runs, and inline-block preferred widths account for collapsed separators.
+All three independent controls pass. Both sides of the gradient fixture
+paint the expected blue marker, and the marker quotes fixture matches
+exactly. Scripted coverage and 36 static differences remain open.
+
 ## Update: phase 8 — CSS flexbox + google.com rendering fixes
 
 - **Flexbox** (`display: flex`/`inline-flex`): `layout_flex_f` in

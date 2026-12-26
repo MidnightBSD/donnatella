@@ -15,7 +15,7 @@ and block layout code with the grid work.
 ## Implementation status
 
 - The fixed-viewport runner and nested-list parser correction are published.
-- The integrated grid build matches 103/160 static tests, up from 69/160.
+- The current build matches 124/160 static tests, up from 69/160.
   The [implementation results](COMPLIANCE.md#css-lists-implementation-milestone)
   record individual test changes and remaining gaps.
 - List shorthands, string values, relative image URLs, marker boxes, basic
@@ -25,8 +25,8 @@ and block layout code with the grid work.
 - HTML ordinals and CSS counter operations, including generated content, are
   wired into box construction. Integer counter declarations are validated before
   cascade selection with the same grammar the evaluator uses. Counter values
-  using CSS math expressions, full generated list-item markers, and preserved
-  inline whitespace still need work.
+  using CSS math expressions and full generated list-item markers still need
+  work. Collapsible spaces survive across generated and ordinary inline boxes.
 - Predefined counter formats and the first custom counter-style systems are
   implemented. Remaining systems, descriptors, and image symbols are pending.
 - Scripted WPT, CSSOM assertions, crash tests, and manual visual checks remain

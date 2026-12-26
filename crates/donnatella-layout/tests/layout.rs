@@ -1551,3 +1551,73 @@ fn html_ordinals_reach_marker_boxes_before_paint_sorting() {
         .collect();
     assert_eq!(markers, ["7.", "6.", "5."]);
 }
+
+#[test]
+fn inline_whitespace_collapses_across_generated_and_dom_runs() {
+    let tree = layout(
+        "<p> <span>A</span><em> \n </em><span class=count></span> \t <span>B</span> </p>",
+        r#"p { counter-reset: item 1 } .count::before { content: counter(item) " " }"#,
+        400.0,
+    );
+    let line = find(&tree.root, &|b| b.kind == BoxKind::Line).unwrap();
+    let text: String = line.children.iter().map(|child| child.text.as_str()).collect();
+    assert_eq!(text, "A 1 B");
+}
+
+#[test]
+fn collapsible_space_does_not_create_lines_or_survive_line_edges() {
+    let tree = layout(
+        "<body>\n<div><span>A</span> <span>B</span><br> \n <span>C</span></div>\n <div>D</div> \n</body>",
+        "div { width: 20px }",
+        400.0,
+    );
+    assert_eq!(body(&tree).children.len(), 2);
+    let mut lines = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Line, &mut lines);
+    let text: Vec<String> = lines.iter().map(|line| {
+        line.children.iter().map(|child| child.text.as_str()).collect()
+    }).collect();
+    assert_eq!(text, ["A", "B", "C", "D"]);
+}
+
+#[test]
+fn preformatted_text_preserves_spaces_and_blank_lines() {
+    let tree = layout("<pre>A  B\n\n  C</pre><p>A&nbsp;B</p>", "", 400.0);
+    let mut lines = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Line, &mut lines);
+    let text: Vec<String> = lines.iter().map(|line| {
+        line.children.iter().map(|child| child.text.as_str()).collect()
+    }).collect();
+    assert_eq!(text, ["A  B", "", "  C", "A\u{00A0}B"]);
+    assert!(lines[1].height > 0.0);
+}
+
+#[test]
+fn generated_inline_content_shares_the_originating_blocks_line() {
+    let tree = layout(
+        "<ol><li>item</li></ol>",
+        r#"li::before { content: "before " } li::after { content: " after" }"#,
+        400.0,
+    );
+    let mut lines = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Line, &mut lines);
+    assert_eq!(lines.len(), 1);
+    let text: String = lines[0].children.iter().map(|child| child.text.as_str()).collect();
+    assert_eq!(text, "before item after");
+}
+
+#[test]
+fn inline_block_preferred_width_counts_collapsed_spaces_between_runs() {
+    let tree = layout(
+        r#"<p><span style="display:inline-block"> <b>A</b> <b> B </b> </span></p>"#,
+        "",
+        400.0,
+    );
+    let inline_block = find(&tree.root, &|b| b.kind == BoxKind::InlineBlock).unwrap();
+    assert_eq!(inline_block.width, 24.0);
+    let mut lines = Vec::new();
+    find_all(inline_block, &|b| b.kind == BoxKind::Line, &mut lines);
+    assert_eq!(lines.len(), 1);
+    let text: String = lines[0].children.iter().map(|child| child.text.as_str()).collect();
+    assert_eq!(text, "A B");
+}
