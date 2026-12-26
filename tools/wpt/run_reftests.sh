@@ -84,7 +84,13 @@ for d in "$@"; do
         convert "$a" -background white -alpha remove -gravity northwest -extent "${w}x${h}" -define png:color-type=2 "$WORK/an.png" 2>/dev/null
         convert "$b" -background white -alpha remove -gravity northwest -extent "${w}x${h}" -define png:color-type=2 "$WORK/bn.png" 2>/dev/null
         ae=$(compare -metric AE -fuzz 5% "$WORK/an.png" "$WORK/bn.png" null: 2>&1)
-        case "$ae" in (*[!0-9.]*|"") ae=999999999;; esac
+        # ImageMagick 7 appends a normalized value ("4 (4e-06)") and may write
+        # large counts in exponent form; keep the count as a plain integer
+        ae=${ae%% *}
+        case "$ae" in
+            (*[!0-9.e+]*|"") ae=999999999;;
+            (*) ae=$(printf '%.0f' "$ae");;
+        esac
         # pass threshold: 0.2% of pixels, minimum 50
         thresh=$(( w * h / 500 ))
         [ "$thresh" -lt 50 ] && thresh=50
