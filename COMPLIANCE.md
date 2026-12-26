@@ -1327,14 +1327,21 @@ Edits survive relayout of the same response and are discarded on child
 navigation. Native GET and POST can target the child, a named sibling, or
 the enclosing page. POST receipts are cached as child responses. A sandboxed
 iframe needs `allow-forms` to submit, and its native form submissions are
-limited to its own browsing context. Child select and file popovers,
-datalist suggestions, scripts, scrollbars, draggable borders, and frame
-history remain open.
+limited to its own browsing context. Child file inputs open the native
+file chooser by click or keyboard and use the existing `accept` filters
+and `multiple` setting. The selected files stay with the current child
+response through resize and enter multipart submissions as file parts.
+A replaced child cannot receive a previous chooser's result. Child select
+popovers, datalist suggestions, scripts, scrollbars, draggable borders,
+and frame history remain open.
 
 An isolated GTK/Xvfb form fixture verified child editing and checkbox state
 through resize and GET submission, sandbox blocking and `allow-forms`, a
 named sibling POST, and exactly one POST for each unnamed iframe and HTML4
-frame receipt across resize.
+frame receipt across resize. A file chooser fixture verified keyboard and pointer
+activation, exact binary multipart contents, cancellation and resize
+retention, and discarded the result of a chooser opened by a replaced
+iframe.
 
 An isolated GTK/Xvfb fixture verified viewport clipping and links after
 scrolling in both iframe and frameset documents. It also verified wheel

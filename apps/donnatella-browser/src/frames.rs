@@ -273,6 +273,7 @@ pub(crate) struct FrameContent {
     pub targets: Vec<ChildFocusTarget>,
     pub forms: FormState,
     pub source: Arc<str>,
+    pub document_token: Arc<()>,
 }
 
 /// Visible fragments of a sequentially focusable child element.
@@ -287,7 +288,7 @@ pub(crate) fn form_control(doc: &Document, node: NodeId) -> bool {
         && !is_disabled(doc, node)
         && (text_like(doc, node) || is_submit_button(doc, node)
             || doc.is_html_element(node, "button")
-            || doc.is_html_element(node, "input") && matches!(kind.as_str(), "checkbox" | "radio" | "reset"))
+            || doc.is_html_element(node, "input") && matches!(kind.as_str(), "checkbox" | "radio" | "reset" | "file"))
 }
 
 fn control_boxes(doc: &Document, root: &donnatella_layout::BoxNode, bounds: &mut HashMap<NodeId, Vec<crate::link_focus::Rect>>) {
@@ -582,14 +583,23 @@ impl FrameState {
         self.content.iter_mut().find(|frame| frame.slot.node == node)
     }
 
+    /// A native chooser may outlive the child that opened it. A resize can
+    /// replace the raster, while navigation must replace the document token.
+    pub(crate) fn child_document_is_current(&self, node: NodeId, token: &Arc<()>) -> bool {
+        self.presented == self.generation && !self.reset_on_render.contains(&node)
+            && self.child(node).is_some_and(|frame| Arc::ptr_eq(&frame.document_token, token))
+    }
+
     pub(crate) fn form_states(&self) -> FormSnapshots {
         self.content.iter().filter_map(|frame| {
-            if self.reset_on_render.contains(&frame.slot.node) || frame.forms.is_empty() {
+            if self.reset_on_render.contains(&frame.slot.node) {
                 return None;
             }
             Some((frame.slot.node, FormSnapshot {
                 url: frame.document.url.clone(),
+                base_url: frame.base_url.clone(),
                 source: frame.source.clone(),
+                document_token: frame.document_token.clone(),
                 forms: frame.forms.clone(),
             }))
         }).collect()
@@ -636,7 +646,9 @@ pub(crate) type FormSnapshots = HashMap<NodeId, FormSnapshot>;
 
 pub(crate) struct FormSnapshot {
     url: Option<String>,
+    base_url: String,
     source: Arc<str>,
+    document_token: Arc<()>,
     forms: FormState,
 }
 
@@ -697,10 +709,13 @@ impl FrameContent {
 
     pub(crate) fn restore_forms(&mut self, snapshots: &FormSnapshots, metrics: &donnatella_render::PangoMetrics) {
         let Some(snapshot) = snapshots.get(&self.slot.node) else { return };
-        if self.document.url == snapshot.url && self.source == snapshot.source {
+        if self.document.url == snapshot.url && self.base_url == snapshot.base_url && self.source == snapshot.source {
+            self.document_token = snapshot.document_token.clone();
             self.forms = snapshot.forms.clone();
-            if let Some(paint) = self.paint_controls(metrics) {
-                self.install_form_paint(paint);
+            if !self.forms.is_empty() {
+                if let Some(paint) = self.paint_controls(metrics) {
+                    self.install_form_paint(paint);
+                }
             }
         }
     }
@@ -731,6 +746,44 @@ impl FrameContent {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+    #[test]
+    fn child_chooser_identity_survives_resize_and_expires_on_navigation() {
+        let url = "https://example.test/upload";
+        let frame = |html: &str, width: u32| {
+            let slot = FrameSlot { node: 1, name: None, src: None, bounds: [0.0, 0.0, f64::from(width), 100.0] };
+            crate::embedded::render_embedded_document(html, url, "text/html", width, 100, &|_| None)
+                .unwrap().into_frame(slot)
+        };
+        let html = "<form><input type=file name=upload></form>";
+        let original = frame(html, 200);
+        let token = original.document_token.clone();
+        let mut state = FrameState { content: vec![original], ..Default::default() };
+        assert!(state.child_document_is_current(1, &token));
+        assert!(state.advance_element_focus(1, false).is_some());
+        assert!(state.focused_control(1).is_some());
+
+        let snapshots = state.form_states();
+        let metrics = donnatella_render::PangoMetrics::new();
+        let mut resized = frame(html, 320);
+        resized.restore_forms(&snapshots, &metrics);
+        state.content = vec![resized];
+        assert!(state.child_document_is_current(1, &token));
+
+        state.navigate_get(1, url.into());
+        assert!(!state.child_document_is_current(1, &token));
+        let mut navigated = frame(html, 320);
+        navigated.restore_forms(&state.form_states(), &metrics);
+        state.content = vec![navigated];
+        state.reset_on_render.clear();
+        assert!(!state.child_document_is_current(1, &token));
+
+        let token = state.content[0].document_token.clone();
+        let mut replaced = frame("<input type=file name=other>", 320);
+        replaced.restore_forms(&state.form_states(), &metrics);
+        state.content = vec![replaced];
+        assert!(!state.child_document_is_current(1, &token));
+    }
+
     #[test]
     fn child_control_values_survive_layout_for_the_same_response() {
         let html = "<form action='/submit'><input name='query'><button>Go</button></form>";

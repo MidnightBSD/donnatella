@@ -30,6 +30,7 @@ impl EmbeddedDocument {
             slot,
             targets,
             source: self.source,
+            document_token: Arc::new(()),
             forms: Default::default(),
             base_url: self.base_url,
             document: self.document,

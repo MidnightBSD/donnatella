@@ -2906,6 +2906,62 @@ fn repaint_child_controls(page: &Rc<RefCell<PageState>>, widget: &WebView, focus
     }
 }
 
+fn choose_child_files(
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    source: frames::Focus,
+    path: NodePath,
+    multiple: bool,
+    accept: Option<&str>,
+    status: &Label,
+) {
+    let (navigation, token) = {
+        let page = page.borrow();
+        let state = page.child_frames(source).lock().unwrap();
+        let Some(frame) = state.child(source.node()) else { return };
+        (page.navigation_seq, frame.document_token.clone())
+    };
+    let Some(host) = with_document(page, |doc| frames::InlineTarget::from_document(doc, source.node())).flatten() else {
+        return;
+    };
+    let page = Rc::downgrade(page);
+    let view = widget.downgrade();
+    let status = status.clone();
+    form_widgets::choose_files(widget, multiple, accept, move |result| {
+        let (Some(page), Some(view)) = (page.upgrade(), view.upgrade()) else { return };
+        if page.borrow().navigation_seq != navigation
+            || !with_document(&page, |doc| {
+                host.resolve(doc) == Some(source.node()) && disclosure_visible(doc, source.node())
+            }).unwrap_or(false)
+        {
+            return;
+        }
+        {
+            let state = page.borrow();
+            let mut frames = state.child_frames(source).lock().unwrap();
+            if !frames.child_document_is_current(source.node(), &token) {
+                return;
+            }
+            let Some(frame) = frames.child_mut(source.node()) else { return };
+            let Some(node) = path_to_node(&frame.document, &path) else { return };
+            if !frame.document.is_html_element(node, "input")
+                || !input_type(&frame.document, node).eq_ignore_ascii_case("file")
+                || is_disabled(&frame.document, node)
+            {
+                return;
+            }
+            match result {
+                Ok(files) => { frame.forms.files.insert(path, files.into()); }
+                Err(message) => {
+                    status.set_label(&message);
+                    return;
+                }
+            }
+        }
+        repaint_child_controls(&page, &view, source);
+    });
+}
+
 /// Returns whether this action already requested an enclosing render or navigation.
 fn perform_child_control_action(
     action: ControlAction,
@@ -2918,6 +2974,9 @@ fn perform_child_control_action(
     match action {
         ControlAction::Blocked(reason) => status.set_label(reason),
         ControlAction::Refresh => repaint_child_controls(page, widget, source),
+        ControlAction::Upload { path, multiple, accept } => {
+            choose_child_files(page, widget, source, path, multiple, accept.as_deref(), status);
+        }
         ControlAction::Navigate { request, target } => {
             let sandbox = match source {
                 frames::Focus::Frameset(_) => None,
