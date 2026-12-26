@@ -780,12 +780,19 @@ Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically
 at 440 × 600. They exercised adjacent paragraphs, `br` line breaks, the
 default horizontal rule, and the six default heading sizes. Both HTML parser
 modes close an open paragraph before `hr`. XHTML keeps XML tree construction.
-The check covered default presentation and line structure. Legacy `hr`
-presentational attributes were outside this check. The UA sheet also provides
+The check covered default presentation and line structure. The UA sheet also provides
 default presentation for HTML text-level elements: bold and italic semantics,
 monospace code terms, small/big text, underline and deletion/strikethrough,
 and the legacy `address`, `center`, `listing`, `xmp`, `menu`, and `dir` blocks.
 Layout tests check those defaults with HTML 4, HTML5, and XHTML parsing.
+
+Horizontal rules honor the legacy `align`, `width`, `size`, `color`, and
+`noshade` attributes in HTML and XHTML. Their hints have lower priority than
+author CSS. Scripts can read and write the attributes through
+`HTMLHRElement`, including the boolean `noShade` property. Five pinned WPT
+reftests for these attributes matched exactly at 800 CSS px, with scripts
+enabled for the alignment fixture.
+[HTML horizontal-rule rendering](https://html.spec.whatwg.org/multipage/rendering.html#the-hr-element-2).
 
 In top-level documents, the GTK browser shows advisory `title` text when the
 pointer rests over rendered content, including `abbr` and `acronym`.

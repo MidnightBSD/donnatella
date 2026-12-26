@@ -16,6 +16,7 @@ pub(super) enum Interface {
     Data,
     Mod,
     Quote,
+    Hr,
 }
 
 impl Interface {
@@ -32,6 +33,7 @@ impl Interface {
             "data" => Some(Self::Data),
             "ins" | "del" => Some(Self::Mod),
             "blockquote" | "q" => Some(Self::Quote),
+            "hr" => Some(Self::Hr),
             _ => None,
         }
     }
@@ -43,7 +45,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 8]);
+struct Prototypes([JsObject; 9]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -120,6 +122,11 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
         (Interface::Data, "HTMLDataElement", &[value][..]),
         (Interface::Mod, "HTMLModElement", &[cite, date_time][..]),
         (Interface::Quote, "HTMLQuoteElement", &[cite][..]),
+        (
+            Interface::Hr,
+            "HTMLHRElement",
+            &[align, width, ("color", "color", DomString), ("size", "size", DomString), ("noShade", "noshade", Boolean)][..],
+        ),
     ] {
         let prototype = &prototypes[interface as usize];
         let name = js_string!(name);

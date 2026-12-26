@@ -50,6 +50,31 @@ fn content_block<'a>(tree: &'a donnatella_layout::BoxTree) -> &'a BoxNode {
 }
 
 #[test]
+fn horizontal_rule_hints_apply_across_modes_and_yield_to_author_css() {
+    let rule = r##"<hr id="rule" align="right" size="6" width="50%ignored" color="#0a0" />"##;
+    let html = format!("<!doctype html>{rule}");
+    let xhtml = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{rule}</body></html>"#);
+    for doc in [
+        donnatella_html::parse(&html),
+        donnatella_html::parse_with_mode(&html, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ] {
+        let id = doc.get_element_by_id("rule").unwrap();
+        let tree = build_and_layout(&doc, "body { margin: 0 }", 200.0, &MockMetrics);
+        let rule = find(&tree.root, &|node| node.element == Some(id)).unwrap();
+        assert_eq!((rule.x, rule.width, rule.height), (94.0, 106.0, 6.0));
+        let color = rule.props.border_color[0];
+        assert_eq!((color.r, color.g, color.b), (0, 170, 0));
+
+        let author = ":where(hr) { width: 40px; margin-left: 0; border: 2px solid blue }";
+        let tree = build_and_layout(&doc, author, 200.0, &MockMetrics);
+        let rule = find(&tree.root, &|node| node.element == Some(id)).unwrap();
+        assert_eq!((rule.x, rule.width, rule.height), (8.0, 44.0, 4.0));
+        assert_eq!(rule.props.border_color[0].b, 255);
+    }
+}
+
+#[test]
 fn simple_block_layout() {
     // body margin 8px (UA); p margin 1em = 16px
     let tree = layout("<body><p>hello</p></body>", "", 400.0);
