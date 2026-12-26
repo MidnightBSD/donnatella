@@ -123,6 +123,9 @@ pub fn parse(input: &str) -> Document {
 
 /// Parse `input` as HTML5 or HTML4 (see [`ParserMode`]).
 pub fn parse_with_mode(input: &str, parser_mode: ParserMode) -> Document {
+    // A decoded document can still carry its UTF-8 signature. It is not a
+    // character of the HTML input stream.
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut b = TreeBuilder {
         doc: Document::new(),
         tok: Tokenizer::new(input),

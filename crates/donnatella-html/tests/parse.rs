@@ -21,6 +21,23 @@ fn simple_document_structure() {
 }
 
 #[test]
+fn document_bom_is_removed_without_removing_an_interior_character() {
+    let doc = parse("\u{FEFF}<!doctype html><title>Hi</title><p>A\u{FEFF}B</p>");
+    assert_eq!(doc.quirks_mode, QuirksMode::NoQuirks);
+    let title = doc.get_elements_by_tag_name("title")[0];
+    assert_eq!(doc.parent(title), doc.head());
+    assert_eq!(body_text(&doc), "A\u{FEFF}B");
+}
+
+#[test]
+fn fragment_preserves_a_leading_bom_character() {
+    let mut doc = parse("<main></main>");
+    let main = doc.get_elements_by_tag_name("main")[0];
+    donnatella_html::parse_fragment_into(&mut doc, main, "main", "\u{FEFF}content");
+    assert_eq!(doc.text_content(main), "\u{FEFF}content");
+}
+
+#[test]
 fn implied_html_head_body() {
     let doc = parse("<p>just a paragraph");
     assert!(doc.document_element().is_some());
