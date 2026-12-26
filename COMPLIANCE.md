@@ -636,7 +636,11 @@ at 440 × 600. They exercised adjacent paragraphs, `br` line breaks, the
 default horizontal rule, and the six default heading sizes. Both HTML parser
 modes close an open paragraph before `hr`. XHTML keeps XML tree construction.
 The check covered default presentation and line structure. Legacy `hr`
-presentational attributes were outside this check.
+presentational attributes were outside this check. The UA sheet also provides
+default presentation for HTML text-level elements: bold and italic semantics,
+monospace code terms, small/big text, underline and deletion/strikethrough,
+and the legacy `address`, `center`, `listing`, `xmp`, `menu`, and `dir` blocks.
+Layout tests check those defaults with HTML 4, HTML5, and XHTML parsing.
 
 ## Legacy HTML blink element
 

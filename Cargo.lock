@@ -506,6 +506,7 @@ dependencies = [
  "donnatella-css",
  "donnatella-dom",
  "donnatella-html",
+ "donnatella-xml",
 ]
 
 [[package]]

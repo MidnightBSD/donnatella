@@ -157,6 +157,89 @@ fn headings_use_ua_font_sizes() {
 }
 
 #[test]
+fn html4_inline_text_elements_have_ua_presentation() {
+    let html = "<html><body><p><b>bold</b><strong>strong</strong><i>italic</i><em>emphasis</em><cite>cite</cite><dfn>definition</dfn><var>variable</var><code>code</code><kbd>key</kbd><samp>sample</samp><tt>typewriter</tt><small>tiny</small><big>large</big><del>removed</del><s>strike</s><strike>struck</strike><ins>added</ins><u>underlined</u></p></body></html>";
+    let docs = [
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html5),
+        donnatella_xml::parse(html).expect("well-formed XHTML"),
+    ];
+    for doc in docs {
+        let tree = build_and_layout(&doc, "", 900.0, &MockMetrics);
+        let text = |value: &str| {
+            find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value)
+                .unwrap_or_else(|| panic!("text run {value:?} not found"))
+        };
+        assert_eq!(text("bold").props.font.weight, 700);
+        assert_eq!(text("strong").props.font.weight, 700);
+        for value in ["italic", "emphasis", "cite", "definition", "variable"] {
+            assert!(text(value).props.font.italic, "{value} should be italic");
+        }
+        for value in ["code", "key", "sample", "typewriter"] {
+            assert_eq!(text(value).props.font.family, "monospace", "{value} should be monospace");
+        }
+        assert!(text("tiny").props.font.size_px < 16.0);
+        assert!(text("large").props.font.size_px > 16.0);
+        for value in ["removed", "strike", "struck"] {
+            assert!(text(value).props.text_decoration.line_through, "{value} should be struck through");
+        }
+        for value in ["added", "underlined"] {
+            assert!(text(value).props.text_decoration.underline, "{value} should be underlined");
+        }
+    }
+}
+
+#[test]
+fn html4_block_text_elements_have_ua_presentation_in_all_parser_modes() {
+    let html = "<html><body><center>centered</center><listing>first\n second</listing><xmp>literal text</xmp><menu><li>item</li></menu><dir><li>item</li></dir><address>contact</address></body></html>";
+    let docs = [
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html5),
+        donnatella_xml::parse(html).expect("well-formed XHTML"),
+    ];
+    for doc in docs {
+        let center_id = doc.get_elements_by_tag_name("center")[0];
+        let listing_id = doc.get_elements_by_tag_name("listing")[0];
+        let xmp_id = doc.get_elements_by_tag_name("xmp")[0];
+        let menu_id = doc.get_elements_by_tag_name("menu")[0];
+        let dir_id = doc.get_elements_by_tag_name("dir")[0];
+        let address_id = doc.get_elements_by_tag_name("address")[0];
+        let tree = build_and_layout(&doc, "", 500.0, &MockMetrics);
+        let centered = find(&tree.root, &|b| b.element == Some(center_id))
+            .expect("center element is centered");
+        assert_eq!(centered.kind, BoxKind::Block);
+        assert_eq!(centered.props.text_align, donnatella_layout::TextAlign::Center);
+        assert!(centered.height > 0.0);
+        let listing = find(&tree.root, &|b| b.element == Some(listing_id))
+            .expect("listing uses preformatted monospace text");
+        assert_eq!(listing.kind, BoxKind::Block);
+        assert_eq!(listing.props.font.family, "monospace");
+        assert!(listing.props.white_space_pre);
+        assert!(listing.height > 0.0);
+        let xmp = find(&tree.root, &|b| b.element == Some(xmp_id))
+            .expect("xmp element has a box");
+        assert_eq!(xmp.kind, BoxKind::Block);
+        assert_eq!(xmp.props.font.family, "monospace");
+        assert!(xmp.props.white_space_pre);
+        let menu = find(&tree.root, &|b| b.element == Some(menu_id))
+            .expect("menu element has a box");
+        assert_eq!(menu.kind, BoxKind::Block);
+        assert!(!menu.props.is_list_item, "menu is a container, not a list item");
+        assert!(menu.props.padding[3] != donnatella_css::Length::Px(0.0));
+        let dir = find(&tree.root, &|b| b.element == Some(dir_id))
+            .expect("dir element has a box");
+        assert_eq!(dir.kind, BoxKind::Block);
+        assert!(!dir.props.is_list_item, "dir is a container, not a list item");
+        assert!(dir.props.padding[3] != donnatella_css::Length::Px(0.0));
+        let address = find(&tree.root, &|b| b.element == Some(address_id))
+            .expect("address is italic");
+        assert_eq!(address.kind, BoxKind::Block);
+        assert!(address.props.font.italic);
+        assert!(address.height > 0.0);
+    }
+}
+
+#[test]
 fn replaced_box_gets_size() {
     let tree = layout("<body><p>a<img src=x width=\"50\" height=\"20\">b</p></body>", "img { width: 50px; height: 20px }", 400.0);
     let img = find(&tree.root, &|b| b.kind == BoxKind::Replaced);
@@ -349,8 +432,6 @@ fn root_background_propagates_from_html_element() {
     let bg = tree.root.props.background.expect("canvas background");
     assert_eq!(bg, donnatella_css::Color { r: 0, g: 0, b: 255, a: 1.0 });
 }
-
-#[test]
 
 #[test]
 fn margin_longhand_auto_centers() {

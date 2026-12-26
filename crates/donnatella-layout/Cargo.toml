@@ -11,3 +11,4 @@ donnatella-css = { path = "../donnatella-css" }
 
 [dev-dependencies]
 donnatella-html = { path = "../donnatella-html" }
+donnatella-xml = { path = "../donnatella-xml" }

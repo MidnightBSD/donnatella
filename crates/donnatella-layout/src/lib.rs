@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 /// Minimal user-agent stylesheet (CSS 2.1 Appendix A, trimmed).
 pub const UA_STYLESHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre,
-form, fieldset, section, article, header, footer, nav, aside, main, figure,
+listing, xmp, menu, dir, form, fieldset, section, article, header, footer, nav, aside, main, figure,
 figcaption, address, center, details, dialog { display: block }
 table { display: table }
 caption { display: table-caption; text-align: center }
@@ -49,12 +49,13 @@ colgroup { display: table-column-group }
 head, title, script, style, meta, link, base, template, noscript { display: none }
 li { display: list-item }
 ol { list-style-type: decimal }
-ul, menu { list-style-type: disc }
+ul, menu, dir { list-style-type: disc }
 ol[type="a"] { list-style-type: lower-alpha }
 ol[type="A"] { list-style-type: upper-alpha }
 ol[type="i"] { list-style-type: lower-roman }
 ol[type="I"] { list-style-type: upper-roman }
-a, span, b, i, em, strong, code, small, u, s { display: inline }
+a, span, b, i, em, strong, code, kbd, samp, tt, cite, dfn, var, small, big, u, s,
+strike, del, ins, q, abbr, acronym { display: inline }
 img, input, select, textarea, button, iframe, video, canvas, embed, object { display: inline-block }
 input[type=hidden] { display: none }
 [hidden] { display: none }
@@ -69,7 +70,17 @@ p { margin: 1em 0 }
 hr { display: block; margin: 0.5em auto; border: 1px inset gray; overflow: hidden }
 ul, ol { margin: 1em 0; padding-left: 40px }
 blockquote { margin: 1em 40px }
-pre { font-family: monospace; white-space: pre; margin: 1em 0 }
+pre, listing, xmp { font-family: monospace; white-space: pre; margin: 1em 0 }
+menu, dir { margin: 1em 0; padding-left: 40px }
+center { text-align: center }
+address { font-style: italic; margin: 1em 0 }
+b, strong { font-weight: bold }
+i, em, cite, dfn, var { font-style: italic }
+code, kbd, samp, tt { font-family: monospace }
+small { font-size: smaller }
+big { font-size: larger }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
 a { color: blue }
 "#;
 
