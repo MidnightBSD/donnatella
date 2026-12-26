@@ -1268,7 +1268,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         );
         let loaded_objects = object_resources.keys().copied().collect();
         images.extend(object_resources);
-        let iframe_documents = embedded::load_iframe_documents(
+        let mut iframe_documents = embedded::load_iframe_documents(
             &doc,
             &|u| {
                 fetch_url(u).map(|response| embedded::EmbeddedResponse {
@@ -1319,7 +1319,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         );
         let mut iframe_slots = Vec::new();
         let mut iframe_content = Vec::new();
-        for (node, child) in iframe_documents {
+        for node in doc.get_elements_by_tag_name("iframe") {
+            let Some(child) = iframe_documents.remove(&node) else { continue };
             let Some(bounds) = iframe_box_bounds(&tree.root, node) else { continue };
             let slot = frames::FrameSlot {
                 node,
