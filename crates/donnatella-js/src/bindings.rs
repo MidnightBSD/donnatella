@@ -3,6 +3,7 @@
 
 mod metadata;
 mod output;
+mod token_list;
 mod table;
 mod geometry;
 
@@ -57,6 +58,32 @@ fn arg_string(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult2<String
         Some(v) => Ok(v.to_string(ctx)?.to_std_string_escaped()),
         None => Ok(String::new()),
     }
+}
+
+fn define_accessor(
+    object: &JsObject,
+    name: &str,
+    get: JsValue,
+    set: Option<JsValue>,
+    ctx: &mut Context,
+) -> JsResult2<()> {
+    let mut descriptor = PropertyDescriptor::builder()
+        .get(get)
+        .enumerable(true)
+        .configurable(true);
+    if let Some(setter) = set {
+        descriptor = descriptor.set(setter);
+    }
+    object
+        .define_property_or_throw(js_string!(name), descriptor.build(), ctx)
+        .map(|_| ())
+}
+
+fn required_string(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
+    if args.is_empty() {
+        return Err(JsNativeError::typ().with_message("Missing argument").into());
+    }
+    arg_string(args, 0, ctx)
 }
 
 fn node_to_js(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsValue> {

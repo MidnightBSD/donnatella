@@ -1293,8 +1293,13 @@ Scripts can read and write reflected attributes through `HTMLFrameElement`,
 `HTMLFrameSetElement`, and `HTMLIFrameElement`. The bindings cover resolved
 source URLs, inline source markup, frame names, dimensions, scrolling,
 legacy border and margin attributes, and frameset rows and columns.
-Iframe policy attributes reflect their values. Child window and document
-objects, the sandbox token list, and iframe loading policies remain open.
+Iframe policy attributes reflect their values. `iframe.sandbox` returns a
+stable, live token list with indexed access and mutation. Assigning
+`iframe.sandbox` forwards to the list's `value` property. Keyword queries
+through `supports()` use ASCII case-insensitive matching. The eight DOM tests
+in pinned WPT `sandbox_011.htm` passed using the testharness with console
+reporting. Child window and document objects and iframe loading policies
+remain open.
 An isolated GTK test verified that scripted `src` and `srcdoc` assignments
 repainted both child documents. The fetched child received one GET.
 Changing the active source of an iframe or document object supersedes its

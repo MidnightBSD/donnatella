@@ -1,9 +1,9 @@
 use boa_engine::symbol::JsSymbol;
 
 use super::{
-    Attribute, Context, Document, ElementData, Finalize, FunctionObjectBuilder, JsData,
+    Attribute, Context, Document, ElCap, ElementData, Finalize, FunctionObjectBuilder, JsData,
     JsNativeError, JsObject, JsResult2, JsString, JsValue, Namespace, NativeFunction, NodeId,
-    PropertyDescriptor, Trace, js_string, reflect_url,
+    PropertyDescriptor, Trace, js_string, reflect_url, token_list,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -81,6 +81,7 @@ enum Reflection {
     Signed(i32),
     NullAsEmptyString,
     Enumerated(&'static [&'static str], &'static str),
+    TokenList(token_list::Metadata),
 }
 
 pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
@@ -170,6 +171,7 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
                 src, name, width, height, align, scrolling, frame_border, long_desc,
                 margin_height, margin_width, ("srcdoc", "srcdoc", DomString),
                 ("allow", "allow", DomString), ("allowFullscreen", "allowfullscreen", Boolean),
+                ("sandbox", "sandbox", TokenList(token_list::IFRAME_SANDBOX)),
                 ("loading", "loading", Enumerated(&["eager", "lazy"], "eager")),
                 ("referrerPolicy", "referrerpolicy", Enumerated(&[
                     "", "no-referrer", "no-referrer-when-downgrade", "same-origin",
@@ -238,11 +240,15 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
             ctx,
         )?;
         for &(property, attribute, reflection) in attributes {
-            let getter = NativeFunction::from_copy_closure(move |this, _, _| {
+            let getter = NativeFunction::from_copy_closure(move |this, _, ctx| {
                 let (host, node) = receiver(this, interface)?;
+                if let TokenList(attribute) = reflection {
+                    return token_list::cached(&ElCap { host, node }, attribute, ctx).map(Into::into);
+                }
                 let doc = host.doc.borrow();
                 let value = doc.get_attribute(node, attribute);
                 match reflection {
+                    TokenList(_) => unreachable!("token-list getter uses the live wrapper"),
                     UsvUrl | DomUrl => reflect_url(&doc, node, attribute),
                     Boolean => Ok(value.is_some().into()),
                     Unsigned => Ok(value.and_then(parse_unsigned).unwrap_or(0).into()),
@@ -258,6 +264,14 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
             });
             let setter = NativeFunction::from_copy_closure(move |this, args, ctx| {
                 let (host, node) = receiver(this, interface)?;
+                if matches!(reflection, TokenList(_)) {
+                    let tokens = this.as_object().expect("validated element receiver")
+                        .get(js_string!(property), ctx)?;
+                    let tokens = tokens.as_object().ok_or_else(|| {
+                        JsNativeError::typ().with_message("Reflected token list is not an object")
+                    })?;
+                    return token_list::forward_value(&tokens, args, ctx);
+                }
                 let undefined = JsValue::undefined();
                 let input = args.first().unwrap_or(&undefined);
                 let value = match reflection {

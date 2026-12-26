@@ -131,3 +131,72 @@ fn xhtml_object_has_a_live_form_owner_and_barred_validation() {
         Some(true)
     );
 }
+
+#[test]
+fn iframe_sandbox_is_same_object_and_forwards_value_in_html_and_xhtml() {
+    let markup = "<html xmlns='http://www.w3.org/1999/xhtml'><body>
+        <iframe id='child'></iframe><iframe id='other'></iframe><output id='out' for='x'></output>
+        <svg xmlns='http://www.w3.org/2000/svg'><iframe id='foreign'></iframe></svg></body></html>";
+    for doc in [donnatella_html::parse(markup), donnatella_xml::parse(markup).unwrap()] {
+        let mut engine = JsEngine::new(doc).unwrap();
+        let result = engine.eval(r#"
+            (() => {
+                const child = document.getElementById('child');
+                const list = child.sandbox;
+                const foreign = document.getElementById('foreign');
+                const descriptor = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'sandbox');
+                if (Object.prototype.toString.call(list) !== '[object DOMTokenList]' ||
+                    list !== descriptor.get.call(child) || list !== child.sandbox ||
+                    list === document.getElementById('other').sandbox ||
+                    !foreign || foreign.sandbox !== undefined ||
+                    list.length !== 0 || list.item(0) !== null) return 'initial reflection';
+                try { descriptor.get.call({}); return 'unbranded getter'; }
+                catch (error) { if (!(error instanceof TypeError)) return 'wrong receiver error'; }
+
+                list.remove('unused');
+                list.toggle('unused', false);
+                if (child.hasAttribute('sandbox')) return 'empty no-op created sandbox';
+                child.sandbox = '';
+                if (!child.hasAttribute('sandbox') || list.value !== '') return 'empty assignment was removed';
+                child.setAttribute('sandbox', '  allow-scripts\tallow-scripts allow-forms  ');
+                if (list.length !== 2 || list[0] !== 'allow-scripts' || !(1 in list) ||
+                    (2 in list) || list.item(1) !== 'allow-forms' || !list.contains('allow-forms') ||
+                    list.contains('Allow-Forms') || [...list].join('|') !== 'allow-scripts|allow-forms' ||
+                    String(list) !== child.getAttribute('sandbox')) return 'attribute-to-list mutation';
+
+                if (!list.supports('ALLOW-FORMS') || !list.supports('allow-top-navigation-to-custom-protocols') ||
+                    !list.supports('allow-popups-to-escape-sandbox') || list.supports('unknown') ||
+                    list.supports('allow-\u017Fcripts') || list.supports('allow-forms allow-scripts')) {
+                    return 'supported tokens';
+                }
+                list.add('custom');
+                list.replace('allow-scripts', 'allow-modals');
+                list.remove('allow-forms');
+                if (child.getAttribute('sandbox') !== 'allow-modals custom') return 'list-to-attribute mutation';
+                try { list.add('allow-forms', 'bad token'); return 'bad token accepted'; }
+                catch (error) { if (error.name !== 'InvalidCharacterError') return 'bad token error'; }
+                if (list.contains('allow-forms')) return 'partial mutation';
+
+                child.removeAttribute('sandbox');
+                if (list !== child.sandbox || list.length !== 0 || list.value !== '') return 'removal';
+                list.value = 'allow-pointer-lock';
+                if (child.getAttribute('sandbox') !== 'allow-pointer-lock') return 'value assignment';
+                let forwarded;
+                Object.defineProperty(list, 'value', {set: value => { forwarded = value; }});
+                const value = { sample: true };
+                child.sandbox = value;
+                if (forwarded !== value || child.getAttribute('sandbox') !== 'allow-pointer-lock') {
+                    return 'PutForwards did not use the live value setter';
+                }
+                const out = document.getElementById('out');
+                const htmlFor = out.htmlFor;
+                out.htmlFor = 'a b';
+                if (htmlFor !== out.htmlFor || out.getAttribute('for') !== 'a b') return 'htmlFor regression';
+                try { htmlFor.supports('a'); return 'htmlFor has supported tokens'; }
+                catch (error) { if (!(error instanceof TypeError)) return 'htmlFor wrong supports error'; }
+                return 'ok';
+            })()
+        "#).unwrap();
+        assert_eq!(result.as_string().unwrap().to_std_string_escaped(), "ok");
+    }
+}
