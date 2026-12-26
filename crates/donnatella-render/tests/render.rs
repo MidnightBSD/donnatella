@@ -535,3 +535,48 @@ fn paragraph_break_rule_and_headings_render_in_all_three_modes() {
         }
     }
 }
+
+#[test]
+fn fieldset_border_has_a_static_cutout_without_erasing_background() {
+    let doc = donnatella_html::parse("<fieldset><legend></legend><div>Body</div></fieldset>");
+    let tree = donnatella_layout::build_and_layout(
+        &doc,
+        "body { margin: 0; }
+         fieldset { margin: 20px; padding: 0; width: 100px; height: 48px; border: 8px solid red; background: lime; }
+         legend { width: 30px; height: 24px; padding: 0; position: relative; left: 35px; background: blue; }",
+        180.0,
+        &donnatella_layout::MockMetrics,
+    );
+    let mut surface = donnatella_render::render_to_surface(180, 112, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let rgb = |x: usize, y: usize| {
+        let i = y * stride + x * 4;
+        let pixel = u32::from_ne_bytes(data[i..i + 4].try_into().unwrap());
+        pixel & 0x00ff_ffff
+    };
+    assert_eq!(rgb(24, 24), 0xffffff, "border starts at the legend midpoint");
+    assert_eq!(rgb(24, 30), 0xff0000, "top and side outside the gap remain painted");
+    assert_eq!(rgb(38, 30), 0x00ff00, "gap is at the static position and background shows through");
+    assert_eq!(rgb(70, 30), 0x0000ff, "relatively positioned legend still paints in its visual position");
+    assert_eq!(rgb(70, 82), 0xff0000, "bottom border is intact");
+}
+
+#[test]
+fn unstyled_fieldset_draws_the_default_groove() {
+    let doc = donnatella_html::parse("<fieldset></fieldset>");
+    let tree = donnatella_layout::build_and_layout(
+        &doc,
+        "body { margin: 0 }",
+        100.0,
+        &donnatella_layout::MockMetrics,
+    );
+    let mut surface = donnatella_render::render_to_surface(100, 32, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let above = u32::from_ne_bytes(data[200..204].try_into().unwrap());
+    let below = u32::from_ne_bytes(data[stride + 200..stride + 204].try_into().unwrap());
+    assert_ne!(above, below);
+    assert_ne!(above & 0x00ff_ffff, 0x00ff_ffff);
+    assert_ne!(below & 0x00ff_ffff, 0x00ff_ffff);
+}

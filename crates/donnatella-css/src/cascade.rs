@@ -373,7 +373,7 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
 }
 
 fn has_origin_rank(name: &str) -> bool {
-    matches!(name, "empty-cells" | "visibility")
+    matches!(name, "empty-cells" | "visibility" | "min-width")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -382,6 +382,24 @@ fn has_origin_rank(name: &str) -> bool {
 }
 
 fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
+    if declaration.name == "all"
+        && matches!(declaration.value.as_slice(), [Token::Ident(value)] if value.eq_ignore_ascii_case("initial"))
+    {
+        // Reset the supported non-inherited box defaults in source order.
+        // Keep explicit declarations after the reset eligible to win.
+        let important = declaration.important;
+        let mut expanded = vec![declaration];
+        for (name, value) in [
+            ("display", Token::Ident("inline".into())),
+            ("margin", Token::Number(0.0)),
+            ("padding", Token::Number(0.0)),
+            ("border", Token::Ident("initial".into())),
+            ("min-width", Token::Ident("auto".into())),
+        ] {
+            expanded.extend(cascade_declarations(Declaration { name: name.into(), value: vec![value], important }));
+        }
+        return expanded;
+    }
     let keywords: &[_] = match declaration.name.as_str() {
         "empty-cells" => &["hide", "show"],
         "visibility" => &["visible", "hidden", "collapse"],

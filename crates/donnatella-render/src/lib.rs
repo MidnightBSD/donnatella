@@ -519,21 +519,23 @@ fn paint_box_background_image(
     images: &ImageResources<'_>,
     border: [f64; 4],
     radius: Option<[f64; 4]>,
+    rect: [f64; 4],
 ) {
     if b.props.background_image.is_none() && b.props.background_gradient.is_none() {
         return;
     }
+    let [x, y, width, height] = rect;
     if let Some(radius) = radius {
         cr.save().unwrap();
-        rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
+        rounded_rect(cr, x, y, width, height, radius);
         cr.clip();
     }
-    let clip = [b.x, b.y, b.width, b.height];
+    let clip = rect;
     let area = [
-        b.x + border[3],
-        b.y + border[0],
-        b.width - border[3] - border[1],
-        b.height - border[0] - border[2],
+        x + border[3],
+        y + border[0],
+        width - border[3] - border[1],
+        height - border[0] - border[2],
     ];
     let position = b.props.background_position;
     let size = b.props.background_size;
@@ -607,6 +609,8 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
     } else {
         border_px(&b.props)
     };
+    let offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_offset);
+    let (x, y, width, height) = (b.x, b.y + offset, b.width, (b.height - offset).max(0.0));
     let radius = radius_px(&b.props);
     let any_radius = radius.iter().any(|&r| r > 0.0);
     // background color, then background image on top (all box kinds except
@@ -617,7 +621,7 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
         if bg.a > 0.0 {
             set_color(cr, bg);
             if any_radius {
-                rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
+                rounded_rect(cr, x, y, width, height, radius);
                 cr.fill().unwrap();
             } else {
                 let antialias = (b.kind == BoxKind::TableCell).then(|| cr.antialias());
@@ -626,7 +630,7 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
                     // rectangular fills must meet on the same device pixel.
                     cr.set_antialias(cairo::Antialias::None);
                 }
-                cr.rectangle(b.x, b.y, b.width, b.height);
+                cr.rectangle(x, y, width, height);
                 cr.fill().unwrap();
                 if let Some(antialias) = antialias {
                     cr.set_antialias(antialias);
@@ -647,18 +651,33 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
         if let Some(bg) = background_color {
             if bg.a > 0.0 {
                 set_color(cr, bg);
-                cr.rectangle(b.x, b.y, b.width, b.height);
+                cr.rectangle(x, y, width, height);
                 cr.fill().unwrap();
             }
         }
     }
     if paints_background {
-        paint_box_background_image(cr, b, images, border, any_radius.then_some(radius));
+        paint_box_background_image(cr, b, images, border, any_radius.then_some(radius), [x, y, width, height]);
     }
     paint_table_backgrounds(cr, b, images);
+    let cutout = b.fieldset.as_ref().and_then(|fieldset| fieldset.legend_gap).and_then(|[left, top, w, h]| {
+        let right = (left + w).min(width);
+        let bottom = (b.y + top + h).min(y + height);
+        let left = left.max(0.0);
+        let top = (b.y + top).max(y);
+        (right > left && bottom > top).then_some((x + left, top, right - left, bottom - top))
+    });
+    if let Some((gx, gy, gw, gh)) = cutout {
+        cr.save().unwrap();
+        cr.rectangle(x, y, width, height);
+        cr.rectangle(gx, gy, gw, gh);
+        cr.set_fill_rule(cairo::FillRule::EvenOdd);
+        cr.clip();
+        cr.set_fill_rule(cairo::FillRule::Winding);
+    }
     // border: one rectangle per side, each in its own border-<side>-color,
     // honoring border-style (dashed/dotted via dash patterns, double as two
-    // lines; ridge/outset/groove/inset paint as solid — no 3D shading yet).
+    // lines; groove as two shaded bands).
     // With uniform widths + equal radii, stroke a rounded outline instead.
     let uniform_border = border.iter().all(|&w| (w - border[0]).abs() < 0.01) && border[0] > 0.0;
     let uniform_radius = radius.iter().all(|&r| (r - radius[0]).abs() < 0.01) && radius[0] > 0.0;
@@ -666,15 +685,15 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
         set_color(cr, b.props.border_color[0]);
         cr.set_line_width(border[0]);
         let inset = border[0] / 2.0;
-        rounded_rect(cr, b.x + inset, b.y + inset, b.width - border[0], b.height - border[0], [radius[0] - inset; 4]);
+        rounded_rect(cr, x + inset, y + inset, width - border[0], height - border[0], [radius[0] - inset; 4]);
         cr.stroke().unwrap();
     } else if border.iter().any(|&w| w > 0.0) {
         // [top, right, bottom, left]
         let rects = [
-            (b.x, b.y, b.width, border[0]),
-            (b.x + b.width - border[1], b.y, border[1], b.height),
-            (b.x, b.y + b.height - border[2], b.width, border[2]),
-            (b.x, b.y, border[3], b.height),
+            (x, y, width, border[0]),
+            (x + width - border[1], y, border[1], height),
+            (x, y + height - border[2], width, border[2]),
+            (x, y, border[3], height),
         ];
         for i in 0..4 {
             let (x, y, w, h) = rects[i];
@@ -694,7 +713,9 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
                 }
                 _ => {}
             }
-            if style == BorderStyle::Double && (w >= 3.0 || h >= 3.0) {
+            if style == BorderStyle::Groove {
+                paint_groove_side(cr, i, (x, y, w, h), b.props.border_color[i]);
+            } else if style == BorderStyle::Double && (w >= 3.0 || h >= 3.0) {
                 // two lines: outer and inner third of the border band
                 if i == 0 || i == 2 {
                     let t = h / 3.0;
@@ -716,6 +737,22 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
             cr.set_dash(&[], 0.0);
         }
     }
+    if cutout.is_some() {
+        cr.restore().unwrap();
+    }
+}
+
+fn paint_groove_side(cr: &Context, side: usize, (x, y, w, h): (f64, f64, f64, f64), color: Color) {
+    let light = table_border::shade(color, 255);
+    let dark = table_border::shade(color, 0);
+    let (first, second) = if matches!(side, 0 | 1) { (dark, light) } else { (light, dark) };
+    let (dx, dy) = if matches!(side, 0 | 2) { (0.0, h / 2.0) } else { (w / 2.0, 0.0) };
+    set_color(cr, first);
+    cr.rectangle(x, y, w - dx, h - dy);
+    cr.fill().unwrap();
+    set_color(cr, second);
+    cr.rectangle(x + dx, y + dy, w - dx, h - dy);
+    cr.fill().unwrap();
 }
 
 fn paint_box_inner(

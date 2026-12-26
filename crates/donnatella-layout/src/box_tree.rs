@@ -1000,10 +1000,30 @@ pub struct GaugeAppearance {
     pub accent: Color,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LegendAlignment {
+    Left,
+    Center,
+    Right,
+    Stretch,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldsetLayout {
+    /// Paint origin below the fieldset's flow position, relative to its top.
+    pub border_offset: f64,
+    /// Border cutout [left, top, width, height] relative to the fieldset box.
+    pub legend_gap: Option<[f64; 4]>,
+    /// The first child is the rendered legend when this is present.
+    pub(crate) legend_alignment: Option<LegendAlignment>,
+    pub(crate) min_content: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
     pub(crate) dialog_box: Option<DialogBox>,
+    pub fieldset: Option<FieldsetLayout>,
     /// The base row of an inline ruby column, used for baseline alignment.
     pub(crate) ruby_base_row: Option<usize>,
     pub element: Option<NodeId>,
@@ -1079,6 +1099,7 @@ impl BoxNode {
         BoxNode {
             kind,
             dialog_box: None,
+            fieldset: None,
             ruby_base_row: None,
             element,
             children: Vec::new(),
@@ -2470,6 +2491,10 @@ fn build_children_with(
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let mut props = resolve_props_inherited(&style, parent);
+                let fieldset = doc.is_html_element(child, "fieldset");
+                if fieldset && props.display == Display::Inline {
+                    props.display = Display::InlineBlock;
+                }
                 let progress = doc.progress(child);
                 let meter = doc.meter(child);
                 let is_gauge = progress.is_some() || meter.is_some();
@@ -2763,7 +2788,24 @@ fn build_children_with(
                 if let Some(marker) = inside_marker {
                     b.children.insert(0, marker);
                 }
-                b.children = fixup_children(b.children, b.props.display, &b.props);
+                if fieldset && matches!(b.props.display, Display::Block | Display::InlineBlock | Display::ListItem) {
+                    let legend = take_rendered_legend(doc, child, &mut b.children);
+                    b.fieldset = Some(FieldsetLayout {
+                        border_offset: 0.0,
+                        legend_gap: None,
+                        legend_alignment: legend.as_ref().map(|(node, legend)| {
+                            let style = styles.get(node).and_then(|style| style.get("justify-self"));
+                            legend_alignment(style, doc.get_attribute(*node, "align"), &b.props, &legend.props)
+                        }),
+                        min_content: style.get("min-width") == Some("min-content"),
+                    });
+                    b.children = fixup_children(b.children, b.props.display, &b.props);
+                    if let Some((_, legend)) = legend {
+                        b.children.insert(0, legend);
+                    }
+                } else {
+                    b.children = fixup_children(b.children, b.props.display, &b.props);
+                }
                 if is_cell && b.props.empty_cells_hide {
                     b.table_cell_empty = cell_is_empty(&b);
                 }
@@ -2943,6 +2985,47 @@ fn build_children_with(
         }
     }
     out
+}
+
+fn take_rendered_legend(doc: &Document, fieldset: NodeId, children: &mut Vec<BoxNode>) -> Option<(NodeId, BoxNode)> {
+    let index = children.iter().position(|child| {
+        child.element.is_some_and(|node| doc.parent(node) == Some(fieldset) && doc.is_html_element(node, "legend"))
+            && child.props.float == FloatSide::None
+            && !matches!(child.props.position, Position::Absolute | Position::Fixed)
+    })?;
+    let mut legend = children.remove(index);
+    legend.props.display = match legend.props.display {
+        Display::Flex | Display::InlineFlex => Display::Flex,
+        Display::Grid | Display::InlineGrid => Display::Grid,
+        Display::Table | Display::InlineTable => Display::Table,
+        Display::ListItem => Display::ListItem,
+        _ => Display::Block,
+    };
+    legend.kind = BoxKind::Block;
+    Some((legend.element?, legend))
+}
+
+fn legend_alignment(style: Option<&str>, hint: Option<&str>, fieldset: &ResolvedProps, legend: &ResolvedProps) -> LegendAlignment {
+    use LegendAlignment::*;
+    let start = |rtl| if rtl { Right } else { Left };
+    let Some(value) = style else {
+        return match hint.map(str::to_ascii_lowercase).as_deref() {
+            Some("left") => Left,
+            Some("center") => Center,
+            Some("right") => Right,
+            _ => start(fieldset.direction_rtl),
+        };
+    };
+    match value.split_ascii_whitespace().last() {
+        Some("left") => Left,
+        Some("center") => Center,
+        Some("right") => Right,
+        Some("end") => start(!fieldset.direction_rtl),
+        Some("self-start") => start(legend.direction_rtl),
+        Some("self-end") => start(!legend.direction_rtl),
+        Some("stretch") => Stretch,
+        _ => start(fieldset.direction_rtl),
+    }
 }
 
 /// Fix up children of a box according to the parent's display type: inline

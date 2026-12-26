@@ -98,6 +98,10 @@ pub fn parse_color(tokens: &[Token]) -> Option<Color> {
             if l == "transparent" {
                 return Some(Color::TRANSPARENT);
             }
+            if l == "threedface" {
+                // The renderer uses a light palette for this legacy system color.
+                return Some(Color { r: 192, g: 192, b: 192, a: 1.0 });
+            }
             if l == "currentcolor" {
                 return None; // caller resolves against `color`
             }

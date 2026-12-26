@@ -996,6 +996,28 @@ in the body and head, inert scripts, fragment queries, mutation, cloning, and
 serialization. Full template insertion-mode stack behavior for malformed and
 table-heavy template contents remains simplified.
 
+## HTML fieldset and legend rendering
+
+A fieldset uses a two-pixel groove border and default margins and padding.
+The first direct legend that generates a box and participates in flow sizes
+around its contents and interrupts the top border. Subsequent legends stay
+in normal flow. The gap uses the legend's static position, so moving a legend
+with relative offsets leaves the cutout in place. Legacy `align` sets the
+legend's inline position. CSS `justify-self`, margins, and sizing take
+precedence. The fieldset reserves space for the legend before sizing its
+contents and contains its own floats.
+
+The ordinary horizontal fieldset path supports CSS border and background
+paint. The box-property subset of `all: initial` resets the UA border,
+padding, margins, minimum width, and display. Specialized flex/grid and
+vertical-writing fieldset layout, advanced overflow, and positioned
+legend descendants remain partial.
+
+At WPT revision `078ddfbdf5`, 25 of 36 static fieldset/legend reftests matched
+at an 800 × 600 viewport under the project's pixel tolerance. The baseline
+matched 23. Both new matches cover border gaps.
+[HTML fieldset and legend rendering](https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements).
+
 ## HTML form interaction and submission
 
 - Password controls paint a mask while retaining the original value for

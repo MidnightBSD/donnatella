@@ -157,7 +157,7 @@ pub(crate) fn paint(cr: &Context, table: &BoxNode) {
     }
 }
 
-fn shade(color: Color, towards: u16) -> Color {
+pub(crate) fn shade(color: Color, towards: u16) -> Color {
     let blend = |channel: u8| ((2 * u16::from(channel) + towards) / 3) as u8;
     Color {
         r: blend(color.r),

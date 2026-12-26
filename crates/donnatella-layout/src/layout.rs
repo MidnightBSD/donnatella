@@ -95,6 +95,7 @@ pub struct Layout<'a> {
     /// sizes on replaced boxes.
     containing_width: Option<f64>,
     inside_table_cell: bool,
+    inside_fieldset: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -107,6 +108,7 @@ impl<'a> Layout<'a> {
             containing_height: None,
             containing_width: None,
             inside_table_cell: false,
+            inside_fieldset: false,
         }
     }
 
@@ -159,11 +161,12 @@ impl<'a> Layout<'a> {
             containing_height: height,
             containing_width: self.containing_width,
             inside_table_cell: self.inside_table_cell,
+            inside_fieldset: self.inside_fieldset,
         }
     }
 
     fn percentage_height(&self) -> Option<f64> {
-        if self.inside_table_cell { self.containing_height } else { self.viewport_height.get() }
+        if self.inside_table_cell || self.inside_fieldset { self.containing_height } else { self.viewport_height.get() }
     }
 
     fn em_base(&self, props: &ResolvedProps) -> f64 {
@@ -279,8 +282,11 @@ fn layout_block_with_child_height(
     // (the default) a specified `width` is the content width and padding and
     // border are added on top; with `border-box` the specified width already
     // includes them.
+    let width_floor = b.fieldset.as_ref().filter(|fieldset| fieldset.min_content)
+        .map(|_| min_content_width(b, l));
     let specified_width = props
         .width
+        .filter(|width| b.fieldset.is_none() || *width != Length::Auto)
         .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
     let (width, ml, _mr) = match specified_width {
         Some(w) => {
@@ -289,6 +295,7 @@ fn layout_block_with_child_height(
             } else {
                 w + padding[1] + padding[3] + border[1] + border[3]
             };
+            let bw = bw.max(width_floor.unwrap_or(bw));
             let total = containing_width - bw;
             let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
                 (total / 2.0, total / 2.0)
@@ -301,7 +308,10 @@ fn layout_block_with_child_height(
             };
             (bw, ml, mr)
         }
-        None => (containing_width - margin[1] - margin[3], margin[3], margin[1]),
+        None => {
+            let width = containing_width - margin[1] - margin[3];
+            (width.max(width_floor.unwrap_or(width)), margin[3], margin[1])
+        }
     };
 
     b.x = x + ml;
@@ -338,8 +348,26 @@ fn layout_block_with_child_height(
     }
 
     let content_x = b.x + border[3] + padding[3];
-    let content_y = b.y + border[0] + padding[0];
     let content_width = (width - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
+    let mut legend = None;
+    let mut legend_extra = 0.0;
+    if let Some(fieldset) = &mut b.fieldset {
+        fieldset.border_offset = 0.0;
+        fieldset.legend_gap = None;
+        if let Some(align) = fieldset.legend_alignment {
+            let mut child = b.children.remove(0);
+            let (extra, offset, gap) = layout_fieldset_legend(
+                &mut child, align, (b.x, b.y), content_x, content_width, border[0], l, cb,
+            );
+            legend_extra = extra;
+            fieldset.border_offset = offset;
+            fieldset.legend_gap = Some(gap);
+            legend = Some(child);
+        }
+    }
+    let content_y = b.y + border[0] + legend_extra + padding[0];
+    let mut fieldset_floats = Vec::new();
+    let floats = if b.fieldset.is_some() { &mut fieldset_floats } else { floats };
 
     let content_box_height = |height: f64| {
         if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
@@ -356,8 +384,9 @@ fn layout_block_with_child_height(
             .map(content_box_height)
             .map(|height| l.clamp_height(height, &props, l.containing_height))
     });
-    let mut child_context = l.with_containing_height(child_height);
+    let mut child_context = l.with_containing_height(child_height.map(|height| (height - legend_extra).max(0.0)));
     child_context.containing_width = Some(content_width);
+    child_context.inside_fieldset |= b.fieldset.is_some();
 
     // absolutely/fixed positioned children are taken out of flow
     let mut abs = Vec::new();
@@ -439,16 +468,22 @@ fn layout_block_with_child_height(
         }
     }
 
+    if b.fieldset.is_some() {
+        for float in &*floats {
+            cursor_y = cursor_y.max(float.y + float.h);
+        }
+    }
     let content_height = cursor_y - content_y;
     let specified_height = props
         .height
+        .filter(|height| b.fieldset.is_none() || *height != Length::Auto)
         .and_then(|h| l.resolve_height(&h, &props, containing_width))
         .map(content_box_height);
     let used_height = l.clamp_height(
-        specified_height.unwrap_or(content_height),
+        specified_height.unwrap_or(content_height + legend_extra),
         &props,
         l.percentage_height(),
-    );
+    ).max(legend_extra);
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
 
     // place the out-of-flow children: against this block's padding box when
@@ -480,8 +515,69 @@ fn layout_block_with_child_height(
             b.children.push(child);
         }
     }
+    if let Some(legend) = legend {
+        b.children.insert(0, legend);
+    }
     // height of the margin box relative to y; `clear` may have pushed b.y down
     (b.y - y) + b.height + margin[2]
+}
+
+fn layout_fieldset_legend(
+    legend: &mut BoxNode,
+    alignment: crate::box_tree::LegendAlignment,
+    (fieldset_x, fieldset_y): (f64, f64),
+    content_x: f64,
+    content_width: f64,
+    border_top: f64,
+    l: &Layout,
+    cb: Cb,
+) -> (f64, f64, [f64; 4]) {
+    use crate::box_tree::{BoxSizing, LegendAlignment};
+    let margin = legend.props.margin.map(|length| l.resolve_len(&length, &legend.props, Some(content_width)));
+    let original_width = legend.props.width;
+    let original_height = legend.props.height;
+    let box_sizing = legend.props.box_sizing;
+    legend.props.width = original_width.filter(|width| *width != Length::Auto);
+    legend.props.height = original_height.filter(|height| *height != Length::Auto);
+    if legend.props.width.is_none() && !matches!(alignment, LegendAlignment::Stretch) {
+        let min = min_content_width(legend, l);
+        let max = max_content_width(legend, l).max(min);
+        legend.props.width = Some(Length::Px((content_width - margin[1] - margin[3]).clamp(min, max)));
+        legend.props.box_sizing = BoxSizing::BorderBox;
+    }
+    layout_block_f(legend, content_x, fieldset_y, content_width, &l.with_containing_height(None), &mut Vec::new(), cb);
+    legend.props.width = original_width;
+    legend.props.height = original_height;
+    legend.props.box_sizing = box_sizing;
+
+    let free = content_width - margin[3] - margin[1] - legend.width;
+    let dx = if free > 0.0 && legend.props.margin[1] != Length::Auto && legend.props.margin[3] != Length::Auto {
+        match alignment {
+            LegendAlignment::Center => free / 2.0,
+            LegendAlignment::Right => free,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let centered_top = (border_top - legend.height).max(0.0) / 2.0;
+    let static_y = if legend.height < border_top && margin[0] >= 0.0 {
+        margin[0].max(centered_top)
+    } else {
+        margin[0]
+    };
+    let extra = (margin[0] + legend.height + margin[2] - border_top).max(0.0);
+    let border_offset = (margin[0] + (legend.height - border_top) / 2.0).clamp(0.0, extra);
+    let top = (static_y - margin[0]).min(border_offset);
+    let bottom = (static_y + legend.height + margin[2]).max(border_offset + border_top);
+    let gap = [legend.x - fieldset_x + dx, top, legend.width, bottom - top];
+    let (relative_x, relative_y) = if legend.props.position == Position::Relative {
+        relative_offset(&legend.props, l, content_width)
+    } else {
+        (0.0, 0.0)
+    };
+    translate(legend, dx + relative_x, static_y - margin[0] + relative_y);
+    (extra, border_offset, gap)
 }
 
 /// Per-item measurements for flex layout: margins and padding+border on

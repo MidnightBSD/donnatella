@@ -36,6 +36,13 @@ pub const UA_STYLESHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre,
 listing, xmp, menu, dir, form, fieldset, section, article, header, footer, nav, aside, main, figure,
 figcaption, address, center, details, summary, dialog { display: block }
+fieldset {
+    margin: 0 2px;
+    border: 2px groove ThreeDFace;
+    padding: 0.35em 0.75em 0.625em;
+    min-width: min-content;
+}
+legend { display: block; padding: 0 2px; }
 dialog:not([open]) { display: none }
 dialog {
     position: absolute;

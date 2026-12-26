@@ -1922,3 +1922,95 @@ fn xhtml_ruby_lays_out_and_wraps_paired_columns() {
     assert!(text("two").y < text("CD").y);
     assert!((text("one").x - text("two").x).abs() < 0.01);
 }
+
+#[test]
+fn fieldset_moves_only_the_first_eligible_direct_legend_to_the_border() {
+    let doc = donnatella_html::parse(
+        "<fieldset id=field><div id=before><legend id=nested>Nested</legend></div>
+         <legend id=hidden hidden>Hidden</legend><legend id=chosen align=right></legend>
+         <legend id=later>Later</legend></fieldset>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        "fieldset { width: 200px; border: 4px solid; padding: 4px 12px 6px; }
+         #chosen { width: 60px; height: 20px; padding: 0; position: relative; left: 11px; top: 3px; }",
+        400.0,
+        &MockMetrics,
+    );
+    let element = |name| {
+        let node = doc.get_element_by_id(name).unwrap();
+        find(&tree.root, &|b| b.element == Some(node))
+    };
+    let field = element("field").unwrap();
+    let legend = element("chosen").unwrap();
+    let before = element("before").unwrap();
+    let later = element("later").unwrap();
+    assert!(element("hidden").is_none());
+    assert_eq!(field.children[0].element, legend.element);
+    assert_eq!(before.children[0].element, element("nested").unwrap().element);
+    assert_eq!((legend.x - field.x, legend.y - field.y), (167.0, 3.0));
+    let decoration = field.fieldset.as_ref().unwrap();
+    assert_eq!(decoration.border_offset, 8.0);
+    assert_eq!(decoration.legend_gap, Some([156.0, 0.0, 60.0, 20.0]));
+    assert_eq!(before.y - field.y, 24.0);
+    assert!(later.y > before.y);
+    assert_eq!(later.width, 200.0);
+}
+
+#[test]
+fn fieldset_fits_legend_content_and_isolates_floats() {
+    let doc = donnatella_html::parse(
+        "<fieldset id=field dir=rtl><legend id=cap align=left>ABC</legend>
+         <div id=float></div><div id=inside></div></fieldset><div id=after>After</div>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        "fieldset { width: 160px; border: 4px solid; padding: 8px; }
+         legend { justify-self: right; height: 24px; }
+         #float { float: left; width: 20px; height: 40px; } #inside { height: 4px; }",
+        400.0,
+        &MockMetrics,
+    );
+    let element = |name| {
+        let node = doc.get_element_by_id(name).unwrap();
+        find(&tree.root, &|b| b.element == Some(node)).unwrap()
+    };
+    let field = element("field");
+    let cap = element("cap");
+    let floated = element("float");
+    let after = element("after");
+    assert_eq!(cap.width, 28.0);
+    assert_eq!(cap.x + cap.width, field.x + field.width - 12.0);
+    assert_eq!(after.y, field.y + field.height);
+    assert_eq!(after.y, floated.y + floated.height + 12.0);
+}
+
+#[test]
+fn fieldset_definite_height_reserves_legend_space_before_percentage_contents() {
+    let doc = donnatella_html::parse(
+        "<fieldset id=field><legend></legend><div id=content></div></fieldset>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        "fieldset { height: 80px; margin: 0; border: 4px solid; padding: 4px; }
+         legend { height: 30px; } #content { height: 100%; }",
+        400.0,
+        &MockMetrics,
+    );
+    let fieldset = find(&tree.root, &|b| b.element == doc.get_element_by_id("field")).unwrap();
+    let content = find(fieldset, &|b| b.element == doc.get_element_by_id("content")).unwrap();
+    assert_eq!(fieldset.height, 96.0);
+    assert_eq!(content.y - fieldset.y, 34.0);
+    assert_eq!(content.height, 54.0);
+}
+
+#[test]
+fn fieldset_author_box_reset_clears_ua_decoration_before_later_properties() {
+    let tree = layout(
+        "<fieldset style='all:initial; display:block; width:100px; height:100px; background:blue'></fieldset>",
+        "",
+        400.0,
+    );
+    let field = find(&tree.root, &|b| b.fieldset.is_some()).unwrap();
+    assert_eq!((field.x, field.width, field.height), (8.0, 100.0, 100.0));
+}
