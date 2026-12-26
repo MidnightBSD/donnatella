@@ -89,6 +89,13 @@ enum InboxMsg {
     },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, url: String },
+    InlinePostLoaded {
+        tab_id: usize,
+        navigation: u64,
+        node: NodeId,
+        ticket: u64,
+        result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
+    },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
@@ -675,6 +682,27 @@ fn build_ui(app: &Application) {
                             load_url(tab.id, &tab.page, url, &url_entry, &status);
                         }
                     }
+                    InboxMsg::InlinePostLoaded { tab_id, navigation, node, ticket, result } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        let Some(tab) = tab else { continue };
+                        let (response, message) = match result {
+                            Ok(response) => (response, "Form submitted to embedded frame"),
+                            Err(error) => (None, error),
+                        };
+                        let repaint = response.is_some();
+                        let state = tab.page.borrow().iframe_frames.clone();
+                        if !state.lock().unwrap().inline_posts.finish(node, ticket, response) {
+                            continue;
+                        }
+                        if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
+                            status.set_label(message);
+                        }
+                        if repaint {
+                            rerender_page(&tab.page);
+                        }
+                    }
                     InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
                         let group = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
@@ -1068,8 +1096,7 @@ fn load_request(
                 None => { failed(&url); return; }
             },
             Submission::Post { url, content_type, body } => {
-                let client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
-                match donnatella_net::post_with(&client, &url, &content_type, &body) {
+                match post_navigation(&url, &content_type, &body) {
                     Ok(response) => response,
                     Err(_) => { failed(&url); return; }
                 }
@@ -1084,6 +1111,11 @@ fn load_request(
             content_type: response.header("content-type").unwrap_or("text/html").into(),
         });
     });
+}
+
+fn post_navigation(url: &str, content_type: &str, body: &[u8]) -> donnatella_net::Result<donnatella_net::FetchResponse> {
+    let client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
+    donnatella_net::post_with(&client, url, content_type, body)
 }
 
 /// Parse + style + JS + layout + paint a stored page at `width`, then show it.
@@ -1113,8 +1145,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     let frame_state = page.borrow().frames.clone();
     frame_state.lock().unwrap().generation = seq;
     let iframe_state = page.borrow().iframe_frames.clone();
-    iframe_state.lock().unwrap().generation = seq;
-    let iframe_urls = iframe_state.lock().unwrap().urls.clone();
+    let (iframe_urls, inline_posts) = {
+        let mut state = iframe_state.lock().unwrap();
+        state.generation = seq;
+        (state.urls.clone(), state.inline_posts.snapshot())
+    };
     let forms = page.borrow().forms.clone();
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
@@ -1299,6 +1334,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
 
         let sources = donnatella_render::select_image_sources(&doc, viewport);
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        let posted_responses = inline_posts.iter().filter_map(|(target, response)| {
+            Some((target.resolve(&doc)?, response.as_ref()))
+        }).collect();
         let embedded::ObjectResources {
             images: object_images,
             documents: object_documents,
@@ -1319,6 +1357,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             },
             &|u| donnatella_render::fetch_paint_resource(&image_client, u),
             &iframe_urls,
+            &posted_responses,
         );
         let loaded_objects = object_images.keys().copied().collect();
         images.extend(object_images);
@@ -1333,6 +1372,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             },
             &|u| donnatella_render::fetch_paint_resource(&image_client, u),
             &iframe_urls,
+            &posted_responses,
         );
         images.extend(child_documents.iter().map(|(&node, child)| (node, child.image.clone())));
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
@@ -1386,13 +1426,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 child_slots.push(slot.clone());
                 child_content.push(child.into_frame(slot));
-            }
-        }
-        {
-            let mut state = iframe_state.lock().unwrap();
-            if state.generation == seq {
-                state.slots = child_slots;
-                state.content = child_content;
             }
         }
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
@@ -1453,10 +1486,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         let tables = table_accessibility::tables(&doc, &tree);
         let disclosure_states = forms.disclosure_states(&doc);
-        // hand the post-script DOM to the devtools inspector (version = render seq)
-        *dom_slot.lock().unwrap() = (seq, Some(doc));
-        // and the laid-out box tree for hit testing (clicks / hover)
-        *tree_slot.lock().unwrap() = Some(tree);
+        {
+            // Publish the DOM, hit testing, and inline targets from the same
+            // accepted render. An older worker must not retarget a submission.
+            let mut state = iframe_state.lock().unwrap();
+            if state.generation != seq {
+                return;
+            }
+            state.inline_posts.update_targets(&doc, &child_slots);
+            state.slots = child_slots;
+            state.content = child_content;
+            *dom_slot.lock().unwrap() = (seq, Some(doc));
+            *tree_slot.lock().unwrap() = Some(tree);
+        }
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }
@@ -1957,12 +1999,40 @@ fn follow_target(
         }
         frames::Target::Frame(node) => match request {
             Submission::Get { url } => {
-                state.lock().unwrap().urls.insert(node, url);
+                state.lock().unwrap().navigate_inline_get(node, url);
                 rerender_page(page);
             }
-            // Embedded documents are re-fetched with GET on relayout. A POST
-            // needs its own navigation lifecycle and cached response.
-            Submission::Post { .. } => status.set_label("POST to an embedded frame is not supported"),
+            Submission::Post { url, content_type, body } => {
+                let Some((ticket, is_object)) = state.lock().unwrap().inline_posts.start(node) else {
+                    status.set_label("Embedded form target is no longer available");
+                    return;
+                };
+                let (tab_id, navigation) = {
+                    let page = page.borrow();
+                    (page.tab_id, page.navigation_seq)
+                };
+                status.set_label("Submitting form to embedded frame…");
+                spawn_worker(move || {
+                    let result = post_navigation(&url, &content_type, &body)
+                        .map_err(|_| "Error submitting form to embedded frame")
+                        .and_then(|response| {
+                            if matches!(response.status, 204 | 205) {
+                                return Ok(None);
+                            }
+                            if is_object && !(200..300).contains(&response.status) {
+                                return Err("Embedded form target rejected the response");
+                            }
+                            Ok(Some(embedded::EmbeddedResponse {
+                                url: response.final_url.to_string(),
+                                content_type: response.header("content-type").unwrap_or("text/html").to_owned(),
+                                body: response.body,
+                            }))
+                        });
+                    inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
+                        tab_id, navigation, node, ticket, result,
+                    });
+                });
+            }
         },
         frames::Target::New(name) => open_target(page, request, name),
     }
@@ -2019,7 +2089,7 @@ fn handle_click(
     if let Some(action) = inline_child_link(page, hit, x, y) {
         match action {
             Some((frames::Target::Frame(node), url)) => {
-                page.borrow().iframe_frames.lock().unwrap().urls.insert(node, url);
+                page.borrow().iframe_frames.lock().unwrap().navigate_inline_get(node, url);
                 rerender_page(page);
             }
             Some((frames::Target::Top, url)) => {

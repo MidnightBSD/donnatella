@@ -1,5 +1,12 @@
 //! Frameset fallback while child browsing contexts are not yet available.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use donnatella_dom::{Document, Namespace, NodeId};
+
+use crate::embedded::EmbeddedResponse;
+use crate::form_state::{node_path, path_to_node, NodePath};
 
 fn frameset(doc: &Document) -> Option<NodeId> {
     let root = doc.document_element()?;
@@ -260,12 +267,93 @@ pub(crate) struct FrameContent {
     pub viewport: [f64; 2],
 }
 
+/// Identity of a rendered named document across reparses of its parent.
+/// Changes to the target's source, type or sandbox invalidate its responses.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct InlineTarget {
+    path: NodePath,
+    kind: &'static str,
+    attributes: [Option<String>; 7],
+}
+
+impl InlineTarget {
+    pub(crate) fn from_document(doc: &Document, node: NodeId) -> Option<Self> {
+        let kind = ["iframe", "object"].into_iter().find(|name| doc.is_html_element(node, name))?;
+        doc.get_attribute(node, "name").filter(|name| !name.is_empty())?;
+        let attributes = ["name", "id", "src", "srcdoc", "data", "type", "sandbox"]
+            .map(|attr| doc.get_attribute(node, attr).map(str::to_owned));
+        Some(Self { path: node_path(doc, node), kind, attributes })
+    }
+
+    pub(crate) fn resolve(&self, doc: &Document) -> Option<NodeId> {
+        let node = path_to_node(doc, &self.path)?;
+        (Self::from_document(doc, node).as_ref() == Some(self)).then_some(node)
+    }
+
+    pub(crate) fn is_object(&self) -> bool {
+        self.kind == "object"
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct InlinePosts {
+    targets: HashMap<NodeId, InlineTarget>,
+    responses: HashMap<InlineTarget, Arc<EmbeddedResponse>>,
+    pending: HashMap<NodeId, (u64, InlineTarget)>,
+}
+
+impl InlinePosts {
+    pub(crate) fn update_targets(&mut self, doc: &Document, slots: &[FrameSlot]) {
+        self.targets = slots.iter().filter_map(|slot| {
+            Some((slot.node, InlineTarget::from_document(doc, slot.node)?))
+        }).collect();
+        self.pending.retain(|node, (_, target)| self.targets.get(node) == Some(target));
+        self.responses.retain(|target, _| target.resolve(doc).is_some());
+    }
+
+    pub(crate) fn start(&mut self, node: NodeId) -> Option<(u64, bool)> {
+        let target = self.targets.get(&node)?.clone();
+        // Tickets survive resets of frame state during parent navigation.
+        static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        let is_object = target.is_object();
+        self.pending.insert(node, (ticket, target));
+        Some((ticket, is_object))
+    }
+
+    pub(crate) fn finish(&mut self, node: NodeId, ticket: u64, response: Option<EmbeddedResponse>) -> bool {
+        if self.pending.get(&node).is_none_or(|(latest, _)| *latest != ticket) {
+            return false;
+        }
+        let (_, target) = self.pending.remove(&node).expect("pending ticket checked");
+        if self.targets.get(&node) != Some(&target) {
+            return false;
+        }
+        if let Some(response) = response {
+            self.responses.insert(target, Arc::new(response));
+        }
+        true
+    }
+
+    fn clear_frame(&mut self, node: NodeId) {
+        self.pending.remove(&node);
+        if let Some(target) = self.targets.get(&node) {
+            self.responses.remove(target);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> HashMap<InlineTarget, Arc<EmbeddedResponse>> {
+        self.responses.clone()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FrameState {
     pub generation: u64,
     pub slots: Vec<FrameSlot>,
     pub content: Vec<FrameContent>,
-    pub urls: std::collections::HashMap<NodeId, String>,
+    pub urls: HashMap<NodeId, String>,
+    pub inline_posts: InlinePosts,
 }
 
 /// A hyperlink activation inside a child frame. Coordinates are in the
@@ -279,6 +367,11 @@ pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y:
 }
 
 impl FrameState {
+    pub(crate) fn navigate_inline_get(&mut self, node: NodeId, url: String) {
+        self.inline_posts.clear_frame(node);
+        self.urls.insert(node, url);
+    }
+
     /// Only a child that owns the parent hit can intercept normal page input.
     pub(crate) fn inline_link_at(&self, hit: NodeId, x: f64, y: f64) -> Option<Option<(Target, String)>> {
         let content = self.content.iter().find(|frame| frame.slot.node == hit)?;
@@ -328,5 +421,57 @@ mod navigation_tests {
         let content = vec![FrameContent { slot: slots[0].clone(), base_url: "https://example.test/assets/".into(), document: left, tree: left_tree, viewport: [200., 200.] }, FrameContent { slot: slots[1].clone(), base_url: "about:blank".into(), document: right, tree: right_tree, viewport: [200., 200.] }];
         assert_eq!(link_at(&slots, &content, 10., 10.), Some((Target::Frame(slots[1].node), "https://example.test/assets/next.html".into())));
         assert_eq!(link_at(&slots, &content, 410., 10.), None);
+    }
+}
+
+#[cfg(test)]
+mod inline_post_tests {
+    use super::*;
+
+    #[test]
+    fn inline_post_cache_survives_relayout_and_discards_superseded_replies() {
+        let mut doc = donnatella_html::parse("<iframe name=receipt srcdoc='Original'></iframe>");
+        let node = doc.get_elements_by_tag_name("iframe")[0];
+        let slots = [FrameSlot {
+            node,
+            name: Some("receipt".into()),
+            src: None,
+            bounds: [0., 0., 120., 100.],
+        }];
+        let mut state = FrameState::default();
+        assert_eq!(state.inline_posts.start(node), None);
+        state.inline_posts.update_targets(&doc, &slots);
+        let (old, _) = state.inline_posts.start(node).unwrap();
+        let (latest, _) = state.inline_posts.start(node).unwrap();
+        let response = || EmbeddedResponse {
+            url: "https://example.test/thanks".into(),
+            content_type: "text/html".into(),
+            body: b"<p>Submitted</p>".to_vec(),
+        };
+        assert!(!state.inline_posts.finish(node, old, Some(response())));
+        assert!(state.inline_posts.finish(node, latest, Some(response())));
+        state.inline_posts.update_targets(&doc, &slots);
+        let snapshot = state.inline_posts.snapshot();
+        let (target, stored) = snapshot.iter().next().unwrap();
+        assert_eq!(target.resolve(&doc), Some(node));
+        assert_eq!(stored.url, "https://example.test/thanks");
+
+        let (cancelled, _) = state.inline_posts.start(node).unwrap();
+        state.navigate_inline_get(node, "https://example.test/elsewhere".into());
+        assert!(state.inline_posts.snapshot().is_empty());
+        assert!(!state.inline_posts.finish(node, cancelled, Some(response())));
+        assert_eq!(state.urls[&node], "https://example.test/elsewhere");
+
+        let (previous_page, _) = state.inline_posts.start(node).unwrap();
+        state = FrameState::default();
+        state.inline_posts.update_targets(&doc, &slots);
+        let (current, _) = state.inline_posts.start(node).unwrap();
+        assert!(!state.inline_posts.finish(node, previous_page, Some(response())));
+        assert!(state.inline_posts.finish(node, current, Some(response())));
+        let (changed, _) = state.inline_posts.start(node).unwrap();
+        doc.set_attribute(node, "sandbox", "");
+        state.inline_posts.update_targets(&doc, &slots);
+        assert!(state.inline_posts.snapshot().is_empty());
+        assert!(!state.inline_posts.finish(node, changed, Some(response())));
     }
 }

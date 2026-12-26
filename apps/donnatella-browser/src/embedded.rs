@@ -199,22 +199,27 @@ fn render_embedded_document_with_base(
 /// Load each iframe's independent source document and return its bitmap keyed
 /// by the iframe element. `srcdoc` inherits the embedding document's URL;
 /// ordinary `src` is resolved against that URL. Empty/missing sources use an
-/// empty `about:blank` document.
+/// empty `about:blank` document. An accepted POST response bypasses the
+/// source loader when the parent rerenders.
 pub(crate) fn load_iframe_documents(
     parent: &Document,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     navigated_urls: &HashMap<NodeId, String>,
+    posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
 ) -> HashMap<NodeId, EmbeddedDocument> {
     let parent_url = parent.url.as_deref().unwrap_or("about:blank");
     let parent_base = document_base_url(parent);
     parent
         .get_elements_by_tag_name("iframe")
         .into_iter()
+        .filter(|&node| parent.is_html_element(node, "iframe"))
         .filter_map(|node| {
             let width = dimension(parent.get_attribute(node, "width"), 300);
             let height = dimension(parent.get_attribute(node, "height"), 150);
-            let child = if let Some(url) = navigated_urls.get(&node) {
+            let child = if let Some(response) = posted_responses.get(&node) {
+                render_child_response(response, parent_url, width, height, load)?
+            } else if let Some(url) = navigated_urls.get(&node) {
                 fetch_child_document(url, parent_url, width, height, fetch, load)?
             } else if let Some(srcdoc) = parent.get_attribute(node, "srcdoc") {
                 let srcdoc_load = |url: &str| allowed_from(parent_url, url).then(|| load(url)).flatten();
@@ -262,6 +267,7 @@ pub(crate) fn load_object_resources(
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     navigated_urls: &HashMap<NodeId, String>,
+    posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
 ) -> ObjectResources {
     let base_url = parent.url.as_deref().unwrap_or("about:blank");
     let effective_base = document_base_url(parent);
@@ -281,19 +287,28 @@ pub(crate) fn load_object_resources(
             continue;
         }
         let Some(src) = parent.get_attribute(node, "data").filter(|src| !src.trim().is_empty()) else { continue };
-        let navigated = navigated_urls.get(&node);
-        let url = if let Some(url) = navigated {
-            url.clone()
+        let navigated_url = navigated_urls.get(&node);
+        let posted = posted_responses.get(&node).copied();
+        let fetched;
+        let response = if let Some(response) = posted {
+            response
         } else {
-            let Ok(url) = donnatella_net::Url::parse(&effective_base)
-                .and_then(|base| base.join(src.trim())) else { continue };
-            url.to_string()
+            let url = if let Some(url) = navigated_url {
+                url.clone()
+            } else {
+                let Ok(url) = donnatella_net::Url::parse(&effective_base)
+                    .and_then(|base| base.join(src.trim())) else { continue };
+                url.to_string()
+            };
+            if !allowed_from(base_url, &url) { continue; }
+            let Some(response) = fetch(&url) else { continue; };
+            fetched = response;
+            &fetched
         };
-        if !allowed_from(base_url, &url) { continue; }
-        let Some(response) = fetch(&url) else { continue };
         if !allowed_from(base_url, &response.url) { continue; }
+        let navigated = posted.is_some() || navigated_url.is_some();
         let response_type = response.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        let declared = if navigated.is_some() { "" } else { &declared };
+        let declared = if navigated { "" } else { &declared };
         let inferred = if declared.is_empty() && response_type.is_empty() {
             donnatella_net::Url::parse(&response.url).ok().and_then(|url| {
                 let path = url.path.to_ascii_lowercase();
@@ -304,7 +319,7 @@ pub(crate) fn load_object_resources(
         } else { "" };
         let kind = if !declared.is_empty() { declared }
             else if !response_type.is_empty() { response_type.as_str() } else { inferred };
-        if is_object_document(kind) || (navigated.is_some() && kind.is_empty()) {
+        if is_object_document(kind) || (navigated && kind.is_empty()) {
             let source = String::from_utf8_lossy(&response.body);
             if kind == "application/xhtml+xml" && donnatella_xml::parse(&source).is_err() {
                 continue;
@@ -339,7 +354,16 @@ fn fetch_child_document(
     if !allowed_from(parent_url, url) {
         return None;
     }
-    let response = fetch(url)?;
+    render_child_response(&fetch(url)?, parent_url, width, height, load)
+}
+
+fn render_child_response(
+    response: &EmbeddedResponse,
+    parent_url: &str,
+    width: u32,
+    height: u32,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<EmbeddedDocument> {
     if !allowed_from(parent_url, &response.url) {
         return None;
     }
@@ -399,12 +423,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_post_responses_render_by_element_without_fetching_the_sources() {
+        let mut parent = donnatella_html::parse(
+            "<iframe name=frame src='/iframe-old'></iframe>
+             <object name=object type='text/html' data='/object-old'></object>",
+        );
+        parent.url = Some("https://example.test/parent".into());
+        let iframe = parent.get_elements_by_tag_name("iframe")[0];
+        let object = parent.get_elements_by_tag_name("object")[0];
+        let framed = EmbeddedResponse {
+            url: "https://another.test/redirected/iframe".into(),
+            content_type: "text/html".into(),
+            body: b"<style>body { margin: 0 } div { background: #f00; height: 50px }</style><div></div>".to_vec(),
+        };
+        let object_document = EmbeddedResponse {
+            url: "https://example.test/redirected/object".into(),
+            content_type: "text/html".into(),
+            body: b"<style>body { margin: 0 } div { background: #00f; height: 50px }</style><div></div>".to_vec(),
+        };
+        let cached = HashMap::from([(iframe, &framed), (object, &object_document)]);
+        let fetch = |url: &str| panic!("cached response attempted to fetch {url}");
+        for _ in 0..2 {
+            let frames = load_iframe_documents(&parent, &fetch, &|_| None, &HashMap::new(), &cached);
+            assert_eq!(frames[&iframe].document.url.as_deref(), Some(framed.url.as_str()));
+            assert_eq!(&frames[&iframe].image.rgba[..4], &[255, 0, 0, 255]);
+            let objects = load_object_resources(&parent, &fetch, &|_| None, &HashMap::new(), &cached);
+            assert_eq!(objects.documents[&object].document.url.as_deref(), Some(object_document.url.as_str()));
+            assert_eq!(&objects.images[&object].rgba[..4], &[0, 0, 255, 255]);
+        }
+    }
+
+    #[test]
     fn iframe_srcdoc_is_rendered_at_its_own_viewport() {
         let mut parent = donnatella_html::parse(
             "<iframe width='96' height='48' srcdoc='<style>body{background:#ff0000}</style><p>child</p>'></iframe>",
         );
         parent.url = Some("https://example.test/page.html".into());
-        let images = load_iframe_documents(&parent, &|_| None, &|_| None, &HashMap::new());
+        let images = load_iframe_documents(&parent, &|_| None, &|_| None, &HashMap::new(), &HashMap::new());
         let frame = parent.get_elements_by_tag_name("iframe")[0];
         let child = images.get(&frame).expect("srcdoc child document");
         let image = &child.image;
@@ -427,7 +482,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: b"<p>child</p>".to_vec(),
             })
-        }, &|_| None, &HashMap::new());
+        }, &|_| None, &HashMap::new(), &HashMap::new());
         assert!(requested.borrow().iter().any(|url| url == "https://example.test/dir/child.html"));
     }
 
@@ -439,7 +494,7 @@ mod tests {
         let documents = load_iframe_documents(&parent, &|_| {
             requested.set(true);
             None
-        }, &|_| None, &HashMap::new());
+        }, &|_| None, &HashMap::new(), &HashMap::new());
         assert!(documents.is_empty());
         assert!(!requested.get());
     }
@@ -454,7 +509,7 @@ mod tests {
         let mut children = load_iframe_documents(&parent, &|_| None, &|_| {
             requested.set(true);
             None
-        }, &HashMap::new());
+        }, &HashMap::new(), &HashMap::new());
         assert_eq!(children.len(), 1);
         assert!(!requested.get());
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
@@ -474,7 +529,7 @@ mod tests {
         let children = load_iframe_documents(&parent, &|_| None, &|url| {
             requested.borrow_mut().push(url.to_owned());
             None
-        }, &HashMap::new());
+        }, &HashMap::new(), &HashMap::new());
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
         let child = children.get(&iframe).expect("srcdoc rendered");
         assert!(requested.borrow().iter().any(|url| url == "https://example.test/assets/pixel.png"));
@@ -497,7 +552,7 @@ mod tests {
         }, &|url| {
             requested.borrow_mut().push(url.to_owned());
             None
-        }, &HashMap::new());
+        }, &HashMap::new(), &HashMap::new());
         assert!(!fetched_src.get());
         assert!(requested.borrow().iter().any(|url| url == "https://example.test/shared/pixel.png"));
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
@@ -515,7 +570,7 @@ mod tests {
         let children = load_iframe_documents(&parent, &|_| None, &|url| {
             requested.borrow_mut().push(url.to_owned());
             None
-        }, &HashMap::new());
+        }, &HashMap::new(), &HashMap::new());
         assert_eq!(*requested.borrow(), ["https://example.test/docs/shared/assets/pixel.png"]);
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
         assert_eq!(children[&iframe].base_url, "https://example.test/docs/shared/assets/");
@@ -528,7 +583,7 @@ mod tests {
             "<iframe name='left' width='150' height='60' srcdoc=\"<a href='next.html' target='right'>next</a>\"></iframe><iframe name='right' width='150' height='60' srcdoc='<p>right</p>'></iframe>",
         );
         parent.url = Some("https://example.test/docs/page.html".into());
-        let mut children = load_iframe_documents(&parent, &|_| None, &|_| None, &HashMap::new());
+        let mut children = load_iframe_documents(&parent, &|_| None, &|_| None, &HashMap::new(), &HashMap::new());
         let left = parent.get_elements_by_tag_name("iframe")[0];
         let right = parent.get_elements_by_tag_name("iframe")[1];
         let slots = vec![
@@ -560,7 +615,7 @@ mod object_tests {
                 else if url.ends_with("image.svg") { b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>".to_vec() }
                 else { b"not valid content".to_vec() };
             Some(EmbeddedResponse { url: url.into(), content_type: "application/octet-stream".into(), body })
-        }, &|_| None, &HashMap::new()).images;
+        }, &|_| None, &HashMap::new(), &HashMap::new()).images;
         assert_eq!((images[&doc.get_element_by_id("html").unwrap()].width, images[&doc.get_element_by_id("html").unwrap()].height), (96, 48));
         assert_eq!((images[&doc.get_element_by_id("image").unwrap()].width, images[&doc.get_element_by_id("image").unwrap()].height), (7, 5));
         for id in ["bad", "xml", "media", "file"] { assert!(!images.contains_key(&doc.get_element_by_id(id).unwrap())); }
@@ -574,7 +629,7 @@ mod object_tests {
         let images = load_object_resources(&doc, &|url| Some(EmbeddedResponse {
             url: if url.ends_with("remote") { "file:///tmp/private".into() } else { url.into() },
             content_type: "text/html; charset=utf-8".into(), body: b"<p>hello</p>".to_vec(),
-        }), &|_| None, &HashMap::new()).images;
+        }), &|_| None, &HashMap::new(), &HashMap::new()).images;
         assert!(images.contains_key(&doc.get_element_by_id("inferred").unwrap()));
         assert!(!images.contains_key(&doc.get_element_by_id("redirect").unwrap()));
     }
@@ -599,7 +654,7 @@ mod object_tests {
             },
         });
         let load = |_: &str| None;
-        let mut resources = load_object_resources(&doc, &fetch, &load, &HashMap::new());
+        let mut resources = load_object_resources(&doc, &fetch, &load, &HashMap::new(), &HashMap::new());
         let slot = FrameSlot {
             node: child,
             name: Some("child".into()),
@@ -621,7 +676,7 @@ mod object_tests {
         assert_eq!(target, child);
         assert_eq!(url, "https://example.test/paths/next");
         state.urls.insert(target, url);
-        let resources = load_object_resources(&doc, &fetch, &load, &state.urls);
+        let resources = load_object_resources(&doc, &fetch, &load, &state.urls, &HashMap::new());
         let loaded = &resources.documents[&child];
         assert_eq!(loaded.url, "https://example.test/paths/next");
         assert!(loaded.document.text_content(donnatella_dom::DOCUMENT_NODE).contains("destination"));
@@ -634,7 +689,7 @@ mod object_tests {
         let images = load_object_resources(&doc, &|url| Some(EmbeddedResponse {
             url: url.into(), content_type: "application/xhtml+xml".into(),
             body: b"<html xmlns='http://www.w3.org/1999/xhtml'><body><p>child</p></body></html>".to_vec(),
-        }), &|_| None, &HashMap::new()).images;
+        }), &|_| None, &HashMap::new(), &HashMap::new()).images;
         let image = &images[&doc.get_element_by_id("x").unwrap()];
         assert_eq!((image.width, image.height), (50, 30));
     }
