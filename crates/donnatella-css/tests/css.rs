@@ -678,3 +678,49 @@ fn border_shorthand_css_wide_keywords_apply_to_every_component() {
     assert_eq!(border.get("border-bottom-style"), Some("dotted"));
     assert_eq!(border.get("border-bottom-color"), Some("gray"));
 }
+
+/// Computed font size of the element with id `t`, and its font family.
+fn computed_font(css: &str, body: &str) -> (f64, String) {
+    let d = doc(body);
+    let mut engine = StyleEngine::new();
+    engine.add_stylesheet_text(css);
+    let styles = engine.compute_all(&d);
+    let cs = &styles[&d.get_element_by_id("t").unwrap()];
+    let font = donnatella_css::font_from_props(&|name| cs.get(name));
+    (font.size_px, font.family)
+}
+
+#[test]
+fn relative_font_sizes_resolve_once_against_the_parent() {
+    let body = "<body><div><section><p id=t>x</p></section></div></body>";
+    for (css, expected) in [
+        ("body { font-size: 100% }", 16.0),
+        ("div { font-size: 50% }", 8.0),
+        ("div { font-size: 2em }", 32.0),
+        ("body { font-size: 20px } div { font-size: 150% }", 30.0),
+        ("div { font-size: 150% } p { font-size: 50% }", 12.0),
+        ("html { font-size: 10px } div { font-size: 40px } p { font-size: 2rem }", 20.0),
+        ("div { font-size: 20px } p { font-size: larger }", 24.0),
+        ("div { font-size: 20px } p { font-size: inherit }", 20.0),
+        ("div { font-size: 20px } p { font-size: initial }", 16.0),
+    ] {
+        assert_eq!(computed_font(css, body).0, expected, "{css}");
+    }
+}
+
+#[test]
+fn font_shorthand_cascades_and_inherits() {
+    let body = "<body><div><p id=t>x</p></div></body>";
+    for (css, size, family) in [
+        ("body { font: 100% Oxygen, sans-serif }", 16.0, "Oxygen, sans-serif"),
+        ("body { font: 90%/1.5 Oxygen }", 14.4, "Oxygen"),
+        ("body { font: 25px/1 Ahem }", 25.0, "Ahem"),
+        ("body { font: 1.25em \"Segoe UI\", serif }", 20.0, "Segoe UI, serif"),
+        ("body { font: bold 20px / 2 Oxygen }", 20.0, "Oxygen"),
+        ("body { font-size: 30px } p { font: 50% Oxygen }", 15.0, "Oxygen"),
+        ("p { font: 12px Oxygen } p { font-size: 18px }", 18.0, "Oxygen"),
+        ("p { font-size: 18px } p { font: 12px Oxygen }", 12.0, "Oxygen"),
+    ] {
+        assert_eq!(computed_font(css, body), (size, family.to_string()), "{css}");
+    }
+}

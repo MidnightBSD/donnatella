@@ -112,6 +112,19 @@ Remaining gaps on this page: webfonts (Google Fonts Macondo/Slabo/Oxygen
 fall back to system fonts), `height: 100%` resolves against width (page
 height inflates), hover states, and exact font metrics.
 
+### Percentage font sizes made text invisible
+
+`font: 100% Oxygen, ...` on `body` and `font-size: 90%` on the columns
+computed to 0px, hiding the welcome text, news, advisories and links.
+`font-size` is now computed to pixels in the cascade, against the parent's
+size, so `%`, `em`, `rem`, `smaller` and `larger` do not compound through
+inheritance. The `font` shorthand expands to its style, weight, size and
+family longhands, which cascade and inherit normally.
+
+Still missing: the shorthand's line height is ignored, `line-height` in
+`%`/`em` is inherited as specified instead of as a computed length, and
+`rem` outside `font-size` is always 16px.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin

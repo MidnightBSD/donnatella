@@ -1,6 +1,7 @@
 //! Typed value parsing: lengths, colors, font specs — from token runs
 //! produced by [`crate::parser`] into values usable by layout and paint.
 
+use crate::values::tokens_to_string;
 use crate::colors;
 use crate::tokenizer::Token;
 
@@ -249,88 +250,96 @@ impl Default for FontSpec {
 /// quotes stripped: `"Macondo", cursive` -> `Macondo, cursive`.
 pub fn normalize_family_list(s: &str) -> String {
     s.split(',')
-        .map(|f| f.trim().trim_matches('"').trim_matches('\'').trim())
+        .map(|f| f.trim().trim_matches('"').trim_matches('\''))
+        // collapse runs of white space within a name
+        .map(|f| f.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|f| !f.is_empty())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
+/// The parts of a `font` shorthand value.
+pub(crate) struct FontShorthand {
+    pub italic: bool,
+    pub weight: u16,
+    pub size: String,
+    pub family: String,
+}
+
+/// Pixel size of a `font-size` keyword, relative to the parent's size.
+pub(crate) fn font_size_keyword(value: &str, parent_px: f64) -> Option<f64> {
+    Some(match value.to_ascii_lowercase().as_str() {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 13.0,
+        "medium" => 16.0,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "smaller" => parent_px * 0.85,
+        "larger" => parent_px * 1.2,
+        _ => return None,
+    })
+}
+
+/// Split `[style] [variant] [weight] size[/line-height] family`.
+/// The line height is not returned.
+pub(crate) fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
+    use crate::tokenizer::{Token, Tokenizer};
+    // Tokenize once: `25px/1 Ahem` is Dimension Delim('/') Number Ident, so
+    // splitting on whitespace cannot see the size.
+    let tokens: Vec<Token> = Tokenizer::tokenize(value)
+        .into_iter()
+        .filter(|token| !matches!(token, Token::WhiteSpace | Token::Eof))
+        .collect();
+    let pos = tokens.iter().position(|token| match token {
+        Token::Dimension(..) | Token::Percentage(_) => true,
+        Token::Ident(ident) => font_size_keyword(ident, 16.0).is_some(),
+        _ => false,
+    })?;
+    let mut italic = false;
+    let mut weight = 400;
+    for token in &tokens[..pos] {
+        match token {
+            Token::Ident(ident) => match ident.to_ascii_lowercase().as_str() {
+                "italic" | "oblique" => italic = true,
+                "bold" | "bolder" => weight = 700,
+                "lighter" => weight = 300,
+                _ => {}
+            },
+            Token::Number(number) => weight = *number as u16,
+            _ => {}
+        }
+    }
+    let mut family = pos + 1;
+    if family + 1 < tokens.len() && matches!(tokens[family], Token::Delim('/')) {
+        family += 2;
+    }
+    Some(FontShorthand {
+        italic,
+        weight,
+        size: tokens_to_string(&tokens[pos..=pos]),
+        family: normalize_family_list(&tokens_to_string(&tokens[family..])),
+    })
+}
+
 /// Extract a font spec from computed-style properties.
 pub fn font_from_props<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> FontSpec {
     let mut f = FontSpec::default();
-    // `font` shorthand: [style] [variant] [weight] size[/line-height] family
-    if let Some(short) = get("font") {
-        let t = short.trim();
-        if !t.is_empty() && !t.eq_ignore_ascii_case("inherit") && !t.eq_ignore_ascii_case("initial") {
-            // tokenize once: `25px/1 Ahem` is Dimension(25,px) Delim('/')
-            // Number(1) Ident(Ahem) — whitespace splitting can't see the size
-            let toks: Vec<crate::tokenizer::Token> = crate::tokenizer::Tokenizer::tokenize(t)
-                .into_iter()
-                .filter(|tk| !matches!(tk, crate::tokenizer::Token::WhiteSpace))
-                .collect();
-            let size_kw = |s: &str| matches!(
-                s.to_ascii_lowercase().as_str(),
-                "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "smaller" | "larger"
-            );
-            let is_size_tok = |tk: &crate::tokenizer::Token| match tk {
-                crate::tokenizer::Token::Dimension(..) | crate::tokenizer::Token::Percentage(_) => true,
-                crate::tokenizer::Token::Ident(s) => size_kw(s),
-                _ => false,
-            };
-            if let Some(pos) = toks.iter().position(is_size_tok) {
-                for tk in &toks[..pos] {
-                    if let crate::tokenizer::Token::Ident(s) = tk {
-                        match s.to_ascii_lowercase().as_str() {
-                            "italic" | "oblique" => f.italic = true,
-                            "bold" | "bolder" => f.weight = 700,
-                            "lighter" => f.weight = 300,
-                            "normal" => {}
-                            n => {
-                                if let Ok(n) = n.parse::<u16>() {
-                                    f.weight = n;
-                                }
-                            }
-                        }
-                    }
-                }
-                // size, optionally followed by Delim('/') + line-height
-                let mut idx = pos + 1;
-                if idx + 1 < toks.len() && matches!(toks[idx], crate::tokenizer::Token::Delim('/')) {
-                    idx += 2; // skip '/' and the line-height value
-                }
-                match &toks[pos] {
-                    crate::tokenizer::Token::Ident(kw) => {
-                        f.size_px = match kw.to_ascii_lowercase().as_str() {
-                            "xx-small" => 9.0, "x-small" => 10.0, "small" => 13.0, "medium" => 16.0,
-                            "large" => 18.0, "x-large" => 24.0, "xx-large" => 32.0,
-                            "smaller" => f.size_px * 0.85, "larger" => f.size_px * 1.2,
-                            _ => f.size_px,
-                        };
-                    }
-                    _ => {
-                        if let Some(px) = parse_length(&[toks[pos].clone()], f.size_px, 16.0, None) {
-                            f.size_px = px;
-                        }
-                    }
-                }
-                // family = remaining tokens as text
-                let fam_raw: Vec<String> = toks[idx..]
-                    .iter()
-                    .map(|tk| match tk {
-                        crate::tokenizer::Token::Ident(s) => s.clone(),
-                        crate::tokenizer::Token::Str(s) => format!("\"{}\"", s),
-                        crate::tokenizer::Token::Delim(c) => c.to_string(),
-                        other => format!("{:?}", other),
-                    })
-                    .collect();
-                let fam = normalize_family_list(&fam_raw.join(" "));
-                if !fam.is_empty() {
-                    f.family = fam;
-                }
-            }
-            // longhands still win if also present
+    if let Some(short) = get("font").and_then(parse_font_shorthand) {
+        f.italic = short.italic;
+        f.weight = short.weight;
+        let tokens = crate::tokenizer::Tokenizer::tokenize(&short.size);
+        if let Some(px) = font_size_keyword(&short.size, f.size_px)
+            .or_else(|| parse_length(&tokens, f.size_px, 16.0, Some(f.size_px)))
+        {
+            f.size_px = px;
+        }
+        if !short.family.is_empty() {
+            f.family = short.family;
         }
     }
+    // longhands still win if also present
     if let Some(fam) = get("font-family") {
         // keep the whole comma-separated list (pango resolves fallbacks)
         let fam = normalize_family_list(fam);
@@ -339,17 +348,10 @@ pub fn font_from_props<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> FontSpec {
         }
     }
     if let Some(size) = get("font-size") {
-        // keywords
-        let px = match size.to_ascii_lowercase().as_str() {
-            "xx-small" => 9.0, "x-small" => 10.0, "small" => 13.0, "medium" => 16.0,
-            "large" => 18.0, "x-large" => 24.0, "xx-large" => 32.0,
-            "smaller" => f.size_px * 0.85, "larger" => f.size_px * 1.2,
-            other => {
-                let toks = crate::tokenizer::Tokenizer::tokenize(other);
-                parse_length(&toks, f.size_px, 16.0, None).unwrap_or(f.size_px)
-            }
-        };
-        f.size_px = px;
+        let tokens = crate::tokenizer::Tokenizer::tokenize(size);
+        f.size_px = font_size_keyword(size, f.size_px)
+            .or_else(|| parse_length(&tokens, f.size_px, 16.0, Some(f.size_px)))
+            .unwrap_or(f.size_px);
     }
     if let Some(w) = get("font-weight") {
         f.weight = match w.to_ascii_lowercase().as_str() {

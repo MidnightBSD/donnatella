@@ -7,9 +7,10 @@
 
 use crate::lists::LONGHANDS;
 use crate::{borders, lists};
+use crate::parse::{font_size_keyword, parse_font_shorthand, parse_length};
 use crate::parser;
 use crate::selector::{self, PseudoElement, PseudoState, Selector, Specificity};
-use crate::tokenizer::Token;
+use crate::tokenizer::{Token, Tokenizer};
 use crate::values::{tokens_to_string, AtRuleBlock, ComponentValue, Declaration, Rule, Stylesheet};
 use donnatella_dom::{Document, Namespace, NodeId};
 use std::cell::Cell;
@@ -268,6 +269,9 @@ impl StyleEngine {
             }
             let parent_style = doc.parent(el).and_then(|parent| out.get(&parent));
             resolve_inherited_keywords(&mut cs, parent_style);
+            // `rem` on the root element itself refers to the initial size.
+            let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
+            compute_font_size(&mut cs, parent_style, root_px);
             if let Some(parent_cs) = parent_style {
                 let inherited: Vec<(String, String)> = parent_cs
                     .props
@@ -280,6 +284,7 @@ impl StyleEngine {
                 }
             }
             out.insert(el, cs);
+            let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             // pseudo-element styles (no inheritance from the element itself,
             // but they do inherit in CSS — approximate with the element style)
             for pe in BOX_PSEUDOS {
@@ -311,12 +316,14 @@ impl StyleEngine {
                 if pe == PseudoElement::Backdrop {
                     // The backdrop has no originating-element inheritance.
                     resolve_inherited_keywords(&mut pcs, None);
+                    compute_font_size(&mut pcs, None, root_px);
                     pseudo_out.insert((el, pe), pcs);
                     continue;
                 }
                 // pseudo-elements inherit from their originating element
                 let element_style = out.get(&el);
                 resolve_inherited_keywords(&mut pcs, element_style);
+                compute_font_size(&mut pcs, element_style, root_px);
                 if let Some(el_cs) = element_style {
                     for (k, v) in &el_cs.props {
                         if is_inherited_property(k) {
@@ -383,11 +390,80 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         );
         return valid.then_some(declaration).into_iter().collect();
     }
+    if declaration.name == "font" {
+        return font_declarations(declaration);
+    }
     if declaration.name.starts_with("border") {
         borders::cascade_declarations(declaration)
     } else {
         lists::cascade_declarations(declaration)
     }
+}
+
+/// Add the longhands of a `font` shorthand, so that each one cascades and
+/// inherits. The shorthand itself is kept for consumers that read it.
+fn font_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let value = tokens_to_string(&declaration.value);
+    let longhands = match value.trim().to_ascii_lowercase().as_str() {
+        keyword @ ("inherit" | "initial" | "unset") => {
+            ["font-style", "font-weight", "font-size", "font-family"]
+                .map(|name| format!("{name}: {keyword}"))
+                .join(";")
+        }
+        _ => match parse_font_shorthand(&value) {
+            Some(font) => {
+                let style = if font.italic { "italic" } else { "normal" };
+                let mut longhands = format!(
+                    "font-style: {style}; font-weight: {}; font-size: {}",
+                    font.weight, font.size
+                );
+                if !font.family.is_empty() {
+                    longhands.push_str(&format!("; font-family: {}", font.family));
+                }
+                longhands
+            }
+            None => String::new(),
+        },
+    };
+    let mut declarations = parser::parse_declarations(&longhands);
+    for longhand in &mut declarations {
+        longhand.important = declaration.important;
+    }
+    declarations.insert(0, declaration);
+    declarations
+}
+
+/// Replace a specified `font-size` with its computed pixel value. This has to
+/// happen before inheritance: a child inherits the size, not `90%` or `1.5em`.
+fn compute_font_size(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, root_px: f64) {
+    let Some(value) = style.props.get("font-size") else { return };
+    let parent_px = font_size_px(parent);
+    let value = value.trim().to_ascii_lowercase();
+    let px = if value == "initial" {
+        Some(16.0)
+    } else {
+        font_size_keyword(&value, parent_px).or_else(|| {
+            parse_length(&Tokenizer::tokenize(&value), parent_px, root_px, Some(parent_px))
+        })
+    };
+    match px.filter(|px| *px >= 0.0 && value != "auto") {
+        Some(px) => {
+            style.props.insert("font-size".into(), format!("{px}px"));
+        }
+        // `inherit`, `unset` and unsupported values take the parent's size.
+        None => {
+            style.props.remove("font-size");
+        }
+    }
+}
+
+/// The pixel value of an already computed `font-size`.
+fn font_size_px(style: Option<&ComputedStyle>) -> f64 {
+    style
+        .and_then(|style| style.get("font-size"))
+        .and_then(|value| value.strip_suffix("px"))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(16.0)
 }
 
 fn is_revert(declaration: &MatchedDeclaration) -> bool {
