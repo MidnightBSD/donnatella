@@ -24,6 +24,7 @@ mod form_widgets;
 mod forms;
 mod frames;
 mod image_map;
+mod link_focus;
 mod table_accessibility;
 mod webview;
 
@@ -371,7 +372,7 @@ fn build_ui(app: &Application) {
                         activate_focused_control(&tab, &path, &url_entry, &status);
                     }
                 }
-                gtk4::gdk::Key::space if !is_text && tag != "area" => {
+                gtk4::gdk::Key::space if !is_text && !matches!(tag.as_str(), "a" | "area") => {
                     activate_focused_control(&tab, &path, &url_entry, &status);
                 }
                 gtk4::gdk::Key::Down | gtk4::gdk::Key::Up if tag == "select" => {
@@ -1411,11 +1412,17 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let paint = |tree: &donnatella_layout::BoxTree| {
             let resources = donnatella_render::ImageResources { elements: &images, markers: &markers, posters: &posters };
             let surface = donnatella_render::render_to_surface_with_resources(paint_width, height, tree, resources, &metrics)?;
-            if let Some(area) = forms.focus_target(&doc) {
-                if let Some(image) = forms.map_area_image(&doc, area) {
+            if let Some(focused) = forms.focus_target(&doc) {
+                if let Some(image) = forms.map_area_image(&doc, focused) {
                     if let Some(image_box) = image_map::image_box(&tree.root, image) {
-                        if let Some(bounds) = image_map::focus_bounds(&doc, area, box_rect(image_box), image_box.natural_size) {
+                        if let Some(bounds) = image_map::focus_bounds(&doc, focused, box_rect(image_box), image_box.natural_size) {
                             image_map::paint_focus(&surface, bounds)?;
+                        }
+                    }
+                } else if link_focus::is_link(&doc, focused) {
+                    if let Some(rects) = link_focus::fragments(&doc, &tree.root).get(&focused) {
+                        for &rect in rects {
+                            image_map::paint_focus(&surface, rect)?;
                         }
                     }
                 }
@@ -1645,17 +1652,18 @@ fn edit_focused_value(page: &Rc<RefCell<PageState>>, path: &[usize], edit: impl 
 
 fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     let page = &tab.page;
-    let (target, modal) = with_document(page, |doc| {
+    let (target, modal, link_rect) = with_document(page, |doc| {
         let modal = doc.active_modal_dialog().is_some();
-        let target = {
+        let (target, link_rect) = {
             let state = page.borrow();
             let tree = state.tree.lock().unwrap();
+            let links = tree.as_ref().map(|tree| link_focus::fragments(doc, &tree.root)).unwrap_or_default();
             let mut controls = Vec::new();
             for node in doc.get_elements_by_tag_name("*") {
                 if !disclosure_visible(doc, node) {
                     continue;
                 }
-                if labelable(doc, node) && !is_disabled(doc, node)
+                if links.contains_key(&node) || labelable(doc, node) && !is_disabled(doc, node)
                     || doc.summary_details(node).is_some()
                     || doc.is_html_element(node, "details") && doc.details_summary(node).is_none()
                 {
@@ -1681,7 +1689,9 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
             let next = current.and_then(|target| controls.iter().position(|entry| entry.2 == target))
                 .map_or(0, |index| index + 1);
             let next = if modal && next == controls.len() { 0 } else { next };
-            controls.get(next).map(|entry| entry.2)
+            let target = controls.get(next).map(|entry| entry.2);
+            let rect = target.and_then(|(node, _)| links.get(&node)?.first().copied());
+            (target, rect)
         };
         let mut state = page.borrow_mut();
         match target {
@@ -1690,13 +1700,13 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
             None => state.forms.focus = None,
         }
         let target = target.map(|(node, image)| image.unwrap_or(node));
-        (target, modal)
+        (target, modal, link_rect)
     }).unwrap_or_default();
 
     rerender_page(page);
     if let Some(node) = target {
         if let (Some((_, y, _, height)), Some(scrolled)) = (
-            control_rect(page, node),
+            link_rect.or_else(|| control_rect(page, node)),
             tab.webview.ancestor(ScrolledWindow::static_type()).and_then(|w| w.downcast::<ScrolledWindow>().ok()),
         ) {
             let adjustment = scrolled.vadjustment();
@@ -1852,6 +1862,10 @@ fn perform_control_action(
 fn activate_focused_control(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
     let action = with_document(&tab.page, |doc| {
         let node = path_to_node(doc, path)?;
+        if link_focus::is_link(doc, node) {
+            let href = doc.get_attribute(node, "href")?;
+            return Some((link_action(doc, node, image_map::link_url(doc, href)), None));
+        }
         if doc.is_html_element(node, "area") {
             let image = tab.page.borrow().forms.map_area_image(doc, node)?;
             with_image_box(&tab.page, image, |b| image_map::focus_bounds(doc, node, box_rect(b), b.natural_size)).flatten()?;

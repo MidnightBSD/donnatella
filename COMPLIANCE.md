@@ -1294,6 +1294,20 @@ The isolated GTK test followed a default `_blank` link, opened and reused a
 named tab, and navigated a named iframe from its parent page.
 [HTML base target rules](https://html.spec.whatwg.org/multipage/semantics.html#the-base-element).
 
+### Keyboard navigation for links
+
+Rendered HTML and XHTML anchors with `href` are in the same Tab order as
+form controls and image-map areas. Positive `tabindex` values take
+precedence, negative values skip sequential focus, and Shift+Tab reverses
+the order. The browser draws focus rings around visible link fragments and
+Enter follows the same target rules as a pointer click. Hidden links are
+skipped. Script-driven focus and browser focus inside embedded documents
+remain open.
+
+An isolated GTK test verified the focus rings, positive and reverse Tab
+order, and Enter navigation into a new tab through `base target`.
+
+
 ### Document base URLs
 
 HTML and XHTML `base` elements expose `HTMLBaseElement.href` and `target`.
