@@ -254,7 +254,7 @@ impl StyleEngine {
                 props: resolve_winners(&matched),
             };
             let parent_style = doc.parent(el).and_then(|parent| out.get(&parent));
-            resolve_list_keywords(&mut cs, parent_style);
+            resolve_inherited_keywords(&mut cs, parent_style);
             if let Some(parent_cs) = parent_style {
                 let inherited: Vec<(String, String)> = parent_cs
                     .props
@@ -284,11 +284,12 @@ impl StyleEngine {
                 // Markers inherit the item's resolved font and color in
                 // box construction, where relative lengths are already known.
                 if pe == PseudoElement::Marker {
+                    resolve_inherited_keywords(&mut pcs, out.get(&el));
                     pcs.props.retain(|name, value| {
                         matches!(
                             name.as_str(),
                             "content" | "color" | "font" | "font-family" | "font-size"
-                                | "font-style" | "font-weight" | "counter-reset" | "counter-increment" | "counter-set"
+                                | "font-style" | "font-weight" | "quotes" | "counter-reset" | "counter-increment" | "counter-set"
                         ) && !matches!(value.to_ascii_lowercase().as_str(), "inherit" | "unset")
                     });
                     pseudo_out.insert((el, pe), pcs);
@@ -296,7 +297,7 @@ impl StyleEngine {
                 }
                 // pseudo-elements inherit from their originating element
                 let element_style = out.get(&el);
-                resolve_list_keywords(&mut pcs, element_style);
+                resolve_inherited_keywords(&mut pcs, element_style);
                 if let Some(el_cs) = element_style {
                     for (k, v) in &el_cs.props {
                         if is_inherited_property(k) {
@@ -354,8 +355,8 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
     )
 }
 
-fn resolve_list_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
-    for (name, initial) in LONGHANDS {
+fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
+    for (name, initial) in LONGHANDS.into_iter().chain([("quotes", "auto")]) {
         let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {
             Some("initial") => initial,
             Some("inherit" | "unset") => {

@@ -153,8 +153,66 @@ enum Operation {
     Set(usize, i32),
 }
 
+#[derive(Clone, Copy)]
+enum Quote {
+    Open,
+    Close,
+    NoOpen,
+    NoClose,
+}
+
+impl Quote {
+    fn parse(keyword: &str) -> Option<Self> {
+        match keyword.to_ascii_lowercase().as_str() {
+            "open-quote" => Some(Self::Open),
+            "close-quote" => Some(Self::Close),
+            "no-open-quote" => Some(Self::NoOpen),
+            "no-close-quote" => Some(Self::NoClose),
+            _ => None,
+        }
+    }
+
+    fn append(self, depth: &mut usize, pairs: &[String], text: &mut String) {
+        let closing = matches!(self, Self::Close | Self::NoClose);
+        if closing {
+            if *depth == 0 {
+                return;
+            }
+            *depth -= 1;
+        }
+        if !pairs.is_empty() && matches!(self, Self::Open | Self::Close) {
+            let index = (*depth).min(pairs.len() / 2 - 1) * 2 + usize::from(closing);
+            text.push_str(&pairs[index]);
+        }
+        if !closing {
+            *depth += 1;
+        }
+    }
+}
+
+fn quote_pairs(value: Option<&str>) -> Vec<String> {
+    if value.is_some_and(|value| value.eq_ignore_ascii_case("none")) {
+        return Vec::new();
+    }
+    if let Some(value) = value {
+        let pairs: Option<Vec<_>> = Tokenizer::tokenize(value)
+            .into_iter()
+            .filter(|token| *token != Token::WhiteSpace)
+            .map(|token| match token {
+                Token::Str(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        if let Some(pairs) = pairs.filter(|pairs| !pairs.is_empty() && pairs.len() % 2 == 0) {
+            return pairs;
+        }
+    }
+    ["“", "”", "‘", "’"].map(str::to_owned).into()
+}
+
 enum ContentPart {
     Text(String),
+    Quote(Quote),
     Attribute(String),
     Counter {
         name: String,
@@ -169,10 +227,14 @@ fn generated_content_parts(value: &str) -> Option<Vec<ContentPart>> {
         .into_iter()
         .filter(|token| *token != Token::WhiteSpace);
     let mut parts = Vec::new();
-    let mut has_function = false;
+    let mut requires_resolution = false;
     while let Some(token) = tokens.next() {
         match token {
             Token::Str(text) => parts.push(ContentPart::Text(text)),
+            Token::Ident(keyword) => {
+                parts.push(ContentPart::Quote(Quote::parse(&keyword)?));
+                requires_resolution = true;
+            }
             Token::Function(function) if function.eq_ignore_ascii_case("attr") => {
                 let Token::Ident(name) = tokens.next()? else {
                     return None;
@@ -181,7 +243,7 @@ fn generated_content_parts(value: &str) -> Option<Vec<ContentPart>> {
                     return None;
                 }
                 parts.push(ContentPart::Attribute(name));
-                has_function = true;
+                requires_resolution = true;
             }
             Token::Function(function)
                 if function.eq_ignore_ascii_case("counter")
@@ -217,16 +279,17 @@ fn generated_content_parts(value: &str) -> Option<Vec<ContentPart>> {
                     separator,
                     style,
                 });
-                has_function = true;
+                requires_resolution = true;
             }
             _ => return None,
         }
     }
-    has_function.then_some(parts)
+    requires_resolution.then_some(parts)
 }
 
 enum ContentRead {
     Text(String),
+    Quote(Quote),
     Counters {
         ids: Vec<usize>,
         separator: String,
@@ -234,11 +297,17 @@ enum ContentRead {
     },
 }
 
+struct GeneratedContent {
+    key: (NodeId, PseudoElement),
+    reads: Vec<ContentRead>,
+    quotes: Vec<String>,
+}
+
 #[derive(Default)]
 struct Event {
     operations: Vec<Operation>,
     ordinal: Option<(NodeId, usize)>,
-    content: Option<((NodeId, PseudoElement), Vec<ContentRead>)>,
+    content: Option<GeneratedContent>,
 }
 
 #[derive(Default)]
@@ -431,10 +500,17 @@ impl CounterTree {
         // Store only the identities actually queried by the content. Replay
         // reads their values after this event's reset, increment, and set.
         if let Some(parts) = generated_content_parts(content) {
+            let quotes = if parts.iter().any(|part| matches!(part, ContentPart::Quote(_))) {
+                let inherited = input.styles.get(&key.0).and_then(|style| style.get("quotes"));
+                quote_pairs(style.get("quotes").or(inherited))
+            } else {
+                Vec::new()
+            };
             let reads = parts
                 .into_iter()
                 .map(|part| match part {
                     ContentPart::Text(text) => ContentRead::Text(text),
+                    ContentPart::Quote(quote) => ContentRead::Quote(quote),
                     ContentPart::Attribute(name) => ContentRead::Text(
                         input
                             .doc
@@ -471,7 +547,7 @@ impl CounterTree {
                     }
                 })
                 .collect();
-            event.content = Some((key, reads));
+            event.content = Some(GeneratedContent { key, reads, quotes });
         }
         if !event.operations.is_empty() || event.content.is_some() || event.ordinal.is_some() {
             self.events.push(event);
@@ -592,6 +668,7 @@ impl CounterTree {
         }
         let mut values: Vec<i64> = self.instances.iter().map(Instance::initial_value).collect();
         let mut results = CounterResults::default();
+        let mut quote_depth = 0;
         for event in self.events {
             for operation in event.operations {
                 match operation {
@@ -608,11 +685,12 @@ impl CounterTree {
             if let Some((node, id)) = event.ordinal {
                 results.ordinals.insert(node, bounded_i32(values[id]));
             }
-            if let Some((key, reads)) = event.content {
+            if let Some(GeneratedContent { key, reads, quotes }) = event.content {
                 let mut text = String::new();
                 for read in reads {
                     match read {
                         ContentRead::Text(part) => text.push_str(&part),
+                        ContentRead::Quote(quote) => quote.append(&mut quote_depth, &quotes, &mut text),
                         ContentRead::Counters {
                             ids,
                             separator,
@@ -815,6 +893,33 @@ mod tests {
         assert_eq!(generated[&(read, PseudoElement::Before)], "item 2.7");
         assert_eq!(generated[&(outer, PseudoElement::After)], "7");
         assert_eq!(generated[&(next, PseudoElement::Before)], "2");
+    }
+
+    #[test]
+    fn generated_quotes_follow_document_order_and_marker_overrides() {
+        let doc = donnatella_html::parse(
+            "<section id=outer><p id=inner>text</p><p id=hidden>text</p></section>\
+             <ol><li id=item>text</li></ol>",
+        );
+        let css = r#"
+            body { quotes: "<" ">" "[" "]"; }
+            #outer::before { content: no-open-quote; }
+            #outer::after { content: no-close-quote close-quote; }
+            #inner::before { content: open-quote "text"; }
+            #inner::after { content: close-quote; }
+            #hidden::before { quotes: none; content: open-quote close-quote; }
+            li::marker { content: open-quote counter(list-item) close-quote " "; }
+            #item::marker { quotes: "«" "»"; }
+        "#;
+        let (styles, pseudo) = style_document_full(&doc, css, None);
+        let generated = resolve_counters(&doc, &styles, &pseudo, &CounterStyles::default()).generated_content;
+        let text = |id, element| generated[&(doc.get_element_by_id(id).unwrap(), element)].as_str();
+        assert_eq!(text("outer", PseudoElement::Before), "");
+        assert_eq!(text("inner", PseudoElement::Before), "[text");
+        assert_eq!(text("inner", PseudoElement::After), "]");
+        assert_eq!(text("hidden", PseudoElement::Before), "");
+        assert_eq!(text("outer", PseudoElement::After), "");
+        assert_eq!(text("item", PseudoElement::Marker), "«1» ");
     }
 
     #[test]

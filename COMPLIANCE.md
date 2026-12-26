@@ -249,8 +249,9 @@ Newly supported in the cascade → box tree → layout → paint pipeline
   Inside markers participate in inline layout. Outside markers use the item's
   top-left placement approximation. List shorthands expand before the cascade.
   Marker boxes support string values, URL images, linear and centered radial
-  gradients, and basic `::marker` content,
-  color, and font styling. Ordered lists use signed document-order counters,
+  gradients, and basic `::marker` content, color, and font styling.
+  Generated quote keywords honor explicit inherited or overridden quote pairs,
+  with fixed English-style defaults for `quotes: auto`. Ordered lists use signed document-order counters,
   including `ol[start]`, `ol[reversed]`, and `li[value]`. CSS reset, increment,
   set, and generated `counter()`/`counters()` share that evaluator. Invalid
   counter declarations are filtered before cascade selection. Integer counter
