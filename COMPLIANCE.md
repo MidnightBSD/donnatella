@@ -1338,8 +1338,10 @@ and `multiple` setting. The selected files stay with the current child
 response through resize and enter multipart submissions as file parts.
 A replaced child cannot receive a previous chooser's result. Child select
 controls use native GTK popovers, retain choices for form submission, and
-support Up/Down selection for single selects. Child scripts, scrollbars,
-draggable borders, and frame history remain open.
+support Up/Down selection for single selects. Isolated GTK fixtures verified
+repeated arrow-key selection in an iframe and keyboard selection in an HTML4
+frame's popover. Both skipped disabled options and submitted the chosen value.
+Child scripts, scrollbars, draggable borders, and frame history remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open

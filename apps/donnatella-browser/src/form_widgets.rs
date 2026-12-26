@@ -159,7 +159,7 @@ pub(crate) fn show_select(
     scroller.set_max_content_height(280);
     popover.set_child(Some(&scroller));
 
-    if multiple {
+    let focus_row = if multiple {
         let callback = Rc::new(callback);
         let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         for choice in choices {
@@ -172,6 +172,7 @@ pub(crate) fn show_select(
             list.append(&item);
         }
         scroller.set_child(Some(&list));
+        None
     } else {
         let list = gtk4::ListBox::new();
         list.set_activate_on_single_click(true);
@@ -185,6 +186,33 @@ pub(crate) fn show_select(
                 list.select_row(Some(&row));
             }
         }
+        let enabled: Vec<_> = choices.iter().enumerate()
+            .filter_map(|(index, choice)| (!choice.disabled).then_some(index as i32))
+            .collect();
+        let first_enabled = enabled.first().and_then(|&index| list.row_at_index(index));
+        let focus_row = list.selected_row().or(first_enabled);
+        let list_for_key = list.downgrade();
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if !matches!(key, gdk::Key::Down | gdk::Key::Up) {
+                return glib::Propagation::Proceed;
+            }
+            let Some(list) = list_for_key.upgrade() else { return glib::Propagation::Proceed };
+            let selected = list.selected_row()
+                .and_then(|row| enabled.iter().position(|&index| index == row.index()));
+            let next = if key == gdk::Key::Down {
+                selected.map_or(0, |index| index + 1)
+            } else {
+                selected.map_or(enabled.len().saturating_sub(1), |index| index.saturating_sub(1))
+            };
+            if let Some(row) = enabled.get(next).and_then(|&index| list.row_at_index(index)) {
+                list.select_row(Some(&row));
+                row.grab_focus();
+            }
+            glib::Propagation::Stop
+        });
+        list.add_controller(keys);
         let weak_popover = popover.downgrade();
         list.connect_row_activated(move |_, row| {
             if let Some(choice) = choices
@@ -198,7 +226,8 @@ pub(crate) fn show_select(
             }
         });
         scroller.set_child(Some(&list));
-    }
+        focus_row
+    };
 
     // Give the custom anchor no references back from its popover. Remove
     // the child on both dismissal and destruction of its anchor surface.
@@ -225,6 +254,9 @@ pub(crate) fn show_select(
     });
     popover.popup();
     popover.present();
+    if let Some(row) = focus_row {
+        row.grab_focus();
+    }
 }
 
 fn option_label(text: &str) -> gtk4::Label {
