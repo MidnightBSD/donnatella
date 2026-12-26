@@ -90,3 +90,24 @@ fn author_box_shorthands_override_built_in_longhands() {
         assert_eq!((found[0].0, found[0].1), (0.0, 0.0), "{css}");
     }
 }
+
+#[test]
+fn deeply_nested_floated_tables_lay_out_in_linear_time() {
+    fn run() {
+        // Doubling the work per level would take minutes at this depth.
+        for (open, close) in [
+            ("<table style='float:left'><tr><td>", "</td></tr></table>"),
+            ("<div style='float:left'><table><tr><td>", "</td></tr></table></div>"),
+        ] {
+            let body = format!("{}x{}", open.repeat(20), close.repeat(20));
+            layout("", &body);
+        }
+    }
+    // table recursion needs more than a test thread's stack in debug builds
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}

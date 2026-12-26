@@ -2877,36 +2877,40 @@ fn layout_float(
         .sum::<f64>();
     let border_box = b.props.box_sizing == crate::box_tree::BoxSizing::BorderBox;
     let original_width = b.props.width;
-    // The border-box width, which decides where the float goes.
-    let width = if matches!(b.props.display, Display::Table) {
-        // tables size themselves
-        let mut probe = b.clone();
-        layout_table_f(&mut probe, 0.0, 0.0, available, l, &mut Vec::new(), cb);
-        probe.width
-    } else {
-        let specified = match original_width {
-            Some(w) => l.resolve_len(&w, &b.props, Some(content_width)),
-            None => {
-                let shrink = if matches!(b.props.display, Display::Grid) {
-                    available
-                } else {
-                    max_content_width(b, l)
-                        .ceil()
-                        .min(min_content_width(b, l).ceil().max(available))
-                };
-                if border_box { shrink } else { (shrink - pad_border).max(0.0) }
-            }
-        };
-        let specified = l.clamp_width(specified, &b.props, content_width);
-        // pin it so layout does not resolve a percentage a second time
-        b.props.width = Some(Length::Px(specified));
-        if border_box { specified } else { specified + pad_border }
-    };
-    let outer_width = ml + width + mr;
     let float_side = b.props.float;
-    let (x, y) = place_float(floats, float_side, content_x, content_width, y, outer_width, 1.0);
     // A float holds its own floats: they neither see nor affect outer ones.
     let mut inner = Vec::new();
+    // A table's width is only known once it is laid out. Lay it out just once
+    // and move it: a trial layout would double the work at every nesting level.
+    if matches!(b.props.display, Display::Table) {
+        layout_block_f(b, 0.0, 0.0, content_width, l, &mut inner, cb);
+        let height = b.y + b.height + mb;
+        let outer_width = ml + b.width + mr;
+        let (x, y) = place_float(floats, float_side, content_x, content_width, y, outer_width, 1.0);
+        translate(b, x, y);
+        floats.push(FloatRect { x, y, w: outer_width, h: height, side: float_side });
+        return;
+    }
+    // The border-box width, which decides where the float goes.
+    let specified = match original_width {
+        Some(w) => l.resolve_len(&w, &b.props, Some(content_width)),
+        None => {
+            let shrink = if matches!(b.props.display, Display::Grid) {
+                available
+            } else {
+                max_content_width(b, l)
+                    .ceil()
+                    .min(min_content_width(b, l).ceil().max(available))
+            };
+            if border_box { shrink } else { (shrink - pad_border).max(0.0) }
+        }
+    };
+    let specified = l.clamp_width(specified, &b.props, content_width);
+    // pin it so layout does not resolve a percentage a second time
+    b.props.width = Some(Length::Px(specified));
+    let width = if border_box { specified } else { specified + pad_border };
+    let outer_width = ml + width + mr;
+    let (x, y) = place_float(floats, float_side, content_x, content_width, y, outer_width, 1.0);
     layout_block_f(b, x, y, content_width, l, &mut inner, cb);
     b.props.width = original_width;
     // and it grows to contain them
@@ -3123,14 +3127,50 @@ fn block_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     widest.max(row)
 }
 
+/// Max-content width of a table: the sum of its widest cell in each column.
+/// This only measures. Running table layout here is exponential when tables
+/// are nested.
+fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
+    fn measure(b: &BoxNode, l: &Layout, columns: &mut Vec<f64>, other: &mut f64) {
+        for child in &b.children {
+            match child.props.display {
+                Display::TableRowGroup => measure(child, l, columns, other),
+                Display::TableRow => {
+                    let mut column = 0;
+                    for cell in &child.children {
+                        let span = cell.colspan.max(1);
+                        if columns.len() < column + span {
+                            columns.resize(column + span, 0.0);
+                        }
+                        let share = outer_max_content_width(cell, l) / span as f64;
+                        for width in &mut columns[column..column + span] {
+                            *width = width.max(share);
+                        }
+                        column += span;
+                    }
+                }
+                // captions and loose content
+                _ => *other = other.max(outer_max_content_width(child, l)),
+            }
+        }
+    }
+    let (mut columns, mut other) = (Vec::new(), 0.0);
+    measure(table, l, &mut columns, &mut other);
+    let spacing = if table.props.border_collapse {
+        0.0
+    } else {
+        l.resolve_len(&table.props.border_spacing[0], &table.props, None)
+    };
+    let cells = columns.iter().sum::<f64>() + spacing * (columns.len() + 1) as f64;
+    cells.max(other) + inline_padding_and_border(&table.props, l)
+}
+
 /// Max-content width of a child's margin box.
 fn outer_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     let margins = l.resolve_len(&b.props.margin[1], &b.props, None)
         + l.resolve_len(&b.props.margin[3], &b.props, None);
     let width = if matches!(b.props.display, Display::Table) && b.props.width.is_none() {
-        let mut probe = b.clone();
-        layout_table_f(&mut probe, 0.0, 0.0, 1e6, l, &mut Vec::new(), (0.0, 0.0, 1e6, 0.0));
-        probe.width
+        table_max_content_width(b, l)
     } else if b.props.width.is_some() && b.props.box_sizing != crate::box_tree::BoxSizing::BorderBox {
         max_content_width(b, l) + inline_padding_and_border(&b.props, l)
     } else {
