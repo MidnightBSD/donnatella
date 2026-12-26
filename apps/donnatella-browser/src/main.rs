@@ -2635,21 +2635,24 @@ fn move_select(tab: &Tab, path: &[usize], forward: bool) {
     let page = &tab.page;
     with_document(page, |doc| {
         let Some(select) = path_to_node(doc, path) else { return };
-        if doc.has_attribute(select, "multiple") || is_disabled(doc, select) {
-            return;
-        }
-        let mut state = page.borrow_mut();
-        state.forms.apply(doc);
-        let mut available: Vec<_> = options(doc, select).into_iter().filter(|option| !option.disabled).collect();
-        if !forward {
-            available.reverse();
-        }
-        let next = available.iter().position(|option| option.selected).map_or(0, |index| index + 1);
-        if let Some(option) = available.get(next) {
-            state.forms.select(doc, select, option.node, true);
-        }
+        step_select(doc, &mut page.borrow_mut().forms, select, forward);
     });
     rerender_page(page);
+}
+
+fn step_select(doc: &mut Document, forms: &mut FormState, select: NodeId, forward: bool) {
+    if doc.has_attribute(select, "multiple") || is_disabled(doc, select) {
+        return;
+    }
+    forms.apply(doc);
+    let mut available: Vec<_> = options(doc, select).into_iter().filter(|option| !option.disabled).collect();
+    if !forward {
+        available.reverse();
+    }
+    let next = available.iter().position(|option| option.selected).map_or(0, |index| index + 1);
+    if let Some(option) = available.get(next) {
+        forms.select(doc, select, option.node, true);
+    }
 }
 
 fn link_action(doc: &Document, node: NodeId, url: String) -> ControlAction {
@@ -2954,6 +2957,10 @@ fn child_control_key(page: &Rc<RefCell<PageState>>, focus: frames::Focus, key: g
             frame.forms.edit(doc, &path, |value| value.push('\n'));
             ControlAction::Refresh
         }
+        Key::Down | Key::Up if doc.is_html_element(node, "select") => {
+            step_select(&mut doc.clone(), &mut frame.forms, node, key == Key::Down);
+            ControlAction::Refresh
+        }
         Key::Return | Key::KP_Enter if text => implicit_form_action(&mut doc.clone(), &mut frame.forms, node),
         Key::Return | Key::KP_Enter => activate_control(&mut doc.clone(), &mut frame.forms, node, (0, 0)),
         Key::space if !text => activate_control(&mut doc.clone(), &mut frame.forms, node, (0, 0)),
@@ -3118,6 +3125,44 @@ fn perform_child_control_action(
                 }
                 frames::Target::New(name) => open_target(page, request, name),
             }
+        }
+        ControlAction::Select { path, choices, multiple } => {
+            let Some(host) = with_document(page, |doc| {
+                frames::InlineTarget::from_document(doc, source.node())
+            }).flatten() else { return false };
+            let (x, y, navigation, document_token) = {
+                let page = page.borrow();
+                let state = page.child_frames(source).lock().unwrap();
+                if state.presented != state.generation { return false; }
+                let Some(frame) = state.child(source.node()) else { return false };
+                let Some(node) = path_to_node(&frame.document, &path) else { return false };
+                let Some([x, y, width, height]) = frame.control_anchor(node) else { return false };
+                (x + width / 2.0, y + height, page.navigation_seq, frame.document_token.clone())
+            };
+            let page = Rc::downgrade(page);
+            let callback_widget = widget.downgrade();
+            form_widgets::show_select(widget, x, y, choices, multiple, move |option, active| {
+                let (Some(page), Some(widget)) = (page.upgrade(), callback_widget.upgrade()) else { return };
+                if page.borrow().navigation_seq != navigation
+                    || !with_document(&page, |doc| {
+                        host.resolve(doc) == Some(source.node()) && disclosure_visible(doc, source.node())
+                    }).unwrap_or(false)
+                {
+                    return;
+                }
+                {
+                    let page = page.borrow();
+                    let mut state = page.child_frames(source).lock().unwrap();
+                    if !state.child_document_is_current(source.node(), &document_token) {
+                        return;
+                    }
+                    let Some(frame) = state.child_mut(source.node()) else { return };
+                    let Some(node) = path_to_node(&frame.document, &path) else { return };
+                    if !frame.document.is_html_element(node, "select") { return; }
+                    frame.forms.select(&frame.document, node, option, active);
+                }
+                repaint_child_controls(&page, &widget, source);
+            });
         }
         _ => {}
     }

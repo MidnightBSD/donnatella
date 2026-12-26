@@ -283,11 +283,17 @@ pub(crate) struct ChildFocusTarget {
 }
 
 pub(crate) fn form_control(doc: &Document, node: NodeId) -> bool {
-    let kind = input_type(doc, node);
     ["input", "textarea", "button"].into_iter().any(|tag| doc.is_html_element(node, tag))
+        || doc.is_html_element(node, "select")
+}
+
+fn form_control_enabled(doc: &Document, node: NodeId) -> bool {
+    let kind = input_type(doc, node);
+    form_control(doc, node)
         && !is_disabled(doc, node)
         && (text_like(doc, node) || is_submit_button(doc, node)
             || doc.is_html_element(node, "button")
+            || doc.is_html_element(node, "select")
             || doc.is_html_element(node, "input") && matches!(kind.as_str(), "checkbox" | "radio" | "reset" | "file"))
 }
 
@@ -298,7 +304,7 @@ fn control_boxes(doc: &Document, root: &donnatella_layout::BoxNode, bounds: &mut
     if root.kind == donnatella_layout::BoxKind::Replaced && root.width > 0.0 && root.height > 0.0
         && root.props.visibility == donnatella_layout::Visibility::Visible
     {
-        if let Some(node) = root.element.filter(|&node| form_control(doc, node)) {
+        if let Some(node) = root.element.filter(|&node| form_control_enabled(doc, node)) {
             bounds.insert(node, vec![(root.x, root.y, root.width, root.height)]);
         }
     }
@@ -576,7 +582,7 @@ impl FrameState {
     pub(crate) fn focused_control(&self, frame: NodeId) -> Option<NodeId> {
         let child = self.child(frame)?;
         let selected = self.selected_node(child)?;
-        form_control(&child.document, selected).then_some(selected)
+        form_control_enabled(&child.document, selected).then_some(selected)
     }
 
     pub(crate) fn child_mut(&mut self, node: NodeId) -> Option<&mut FrameContent> {
@@ -679,12 +685,29 @@ impl FrameContent {
         let [cx, cy] = self.child_position(x, y)?;
         let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
         let node = hit_control(&self.document, hit)?;
-        if !form_control(&self.document, node) {
+        if !form_control_enabled(&self.document, node) {
             return None;
         }
         let (left, top, _, _) = self.targets.iter().find(|target| target.node == node)
             .and_then(|target| target.rects.first()).copied().unwrap_or((cx, cy, 0.0, 0.0));
         Some((node, ((cx - left).max(0.0) as u32, (cy - top).max(0.0) as u32)))
+    }
+
+    pub(crate) fn control_anchor(&self, node: NodeId) -> Option<[f64; 4]> {
+        let (x, y, width, height) = self.targets.iter().find(|target| target.node == node)?
+            .rects.first().copied()?;
+        let [left, top, frame_width, frame_height] = self.slot.bounds;
+        if self.image.width == 0 || self.image.height == 0 || frame_width <= 0.0 || frame_height <= 0.0 {
+            return None;
+        }
+        let scale_x = frame_width / f64::from(self.image.width);
+        let scale_y = frame_height / f64::from(self.image.height);
+        Some([
+            left + (x - self.offset[0]) * scale_x,
+            top + (y - self.offset[1]) * scale_y,
+            width * scale_x,
+            height * scale_y,
+        ])
     }
 
     pub(crate) fn paint_controls(&self, metrics: &donnatella_render::PangoMetrics) -> Option<FormPaint> {
@@ -842,6 +865,33 @@ mod navigation_tests {
         assert!(state.advance_element_focus(1, true).is_none());
         state.reset_scroll(1);
         assert!(state.focused_link_action(1).is_none());
+    }
+
+    #[test]
+    fn child_select_is_a_focusable_control_with_a_frame_anchor() {
+        let slot = FrameSlot { node: 1, name: None, src: None, bounds: [20.0, 30.0, 200.0, 100.0] };
+        let child = crate::embedded::render_embedded_document(
+            "<form><select name=choice><option>one</option><option value=two>two</option></select></form>",
+            "https://example.test/select", "text/html", 100, 50, &|_| None,
+        ).unwrap().into_frame(slot);
+        let select = child.document.get_elements_by_tag_name("select")[0];
+        assert!(form_control(&child.document, select));
+        let [x, y, width, height] = child.control_anchor(select).expect("select has a visible box");
+        assert!(x >= 20.0 && y >= 30.0);
+        assert!(width > 0.0 && height > 0.0);
+
+        let mut child = child;
+        let choices = crate::forms::options(&child.document, select);
+        child.forms.select(&child.document, select, choices[1].node, true);
+        let mut submitted = child.document.clone();
+        child.forms.apply(&mut submitted);
+        let form = submitted.get_elements_by_tag_name("form")[0];
+        assert_eq!(
+            crate::forms::build_submission(&submitted, form, None),
+            Some(crate::forms::Submission::Get {
+                url: "https://example.test/select?choice=two".into(),
+            }),
+        );
     }
 
     #[test]

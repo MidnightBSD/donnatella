@@ -1332,8 +1332,9 @@ file chooser by click or keyboard and use the existing `accept` filters
 and `multiple` setting. The selected files stay with the current child
 response through resize and enter multipart submissions as file parts.
 A replaced child cannot receive a previous chooser's result. Child select
-popovers, scripts, scrollbars, draggable borders, and frame history remain
-open.
+controls use native GTK popovers, retain choices for form submission, and
+support Up/Down selection for single selects. Child scripts, scrollbars,
+draggable borders, and frame history remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open
