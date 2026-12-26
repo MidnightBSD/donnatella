@@ -5,7 +5,6 @@ use crate::{DOCUMENT_NODE, Document, Namespace, NodeId};
 #[derive(Debug, Default)]
 pub(crate) struct OutputState {
     default_value: Option<String>,
-    custom_error: bool,
 }
 
 impl Document {
@@ -126,14 +125,16 @@ impl Document {
         }
     }
 
-    pub fn output_custom_error(&self, node: NodeId) -> bool {
-        self.output_states
-            .get(&node)
-            .is_some_and(|state| state.custom_error)
+    pub fn custom_form_error(&self, node: NodeId) -> bool {
+        self.custom_form_errors.contains(&node)
     }
 
-    pub fn set_output_custom_error(&mut self, node: NodeId, error: bool) {
-        self.output_states.entry(node).or_default().custom_error = error;
+    pub fn set_custom_form_error(&mut self, node: NodeId, error: bool) {
+        if error {
+            self.custom_form_errors.insert(node);
+        } else {
+            self.custom_form_errors.remove(&node);
+        }
     }
 }
 

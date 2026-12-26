@@ -1310,3 +1310,20 @@ pass with a local assertion shim, loopback URLs, and substitutions for
 `URL()` and `prepend()` in the test harness. The generic URL constructor,
 cross-frame script access, and the full DOM attribute-node API remain open.
 [HTML base URL rules](https://html.spec.whatwg.org/multipage/semantics.html#the-base-element).
+
+### Embedded content DOM attributes
+
+HTML and XHTML `object`, `embed`, and `param` nodes expose
+`HTMLObjectElement`, `HTMLEmbedElement`, and `HTMLParamElement` interfaces.
+Their reflected attributes include object data, embed source, dimensions,
+MIME type, and legacy attributes such as `codeBase`, `useMap`, and
+`valueType`. An object's `form` follows the live form owner. Its validity
+object retains custom errors, while the object stays barred from form
+constraint validation.
+
+The pinned `object-constraint-validation.html` and
+`object-setcustomvalidity.html` WPT assertions pass under a local assertion
+shim. An isolated GTK test verified that assigning `object.data` loaded a
+child document and that its links still navigated. Child-document DOM and
+window access, `getSVGDocument()`, and obsolete plugin execution remain open.
+[HTML embedded elements](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).

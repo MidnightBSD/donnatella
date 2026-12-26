@@ -9,6 +9,9 @@ use super::{
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Interface {
     Base,
+    Embed,
+    Object,
+    Param,
     Time,
     Data,
     Mod,
@@ -22,6 +25,9 @@ impl Interface {
         }
         match doc.element_name(node)? {
             "base" => Some(Self::Base),
+            "embed" => Some(Self::Embed),
+            "object" => Some(Self::Object),
+            "param" => Some(Self::Param),
             "time" => Some(Self::Time),
             "data" => Some(Self::Data),
             "ins" | "del" => Some(Self::Mod),
@@ -37,24 +43,81 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 5]);
+struct Prototypes([JsObject; 8]);
+
+#[derive(Clone, Copy)]
+enum Reflection {
+    DomString,
+    UsvUrl,
+    DomUrl,
+    Boolean,
+    Unsigned,
+    NullAsEmptyString,
+}
 
 pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
+    use Reflection::*;
     let prototypes = std::array::from_fn(|_| JsObject::with_object_proto(ctx.intrinsics()));
-    let date_time = ("dateTime", "datetime", false);
-    let cite = ("cite", "cite", true);
+    let date_time = ("dateTime", "datetime", DomString);
+    let cite = ("cite", "cite", UsvUrl);
+    let value = ("value", "value", DomString);
+    let media_type = ("type", "type", DomString);
+    let name = ("name", "name", DomString);
+    let align = ("align", "align", DomString);
+    let width = ("width", "width", DomString);
+    let height = ("height", "height", DomString);
     for (interface, name, attributes) in [
         (
             Interface::Base,
             "HTMLBaseElement",
-            &[("href", "href", true), ("target", "target", false)][..],
+            &[("href", "href", UsvUrl), ("target", "target", DomString)][..],
+        ),
+        (
+            Interface::Embed,
+            "HTMLEmbedElement",
+            &[
+                ("src", "src", UsvUrl),
+                media_type,
+                width,
+                height,
+                align,
+                name,
+            ][..],
+        ),
+        (
+            Interface::Object,
+            "HTMLObjectElement",
+            &[
+                ("data", "data", UsvUrl),
+                media_type,
+                name,
+                width,
+                height,
+                align,
+                ("archive", "archive", DomString),
+                ("code", "code", DomString),
+                ("declare", "declare", Boolean),
+                ("hspace", "hspace", Unsigned),
+                ("standby", "standby", DomString),
+                ("vspace", "vspace", Unsigned),
+                ("codeBase", "codebase", DomUrl),
+                ("codeType", "codetype", DomString),
+                ("useMap", "usemap", DomString),
+                ("border", "border", NullAsEmptyString),
+            ][..],
+        ),
+        (
+            Interface::Param,
+            "HTMLParamElement",
+            &[
+                name,
+                value,
+                media_type,
+                ("valueType", "valuetype", DomString),
+            ][..],
         ),
         (Interface::Time, "HTMLTimeElement", &[date_time][..]),
-        (
-            Interface::Data,
-            "HTMLDataElement",
-            &[("value", "value", false)][..],
-        ),
+        (Interface::Data, "HTMLDataElement", &[value][..]),
         (Interface::Mod, "HTMLModElement", &[cite, date_time][..]),
         (Interface::Quote, "HTMLQuoteElement", &[cite][..]),
     ] {
@@ -95,28 +158,37 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
                 .build(),
             ctx,
         )?;
-        for &(property, attribute, url) in attributes {
+        for &(property, attribute, reflection) in attributes {
             let getter = NativeFunction::from_copy_closure(move |this, _, _| {
                 let (host, node) = receiver(this, interface)?;
                 let doc = host.doc.borrow();
-                if url {
-                    reflect_url(&doc, node, attribute)
-                } else {
-                    Ok(JsString::from(doc.get_attribute(node, attribute).unwrap_or("")).into())
+                let value = doc.get_attribute(node, attribute);
+                match reflection {
+                    UsvUrl | DomUrl => reflect_url(&doc, node, attribute),
+                    Boolean => Ok(value.is_some().into()),
+                    Unsigned => Ok(value.and_then(parse_unsigned).unwrap_or(0).into()),
+                    DomString | NullAsEmptyString => Ok(JsString::from(value.unwrap_or("")).into()),
                 }
             });
             let setter = NativeFunction::from_copy_closure(move |this, args, ctx| {
                 let (host, node) = receiver(this, interface)?;
-                let value = args
-                    .first()
-                    .unwrap_or(&JsValue::undefined())
-                    .to_string(ctx)?;
-                let value = if url {
-                    value.to_std_string_lossy()
-                } else {
-                    value.to_std_string_escaped()
+                let undefined = JsValue::undefined();
+                let input = args.first().unwrap_or(&undefined);
+                let value = match reflection {
+                    Boolean => input.to_boolean().then(String::new),
+                    Unsigned => {
+                        let number = input.to_u32(ctx)?;
+                        Some(i32::try_from(number).unwrap_or(0).to_string())
+                    }
+                    UsvUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
+                    NullAsEmptyString if input.is_null() => Some(String::new()),
+                    _ => Some(input.to_string(ctx)?.to_std_string_escaped()),
                 };
-                host.doc.borrow_mut().set_attribute(node, attribute, &value);
+                if let Some(value) = value {
+                    host.doc.borrow_mut().set_attribute(node, attribute, &value);
+                } else {
+                    host.doc.borrow_mut().remove_attribute(node, attribute);
+                }
                 host.mark_dirty();
                 Ok(JsValue::undefined())
             });
@@ -146,6 +218,15 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     }
     ctx.insert_data(Prototypes(prototypes));
     Ok(())
+}
+
+fn parse_unsigned(value: &str) -> Option<i32> {
+    let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let end = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    value[..end].parse().ok()
 }
 
 fn receiver(

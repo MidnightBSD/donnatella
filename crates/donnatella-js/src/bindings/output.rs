@@ -70,6 +70,26 @@ pub(super) fn install(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
         accessor(object, name, get, set, ctx)?;
     }
     readonly(object, "type", js_string!("output"), ctx)?;
+    install_barred_validation(object, cap, ctx)?;
+
+    let tokens = for_tokens(cap, ctx)?;
+    let getter = nf(
+        NativeFunction::from_copy_closure_with_captures(
+            |_, _, tokens: &JsObject, _| Ok(tokens.clone().into()),
+            tokens,
+        ),
+        ctx,
+    );
+    let setter = function(cap, set_for_value, ctx);
+    accessor(object, "htmlFor", getter, Some(setter), ctx)
+}
+
+/// Validation state for elements that never block form submission.
+pub(super) fn install_barred_validation(
+    object: &JsObject,
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult2<()> {
     readonly(object, "willValidate", false, ctx)?;
     readonly(object, "validationMessage", js_string!(""), ctx)?;
     for name in ["checkValidity", "reportValidity"] {
@@ -111,18 +131,7 @@ pub(super) fn install(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
         let get = function(cap, get, ctx);
         accessor(&state, name, get, None, ctx)?;
     }
-    readonly(object, "validity", state, ctx)?;
-
-    let tokens = for_tokens(cap, ctx)?;
-    let getter = nf(
-        NativeFunction::from_copy_closure_with_captures(
-            |_, _, tokens: &JsObject, _| Ok(tokens.clone().into()),
-            tokens,
-        ),
-        ctx,
-    );
-    let setter = function(cap, set_for_value, ctx);
-    accessor(object, "htmlFor", getter, Some(setter), ctx)
+    readonly(object, "validity", state, ctx)
 }
 
 fn value(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -155,7 +164,12 @@ fn set_default_value(
     Ok(JsValue::undefined())
 }
 
-fn form(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+pub(super) fn form(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
     let owner = cap.host.doc.borrow().form_owner(cap.node);
     owner.map_or(Ok(JsValue::null()), |node| {
         element_obj(&cap.host, node, ctx).map(Into::into)
@@ -172,16 +186,16 @@ fn set_custom_validity(
     cap.host
         .doc
         .borrow_mut()
-        .set_output_custom_error(cap.node, !message.is_empty());
+        .set_custom_form_error(cap.node, !message.is_empty());
     Ok(JsValue::undefined())
 }
 
 fn custom_error(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(cap.host.doc.borrow().output_custom_error(cap.node).into())
+    Ok(cap.host.doc.borrow().custom_form_error(cap.node).into())
 }
 
 fn valid(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok((!cap.host.doc.borrow().output_custom_error(cap.node)).into())
+    Ok((!cap.host.doc.borrow().custom_form_error(cap.node)).into())
 }
 
 pub(super) fn reset(

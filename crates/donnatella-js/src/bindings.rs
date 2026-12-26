@@ -225,8 +225,11 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("baseURI", el_get_base_uri, None)?;
         accessor("classList", el_get_class_list, None)?;
         accessor("style", el_get_style, None)?;
-        if metadata != Some(metadata::Interface::Data) {
+        if !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param)) {
             accessor("value", el_get_value, Some(el_set_value))?;
+        }
+        if metadata == Some(metadata::Interface::Object) {
+            accessor("form", output::form, None)?;
         }
         if is_progress || is_meter {
             use crate::gauge;
@@ -260,7 +263,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if metadata != Some(metadata::Interface::Base) {
             accessor("href", el_get_href, Some(el_set_href))?;
         }
-        accessor("src", el_get_src, Some(el_set_src))?;
+        if metadata != Some(metadata::Interface::Embed) {
+            accessor("src", el_get_src, Some(el_set_src))?;
+        }
         if is_video {
             accessor("poster", el_get_poster, Some(el_set_poster))?;
         }
@@ -308,6 +313,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     }
     if is_output {
         output::install(&obj, &cap, ctx)?;
+    }
+    if metadata == Some(metadata::Interface::Object) {
+        output::install_barred_validation(&obj, &cap, ctx)?;
     }
     if let Some(part) = part {
         table::install(&obj, &cap, part, ctx)?;
