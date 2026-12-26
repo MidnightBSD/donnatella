@@ -2,6 +2,7 @@
 //! (fetch -> parse -> CSS -> JS -> layout -> cairo/pango render) and paints
 //! the resulting surface.
 
+use crate::table_accessibility::{Table, TableWidget};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
@@ -59,6 +60,8 @@ pub struct WebViewImp {
     /// Rendered page as a gdk texture (uploaded from the cairo surface).
     pub texture: RefCell<Option<gtk4::gdk::Texture>>,
     blink: RefCell<Option<BlinkFrame>>,
+    table_models: RefCell<Vec<Table>>,
+    table_widgets: RefCell<Vec<TableWidget>>,
     pub content_height: Cell<i32>,
     /// natural content width (may exceed the visible viewport → horizontal
     /// scrollbar)
@@ -77,6 +80,8 @@ impl Default for WebViewImp {
         Self {
             texture: RefCell::new(None),
             blink: RefCell::new(None),
+            table_models: RefCell::default(),
+            table_widgets: RefCell::default(),
             content_height: Cell::new(0),
             content_width: Cell::new(0),
             page: RefCell::new(None),
@@ -98,7 +103,13 @@ mod imp {
         type ParentType = gtk4::Widget;
     }
 
-    impl ObjectImpl for WebViewImp {}
+    impl ObjectImpl for WebViewImp {
+        fn dispose(&self) {
+            for table in self.table_widgets.take() {
+                table.unparent();
+            }
+        }
+    }
 
     impl WidgetImpl for WebViewImp {
         fn measure(
@@ -124,6 +135,9 @@ mod imp {
                 }
             }
             self.parent_size_allocate(width, height, baseline);
+            for table in self.table_widgets.borrow().iter() {
+                table.allocate();
+            }
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
                 child = widget.next_sibling();
@@ -211,6 +225,24 @@ impl WebView {
     /// Called when the pointer moves to widget coordinates `(x, y)`.
     pub fn set_motion_handler(&self, f: Box<dyn Fn(f64, f64)>) {
         *self.imp().motion_handler.borrow_mut() = Some(f);
+    }
+
+    pub(crate) fn set_accessible_tables(&self, tables: Vec<Table>) {
+        let imp = self.imp();
+        if *imp.table_models.borrow() == tables {
+            return;
+        }
+        for table in imp.table_widgets.take() {
+            table.unparent();
+        }
+        let mut widgets = imp.table_widgets.borrow_mut();
+        for table in &tables {
+            let widget = TableWidget::new(table);
+            widget.parent(self);
+            widgets.push(widget);
+        }
+        imp.table_models.replace(tables);
+        self.queue_allocate();
     }
 
     /// Store a freshly rendered page: upload premultiplied-BGRA pixels to a

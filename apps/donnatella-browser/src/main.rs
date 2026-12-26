@@ -17,6 +17,7 @@ mod devtools;
 mod form_state;
 mod form_widgets;
 mod forms;
+mod table_accessibility;
 mod webview;
 
 use std::cell::{Cell, RefCell};
@@ -59,6 +60,7 @@ enum InboxMsg {
         /// Premultiplied BGRA pixels, row-major, `width*4` stride.
         pixels: Vec<u8>,
         blink_pixels: Option<Vec<u8>>,
+        tables: Vec<table_accessibility::Table>,
         width: i32,
         height: i32,
         title: String,
@@ -568,6 +570,7 @@ fn build_ui(app: &Application) {
                                 p.forms = FormState::default();
                             }
                             tab.webview.clear_blink();
+                            tab.webview.set_accessible_tables(Vec::new());
                             if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                                 if url_entry.text() == requested_url {
                                     url_entry.set_text(&url);
@@ -603,6 +606,7 @@ fn build_ui(app: &Application) {
                         seq,
                         pixels,
                         blink_pixels,
+                        tables,
                         width,
                         height,
                         title,
@@ -619,6 +623,7 @@ fn build_ui(app: &Application) {
                             None => continue,
                         }
                         if let Some(tab) = tab {
+                            tab.webview.set_accessible_tables(tables);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
                             let label = if title.is_empty() {
                                 tab.page.borrow().url.clone()
@@ -1154,6 +1159,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             .map(|&t| doc.text_content(t))
             .unwrap_or_default();
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
+        let tables = table_accessibility::tables(&doc, &tree);
         // hand the post-script DOM to the devtools inspector (version = render seq)
         *dom_slot.lock().unwrap() = (seq, Some(doc));
         // and the laid-out box tree for hit testing (clicks / hover)
@@ -1166,6 +1172,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             seq,
             pixels,
             blink_pixels,
+            tables,
             width: w,
             height,
             title,

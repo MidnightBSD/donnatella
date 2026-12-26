@@ -523,8 +523,8 @@ changed outcomes became matches. No render or HTTP errors were reported.
 The CSS Lists regression run retained 124/160 matches.
 
 Complete collapsed-border segment painting, row and column background
-layers, baseline alignment, percentage height distribution, and table
-accessibility remain open. Inline-table baseline behavior and out-of-flow
+layers, baseline alignment, and percentage height distribution remained open
+after this pass. Inline-table baseline behavior and out-of-flow
 descendant placement still depend on the engine's existing inline and
 positioning approximations.
 [CSS table layout](https://drafts.csswg.org/css-tables-3/) ·
@@ -537,8 +537,20 @@ The JavaScript bindings expose live table and section `rows`, table
 cell indices reflect the current tree. Insertion and deletion update these
 collections. The focused Rust tests and the pinned WPT table row-move
 assertions passed. The WPT assertions ran under a minimal assertion shim.
-Native `HTMLCollection` branding and enumeration, complete table
-interfaces, and table accessibility mappings remain open.
+Native `HTMLCollection` branding and enumeration and complete table
+interfaces remain open.
+
+### Table accessibility
+
+The GTK browser exposes visible HTML tables with rows, data cells, and
+row and column headers. It uses accessible labels or captions for table
+names, carries row and column counts and spans, and links data cells to
+explicit `headers` and common scoped headers. The GTK accessibility tree
+and header relations passed an isolated Xvfb check. Complete HTML/ARIA
+header assignment, native assistive-technology navigation, and accessibility
+for the surrounding page still need coverage.
+[HTML accessibility mappings](https://www.w3.org/TR/html-aam-1.0/) ·
+[GTK accessibility relations](https://docs.gtk.org/gtk4/enum.AccessibleRelation.html).
 
 ## Basic HTML text elements
 
