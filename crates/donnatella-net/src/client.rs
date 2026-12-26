@@ -36,7 +36,7 @@ impl Default for Client {
     fn default() -> Self {
         Client {
             max_redirects: 10,
-            user_agent: "donnatella/0.1 (+https://github.com/MidnightBSD/donnatella)".into(),
+            user_agent: crate::user_agent(),
             timeout: Some(Duration::from_secs(30)),
             h2c_prior_knowledge: false,
             forced_version: None,

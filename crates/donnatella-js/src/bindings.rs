@@ -1544,12 +1544,12 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
 
     // navigator / screen / history
     let navigator = JsObject::with_null_proto();
-    let ua = "Mozilla/5.0 (X11; FreeBSD amd64) donnatella/0.1";
+    let ua = donnatella_net::user_agent();
     for (k, v) in [
-        ("userAgent", ua),
+        ("userAgent", ua.as_str()),
         ("appName", "Netscape"),
         ("appVersion", "5.0"),
-        ("platform", "FreeBSD amd64"),
+        ("platform", donnatella_net::platform()),
         ("language", "en-US"),
         ("vendor", ""),
         ("product", "Gecko"),

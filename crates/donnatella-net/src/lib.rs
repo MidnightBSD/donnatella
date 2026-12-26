@@ -13,6 +13,7 @@
 //! - [`client`] — blocking high-level client: TCP, rustls TLS, redirects,
 //!   `file://`
 
+pub mod user_agent;
 pub mod client;
 pub mod error;
 pub mod h2client;
@@ -29,3 +30,5 @@ pub use url::Url;
 pub fn phase() -> u8 {
     4
 }
+
+pub use user_agent::{platform, user_agent};
