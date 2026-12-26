@@ -61,6 +61,10 @@ pub struct WebViewImp {
     /// Rendered page as a gdk texture (uploaded from the cairo surface).
     pub texture: RefCell<Option<gtk4::gdk::Texture>>,
     blink: RefCell<Option<BlinkFrame>>,
+    #[cfg(feature = "media")]
+    media: RefCell<Option<crate::media::Player>>,
+    #[cfg(feature = "media")]
+    media_request: RefCell<Option<crate::form_state::NodePath>>,
     table_models: RefCell<Vec<Table>>,
     table_widgets: RefCell<Vec<TableWidget>>,
     pub content_height: Cell<i32>,
@@ -81,6 +85,10 @@ impl Default for WebViewImp {
         Self {
             texture: RefCell::new(None),
             blink: RefCell::new(None),
+            #[cfg(feature = "media")]
+            media: RefCell::new(None),
+            #[cfg(feature = "media")]
+            media_request: RefCell::new(None),
             table_models: RefCell::default(),
             table_widgets: RefCell::default(),
             content_height: Cell::new(0),
@@ -106,6 +114,8 @@ mod imp {
 
     impl ObjectImpl for WebViewImp {
         fn dispose(&self) {
+            #[cfg(feature = "media")]
+            self.media.take();
             for table in self.table_widgets.take() {
                 table.unparent();
             }
@@ -172,6 +182,10 @@ mod imp {
                 let tw = tex.width() as f32;
                 let th = tex.height() as f32;
                 snapshot.append_texture(tex, &gtk4::graphene::Rect::new(0.0, 0.0, tw, th));
+            }
+            #[cfg(feature = "media")]
+            if let Some(player) = self.media.borrow().as_ref() {
+                player.snapshot(snapshot, &*obj);
             }
         }
     }
@@ -311,5 +325,82 @@ impl WebView {
 impl Default for WebView {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(feature = "media")]
+impl WebView {
+    pub(crate) fn clear_media(&self) {
+        self.imp().media.take();
+        self.imp().media_request.take();
+        self.queue_draw();
+    }
+
+    pub(crate) fn toggle_media(&self, path: &[usize]) -> Result<Option<bool>, String> {
+        let mut media = self.imp().media.borrow_mut();
+        if let Some(player) = media.as_mut().filter(|player| player.path == path) {
+            player.toggle()?;
+            self.queue_draw();
+            Ok(Some(player.playing))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn begin_media_request(&self, path: &[usize]) -> bool {
+        let mut request = self.imp().media_request.borrow_mut();
+        if request.as_deref() == Some(path) {
+            return false;
+        }
+        *request = Some(path.to_vec());
+        true
+    }
+
+    pub(crate) fn take_media_request(&self, path: &[usize]) -> bool {
+        let mut request = self.imp().media_request.borrow_mut();
+        if request.as_deref() != Some(path) {
+            return false;
+        }
+        request.take();
+        true
+    }
+
+    pub(crate) fn start_media(
+        &self,
+        request: crate::media::Request,
+        bytes: Vec<u8>,
+        bounds: [f64; 4],
+    ) -> Result<(), String> {
+        self.imp().media.take();
+        self.imp().media.replace(Some(crate::media::Player::start(request, bytes, bounds)?));
+        self.queue_draw();
+        Ok(())
+    }
+
+    pub(crate) fn update_media_bounds(&self, bounds: impl FnOnce(&[usize]) -> Option<[f64; 4]>) {
+        let mut media = self.imp().media.borrow_mut();
+        if let Some(player) = media.as_mut() {
+            if let Some(bounds) = bounds(&player.path) {
+                player.bounds = bounds;
+            } else {
+                media.take();
+            }
+            self.queue_draw();
+        }
+    }
+
+    pub(crate) fn update_media(&self) -> Result<(), String> {
+        let mut media = self.imp().media.borrow_mut();
+        let Some(player) = media.as_mut() else { return Ok(()) };
+        match player.update() {
+            Ok(true) => self.queue_draw(),
+            Ok(false) => (),
+            Err(error) => {
+                media.take();
+                self.queue_draw();
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 }

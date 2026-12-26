@@ -678,6 +678,24 @@ All matched their expected candidates. A loopback dump test checked
 art direction at 320 and 800 CSS pixels with a 2× device pixel ratio, one
 request per render, `currentSrc`, intrinsic dimensions, and output pixels.
 
+## HTML audio and video
+
+The GTK browser's optional `media` feature uses GStreamer to play
+self-contained audio and video resources. Build it with
+`cargo build --locked -p donnatella-browser --features media` and install
+the GStreamer plugins needed for the desired codecs. A click on a media
+element with `controls` starts or pauses playback. The browser handles
+direct `src` and child `source` URLs, feeds downloaded bytes through
+`appsrc`, and composites video frames from `appsink` in the GTK page.
+It honors initial `muted` and `loop` attributes. Playback is stopped
+when leaving the page. Only one player per page is active at a time.
+
+An isolated Xvfb check played and paused a WebM file containing only a
+video stream. Audio output was outside this check. Streaming manifests,
+parallel playback, seeking controls, text tracks, posters, autoplay,
+and the `HTMLMediaElement` JS interface are still open.
+[GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html).
+
 ## Legacy HTML blink element
 
 The browser alternates HTML `blink` contents about every 500 ms. Both phases

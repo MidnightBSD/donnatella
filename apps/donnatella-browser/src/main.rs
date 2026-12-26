@@ -15,6 +15,8 @@
 mod blink;
 mod devtools;
 mod form_state;
+#[cfg(feature = "media")]
+mod media;
 mod form_widgets;
 mod forms;
 mod image_map;
@@ -65,6 +67,13 @@ enum InboxMsg {
         width: i32,
         height: i32,
         title: String,
+    },
+    #[cfg(feature = "media")]
+    MediaLoaded {
+        tab_id: usize,
+        navigation: u64,
+        request: media::Request,
+        bytes: Result<Vec<u8>, String>,
     },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, url: String },
@@ -571,6 +580,8 @@ fn build_ui(app: &Application) {
                                 p.forms = FormState::default();
                             }
                             tab.webview.clear_blink();
+                            #[cfg(feature = "media")]
+                            tab.webview.clear_media();
                             tab.webview.set_accessible_tables(Vec::new());
                             if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                                 if url_entry.text() == requested_url {
@@ -602,6 +613,24 @@ fn build_ui(app: &Application) {
                             status.set_label(&message);
                         }
                     }
+                    #[cfg(feature = "media")]
+                    InboxMsg::MediaLoaded { tab_id, navigation, request, bytes } => {
+                        let tab = tabs.borrow().iter().find(|t| t.id == tab_id).cloned();
+                        let Some(tab) = tab else { continue };
+                        if tab.page.borrow().navigation_seq != navigation
+                            || !tab.webview.take_media_request(&request.path)
+                        {
+                            continue;
+                        }
+                        let result = bytes.and_then(|bytes| {
+                            let node = with_document(&tab.page, |doc| path_to_node(doc, &request.path))
+                                .flatten().ok_or_else(|| "Media element is no longer present".to_owned())?;
+                            let bounds = control_rect(&tab.page, node)
+                                .ok_or_else(|| "Media element is no longer visible".to_owned())?;
+                            tab.webview.start_media(request, bytes, [bounds.0, bounds.1, bounds.2, bounds.3])
+                        });
+                        status.set_label(&result.err().unwrap_or_else(|| "Playing media".into()));
+                    }
                     InboxMsg::Rendered {
                         tab_id,
                         seq,
@@ -626,6 +655,12 @@ fn build_ui(app: &Application) {
                         if let Some(tab) = tab {
                             tab.webview.set_accessible_tables(tables);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
+                            #[cfg(feature = "media")]
+                            tab.webview.update_media_bounds(|path| {
+                                let id = with_document(&tab.page, |doc| path_to_node(doc, path)).flatten()?;
+                                let (x, y, width, height) = control_rect(&tab.page, id)?;
+                                Some([x, y, width, height])
+                            });
                             let label = if title.is_empty() {
                                 tab.page.borrow().url.clone()
                             } else {
@@ -640,6 +675,20 @@ fn build_ui(app: &Application) {
             let now = std::time::Instant::now();
             for tab in tabs.borrow().iter() {
                 tab.webview.update_blink(now);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    #[cfg(feature = "media")]
+    {
+        let tabs = tabs.clone();
+        let status = status.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(24), move || {
+            for tab in tabs.borrow().iter() {
+                if let Err(error) = tab.webview.update_media() {
+                    status.set_label(&error);
+                }
             }
             glib::ControlFlow::Continue
         });
@@ -1502,6 +1551,27 @@ fn handle_click(
         guard.as_ref().and_then(|tree| donnatella_layout::hit_test(&tree.root, x, y))
     };
     let Some(hit) = hit else { return };
+    #[cfg(feature = "media")]
+    if let Some(request) = with_document(page, |doc| media::request(doc, hit)).flatten() {
+        match widget.toggle_media(&request.path) {
+            Ok(Some(playing)) => status.set_label(if playing { "Playing media" } else { "Media paused" }),
+            Err(error) => status.set_label(&error),
+            Ok(None) if widget.begin_media_request(&request.path) => {
+                let state = page.borrow();
+                let tab_id = state.tab_id;
+                let navigation = state.navigation_seq;
+                status.set_label("Loading media");
+                spawn_worker(move || {
+                    let bytes = media::fetch(&request);
+                    inbox().lock().unwrap().push(InboxMsg::MediaLoaded {
+                        tab_id, navigation, request, bytes,
+                    });
+                });
+            }
+            Ok(None) => (),
+        }
+        return;
+    }
     let action = with_document(page, |doc| {
         if let Some(control) = hit_control(doc, hit) {
             let image_coordinates = control_rect(page, control)

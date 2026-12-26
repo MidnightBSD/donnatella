@@ -1,0 +1,355 @@
+//! GStreamer playback for media resources fetched by Donnatella.
+use std::sync::{Arc, Mutex};
+
+use donnatella_dom::{Document, NodeId};
+use donnatella_net::{Client, Url};
+use gst::prelude::*;
+use gstreamer as gst;
+use gstreamer_app::{AppSink, AppSrc, AppSrcCallbacks, AppStreamType};
+use gstreamer_video::{prelude::VideoFrameExt, VideoFrameRef, VideoInfo};
+use gtk4::{gdk, glib, graphene, prelude::*};
+
+use crate::form_state::{node_path, NodePath};
+
+#[derive(Clone)]
+pub(crate) struct Request {
+    pub(crate) path: NodePath,
+    urls: Vec<Url>,
+    kind: Kind,
+    muted: bool,
+    looped: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Audio,
+    Video,
+}
+
+/// Find supported media at the hit node without consuming clicks on links or
+/// fallback descendants inside the element.
+pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
+    let kind = if doc.is_html_element(node, "video") {
+        Kind::Video
+    } else if doc.is_html_element(node, "audio") {
+        Kind::Audio
+    } else {
+        return None;
+    };
+    if !doc.has_attribute(node, "controls") {
+        return None;
+    }
+    let base = Url::parse(doc.url.as_deref()?).ok()?;
+    let source = |value: &str| {
+        let url = base.join(value.trim()).ok()?;
+        match url.scheme() {
+            "http" | "https" | "data" => Some(url),
+            "file" if base.scheme() == "file" => Some(url),
+            _ => None,
+        }
+    };
+    let urls: Vec<_> = if let Some(src) = doc.get_attribute(node, "src") {
+        source(src).into_iter().collect()
+    } else {
+        doc.children(node)
+            .iter()
+            .copied()
+            .filter(|&child| doc.is_html_element(child, "source"))
+            .filter_map(|child| doc.get_attribute(child, "src"))
+            .filter_map(source)
+            .collect()
+    };
+    if urls.is_empty() {
+        return None;
+    }
+    Some(Request {
+        path: node_path(doc, node),
+        urls,
+        kind,
+        muted: doc.has_attribute(node, "muted"),
+        looped: doc.has_attribute(node, "loop"),
+    })
+}
+
+pub(crate) fn fetch(request: &Request) -> Result<Vec<u8>, String> {
+    let client = Client {
+        cookies: Some(crate::store()),
+        ..Client::default()
+    };
+    for url in &request.urls {
+        let body = match url.scheme() {
+            "http" | "https" => donnatella_net::fetch_http_with(&client, &url.to_string()),
+            _ => donnatella_net::fetch_with(&client, &url.to_string()),
+        };
+        let Ok(response) = body else { continue };
+        if (200..300).contains(&response.status) && is_media_file(&response.body) {
+            return Ok(response.body);
+        }
+    }
+    Err("No supported media resource could be loaded".into())
+}
+
+// Playback consumes self-contained media. Playlist text and manifests can
+// direct a GStreamer demuxer to perform its own network requests.
+fn is_media_file(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS") || bytes.starts_with(b"fLaC") || bytes.starts_with(b"ID3")
+        || bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) // EBML (Matroska/WebM)
+        || bytes.get(4..8) == Some(b"ftyp")
+        || bytes.starts_with(b"RIFF") && matches!(bytes.get(8..12), Some(b"WAVE" | b"AVI "))
+        || bytes.first() == Some(&0xff) && bytes.get(1).is_some_and(|b| b & 0xe0 == 0xe0)
+}
+
+fn attach_source(source: &AppSrc, bytes: Arc<[u8]>) {
+    source.set_format(gst::Format::Bytes);
+    source.set_stream_type(AppStreamType::Seekable);
+    source.set_size(bytes.len() as i64);
+    let offset = Arc::new(Mutex::new(0usize));
+    let seek = offset.clone();
+    let size = bytes.len();
+    source.set_callbacks(
+        AppSrcCallbacks::builder()
+            .need_data(move |source, requested| {
+                let mut offset = offset.lock().unwrap();
+                if *offset >= bytes.len() {
+                    let _ = source.end_of_stream();
+                    return;
+                }
+                let length = if requested == 0 || requested == u32::MAX {
+                    64 * 1024
+                } else {
+                    requested as usize
+                };
+                let end = offset.saturating_add(length).min(bytes.len());
+                let buffer = gst::Buffer::from_slice(bytes[*offset..end].to_vec());
+                *offset = end;
+                drop(offset);
+                let _ = source.push_buffer(buffer);
+            })
+            .seek_data(move |_, position| {
+                let Ok(position) = usize::try_from(position) else {
+                    return false;
+                };
+                if position > size {
+                    return false;
+                }
+                *seek.lock().unwrap() = position;
+                true
+            })
+            .build(),
+    );
+}
+
+pub(crate) struct Player {
+    pipeline: gst::Element,
+    sink: AppSink,
+    pub(crate) path: NodePath,
+    pub(crate) bounds: [f64; 4],
+    pub(crate) texture: Option<gdk::MemoryTexture>,
+    pub(crate) playing: bool,
+    kind: Kind,
+    looped: bool,
+    ended: bool,
+}
+
+impl Player {
+    pub(crate) fn start(
+        request: Request,
+        bytes: Vec<u8>,
+        bounds: [f64; 4],
+    ) -> Result<Self, String> {
+        gst::init().map_err(|error| error.to_string())?;
+        let sink = AppSink::builder()
+            .caps(
+                &gst::Caps::builder("video/x-raw")
+                    .field("format", "RGBA")
+                    .build(),
+            )
+            .max_buffers(2)
+            .drop(true)
+            .wait_on_eos(false)
+            .build();
+        let pipeline = gst::ElementFactory::make("playbin")
+            .property("uri", "appsrc://donnatella")
+            .property("video-sink", &sink)
+            .property("mute", request.muted)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let bytes: Arc<[u8]> = bytes.into();
+        pipeline.connect("source-setup", false, move |values| {
+            let element = values
+                .get(1)
+                .and_then(|value| value.get::<gst::Element>().ok())?;
+            if let Ok(source) = element.downcast::<AppSrc>() {
+                attach_source(&source, bytes.clone());
+            }
+            None
+        });
+        let mut player = Self {
+            pipeline,
+            sink,
+            path: request.path,
+            bounds,
+            texture: None,
+            playing: false,
+            kind: request.kind,
+            looped: request.looped,
+            ended: false,
+        };
+        player.toggle()?;
+        Ok(player)
+    }
+
+    pub(crate) fn toggle(&mut self) -> Result<(), String> {
+        if self.ended {
+            self.pipeline
+                .seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::ZERO)
+                .map_err(|error| error.to_string())?;
+            self.ended = false;
+        }
+        let next = if self.playing {
+            gst::State::Paused
+        } else {
+            gst::State::Playing
+        };
+        self.pipeline
+            .set_state(next)
+            .map_err(|error| error.to_string())?;
+        self.playing = !self.playing;
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(&self, snapshot: &gtk4::Snapshot, widget: &impl IsA<gtk4::Widget>) {
+        let [x, y, width, height] = self.bounds.map(|value| value as f32);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let bounds = graphene::Rect::new(x, y, width, height);
+        snapshot.push_clip(&bounds);
+        snapshot.append_color(&gdk::RGBA::BLACK, &bounds);
+        if let Some(texture) = &self.texture {
+            let natural_width = texture.width() as f32;
+            let natural_height = texture.height() as f32;
+            let scale = (width / natural_width).min(height / natural_height);
+            let draw_width = natural_width * scale;
+            let draw_height = natural_height * scale;
+            snapshot.append_texture(
+                texture,
+                &graphene::Rect::new(
+                    x + (width - draw_width) / 2.0,
+                    y + (height - draw_height) / 2.0,
+                    draw_width,
+                    draw_height,
+                ),
+            );
+        }
+        let bar = if self.kind == Kind::Audio {
+            height
+        } else {
+            height.min(28.0)
+        };
+        let top = y + height - bar;
+        snapshot.append_color(
+            &gdk::RGBA::new(0.12, 0.12, 0.12, 0.82),
+            &graphene::Rect::new(x, top, width, bar),
+        );
+        let label = widget.create_pango_layout(Some(if self.playing { "Ⅱ" } else { "▶" }));
+        let (_, label_height) = label.pixel_size();
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(
+            x + 8.0,
+            top + (bar - label_height as f32) / 2.0,
+        ));
+        snapshot.append_layout(&label, &gdk::RGBA::WHITE);
+        snapshot.restore();
+        snapshot.pop();
+    }
+
+    pub(crate) fn update(&mut self) -> Result<bool, String> {
+        let mut redraw = false;
+        if let Some(bus) = self.pipeline.bus() {
+            while let Some(message) = bus.pop() {
+                match message.view() {
+                    gst::MessageView::Error(error) => return Err(error.error().to_string()),
+                    gst::MessageView::Eos(_) if self.looped => {
+                        self.pipeline
+                            .seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::ZERO)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    gst::MessageView::Eos(_) => {
+                        self.ended = true;
+                        self.playing = false;
+                        redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(texture) = self
+            .sink
+            .try_pull_sample(gst::ClockTime::ZERO)
+            .as_ref()
+            .and_then(video_texture)
+        {
+            self.texture = Some(texture);
+            redraw = true;
+        }
+        Ok(redraw)
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+fn video_texture(sample: &gst::Sample) -> Option<gdk::MemoryTexture> {
+    let info = VideoInfo::from_caps(sample.caps()?).ok()?;
+    let frame = VideoFrameRef::from_buffer_ref_readable(sample.buffer()?, &info).ok()?;
+    let width = i32::try_from(info.width()).ok()?;
+    let height = i32::try_from(info.height()).ok()?;
+    let stride = usize::try_from(*frame.plane_stride().first()?).ok()?;
+    let length = stride.checked_mul(height as usize)?;
+    let data = frame.plane_data(0).ok()?.get(..length)?;
+    if width <= 0 || height <= 0 || stride < (width as usize).checked_mul(4)? {
+        return None;
+    }
+    Some(gdk::MemoryTexture::new(
+        width,
+        height,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from(data),
+        stride,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_sources_preserve_order_and_reject_local_files_from_remote_pages() {
+        let mut doc = donnatella_html::parse(
+            "<video controls muted loop id=v><source src=file:///tmp/movie.webm>
+             <source src=first.webm><source src=second.mp4></video>
+             <video controls id=override src=selected.webm><source src=ignored.webm></video>",
+        );
+        doc.url = Some("https://example.test/media/page.html".into());
+        let first = request(&doc, doc.get_element_by_id("v").unwrap()).unwrap();
+        assert_eq!(
+            first.urls.iter().map(Url::to_string).collect::<Vec<_>>(),
+            [
+                "https://example.test/media/first.webm",
+                "https://example.test/media/second.mp4"
+            ],
+        );
+        assert!(first.muted && first.looped);
+        let direct = request(&doc, doc.get_element_by_id("override").unwrap()).unwrap();
+        assert_eq!(
+            direct.urls[0].to_string(),
+            "https://example.test/media/selected.webm"
+        );
+        assert_eq!(direct.urls.len(), 1);
+        assert!(!is_media_file(b"#EXTM3U"));
+    }
+}

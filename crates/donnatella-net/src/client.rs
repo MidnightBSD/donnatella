@@ -78,7 +78,12 @@ pub fn fetch(url: &str) -> Result<FetchResponse> {
 }
 
 pub fn fetch_with(client: &Client, url: &str) -> Result<FetchResponse> {
-    request_with(client, url, None)
+    request_with(client, url, None, false)
+}
+
+/// Fetch an HTTP(S) resource while restricting every redirect to HTTP(S).
+pub fn fetch_http_with(client: &Client, url: &str) -> Result<FetchResponse> {
+    request_with(client, url, None, true)
 }
 
 /// Submit a POST body over HTTP/1.1 or an explicitly selected HTTP/1.0.
@@ -94,7 +99,7 @@ pub fn post_with(
 ) -> Result<FetchResponse> {
     http::HeaderValue::from_str(content_type)
         .map_err(|_| Error::Http("invalid POST Content-Type".into()))?;
-    request_with(client, url, Some(PostBody { content_type, body }))
+    request_with(client, url, Some(PostBody { content_type, body }), true)
 }
 
 #[derive(Clone, Copy)]
@@ -103,9 +108,13 @@ struct PostBody<'a> {
     body: &'a [u8],
 }
 
-fn request_with(client: &Client, url: &str, mut post: Option<PostBody<'_>>) -> Result<FetchResponse> {
+fn request_with(
+    client: &Client,
+    url: &str,
+    mut post: Option<PostBody<'_>>,
+    http_only: bool,
+) -> Result<FetchResponse> {
     let mut current = Url::parse(url)?;
-    let http_only = post.is_some();
     for _ in 0..=client.max_redirects {
         if http_only && !matches!(current.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(current.scheme().into()));

@@ -62,7 +62,9 @@ ol[type="i"] { list-style-type: lower-roman }
 ol[type="I"] { list-style-type: upper-roman }
 a, span, b, i, em, strong, code, kbd, samp, tt, cite, dfn, var, small, big, u, s,
 strike, del, ins, q, abbr, acronym { display: inline }
-img, input, select, textarea, button, iframe, video, canvas, embed, object { display: inline-block }
+img, input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
+audio:not([controls]), source, track { display: none }
+audio { width: 300px; height: 32px }
 input[type=hidden] { display: none }
 [hidden] { display: none }
 body { margin: 8px }

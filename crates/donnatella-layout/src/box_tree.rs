@@ -997,7 +997,7 @@ pub struct BoxTree {
 }
 
 /// Elements that are replaced content.
-const REPLACED: &[&str] = &["img", "input", "select", "textarea", "button", "iframe", "video", "canvas", "embed", "object"];
+const REPLACED: &[&str] = &["img", "input", "select", "textarea", "button", "iframe", "audio", "video", "canvas", "embed", "object"];
 /// Elements that never render.
 const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base", "title", "template", "noscript"];
 
@@ -2363,6 +2363,18 @@ fn build_children_with(
                 }
                 if b.kind == BoxKind::Replaced && name != "img" {
                     apply_control_appearance(doc, child, name, &mut b);
+                }
+                if b.kind == BoxKind::Replaced
+                    && (doc.is_html_element(child, "video") || doc.is_html_element(child, "audio"))
+                {
+                    if doc.is_html_element(child, "video") {
+                        let dimension = |name| doc.get_attribute(child, name)
+                            .and_then(|value| value.trim().parse::<u32>().ok()).map_or(0.0, f64::from);
+                        b.attr_size = Some((dimension("width"), dimension("height")));
+                    }
+                    if doc.has_attribute(child, "controls") {
+                        b.control_label = Some("▶".into());
+                    }
                 }
                 if is_img {
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
