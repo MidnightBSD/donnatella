@@ -658,6 +658,9 @@ pub struct ResolvedProps {
     pub is_list_item: bool,
     pub width: Option<Length>,
     pub height: Option<Length>,
+    /// `width: auto` or `height: auto` was specified.
+    pub width_auto: bool,
+    pub height_auto: bool,
     pub margin: [Length; 4],      // top right bottom left
     pub padding: [Length; 4],
     pub border_width: [Length; 4],
@@ -774,6 +777,8 @@ impl Default for ResolvedProps {
             is_list_item: false,
             width: None,
             height: None,
+            width_auto: false,
+            height_auto: false,
             margin: [Length::Px(0.0); 4],
             padding: [Length::Px(0.0); 4],
             border_width: [Length::Px(0.0); 4],
@@ -1435,8 +1440,14 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     let mut p = ResolvedProps::default();
     p.display = display_of(style);
     p.is_list_item = get("display").and_then(list_display).is_some();
-    p.width = get("width").and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
-    p.height = get("height").and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
+    // An explicit `auto` sizes like an unset property. It is noted separately
+    // because it also overrides the size attributes of replaced elements.
+    let size = |name| get(name).and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
+    let (width, height) = (size("width"), size("height"));
+    p.width_auto = width == Some(Length::Auto);
+    p.height_auto = height == Some(Length::Auto);
+    p.width = width.filter(|width| *width != Length::Auto);
+    p.height = height.filter(|height| *height != Length::Auto);
     p.margin = length4(style, "margin");
     p.padding = length4(style, "padding");
     // `border` shorthand first, then border-width/style/color longhands
@@ -2659,10 +2670,10 @@ fn build_children_with(
                         if let Some(&(poster_width, poster_height)) = images.replaced.get(&child) {
                             b.natural_size = Some((f64::from(poster_width), f64::from(poster_height)));
                             b.control_label = None;
-                            if b.props.width.is_none() && width > 0.0 {
+                            if b.props.width.is_none() && !b.props.width_auto && width > 0.0 {
                                 b.props.width = Some(Length::Px(width));
                             }
-                            if b.props.height.is_none() && height > 0.0 {
+                            if b.props.height.is_none() && !b.props.height_auto && height > 0.0 {
                                 b.props.height = Some(Length::Px(height));
                             }
                         } else {

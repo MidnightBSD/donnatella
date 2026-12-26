@@ -111,3 +111,40 @@ fn deeply_nested_floated_tables_lay_out_in_linear_time() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn explicit_auto_sizes_like_an_unset_size() {
+    let found = boxes(
+        "div { width: auto; height: auto } .f { float: left }",
+        "<div class=m>abcd</div><div class=f><div class=m>abcd</div></div>",
+    );
+    assert_eq!((found[0].2, found[0].3 > 0.0), (600.0, true));
+    assert_eq!(found[1].2, 32.0);
+}
+
+#[test]
+fn percentage_width_children_do_not_collapse_a_float() {
+    let found = boxes(
+        ".f { float: left } .p { width: 100% }",
+        "<div class=f><div class=m><div class=p>abcd</div></div></div>",
+    );
+    assert_eq!(found[0].2, 32.0);
+}
+
+#[test]
+fn a_table_flex_item_is_as_wide_as_its_columns() {
+    let found = boxes(
+        ".row { display: flex } td { width: 100% }",
+        "<div class=row><table class=m cellspacing=0 cellpadding=0><tr><td>aaaa</td><td>bbbb</td></tr></table></div>",
+    );
+    assert!(found[0].2 >= 64.0, "{found:?}");
+}
+
+#[test]
+fn an_absolute_box_stretches_between_left_and_right() {
+    let found = boxes(
+        "div { position: absolute; left: 10px; right: 30px; margin: 0 5px }",
+        "<div class=m>ab</div>",
+    );
+    assert_eq!((found[0].0, found[0].2), (15.0, 550.0));
+}

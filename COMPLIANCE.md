@@ -151,6 +151,19 @@ below: 3107/9364 before the float change and 3166/9364 with it (86 new
 passes, 27 new failures). The script's pass counts were all zero under
 ImageMagick 7 until it learned that output format.
 
+### `auto` sizes, table widths and stretched absolute boxes
+
+An explicit `width: auto` or `height: auto` no longer computes to zero,
+percentage-width children no longer collapse a float, a table's preferred
+width is the sum of its columns, and an absolutely positioned box with
+`width: auto`, `left` and `right` fills the space between them.
+
+Same WPT setup: 3153/9364 before this change, 3154/9364 after (10 new
+passes, 9 new failures). The failures passed only while the affected boxes
+had no width. They need `position: sticky`, grid lanes, or a correct static
+position: an absolute box without offsets is still placed at the top left.
+Heights are not stretched between `top` and `bottom`.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin

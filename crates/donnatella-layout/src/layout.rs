@@ -2826,9 +2826,8 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     // height over width, from the image itself or else from its attributes
     let aspect = natural.map(|(w, h)| h / w).or_else(|| Some(attr_h? / attr_w?));
     // The attributes are only hints: an explicit CSS `auto` overrides them.
-    let is_auto = |length: Option<Length>| matches!(length, Some(Length::Auto));
-    let spec_w = css_w.or(attr_w.filter(|_| !is_auto(b.props.width)));
-    let spec_h = css_h.or(attr_h.filter(|_| !is_auto(b.props.height)));
+    let spec_w = css_w.or(attr_w.filter(|_| !b.props.width_auto));
+    let spec_h = css_h.or(attr_h.filter(|_| !b.props.height_auto));
     let natural_w = b.natural_size.map_or(300.0, |(w, _)| w);
     let natural_h = b.natural_size.map_or(150.0, |(_, h)| h);
     let mut w = spec_w
@@ -3113,12 +3112,21 @@ fn preferred_inline_width(boxes: &[BoxNode], l: &Layout) -> f64 {
     measure.widest_line.max(measure.line)
 }
 
+/// The specified width, unless it is a percentage. A percentage depends on the
+/// width being measured, so measurement treats it as `auto`.
+fn fixed_width(props: &ResolvedProps) -> Option<Length> {
+    props.width.filter(|width| !matches!(width, Length::Percent(_)))
+}
+
 /// Approximate max-content (preferred) width of a box, used for
 /// shrink-to-fit sizing of absolutely positioned boxes with `width: auto`.
 /// Inline-level children share one whitespace collapse context.
 fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
-    if let Some(w) = b.props.width {
+    if let Some(w) = fixed_width(&b.props) {
         return l.resolve_len(&w, &b.props, None);
+    }
+    if matches!(b.props.display, Display::Table | Display::InlineTable) {
+        return table_max_content_width(b, l);
     }
     let inner = match b.kind {
         BoxKind::Marker if b.natural_size.is_some() => {
@@ -3215,9 +3223,7 @@ fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
 fn outer_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     let margins = l.resolve_len(&b.props.margin[1], &b.props, None)
         + l.resolve_len(&b.props.margin[3], &b.props, None);
-    let width = if matches!(b.props.display, Display::Table) && b.props.width.is_none() {
-        table_max_content_width(b, l)
-    } else if b.props.width.is_some() && b.props.box_sizing != crate::box_tree::BoxSizing::BorderBox {
+    let width = if fixed_width(&b.props).is_some() && b.props.box_sizing != crate::box_tree::BoxSizing::BorderBox {
         max_content_width(b, l) + inline_padding_and_border(&b.props, l)
     } else {
         max_content_width(b, l)
@@ -3301,6 +3307,10 @@ fn layout_abs_with_static(
     };
     let width = match props.width {
         Some(w) => l.clamp_width(l.resolve_len(&w, &props, Some(cbw)), &props, cbw),
+        // with both offsets set, an auto width fills the space between them
+        None if left.is_some() && right.is_some() => {
+            l.clamp_width(avail.max(0.0), &props, cbw)
+        }
         None => {
             // shrink-to-fit (CSS 10.3.7): min(max-content, available)
             let preferred = max_content_width(b, l);
@@ -3331,7 +3341,12 @@ fn layout_abs_with_static(
         static_y + mt
     };
     let context = l.with_containing_height(h_base);
-    layout_block_f(b, x, y, width, &context, floats, cb);
+    if props.width.is_none() && left.is_some() && right.is_some() {
+        // block layout applies the margins itself: hand it the margin box
+        layout_block_f(b, x - ml, y, width + ml + mr, &context, floats, cb);
+    } else {
+        layout_block_f(b, x, y, width, &context, floats, cb);
+    }
     if b.dialog_box == Some(DialogBox::Modeless)
         && matches!(props.margin[3], Length::Auto)
         && matches!(props.margin[1], Length::Auto)
