@@ -3650,6 +3650,7 @@ struct InlineItem {
     bidi_overrides: Vec<(NodeId, crate::box_tree::Direction)>,
     bidi_scopes: Vec<crate::box_tree::BidiScope>,
     resolved_bidi_level: Option<u8>,
+    bidi_ghost: bool,
 }
 
 impl InlineItem {
@@ -3678,6 +3679,7 @@ impl InlineItem {
             bidi_overrides: self.bidi_overrides.clone(),
             bidi_scopes: self.bidi_scopes.clone(),
             resolved_bidi_level: self.resolved_bidi_level,
+            bidi_ghost: self.bidi_ghost,
         }
     }
 
@@ -3766,6 +3768,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         bidi_overrides: b.props.bidi_overrides.clone(),
                         bidi_scopes: b.props.bidi_scopes.clone(),
                         resolved_bidi_level: None,
+                        bidi_ghost: false,
                     });
                     continue;
                 }
@@ -3794,6 +3797,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     bidi_overrides: b.props.bidi_overrides.clone(),
                     bidi_scopes: b.props.bidi_scopes.clone(),
                     resolved_bidi_level: None,
+                    bidi_ghost: false,
                 };
                 if item.break_clear.is_some() || item.soft_break && b.props.white_space.wraps() {
                     out.push(item);
@@ -3843,6 +3847,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     bidi_overrides: b.props.bidi_overrides.clone(),
                     bidi_scopes: b.props.bidi_scopes.clone(),
                     resolved_bidi_level: None,
+                    bidi_ghost: false,
                 });
             }
             BoxKind::InlineBlock => {
@@ -3894,6 +3899,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     bidi_overrides,
                     bidi_scopes,
                     resolved_bidi_level: None,
+                    bidi_ghost: false,
                 });
             }
             BoxKind::Inline | BoxKind::AnonymousBlock => {
@@ -3935,22 +3941,26 @@ fn reorder_overrides(items: &mut [(InlineItem, f64)], depth: usize, parent: crat
     }
 }
 
-/// Resolve an isolated line with the shaping backend's Unicode bidi engine.
+/// Resolve an isolated paragraph with the shaping backend's Unicode bidi engine.
 /// Directional controls are temporary: the resulting fragments retain their
 /// logical text and originating element for shaping and hit testing.
-fn reorder_isolated(
-    items: &mut Vec<(InlineItem, f64)>,
+fn resolve_isolated_paragraph(
+    original: &mut Vec<InlineItem>,
     l: &Layout,
     base: crate::box_tree::Direction,
 ) -> bool {
     use crate::box_tree::{BidiScope, BidiScopeKind};
-    if !items.iter().any(|(item, _)| {
+    if !original.iter().any(|item| {
         item.bidi_scopes
             .iter()
             .any(|scope| scope.kind == BidiScopeKind::Isolate)
     }) {
         return false;
     }
+    let mut items: Vec<(InlineItem, f64)> = std::mem::take(original)
+        .into_iter()
+        .map(|item| (item, 0.0))
+        .collect();
     let mut input = String::new();
     let mut ranges = Vec::with_capacity(items.len());
     let mut open: Vec<BidiScope> = Vec::new();
@@ -3979,7 +3989,13 @@ fn reorder_isolated(
         if let Some(text) = &item.text {
             input.push_str(text);
         } else {
-            input.push('\u{fffc}');
+            input.push(if item.break_clear.is_some() {
+                '\u{2028}'
+            } else if item.soft_break {
+                '\u{200b}'
+            } else {
+                '\u{fffc}'
+            });
         }
         ranges.push((start, input.len()));
     }
@@ -3990,6 +4006,7 @@ fn reorder_isolated(
         });
     }
     let Some(levels) = l.metrics.bidi_levels(&input, base) else {
+        *original = items.into_iter().map(|(item, _)| item).collect();
         return false;
     };
     // Validate backend byte ranges before splitting any original text.
@@ -4002,18 +4019,21 @@ fn reorder_isolated(
                 continue;
             }
             if a != cursor || !input.is_char_boundary(a) || !input.is_char_boundary(b) {
+                *original = items.into_iter().map(|(item, _)| item).collect();
                 return false;
             }
             cursor = b;
         }
         if cursor != end {
+            *original = items.into_iter().map(|(item, _)| item).collect();
             return false;
         }
     }
     let mut resolved: Vec<(InlineItem, f64, u8, bool)> = Vec::new();
     let ghost_template = items.first().map(|entry| entry.0.text_piece(String::new()));
     let mut cursor = 0;
-    for ((item, original_width), (start, end)) in std::mem::take(items).into_iter().zip(ranges) {
+    for ((item, original_width), (start, end)) in std::mem::take(&mut items).into_iter().zip(ranges)
+    {
         // Isolate initiators and PDI participate in L2 even though they paint
         // no glyph. Retain zero-width entries until after visual reordering.
         for (offset, ch) in input[cursor..start].char_indices() {
@@ -4023,7 +4043,10 @@ fn reorder_isolated(
                     .iter()
                     .find(|&&(a, b, _)| a <= pos && pos < b)
                     .map_or(0, |entry| entry.2);
-                resolved.push((item.text_piece(String::new()), 0.0, level, true));
+                let mut ghost = item.text_piece(String::new());
+                ghost.bidi_ghost = true;
+                ghost.resolved_bidi_level = Some(level);
+                resolved.push((ghost, 0.0, level, true));
             }
         }
         cursor = end;
@@ -4052,7 +4075,11 @@ fn reorder_isolated(
                 let mut piece = item.text_piece(text[a - start..b - start].to_owned());
                 // An isolate starts a new directional context: an override
                 // outside the innermost isolate must not shape this run.
-                if piece.bidi_scopes.last().is_some_and(|scope| scope.kind == BidiScopeKind::Isolate) {
+                if piece
+                    .bidi_scopes
+                    .last()
+                    .is_some_and(|scope| scope.kind == BidiScopeKind::Isolate)
+                {
                     piece.bidi_overrides.clear();
                 }
                 piece.resolved_bidi_level = Some(level);
@@ -4064,6 +4091,8 @@ fn reorder_isolated(
                 .iter()
                 .find(|&&(a, b, _)| a <= start && start < b)
                 .map_or(0, |entry| entry.2);
+            let mut item = item;
+            item.resolved_bidi_level = Some(level);
             resolved.push((item, original_width, level, false));
         }
     }
@@ -4075,39 +4104,64 @@ fn reorder_isolated(
                     .iter()
                     .find(|&&(a, b, _)| a <= pos && pos < b)
                     .map_or(0, |entry| entry.2);
-                resolved.push((template.text_piece(String::new()), 0.0, level, true));
+                let mut ghost = template.text_piece(String::new());
+                ghost.bidi_ghost = true;
+                ghost.resolved_bidi_level = Some(level);
+                resolved.push((ghost, 0.0, level, true));
             }
         }
     }
-    // UAX #9 L2: reverse each contiguous sequence at or above the level,
-    // from the highest level down to the lowest odd level.
-    let max = resolved.iter().map(|entry| entry.2).max().unwrap_or(0);
-    let lowest_odd = resolved
+    // Keep the resolved levels in logical order. Line breaking uses these
+    // same levels, and each line performs L1/L2 after it is broken.
+    *original = resolved.into_iter().map(|(item, _, _, _)| item).collect();
+    true
+}
+
+fn reorder_resolved_line(items: &mut Vec<(InlineItem, f64)>, base: crate::box_tree::Direction) {
+    let base_level = u8::from(base == crate::box_tree::Direction::Rtl);
+    // UAX #9 L1 resets trailing whitespace and isolate controls to the
+    // paragraph level after the line's break positions are known.
+    for (item, _) in items.iter_mut().rev() {
+        if item.bidi_ghost
+            || item.text.as_ref().is_some_and(|text| {
+                text.chars()
+                    .all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r'))
+            })
+        {
+            item.resolved_bidi_level = Some(base_level);
+        } else {
+            break;
+        }
+    }
+    let max = items
         .iter()
-        .map(|entry| entry.2)
+        .filter_map(|entry| entry.0.resolved_bidi_level)
+        .max()
+        .unwrap_or(base_level);
+    let lowest = items
+        .iter()
+        .filter_map(|entry| entry.0.resolved_bidi_level)
         .filter(|level| level % 2 == 1)
         .min();
-    if let Some(lowest) = lowest_odd {
+    if let Some(lowest) = lowest {
         for level in (lowest..=max).rev() {
             let mut i = 0;
-            while i < resolved.len() {
-                if resolved[i].2 < level {
+            while i < items.len() {
+                if items[i].0.resolved_bidi_level.unwrap_or(base_level) < level {
                     i += 1;
                     continue;
                 }
                 let start = i;
-                while i < resolved.len() && resolved[i].2 >= level {
+                while i < items.len()
+                    && items[i].0.resolved_bidi_level.unwrap_or(base_level) >= level
+                {
                     i += 1;
                 }
-                resolved[start..i].reverse();
+                items[start..i].reverse();
             }
         }
     }
-    *items = resolved
-        .into_iter()
-        .filter_map(|(item, width, _, ghost)| (!ghost).then_some((item, width)))
-        .collect();
-    true
+    items.retain(|entry| !entry.0.bidi_ghost);
 }
 
 struct LineBuilder<'f> {
@@ -4124,6 +4178,7 @@ struct LineBuilder<'f> {
     /// `text-align-last` (None = auto)
     align_last: Option<TextAlign>,
     direction: crate::box_tree::Direction,
+    paragraph_bidi: bool,
     /// break inside words when they don't fit (`word-break: break-all`,
     /// `line-break: anywhere`)
     break_all: bool,
@@ -4163,6 +4218,7 @@ impl<'f> LineBuilder<'f> {
             align,
             align_last,
             direction,
+            paragraph_bidi: false,
             break_all,
             can_wrap,
             white_space,
@@ -4262,8 +4318,14 @@ impl<'f> LineBuilder<'f> {
             });
             self.cur_width = w;
         }
-        let isolated = reorder_isolated(&mut self.cur, l, self.direction);
-        if isolated { self.cur_width = self.cur.iter().map(|entry| entry.1).sum(); }
+        let isolated = self.paragraph_bidi;
+        if isolated {
+            reorder_resolved_line(&mut self.cur, self.direction);
+            self.cur_width = self.cur.iter().map(|entry| entry.1).sum();
+        }
+        if self.cur.is_empty() && break_height.is_none() {
+            return;
+        }
         let h0 = self.cur_height.max(break_height.unwrap_or(0.0));
         // shrink the line box around floats intruding into this line's band
         let left_intr = float_intrusion(
@@ -4415,6 +4477,12 @@ impl<'f> LineBuilder<'f> {
         if self.word.is_empty() {
             return;
         }
+        // Closing isolate controls alone do not make trailing collapsible
+        // whitespace visible, nor do they contribute to line height.
+        if self.word.iter().all(|(item, _)| item.bidi_ghost) {
+            self.cur.extend(self.word.drain(..));
+            return;
+        }
         let width = self.word.iter().map(|(_, width)| width).sum();
         self.prepare_item(width, pending, l, cb);
         for (piece, width) in self.word.drain(..) {
@@ -4520,11 +4588,15 @@ fn layout_inline_run_f(
 ) -> (Vec<BoxNode>, f64) {
     let mut items = Vec::new();
     flatten_inline(run, l, width, cb, &mut items);
+    let paragraph_bidi = resolve_isolated_paragraph(&mut items, l, direction);
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, white_space, floats, first_indent);
+    lb.paragraph_bidi = paragraph_bidi;
     let mut pending_space = None;
     for item in items {
-        if let Some(clear) = item.break_clear {
+        if item.bidi_ghost {
+            lb.word.push((item, 0.0));
+        } else if let Some(clear) = item.break_clear {
             lb.flush_word(&mut pending_space, l, cb);
             pending_space = None;
             lb.flush(l, cb, Some(item.line_height));

@@ -1629,21 +1629,23 @@ use HTML directionality independently of author CSS `direction`, and the HTML
 mutations are reflected on the next style calculation. XHTML elements use
 the HTML namespace; other namespaces inherit directionality.
 
-`bdi` now creates an isolation scope. For text lines in such a scope,
-Pango's Unicode bidi itemizer resolves the logical text and nested isolate
-and override controls; the resulting visual fragments retain their originating
-nodes and logical text for hit testing and shaping. The existing bdo-only path
-is unchanged. A metrics backend without a bidi resolver falls back to the
-previous ordering.
+`bdi` now creates an isolation scope. Pango's Unicode bidi itemizer resolves
+logical inline paragraph text and nested isolate and override controls before
+line wrapping; each broken line applies visual reordering while retaining the
+originating nodes and logical text for hit testing and shaping. The existing
+bdo-only path is unchanged. A metrics backend without a bidi resolver falls
+back to the previous ordering.
 
-This is partial isolation: bidi resolution currently runs independently on
-already-broken lines rather than on the entire paragraph, and general bidi
-outside a line containing `bdi` still uses the earlier path. Across the 16
-pinned bdi reftests and one DOM-directionality reftest at WPT commit
-`078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, 4/17 pass the runner's fuzz
-threshold versus 0/17 on the baseline. The wrapped case remains unmatched
-and its differing-pixel count increased from 2639 to 3049; the four bdo
-reftests remain 4/4. Shadow-tree directionality and the JS `textarea.value`
-live-state distinction remain unimplemented. Tests also compare nested and
+This is partial isolation: line-end reset currently covers ASCII whitespace
+and isolate controls, and general bidi without a `bdi` scope still uses the
+previous path. Across the 16 pinned bdi reftests and one DOM-directionality
+reftest at WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, 5/17 pass
+the runner's fuzz threshold versus 0/17 on the baseline. The wrapped case
+improved from 2639 differing pixels on the baseline (3049 with line-local
+resolution) to 856, within the runner's threshold. The four bdo reftests
+remain 4/4. The DOM invalid-dir reference still fails because an absolutely
+positioned descendant uses the viewport instead of its positioned grandparent;
+that containing-block issue is separate from bidi. Shadow-tree directionality
+and the JS `textarea.value` live-state distinction remain unimplemented. Tests also compare nested and
 styled isolation order with Pango and check source-node preservation.
 [HTML directionality](https://html.spec.whatwg.org/multipage/dom.html#the-directionality).

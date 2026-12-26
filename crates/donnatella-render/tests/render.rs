@@ -750,3 +750,57 @@ fn simple_bdi_isolation_paints_the_expected_visual_order() {
     let mut reference = load(&expected);
     assert_eq!(actual.data().unwrap().as_ref(), reference.data().unwrap().as_ref());
 }
+
+#[test]
+fn bidi_paragraph_context_survives_soft_wraps_inside_isolate() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out); }
+    }
+    let doc = donnatella_html::parse("<div dir=ltr>א &gt; <bdi>b WWWWWWWWWWWW c</bdi> &gt; ד</div>");
+    let tree = build_and_layout(&doc, "body {margin:0} div {width:100px;font-family:monospace;font-size:16px}", 400.0, &PangoMetrics::new());
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs);
+    let find = |text: &str| *runs.iter().find(|run| run.text == text).unwrap();
+    let (start, first, last, end) = (find("א"), find("b"), find("c"), find("ד"));
+    assert!((start.y - first.y).abs() < 0.01 && first.x < start.x, "first line: {:?}", runs.iter().map(|run| (&run.text,run.x,run.y)).collect::<Vec<_>>());
+    assert!((last.y - end.y).abs() < 0.01 && end.x < last.x, "last line: {:?}", runs.iter().map(|run| (&run.text,run.x,run.y)).collect::<Vec<_>>());
+    assert!(last.y > first.y);
+}
+
+#[test]
+fn trailing_collapsible_space_in_bdi_does_not_change_alignment() {
+    let css = "p {text-align:right}";
+    let (_, with_space) = render("bdi-trailing-space", "<p>A <bdi dir=ltr>B </bdi></p>", css, 300.0);
+    let (_, without_space) = render("bdi-no-trailing-space", "<p>A <bdi dir=ltr>B</bdi></p>", css, 300.0);
+    let mut a = load(&with_space);
+    let mut b = load(&without_space);
+    assert_eq!(a.data().unwrap().as_ref(), b.data().unwrap().as_ref());
+}
+
+#[test]
+fn bdi_markers_do_not_change_break_all_word_wrapping() {
+    let css = "div {width:40px;word-break:break-all;font-family:monospace}";
+    let (_, isolated) = render("bdi-break-all", "<div>AB<bdi dir=ltr>CDEFGHIJ</bdi>KL</div>", css, 300.0);
+    let (_, plain) = render("plain-break-all", "<div>ABCDEFGHIJKL</div>", css, 300.0);
+    let mut a = load(&isolated);
+    let mut b = load(&plain);
+    assert_eq!(a.data().unwrap().as_ref(), b.data().unwrap().as_ref());
+}
+
+#[test]
+fn bidi_paragraph_context_survives_forced_break_inside_isolate() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out); }
+    }
+    let doc = donnatella_html::parse("<div dir=ltr>א &gt; <bdi>b<br>c</bdi> &gt; ד</div>");
+    let tree = build_and_layout(&doc, "body {margin:0} div {font-family:monospace}", 400.0, &PangoMetrics::new());
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs);
+    let find = |text: &str| *runs.iter().find(|run| run.text == text).unwrap();
+    let (start, first, last, end) = (find("א"), find("b"), find("c"), find("ד"));
+    assert!((start.y - first.y).abs() < 0.01 && first.x < start.x);
+    assert!((last.y - end.y).abs() < 0.01 && end.x < last.x);
+    assert!(last.y > first.y);
+}
