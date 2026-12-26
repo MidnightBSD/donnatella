@@ -1,10 +1,9 @@
 //! Backing surfaces and bindings for HTML canvas 2D.
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::native_function::NativeFunction;
-use boa_engine::object::builtins::JsUint8ClampedArray;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::property::PropertyDescriptor;
-use boa_engine::{js_string, Context, JsNativeError, JsResult, JsString, JsValue};
+use boa_engine::{js_string, Context, JsError, JsNativeError, JsResult, JsString, JsValue};
 use cairo::{Context as Drawing, Format, ImageSurface, Matrix, Operator};
 use donnatella_css::{parse_color, Color, Tokenizer};
 use donnatella_dom::NodeId;
@@ -14,6 +13,7 @@ use crate::host::DomHost;
 
 pub(crate) mod export;
 mod gradient;
+pub(crate) mod raster;
 mod text;
 
 pub(crate) use gradient::install as install_gradient;
@@ -45,6 +45,7 @@ struct Style {
     fill: Paint,
     stroke: Paint,
     alpha: f64,
+    smoothing: bool,
     #[unsafe_ignore_trace]
     text: text::TextStyle,
 }
@@ -55,6 +56,7 @@ impl Default for Style {
             fill: Paint::Solid("#000000".into(), Color::BLACK),
             stroke: Paint::Solid("#000000".into(), Color::BLACK),
             alpha: 1.0,
+            smoothing: true,
             text: text::TextStyle::default(),
         }
     }
@@ -98,28 +100,8 @@ impl Canvas {
         if width == 0 || height == 0 {
             return None;
         }
-        let stride = usize::try_from(self.surface.stride()).ok()?;
-        let row_size = width as usize * 4;
-        let mut rgba = Vec::with_capacity(row_size * height as usize);
-        self.surface
-            .with_data(|data| {
-                for row in data.chunks_exact(stride).take(height as usize) {
-                    for pixel in row[..row_size].chunks_exact(4) {
-                        let argb = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
-                        let alpha = argb >> 24;
-                        let straight = |shift: u32| {
-                            let channel = (argb >> shift) & 0xffu32;
-                            if alpha == 0 {
-                                0
-                            } else {
-                                ((channel * 255 + alpha / 2) / alpha).min(255) as u8
-                            }
-                        };
-                        rgba.extend([straight(16), straight(8), straight(0), alpha as u8]);
-                    }
-                }
-            })
-            .ok()?;
+        let mut rgba = vec![0; width as usize * height as usize * 4];
+        self.read_region(0, 0, self.size, &mut rgba);
         Some(CanvasBitmap {
             width,
             height,
@@ -303,12 +285,23 @@ pub(crate) fn get_context(
         PropertyDescriptor::builder().value(canvas).build(),
         ctx,
     )?;
-    let read = NativeFunction::from_copy_closure_with_captures(read_pixels, cap.clone());
-    object.create_data_property_or_throw(
-        js_string!("getImageData"),
-        FunctionObjectBuilder::new(ctx.realm(), read).build(),
-        ctx,
-    )?;
+    type RasterMethod = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult<JsValue>;
+    for (name, length, method) in [
+        ("getImageData", 4, raster::read_pixels as RasterMethod),
+        ("createImageData", 1, raster::create_pixels as RasterMethod),
+        ("putImageData", 3, raster::put_pixels as RasterMethod),
+        ("drawImage", 3, raster::draw_image as RasterMethod),
+    ] {
+        let native = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
+        object.create_data_property_or_throw(
+            js_string!(name),
+            FunctionObjectBuilder::new(ctx.realm(), native)
+                .name(js_string!(name))
+                .length(length)
+                .build(),
+            ctx,
+        )?;
+    }
     for (name, kind) in [
         ("createLinearGradient", gradient::Kind::Linear),
         ("createRadialGradient", gradient::Kind::Radial),
@@ -373,6 +366,7 @@ pub(crate) fn get_context(
         ("fillStyle", StyleProperty::Fill),
         ("strokeStyle", StyleProperty::Stroke),
         ("globalAlpha", StyleProperty::Alpha),
+        ("imageSmoothingEnabled", StyleProperty::Smoothing),
         ("lineWidth", StyleProperty::LineWidth),
         ("font", StyleProperty::Text(text::Property::Font)),
         ("textAlign", StyleProperty::Text(text::Property::Align)),
@@ -406,44 +400,10 @@ pub(crate) fn get_context(
     Ok(object.into())
 }
 
-fn read_pixels(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
-    let mut dimensions = [0i32; 4];
-    for (value, dimension) in args.iter().zip(&mut dimensions) {
-        *dimension = value.to_i32(ctx)?;
-    }
-    let [x, y, w, h] = dimensions;
-    let (width, height) = (w.unsigned_abs(), h.unsigned_abs());
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels == 0 || pixels > 16_777_216 {
-        return Err(JsNativeError::range()
-            .with_message("invalid canvas image data dimensions")
-            .into());
-    }
-    let mut rgba = vec![0; pixels as usize * 4];
-    if ensure_canvas(&cap.host, cap.node) {
-        if let Some(bitmap) = cap.host.canvases.borrow()[&cap.node].bitmap() {
-            let left = i64::from(x) + i64::from(w.min(0));
-            let top = i64::from(y) + i64::from(h.min(0));
-            let right = (left + i64::from(width)).min(i64::from(bitmap.width));
-            let start = left.max(0);
-            if let Ok(copy_pixels) = usize::try_from(right - start) {
-                let bottom = (top + i64::from(height)).min(i64::from(bitmap.height));
-                for row in top.max(0)..bottom {
-                    let from = (row as usize * bitmap.width as usize + start as usize) * 4;
-                    let to = ((row - top) as usize * width as usize + (start - left) as usize) * 4;
-                    let length = copy_pixels * 4;
-                    rgba[to..to + length].copy_from_slice(&bitmap.rgba[from..from + length]);
-                }
-            }
-        }
-    }
-    let data = JsUint8ClampedArray::from_iter(rgba, ctx)?;
-    let image = JsObject::with_null_proto();
-    image.create_data_property_or_throw(js_string!("data"), JsValue::from(data), ctx)?;
-    image.create_data_property_or_throw(js_string!("width"), JsValue::from(width), ctx)?;
-    image.create_data_property_or_throw(js_string!("height"), JsValue::from(height), ctx)?;
-    image.create_data_property_or_throw(js_string!("colorSpace"), js_string!("srgb"), ctx)?;
-    Ok(image.into())
+fn named_error(name: &str, message: &'static str, ctx: &mut Context) -> JsResult<JsError> {
+    let error = JsNativeError::error().with_message(message).into_opaque(ctx);
+    error.set(js_string!("name"), js_string!(name), true, ctx)?;
+    Ok(JsError::from_opaque(error.into()))
 }
 
 #[derive(Clone, Copy)]
@@ -484,6 +444,7 @@ enum StyleProperty {
     Fill,
     Stroke,
     Alpha,
+    Smoothing,
     LineWidth,
     Text(text::Property),
 }
@@ -505,6 +466,7 @@ fn get_style(cap: &ElCap, property: StyleProperty) -> JsValue {
         StyleProperty::Fill => canvas.style.fill.value(),
         StyleProperty::Stroke => canvas.style.stroke.value(),
         StyleProperty::Alpha => canvas.style.alpha.into(),
+        StyleProperty::Smoothing => canvas.style.smoothing.into(),
         StyleProperty::LineWidth => canvas.draw.line_width().into(),
         StyleProperty::Text(property) => JsString::from(canvas.style.text.get(property)).into(),
     }
@@ -554,6 +516,11 @@ fn set_style(
                     canvas.draw.set_line_width(number)
                 }
                 _ => {}
+            }
+        }
+        StyleProperty::Smoothing => {
+            if let Some(canvas) = cap.host.canvases.borrow_mut().get_mut(&cap.node) {
+                canvas.style.smoothing = value.to_boolean();
             }
         }
         StyleProperty::Text(property) => {

@@ -7,12 +7,14 @@ use boa_engine::gc::{Finalize, Trace};
 use boa_engine::native_function::NativeFunction;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::property::{Attribute, PropertyDescriptor};
-use boa_engine::{Context, JsData, JsError, JsNativeError, JsResult, JsValue, js_string};
+use boa_engine::{Context, JsData, JsNativeError, JsResult, JsValue, js_string};
 use cairo::{
     Context as Drawing, Extend, Filter, Format, ImageSurface, LinearGradient, RadialGradient,
     SurfacePattern,
 };
 use donnatella_css::{Color, Tokenizer, parse_color};
+
+use super::named_error;
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
@@ -191,14 +193,6 @@ fn add_stop(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let index = stops.partition_point(|&(previous, _)| previous <= offset);
     stops.insert(index, (offset, color));
     Ok(JsValue::undefined())
-}
-
-fn named_error(name: &str, message: &'static str, ctx: &mut Context) -> JsResult<JsError> {
-    let error = JsNativeError::error()
-        .with_message(message)
-        .into_opaque(ctx);
-    error.set(js_string!("name"), js_string!(name), true, ctx)?;
-    Ok(JsError::from_opaque(error.into()))
 }
 
 impl Gradient {
