@@ -15,6 +15,7 @@
 mod blink;
 mod bookmarks;
 mod devtools;
+mod embedded;
 mod favicon;
 mod form_state;
 #[cfg(feature = "media")]
@@ -1234,6 +1235,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             images = donnatella_render::load_selected_images(&final_sources, &image_loader);
             sources = final_sources;
         }
+        let iframe_documents = embedded::load_iframe_documents(
+            &doc,
+            &|u| {
+                fetch_url(u).map(|response| embedded::EmbeddedResponse {
+                    url: response.final_url.to_string(),
+                    content_type: response.header("content-type").unwrap_or("text/html").into(),
+                    body: response.body,
+                })
+            },
+            &|u| fetch_url(u).map(|response| response.body),
+        );
+        images.extend(iframe_documents.iter().map(|(&node, child)| (node, child.image.clone())));
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
             (node, donnatella_render::Image {
                 width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba,
