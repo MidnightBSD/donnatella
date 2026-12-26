@@ -2668,7 +2668,9 @@ fn build_children_with(
                         b.control_label = Some("▶".into());
                     }
                 }
-                if b.kind == BoxKind::Replaced && doc.is_html_element(child, "embed") {
+                if b.kind == BoxKind::Replaced
+                    && (doc.is_html_element(child, "embed") || doc.is_html_element(child, "iframe"))
+                {
                     let dimension = |name| doc.get_attribute(child, name)
                         .and_then(|value| value.trim().parse::<u32>().ok()).map_or(0.0, f64::from);
                     b.attr_size = Some((dimension("width"), dimension("height")));

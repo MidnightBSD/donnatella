@@ -474,9 +474,13 @@ exactly. Scripted coverage and 36 static differences remain open.
   `file:` URLs. A shared embedded-document renderer returns the child DOM,
   layout tree, effective URL, and bitmap for framesets and object documents.
   Links inside an iframe navigate that child context; named sibling targets and
-  `_top`/`_parent` are routed through the frame target logic. Child scripts,
-  nested embedded contexts, and child-specific history are not implemented;
-  `_blank` targets are reported as unsupported.
+  `_top`/`_parent` are routed through the frame target logic. An isolated GTK
+  fixture verified the named target and subsequent self navigation, with the
+  other frame preserving its displayed page in both cases. HTML width and
+  height attributes size the parent box. CSS sizing can scale the child
+  snapshot, and matching the child layout viewport to the CSS-used size
+  remains open. Child scripts, nested embedding, history, and `_blank`
+  targets are also open.
 - **Form controls** (`input`/`button`/`select`/`textarea`) paint as white
   bordered fields with their label (input `value` / element text, stored in
   `BoxNode::control_label`, clipped to the box) instead of grey boxes — unless
