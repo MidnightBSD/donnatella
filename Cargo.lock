@@ -508,8 +508,10 @@ dependencies = [
  "donnatella-html",
  "donnatella-net",
  "donnatella-storage",
+ "image",
  "pango",
  "pangocairo",
+ "png",
 ]
 
 [[package]]

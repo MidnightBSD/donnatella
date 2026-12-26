@@ -12,6 +12,7 @@ use donnatella_dom::NodeId;
 use crate::bindings::{element_obj, ElCap};
 use crate::host::DomHost;
 
+pub(crate) mod export;
 mod gradient;
 mod text;
 
@@ -71,12 +72,16 @@ pub(crate) struct Canvas {
 }
 
 impl Canvas {
-    fn new(size: (u32, u32)) -> Option<Self> {
-        let (width, height) = size;
+    fn supports_size((width, height): (u32, u32)) -> bool {
         const MAX_PIXELS: u32 = 16_777_216;
-        if width > 16384 || height > 16384 || width.checked_mul(height)? > MAX_PIXELS {
+        width <= 16384 && height <= 16384 && width * height <= MAX_PIXELS
+    }
+
+    fn new(size: (u32, u32)) -> Option<Self> {
+        if !Self::supports_size(size) {
             return None;
         }
+        let (width, height) = size;
         let surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32).ok()?;
         let draw = Drawing::new(&surface).ok()?;
         Some(Self {

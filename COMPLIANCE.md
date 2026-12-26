@@ -850,7 +850,22 @@ transform at draw time. At WPT revision `078ddfbdf5`, 54 gradient
 assertion bodies passed through a minimal script adapter. The adapter
 verified the named errors through their `name` property. CSS Color 4
 interpolation controls and DOMException prototypes are still incomplete.
-Patterns, image drawing, image export, and WebGL remain open.
+`toDataURL()` and `toBlob()` encode the canvas bitmap at its intrinsic size
+with 96 dpi resolution metadata. PNG is the default and the fallback for
+unsupported MIME types. JPEG accepts numeric quality and composites alpha
+onto black. Empty canvases return `data:,` or a deferred callback with `null`.
+`toBlob()` preserves the pixels at call time and delivers an immutable Blob
+with byte, text, and slice access through the existing task pump. The exporter
+supports 8-bit canvas pixels. Blob streams, object URLs, and origin taint for
+future external-image sources remain open, along with patterns, image drawing,
+and WebGL.
+
+At WPT revision `078ddfbdf5`, 19 canvas export assertion bodies passed through
+the headless script adapter. Six cases depending on image drawing or another
+browsing realm were skipped. Rust integration tests decode the exported PNG
+and JPEG and check pixels, dimensions, and asynchronous Blob behavior.
+A headless render reloaded the generated PNG data URL through an `img`
+and verified the original red and blue pixels.
 [HTML canvas](https://html.spec.whatwg.org/multipage/canvas.html).
 
 ## Legacy HTML blink element

@@ -15,6 +15,7 @@
 //!   `clearTimeout` pumped with [`JsEngine::pump_timers`].
 
 pub mod bindings;
+mod blob;
 mod canvas;
 mod gauge;
 pub use canvas::CanvasBitmap;
@@ -126,7 +127,7 @@ impl JsEngine {
         Ok(())
     }
 
-    /// Run timer callbacks whose deadline has passed. Repeating timers
+    /// Run due timers and queued canvas export callbacks. Repeating timers
     /// (setInterval) are rescheduled.
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
@@ -155,7 +156,11 @@ impl JsEngine {
                 .borrow_mut()
                 .push((id, deadline, f, Some(ms)));
         }
-        let n = due.len();
+        let blobs = std::mem::take(&mut *self.host.canvas_blob_tasks.borrow_mut());
+        let n = due.len() + blobs.len();
+        if !blobs.is_empty() {
+            self.ctx.run_jobs()?;
+        }
         for f in due {
             if let Some(c) = f.as_callable() {
                 // one failing timer callback must not stop the others
@@ -163,6 +168,12 @@ impl JsEngine {
                     self.host.push_console("error", format!("Uncaught {}", e));
                 }
             }
+        }
+        for mut task in blobs {
+            if let Err(error) = task.run(&mut self.ctx) {
+                self.host.push_console("error", format!("Uncaught {error}"));
+            }
+            self.ctx.run_jobs()?;
         }
         Ok(n)
     }

@@ -46,6 +46,7 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub image_requests: RefCell<HashMap<NodeId, ImageRequest>>,
     pub(crate) canvases: GcRefCell<HashMap<NodeId, crate::canvas::Canvas>>,
+    pub(crate) canvas_blob_tasks: GcRefCell<Vec<crate::canvas::export::BlobTask>>,
     pub(crate) canvas_contexts: GcRefCell<Vec<(NodeId, JsObject)>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
@@ -88,6 +89,7 @@ impl DomHost {
             loader,
             image_requests: RefCell::new(HashMap::new()),
             canvases: GcRefCell::new(HashMap::new()),
+            canvas_blob_tasks: GcRefCell::new(Vec::new()),
             canvas_contexts: GcRefCell::new(Vec::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),

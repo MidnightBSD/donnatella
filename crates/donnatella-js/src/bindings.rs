@@ -144,6 +144,17 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("click", el_click)?;
         if is_canvas {
             add("getContext", crate::canvas::get_context)?;
+            use crate::canvas::export;
+            let data_url: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue> = export::data_url;
+            for (name, length, method) in [("toDataURL", 0, data_url), ("toBlob", 1, export::to_blob)] {
+                let method = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
+                let name = js_string!(name);
+                let object = FunctionObjectBuilder::new(ctx.realm(), method)
+                    .name(name.clone())
+                    .length(length)
+                    .build();
+                obj.create_data_property_or_throw(name, object, ctx)?;
+            }
         }
     }
 
@@ -1665,6 +1676,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     ctx.register_global_property(js_string!("HTMLElement"), JsValue::from(el_iface), Attribute::all())?;
 
     crate::canvas::install_gradient(ctx)?;
+    ctx.register_global_class::<crate::blob::Blob>()?;
 
     // Image constructor stub
     ctx.register_global_callable(js_string!("Image"), 0, NativeFunction::from_fn_ptr(image_ctor))?;

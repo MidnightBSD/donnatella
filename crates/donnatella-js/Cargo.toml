@@ -16,3 +16,5 @@ donnatella-net = { path = "../donnatella-net" }
 donnatella-storage = { path = "../donnatella-storage" }
 boa_engine = "0.22"
 boa_gc = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+png = "0.18"
