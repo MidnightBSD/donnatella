@@ -751,10 +751,22 @@ clipping, transforms, saved state, opacity, and pixel readback through
 box dimensions. Setting either bitmap dimension resets the context and
 clears its contents.
 
+`fillText()`, `strokeText()`, and `measureText()` use Pango shaping and
+font fallback. Text settings cover font, alignment, baseline, and explicit
+or HTML-inherited direction. Drawing uses the current transform, clip,
+and colors and preserves the current path. An explicit maximum width
+condenses the glyphs horizontally. Font serialization and CSS-inherited
+font settings are partial, and hanging and ideographic baselines are
+approximated from line metrics. A headless render verified filled Latin and
+outlined Arabic glyphs at double CSS scale. Five canvas font tests
+(`default`, `parse.basic`, `parse.complex`, `parse.complex2`, and
+`parse.invalid`) from WPT revision `078ddfbdf5` passed with their assertion
+bodies run in the dump's script mode through a minimal test adapter.
+
 Layout and JS tests cover sizing, fallback, context identity, drawing,
 clipping, readback, and reset. A headless script verified clear, fill, and
-path colors after CSS scaling. Gradients, patterns, image drawing, canvas
-text, image export, and WebGL remain open.
+path colors after CSS scaling. Gradients, patterns, image drawing,
+image export, and WebGL remain open.
 [HTML canvas](https://html.spec.whatwg.org/multipage/canvas.html).
 
 ## Legacy HTML blink element

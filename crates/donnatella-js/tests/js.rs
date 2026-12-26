@@ -627,3 +627,54 @@ fn animation_frames_share_a_timestamp_and_defer_nested_requests() {
     engine.pump_animation_frame().unwrap();
     assert_eq!(engine.eval("log.length === 3 && log[2] >= log[1]").unwrap().as_boolean(), Some(true));
 }
+
+#[test]
+fn canvas_text_measures_paints_and_preserves_drawing_state() {
+    let mut engine = engine_with("<main dir=rtl><canvas width=160 height=100></canvas></main>");
+    let result = engine.eval(r#"
+        var c = document.querySelector('canvas');
+        var g = c.getContext('2d');
+        var defaults = g.font === '10px sans-serif' && g.direction === 'inherit' &&
+                       g.textAlign === 'start' && g.textBaseline === 'alphabetic';
+        var small = g.measureText('Hello').width;
+        g.font = 'italic 700 24px/1.2 sans-serif';
+        g.font = '24quux broken';
+        var serialized = g.font === 'italic 700 24px sans-serif';
+        var large = g.measureText('Hello');
+        var inherited = large.actualBoundingBoxLeft > large.actualBoundingBoxRight;
+        g.save();
+        g.direction = 'ltr';
+        g.textAlign = 'center';
+        g.textBaseline = 'top';
+        var center = g.measureText('Hello');
+        var measured = Number.isFinite(center.fontBoundingBoxAscent) &&
+            center.actualBoundingBoxLeft > 0 && center.actualBoundingBoxRight > 0 &&
+            center.actualBoundingBoxAscent < large.actualBoundingBoxAscent &&
+            g.measureText('hello\tworld').width === g.measureText('hello world').width;
+        g.restore();
+        var restored = g.direction === 'inherit' && g.textAlign === 'start' &&
+                       g.textBaseline === 'alphabetic';
+
+        g.beginPath();
+        g.rect(110, 10, 4, 4);
+        g.save();
+        g.translate(15, 0);
+        g.textAlign = 'left';
+        g.fillStyle = '#f00';
+        g.fillText('Hello', 0, 30, 20);
+        g.strokeStyle = '#00f';
+        g.strokeText('Hello', 0, 70);
+        g.restore();
+        g.fillStyle = '#0f0';
+        g.fill();
+        function alpha(x, y, w, h) {
+            return g.getImageData(x, y, w, h).data.some((v, i) => i % 4 === 3 && v > 0);
+        }
+        var painted = alpha(12, 0, 25, 40) && !alpha(40, 0, 60, 40) && alpha(12, 40, 90, 40) &&
+                      g.getImageData(110, 10, 1, 1).data[1] === 255;
+        c.width = 160;
+        defaults && small > 0 && large.width > small && serialized && inherited && measured && restored &&
+            painted && g.font === '10px sans-serif' && !alpha(0, 0, 160, 100);
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}

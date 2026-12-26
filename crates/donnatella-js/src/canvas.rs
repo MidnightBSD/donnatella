@@ -12,6 +12,8 @@ use donnatella_dom::NodeId;
 use crate::bindings::{element_obj, ElCap};
 use crate::host::DomHost;
 
+mod text;
+
 pub struct CanvasBitmap {
     pub width: u32,
     pub height: u32,
@@ -24,6 +26,7 @@ struct Style {
     fill: (String, Color),
     stroke: (String, Color),
     alpha: f64,
+    text: text::TextStyle,
 }
 
 impl Default for Style {
@@ -32,6 +35,7 @@ impl Default for Style {
             fill: ("#000000".into(), Color::BLACK),
             stroke: ("#000000".into(), Color::BLACK),
             alpha: 1.0,
+            text: text::TextStyle::default(),
         }
     }
 }
@@ -269,6 +273,21 @@ pub(crate) fn get_context(
         FunctionObjectBuilder::new(ctx.realm(), read).build(),
         ctx,
     )?;
+    for (name, operation) in [
+        ("fillText", text::Operation::Fill),
+        ("strokeText", text::Operation::Stroke),
+        ("measureText", text::Operation::Measure),
+    ] {
+        let native = NativeFunction::from_copy_closure_with_captures(
+            |_, args, binding: &text::Binding, ctx| text::run(args, binding, ctx),
+            text::Binding::new(cap.clone(), operation),
+        );
+        object.create_data_property_or_throw(
+            js_string!(name),
+            FunctionObjectBuilder::new(ctx.realm(), native).build(),
+            ctx,
+        )?;
+    }
     for (name, action) in [
         ("fillRect", Action::FillRect),
         ("strokeRect", Action::StrokeRect),
@@ -311,6 +330,10 @@ pub(crate) fn get_context(
         ("strokeStyle", StyleProperty::Stroke),
         ("globalAlpha", StyleProperty::Alpha),
         ("lineWidth", StyleProperty::LineWidth),
+        ("font", StyleProperty::Text(text::Property::Font)),
+        ("textAlign", StyleProperty::Text(text::Property::Align)),
+        ("textBaseline", StyleProperty::Text(text::Property::Baseline)),
+        ("direction", StyleProperty::Text(text::Property::Direction)),
     ] {
         let captures = Property {
             cap: cap.clone(),
@@ -418,6 +441,7 @@ enum StyleProperty {
     Stroke,
     Alpha,
     LineWidth,
+    Text(text::Property),
 }
 
 #[derive(Clone, Trace, Finalize)]
@@ -438,6 +462,7 @@ fn get_style(cap: &ElCap, property: StyleProperty) -> JsValue {
         StyleProperty::Stroke => JsString::from(canvas.style.stroke.0.as_str()).into(),
         StyleProperty::Alpha => canvas.style.alpha.into(),
         StyleProperty::LineWidth => canvas.draw.line_width().into(),
+        StyleProperty::Text(property) => JsString::from(canvas.style.text.get(property)).into(),
     }
 }
 
@@ -482,6 +507,12 @@ fn set_style(
                     canvas.draw.set_line_width(number)
                 }
                 _ => {}
+            }
+        }
+        StyleProperty::Text(property) => {
+            let value = value.to_string(ctx)?.to_std_string_escaped();
+            if let Some(canvas) = cap.host.canvases.borrow_mut().get_mut(&cap.node) {
+                canvas.style.text.set(property, &value);
             }
         }
     }
