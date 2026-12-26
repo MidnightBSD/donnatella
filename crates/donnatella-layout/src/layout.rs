@@ -8,7 +8,8 @@
 //! yet (documented deviations).
 
 use crate::box_tree::{
-    BorderStyle, BoxKind, BoxNode, BoxTree, CaptionSide, ClearSide, Display, FloatSide, LineHeight, Position,
+    AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
+    ClearSide, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Position,
     ResolvedProps, TableLayout, TableRules, TextAlign, VAlign,
 };
 use donnatella_css::{Color, FontSpec, Length};
@@ -172,6 +173,9 @@ fn layout_block_f(
     let props = b.props.clone();
     if props.display == Display::Table {
         return layout_table_f(b, x, y, containing_width, l, floats, cb);
+    }
+    if matches!(props.display, Display::Flex | Display::InlineFlex) {
+        return layout_flex_f(b, x, y, containing_width, l, floats, cb);
     }
     let margin = [
         l.resolve_len(&props.margin[0], &props, Some(containing_width)),
@@ -357,6 +361,543 @@ fn layout_block_f(
         }
     }
     // height of the margin box relative to y; `clear` may have pushed b.y down
+    (b.y - y) + b.height + margin[2]
+}
+
+/// Per-item measurements for flex layout: margins and padding+border on
+/// each axis, plus the hypothetical (border-box) main size.
+struct FlexItemInfo {
+    m_margin: f64,
+    c_margin: f64,
+    m_pb: f64,
+    c_pb: f64,
+    border_base_main: f64,
+    target_main: f64,
+    outer_cross: f64,
+}
+
+/// Hypothetical border-box main size of a flex item (before flex resolution).
+fn flex_border_base_main(
+    it: &BoxNode,
+    row: bool,
+    content_width: f64,
+    containing_width: f64,
+    l: &Layout,
+    cb: Cb,
+) -> f64 {
+    let p = &it.props;
+    let pb_main = if row {
+        l.resolve_len(&p.padding[3], p, Some(content_width))
+            + l.resolve_len(&p.padding[1], p, Some(content_width))
+            + l.resolve_len(&p.border_width[3], p, None)
+            + l.resolve_len(&p.border_width[1], p, None)
+    } else {
+        l.resolve_len(&p.padding[0], p, Some(content_width))
+            + l.resolve_len(&p.padding[2], p, Some(content_width))
+            + l.resolve_len(&p.border_width[0], p, None)
+            + l.resolve_len(&p.border_width[2], p, None)
+    };
+    match p.flex_basis {
+        FlexBasis::Length(len) => {
+            l.resolve_len(&len, p, Some(if row { content_width } else { containing_width })) + pb_main
+        }
+        FlexBasis::Auto => {
+            if row {
+                match p.width {
+                    Some(w) => l.clamp_width(l.resolve_len(&w, p, Some(containing_width)), p, containing_width) + pb_main,
+                    None => {
+                        if it.kind == BoxKind::Replaced {
+                            let (w, _) = replaced_size(it, l);
+                            w + pb_main
+                        } else {
+                            max_content_width(it, l)
+                        }
+                    }
+                }
+            } else {
+                match p.height.and_then(|h| l.resolve_height(&h, p, containing_width)) {
+                    Some(h) => h + pb_main,
+                    None => {
+                        if it.kind == BoxKind::Replaced {
+                            let (_, h) = replaced_size(it, l);
+                            h + pb_main
+                        } else {
+                            // dry-run at the available cross width to measure content height
+                            let mut c = it.clone();
+                            c.props.margin = [Length::Px(0.0); 4];
+                            c.props.width = Some(Length::Px(content_width));
+                            let mut f2 = Vec::new();
+                            layout_block_f(&mut c, 0.0, 0.0, content_width, l, &mut f2, cb);
+                            c.height
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Flex container layout (CSS Flexbox §9, phase 8 scope): row/column
+/// (+reverse), nowrap/wrap (+wrap-reverse), flex grow/shrink, justify-content,
+/// align-items/align-self/align-content, `order`. Anonymous block boxes (from
+/// text runs) and replaced boxes work as flex items. `inline-flex` is laid out
+/// block-level for now; floats on flex items are ignored (per spec).
+fn layout_flex_f(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+) -> f64 {
+    let props = b.props.clone();
+    let margin = [
+        l.resolve_len(&props.margin[0], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[1], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[2], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[3], &props, Some(containing_width)),
+    ];
+    let padding = [
+        l.resolve_len(&props.padding[0], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[1], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[2], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[3], &props, Some(containing_width)),
+    ];
+    let border = [
+        l.resolve_len(&props.border_width[0], &props, None),
+        l.resolve_len(&props.border_width[1], &props, None),
+        l.resolve_len(&props.border_width[2], &props, None),
+        l.resolve_len(&props.border_width[3], &props, None),
+    ];
+    let specified_width = props
+        .width
+        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
+    let (width, ml, _mr) = match specified_width {
+        Some(w) => {
+            let bw = if props.box_sizing == BoxSizing::BorderBox {
+                w
+            } else {
+                w + padding[1] + padding[3] + border[1] + border[3]
+            };
+            let total = containing_width - bw;
+            let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
+                (total / 2.0, total / 2.0)
+            } else if matches!(props.margin[3], Length::Auto) {
+                (total - margin[1], margin[1])
+            } else if matches!(props.margin[1], Length::Auto) {
+                (margin[3], total - margin[3])
+            } else {
+                (margin[3], margin[1])
+            };
+            (bw, ml, mr)
+        }
+        None => (containing_width - margin[1] - margin[3], margin[3], margin[1]),
+    };
+    b.x = x + ml;
+    b.y = y + margin[0];
+    b.width = width;
+    if props.clear != ClearSide::None {
+        let clear_y = floats
+            .iter()
+            .filter(|f| match (props.clear, f.side) {
+                (ClearSide::Left, FloatSide::Left) => true,
+                (ClearSide::Right, FloatSide::Right) => true,
+                (ClearSide::Both, _) => true,
+                _ => false,
+            })
+            .map(|f| f.y + f.h)
+            .fold(0.0, f64::max);
+        if clear_y > b.y {
+            b.y = clear_y;
+        }
+    }
+    let content_x = b.x + border[3] + padding[3];
+    let content_y = b.y + border[0] + padding[0];
+    let content_width = (width - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
+    let specified_content_height = props
+        .height
+        .and_then(|h| l.resolve_height(&h, &props, containing_width))
+        .map(|h| {
+            if props.box_sizing == BoxSizing::BorderBox {
+                (h - padding[0] - padding[2] - border[0] - border[2]).max(0.0)
+            } else {
+                h
+            }
+        });
+
+    // out-of-flow children
+    let mut abs: Vec<BoxNode> = Vec::new();
+    let mut i = 0;
+    while i < b.children.len() {
+        if matches!(b.children[i].props.position, Position::Absolute | Position::Fixed) {
+            abs.push(b.children.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+
+    // flex items, sorted by `order` (stable sort keeps DOM order within a key)
+    let mut items: Vec<BoxNode> = std::mem::take(&mut b.children);
+    items.sort_by_key(|bx| bx.props.order);
+
+    let dir = props.flex_direction;
+    let row = matches!(dir, FlexDirection::Row | FlexDirection::RowReverse);
+    let rev_main = matches!(dir, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+    let rev_wrap = props.flex_wrap == FlexWrap::WrapReverse;
+
+    // available main size: definite for row (content width); for column only
+    // when the container has a definite height
+    let avail_main: Option<f64> = if row {
+        Some(content_width)
+    } else {
+        specified_content_height
+    };
+
+    // per-item measurements
+    let mut info: Vec<FlexItemInfo> = Vec::with_capacity(items.len());
+    for it in &items {
+        let p = &it.props;
+        let m_margin = if row {
+            l.resolve_len(&p.margin[3], p, Some(containing_width)) + l.resolve_len(&p.margin[1], p, Some(containing_width))
+        } else {
+            l.resolve_len(&p.margin[0], p, Some(containing_width)) + l.resolve_len(&p.margin[2], p, Some(containing_width))
+        };
+        let c_margin = if row {
+            l.resolve_len(&p.margin[0], p, Some(containing_width)) + l.resolve_len(&p.margin[2], p, Some(containing_width))
+        } else {
+            l.resolve_len(&p.margin[3], p, Some(containing_width)) + l.resolve_len(&p.margin[1], p, Some(containing_width))
+        };
+        let m_pb = if row {
+            l.resolve_len(&p.padding[3], p, Some(content_width))
+                + l.resolve_len(&p.padding[1], p, Some(content_width))
+                + l.resolve_len(&p.border_width[3], p, None)
+                + l.resolve_len(&p.border_width[1], p, None)
+        } else {
+            l.resolve_len(&p.padding[0], p, Some(content_width))
+                + l.resolve_len(&p.padding[2], p, Some(content_width))
+                + l.resolve_len(&p.border_width[0], p, None)
+                + l.resolve_len(&p.border_width[2], p, None)
+        };
+        let c_pb = if row {
+            l.resolve_len(&p.padding[0], p, Some(content_width))
+                + l.resolve_len(&p.padding[2], p, Some(content_width))
+                + l.resolve_len(&p.border_width[0], p, None)
+                + l.resolve_len(&p.border_width[2], p, None)
+        } else {
+            l.resolve_len(&p.padding[3], p, Some(content_width))
+                + l.resolve_len(&p.padding[1], p, Some(content_width))
+                + l.resolve_len(&p.border_width[3], p, None)
+                + l.resolve_len(&p.border_width[1], p, None)
+        };
+        let border_base_main = flex_border_base_main(it, row, content_width, containing_width, l, cb);
+        info.push(FlexItemInfo {
+            m_margin,
+            c_margin,
+            m_pb,
+            c_pb,
+            border_base_main,
+            target_main: border_base_main,
+            outer_cross: 0.0,
+        });
+    }
+
+    // line breaking (wrap only with a definite main size)
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    if props.flex_wrap != FlexWrap::Nowrap && avail_main.is_some() {
+        let am = avail_main.unwrap();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut cur_sum = 0.0;
+        for i in 0..items.len() {
+            let outer = info[i].border_base_main + info[i].m_margin;
+            if !cur.is_empty() && cur_sum + outer > am {
+                lines.push(std::mem::take(&mut cur));
+                cur_sum = 0.0;
+            }
+            cur.push(i);
+            cur_sum += outer;
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    } else {
+        lines.push((0..items.len()).collect());
+    }
+    if lines.is_empty() {
+        lines.push(Vec::new());
+    }
+
+    // resolve flexible lengths per line: distribute free main space
+    for line in &lines {
+        let sum_outer: f64 = line
+            .iter()
+            .map(|&i| info[i].border_base_main + info[i].m_margin)
+            .sum();
+        if let Some(am) = avail_main {
+            let free = am - sum_outer;
+            if free > 0.0 {
+                let sg: f64 = line.iter().map(|&i| items[i].props.flex_grow).sum();
+                if sg > 0.0 {
+                    for &i in line {
+                        info[i].target_main += free * items[i].props.flex_grow / sg;
+                    }
+                }
+            } else if free < 0.0 {
+                let sw: f64 = line
+                    .iter()
+                    .map(|&i| items[i].props.flex_shrink * info[i].border_base_main)
+                    .sum();
+                if sw > 0.0 {
+                    for &i in line {
+                        info[i].target_main += free * (items[i].props.flex_shrink * info[i].border_base_main) / sw;
+                    }
+                }
+            }
+        }
+        // clamp to min/max main size (border-box targets → content for clamps)
+        for &i in line {
+            let p = &items[i].props;
+            let mut v = info[i].target_main - info[i].m_pb;
+            if row {
+                if let Some(mn) = p.min_width {
+                    v = v.max(l.resolve_len(&mn, p, Some(containing_width)));
+                }
+                if let Some(mx) = p.max_width {
+                    v = v.min(l.resolve_len(&mx, p, Some(containing_width)));
+                }
+            } else {
+                if let Some(mn) = p.min_height {
+                    v = v.max(l.resolve_len(&mn, p, Some(containing_width)));
+                }
+                if let Some(mx) = p.max_height {
+                    v = v.min(l.resolve_len(&mx, p, Some(containing_width)));
+                }
+            }
+            info[i].target_main = v + info[i].m_pb;
+        }
+    }
+
+    // hypothetical outer cross size per item + line cross sizes
+    let mut line_cross: Vec<f64> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let mut lc = 0.0f64;
+        for &i in line {
+            let it = &items[i];
+            let p = &it.props;
+            let spec_cross = if row {
+                p.height.and_then(|h| l.resolve_height(&h, &it.props, containing_width))
+            } else {
+                p.width.map(|w| l.resolve_len(&w, &it.props, Some(containing_width)))
+            };
+            let border_cross = match spec_cross {
+                Some(v) => v,
+                None => {
+                    if it.kind == BoxKind::Replaced {
+                        let (w, h) = replaced_size(it, l);
+                        if row { h } else { w }
+                    } else {
+                        // dry-run at the resolved main size to measure content cross
+                        let mut c = it.clone();
+                        c.props.margin = [Length::Px(0.0); 4];
+                        if row {
+                            c.props.width = Some(Length::Px((info[i].target_main - info[i].m_pb).max(0.0)));
+                        } else {
+                            c.props.width = Some(Length::Px(content_width));
+                            c.props.height = Some(Length::Px((info[i].target_main - info[i].m_pb).max(0.0)));
+                        }
+                        let mut f2 = Vec::new();
+                        layout_block_f(&mut c, 0.0, 0.0, if row { (info[i].target_main - info[i].m_pb).max(0.0) } else { content_width }, l, &mut f2, cb);
+                        if row { c.height } else { c.width }
+                    }
+                }
+            };
+            info[i].outer_cross = border_cross + info[i].c_pb + info[i].c_margin;
+            lc = lc.max(info[i].outer_cross);
+        }
+        line_cross.push(lc);
+    }
+
+    // container cross size: definite for row when height specified, else sum of
+    // lines; for column the cross is the (already fixed) content width
+    let sum_lines: f64 = line_cross.iter().sum();
+    let container_cross = if row {
+        specified_content_height.unwrap_or(sum_lines)
+    } else {
+        content_width
+    };
+    // align-content: distribute leftover cross space between lines
+    let extra = (container_cross - sum_lines).max(0.0);
+    let n = lines.len();
+    let (line_gap, line_start0) = match props.align_content {
+        AlignContent::FlexStart => (0.0, 0.0),
+        AlignContent::FlexEnd => (0.0, extra),
+        AlignContent::Center => (0.0, extra / 2.0),
+        AlignContent::SpaceBetween => (if n > 1 { extra / (n - 1) as f64 } else { 0.0 }, 0.0),
+        AlignContent::SpaceAround => {
+            let g = if n > 0 { extra / n as f64 } else { 0.0 };
+            (g, g / 2.0)
+        }
+        AlignContent::Stretch => (0.0, 0.0),
+    };
+    let eff_line_cross: Vec<f64> = if props.align_content == AlignContent::Stretch && extra > 0.0 && n > 0 {
+        line_cross.iter().map(|lc| lc + extra / n as f64).collect()
+    } else {
+        line_cross.clone()
+    };
+    // line cross positions (mirrored for wrap-reverse)
+    let mut line_cross_pos: Vec<f64> = Vec::with_capacity(n);
+    {
+        let mut acc = line_start0;
+        for li in 0..n {
+            let p = if rev_wrap {
+                container_cross - acc - eff_line_cross[li]
+            } else {
+                acc
+            };
+            line_cross_pos.push(p);
+            acc += eff_line_cross[li] + line_gap;
+        }
+    }
+
+    // container main size (for column the height is content-driven): within
+    // one line items stack along the main axis, so a line's extent is the SUM
+    // of the items' outer main sizes
+    let line_main_extent: Vec<f64> = lines
+        .iter()
+        .map(|line| line.iter().map(|&i| info[i].target_main + info[i].m_margin).sum())
+        .collect();
+    let content_main_total = if row {
+        content_width
+    } else {
+        specified_content_height.unwrap_or(line_main_extent.iter().sum())
+    };
+
+    // position and lay out each item
+    for (li, line) in lines.iter().enumerate() {
+        let sum_outer: f64 = line
+            .iter()
+            .map(|&i| info[i].target_main + info[i].m_margin)
+            .sum();
+        let free = avail_main.map(|am| (am - sum_outer).max(0.0)).unwrap_or(0.0);
+        let (gap, start0) = match props.justify_content {
+            JustifyContent::FlexStart => (0.0, 0.0),
+            JustifyContent::FlexEnd => (0.0, free),
+            JustifyContent::Center => (0.0, free / 2.0),
+            JustifyContent::SpaceBetween => {
+                let g = if line.len() > 1 { free / (line.len() - 1) as f64 } else { 0.0 };
+                (g, 0.0)
+            }
+            JustifyContent::SpaceAround => {
+                let g = if !line.is_empty() { free / line.len() as f64 } else { 0.0 };
+                (g, g / 2.0)
+            }
+            JustifyContent::SpaceEvenly => {
+                let g = if !line.is_empty() { free / (line.len() + 1) as f64 } else { 0.0 };
+                (g, g)
+            }
+        };
+        let line_main_total = avail_main.unwrap_or(sum_outer);
+        let mut main_pos = start0;
+        let line_c = eff_line_cross[li];
+        let line_cp = line_cross_pos[li];
+        for &i in line {
+            let inf = &info[i];
+            let outer_main = inf.target_main + inf.m_margin;
+            let mpos = if rev_main {
+                line_main_total - main_pos - outer_main
+            } else {
+                main_pos
+            };
+            main_pos += outer_main + gap;
+
+            let p = items[i].props.clone();
+            let align = match p.align_self {
+                AlignSelf::Auto => props.align_items,
+                AlignSelf::Items(a) => a,
+            };
+            let (cross_off, stretch_cross) = match align {
+                AlignItems::Stretch => (0.0, Some((line_c - inf.c_pb - inf.c_margin).max(0.0))),
+                AlignItems::FlexEnd => (line_c - inf.outer_cross, None),
+                AlignItems::Center => ((line_c - inf.outer_cross) / 2.0, None),
+                _ => (0.0, None), // flex-start, baseline
+            };
+            let cpos = line_cp + cross_off;
+
+            // (mpos, cpos) are margin-box origins on (main, cross); convert to
+            // border-box (x, y) adding the leading margins
+            let lead_m = if row {
+                l.resolve_len(&p.margin[3], &p, Some(containing_width))
+            } else {
+                l.resolve_len(&p.margin[0], &p, Some(containing_width))
+            };
+            let lead_c = if row {
+                l.resolve_len(&p.margin[0], &p, Some(containing_width))
+            } else {
+                l.resolve_len(&p.margin[3], &p, Some(containing_width))
+            };
+            let (bx, by) = if row {
+                (content_x + mpos + lead_m, content_y + cpos + lead_c)
+            } else {
+                (content_x + cpos + lead_c, content_y + mpos + lead_m)
+            };
+
+            let it = &mut items[i];
+            // force the resolved sizes; margins are applied manually above
+            it.props.margin = [Length::Px(0.0); 4];
+            it.props.clear = ClearSide::None;
+            it.props.box_sizing = BoxSizing::ContentBox;
+            let content_main = (inf.target_main - inf.m_pb).max(0.0);
+            if row {
+                it.props.width = Some(Length::Px(content_main));
+                if let Some(ch) = stretch_cross {
+                    it.props.height = Some(Length::Px(ch));
+                }
+            } else {
+                it.props.height = Some(Length::Px(content_main));
+                if let Some(cw) = stretch_cross {
+                    it.props.width = Some(Length::Px(cw));
+                }
+            }
+            if row {
+                layout_block_f(it, bx, by, content_main, l, floats, cb);
+            } else {
+                layout_block_f(it, bx, by, content_width, l, floats, cb);
+            }
+            if it.props.position == Position::Relative {
+                let cw = if row { content_main } else { content_width };
+                let (dx, dy) = relative_offset(&it.props, l, cw);
+                translate(it, dx, dy);
+            }
+        }
+    }
+    b.children = items;
+
+    // out-of-flow children (same rule as block layout)
+    if !abs.is_empty() {
+        let child_cb: Cb = if props.position != Position::Static {
+            (
+                b.x + border[3],
+                b.y + border[0],
+                (b.width - border[1] - border[3]).max(0.0),
+                (b.height - border[0] - border[2]).max(0.0),
+            )
+        } else {
+            cb
+        };
+        for mut child in abs {
+            layout_abs(&mut child, child_cb, l, floats);
+            b.children.push(child);
+        }
+    }
+
+    // container height: cross total for row, main total for column
+    let content_height = if row { container_cross.max(sum_lines.min(container_cross)) } else { content_main_total };
+    let used_height = l.clamp_height(
+        specified_content_height.unwrap_or(content_height),
+        &props,
+        l.viewport_height.get(),
+    );
+    b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
     (b.y - y) + b.height + margin[2]
 }
 

@@ -16,9 +16,10 @@ pub mod box_tree;
 pub mod layout;
 
 pub use box_tree::{
-    build_box_tree, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, BgRepeat, CaptionSide, ClearSide, Display,
-    FloatSide, LineHeight, ListStylePosition, ListStyleType, Position, ResolvedProps, TableLayout, TableRules,
-    TextAlign, TextDecoration, TextTransform, VAlign, Visibility,
+    build_box_tree, AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree,
+    BgRepeat, CaptionSide, ClearSide, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent,
+    LineHeight, ListStylePosition, ListStyleType, Position, ResolvedProps, TableLayout, TableRules, TextAlign,
+    TextDecoration, TextTransform, VAlign, Visibility,
 };
 pub use layout::{layout_inline_run, FloatRect, FontMetrics, Layout};
 
@@ -31,7 +32,7 @@ use std::collections::BTreeMap;
 pub const UA_STYLESHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre,
 form, fieldset, section, article, header, footer, nav, aside, main, figure,
-figcaption, address { display: block }
+figcaption, address, center, details, dialog { display: block }
 table { display: table }
 caption { display: table-caption; text-align: center }
 thead, tbody, tfoot { display: table-row-group }
@@ -43,6 +44,8 @@ head, title, script, style, meta, link, base, template, noscript { display: none
 li { display: list-item }
 a, span, b, i, em, strong, code, small, u, s { display: inline }
 img, input, select, textarea, button, iframe, video, canvas, embed, object { display: inline-block }
+input[type=hidden] { display: none }
+[hidden] { display: none }
 body { margin: 8px }
 h1 { font-size: 2em; font-weight: bold; margin: 0.67em 0 }
 h2 { font-size: 1.5em; font-weight: bold; margin: 0.83em 0 }

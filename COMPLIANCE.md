@@ -120,8 +120,8 @@ height inflates), hover states, and exact font metrics.
   offsets against an infinite (viewport) containing block are ignored.
 - `position: fixed` is anchored to the viewport at document origin (no
   scrolling support yet).
-- CSS support: no `content`/generated content, no `@media` queries beyond
-  parsing, no CSS3 (flex/grid parse as block).
+- CSS support: no `content`/generated content, no CSS grid (flexbox landed in
+  phase 8; `display: grid` still parses as block), no `gap` property.
 
 ## Update: webfonts, viewport-relative heights, cookies & storage
 
@@ -299,7 +299,8 @@ Results (this build, viewport width 800):
 | css/css-images | 185/482 | 38% |
 | css/css-multicol | 55/148 | 37% |
 | css/css-writing-modes | 71/214 | 33% |
-| **total** | **2629/5816** | **45%** |
+| css/css-flexbox | 147/629 | 23% |
+| **total** | **2776/6445** | **43%** |
 
 Dominant failure causes (see `last-run/failures-*.txt`): missing margin
 collapsing (block-in-inline / normal-flow / float tests), float placement
@@ -309,3 +310,39 @@ Ahem font metrics or absolute `/resources/...` URLs (unreachable under
 reference's expected browser rendering, not structural errors.
 
 Reproduce: `sh tools/wpt/run_reftests.sh /path/to/wpt ./target/debug/donnatella-dump /tmp/wpt-out 800 css/CSS2 ...`
+
+## Update: phase 8 — CSS flexbox + google.com rendering fixes
+
+- **Flexbox** (`display: flex`/`inline-flex`): `layout_flex_f` in
+  `crates/donnatella-layout/src/layout.rs` implements the §9 algorithm
+  axis-abstracted: hypothetical main sizes (basis/width/max-content, dry-run
+  for column), greedy line breaking on wrap, grow/shrink distribution
+  (shrink weighted by base size), min/max clamping, `justify-content`,
+  `align-items`/`align-self`/`align-content` (incl. stretch), `order`,
+  reverse via mirroring, anonymous flex items for text runs. Flex props are
+  parsed in `resolve_props` (`flex` shorthand: `none`/`auto`/`<grow>
+  <shrink>? <basis>?`). 11 unit tests. WPT `css/css-flexbox`: 147/629 (23%)
+  — the rest mostly need Ahem font metrics, `flex-basis: content`,
+  percentage margins, or nested-flex corner cases. Known deviations:
+  `inline-flex` is laid out block-level; `gap` is not supported; floats
+  on flex items are ignored (per spec); flex containers' own
+  min/max-content width uses the block estimate.
+- **Block-in-inline fix**: inline elements with block-level children
+  (e.g. `<center><div>…`, google.com) previously had the block children
+  dropped by `flatten_inline`, rendering the page nearly empty. Such
+  elements are now promoted to block-level in `box_tree.rs`; UA sheet gained
+  `center` (and `details`/`dialog`) as block.
+- **Hidden form controls**: UA sheet gained `input[type=hidden] { display:
+  none }` and `[hidden] { display: none }` — hidden inputs previously rendered
+  as 300x150 replaced boxes.
+- **JS per-script error isolation**: `run_document_scripts` no longer
+  aborts all remaining scripts on the first uncaught error (`r?`); each
+  script's error is pushed to the console log (devtools Console / dump
+  stderr) and later scripts still run — browser behavior. Timer callbacks
+  and event listeners are isolated the same way. Reproduced with
+  google.com's gstatic bundle (`TypeError: not a callable function` in boa)
+  — that boa-side conformance gap remains, but no longer kills the rest
+  of the page.
+- `donnatella-dump --run-scripts` now loads external `src=` scripts (resolved
+  against `--url`) and prints captured console messages as
+  `[console.<level>] …`.

@@ -112,9 +112,11 @@ impl JsEngine {
             if let Some(code) = code {
                 if !code.trim().is_empty() {
                     self.host.current_script.set(Some(s));
-                    let r = self.eval(&code);
+                    // per-script isolation like browsers: an uncaught error in
+                    // one script is reported (eval pushes it to console_log)
+                    // but must not stop the remaining scripts from running
+                    let _ = self.eval(&code);
                     self.host.current_script.set(None);
-                    r?;
                 }
             }
         }
@@ -153,7 +155,10 @@ impl JsEngine {
         let n = due.len();
         for f in due {
             if let Some(c) = f.as_callable() {
-                c.call(&JsValue::undefined(), &[], &mut self.ctx)?;
+                // one failing timer callback must not stop the others
+                if let Err(e) = c.call(&JsValue::undefined(), &[], &mut self.ctx) {
+                    self.host.push_console("error", format!("Uncaught {}", e));
+                }
             }
         }
         Ok(n)
@@ -213,11 +218,10 @@ pub fn dispatch_event(
     event.create_data_property_or_throw(js_string!("target"), JsValue::from(target.clone()), ctx)?;
     for f in listeners {
         if let Some(c) = f.as_callable() {
-            c.call(
-                &JsValue::from(target.clone()),
-                &[JsValue::from(event.clone())],
-                ctx,
-            )?;
+            // one failing listener must not stop the others (browser behavior)
+            if let Err(e) = c.call(&JsValue::from(target.clone()), &[JsValue::from(event.clone())], ctx) {
+                host.push_console("error", format!("Uncaught {}", e));
+            }
         }
     }
     Ok(())

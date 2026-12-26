@@ -287,3 +287,23 @@ fn console_messages_captured_with_levels_and_errors() {
     // drained: nothing left
     assert!(e.host.take_console().is_empty());
 }
+
+#[test]
+fn script_error_does_not_stop_later_scripts() {
+    // browser behavior: an uncaught error in one <script> is reported to
+    // the console but later scripts still run (regression: google.com's
+    // gstatic bundle throws; the page's own scripts must still execute)
+    let mut e = engine_with(
+        "<html><body><p id='a'>a</p><p id='b'>b</p>\
+         <script>throw new Error('boom');</script>\
+         <script>document.getElementById('b').textContent = 'ran';</script>\
+         </body></html>",
+    );
+    e.run_document_scripts().unwrap();
+    let doc = e.host.doc.borrow();
+    let b = doc.get_element_by_id("b").unwrap();
+    assert_eq!(doc.text_content(b), "ran");
+    drop(doc);
+    let msgs = e.host.take_console();
+    assert!(msgs.iter().any(|(l, m)| l == "error" && m.contains("boom")), "msgs: {:?}", msgs);
+}

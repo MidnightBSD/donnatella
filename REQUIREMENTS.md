@@ -122,6 +122,7 @@ Data flow: `donnatella-net` fetch → `donnatella-html`/`donnatella-xml` parse �
 | 5 | `donnatella-js` | run a script that mutates the DOM; observe re-render |
 | 6 | `donnatella-browser` | open a URL in a GTK4 window, render, click a link |
 | 7 | Interaction: hit testing (`donnatella-layout::hit_test`), link-click navigation, form GET submission, hover status-bar link preview, devtools node highlight | click a link in the GTK4 window and land on the target page; submit a GET form; hover a link and see the URL in the status bar — **done** |
+| 8 | CSS **flexbox** in `donnatella-layout`: `display: flex`/`inline-flex`, `flex-direction` (incl. reverse), `flex-wrap` (incl. wrap-reverse), `flex`/`flex-grow`/`flex-shrink`/`flex-basis`, `justify-content`, `align-items`/`align-self`, `align-content`, `order`; anonymous flex items for text runs | **done**: `layout_flex_f` in `donnatella-layout/src/layout.rs` (axis-abstracted §9 algorithm; reverse via mirroring), 11 unit tests, WPT `css/css-flexbox` 147/629 reftests (23%; rest mostly need Ahem metrics or sub-features), flex demo verified in browser on :0. Also fixed en route: block-in-inline children dropped (google.com rendered empty), `input[type=hidden]`/`[hidden]` UA rules, `center` UA block, per-script JS error isolation |
 
 ## 6. Decisions (resolved)
 

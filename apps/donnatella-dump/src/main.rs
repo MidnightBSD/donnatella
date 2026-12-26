@@ -112,8 +112,20 @@ fn main() -> ExitCode {
     doc.scripting_enabled = scripting;
 
     if run_scripts && scripting {
-        // run inline <script> elements (no external loader in this CLI)
-        let mut engine = match donnatella_js::JsEngine::with_storage(doc, None, Some(store())) {
+        // run inline + external <script> elements (external resolved against --url)
+        let page_url = doc.url.clone().unwrap_or_default();
+        let loader = move |u: &str| {
+            let abs = donnatella_net::Url::parse(&page_url)
+                .and_then(|b| b.join(u))
+                .map(|x| x.to_string())
+                .unwrap_or_else(|_| u.to_string());
+            fetch_url(&abs).map(|r| r.body)
+        };
+        let mut engine = match donnatella_js::JsEngine::with_storage(
+            doc,
+            Some(Box::new(loader)),
+            Some(store()),
+        ) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("error: js engine init: {}", e);
@@ -124,6 +136,9 @@ fn main() -> ExitCode {
             eprintln!("[script error: {}]", e);
         }
         let _ = engine.pump_timers();
+        for (level, text) in engine.host.take_console() {
+            eprintln!("[console.{}] {}", level, text);
+        }
         doc = std::mem::replace(&mut engine.host.doc.borrow_mut(), Document::new());
     }
 

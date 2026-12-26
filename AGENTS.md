@@ -36,7 +36,7 @@ toolkit-free.
 
 ```sh
 cargo build --workspace
-cargo test --workspace --no-fail-fast     # full suite (currently 212 tests)
+cargo test --workspace --no-fail-fast     # full suite (currently 240 tests)
 cargo test -p donnatella-layout             # per-crate
 ```
 
@@ -131,6 +131,20 @@ same URL when unsure what "correct" looks like.
   `donnatella_css::expand_imports(css, base_url, resolve, loader)`.
 - Painting: `crates/donnatella-render/src/lib.rs` (`paint_box`, per-side borders
   with dash styles in `border_px`/border painting).
+- Flexbox (phase 8): `layout_flex_f` in `crates/donnatella-layout/src/layout.rs`
+  (dispatched from `layout_block_f` for `Display::Flex`/`InlineFlex`);
+  flex props parsed in `resolve_props` (`flex` shorthand, `flex-*`,
+  `justify-content`, `align-*`, `order`). Reverse directions are handled
+  by mirroring positions, not by re-running the algorithm.
+- Block-in-inline: an inline element with block-level children is promoted
+  to block-level in `box_tree.rs` (`build_children_with`) — otherwise inline
+  flattening drops the block children. UA sheet has `center { display:
+  block }`, `input[type=hidden]`/`[hidden] { display: none }`.
+- JS errors are isolated per script/callback: `run_document_scripts`,
+  `pump_timers` and `dispatch_event` push `Uncaught …` to
+  `DomHost::console_log` (devtools Console tab; `donnatella-dump
+  --run-scripts` prints it as `[console.error] …` and now also loads
+  external `src=` scripts via `--url`).
 - Interaction (phase 7): `donnatella_layout::hit_test(&box_tree, x, y)` returns the
   deepest element box at a point (visibility-aware); text-run boxes carry their
   originating element. The browser keeps the latest `BoxTree` in

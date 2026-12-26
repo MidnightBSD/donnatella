@@ -1044,3 +1044,217 @@ fn hit_test_finds_deepest_element() {
         assert!(donnatella_layout::hit_test(&tree.root, g.x + 1.0, g.y + 1.0).map(|n| n != g.element.unwrap_or(0)).unwrap_or(true));
     }
 }
+
+// ---------------------------------------------------------------- phase 8: flexbox
+
+use donnatella_layout::Display;
+
+fn flex_container(tree: &donnatella_layout::BoxTree) -> &BoxNode {
+    find(&tree.root, &|b| {
+        b.props.display == Display::Flex || b.props.display == Display::InlineFlex
+    })
+    .expect("a flex container")
+}
+
+#[test]
+fn flex_row_basic_positions() {
+    let tree = layout(
+        "<body><div class=f><div style=\"width:100px\">a</div><div style=\"width:100px\">b</div></div></body>",
+        "div.f { display: flex }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert_eq!(f.children.len(), 2);
+    // body x=8 width=384; items at content_x=8, sequential 100px each
+    assert!((f.children[0].x - 8.0).abs() < 0.01, "item0 x={}", f.children[0].x);
+    assert!((f.children[1].x - 108.0).abs() < 0.01, "item1 x={}", f.children[1].x);
+    assert!((f.children[0].width - 100.0).abs() < 0.01);
+    assert!((f.children[1].width - 100.0).abs() < 0.01);
+    // single line, both stretched to the line cross (one 19.2px text line)
+    assert!((f.children[0].y - 8.0).abs() < 0.01);
+    assert!((f.children[0].height - 19.2).abs() < 0.01, "h={}", f.children[0].height);
+    assert!((f.height - 19.2).abs() < 0.01, "container h={}", f.height);
+}
+
+#[test]
+fn flex_grow_distributes_free_space() {
+    let tree = layout(
+        "<body><div class=f><div style=\"width:100px\">a</div><div class=gr>b</div></div></body>",
+        "div.f { display: flex } div.gr { flex: 1 }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    // free = 384 - 100 - 8 (max-content of "b" = 1 char * 8px) = 276
+    assert!((f.children[1].width - 284.0).abs() < 0.01, "w={}", f.children[1].width);
+    assert!((f.children[0].width - 100.0).abs() < 0.01);
+}
+
+#[test]
+fn flex_shrink_overflow() {
+    let tree = layout(
+        "<body><div class=f><div style=\"width:300px\">a</div><div style=\"width:300px\">b</div></div></body>",
+        "div.f { display: flex }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    // overflow 600-384=216, shrink weighted by base: each loses 108
+    assert!((f.children[0].width - 192.0).abs() < 0.01, "w0={}", f.children[0].width);
+    assert!((f.children[1].width - 192.0).abs() < 0.01, "w1={}", f.children[1].width);
+}
+
+#[test]
+fn flex_justify_content() {
+    for (jc, x0, x1) in [
+        ("center", 100.0, 200.0),
+        ("flex-end", 192.0, 292.0),
+        ("space-between", 8.0, 292.0), // 3 items below; recompute with 2
+    ] {
+        let tree = layout(
+            "<body><div class=f><div style=\"width:100px\">a</div><div style=\"width:100px\">b</div></div></body>",
+            &format!("div.f {{ display: flex; justify-content: {} }}", jc),
+            400.0,
+        );
+        let f = flex_container(&tree);
+        if jc == "space-between" {
+            // 2 items: first at start, second at the end (gap = free = 184)
+            assert!((f.children[0].x - 8.0).abs() < 0.01);
+            assert!((f.children[1].x - 292.0).abs() < 0.01, "x1={}", f.children[1].x);
+        } else {
+            assert!((f.children[0].x - x0).abs() < 0.01, "{} x0={}", jc, f.children[0].x);
+            assert!((f.children[1].x - x1).abs() < 0.01, "{} x1={}", jc, f.children[1].x);
+        }
+    }
+}
+
+#[test]
+fn flex_wrap_multiple_lines() {
+    let tree = layout(
+        "<body><div class=f style=\"width:200px\"><div style=\"width:100px\">a</div><div style=\"width:100px\">b</div><div style=\"width:100px\">c</div></div></body>",
+        "div.f { display: flex; flex-wrap: wrap }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    // line 1: a,b at y=8; line 2: c at y = 8 + 19.2
+    assert!((f.children[0].y - 8.0).abs() < 0.01);
+    assert!((f.children[1].y - 8.0).abs() < 0.01);
+    assert!((f.children[2].y - 27.2).abs() < 0.01, "c y={}", f.children[2].y);
+    assert!((f.children[2].x - 8.0).abs() < 0.01);
+    assert!((f.height - 38.4).abs() < 0.01, "h={}", f.height);
+}
+
+#[test]
+fn flex_column_direction() {
+    let tree = layout(
+        "<body><div class=f><div>a</div><div>b</div></div></body>",
+        "div.f { display: flex; flex-direction: column }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert!((f.children[0].y - 8.0).abs() < 0.01, "y0={}", f.children[0].y);
+    assert!((f.children[1].y - 27.2).abs() < 0.01, "y1={}", f.children[1].y);
+    // align-items: stretch (default) → full container width
+    assert!((f.children[0].width - 384.0).abs() < 0.01, "w={}", f.children[0].width);
+    assert!((f.children[0].height - 19.2).abs() < 0.01);
+}
+
+#[test]
+fn flex_row_reverse() {
+    let tree = layout(
+        "<body><div class=f><div style=\"width:100px\">a</div><div style=\"width:100px\">b</div></div></body>",
+        "div.f { display: flex; flex-direction: row-reverse }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    // DOM-first item goes to the right edge: x = 8 + 384 - 100 = 292
+    assert!((f.children[0].x - 292.0).abs() < 0.01, "x0={}", f.children[0].x);
+    assert!((f.children[1].x - 192.0).abs() < 0.01, "x1={}", f.children[1].x);
+}
+
+#[test]
+fn flex_order_reorders_items() {
+    let tree = layout(
+        "<body><div class=f><div style=\"width:50px;order:2\">a</div><div style=\"width:50px;order:1\">b</div></div></body>",
+        "div.f { display: flex }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert!((f.children[0].x - 8.0).abs() < 0.01, "first x={}", f.children[0].x);
+    assert!((f.children[1].x - 58.0).abs() < 0.01);
+    // the order:1 item ("b") is laid out first
+    let mut runs = Vec::new();
+    collect(&f.children[0], &|b| b.kind == BoxKind::TextRun, &mut runs);
+    assert_eq!(runs[0].text, "b");
+}
+
+#[test]
+fn flex_align_items_center() {
+    let tree = layout(
+        "<body><div class=f><div style=\"height:40px\">a</div><div style=\"height:20px\">b</div></div></body>",
+        "div.f { display: flex; align-items: center }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert!((f.children[0].y - 8.0).abs() < 0.01);
+    // line cross 40, item cross 20 → offset 10
+    assert!((f.children[1].y - 18.0).abs() < 0.01, "y1={}", f.children[1].y);
+    assert!((f.height - 40.0).abs() < 0.01, "h={}", f.height);
+}
+
+#[test]
+fn flex_basis_and_shorthand() {
+    let tree = layout(
+        "<body><div class=f><div style=\"flex: 0 0 120px\">a</div><div style=\"flex-basis: 60px; flex-grow: 1\">b</div></div></body>",
+        "div.f { display: flex }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert!((f.children[0].width - 120.0).abs() < 0.01, "w0={}", f.children[0].width);
+    // b: base 60, free = 384 - 180 = 204 → 264
+    assert!((f.children[1].width - 264.0).abs() < 0.01, "w1={}", f.children[1].width);
+}
+
+#[test]
+fn flex_text_run_anonymous_item() {
+    // bare text inside a flex container becomes an anonymous flex item
+    let tree = layout(
+        "<body><div class=f>hello<div style=\"width:100px\">b</div></div></body>",
+        "div.f { display: flex }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert_eq!(f.children.len(), 2);
+    // anonymous item wraps the text run: width = 5 chars * 8px = 40
+    assert!((f.children[0].width - 40.0).abs() < 0.01, "w0={}", f.children[0].width);
+    assert!((f.children[1].x - 48.0).abs() < 0.01, "x1={}", f.children[1].x);
+}
+
+#[test]
+fn block_inside_inline_element_is_laid_out() {
+    // <center> used to default to inline, dropping its block children in
+    // inline flattening (google.com rendered almost empty because of this)
+    let tree = layout(
+        "<body><center><div>inside</div></center></body>",
+        "",
+        400.0,
+    );
+    let mut runs = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text.contains("inside"), &mut runs);
+    assert!(!runs.is_empty(), "text inside <center><div> must be laid out");
+    assert!(runs[0].y >= 8.0 && runs[0].x >= 8.0);
+}
+
+#[test]
+fn hidden_inputs_and_hidden_attr_not_rendered() {
+    let tree = layout(
+        "<body><input type=\"hidden\" name=\"a\"><input type=\"text\" name=\"q\"><div hidden>secret</div></body>",
+        "",
+        400.0,
+    );
+    // no replaced box for the hidden input, no text run for [hidden]
+    let mut repl = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::Replaced, &mut repl);
+    assert_eq!(repl.len(), 1, "only the visible text input renders");
+    let mut runs = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text.contains("secret"), &mut runs);
+    assert!(runs.is_empty(), "[hidden] content must not be laid out");
+}

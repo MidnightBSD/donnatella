@@ -20,6 +20,73 @@ pub enum Display {
     TableRow,
     TableCell,
     TableCaption,
+    /// `display: flex` (phase 8)
+    Flex,
+    /// `display: inline-flex` (phase 8; currently block-level like `flex`)
+    InlineFlex,
+}
+
+/// CSS `flex-direction` (phase 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+/// CSS `flex-wrap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexWrap {
+    Nowrap,
+    Wrap,
+    WrapReverse,
+}
+
+/// CSS `justify-content`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JustifyContent {
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// CSS `align-items` / `align-self` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignItems {
+    FlexStart,
+    FlexEnd,
+    Center,
+    Baseline,
+    Stretch,
+}
+
+/// CSS `align-content`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignContent {
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    Stretch,
+}
+
+/// CSS `flex-basis`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FlexBasis {
+    Auto,
+    Length(Length),
+}
+
+/// CSS `align-self` (`auto` = follow `align-items`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignSelf {
+    Auto,
+    Items(AlignItems),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,6 +365,18 @@ pub struct ResolvedProps {
     pub border_radius: [Length; 4],
     /// `opacity` (0..1)
     pub opacity: f64,
+    // ---- flexbox (phase 8); container properties ----
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub justify_content: JustifyContent,
+    pub align_items: AlignItems,
+    pub align_content: AlignContent,
+    // ---- flex item properties ----
+    pub flex_grow: f64,
+    pub flex_shrink: f64,
+    pub flex_basis: FlexBasis,
+    pub align_self: AlignSelf,
+    pub order: i64,
 }
 
 impl Default for ResolvedProps {
@@ -344,6 +423,16 @@ impl Default for ResolvedProps {
             overflow_hidden: false,
             border_radius: [Length::Px(0.0); 4],
             opacity: 1.0,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Nowrap,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            align_content: AlignContent::Stretch,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: FlexBasis::Auto,
+            align_self: AlignSelf::Auto,
+            order: 0,
         }
     }
 }
@@ -442,7 +531,9 @@ const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base
 fn display_of(style: &ComputedStyle) -> Display {
     match style.get("display").unwrap_or("inline") {
         "none" | "table-column" | "table-column-group" => Display::None,
-        "block" | "flex" | "grid" => Display::Block,
+        "block" | "grid" => Display::Block,
+        "flex" => Display::Flex,
+        "inline-flex" => Display::InlineFlex,
         "list-item" => Display::ListItem,
         "inline-block" => Display::InlineBlock,
         "table" | "inline-table" => Display::Table,
@@ -815,6 +906,116 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map(|o| o.clamp(0.0, 1.0))
         .unwrap_or(1.0);
+    // ---- flexbox (phase 8) ----
+    p.flex_direction = match get("flex-direction").unwrap_or("row") {
+        "row-reverse" => FlexDirection::RowReverse,
+        "column" => FlexDirection::Column,
+        "column-reverse" => FlexDirection::ColumnReverse,
+        _ => FlexDirection::Row,
+    };
+    p.flex_wrap = match get("flex-wrap").unwrap_or("nowrap") {
+        "wrap" => FlexWrap::Wrap,
+        "wrap-reverse" => FlexWrap::WrapReverse,
+        _ => FlexWrap::Nowrap,
+    };
+    p.justify_content = match get("justify-content").unwrap_or("flex-start") {
+        "flex-end" => JustifyContent::FlexEnd,
+        "center" => JustifyContent::Center,
+        "space-between" => JustifyContent::SpaceBetween,
+        "space-around" => JustifyContent::SpaceAround,
+        "space-evenly" => JustifyContent::SpaceEvenly,
+        _ => JustifyContent::FlexStart,
+    };
+    let parse_align_items = |v: &str| -> AlignItems {
+        match v {
+            "flex-end" => AlignItems::FlexEnd,
+            "center" => AlignItems::Center,
+            "baseline" => AlignItems::Baseline,
+            "stretch" => AlignItems::Stretch,
+            _ => AlignItems::FlexStart,
+        }
+    };
+    p.align_items = get("align-items").map(parse_align_items).unwrap_or(AlignItems::Stretch);
+    p.align_self = match get("align-self").unwrap_or("auto") {
+        "auto" => AlignSelf::Auto,
+        other => AlignSelf::Items(parse_align_items(other)),
+    };
+    p.align_content = match get("align-content").unwrap_or("stretch") {
+        "flex-end" => AlignContent::FlexEnd,
+        "center" => AlignContent::Center,
+        "space-between" => AlignContent::SpaceBetween,
+        "space-around" => AlignContent::SpaceAround,
+        "stretch" => AlignContent::Stretch,
+        _ => AlignContent::FlexStart,
+    };
+    // `flex` shorthand: none | auto | [ <grow> <shrink>? || <basis> ]
+    p.flex_grow = 0.0;
+    p.flex_shrink = 1.0;
+    p.flex_basis = FlexBasis::Auto;
+    if let Some(v) = get("flex") {
+        let toks: Vec<String> = v
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        match toks.as_slice() {
+            [t] if t == "none" => {
+                p.flex_grow = 0.0;
+                p.flex_shrink = 0.0;
+                p.flex_basis = FlexBasis::Auto;
+            }
+            [t] if t == "auto" => {
+                p.flex_grow = 1.0;
+                p.flex_shrink = 1.0;
+                p.flex_basis = FlexBasis::Auto;
+            }
+            _ => {
+                let mut grow = 0.0;
+                let mut shrink = 1.0;
+                let mut basis = FlexBasis::Auto;
+                let mut seen_num = false;
+                for t in &toks {
+                    if let Ok(n) = t.parse::<f64>() {
+                        if !seen_num {
+                            grow = n;
+                            seen_num = true;
+                        } else {
+                            shrink = n;
+                        }
+                    } else if let Some(l) = parse_length_raw(&Tokenizer::tokenize(t)) {
+                        if !matches!(l, Length::Auto) {
+                            basis = FlexBasis::Length(l);
+                        }
+                    } else if t == "auto" || t == "content" {
+                        basis = FlexBasis::Auto;
+                    }
+                }
+                p.flex_grow = grow;
+                p.flex_shrink = shrink;
+                p.flex_basis = basis;
+            }
+        }
+    }
+    // longhands override the shorthand per component
+    if let Some(v) = get("flex-grow") {
+        if let Ok(n) = v.trim().parse::<f64>() {
+            p.flex_grow = n;
+        }
+    }
+    if let Some(v) = get("flex-shrink") {
+        if let Ok(n) = v.trim().parse::<f64>() {
+            p.flex_shrink = n;
+        }
+    }
+    if let Some(v) = get("flex-basis") {
+        if v.trim() == "auto" || v.trim() == "content" {
+            p.flex_basis = FlexBasis::Auto;
+        } else if let Some(l) = parse_length_raw(&Tokenizer::tokenize(v)) {
+            p.flex_basis = FlexBasis::Length(l);
+        }
+    }
+    p.order = get("order")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
     p
 }
 
@@ -939,7 +1140,7 @@ fn pseudo_box(pcs: &ComputedStyle, parent: &ResolvedProps) -> Option<BoxNode> {
         return None;
     }
     let kind = match props.display {
-        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption => BoxKind::Block,
+        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex => BoxKind::Block,
         Display::InlineBlock => BoxKind::Replaced,
         Display::Table => BoxKind::Table,
         Display::TableRow => BoxKind::TableRow,
@@ -1027,7 +1228,7 @@ fn build_children_with(
                     BoxKind::Replaced
                 } else {
                     match props.display {
-                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption => BoxKind::Block,
+                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex => BoxKind::Block,
                         Display::InlineBlock => BoxKind::Replaced, // sized box in inline flow
                         Display::Table => BoxKind::Table,
                         Display::TableRow => BoxKind::TableRow,
@@ -1171,6 +1372,23 @@ fn build_children_with(
                 }
                 if has_children {
                     b.children = build_children_with(doc, child, styles, pseudo, &b.props, natural);
+                }
+                // block-in-inline: CSS 2.1 §9.2.1.1 splits the inline box around
+                // block children; we approximate by making the element
+                // block-level so its block children are actually laid out
+                // (previously they were dropped by inline flattening, e.g. all
+                // of <center>'s content on google.com)
+                if b.kind == BoxKind::Inline
+                    && b.children.iter().any(|c| {
+                        matches!(
+                            c.kind,
+                            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table
+                                | BoxKind::TableRow | BoxKind::TableCell
+                        )
+                    })
+                {
+                    b.kind = BoxKind::Block;
+                    b.props.display = Display::Block;
                 }
                 if is_row {
                     // HTML4 presentational attributes on rows (CSS wins);
