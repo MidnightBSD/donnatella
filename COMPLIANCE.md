@@ -786,6 +786,12 @@ monospace code terms, small/big text, underline and deletion/strikethrough,
 and the legacy `address`, `center`, `listing`, `xmp`, `menu`, and `dir` blocks.
 Layout tests check those defaults with HTML 4, HTML5, and XHTML parsing.
 
+Paragraphs and all six heading levels accept the legacy `align` attribute
+in HTML and XHTML. It supplies a text alignment hint that author CSS can
+override. The corresponding DOM interfaces expose a writable `align`
+property. Layout tests cover all seven tags in all three parser modes.
+[HTML paragraph and heading rendering](https://html.spec.whatwg.org/multipage/rendering.html#flow-content-3).
+
 Horizontal rules honor the legacy `align`, `width`, `size`, `color`, and
 `noshade` attributes in HTML and XHTML. Their hints have lower priority than
 author CSS. Scripts can read and write the attributes through

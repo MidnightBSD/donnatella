@@ -50,6 +50,37 @@ fn content_block<'a>(tree: &'a donnatella_layout::BoxTree) -> &'a BoxNode {
 }
 
 #[test]
+fn paragraph_and_heading_alignment_hints_work_in_html_and_xhtml() {
+    use donnatella_layout::box_tree::TextAlign;
+
+    let body = "<p align='RIGHT'>P</p><h1 align='center'>H1</h1><h2 align='justify'>H2</h2>
+        <h3 align='left' dir='rtl'>H3</h3><h4 align='invalid'>H4</h4>
+        <h5 align='right' class='override'>H5</h5><h6 align='right'>H6</h6>";
+    let html = format!("<!doctype html>{body}");
+    let xhtml = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>"#);
+    for doc in [
+        donnatella_html::parse(&html),
+        donnatella_html::parse_with_mode(&html, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ] {
+        let tree = build_and_layout(&doc, ":where(.override) { text-align: center }", 300.0, &MockMetrics);
+        for (tag, expected) in [
+            ("p", TextAlign::Right),
+            ("h1", TextAlign::Center),
+            ("h2", TextAlign::Justify),
+            ("h3", TextAlign::Left),
+            ("h4", TextAlign::Start),
+            ("h5", TextAlign::Center),
+            ("h6", TextAlign::Right),
+        ] {
+            let id = doc.get_elements_by_tag_name(tag)[0];
+            let node = find(&tree.root, &|node| node.element == Some(id)).unwrap();
+            assert_eq!(node.props.text_align, expected, "{tag}");
+        }
+    }
+}
+
+#[test]
 fn horizontal_rule_hints_apply_across_modes_and_yield_to_author_css() {
     let rule = r##"<hr id="rule" align="right" size="6" width="50%ignored" color="#0a0" />"##;
     let html = format!("<!doctype html>{rule}");

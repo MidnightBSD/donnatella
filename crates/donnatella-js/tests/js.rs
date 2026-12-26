@@ -237,6 +237,23 @@ fn input_list_finds_detached_tree_targets_and_obeys_first_duplicate_id() {
 }
 
 #[test]
+fn paragraph_and_headings_reflect_align() {
+    let mut e = engine_with("<p align=center>Paragraph</p><h1>Heading</h1>");
+    let result = e.eval(
+        "const p = document.querySelector('p');
+         const headings = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+         p instanceof HTMLParagraphElement && p.align === 'center' &&
+         headings.every(name => {
+             const heading = document.createElement(name);
+             if (!(heading instanceof HTMLHeadingElement) || heading.align !== '') return false;
+             heading.align = 'right';
+             return heading.getAttribute('align') === 'right';
+         })",
+    ).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn style_binding_writes_style_attribute() {
     let mut e = engine_with("<html><body><p id='p'></p></body></html>");
     e.eval("var p = document.getElementById('p'); p.style.setProperty('color', 'red');")

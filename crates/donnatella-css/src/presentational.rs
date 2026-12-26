@@ -1,28 +1,33 @@
 //! HTML attributes that supply low-priority presentational hints.
 
-use donnatella_dom::{Document, NodeId};
+use donnatella_dom::{Document, Namespace, NodeId};
 
 use crate::{colors::NAMED_COLORS, tokenizer::Token, values::Declaration};
 
 pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
-    if doc.is_html_element(node, "hr") {
-        horizontal_rule(doc, node)
-    } else if doc.is_html_element(node, "br") {
-        let clear = doc.get_attribute(node, "clear").unwrap_or_default();
-        let clear = match clear.to_ascii_lowercase().as_str() {
-            "left" => "left",
-            "right" => "right",
-            "all" | "both" => "both",
-            _ => return Vec::new(),
-        };
-        vec![Declaration {
-            name: "clear".into(),
-            value: vec![Token::Ident(clear.into())],
-            important: false,
-        }]
-    } else {
-        Vec::new()
+    if doc.element_namespace(node) != Some(&Namespace::Html) {
+        return Vec::new();
     }
+    let (property, keyword) = match doc.element_name(node) {
+        Some("hr") => return horizontal_rule(doc, node),
+        Some("br") => {
+            let value = doc.get_attribute(node, "clear").unwrap_or_default().to_ascii_lowercase();
+            match value.as_str() {
+                "left" | "right" => ("clear", value),
+                "all" | "both" => ("clear", "both".into()),
+                _ => return Vec::new(),
+            }
+        }
+        Some("p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
+            let value = doc.get_attribute(node, "align").unwrap_or_default().to_ascii_lowercase();
+            match value.as_str() {
+                "left" | "right" | "center" | "justify" => ("text-align", value),
+                _ => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
 }
 
 fn horizontal_rule(doc: &Document, node: NodeId) -> Vec<Declaration> {
