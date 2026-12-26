@@ -26,6 +26,7 @@ mod page_runtime;
 mod forms;
 mod fragment;
 mod frames;
+mod frame_scroll;
 mod image_map;
 mod link_focus;
 mod table_accessibility;
@@ -34,7 +35,7 @@ mod webview;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
@@ -257,6 +258,30 @@ fn build_ui(app: &Application) {
     window.set_titlebar(Some(&header));
 
     let tabs: Rc<RefCell<Vec<Tab>>> = Rc::new(RefCell::new(Vec::new()));
+    // The scrolled window handles wheel input in capture. Give the child
+    // under the pointer the first chance from the enclosing notebook.
+    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    scroll.connect_scroll({
+        let notebook = notebook.downgrade();
+        let tabs = tabs.clone();
+        move |controller, dx, dy| {
+            let Some(tab) = notebook.upgrade().and_then(|notebook| current_tab(&tabs, &notebook)) else {
+                return glib::Propagation::Proceed;
+            };
+            let Some((x, y)) = scroll_position(controller, &tab.webview) else {
+                return glib::Propagation::Proceed;
+            };
+            let scale = if controller.unit() == gtk4::gdk::ScrollUnit::Wheel { 48.0 } else { 1.0 };
+            if scroll_child(&tab.webview, x, y, [dx * scale, dy * scale]) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    });
+    notebook.add_controller(scroll);
+
     let private_mode = Rc::new(Cell::new(false));
     let next_id = Rc::new(Cell::new(0usize));
     header.pack_end(&bookmarks::menu(
@@ -747,8 +772,10 @@ fn build_ui(app: &Application) {
                         };
                         let repaint = response.is_some();
                         let state = tab.page.borrow().iframe_frames.clone();
-                        if !state.lock().unwrap().inline_posts.finish(node, ticket, response) {
-                            continue;
+                        {
+                            let mut state = state.lock().unwrap();
+                            if !state.inline_posts.finish(node, ticket, response) { continue; }
+                            if repaint { state.reset_scroll(node); }
                         }
                         if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                             status.set_label(message);
@@ -890,6 +917,11 @@ fn build_ui(app: &Application) {
                             }
                             tab.webview.set_accessible_tables(tables);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
+                            {
+                                let page = tab.page.borrow();
+                                page.frames.lock().unwrap().presented = seq;
+                                page.iframe_frames.lock().unwrap().presented = seq;
+                            }
                             let current_url = tab.page.borrow().url.clone();
                             with_document(&tab.page, |doc| {
                                 if doc.url.as_deref() != Some(current_url.as_str()) {
@@ -1358,6 +1390,7 @@ struct RenderRequest {
     dpr: f64,
     icon_navigation: Option<u64>,
     iframe_urls: HashMap<NodeId, String>,
+    child_offsets: frame_scroll::Offsets,
     inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
     forms: FormState,
 }
@@ -1380,10 +1413,10 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     let seq = p.render_seq.get() + 1;
     p.render_seq.set(seq);
     p.frames.lock().unwrap().generation = seq;
-    let (iframe_urls, inline_posts) = {
+    let (iframe_urls, inline_posts, child_offsets) = {
         let mut state = p.iframe_frames.lock().unwrap();
         state.generation = seq;
-        (state.urls.clone(), state.inline_posts.snapshot())
+        (state.urls.clone(), state.inline_posts.snapshot(), state.scroll_offsets())
     };
     RenderRequest {
         seq,
@@ -1393,6 +1426,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         icon_navigation,
         iframe_urls,
         inline_posts,
+        child_offsets,
         forms: p.forms.clone(),
     }
 }
@@ -1640,7 +1674,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 }
             }
         };
-        let RenderRequest { seq, width, vh, dpr, icon_navigation, iframe_urls, inline_posts, forms } = request;
+        let RenderRequest {
+            seq, width, vh, dpr, icon_navigation, iframe_urls, inline_posts, child_offsets, forms,
+        } = request;
         shown = seq;
         repaint = false;
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
@@ -1707,20 +1743,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         );
         let loaded_objects = object_images.keys().copied().collect();
         images.extend(object_images);
-        let mut child_documents = embedded::load_iframe_documents(
-            &doc,
-            &|u| {
-                fetch_url(u).map(|response| embedded::EmbeddedResponse {
-                    url: response.final_url.to_string(),
-                    content_type: response.header("content-type").unwrap_or("text/html").into(),
-                    body: response.body,
-                })
-            },
-            &|u| donnatella_render::fetch_paint_resource(&image_client, u),
-            &iframe_urls,
-            &posted_responses,
-        );
-        images.extend(child_documents.iter().map(|(&node, child)| (node, child.image.clone())));
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
             (node, donnatella_render::Image {
                 width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
@@ -1759,6 +1781,23 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &loaded_objects,
             &|u| resource(u),
         );
+        let mut child_documents = embedded::load_iframe_documents(
+            &doc,
+            &|node| {
+                let [_, _, width, height] = embedded_box_bounds(&tree.root, node)?;
+                Some([width.ceil() as u32, height.ceil() as u32])
+            },
+            &|u| {
+                fetch_url(u).map(|response| embedded::EmbeddedResponse {
+                    url: response.final_url.to_string(),
+                    content_type: response.header("content-type").unwrap_or("text/html").into(),
+                    body: response.body,
+                })
+            },
+            &|u| donnatella_render::fetch_paint_resource(&image_client, u),
+            &iframe_urls,
+            &posted_responses,
+        );
         child_documents.extend(object_documents);
         let mut child_slots = Vec::new();
         let mut child_content = Vec::new();
@@ -1773,7 +1812,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     bounds,
                 };
                 child_slots.push(slot.clone());
-                child_content.push(child.into_frame(slot));
+                let mut frame = child.into_frame(slot);
+                frame.scrolling = scrolling_enabled(&doc, node);
+                frame_scroll::restore(&mut frame, &child_offsets, &metrics);
+                child_content.push(frame);
             }
         }
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
@@ -1790,42 +1832,27 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let paint_width = (donnatella_render::content_width(&tree).ceil() as i32)
             .max(width as i32)
             .min(16384);
-        let paint = |tree: &donnatella_layout::BoxTree| {
-            let resources = donnatella_render::ImageResources { elements: &images, markers: &markers, posters: &posters };
-            let surface = donnatella_render::render_to_surface_with_resources(paint_width, height, tree, resources, &metrics)?;
-            if let Some(focused) = forms.focus_target(&doc) {
-                if let Some(image) = forms.map_area_image(&doc, focused) {
-                    if let Some(image_box) = image_map::image_box(&tree.root, image) {
-                        if let Some(bounds) = image_map::focus_bounds(&doc, focused, box_rect(image_box), image_box.natural_size) {
-                            image_map::paint_focus(&surface, bounds)?;
-                        }
-                    }
-                } else if link_focus::is_link(&doc, focused) {
-                    if let Some(rects) = link_focus::fragments(&doc, &tree.root).get(&focused) {
-                        for &rect in rects {
-                            image_map::paint_focus(&surface, rect)?;
-                        }
-                    }
-                }
-            }
-            Ok::<_, cairo::Error>(surface)
+        let tree = Arc::new(tree);
+        let blink = blink::hidden_phase(&doc, &tree);
+        let focus = focus_rects(&forms, &doc, &tree);
+        let blink_focus = blink.as_ref().map_or_else(Vec::new, |tree| focus_rects(&forms, &doc, tree));
+        let scene = frame_scroll::Scene {
+            width: paint_width,
+            height,
+            page: Some(frame_scroll::PagePaint {
+                tree: tree.clone(), blink, images, markers, posters, focus, blink_focus,
+            }),
         };
-        let surface = match paint(&tree) {
-            Ok(surface) => surface,
-            Err(e) => {
-                eprintln!("[donnatella] render error: {}", e);
+        let (surface, blink_surface) = match scene.render(&child_content, &metrics) {
+            Ok(surfaces) => surfaces,
+            Err(error) => {
+                eprintln!("[donnatella] render error: {error}");
                 continue 'page;
             }
         };
         let w = surface.width();
         let pixels = packed_pixels(surface);
-        let blink_pixels = blink::hidden_phase(&doc, &tree).and_then(|tree| match paint(&tree) {
-            Ok(surface) => Some(packed_pixels(surface)),
-            Err(e) => {
-                eprintln!("[donnatella] blink render error: {}", e);
-                None
-            }
-        });
+        let blink_pixels = blink_surface.map(packed_pixels);
         let title = doc
             .get_elements_by_tag_name("title")
             .first()
@@ -1843,6 +1870,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
             state.inline_posts.update_targets(&doc, &child_slots);
             state.slots = child_slots;
+            state.reset_on_render.clear();
+            state.scene = (!child_content.is_empty()).then_some(scene);
             state.content = child_content;
             *dom_slot.lock().unwrap() = (seq, Some(doc));
             *tree_slot.lock().unwrap() = Some(tree);
@@ -1867,24 +1896,41 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     });
 }
 
+fn focus_rects(forms: &FormState, doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<frame_scroll::Rect> {
+    let Some(focused) = forms.focus_target(doc) else { return Vec::new() };
+    if let Some(image) = forms.map_area_image(doc, focused) {
+        return image_map::image_box(&tree.root, image).and_then(|image_box| {
+            image_map::focus_bounds(doc, focused, box_rect(image_box), image_box.natural_size)
+        }).into_iter().collect();
+    }
+    if link_focus::is_link(doc, focused) {
+        return link_focus::fragments(doc, &tree.root).remove(&focused).unwrap_or_default();
+    }
+    Vec::new()
+}
+
+fn scrolling_enabled(doc: &Document, node: NodeId) -> bool {
+    !doc.get_attribute(node, "scrolling").is_some_and(|value| value.eq_ignore_ascii_case("no"))
+}
+
 /// Render each frame into its own viewport and composite the child bitmaps.
 fn render_frameset(
     tab_id: usize, seq: u64, doc: Document, width: f64, height: f64, base_url: &str,
     state: &std::sync::Arc<std::sync::Mutex<frames::FrameState>>,
     dom_slot: &std::sync::Arc<std::sync::Mutex<(u64, Option<Document>)>>,
-    tree_slot: &std::sync::Arc<std::sync::Mutex<Option<donnatella_layout::BoxTree>>>,
+    tree_slot: &std::sync::Arc<std::sync::Mutex<Option<Arc<donnatella_layout::BoxTree>>>>,
 ) {
     let w = (width.ceil() as i32).clamp(1, 4096);
     let h = (height.ceil() as i32).clamp(1, 4096);
     let Some(slots) = frames::frame_slots(&doc, f64::from(w), f64::from(h)) else { return };
-    let urls = state.lock().unwrap().urls.clone();
-    let Ok(surface) = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, w, h) else { return };
-    let Ok(cr) = gtk4::cairo::Context::new(&surface) else { return };
-    cr.set_source_rgb(1.0, 1.0, 1.0);
-    let _ = cr.paint();
+    let (urls, offsets) = {
+        let state = state.lock().unwrap();
+        (state.urls.clone(), state.scroll_offsets())
+    };
+    let metrics = donnatella_render::PangoMetrics::new();
     let mut content = Vec::new();
     for slot in &slots {
-        let [x, y, sw, sh] = slot.bounds;
+        let [_, _, sw, sh] = slot.bounds;
         if sw <= 0.0 || sh <= 0.0 { continue; }
         let selected = urls.get(&slot.node).map(String::as_str).or(slot.src.as_deref());
         let base = donnatella_net::Url::parse(base_url).ok();
@@ -1907,16 +1953,21 @@ fn render_frameset(
             fetch_url(u).map(|r| r.body)
         };
         if let Some(child) = embedded::render_embedded_document(&source, &child_url, &ctype, sw.ceil() as u32, sh.ceil() as u32, &load) {
-            donnatella_render::paint_image(&cr, &child.image, x, y, sw, sh);
-            content.push(child.into_frame(slot.clone()));
+            let mut frame = child.into_frame(slot.clone());
+            frame.scrolling = scrolling_enabled(&doc, slot.node);
+            frame_scroll::restore(&mut frame, &offsets, &metrics);
+            content.push(frame);
         }
     }
-    drop(cr);
+    let scene = frame_scroll::Scene { width: w, height: h, page: None };
+    let Ok((surface, _)) = scene.render(&content, &metrics) else { return };
     let title = doc.get_elements_by_tag_name("title").first().map(|&id| doc.text_content(id)).unwrap_or_default();
     {
         let mut state = state.lock().unwrap();
         if state.generation != seq { return; }
         state.slots = slots;
+        state.reset_on_render.clear();
+        state.scene = Some(scene);
         state.content = content;
     }
     *dom_slot.lock().unwrap() = (seq, Some(doc));
@@ -2502,6 +2553,52 @@ fn inline_child_link(
         .then_some(action)
 }
 
+fn scroll_position(controller: &gtk4::EventControllerScroll, widget: &WebView) -> Option<(f64, f64)> {
+    let event = controller.current_event()?;
+    let native = widget.native()?;
+    let (x, y) = event.position().or_else(|| {
+        // Discrete events from the X11 backend may omit the event position.
+        let surface = native.surface()?;
+        let pointer = surface.display().default_seat()?.pointer()?;
+        let (x, y, _) = surface.device_position(&pointer)?;
+        Some((x, y))
+    })?;
+    let (tx, ty) = native.surface_transform();
+    let native = native.upcast::<gtk4::Widget>();
+    let (x, y) = (x + tx, y + ty);
+    let picked = native.pick(x, y, gtk4::PickFlags::DEFAULT)?;
+    if &picked != widget.upcast_ref::<gtk4::Widget>() && !picked.is_ancestor(widget) {
+        return None;
+    }
+    let position = native.compute_point(widget, &gtk4::graphene::Point::new(x as f32, y as f32))?;
+    Some((f64::from(position.x()), f64::from(position.y())))
+}
+
+fn scroll_child(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
+    let Some(page) = widget.page() else { return false };
+    let (frames, iframes, tree) = {
+        let page = page.borrow();
+        let tree = page.tree.lock().unwrap().clone();
+        (page.frames.clone(), page.iframe_frames.clone(), tree)
+    };
+    let is_frameset = !frames.lock().unwrap().slots.is_empty();
+    let hit = if is_frameset {
+        None
+    } else {
+        let Some(hit) = tree.and_then(|tree| donnatella_layout::hit_test(&tree.root, x, y)) else { return false };
+        if !with_document(&page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false) {
+            return false;
+        }
+        Some(hit)
+    };
+    let state = if is_frameset { frames } else { iframes };
+    let scrolled = frame_scroll::repaint(&mut state.lock().unwrap(), hit, x, y, delta);
+    let Some((surface, blink)) = scrolled else { return false };
+    let (width, height) = (surface.width(), surface.height());
+    widget.show_pixels(packed_pixels(surface), width, height, blink.map(packed_pixels));
+    true
+}
+
 fn handle_click(
     page: &Rc<RefCell<PageState>>,
     widget: &WebView,
@@ -2520,7 +2617,7 @@ fn handle_click(
     if let Some(action) = frame_action {
         match action {
             Some((frames::Target::Frame(node), url)) => {
-                page.borrow().frames.lock().unwrap().urls.insert(node, url);
+                page.borrow().frames.lock().unwrap().navigate_get(node, url);
                 rerender_page(page);
             }
             Some((frames::Target::Top, url)) => {

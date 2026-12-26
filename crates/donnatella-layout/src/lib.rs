@@ -270,10 +270,25 @@ pub fn build_and_layout_with_images_vh(
 /// point is outside the root box. Used by the front end for link clicks,
 /// form submits and devtools hover highlight.
 pub fn hit_test(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
+    hit_test_box(b, x, y, false)
+}
+
+/// Hit test within a known viewport clip, including overflowing content that
+/// is visible outside any unclipped ancestor's box.
+pub fn hit_test_visible_overflow(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
+    hit_test_box(b, x, y, true)
+}
+
+fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<NodeId> {
     let contained = x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height;
     // zero-size containers (line boxes, empty cells) are layout artifacts:
     // don't reject on their bounds, but don't claim the point themselves
-    if !contained && (b.table_cell_clip || b.width > 0.0 && b.height > 0.0) {
+    let clipped = b.table_cell_clip || if visible_overflow {
+        b.props.overflow_hidden && b.control_label.is_none()
+    } else {
+        b.width > 0.0 && b.height > 0.0
+    };
+    if !contained && clipped {
         return None;
     }
     if b.table_cell_fully_collapsed {
@@ -282,7 +297,7 @@ pub fn hit_test(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
     // later children paint on top, so the last matching descendant wins
     let mut found = None;
     for c in &b.children {
-        if let Some(n) = hit_test(c, x, y) {
+        if let Some(n) = hit_test_box(c, x, y, visible_overflow) {
             found = Some(n);
         }
     }

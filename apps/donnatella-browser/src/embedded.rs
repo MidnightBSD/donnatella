@@ -18,6 +18,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) document: Document,
     pub(crate) tree: BoxTree,
     pub(crate) image: Image,
+    paint: ChildPaint,
 }
 
 impl EmbeddedDocument {
@@ -27,7 +28,10 @@ impl EmbeddedDocument {
             base_url: self.base_url,
             document: self.document,
             tree: self.tree,
-            viewport: [f64::from(self.image.width), f64::from(self.image.height)],
+            image: self.image,
+            paint: self.paint,
+            offset: [0.0; 2],
+            scrolling: true,
         }
     }
 }
@@ -159,15 +163,51 @@ fn render_embedded_document_with_base(
         &natural,
         &|url| safe_load(url),
     );
-    let resources = ImageResources { elements: &images, markers: &markers, posters: &posters };
-    let mut surface = donnatella_render::render_to_surface_with_resources(
-        width as i32,
-        height as i32,
-        &tree,
-        resources,
-        &metrics,
-    )
-    .ok()?;
+    let paint = ChildPaint {
+        viewport: [width, height],
+        extent: [donnatella_render::content_width(&tree), donnatella_render::content_height(&tree)],
+        images,
+        markers,
+        posters,
+    };
+    let image = paint.render(&tree, [0.0; 2], &metrics)?;
+    Some(EmbeddedDocument {
+        url: document_url,
+        base_url: effective_base,
+        document: doc,
+        tree,
+        image,
+        paint,
+    })
+}
+
+/// Retained layout resources for repainting a child without loading it again.
+pub(crate) struct ChildPaint {
+    viewport: [u32; 2],
+    extent: [f64; 2],
+    images: HashMap<NodeId, Image>,
+    markers: donnatella_render::MarkerImages,
+    posters: HashMap<NodeId, Image>,
+}
+
+impl ChildPaint {
+    pub(crate) fn constrain(&self, offset: [f64; 2]) -> [f64; 2] {
+        std::array::from_fn(|axis| {
+            offset[axis].clamp(0.0, (self.extent[axis] - f64::from(self.viewport[axis])).max(0.0))
+        })
+    }
+
+    pub(crate) fn render(&self, tree: &BoxTree, offset: [f64; 2], metrics: &PangoMetrics) -> Option<Image> {
+        let [width, height] = self.viewport;
+        let resources = ImageResources { elements: &self.images, markers: &self.markers, posters: &self.posters };
+        let surface = donnatella_render::render_viewport_with_resources(
+            width as i32, height as i32, tree, offset, resources, metrics,
+        ).ok()?;
+        rgba_image(surface, width, height)
+    }
+}
+
+fn rgba_image(mut surface: cairo::ImageSurface, width: u32, height: u32) -> Option<Image> {
     surface.flush();
     let stride = usize::try_from(surface.stride()).ok()?;
     let pixels = surface.data().ok()?;
@@ -187,13 +227,7 @@ fn render_embedded_document_with_base(
             ]);
         }
     }
-    Some(EmbeddedDocument {
-        url: document_url,
-        base_url: effective_base,
-        document: doc,
-        tree,
-        image: Image { width, height, rgba: rgba.into() },
-    })
+    Some(Image { width, height, rgba: rgba.into() })
 }
 
 /// Load each iframe's independent source document and return its bitmap keyed
@@ -203,6 +237,7 @@ fn render_embedded_document_with_base(
 /// source loader when the parent rerenders.
 pub(crate) fn load_iframe_documents(
     parent: &Document,
+    used_viewport: &dyn Fn(NodeId) -> Option<[u32; 2]>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     navigated_urls: &HashMap<NodeId, String>,
@@ -215,8 +250,10 @@ pub(crate) fn load_iframe_documents(
         .into_iter()
         .filter(|&node| parent.is_html_element(node, "iframe"))
         .filter_map(|node| {
-            let width = dimension(parent.get_attribute(node, "width"), 300);
-            let height = dimension(parent.get_attribute(node, "height"), 150);
+            let [width, height] = used_viewport(node).unwrap_or_else(|| [
+                dimension(parent.get_attribute(node, "width"), 300),
+                dimension(parent.get_attribute(node, "height"), 150),
+            ]);
             let child = if let Some(response) = posted_responses.get(&node) {
                 render_child_response(response, parent_url, width, height, load)?
             } else if let Some(url) = navigated_urls.get(&node) {
@@ -444,7 +481,7 @@ mod tests {
         let cached = HashMap::from([(iframe, &framed), (object, &object_document)]);
         let fetch = |url: &str| panic!("cached response attempted to fetch {url}");
         for _ in 0..2 {
-            let frames = load_iframe_documents(&parent, &fetch, &|_| None, &HashMap::new(), &cached);
+            let frames = load_iframe_documents(&parent, &|_| None, &fetch, &|_| None, &HashMap::new(), &cached);
             assert_eq!(frames[&iframe].document.url.as_deref(), Some(framed.url.as_str()));
             assert_eq!(&frames[&iframe].image.rgba[..4], &[255, 0, 0, 255]);
             let objects = load_object_resources(&parent, &fetch, &|_| None, &HashMap::new(), &cached);
@@ -459,7 +496,7 @@ mod tests {
             "<iframe width='96' height='48' srcdoc='<style>body{background:#ff0000}</style><p>child</p>'></iframe>",
         );
         parent.url = Some("https://example.test/page.html".into());
-        let images = load_iframe_documents(&parent, &|_| None, &|_| None, &HashMap::new(), &HashMap::new());
+        let images = load_iframe_documents(&parent, &|_| None, &|_| None, &|_| None, &HashMap::new(), &HashMap::new());
         let frame = parent.get_elements_by_tag_name("iframe")[0];
         let child = images.get(&frame).expect("srcdoc child document");
         let image = &child.image;
@@ -475,7 +512,7 @@ mod tests {
         let mut parent = donnatella_html::parse("<iframe src='child.html'></iframe>");
         parent.url = Some("https://example.test/dir/page.html".into());
         let requested = std::cell::RefCell::new(Vec::new());
-        let _documents = load_iframe_documents(&parent, &|url| {
+        let _documents = load_iframe_documents(&parent, &|_| None, &|url| {
             requested.borrow_mut().push(url.to_owned());
             Some(EmbeddedResponse {
                 url: url.to_owned(),
@@ -491,7 +528,7 @@ mod tests {
         let mut parent = donnatella_html::parse("<iframe src='file:///tmp/private.html'></iframe>");
         parent.url = Some("https://example.test/page.html".into());
         let requested = std::cell::Cell::new(false);
-        let documents = load_iframe_documents(&parent, &|_| {
+        let documents = load_iframe_documents(&parent, &|_| None, &|_| {
             requested.set(true);
             None
         }, &|_| None, &HashMap::new(), &HashMap::new());
@@ -506,7 +543,7 @@ mod tests {
         );
         parent.url = Some("https://example.test/page.html".into());
         let requested = std::cell::Cell::new(false);
-        let mut children = load_iframe_documents(&parent, &|_| None, &|_| {
+        let mut children = load_iframe_documents(&parent, &|_| None, &|_| None, &|_| {
             requested.set(true);
             None
         }, &HashMap::new(), &HashMap::new());
@@ -526,7 +563,7 @@ mod tests {
         );
         parent.url = Some("https://example.test/dir/page.html".into());
         let requested = std::cell::RefCell::new(Vec::new());
-        let children = load_iframe_documents(&parent, &|_| None, &|url| {
+        let children = load_iframe_documents(&parent, &|_| None, &|_| None, &|url| {
             requested.borrow_mut().push(url.to_owned());
             None
         }, &HashMap::new(), &HashMap::new());
@@ -546,7 +583,7 @@ mod tests {
         parent.url = Some("https://example.test/docs/page.html".into());
         let fetched_src = std::cell::Cell::new(false);
         let requested = std::cell::RefCell::new(Vec::new());
-        let children = load_iframe_documents(&parent, &|_| {
+        let children = load_iframe_documents(&parent, &|_| None, &|_| {
             fetched_src.set(true);
             None
         }, &|url| {
@@ -567,7 +604,7 @@ mod tests {
         );
         parent.url = Some("https://example.test/docs/page.html".into());
         let requested = std::cell::RefCell::new(Vec::new());
-        let children = load_iframe_documents(&parent, &|_| None, &|url| {
+        let children = load_iframe_documents(&parent, &|_| None, &|_| None, &|url| {
             requested.borrow_mut().push(url.to_owned());
             None
         }, &HashMap::new(), &HashMap::new());
@@ -583,7 +620,7 @@ mod tests {
             "<iframe name='left' width='150' height='60' srcdoc=\"<a href='next.html' target='right'>next</a>\"></iframe><iframe name='right' width='150' height='60' srcdoc='<p>right</p>'></iframe>",
         );
         parent.url = Some("https://example.test/docs/page.html".into());
-        let mut children = load_iframe_documents(&parent, &|_| None, &|_| None, &HashMap::new(), &HashMap::new());
+        let mut children = load_iframe_documents(&parent, &|_| None, &|_| None, &|_| None, &HashMap::new(), &HashMap::new());
         let left = parent.get_elements_by_tag_name("iframe")[0];
         let right = parent.get_elements_by_tag_name("iframe")[1];
         let slots = vec![

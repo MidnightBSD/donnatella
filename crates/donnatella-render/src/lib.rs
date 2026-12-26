@@ -1034,9 +1034,23 @@ pub fn render_to_surface_with_resources(
     images: ImageResources<'_>,
     metrics: &PangoMetrics,
 ) -> Result<ImageSurface, cairo::Error> {
+    render_viewport_with_resources(width, height, tree, [0.0, 0.0], images, metrics)
+}
+
+/// Render a clipped viewport at a document scroll offset. The canvas
+/// background covers the viewport while document boxes move beneath it.
+pub fn render_viewport_with_resources(
+    width: i32,
+    height: i32,
+    tree: &BoxTree,
+    offset: [f64; 2],
+    images: ImageResources<'_>,
+    metrics: &PangoMetrics,
+) -> Result<ImageSurface, cairo::Error> {
     let surface = ImageSurface::create(Format::ARgb32, width, height)?;
     let cr = Context::new(&surface)?;
     paint_canvas(&cr, tree);
+    cr.translate(-offset[0], -offset[1]);
     paint_box(&cr, &tree.root, tree.root.width, &images, Some(metrics));
     Ok(surface)
 }

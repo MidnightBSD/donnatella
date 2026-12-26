@@ -557,10 +557,14 @@ exactly. Scripted coverage and 36 static differences remain open.
   `_top`/`_parent` are routed through the frame target logic. An isolated GTK
   fixture verified the named target and subsequent self navigation, with the
   other frame preserving its displayed page in both cases. HTML width and
-  height attributes size the parent box. CSS sizing can scale the child
-  snapshot, and matching the child layout viewport to the CSS-used size
-  remains open. Child scripts, nested embedding, history, and `_blank`
-  targets are also open.
+  height attributes size the parent box, and the iframe document lays out at
+  the final CSS-used size, subject to the embedded viewport size limit.
+  Wheel input scrolls the child under the pointer and passes to the outer
+  page when the child has reached its limit. Painting and hit testing use
+  the same offset inside the child's bounds. Wheel repaints reuse the child
+  response and decoded resources, including cached POST responses. Child
+  scrollbars, keyboard scrolling, scripts, nested embedding, history, and
+  some popup targets remain open.
 - **Form controls** (`input`/`button`/`select`/`textarea`) paint as white
   bordered fields with their label (input `value` / element text, stored in
   `BoxNode::control_label`, clipped to the box) instead of grey boxes — unless
@@ -1218,10 +1222,19 @@ place. The browser lays out frame rows and columns using pixel, percentage,
 and relative tracks, including nested framesets, and renders child HTML and
 XHTML documents in their own viewports. Links navigate their own frame by
 default and may target another named frame or the parent document. Framesets
-without frames render `noframes` fallback. This implementation does not yet
-support child scripts, forms, scrolling, draggable borders, frame history,
-or opening new targets. Frame rendering uses the shared embedded-document
-pipeline and has its resource and size limits.
+without frames render `noframes` fallback. Wheel input scrolls the frame
+under the pointer independently and honors the legacy `scrolling=no`
+attribute on frames and iframes. A resize retains and clamps the offset of
+an unchanged child document, and child navigation starts at the origin.
+Frame rendering uses the shared embedded-document pipeline and its resource
+and size limits. Child scripts, forms, scrollbars, keyboard scrolling,
+draggable borders, and frame history remain open.
+
+An isolated GTK/Xvfb fixture verified viewport clipping and links after
+scrolling in both iframe and frameset documents. It also verified wheel
+handoff at the iframe's bottom, legacy `scrolling=no`, and offset retention
+when resizing an iframe displaying a one-shot POST receipt. The receipt
+endpoint received one POST and no GET.
 
 ## Object and embed media
 

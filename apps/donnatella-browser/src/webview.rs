@@ -48,7 +48,7 @@ pub struct PageState {
     pub dom: std::sync::Arc<std::sync::Mutex<(u64, Option<donnatella_dom::Document>)>>,
     /// Laid-out box tree of the last render, shared for hit testing
     /// (link clicks, devtools hover). Filled by the render worker.
-    pub tree: std::sync::Arc<std::sync::Mutex<Option<donnatella_layout::BoxTree>>>,
+    pub tree: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<donnatella_layout::BoxTree>>>>,
     pub(crate) frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) forms: crate::form_state::FormState,
     pub(crate) datalist: Option<crate::datalist::ActivePopup>,

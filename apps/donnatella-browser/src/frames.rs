@@ -1,5 +1,5 @@
 //! Frameset fallback while child browsing contexts are not yet available.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -264,7 +264,10 @@ pub(crate) struct FrameContent {
     pub base_url: String,
     pub document: Document,
     pub tree: donnatella_layout::BoxTree,
-    pub viewport: [f64; 2],
+    pub image: donnatella_render::Image,
+    pub paint: crate::embedded::ChildPaint,
+    pub offset: [f64; 2],
+    pub scrolling: bool,
 }
 
 /// Identity of a rendered named document across reparses of its parent.
@@ -354,14 +357,16 @@ pub(crate) struct FrameState {
     pub content: Vec<FrameContent>,
     pub urls: HashMap<NodeId, String>,
     pub inline_posts: InlinePosts,
+    pub scene: Option<crate::frame_scroll::Scene>,
+    pub presented: u64,
+    pub reset_on_render: HashSet<NodeId>,
 }
 
 /// A hyperlink activation inside a child frame. Coordinates are in the
 /// enclosing viewport; the hit test runs in child viewport coordinates.
 pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y: f64) -> Option<(Target, String)> {
     let content = contents.iter().find(|frame| {
-        let [left, top, width, height] = frame.slot.bounds;
-        x >= left && x < left + width && y >= top && y < top + height
+        frame.contains(x, y)
     })?;
     content.link_at(slots, x, y)
 }
@@ -369,7 +374,23 @@ pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y:
 impl FrameState {
     pub(crate) fn navigate_inline_get(&mut self, node: NodeId, url: String) {
         self.inline_posts.clear_frame(node);
+        self.navigate_get(node, url);
+    }
+
+    pub(crate) fn navigate_get(&mut self, node: NodeId, url: String) {
+        self.reset_scroll(node);
         self.urls.insert(node, url);
+    }
+
+    pub(crate) fn reset_scroll(&mut self, node: NodeId) {
+        self.reset_on_render.insert(node);
+    }
+
+    pub(crate) fn scroll_offsets(&self) -> crate::frame_scroll::Offsets {
+        self.content.iter().filter_map(|frame| {
+            if frame.offset == [0.0; 2] || self.reset_on_render.contains(&frame.slot.node) { return None; }
+            Some((frame.slot.node, (frame.document.url.clone(), frame.offset)))
+        }).collect()
     }
 
     /// Only a child that owns the parent hit can intercept normal page input.
@@ -380,15 +401,18 @@ impl FrameState {
 }
 
 impl FrameContent {
-    fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<(Target, String)> {
+    pub(crate) fn contains(&self, x: f64, y: f64) -> bool {
         let [left, top, width, height] = self.slot.bounds;
-        if x < left || x >= left + width || y < top || y >= top + height {
-            return None;
-        }
-        let child_x = (x - left) * self.viewport[0] / width;
-        let child_y = (y - top) * self.viewport[1] / height;
+        x >= left && x < left + width && y >= top && y < top + height
+    }
+
+    fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<(Target, String)> {
+        if !self.contains(x, y) { return None; }
+        let [left, top, width, height] = self.slot.bounds;
+        let child_x = (x - left) * f64::from(self.image.width) / width + self.offset[0];
+        let child_y = (y - top) * f64::from(self.image.height) / height + self.offset[1];
         let doc = &self.document;
-        let mut node = donnatella_layout::hit_test(&self.tree.root, child_x, child_y)?;
+        let mut node = donnatella_layout::hit_test_visible_overflow(&self.tree.root, child_x, child_y)?;
         let (href, name) = loop {
             if doc.is_html_element(node, "a") {
                 if let Some(href) = doc.get_attribute(node, "href") {
@@ -413,12 +437,12 @@ mod navigation_tests {
     fn link_targets_another_frame_using_child_base_url() {
         let host = donnatella_html::parse("<frameset cols='*,*'><frame name='left'><frame name='right'></frameset>");
         let slots = frame_slots(&host, 400., 200.).unwrap();
-        let mut left = donnatella_html::parse("<head><base href='/assets/' target='right'></head><body><a href='next.html'>next</a></body>");
-        left.url = Some("https://example.test/a/start.html".into());
-        let left_tree = donnatella_layout::build_and_layout(&left, "", 200., &donnatella_layout::MockMetrics);
-        let right = donnatella_html::parse("<body>right</body>");
-        let right_tree = donnatella_layout::build_and_layout(&right, "", 200., &donnatella_layout::MockMetrics);
-        let content = vec![FrameContent { slot: slots[0].clone(), base_url: "https://example.test/assets/".into(), document: left, tree: left_tree, viewport: [200., 200.] }, FrameContent { slot: slots[1].clone(), base_url: "about:blank".into(), document: right, tree: right_tree, viewport: [200., 200.] }];
+        let content = vec![
+            crate::embedded::render_embedded_document(
+                "<head><base href='/assets/' target='right'></head><body><a href='next.html'>next</a></body>",
+                "https://example.test/a/start.html", "text/html", 200, 200, &|_| None,
+            ).unwrap().into_frame(slots[0].clone()),
+        ];
         assert_eq!(link_at(&slots, &content, 10., 10.), Some((Target::Frame(slots[1].node), "https://example.test/assets/next.html".into())));
         assert_eq!(link_at(&slots, &content, 410., 10.), None);
     }
