@@ -707,6 +707,18 @@ inline content can remain visible when the box lacks a DOM identifier.
 An isolated GTK/Xvfb smoke test captured repeated visible and hidden phases
 while the adjacent text stayed pixel-identical.
 
+## HTML template content
+
+HTML `<template>` contents are stored in a detached `DocumentFragment` exposed
+as `template.content`. Parser-created content stays out of the document's
+children, text, queries, layout, and script discovery; serializing the template
+includes its fragment contents. The JS bindings support content-aware
+`innerHTML` and `textContent`, deep template cloning, fragment child mutation,
+and appending a fragment by moving its children. Tests cover template parsing
+in the body and head, inert scripts, fragment queries, mutation, cloning, and
+serialization. Full template insertion-mode stack behavior for malformed and
+table-heavy template contents remains simplified.
+
 ## HTML form interaction and submission
 
 - Password controls paint a mask while retaining the original value for

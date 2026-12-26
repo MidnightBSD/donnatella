@@ -70,8 +70,12 @@ impl TreeBuilder {
                     self.insert_element(name, attrs);
                 }
             }
-            "template" | "frameset" => {
-                // phase 1: parsed as ordinary elements
+            "template" => {
+                self.template_modes.push(self.mode);
+                self.insert_element(name, attrs);
+                self.mode = InsertionMode::InBody;
+            }
+            "frameset" => {
                 self.insert_element(name, attrs);
             }
             n if BLOCK_CLOSES_P.contains(&n) => {
@@ -344,8 +348,13 @@ impl TreeBuilder {
                 self.insert_void("br", &[]);
             }
             "template" => {
+                if !self.in_scope(&["template"]) {
+                    return;
+                }
+                let return_mode = self.template_modes.pop();
                 self.clear_afe_to_marker();
                 self.pop_until("template");
+                self.mode = return_mode.unwrap_or(InsertionMode::InBody);
             }
             _ => {
                 for &id in self.stack.iter().rev() {

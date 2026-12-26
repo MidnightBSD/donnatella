@@ -73,6 +73,59 @@ fn inner_html_set_and_get() {
 }
 
 #[test]
+fn template_content_is_an_inert_document_fragment() {
+    let mut e = engine_with(
+        "<html><body><template id='t'><p>parsed <b>markup</b></p><script>document.body.setAttribute('ran', 'yes');</script></template></body></html>",
+    );
+    e.run_document_scripts().unwrap();
+    let passed = e
+        .eval(
+            r#"
+            (function() {
+              const t = document.getElementById('t');
+              const c = t.content;
+              if (c.nodeType !== 11 || c.nodeName !== '#document-fragment' || c.parentNode !== null) return false;
+              if (t.childNodes.length !== 0 || c.firstElementChild.tagName !== 'P') return false;
+              if (c.textContent !== "parsed markupdocument.body.setAttribute('ran', 'yes');") return false;
+              if (!t.innerHTML.includes('<p>parsed <b>markup</b></p>')) return false;
+              t.innerHTML = '<i>updated</i>';
+              if (t.content.firstElementChild.tagName !== 'I' || t.content.textContent !== 'updated') return false;
+              t.appendChild(document.createElement('u'));
+              if (t.content.lastElementChild.tagName !== 'U') return false;
+              const copy = t.cloneNode(true);
+              if (copy.content.textContent !== 'updated') return false;
+              copy.content.textContent = 'copy';
+              if (t.content.textContent !== 'updated' || copy.content.textContent !== 'copy') return false;
+              const host = document.createElement('div');
+              host.appendChild(copy.content);
+              return copy.content.childNodes.length === 0 && host.childNodes.length === 1;
+            })()
+            "#,
+        )
+        .unwrap();
+    assert!(passed.to_boolean(), "template content and fragment DOM methods");
+    let doc = e.host.doc.borrow();
+    let body = doc.body().unwrap();
+    assert_eq!(doc.get_attribute(body, "ran"), None, "template script must remain inert");
+}
+
+#[test]
+fn template_inner_html_mutation_stays_out_of_the_document_tree() {
+    let mut e = engine_with("<html><body><template id='t'></template><div id='outside'></div></body></html>");
+    e.eval("document.getElementById('t').innerHTML = '<script>window.ran = true</script><span>stored</span>';")
+        .unwrap();
+    e.run_document_scripts().unwrap();
+    let passed = e
+        .eval(
+            r#"document.getElementById('outside').textContent === '' &&
+               document.querySelector('template').content.querySelector('span').textContent === 'stored' &&
+               document.querySelector('script') === null"#,
+        )
+        .unwrap();
+    assert!(passed.to_boolean(), "template content is detached and queryable via content");
+}
+
+#[test]
 fn style_binding_writes_style_attribute() {
     let mut e = engine_with("<html><body><p id='p'></p></body></html>");
     e.eval("var p = document.getElementById('p'); p.style.setProperty('color', 'red');")

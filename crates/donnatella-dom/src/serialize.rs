@@ -79,6 +79,12 @@ pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
             attributes,
             ..
         } => {
+            if doc.is_document_fragment(id) {
+                for &c in doc.children(id) {
+                    serialize_node(doc, c, out);
+                }
+                return;
+            }
             out.push('<');
             out.push_str(name);
             for a in attributes {
@@ -97,7 +103,11 @@ pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
                 return;
             }
             let raw = RAW_TEXT_ELEMENTS.contains(&name.to_ascii_lowercase().as_str());
-            for &c in doc.children(id) {
+            let children = doc
+                .template_content(id)
+                .map(|content| doc.children(content))
+                .unwrap_or_else(|| doc.children(id));
+            for &c in children {
                 if raw {
                     if let NodeKind::Text { data } = doc.kind(c) {
                         out.push_str(data);

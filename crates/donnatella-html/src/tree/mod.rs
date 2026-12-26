@@ -4,8 +4,8 @@
 //! Phase-1 deviations from the full spec, all documented here:
 //! * the adoption agency algorithm is approximated: mis-nested formatting
 //!   elements are closed naively (pop until match) instead of re-parenting;
-//! * `<template>` is parsed as an ordinary element (no separate content
-//!   document fragment yet);
+//! * `<template>` contents use an inert, detached DocumentFragment; template
+//!   insertion-mode stack handling is still simplified;
 //! * `<frameset>` documents are parsed with the normal "in body" rules;
 //! * script-data escaped states are not modelled (see tokenizer);
 //! * HTML4 mode shares the HTML5 soup algorithm but applies HTML4 quirks
@@ -138,6 +138,7 @@ pub fn parse_with_mode(input: &str, parser_mode: ParserMode) -> Document {
         form: None,
         foster: false,
         pending_table_text: String::new(),
+        template_modes: Vec::new(),
         parser_mode,
         seen_doctype: bool::default(),
     };
@@ -168,14 +169,16 @@ pub fn parse_fragment_into(
         form: None,
         foster: false,
         pending_table_text: String::new(),
+        template_modes: Vec::new(),
         parser_mode: ParserMode::Html5,
         seen_doctype: true,
     };
     b.run();
     let mut doc2 = b.doc;
-    let nodes: Vec<NodeId> = doc2.children(context).to_vec();
+    let context_parent = doc2.child_container(context);
+    let nodes: Vec<NodeId> = doc2.children(context_parent).to_vec();
     for &n in &nodes {
-        doc2.remove_child(context, n);
+        doc2.remove_child(context_parent, n);
     }
     *doc = doc2;
     for &n in &nodes {
@@ -196,6 +199,8 @@ pub struct TreeBuilder {
     pub form: Option<NodeId>,
     pub foster: bool,
     pub pending_table_text: String,
+    /// Insertion mode to restore when an open template is closed.
+    pub template_modes: Vec<InsertionMode>,
     pub parser_mode: ParserMode,
     pub seen_doctype: bool,
 }
@@ -445,7 +450,8 @@ impl TreeBuilder {
             return;
         }
         if let Some(cur) = self.current_node() {
-            if let Some(last) = self.doc.last_child(cur) {
+            let insertion_parent = self.doc.child_container(cur);
+            if let Some(last) = self.doc.last_child(insertion_parent) {
                 if matches!(self.doc.kind(last), NodeKind::Text { .. }) {
                     if let NodeKind::Text { data } = &mut self.doc.node_mut(last).kind {
                         data.push_str(s);
@@ -936,7 +942,9 @@ impl TreeBuilder {
                 name, attributes, ..
             } if name == "template" => {
                 let attrs = attributes.clone();
+                self.template_modes.push(self.mode);
                 self.insert_element(name, &attrs);
+                self.mode = InsertionMode::InBody;
                 return;
             }
             Token::StartTag { name, .. } if name == "head" => return,

@@ -21,6 +21,47 @@ fn simple_document_structure() {
 }
 
 #[test]
+fn template_contents_are_in_a_detached_fragment() {
+    let doc = parse(
+        "<body>before<template id='t'><p>inert <b>markup</b></p><script>window.ran = true;</script></template>after</body>",
+    );
+    let template = doc.get_element_by_id("t").expect("template");
+    let content = doc.template_content(template).expect("template content");
+    let p = doc.children(content)[0];
+
+    assert!(doc.children(template).is_empty());
+    assert_eq!(doc.parent(p), Some(content));
+    assert_eq!(doc.text_content(content), "inert markupwindow.ran = true;");
+    assert_eq!(doc.text_content(doc.body().unwrap()), "beforeafter");
+    assert_eq!(doc.get_elements_by_tag_name("script").len(), 0);
+    let serialized = serialize_document(&doc);
+    assert!(serialized.contains("<template id=\"t\"><p>inert <b>markup</b></p><script>window.ran = true;</script></template>"));
+}
+
+#[test]
+fn template_in_head_restores_head_insertion_mode() {
+    let doc = parse(
+        "<html><head><template id='t'><p>inert</p></template><title>after template</title></head><body><p>outside</p></body></html>",
+    );
+    let template = doc.get_element_by_id("t").expect("head template");
+    let content = doc.template_content(template).unwrap();
+    let title = doc.get_elements_by_tag_name("title")[0];
+    assert_eq!(doc.parent(title), doc.head());
+    assert_eq!(doc.text_content(content), "inert");
+    assert_eq!(body_text(&doc), "outside");
+}
+
+#[test]
+fn stray_template_end_tag_does_not_pop_the_document_stack() {
+    let doc = parse("<body><p>before</template><p>after</body>");
+    let paragraphs = doc.get_elements_by_tag_name("p");
+    assert_eq!(paragraphs.len(), 2);
+    assert_eq!(doc.text_content(paragraphs[0]), "before");
+    assert_eq!(doc.text_content(paragraphs[1]), "after");
+    assert_eq!(doc.parent(paragraphs[1]), doc.body());
+}
+
+#[test]
 fn document_bom_is_removed_without_removing_an_interior_character() {
     let doc = parse("\u{FEFF}<!doctype html><title>Hi</title><p>A\u{FEFF}B</p>");
     assert_eq!(doc.quirks_mode, QuirksMode::NoQuirks);

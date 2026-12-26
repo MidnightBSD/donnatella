@@ -109,3 +109,41 @@ fn node_kinds() {
         NodeKind::ProcessingInstruction { target, .. } if target == "php"
     ));
 }
+
+#[test]
+fn html_template_owns_inert_fragment_content() {
+    let mut doc = donnatella_dom::Document::new();
+    let template = doc.create_element("template", Namespace::Html);
+    doc.set_attribute(template, "id", "source");
+    let content = doc.template_content(template).expect("template content fragment");
+    doc.append_child(DOCUMENT_NODE, template);
+
+    let p = doc.create_element("p", Namespace::Html);
+    let text = doc.create_text("inert");
+    doc.append_child(p, text);
+    doc.append_child(template, p);
+
+    assert!(doc.children(template).is_empty());
+    assert_eq!(doc.parent(p), Some(content));
+    assert_eq!(doc.text_content(template), "");
+    assert_eq!(doc.text_content(content), "inert");
+    assert!(doc.get_elements_by_tag_name("p").is_empty());
+    let mut html = String::new();
+    donnatella_dom::serialize_node(&doc, template, &mut html);
+    assert_eq!(html, "<template id=\"source\"><p>inert</p></template>");
+
+    let cloned = doc.clone_node(template, true);
+    let cloned_content = doc.template_content(cloned).expect("cloned template fragment");
+    let cloned_p = doc.first_child(cloned_content).expect("cloned template child");
+    assert_eq!(doc.get_attribute(cloned, "id"), Some("source"));
+    assert_ne!(cloned_content, content);
+    assert_eq!(doc.parent(cloned_p), Some(cloned_content));
+    assert_eq!(doc.text_content(cloned_content), "inert");
+
+    let destination = doc.create_element("div", Namespace::Html);
+    doc.append_child(DOCUMENT_NODE, destination);
+    doc.append_child(destination, cloned_content);
+    assert_eq!(doc.children(destination), &[cloned_p]);
+    assert!(doc.children(cloned_content).is_empty());
+    assert_eq!(doc.parent(cloned_p), Some(destination));
+}

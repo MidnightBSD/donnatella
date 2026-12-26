@@ -1,12 +1,15 @@
 //! The `Document`: arena owner plus tree mutation and query API.
 
 use crate::node::*;
+use std::collections::BTreeMap;
 
 /// A DOM document. Owns every node in a flat arena; all access goes through
 /// `NodeId` handles.
 #[derive(Debug)]
 pub struct Document {
     arena: Vec<Node>,
+    /// HTML template elements keep their contents in detached fragments.
+    template_contents: BTreeMap<NodeId, NodeId>,
     pub quirks_mode: QuirksMode,
     /// URL the document was loaded from, if any (used for relative links,
     /// CSS `url()` resolution and the JS `document.URL` property).
@@ -31,6 +34,7 @@ impl Document {
                 parent: None,
                 children: Vec::new(),
             }],
+            template_contents: BTreeMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
             url: None,
             scripting_enabled: true,
@@ -68,12 +72,42 @@ impl Document {
     }
 
     pub fn create_element(&mut self, name: &str, namespace: Namespace) -> NodeId {
-        self.alloc(NodeKind::Element {
+        let id = self.alloc(NodeKind::Element {
             name: name.to_string(),
-            namespace,
+            namespace: namespace.clone(),
+            attributes: Vec::new(),
+            self_closing: false,
+        });
+        if namespace == Namespace::Html && name.eq_ignore_ascii_case("template") {
+            let content = self.create_document_fragment();
+            self.template_contents.insert(id, content);
+        }
+        id
+    }
+
+    /// Create a detached `DocumentFragment` node.
+    pub fn create_document_fragment(&mut self) -> NodeId {
+        self.alloc(NodeKind::Element {
+            name: "#document-fragment".to_string(),
+            namespace: Namespace::Html,
             attributes: Vec::new(),
             self_closing: false,
         })
+    }
+
+    /// The detached content fragment belonging to an HTML `<template>`.
+    pub fn template_content(&self, id: NodeId) -> Option<NodeId> {
+        self.template_contents.get(&id).copied()
+    }
+
+    /// Return whether `id` is the engine's DocumentFragment node.
+    pub fn is_document_fragment(&self, id: NodeId) -> bool {
+        matches!(self.kind(id), NodeKind::Element { name, .. } if name == "#document-fragment")
+    }
+
+    /// The insertion target for children authored on an HTML template.
+    pub fn child_container(&self, id: NodeId) -> NodeId {
+        self.template_content(id).unwrap_or(id)
     }
 
     pub fn create_text(&mut self, data: &str) -> NodeId {
@@ -124,6 +158,14 @@ impl Document {
 
     /// Append `child` to `parent`. Returns `child`.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> NodeId {
+        let parent = self.child_container(parent);
+        if self.is_document_fragment(child) {
+            let children = self.children(child).to_vec();
+            for node in children {
+                self.append_child(parent, node);
+            }
+            return child;
+        }
         self.detach(child);
         self.arena[child as usize].parent = Some(parent);
         self.arena[parent as usize].children.push(child);
@@ -134,6 +176,14 @@ impl Document {
     /// Insert `child` into `parent` before `ref_node` (or append if `ref_node`
     /// is None or not a child of `parent`).
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, ref_node: Option<NodeId>) {
+        let parent = self.child_container(parent);
+        if self.is_document_fragment(child) {
+            let children = self.children(child).to_vec();
+            for node in children {
+                self.insert_before(parent, node, ref_node);
+            }
+            return;
+        }
         self.detach(child);
         self.arena[child as usize].parent = Some(parent);
         let children = &mut self.arena[parent as usize].children;
@@ -145,6 +195,7 @@ impl Document {
     }
 
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Option<NodeId> {
+        let parent = self.child_container(parent);
         let children = &mut self.arena[parent as usize].children;
         let pos = children.iter().position(|&c| c == child)?;
         children.remove(pos);
@@ -155,12 +206,25 @@ impl Document {
     /// Deep-clone `id` (detached). With `deep`, recursively clones children.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
         let kind = self.arena[id as usize].kind.clone();
-        let nid = self.alloc(kind);
+        let nid = self.alloc(kind.clone());
+        if matches!(kind, NodeKind::Element { name, namespace: Namespace::Html, .. } if name.eq_ignore_ascii_case("template")) {
+            let content = self.create_document_fragment();
+            self.template_contents.insert(nid, content);
+        }
         if deep {
             let kids = self.arena[id as usize].children.clone();
             for c in kids {
                 let cc = self.clone_node(c, true);
                 self.append_child(nid, cc);
+            }
+            if let Some(source_content) = self.template_content(id) {
+                if let Some(clone_content) = self.template_content(nid) {
+                    let content_children = self.children(source_content).to_vec();
+                    for c in content_children {
+                        let cc = self.clone_node(c, true);
+                        self.append_child(clone_content, cc);
+                    }
+                }
             }
         }
         nid
@@ -351,9 +415,10 @@ impl Document {
 
     /// Replace all children of `id` with a single text node containing `text`.
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
-        let children = self.children(id).to_vec();
+        let target = self.child_container(id);
+        let children = self.children(target).to_vec();
         for c in children {
-            self.remove_child(id, c);
+            self.remove_child(target, c);
         }
         let t = self.create_text(text);
         self.append_child(id, t);

@@ -204,6 +204,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
 
         accessor("name", el_get_name, Some(el_set_name))?;
         accessor("type", el_get_type, Some(el_set_type))?;
+        if host.doc.borrow().template_content(node).is_some() {
+            accessor("content", el_get_template_content, None)?;
+        }
         accessor("title", el_get_title, Some(el_set_title))?;
     }
     if let (Some(part), Some(key)) = (part, table_key) {
@@ -321,9 +324,13 @@ fn el_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx:
     let name = arg_string(args, 0, ctx)?;
     let nodes = {
         let doc = cap.host.doc.borrow();
-        doc.get_elements_by_tag_name(&name)
+        descendants(&doc, cap.node)
             .into_iter()
-            .filter(|&n| n == cap.node || is_descendant(&doc, n, cap.node))
+            .filter(|&n| {
+                doc.element_name(n).is_some_and(|tag| {
+                    name == "*" || tag.eq_ignore_ascii_case(&name)
+                })
+            })
             .collect::<Vec<_>>()
     };
     let arr = JsArray::from_iter(
@@ -347,6 +354,16 @@ fn is_descendant(doc: &Document, node: NodeId, ancestor: NodeId) -> bool {
     false
 }
 
+fn descendants(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = doc.children(root).iter().rev().copied().collect::<Vec<_>>();
+    while let Some(node) = stack.pop() {
+        out.push(node);
+        stack.extend(doc.children(node).iter().rev().copied());
+    }
+    out
+}
+
 /// Minimal selector engine: compound selectors (`tag`, `.class`, `#id`,
 /// combinations like `span.b#x`) with descendant combinators and comma lists.
 fn select(doc: &Document, root: NodeId, sel: &str) -> Vec<NodeId> {
@@ -356,10 +373,7 @@ fn select(doc: &Document, root: NodeId, sel: &str) -> Vec<NodeId> {
         for part in list.split_whitespace() {
             let mut next = Vec::new();
             for &r in &current {
-                for el in doc.get_elements_by_tag_name("*") {
-                    if el != r && !is_descendant(doc, el, r) {
-                        continue;
-                    }
+                for el in descendants(doc, r) {
                     if matches_compound(doc, el, part) {
                         next.push(el);
                     }
@@ -415,7 +429,8 @@ fn el_get_tag_name(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context
 
 fn el_get_text_content(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(JsString::from(doc.text_content(cap.node))))
+    let target = doc.child_container(cap.node);
+    Ok(JsValue::from(JsString::from(doc.text_content(target))))
 }
 
 fn el_set_text_content(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -428,7 +443,8 @@ fn el_set_text_content(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
 fn el_get_inner_html(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
     let mut s = String::new();
-    for &c in doc.children(cap.node) {
+    let target = doc.child_container(cap.node);
+    for &c in doc.children(target) {
         donnatella_dom::serialize_node(&doc, c, &mut s);
     }
     Ok(JsValue::from(JsString::from(s)))
@@ -438,9 +454,10 @@ fn el_set_inner_html(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
     let html = arg_string(args, 0, ctx)?;
     let nodes = {
         let mut doc = cap.host.doc.borrow_mut();
-        let existing = doc.children(cap.node).to_vec();
+        let target = doc.child_container(cap.node);
+        let existing = doc.children(target).to_vec();
         for c in existing {
-            doc.remove_child(cap.node, c);
+            doc.remove_child(target, c);
         }
         let ctx_name = doc.element_name(cap.node).unwrap_or("div").to_string();
         donnatella_html::parse_fragment_into(&mut doc, cap.node, &ctx_name, &html)
@@ -448,6 +465,14 @@ fn el_set_inner_html(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
     let _ = nodes;
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
+}
+
+fn el_get_template_content(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let content = cap.host.doc.borrow().template_content(cap.node);
+    match content {
+        Some(node) => node_to_js(&cap.host, node, ctx),
+        None => Ok(JsValue::null()),
+    }
 }
 
 fn el_get_parent(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1777,11 +1802,7 @@ fn doc_create_comment(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
 }
 
 fn doc_create_document_fragment(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let n = cap
-        .host
-        .doc
-        .borrow_mut()
-        .create_element("#document-fragment", Namespace::Html);
+    let n = cap.host.doc.borrow_mut().create_document_fragment();
     cap.host.mark_dirty();
     node_to_js(&cap.host, n, ctx)
 }
