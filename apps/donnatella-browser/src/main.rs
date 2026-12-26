@@ -1145,6 +1145,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         }));
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_timers_until_quiet(50);
+        let _ = engine.pump_animation_frame();
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }

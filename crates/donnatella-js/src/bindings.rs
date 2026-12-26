@@ -1560,7 +1560,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
         NativeFunction::from_copy_closure_with_captures(get_computed_style, cap.clone()),
     )?;
 
-    // animation frames via timers
+    // Animation callbacks run before the front end takes a render snapshot.
     ctx.register_global_callable(
         js_string!("requestAnimationFrame"),
         1,
@@ -1569,7 +1569,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     ctx.register_global_callable(
         js_string!("cancelAnimationFrame"),
         1,
-        NativeFunction::from_copy_closure_with_captures(clear_timeout, cap.clone()),
+        NativeFunction::from_copy_closure_with_captures(cancel_raf, cap.clone()),
     )?;
     ctx.register_global_callable(
         js_string!("confirm"),
@@ -1654,11 +1654,21 @@ fn event_ctor(_t: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<Js
     Ok(JsValue::from(ev))
 }
 
-fn raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let f = args.get(0).cloned().unwrap_or_default();
-    let id = cap.host.schedule_timer(16, f);
-    let _ = ctx;
+fn raf(_t: &JsValue, args: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    let callback = args.first().filter(|callback| callback.as_callable().is_some())
+        .ok_or_else(|| JsNativeError::typ().with_message("requestAnimationFrame needs a callback"))?;
+    let id = cap.host.next_timer.get();
+    cap.host.next_timer.set(id + 1);
+    cap.host.animation_frames.borrow_mut().push((id, callback.clone()));
     Ok(JsValue::from(id as i64))
+}
+
+fn cancel_raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if let Some(id) = args.first() {
+        let id = u64::from(id.to_u32(ctx)?);
+        cap.host.animation_frames.borrow_mut().retain(|(current, _)| *current != id);
+    }
+    Ok(JsValue::undefined())
 }
 
 fn get_computed_style(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

@@ -166,6 +166,28 @@ impl JsEngine {
         Ok(n)
     }
 
+    /// Run one snapshot's animation callbacks. Calls registered by these
+    /// callbacks stay queued for the next frame.
+    pub fn pump_animation_frame(&mut self) -> JsResult<()> {
+        let timestamp = JsValue::from(self.host.time_origin.elapsed().as_secs_f64() * 1000.0);
+        let ids: Vec<_> = self.host.animation_frames.borrow().iter().map(|(id, _)| *id).collect();
+        for id in ids {
+            let callback = {
+                let mut frames = self.host.animation_frames.borrow_mut();
+                frames.iter().position(|(key, _)| *key == id)
+                    .map(|index| frames.remove(index).1)
+            };
+            if let Some(callback) = callback.and_then(|value| value.as_callable())
+            {
+                if let Err(error) = callback.call(&JsValue::undefined(), std::slice::from_ref(&timestamp), &mut self.ctx) {
+                    self.host.push_console("error", format!("Uncaught {error}"));
+                }
+                self.ctx.run_jobs()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Pump timers until no timer is due anymore (or `max_rounds` is hit).
     /// Returns the number of callbacks executed. Lets chained `setTimeout(0)`
     /// callbacks (e.g. jQuery's ready promise) all run before rendering.

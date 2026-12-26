@@ -178,6 +178,7 @@ fn main() -> ExitCode {
         }));
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_timers();
+        let _ = engine.pump_animation_frame();
         for (level, text) in engine.host.take_console() {
             eprintln!("[console.{}] {}", level, text);
         }

@@ -607,3 +607,23 @@ fn dialog_bindings_reflect_state_and_deliver_queued_close() {
     assert_eq!(value.to_string(&mut engine.ctx).unwrap().to_std_string_escaped(),
         "accepted|accepted");
 }
+
+#[test]
+fn animation_frames_share_a_timestamp_and_defer_nested_requests() {
+    let mut engine = engine_with("<p>Animation</p>");
+    engine.eval(r#"
+        var log = [];
+        var later;
+        requestAnimationFrame(t => {
+            log.push(t);
+            cancelAnimationFrame(later);
+            requestAnimationFrame(next => log.push(next));
+        });
+        later = requestAnimationFrame(t => log.push(-1000));
+        requestAnimationFrame(t => log.push(t));
+    "#).unwrap();
+    engine.pump_animation_frame().unwrap();
+    assert_eq!(engine.eval("log.length === 2 && log[0] === log[1] && log[0] >= 0").unwrap().as_boolean(), Some(true));
+    engine.pump_animation_frame().unwrap();
+    assert_eq!(engine.eval("log.length === 3 && log[2] >= log[1]").unwrap().as_boolean(), Some(true));
+}

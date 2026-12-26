@@ -672,9 +672,10 @@ light dismiss, the full cancel/toggle event lifecycle, and scroll-aware
 fixed positioning remain open.
 
 The workspace suite covers dialog state, modal layout, backdrop
-stacking, and form activation. Six of seven pinned WPT dialog render
-pairs matched exactly. The failing pair changes its backdrop in an
-animation frame that the headless dump does not run during the render.
+stacking, and form activation. Seven pinned WPT dialog render pairs
+matched exactly, including the scripted backdrop update made in an
+animation frame. Each document render pumps one frame of callbacks before
+painting. Continuous animation across renders remains open.
 The original `dialog-return-value.html` assertions also passed with a
 minimal test-harness adapter. [HTML dialog elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element).
 

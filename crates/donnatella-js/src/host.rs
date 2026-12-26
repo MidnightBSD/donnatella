@@ -35,6 +35,9 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub timers: RefCell<Vec<(u64, Instant, JsValue, Option<u64>)>>,
     pub next_timer: Cell<u64>,
+    pub(crate) animation_frames: GcRefCell<Vec<(u64, JsValue)>>,
+    #[unsafe_ignore_trace]
+    pub(crate) time_origin: Instant,
     /// Set by any DOM-mutating binding; the front end clears it after
     /// re-style/re-layout/re-paint.
     pub dirty: Cell<bool>,
@@ -80,6 +83,8 @@ impl DomHost {
             listeners: GcRefCell::new(Vec::new()),
             timers: RefCell::new(Vec::new()),
             next_timer: Cell::new(1),
+            animation_frames: GcRefCell::new(Vec::new()),
+            time_origin: Instant::now(),
             dirty: Cell::new(false),
             loader,
             image_requests: RefCell::new(HashMap::new()),
