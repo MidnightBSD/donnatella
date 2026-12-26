@@ -118,7 +118,7 @@ fn comments() {
 
 #[test]
 fn void_and_self_closing_elements() {
-    let doc = parse("<body><p>a<br>b<img src=\"x.png\"/>c<hr></p><input type=text></body>");
+    let doc = parse("<body><p>a<br>b<img src=\"x.png\"/>c</p><hr><input type=text></body>");
     let p = doc.get_elements_by_tag_name("p")[0];
     assert_eq!(doc.text_content(p), "abc");
     let kids: Vec<&str> = doc
@@ -126,8 +126,26 @@ fn void_and_self_closing_elements() {
         .iter()
         .filter_map(|&c| doc.element_name(c))
         .collect();
-    assert_eq!(kids, vec!["br", "img", "hr"]);
+    assert_eq!(kids, vec!["br", "img"]);
     assert_eq!(doc.get_elements_by_tag_name("input").len(), 1);
+}
+
+#[test]
+fn hr_closes_the_paragraph_but_br_stays_inside() {
+    use donnatella_html::{parse_with_mode, ParserMode};
+    for mode in [ParserMode::Html4, ParserMode::Html5] {
+        let doc = parse_with_mode("<p>First<br>Second<hr><p>Last", mode);
+        let paragraphs = doc.get_elements_by_tag_name("p");
+        let rule = doc.get_elements_by_tag_name("hr")[0];
+        let line_break = doc.get_elements_by_tag_name("br")[0];
+        assert_eq!(paragraphs.len(), 2, "{mode:?}");
+        assert_eq!(doc.parent(line_break), Some(paragraphs[0]), "{mode:?}");
+        assert_eq!(doc.parent(rule), doc.body(), "{mode:?}");
+        assert_eq!(doc.next_sibling(paragraphs[0]), Some(rule), "{mode:?}");
+        assert_eq!(doc.next_sibling(rule), Some(paragraphs[1]), "{mode:?}");
+        assert_eq!(doc.text_content(paragraphs[0]), "FirstSecond", "{mode:?}");
+        assert!(doc.children(rule).is_empty(), "{mode:?}");
+    }
 }
 
 #[test]

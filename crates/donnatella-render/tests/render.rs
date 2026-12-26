@@ -462,3 +462,76 @@ two</textarea>"#,
         control_pixels("<select><option selected>Current</option><option>Different</option></select>"),
     );
 }
+
+#[test]
+fn paragraph_break_rule_and_headings_render_in_all_three_modes() {
+    use donnatella_html::{parse_with_mode, ParserMode};
+    use donnatella_layout::{BorderStyle, BoxKind, BoxNode};
+
+    fn find(node: &BoxNode, id: donnatella_dom::NodeId) -> Option<&BoxNode> {
+        if node.element == Some(id) {
+            Some(node)
+        } else {
+            node.children.iter().find_map(|child| find(child, id))
+        }
+    }
+
+    let flow = "<p>First<br>Second</p><hr><h1>First level</h1><h2>Second level</h2>\
+                <h3>Third level</h3><h4>Fourth level</h4><h5>Fifth level</h5><h6>Sixth level</h6><p>Last</p>";
+    let body = format!("<head><title>Flow</title></head><body>{flow}</body>");
+    let html4 = format!(
+        r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><html>{body}</html>"#,
+    );
+    let html5 = format!("<!DOCTYPE html><html>{body}</html>");
+    let xhtml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml">{}</html>"#,
+        body.replace("<br>", "<br/>").replace("<hr>", "<hr/>"),
+    );
+    let documents = [
+        ("HTML4", parse_with_mode(&html4, ParserMode::Html4)),
+        ("HTML5", parse_with_mode(&html5, ParserMode::Html5)),
+        ("XHTML", donnatella_xml::parse(&xhtml).unwrap()),
+    ];
+    let metrics = PangoMetrics::new();
+    let mut reference = None;
+    for (mode, doc) in documents {
+        let tree = donnatella_layout::build_and_layout(&doc, "", 440.0, &metrics);
+        let paragraph = doc.get_elements_by_tag_name("p")[0];
+        let line_break = doc.get_elements_by_tag_name("br")[0];
+        let rule = doc.get_elements_by_tag_name("hr")[0];
+        assert_eq!(doc.parent(line_break), Some(paragraph), "{mode}");
+        assert_eq!(doc.parent(rule), doc.body(), "{mode}");
+
+        let paragraph_box = find(&tree.root, paragraph).unwrap();
+        let lines = &paragraph_box.children[0].children;
+        assert_eq!(lines.len(), 2, "{mode}");
+        assert_eq!(lines[0].kind, BoxKind::Line, "{mode}");
+        assert_eq!(lines[0].children[0].text, "First", "{mode}");
+        assert_eq!(lines[1].children[0].text, "Second", "{mode}");
+        assert!(lines[1].y > lines[0].y, "{mode}");
+
+        for (level, size) in [32.0, 24.0, 18.72, 16.0, 13.28, 10.72].into_iter().enumerate() {
+            let name = format!("h{}", level + 1);
+            let heading = doc.get_elements_by_tag_name(&name)[0];
+            let heading_box = find(&tree.root, heading).unwrap();
+            assert_eq!(heading_box.kind, BoxKind::Block, "{mode} {name}");
+            assert!((heading_box.props.font.size_px - size).abs() < 0.01, "{mode} {name}");
+            assert_eq!(heading_box.props.font.weight, 700, "{mode} {name}");
+        }
+
+        let rule_box = find(&tree.root, rule).unwrap();
+        assert_eq!(rule_box.kind, BoxKind::Block, "{mode}");
+        assert_eq!(rule_box.props.border_style, [BorderStyle::Inset; 4], "{mode}");
+        assert_eq!(rule_box.height, 2.0, "{mode}");
+        let mut surface = donnatella_render::render_to_surface(440, 640, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let pixels = surface.data().unwrap();
+        let offset = (rule_box.y + 0.5) as usize * stride + 220 * 4;
+        assert!(pixels[offset..offset + 3].iter().any(|&component| component < 240), "{mode}");
+        if let Some(reference) = &reference {
+            assert_eq!(&pixels[..], reference, "{mode}");
+        } else {
+            reference = Some(pixels.to_vec());
+        }
+    }
+}

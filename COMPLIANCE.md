@@ -477,6 +477,15 @@ exactly. Scripted coverage and 36 static differences remain open.
   nearly empty until boa can run that script — pre-existing JS limitation,
   not a layout regression.
 
+## Basic HTML text elements
+
+Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically
+at 440 × 600. They exercised adjacent paragraphs, `br` line breaks, the
+default horizontal rule, and the six default heading sizes. Both HTML parser
+modes close an open paragraph before `hr`. XHTML keeps XML tree construction.
+The check covered default presentation and line structure. Legacy `hr`
+presentational attributes were outside this check.
+
 ## HTML form interaction and submission
 
 - Password controls paint a mask while retaining the original value for

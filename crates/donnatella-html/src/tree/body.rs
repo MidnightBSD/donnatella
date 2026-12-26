@@ -161,6 +161,10 @@ impl TreeBuilder {
                 self.insert_element(name, attrs);
                 self.mode = InsertionMode::InTable;
             }
+            "hr" => {
+                self.close_p();
+                self.insert_void(name, attrs);
+            }
             n if VOID.contains(&n) => {
                 self.reconstruct_afe();
                 self.insert_void(name, attrs);

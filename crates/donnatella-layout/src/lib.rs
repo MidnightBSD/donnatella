@@ -62,6 +62,7 @@ h4 { font-size: 1em; font-weight: bold; margin: 1.33em 0 }
 h5 { font-size: 0.83em; font-weight: bold; margin: 1.67em 0 }
 h6 { font-size: 0.67em; font-weight: bold; margin: 2.33em 0 }
 p { margin: 1em 0 }
+hr { display: block; margin: 0.5em auto; border: 1px inset gray; overflow: hidden }
 ul, ol { margin: 1em 0; padding-left: 40px }
 blockquote { margin: 1em 40px }
 pre { font-family: monospace; white-space: pre; margin: 1em 0 }
