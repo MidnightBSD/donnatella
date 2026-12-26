@@ -12,6 +12,7 @@
 //! a global inbox (`Arc<Mutex<Vec<...>>>`); a 100 ms main-context timeout
 //! drains it and updates widgets.
 
+mod blink;
 mod devtools;
 mod form_state;
 mod form_widgets;
@@ -57,6 +58,7 @@ enum InboxMsg {
         seq: u64,
         /// Premultiplied BGRA pixels, row-major, `width*4` stride.
         pixels: Vec<u8>,
+        blink_pixels: Option<Vec<u8>>,
         width: i32,
         height: i32,
         title: String,
@@ -565,6 +567,7 @@ fn build_ui(app: &Application) {
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
                             }
+                            tab.webview.clear_blink();
                             if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                                 if url_entry.text() == requested_url {
                                     url_entry.set_text(&url);
@@ -599,6 +602,7 @@ fn build_ui(app: &Application) {
                         tab_id,
                         seq,
                         pixels,
+                        blink_pixels,
                         width,
                         height,
                         title,
@@ -615,7 +619,7 @@ fn build_ui(app: &Application) {
                             None => continue,
                         }
                         if let Some(tab) = tab {
-                            tab.webview.show_pixels(pixels, width, height);
+                            tab.webview.show_pixels(pixels, width, height, blink_pixels);
                             let label = if title.is_empty() {
                                 tab.page.borrow().url.clone()
                             } else {
@@ -626,6 +630,10 @@ fn build_ui(app: &Application) {
                         }
                     }
                 }
+            }
+            let now = std::time::Instant::now();
+            for tab in tabs.borrow().iter() {
+                tab.webview.update_blink(now);
             }
             glib::ControlFlow::Continue
         });
@@ -1115,22 +1123,26 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         let paint_width = (donnatella_render::content_width(&tree).ceil() as i32)
             .max(width as i32)
             .min(16384);
-        let resources = donnatella_render::ImageResources { elements: &images, markers: &markers };
-        let mut surface = match donnatella_render::render_to_surface_with_resources(paint_width, height, &tree, resources, &metrics) {
-            Ok(s) => s,
+        let paint = |tree: &donnatella_layout::BoxTree| {
+            let resources = donnatella_render::ImageResources { elements: &images, markers: &markers };
+            donnatella_render::render_to_surface_with_resources(paint_width, height, tree, resources, &metrics)
+        };
+        let surface = match paint(&tree) {
+            Ok(surface) => surface,
             Err(e) => {
                 eprintln!("[donnatella] render error: {}", e);
                 return;
             }
         };
         let w = surface.width();
-        let stride = surface.stride() as usize;
-        surface.flush();
-        let data = surface.data().expect("surface data");
-        let mut pixels = Vec::with_capacity(w as usize * height as usize * 4);
-        for y in 0..height as usize {
-            pixels.extend_from_slice(&data[y * stride..y * stride + w as usize * 4]);
-        }
+        let pixels = packed_pixels(surface);
+        let blink_pixels = blink::hidden_phase(&doc, &tree).and_then(|tree| match paint(&tree) {
+            Ok(surface) => Some(packed_pixels(surface)),
+            Err(e) => {
+                eprintln!("[donnatella] blink render error: {}", e);
+                None
+            }
+        });
         let title = doc
             .get_elements_by_tag_name("title")
             .first()
@@ -1148,11 +1160,26 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             tab_id,
             seq,
             pixels,
+            blink_pixels,
             width: w,
             height,
             title,
         });
     });
+}
+
+/// Copy Cairo's premultiplied BGRA rows without any surface stride padding.
+fn packed_pixels(mut surface: gtk4::cairo::ImageSurface) -> Vec<u8> {
+    let row_bytes = surface.width() as usize * 4;
+    let height = surface.height() as usize;
+    let stride = surface.stride() as usize;
+    surface.flush();
+    let data = surface.data().expect("surface data");
+    let mut pixels = Vec::with_capacity(row_bytes * height);
+    for row in data.chunks_exact(stride).take(height) {
+        pixels.extend_from_slice(&row[..row_bytes]);
+    }
+    pixels
 }
 
 // ---------------------------------------------------------------- phase 7: interaction

@@ -486,6 +486,17 @@ modes close an open paragraph before `hr`. XHTML keeps XML tree construction.
 The check covered default presentation and line structure. Legacy `hr`
 presentational attributes were outside this check.
 
+## Legacy HTML blink element
+
+The browser alternates HTML `blink` contents about every 500 ms. Both phases
+share layout geometry and hit testing. The GTK view swaps cached textures
+without running scripts or laying out the page at each tick. The headless
+dump keeps the visible phase for deterministic output. Anonymous generated
+inline content can remain visible when the box lacks a DOM identifier.
+
+An isolated GTK/Xvfb smoke test captured repeated visible and hidden phases
+while the adjacent text stayed pixel-identical.
+
 ## HTML form interaction and submission
 
 - Password controls paint a mask while retaining the original value for

@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
 
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -48,9 +49,16 @@ pub struct PageState {
 
 }
 
+struct BlinkFrame {
+    texture: gtk4::gdk::Texture,
+    started: Instant,
+    hidden: bool,
+}
+
 pub struct WebViewImp {
     /// Rendered page as a gdk texture (uploaded from the cairo surface).
     pub texture: RefCell<Option<gtk4::gdk::Texture>>,
+    blink: RefCell<Option<BlinkFrame>>,
     pub content_height: Cell<i32>,
     /// natural content width (may exceed the visible viewport → horizontal
     /// scrollbar)
@@ -68,6 +76,7 @@ impl Default for WebViewImp {
     fn default() -> Self {
         Self {
             texture: RefCell::new(None),
+            blink: RefCell::new(None),
             content_height: Cell::new(0),
             content_width: Cell::new(0),
             page: RefCell::new(None),
@@ -136,7 +145,10 @@ mod imp {
                 &gtk4::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0),
                 &gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32),
             );
-            if let Some(tex) = &*self.texture.borrow() {
+            let visible = self.texture.borrow();
+            let alternate = self.blink.borrow();
+            let frame = alternate.as_ref().filter(|frame| frame.hidden).map(|frame| &frame.texture);
+            if let Some(tex) = frame.or(visible.as_ref()) {
                 // Draw the page at its natural size (1:1 pixels): the texture
                 // is rendered at the current widget width, and the widget may
                 // be taller than the page (e.g. fullscreen) — stretching the
@@ -203,22 +215,49 @@ impl WebView {
 
     /// Store a freshly rendered page: upload premultiplied-BGRA pixels to a
     /// gdk texture and size the widget to the content height.
-    pub fn show_pixels(&self, pixels: Vec<u8>, width: i32, height: i32) {
-        // cairo ARGB32 on little-endian is premultiplied BGRA
-        let bytes = glib::Bytes::from(&pixels);
-        let tex = gtk4::gdk::MemoryTexture::new(
-            width,
-            height,
-            gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied,
-            &bytes,
-            width as usize * 4,
-        );
-        self.imp().texture.replace(Some(tex.upcast()));
+    pub fn show_pixels(&self, pixels: Vec<u8>, width: i32, height: i32, blink_pixels: Option<Vec<u8>>) {
+        let texture = |pixels| {
+            // Cairo ARGB32 on little-endian is premultiplied BGRA.
+            let bytes = glib::Bytes::from_owned(pixels);
+            gtk4::gdk::MemoryTexture::new(
+                width,
+                height,
+                gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                &bytes,
+                width as usize * 4,
+            ).upcast()
+        };
+        self.imp().texture.replace(Some(texture(pixels)));
+        let mut blink = self.imp().blink.borrow_mut();
+        *blink = blink_pixels.map(|pixels| {
+            let (started, hidden) = blink.as_ref().map_or_else(
+                || (Instant::now(), false),
+                |frame| (frame.started, frame.hidden),
+            );
+            BlinkFrame { texture: texture(pixels), started, hidden }
+        });
+        drop(blink);
         self.imp().content_height.set(height);
         self.imp().content_width.set(width);
         self.set_size_request(width, height);
         self.queue_resize();
         self.queue_draw();
+    }
+
+    pub(crate) fn clear_blink(&self) {
+        if self.imp().blink.take().is_some_and(|frame| frame.hidden) {
+            self.queue_draw();
+        }
+    }
+
+    pub(crate) fn update_blink(&self, now: Instant) {
+        let mut blink = self.imp().blink.borrow_mut();
+        let Some(frame) = blink.as_mut().filter(|_| self.is_mapped()) else { return };
+        let hidden = now.saturating_duration_since(frame.started).as_millis() / 500 % 2 != 0;
+        if frame.hidden != hidden {
+            frame.hidden = hidden;
+            self.queue_draw();
+        }
     }
 
     /// Called (on the UI thread) whenever the allocated width changes.
