@@ -246,6 +246,7 @@ enum EntryValue<'a> {
 struct Entry<'a> {
     name: String,
     value: EntryValue<'a>,
+    legacy_isindex: bool,
 }
 
 impl Entry<'_> {
@@ -260,6 +261,7 @@ impl Entry<'_> {
         Self {
             name: name.to_owned(),
             value: EntryValue::Text(value.into()),
+            legacy_isindex: false,
         }
     }
 }
@@ -423,6 +425,7 @@ fn collect_entries<'a>(
                             entries.push(Entry {
                                 name: name.to_owned(),
                                 value: EntryValue::File(None),
+                                legacy_isindex: false,
                             });
                         } else {
                             let take = if doc.has_attribute(node, "multiple") {
@@ -433,18 +436,22 @@ fn collect_entries<'a>(
                             entries.extend(files.iter().take(take).map(|file| Entry {
                                 name: name.to_owned(),
                                 value: EntryValue::File(Some(file)),
+                                legacy_isindex: false,
                             }));
                         }
                     }
                     _ => {
-                        entries.push(Entry::text(
+                        let mut entry = Entry::text(
                             name,
                             normalized_input_value(
                                 &kind,
                                 value.unwrap_or_default(),
                                 doc.has_attribute(node, "multiple"),
                             ),
-                        ));
+                        );
+                        entry.legacy_isindex = doc.is_legacy_isindex(node)
+                            && name == "isindex" && matches!(kind.as_str(), "" | "text");
+                        entries.push(entry);
                         if matches!(
                             kind.as_str(),
                             "" | "text"
@@ -524,8 +531,10 @@ fn urlencoded(entries: &[Entry<'_>]) -> String {
         if index != 0 {
             output.push('&');
         }
-        encode_component(&entry.name, &mut output);
-        output.push('=');
+        if index != 0 || !entry.legacy_isindex {
+            encode_component(&entry.name, &mut output);
+            output.push('=');
+        }
         encode_component(entry.pair_value(), &mut output);
     }
     output
@@ -777,6 +786,28 @@ mod tests {
             node: doc.get_element_by_id(id).unwrap(),
             image_coordinates: (0, 0),
         }
+    }
+
+    #[test]
+    fn legacy_isindex_submits_bare_encoded_value_only_in_legacy_form() {
+        let mut doc = donnatella_html::parse_with_mode(
+            "<isindex action='/search' value='cats &amp; dogs'>",
+            donnatella_html::ParserMode::Html4,
+        );
+        doc.url = Some("https://example.test/start".into());
+        let form = doc.get_elements_by_tag_name("form")[0];
+        assert_eq!(build_submission(&doc, form, None), Some(Submission::Get {
+            url: "https://example.test/search?cats+%26+dogs".into(),
+        }));
+        let input = doc.get_elements_by_tag_name("input")[0];
+        doc.set_attribute(input, "name", "other");
+        assert_eq!(build_submission(&doc, form, None), Some(Submission::Get {
+            url: "https://example.test/search?other=cats+%26+dogs".into(),
+        }));
+        let (modern, form) = document("<form><input name=isindex value=hello></form>");
+        assert_eq!(build_submission(&modern, form, None), Some(Submission::Get {
+            url: "https://example.test/start?isindex=hello#document".into(),
+        }));
     }
 
     #[test]

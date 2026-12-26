@@ -70,7 +70,7 @@ fn render_embedded_document_with_base(
 ) -> Option<EmbeddedDocument> {
     let width = width.clamp(1, 4096);
     let height = height.clamp(1, 4096);
-    let parse_html = || donnatella_html::parse_with_scripting(source, donnatella_html::ParserMode::Html5, scripting);
+    let parse_html = || donnatella_html::parse_document_with_scripting(source, scripting);
     let mut doc = if content_type.contains("xml")
         || document_url.ends_with(".xhtml")
         || source.trim_start().starts_with("<?xml")

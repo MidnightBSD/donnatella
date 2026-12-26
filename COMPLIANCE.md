@@ -1473,3 +1473,22 @@ their references with zero differing pixels in the reftest runner (5% fuzz).
 The baseline matched neither. Unicode line-breaking and phrase segmentation
 remain separate gaps.
 [HTML phrasing content rendering](https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3).
+
+## Historical HTML 4 `isindex`
+
+In explicit HTML4 parser mode, `isindex` is expanded to a form with a prompt,
+text input, and separators using the historical HTML5 tree-construction rule;
+a token inside an existing form is ignored. Browser HTML loads select this
+compatibility mode for an HTML 4.0 or 4.01 public doctype. The generated input
+uses the historical URL-encoded bare first query value (for example,
+`?cats+%26+dogs`) and the existing form interaction and navigation path. The
+regular HTML5 parser and ordinary inputs named `isindex` retain modern
+behavior. Encoding currently uses the engine's UTF-8 form encoding rather
+than historical document-dependent encodings.
+
+An isolated GTK test rendered the prompt and submitted `?cats+and+dogs`
+after typing and pressing Enter. XHTML 1.0 Transitional rendering and
+submission remain open.
+[HTML 4.01 section 17.8](https://www.w3.org/TR/html4/interact/forms.html#h-17.8),
+[2014 HTML5 parsing algorithm](https://www.w3.org/TR/2014/REC-html5-20141028/syntax.html),
+and [XHTML 1.0 Transitional schema](https://www.w3.org/TR/xhtml1-schema/).

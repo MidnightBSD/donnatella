@@ -697,3 +697,39 @@ fn head_noscript_ignores_nested_head_and_reprocesses_body_content() {
     assert!(doc.is_html_element(doc.children(noscript)[0], "style"));
     assert_eq!(doc.parent(doc.get_element_by_id("body").unwrap()), doc.body());
 }
+
+#[test]
+fn legacy_isindex_expands_and_modern_mode_remains_unchanged() {
+    let source = "<p>before<isindex action='/search' prompt='Find: ' id=q name=bad>after";
+    let doc = parse_with_mode(source, ParserMode::Html4);
+    let form = doc.get_elements_by_tag_name("form")[0];
+    let input = doc.get_elements_by_tag_name("input")[0];
+    assert_eq!(doc.get_attribute(form, "action"), Some("/search"));
+    assert_eq!(doc.get_attribute(input, "name"), Some("isindex"));
+    assert_eq!(doc.get_attribute(input, "id"), Some("q"));
+    assert_eq!(doc.get_attribute(input, "prompt"), None);
+    assert!(doc.is_legacy_isindex(input));
+    assert_eq!(doc.text_content(doc.get_elements_by_tag_name("label")[0]), "Find: ");
+    assert_eq!(doc.get_elements_by_tag_name("hr").len(), 2);
+    assert!(body_text(&doc).contains("after"));
+    let modern = parse(source);
+    assert!(modern.get_elements_by_tag_name("form").is_empty());
+    assert_eq!(modern.get_elements_by_tag_name("isindex").len(), 1);
+}
+
+#[test]
+fn legacy_isindex_ignores_nested_form_and_detects_doctype() {
+    let head = parse_with_mode("<html><head><title>Index</title><isindex></head><body>after</body></html>", ParserMode::Html4);
+    let label = head.get_elements_by_tag_name("label")[0];
+    assert_eq!(head.text_content(label), "This is a searchable index. Enter search keywords: ");
+    assert!(head.text_content(head.body().unwrap()).contains("after"));
+    let nested = parse_with_mode("<form><isindex><input name=x></form>", ParserMode::Html4);
+    assert_eq!(nested.get_elements_by_tag_name("input").len(), 1);
+    assert_eq!(nested.get_attribute(nested.get_elements_by_tag_name("input")[0], "name"), Some("x"));
+    let legacy = donnatella_html::parse_document("<!--lead--><!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN'><isindex>");
+    assert_eq!(legacy.get_elements_by_tag_name("input").len(), 1);
+    let modern = donnatella_html::parse_document("<!doctype html><isindex>");
+    assert_eq!(modern.get_elements_by_tag_name("isindex").len(), 1);
+    let no_doctype = donnatella_html::parse_document("<p>-//W3C//DTD HTML 4.01 Transitional//EN<isindex>");
+    assert_eq!(no_doctype.get_elements_by_tag_name("isindex").len(), 1);
+}

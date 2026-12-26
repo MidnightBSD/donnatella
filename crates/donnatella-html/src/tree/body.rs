@@ -100,6 +100,47 @@ impl TreeBuilder {
                 self.close_p();
                 self.insert_element(name, attrs);
             }
+            "isindex" if self.parser_mode == ParserMode::Html4 => {
+                let in_template = self
+                    .stack
+                    .iter()
+                    .any(|&id| self.doc.element_name(id) == Some("template"));
+                if self.form.is_some() && !in_template {
+                    return;
+                }
+                self.close_p();
+                let form_attrs: Vec<_> = attrs
+                    .iter()
+                    .filter(|(n, _)| n == "action")
+                    .cloned()
+                    .collect();
+                let form = self.insert_element("form", &form_attrs);
+                if !in_template {
+                    self.form = Some(form);
+                }
+                self.insert_void("hr", &[]);
+                self.insert_element("label", &[]);
+                let prompt = attrs
+                    .iter()
+                    .find(|(n, _)| n == "prompt")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("This is a searchable index. Enter search keywords: ");
+                self.insert_text(prompt);
+                let mut input_attrs: Vec<_> = attrs
+                    .iter()
+                    .filter(|(n, _)| !matches!(n.as_str(), "name" | "action" | "prompt"))
+                    .cloned()
+                    .collect();
+                input_attrs.push(("name".into(), "isindex".into()));
+                let input = self.insert_void("input", &input_attrs);
+                self.doc.mark_legacy_isindex(input);
+                self.pop_until("label");
+                self.insert_void("hr", &[]);
+                self.pop_until("form");
+                if !in_template {
+                    self.form = None;
+                }
+            }
             "form" => {
                 self.close_p();
                 let id = self.insert_element(name, attrs);

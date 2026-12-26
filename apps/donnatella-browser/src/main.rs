@@ -1472,11 +1472,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 Err(e) => {
                     eprintln!("[donnatella] xml parse error: {}", e);
                     is_xml = false;
-                    donnatella_html::parse(&html)
+                    donnatella_html::parse_document(&html)
                 }
             }
         } else {
-            donnatella_html::parse(&html)
+            donnatella_html::parse_document(&html)
         };
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);

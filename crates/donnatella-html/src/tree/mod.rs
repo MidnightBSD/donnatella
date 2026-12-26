@@ -123,6 +123,44 @@ pub fn parse(input: &str) -> Document {
     parse_with_mode(input, ParserMode::Html5)
 }
 
+/// Select HTML4 compatibility only for an explicit HTML 4 public doctype.
+pub fn parse_document(input: &str) -> Document {
+    parse_document_with_scripting(input, true)
+}
+
+/// Select compatibility from the doctype and set the context's scripting flag.
+pub fn parse_document_with_scripting(input: &str, scripting: bool) -> Document {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let mut tokenizer = Tokenizer::new(input);
+    let mode = loop {
+        match tokenizer.next_token() {
+            Token::Comment(_) => {}
+            Token::Character(s) if s.chars().all(is_ws_char) => {}
+            Token::Doctype {
+                name: Some(name),
+                public_id: Some(id),
+                ..
+            } => {
+                let id = id.to_ascii_lowercase();
+                break if name.eq_ignore_ascii_case("html")
+                    && (id.starts_with("-//w3c//dtd html 4.0//")
+                        || id.starts_with("-//w3c//dtd html 4.0 transitional//")
+                        || id.starts_with("-//w3c//dtd html 4.0 frameset//")
+                        || id.starts_with("-//w3c//dtd html 4.01//")
+                        || id.starts_with("-//w3c//dtd html 4.01 transitional//")
+                        || id.starts_with("-//w3c//dtd html 4.01 frameset//"))
+                {
+                    ParserMode::Html4
+                } else {
+                    ParserMode::Html5
+                };
+            }
+            _ => break ParserMode::Html5,
+        }
+    };
+    parse_with_scripting(input, mode, scripting)
+}
+
 /// Parse `input` as HTML5 or HTML4 (see [`ParserMode`]).
 pub fn parse_with_mode(input: &str, parser_mode: ParserMode) -> Document {
     parse_with_scripting(input, parser_mode, true)
