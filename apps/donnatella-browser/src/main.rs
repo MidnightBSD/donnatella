@@ -19,6 +19,7 @@ mod form_state;
 mod media;
 mod form_widgets;
 mod forms;
+mod frames;
 mod image_map;
 mod table_accessibility;
 mod webview;
@@ -996,20 +997,24 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
     let forms = page.borrow().forms.clone();
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
-        let mut doc = if ctype.contains("xml")
+        let mut is_xml = ctype.contains("xml")
             || url.ends_with(".xhtml")
-            || html.trim_start().starts_with("<?xml")
-        {
+            || html.trim_start().starts_with("<?xml");
+        let mut doc = if is_xml {
             match donnatella_xml::parse(&html) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("[donnatella] xml parse error: {}", e);
+                    is_xml = false;
                     donnatella_html::parse(&html)
                 }
             }
         } else {
             donnatella_html::parse(&html)
         };
+        if let Some(fallback) = frames::fallback(&doc, is_xml) {
+            doc = fallback;
+        }
         doc.url = Some(url.clone());
         eprintln!("[donnatella] render tab={} phase=parsed", tab_id);
 

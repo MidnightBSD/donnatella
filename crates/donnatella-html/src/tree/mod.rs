@@ -6,7 +6,6 @@
 //!   elements are closed naively (pop until match) instead of re-parenting;
 //! * `<template>` contents use an inert, detached DocumentFragment; template
 //!   insertion-mode stack handling is still simplified;
-//! * `<frameset>` documents are parsed with the normal "in body" rules;
 //! * script-data escaped states are not modelled (see tokenizer);
 //! * HTML4 mode shares the HTML5 soup algorithm but applies HTML4 quirks
 //!   rules to the doctype.
@@ -31,6 +30,8 @@ pub enum InsertionMode {
     BeforeHead,
     InHead,
     AfterHead,
+    InFrameset,
+    AfterFrameset,
     InBody,
     Text,
     InTable,
@@ -62,7 +63,7 @@ pub const BLOCK_CLOSES_P: &[&str] = &[
 pub const HEAD_ELEMENTS: &[&str] = &["base", "basefont", "bgsound", "link", "meta"];
 
 pub const VOID: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta",
+    "area", "base", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta",
     "param", "source", "track", "wbr",
 ];
 
@@ -688,6 +689,8 @@ impl TreeBuilder {
             InsertionMode::BeforeHead => self.before_head(tok),
             InsertionMode::InHead => self.in_head(tok),
             InsertionMode::AfterHead => self.after_head(tok),
+            InsertionMode::InFrameset => self.in_frameset(tok),
+            InsertionMode::AfterFrameset => self.after_frameset(tok),
             InsertionMode::InBody => self.in_body(tok),
             InsertionMode::Text => self.text(tok),
             InsertionMode::InTable => self.in_table(tok),
@@ -1013,12 +1016,46 @@ impl TreeBuilder {
                 self.mode = InsertionMode::InBody;
                 return;
             }
+            Token::StartTag { name, attributes, .. } if name == "frameset" => {
+                let attrs = attributes.clone();
+                self.insert_element("frameset", &attrs);
+                self.mode = InsertionMode::InFrameset;
+                return;
+            }
             Token::StartTag { name, .. } if name == "head" => return,
             _ => {}
         }
         self.insert_element("body", &[]);
         self.mode = InsertionMode::InBody;
         self.process(tok);
+    }
+
+    fn in_frameset(&mut self, tok: Token) {
+        match tok {
+            Token::Character(s) if s.chars().all(is_ws_char) => self.insert_text(&s),
+            Token::Comment(s) => self.insert_comment(&s),
+            Token::StartTag { name, attributes, .. } if name == "frameset" => { self.insert_element("frameset", &attributes); }
+            Token::StartTag { name, attributes, .. } if name == "frame" => { self.insert_void("frame", &attributes); }
+            Token::StartTag { name, attributes, .. } if name == "noframes" => self.generic_rawtext("noframes", &attributes, false),
+            Token::EndTag { name } if name == "frameset" => {
+                if self.current_node().and_then(|id| self.doc.element_name(id)) == Some("frameset") {
+                    self.stack.pop();
+                    if self.current_node().and_then(|id| self.doc.element_name(id)) != Some("frameset") {
+                        self.mode = InsertionMode::AfterFrameset;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn after_frameset(&mut self, tok: Token) {
+        match tok {
+            Token::Character(s) if s.chars().all(is_ws_char) => self.insert_text(&s),
+            Token::Comment(s) => self.insert_comment(&s),
+            Token::StartTag { name, attributes, .. } if name == "noframes" => self.generic_rawtext("noframes", &attributes, false),
+            _ => {}
+        }
     }
 
     pub fn text(&mut self, tok: Token) {

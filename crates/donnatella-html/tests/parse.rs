@@ -643,3 +643,20 @@ fn button_scope_boundary_is_button_not_target() {
     let rest = s[pos + "</body></html>".len()..].trim();
     assert!(rest.is_empty(), "content after </body></html>: {:?}", &rest[..rest.len().min(80)]);
 }
+
+#[test]
+fn frameset_children_and_fallback_are_parsed_in_frameset_mode() {
+    for mode in [ParserMode::Html4, ParserMode::Html5] {
+        let doc = parse_with_mode("<!doctype html><html><head><title>x</title></head><frameset cols='50%,*'><frame src='a'><frameset rows='*,*'><frame src='b'><frame src='c'></frameset><noframes><body>fallback</body></noframes></frameset></html>", mode);
+        let sets = doc.get_elements_by_tag_name("frameset");
+        let frames = doc.get_elements_by_tag_name("frame");
+        assert_eq!(sets.len(), 2);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(doc.element_name(doc.parent(sets[0]).unwrap()), Some("html"));
+        assert_eq!(doc.parent(frames[0]), Some(sets[0]));
+        assert_eq!(doc.parent(sets[1]), Some(sets[0]));
+        assert_eq!(doc.parent(frames[1]), Some(sets[1]));
+        assert_eq!(doc.parent(frames[2]), Some(sets[1]));
+        assert_eq!(doc.text_content(doc.get_elements_by_tag_name("noframes")[0]), "<body>fallback</body>");
+    }
+}
