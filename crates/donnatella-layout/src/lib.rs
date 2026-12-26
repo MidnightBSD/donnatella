@@ -103,6 +103,8 @@ p { margin: 1em 0 }
 hr { display: block; margin: 0.5em auto; border: 1px inset gray; overflow: hidden }
 ul, ol { margin: 1em 0; padding-left: 40px }
 blockquote { margin: 1em 40px }
+q::before { content: open-quote }
+q::after { content: close-quote }
 pre, listing, xmp { font-family: monospace; white-space: pre; margin: 1em 0 }
 menu, dir { margin: 1em 0; padding-left: 40px }
 center { text-align: center }

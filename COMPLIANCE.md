@@ -289,8 +289,8 @@ Newly supported in the cascade → box tree → layout → paint pipeline
   top-left placement approximation. List shorthands expand before the cascade.
   Marker boxes support string values, URL images, linear and centered radial
   gradients, and basic `::marker` content, color, and font styling.
-  Generated quote keywords honor explicit inherited or overridden quote pairs,
-  with fixed English-style defaults for `quotes: auto`. Ordered lists use signed document-order counters,
+  Generated quote keywords honor inherited or overridden quote pairs and
+  select automatic marks from the surrounding language. Ordered lists use signed document-order counters,
   including `ol[start]`, `ol[reversed]`, and `li[value]`. CSS reset, increment,
   set, and generated `counter()`/`counters()` share that evaluator. Invalid
   counter declarations are filtered before cascade selection. Integer counter
@@ -1150,3 +1150,21 @@ All eight assertions from the pinned WPT
 a minimal assertion shim. Rust regression tests cover the reflected
 properties and XHTML namespace handling. The shared `HTMLElement` prototype
 hierarchy and storage of unpaired UTF-16 surrogates remain open.
+
+### Inline quotation rendering
+
+The UA stylesheet generates opening and closing marks for `q` in HTML4,
+HTML5, and XHTML. Nested quotations use the shared generated-content depth.
+Automatic quotation marks use the language of the originating element's
+parent through `lang` or `xml:lang`. The supported locale pairs include the
+French, German, Japanese, and Chinese variants exercised by the pinned WPT
+fixtures. Other languages fall back to English-style marks. Author
+`content`, explicit quote pairs, `quotes: none`, and `quotes: match-parent`
+can override the defaults.
+
+The 38 selected `css/css-content/quotes-*.html` reftests at WPT revision
+`078ddfbdf5` improved from 3 to 16 pixel matches at 800 CSS px. Remaining
+differences include inline spacing and baselines when font fallback crosses
+generated-text boundaries. The dynamic language test matches with explicit
+`getElementById` access because the engine lacks named window properties.
+The CSS Lists marker quote reftest still matches.

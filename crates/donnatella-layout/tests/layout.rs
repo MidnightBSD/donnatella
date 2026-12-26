@@ -190,6 +190,39 @@ fn html4_inline_text_elements_have_ua_presentation() {
 }
 
 #[test]
+fn inline_quotations_follow_nesting_language_and_author_styles() {
+    let html = r#"<html lang="en"><body><q lang="ja">one <q>two</q></q>
+        <div lang="FR-latn-CH"><q>three <q>four</q></q></div></body></html>"#;
+    let docs = [
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html5),
+        donnatella_xml::parse(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en"><body>
+                <q xml:lang="ja">one <q>two</q></q>
+                <div lang="de" xml:lang="FR-latn-CH"><q>three <q>four</q></q></div>
+            </body></html>"#,
+        ).unwrap(),
+    ];
+    for doc in docs {
+        let text = |css| collect_text(&build_and_layout(&doc, css, 800.0, &MockMetrics).root);
+        let default = text("");
+        assert!(default.contains("“one 『two』”"), "{default}");
+        assert!(default.contains("«three ‹four›»"), "{default}");
+
+        let inherited = text("q q { quotes: match-parent }");
+        assert!(inherited.contains("“one ‘two’”"), "{inherited}");
+
+        let override_text = text(r#"q { quotes: "[" "]" } div q { quotes: none }"#);
+        assert!(override_text.contains("[one [two]]"), "{override_text}");
+        assert!(override_text.contains("three four"), "{override_text}");
+        assert!(!override_text.contains('«'), "{override_text}");
+
+        let suppressed = text("q::before, q::after { content: none }");
+        assert!(!suppressed.contains(['“', '«']), "{suppressed}");
+    }
+}
+
+#[test]
 fn html4_block_text_elements_have_ua_presentation_in_all_parser_modes() {
     let html = "<html><body><center>centered</center><listing>first\n second</listing><xmp>literal text</xmp><menu><li>item</li></menu><dir><li>item</li></dir><address>contact</address></body></html>";
     let docs = [

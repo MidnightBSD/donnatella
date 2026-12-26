@@ -190,7 +190,69 @@ impl Quote {
     }
 }
 
-fn quote_pairs(value: Option<&str>) -> Vec<String> {
+fn language(doc: &Document, mut node: Option<NodeId>) -> &str {
+    while let Some(id) = node {
+        if let Some(attrs) = doc.attributes(id) {
+            let xml = attrs.iter().find(|attr| {
+                (attr.name == "lang" && attr.namespace == Some(Namespace::Xml))
+                    || attr.name == "xml:lang"
+            });
+            let html = attrs.iter().find(|attr| attr.name == "lang" && attr.namespace.is_none());
+            if let Some(attr) = xml.or(html) {
+                return &attr.value;
+            }
+        }
+        node = doc.parent(id);
+    }
+    ""
+}
+
+fn automatic_quotes(language: &str) -> [&'static str; 4] {
+    let language = language.to_ascii_lowercase();
+    let mut subtags = language.split('-');
+    let primary = subtags.next().unwrap_or_default();
+    // Region subtags can follow a script subtag, and extensions start with a singleton.
+    let mut subtags = subtags.take_while(|subtag| subtag.len() > 1);
+    match primary {
+        "am" | "fa" => ["«", "»", "‹", "›"],
+        "ar" => ["”", "“", "’", "‘"],
+        "de" if subtags.any(|part| part == "ch" || part == "li") => ["«", "»", "‹", "›"],
+        "de" => ["„", "“", "‚", "‘"],
+        "el" => ["«", "»", "“", "”"],
+        "fi" | "he" | "sv" => ["”", "”", "’", "’"],
+        "fr" if subtags.any(|part| part == "ch") => ["«", "»", "‹", "›"],
+        "fr" => ["«", "»", "«", "»"],
+        "hu" => ["„", "”", "»", "«"],
+        "ja" => ["「", "」", "『", "』"],
+        "nl" => ["‘", "’", "‘", "’"],
+        "zh" => {
+            let traditional = subtags
+                .find_map(|part| match part {
+                    "hant" | "tw" | "hk" | "mo" => Some(true),
+                    "hans" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if traditional { ["「", "」", "『", "』"] } else { ["“", "”", "‘", "’"] }
+        }
+        _ => ["“", "”", "‘", "’"],
+    }
+}
+
+fn quote_pairs(input: &CounterInput<'_>, mut node: NodeId, pseudo: &ComputedStyle) -> Vec<String> {
+    let element_quotes = |node| input.styles.get(&node).and_then(|style| style.get("quotes"));
+    let mut value = element_quotes(node);
+    if let Some(specified) = pseudo.get("quotes") {
+        if !specified.eq_ignore_ascii_case("match-parent") {
+            value = Some(specified);
+        }
+    }
+    while value.is_some_and(|value| value.eq_ignore_ascii_case("match-parent")) {
+        let Some(parent) = input.doc.parent(node) else { break };
+        node = parent;
+        value = element_quotes(node);
+    }
+
     if value.is_some_and(|value| value.eq_ignore_ascii_case("none")) {
         return Vec::new();
     }
@@ -207,7 +269,7 @@ fn quote_pairs(value: Option<&str>) -> Vec<String> {
             return pairs;
         }
     }
-    ["“", "”", "‘", "’"].map(str::to_owned).into()
+    automatic_quotes(language(input.doc, input.doc.parent(node))).map(str::to_owned).into()
 }
 
 enum ContentPart {
@@ -501,8 +563,7 @@ impl CounterTree {
         // reads their values after this event's reset, increment, and set.
         if let Some(parts) = generated_content_parts(content) {
             let quotes = if parts.iter().any(|part| matches!(part, ContentPart::Quote(_))) {
-                let inherited = input.styles.get(&key.0).and_then(|style| style.get("quotes"));
-                quote_pairs(style.get("quotes").or(inherited))
+                quote_pairs(input, key.0, style)
             } else {
                 Vec::new()
             };
