@@ -14,13 +14,15 @@ pub(crate) fn menu(
         .build();
     let popover = gtk4::Popover::new();
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    // The scroll window may measure at the row buttons' minimum size
+    // when horizontal scrolling is disabled. Reserve space for the title.
+    body.set_size_request(280, -1);
     let add = gtk4::Button::with_label("Add current page");
     let list = gtk4::ListBox::new();
     list.set_selection_mode(gtk4::SelectionMode::None);
     list.set_placeholder(Some(&gtk4::Label::new(Some("No bookmarks"))));
     let scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
-        .min_content_width(280)
         .max_content_height(320)
         .propagate_natural_height(true)
         .child(&list)
