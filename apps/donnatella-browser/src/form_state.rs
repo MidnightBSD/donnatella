@@ -131,6 +131,7 @@ fn initial_value(doc: &Document, node: NodeId) -> String {
 #[derive(Clone, Default)]
 pub(crate) struct FormState {
     pub focus: Option<NodePath>,
+    map_image: Option<NodePath>,
     values: HashMap<NodePath, String>,
     checked: HashMap<NodePath, bool>,
     disclosure_open: HashMap<NodePath, bool>,
@@ -154,12 +155,17 @@ impl FormState {
     }
 
     pub fn close_dialog(&mut self, doc: &mut Document, dialog: NodeId, result: Option<String>) -> bool {
+        let map_image = self.focus.as_deref().and_then(|path| path_to_node(doc, path))
+            .and_then(|area| self.map_area_image(doc, area));
         if !doc.close_dialog(dialog, result) {
             return false;
         }
         self.closed_dialogs.insert(node_path(doc, dialog), doc.dialog_return_value(dialog).to_owned());
         if self.focus.as_deref().and_then(|path| path_to_node(doc, path))
-            .is_some_and(|node| doc.is_in_subtree(node, dialog))
+            .is_some_and(|node| {
+                doc.is_in_subtree(node, dialog)
+                    || map_image.is_some_and(|image| doc.is_in_subtree(image, dialog))
+            })
         {
             self.focus = None;
         }
@@ -170,7 +176,13 @@ impl FormState {
     /// autofocus control or its first visible enabled control.
     pub fn focus_target(&self, doc: &Document) -> Option<NodeId> {
         let current = self.focus.as_deref().and_then(|path| path_to_node(doc, path))
-            .filter(|&node| disclosure_visible(doc, node) && !is_disabled(doc, node));
+            .filter(|&node| {
+                if doc.is_html_element(node, "area") {
+                    self.map_area_image(doc, node).is_some()
+                } else {
+                    disclosure_visible(doc, node) && !is_disabled(doc, node)
+                }
+            });
         if current.is_some() {
             return current;
         }
@@ -187,6 +199,17 @@ impl FormState {
         }
     }
 
+    pub fn map_area_image(&self, doc: &Document, area: NodeId) -> Option<NodeId> {
+        let image = path_to_node(doc, self.map_image.as_deref()?)?;
+        crate::image_map::area_href(doc, image, area)?;
+        crate::image_map::allows_focus(doc, image).then_some(image)
+    }
+
+    pub fn focus_map_area(&mut self, doc: &Document, area: NodeId, image: NodeId) {
+        self.focus = Some(node_path(doc, area));
+        self.map_image = Some(node_path(doc, image));
+    }
+
     pub fn focus_control(&mut self, doc: &Document, node: NodeId) {
         if is_disabled(doc, node) {
             return;
@@ -196,6 +219,7 @@ impl FormState {
             self.values.entry(path.clone()).or_insert_with(|| initial_value(doc, node));
         }
         self.focus = Some(path);
+        self.map_image = None;
     }
 
     pub fn edit(&mut self, doc: &Document, path: &[usize], edit: impl FnOnce(&mut String)) -> bool {
@@ -343,6 +367,29 @@ fn set_boolean(doc: &mut Document, node: NodeId, name: &str, value: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_area_focus_follows_the_image_inside_a_modal() {
+        let mut doc = donnatella_html::parse("\
+            <map name='nav'><area id='area' shape='default' href='next'></map>\
+            <img id='outside' usemap='#nav'>\
+            <dialog id='modal'><img id='inside' usemap='#nav'></dialog>");
+        let modal = doc.get_element_by_id("modal").unwrap();
+        let area = doc.get_element_by_id("area").unwrap();
+        let inside = doc.get_element_by_id("inside").unwrap();
+        let outside = doc.get_element_by_id("outside").unwrap();
+        let mut state = FormState::default();
+        doc.show_dialog(modal, true).unwrap();
+        state.focus_map_area(&doc, area, outside);
+        assert_eq!(state.focus_target(&doc), None);
+        state.focus_map_area(&doc, area, inside);
+        assert_eq!(state.focus_target(&doc), Some(area));
+        doc.set_attribute(inside, "inert", "");
+        assert_eq!(state.focus_target(&doc), None);
+        doc.remove_attribute(inside, "inert");
+        assert!(state.close_dialog(&mut doc, modal, None));
+        assert_eq!(state.focus, None);
+    }
 
     #[test]
     fn labels_textarea_readonly_and_radio_reset() {

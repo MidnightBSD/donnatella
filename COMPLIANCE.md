@@ -932,14 +932,27 @@ table-heavy template contents remains simplified.
   than a networked browser — fidelity gap, not a crash. Workspace tests:
   334 green.
 
-## Client-side image maps
+## Image maps
 
 The browser resolves an HTML or XHTML image's fragment-only `usemap` against
 `map name` and navigates or previews the first matching `area` on click or
 hover. Rectangle, circle, polygon and default areas use intrinsic image
 coordinates scaled to the painted image. Areas without `href` block links.
-This covers pointer navigation; keyboard navigation of map areas and
-server-side `ismap` are not implemented.
+Tab and Shift+Tab visit linked areas at their rendered image's position in
+sequential focus order, with positive `tabindex` values taking priority.
+Each image using a shared map gets its own focus stops. Enter follows the
+focused area's link. The focus indicator outlines the area's rectangular
+bounds, including for circles and polygons.
+
+Clicking an `img ismap` inside an HTML link appends `?x,y` to the resolved
+link URL using displayed CSS pixels relative to the image's top-left corner.
+Client-side map areas take precedence when they cover the click. The browser
+follows existing link navigation behavior for the resulting URL.
+
+Tests cover area association, focus bounds on scaled images, modal scope, and
+server-side coordinates and URL suffixes. An isolated GTK/Xvfb run verified
+forward and reverse focus order, Enter navigation to both areas, and a loopback
+request ending in `?item=5?23,17` from a click at `(23, 17)` on the server map.
 
 ## Framesets and fallback
 
