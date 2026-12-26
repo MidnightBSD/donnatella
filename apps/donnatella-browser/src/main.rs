@@ -1973,7 +1973,16 @@ fn render_frameset(
             if resource.scheme() == "file" && child_base.scheme() != "file" { return None; }
             fetch_url(u).map(|r| r.body)
         };
-        if let Some(child) = embedded::render_embedded_document(&source, &child_url, &ctype, sw.ceil() as u32, sh.ceil() as u32, &load) {
+        if let Some(child) = embedded::render_embedded_document_with_frame_margins(
+            &source,
+            &child_url,
+            &ctype,
+            sw.ceil() as u32,
+            sh.ceil() as u32,
+            doc.get_attribute(slot.node, "marginwidth").as_deref(),
+            doc.get_attribute(slot.node, "marginheight").as_deref(),
+            &load,
+        ) {
             let mut frame = child.into_frame(slot.clone());
             frame.scrolling = scrolling_enabled(&doc, slot.node);
             frame.restore_forms(&forms, &metrics);

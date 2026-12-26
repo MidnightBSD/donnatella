@@ -9,6 +9,7 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
         return Vec::new();
     }
     let (property, keyword) = match doc.element_name(node) {
+        Some("body") => return page_margins(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
         Some("br") => {
             let value = doc.get_attribute(node, "clear").unwrap_or_default().to_ascii_lowercase();
@@ -28,6 +29,28 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+fn page_margins(doc: &Document, node: NodeId) -> Vec<Declaration> {
+    let mut hints = Vec::with_capacity(4);
+    for (property, primary, fallback, container) in [
+        ("margin-top", "marginheight", "topmargin", doc.container_frame_margin_height.as_deref()),
+        ("margin-right", "marginwidth", "leftmargin", doc.container_frame_margin_width.as_deref()),
+        ("margin-bottom", "marginheight", "topmargin", doc.container_frame_margin_height.as_deref()),
+        ("margin-left", "marginwidth", "leftmargin", doc.container_frame_margin_width.as_deref()),
+    ] {
+        let body_value = doc.get_attribute(node, primary).or_else(|| doc.get_attribute(node, fallback));
+        let value = match body_value {
+            Some(value) => nonnegative_integer(&value),
+            None => container.and_then(nonnegative_integer),
+        }.unwrap_or(8.0);
+        hints.push(Declaration {
+            name: property.into(),
+            value: vec![Token::Dimension(value, "px".into())],
+            important: false,
+        });
+    }
+    hints
 }
 
 fn horizontal_rule(doc: &Document, node: NodeId) -> Vec<Declaration> {

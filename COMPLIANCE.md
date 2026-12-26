@@ -567,6 +567,13 @@ pinned list WPT files passed in the dump CLI with a local assertion shim.
   other frame preserving its displayed page in both cases. HTML width and
   height attributes size the parent box, and the iframe document lays out at
   the final CSS-used size, subject to the embedded viewport size limit.
+  Body page margins use the HTML rendering precedence: body `marginwidth`/
+  `marginheight`, then `leftmargin`/`topmargin`, then the containing frame's
+  corresponding attribute, then 8px. Invalid first-present values choose the
+  8px default. Author CSS margins override these zero-specificity hints.
+  Container values stay in child-document rendering state and do not add
+  synthetic attributes. Layout and embedded-document tests cover the pinned
+  iframe body-margin support cases.
   Wheel input scrolls the child under the pointer and passes to the outer
   page when the child has reached its limit. Painting and hit testing use
   the same offset inside the child's bounds. Wheel repaints reuse the child

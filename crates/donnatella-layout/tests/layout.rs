@@ -296,6 +296,51 @@ fn author_font_size_overrides_html4_font_size_hints() {
 }
 
 #[test]
+fn body_page_margins_follow_attribute_precedence_and_author_css() {
+    let document = donnatella_html::parse(
+        "<body marginwidth='20' marginheight='20' topmargin='10' leftmargin='10' rightmargin='10' bottommargin='10'>text</body>",
+    );
+    let tree = build_and_layout(&document, "", 400.0, &MockMetrics);
+    assert_eq!(body(&tree).props.margin, [donnatella_css::Length::Px(20.0); 4]);
+
+    let mut left_top = donnatella_html::parse("<body topmargin='20' leftmargin='20'>text</body>");
+    left_top.container_frame_margin_width = Some("10".into());
+    left_top.container_frame_margin_height = Some("10".into());
+    let tree = build_and_layout(&left_top, "", 400.0, &MockMetrics);
+    assert_eq!(body(&tree).props.margin, [donnatella_css::Length::Px(20.0); 4]);
+
+    let mut frame_fallback = donnatella_html::parse("<body>text</body>");
+    frame_fallback.container_frame_margin_width = Some("11".into());
+    frame_fallback.container_frame_margin_height = Some("13".into());
+    let tree = build_and_layout(&frame_fallback, "", 400.0, &MockMetrics);
+    assert_eq!(body(&tree).props.margin, [
+        donnatella_css::Length::Px(13.0),
+        donnatella_css::Length::Px(11.0),
+        donnatella_css::Length::Px(13.0),
+        donnatella_css::Length::Px(11.0),
+    ]);
+
+    let mut invalid_wins = donnatella_html::parse("<body marginwidth='invalid' leftmargin='22'>text</body>");
+    invalid_wins.container_frame_margin_width = Some("10".into());
+    let tree = build_and_layout(&invalid_wins, "", 400.0, &MockMetrics);
+    assert_eq!(body(&tree).props.margin, [
+        donnatella_css::Length::Px(8.0),
+        donnatella_css::Length::Px(8.0),
+        donnatella_css::Length::Px(8.0),
+        donnatella_css::Length::Px(8.0),
+    ]);
+
+    let css = "body { margin-left: 3px; margin-top: 4px }";
+    let tree = build_and_layout(&document, css, 400.0, &MockMetrics);
+    assert_eq!(body(&tree).props.margin, [
+        donnatella_css::Length::Px(4.0),
+        donnatella_css::Length::Px(20.0),
+        donnatella_css::Length::Px(20.0),
+        donnatella_css::Length::Px(3.0),
+    ]);
+}
+
+#[test]
 fn html4_inline_text_elements_have_ua_presentation() {
     let html = "<html><body><p><b>bold</b><strong>strong</strong><i>italic</i><em>emphasis</em><cite>cite</cite><dfn>definition</dfn><var>variable</var><code>code</code><kbd>key</kbd><samp>sample</samp><tt>typewriter</tt><small>tiny</small><big>large</big><del>removed</del><s>strike</s><strike>struck</strike><ins>added</ins><u>underlined</u></p></body></html>";
     let docs = [

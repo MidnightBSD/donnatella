@@ -61,7 +61,23 @@ pub(crate) fn render_embedded_document(
     height: u32,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
-    render_embedded_document_with_base(source, base_url, base_url, base_url, content_type, [width, height], true, load)
+    render_embedded_document_with_frame_margins(source, base_url, content_type, width, height, None, None, load)
+}
+
+pub(crate) fn render_embedded_document_with_frame_margins(
+    source: &str,
+    base_url: &str,
+    content_type: &str,
+    width: u32,
+    height: u32,
+    margin_width: Option<&str>,
+    margin_height: Option<&str>,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<EmbeddedDocument> {
+    render_embedded_document_with_base(
+        source, base_url, base_url, base_url, content_type, [width, height], true,
+        (margin_width, margin_height), load,
+    )
 }
 
 fn render_embedded_document_with_base(
@@ -72,6 +88,7 @@ fn render_embedded_document_with_base(
     content_type: &str,
     [width, height]: [u32; 2],
     scripting: bool,
+    (margin_width, margin_height): (Option<&str>, Option<&str>),
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     let width = width.clamp(1, 4096);
@@ -86,6 +103,8 @@ fn render_embedded_document_with_base(
         parse_html()
     };
     doc.scripting_enabled = scripting;
+    doc.container_frame_margin_width = margin_width.map(str::to_owned);
+    doc.container_frame_margin_height = margin_height.map(str::to_owned);
     let document_url = document_url.to_owned();
     doc.set_url(Some(document_url.clone()));
     if inherited_base != document_url {
@@ -288,6 +307,11 @@ pub(crate) fn load_iframe_documents(
         .into_iter()
         .filter(|&node| parent.is_html_element(node, "iframe"))
         .filter_map(|node| {
+            let container_margins = (
+                parent.get_attribute(node, "marginwidth"),
+                parent.get_attribute(node, "marginheight"),
+            );
+            let container_margins = (container_margins.0.as_deref(), container_margins.1.as_deref());
             let viewport = used_viewport(node).unwrap_or_else(|| [
                 dimension(parent.get_attribute(node, "width"), 300),
                 dimension(parent.get_attribute(node, "height"), 150),
@@ -297,9 +321,9 @@ pub(crate) fn load_iframe_documents(
                     value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("allow-scripts"))
                 });
             let child = if let Some(response) = posted_responses.get(&node) {
-                render_child_response(response, parent_url, viewport, scripting, load)?
+                render_child_response(response, parent_url, viewport, scripting, container_margins, load)?
             } else if let Some(url) = navigated_urls.get(&node) {
-                fetch_child_document(url, parent_url, viewport, scripting, fetch, load)?
+                fetch_child_document(url, parent_url, viewport, scripting, container_margins, fetch, load)?
             } else if let Some(srcdoc) = parent.get_attribute(node, "srcdoc") {
                 let srcdoc_load = |url: &str| allowed_from(parent_url, url).then(|| load(url)).flatten();
                 render_embedded_document_with_base(
@@ -310,6 +334,7 @@ pub(crate) fn load_iframe_documents(
                     "text/html",
                     viewport,
                     scripting,
+                    container_margins,
                     &srcdoc_load,
                 )?
             } else if let Some(src) = parent.get_attribute(node, "src").filter(|src| !src.is_empty()) {
@@ -317,7 +342,7 @@ pub(crate) fn load_iframe_documents(
                     .and_then(|base| base.join(src))
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| src.to_owned());
-                fetch_child_document(&url, parent_url, viewport, scripting, fetch, load)?
+                fetch_child_document(&url, parent_url, viewport, scripting, container_margins, fetch, load)?
             } else {
                 render_embedded_document_with_base(
                     "<!doctype html><html><body></body></html>",
@@ -327,6 +352,7 @@ pub(crate) fn load_iframe_documents(
                     "text/html",
                     viewport,
                     scripting,
+                    container_margins,
                     load,
                 )?
             };
@@ -429,13 +455,14 @@ fn fetch_child_document(
     parent_url: &str,
     viewport: [u32; 2],
     scripting: bool,
+    container_margins: (Option<&str>, Option<&str>),
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     if !allowed_from(parent_url, url) {
         return None;
     }
-    render_child_response(&fetch(url)?, parent_url, viewport, scripting, load)
+    render_child_response(&fetch(url)?, parent_url, viewport, scripting, container_margins, load)
 }
 
 fn render_child_response(
@@ -443,6 +470,7 @@ fn render_child_response(
     parent_url: &str,
     viewport: [u32; 2],
     scripting: bool,
+    container_margins: (Option<&str>, Option<&str>),
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     if !allowed_from(parent_url, &response.url) {
@@ -457,6 +485,7 @@ fn render_child_response(
         &response.content_type,
         viewport,
         scripting,
+        container_margins,
         load,
     )
 }
@@ -504,6 +533,40 @@ fn allowed_from(base_url: &str, target_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iframe_body_margin_attributes_match_page_rendering_precedence() {
+        let mut parent = donnatella_html::parse(
+            "<iframe src='top-left.html' marginwidth='10' marginheight='10'></iframe><iframe src='body-margins.html' marginwidth='10' marginheight='10'></iframe>",
+        );
+        parent.set_url(Some("https://example.test/index.html".into()));
+        let children = load_iframe_documents(
+            &parent,
+            &|_| Some([320, 180]),
+            &|url| {
+                let body = if url.ends_with("top-left.html") {
+                    "<!doctype html><body topmargin=20 leftmargin=20>support</body>"
+                } else {
+                    "<!doctype html><body marginwidth=20 marginheight=20>support</body>"
+                };
+                Some(EmbeddedResponse {
+                    url: url.to_owned(),
+                    content_type: "text/html".into(),
+                    body: body.as_bytes().to_vec(),
+                })
+            },
+            &|_| None,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(children.len(), 2);
+        for child in children.values() {
+            assert_eq!(child.tree.root.children[0].props.margin, [donnatella_css::Length::Px(20.0); 4]);
+            let body = child.document.body().unwrap();
+            assert_ne!(child.document.get_attribute(body, "marginwidth").as_deref(), Some("10"));
+            assert_ne!(child.document.get_attribute(body, "marginheight").as_deref(), Some("10"));
+        }
+    }
 
     #[test]
     fn iframe_sandbox_parses_and_paints_noscript_fallback() {

@@ -21,6 +21,10 @@ pub struct Document {
     /// Enable deprecated HTML4 `font size` presentation hints.
     /// HTML5 documents leave these hints inert.
     pub legacy_font_sizing: bool,
+    /// Margin attributes on a frame or iframe containing this document.
+    /// Used only as fallback page-margin presentational hints.
+    pub container_frame_margin_width: Option<String>,
+    pub container_frame_margin_height: Option<String>,
     /// URL the document was loaded from, if any (used for relative links,
     /// CSS `url()` resolution and the JS `document.URL` property).
     pub url: Option<String>,
@@ -57,6 +61,8 @@ impl Document {
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
             legacy_font_sizing: false,
+            container_frame_margin_width: None,
+            container_frame_margin_height: None,
             url: None,
             fragment_target: None,
             inherited_base_url: None,
