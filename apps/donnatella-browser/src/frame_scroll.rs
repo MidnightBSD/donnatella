@@ -19,6 +19,7 @@ pub(crate) enum Motion {
     Page(f64),
     Start,
     End,
+    Reveal(Rect),
 }
 
 impl Motion {
@@ -38,12 +39,19 @@ impl Motion {
     }
 
     /// Unclamped destination in the viewport's coordinate space.
-    pub(crate) fn target(self, [x, y]: [f64; 2], viewport_height: f64) -> [f64; 2] {
+    pub(crate) fn target(self, [x, y]: [f64; 2], [viewport_width, viewport_height]: [f64; 2]) -> [f64; 2] {
         match self {
             Self::By([dx, dy]) => [x + dx, y + dy],
             Self::Page(direction) => [x, y + direction * (viewport_height * 0.9).max(40.0)],
             Self::Start => [x, 0.0],
             Self::End => [x, f64::MAX],
+            Self::Reveal((left, top, width, height)) => {
+                let reveal = |offset: f64, viewport: f64, start: f64, length: f64| {
+                    let end = start + length - viewport;
+                    offset.clamp(start.min(end), start.max(end))
+                };
+                [reveal(x, viewport_width, left, width), reveal(y, viewport_height, top, height)]
+            }
         }
     }
 }
@@ -162,7 +170,7 @@ fn destination(frame: &FrameContent, motion: Motion) -> Option<[f64; 2]> {
         Motion::By(_) => return None,
         motion => motion,
     };
-    let target = frame.paint.constrain(motion.target(frame.offset, f64::from(frame.image.height)));
+    let target = frame.paint.constrain(motion.target(frame.offset, [f64::from(frame.image.width), f64::from(frame.image.height)]));
     (target != frame.offset).then_some(target)
 }
 

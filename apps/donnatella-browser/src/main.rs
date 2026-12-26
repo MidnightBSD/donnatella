@@ -322,7 +322,8 @@ fn build_ui(app: &Application) {
             if let Some(tab) = current_tab(&tabs, &notebook) {
                 close_datalist(&tab.page);
                 tab.page.borrow_mut().forms.focus = None;
-                tab.page.borrow_mut().frame_focus = None;
+                let focus = tab.page.borrow_mut().frame_focus.take();
+                clear_frame_link_focus(&tab.page, focus);
                 tab.webview.queue_draw();
             }
         });
@@ -384,6 +385,17 @@ fn build_ui(app: &Application) {
                 (path, doc.active_modal_dialog().is_some())
             }).unwrap_or_default();
             if let Some(focus) = focused_frame(&tab.page) {
+                if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter) {
+                    let action = {
+                        let page = tab.page.borrow();
+                        let action = page.child_frames(focus).lock().unwrap().focused_link_action(focus.node());
+                        action
+                    };
+                    if let Some(action) = action {
+                        follow_child_link(&tab.page, focus, action, &url_entry, &status);
+                    }
+                    return glib::Propagation::Stop;
+                }
                 let Some(motion) = frame_scroll::Motion::from_key(key) else {
                     return glib::Propagation::Proceed;
                 };
@@ -2190,6 +2202,12 @@ fn show_datalist_popup(page: &Rc<RefCell<PageState>>, view: &WebView, path: &[us
 
 fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     let page = &tab.page;
+    if let Some(focus) = focused_frame(page) {
+        if advance_frame_link_focus(tab, focus, backward) {
+            return true;
+        }
+    }
+    let previous_frame = page.borrow().frame_focus;
     // Do not hold the document lock while collecting frame bounds. The
     // render worker publishes frame state before taking the document lock.
     let frames: HashMap<_, _> = {
@@ -2208,7 +2226,7 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
         }
         targets
     };
-    let (target, modal, rect, repaint) = with_document(page, |doc| {
+    let (target, frame, modal, rect, repaint) = with_document(page, |doc| {
         let modal = doc.active_modal_dialog().is_some();
         let (target, frame, rect, previous_control) = {
             let state = page.borrow();
@@ -2246,7 +2264,8 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
                 controls.reverse();
             }
             let previous_control = state.forms.focus_target(doc).map(|node| (node, state.forms.map_area_image(doc, node)));
-            let current = state.frame_focus.map(|focus| (focus.node(), None)).or(previous_control);
+            let current = state.frame_focus.and_then(|focus| frame_at(focus.node()).map(|_| (focus.node(), None)))
+                .or(previous_control);
             let next = current.and_then(|target| controls.iter().position(|entry| entry.2 == target))
                 .map_or(0, |index| index + 1);
             let next = if modal && next == controls.len() { 0 } else { next };
@@ -2265,9 +2284,13 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
         }
         let repaint = previous_control || frame.is_none() && target.is_some();
         let target = target.map(|(node, image)| image.unwrap_or(node));
-        (target, modal, rect, repaint)
+        (target, frame, modal, rect, repaint)
     }).unwrap_or_default();
 
+    clear_frame_link_focus(page, previous_frame);
+    if let Some(focus) = frame {
+        advance_frame_link_focus(tab, focus, backward);
+    }
     if repaint {
         rerender_page(page);
     }
@@ -2641,15 +2664,36 @@ fn focused_frame(page: &Rc<RefCell<PageState>>) -> Option<frames::Focus> {
     }).flatten()
 }
 
-fn focused_frame_bounds(page: &Rc<RefCell<PageState>>) -> Option<[f64; 4]> {
+fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[f64; 4]>)> {
     let focus = focused_frame(page)?;
     let page = page.borrow();
     let state = page.child_frames(focus).lock().unwrap();
     if state.presented != state.generation {
         return None;
     }
-    state.content.iter().find(|frame| frame.slot.node == focus.node())
-        .map(|frame| frame.slot.bounds)
+    state.focus_rects(focus.node())
+}
+
+fn advance_frame_link_focus(tab: &Tab, focus: frames::Focus, backward: bool) -> bool {
+    let surfaces = {
+        let page = tab.page.borrow();
+        let mut state = page.child_frames(focus).lock().unwrap();
+        if state.presented != state.generation {
+            return true;
+        }
+        let Some(rect) = state.advance_link_focus(focus.node(), backward) else { return false };
+        frame_scroll::repaint(&mut state, focus.node(), frame_scroll::Motion::Reveal(rect))
+    };
+    if !show_frame_repaint(&tab.webview, surfaces) {
+        tab.webview.queue_draw();
+    }
+    true
+}
+
+fn clear_frame_link_focus(page: &Rc<RefCell<PageState>>, focus: Option<frames::Focus>) {
+    if let Some(focus) = focus {
+        page.borrow().child_frames(focus).lock().unwrap().clear_link_focus();
+    }
 }
 
 fn scroll_focused_frame(tab: &Tab, focus: frames::Focus, motion: frame_scroll::Motion) -> bool {
@@ -2683,7 +2727,7 @@ fn scroll_outer(widget: &WebView, motion: frame_scroll::Motion) -> glib::Propaga
     let horizontal = scrolled.hadjustment();
     let vertical = scrolled.vadjustment();
     let current = [horizontal.value(), vertical.value()];
-    let target = motion.target(current, vertical.page_size());
+    let target = motion.target(current, [horizontal.page_size(), vertical.page_size()]);
     for (adj, value) in [horizontal, vertical].into_iter().zip(target) {
         adj.set_value(value.clamp(0.0, (adj.upper() - adj.page_size()).max(0.0)));
     }
@@ -2693,16 +2737,58 @@ fn scroll_outer(widget: &WebView, motion: frame_scroll::Motion) -> glib::Propaga
 /// A frame takes over from a focused parent control. The caller can keep an
 /// already scheduled render for that control's blur instead of fetching again.
 fn set_frame_focus(page: &Rc<RefCell<PageState>>, widget: &WebView, focus: Option<frames::Focus>) -> bool {
-    let (changed, blurred_form) = {
+    let (previous, blurred_form) = {
         let mut state = page.borrow_mut();
-        let changed = state.frame_focus != focus;
-        state.frame_focus = focus;
-        (changed, focus.is_some() && state.forms.focus.take().is_some())
+        let previous = std::mem::replace(&mut state.frame_focus, focus);
+        (previous, focus.is_some() && state.forms.focus.take().is_some())
     };
-    if changed {
+    clear_frame_link_focus(page, previous);
+    if previous.is_some() || focus.is_some() {
         widget.queue_draw();
     }
     blurred_form
+}
+
+/// Dispatch child hyperlinks the same way for pointer and keyboard activation.
+/// Returns whether the enclosing page already has a navigation or render.
+fn follow_child_link(
+    page: &Rc<RefCell<PageState>>,
+    source: frames::Focus,
+    (target, url): (frames::Target, String),
+    entry: &Entry,
+    status: &Label,
+) -> bool {
+    match target {
+        frames::Target::Frame(node) => {
+            {
+                let page = page.borrow();
+                let mut state = page.child_frames(source).lock().unwrap();
+                match source {
+                    frames::Focus::Frameset(_) => state.navigate_get(node, url),
+                    frames::Focus::Inline(_) => state.navigate_inline_get(node, url),
+                }
+            }
+            rerender_page(page);
+            true
+        }
+        frames::Target::Top => {
+            let tab_id = page.borrow().tab_id;
+            load_url(tab_id, page, url, entry, status);
+            true
+        }
+        frames::Target::New(name) => {
+            let allowed = match source {
+                frames::Focus::Frameset(_) => true,
+                frames::Focus::Inline(node) => with_document(page, |doc| {
+                    !doc.is_html_element(node, "iframe") || !doc.has_attribute(node, "sandbox")
+                }).unwrap_or(false),
+            };
+            if allowed {
+                open_link(page, url, name);
+            }
+            false
+        }
+    }
 }
 
 fn handle_click(
@@ -2727,17 +2813,8 @@ fn handle_click(
     };
     if let Some((focus, action)) = frame_action {
         set_frame_focus(page, widget, focus);
-        match action {
-            Some((frames::Target::Frame(node), url)) => {
-                page.borrow().frames.lock().unwrap().navigate_get(node, url);
-                rerender_page(page);
-            }
-            Some((frames::Target::Top, url)) => {
-                let id = page.borrow().tab_id;
-                load_url(id, page, url, url_entry, status);
-            }
-            Some((frames::Target::New(name), url)) => open_link(page, url, name),
-            None => {}
+        if let (Some(source), Some(action)) = (focus, action) {
+            follow_child_link(page, source, action, url_entry, status);
         }
         return;
     }
@@ -2755,27 +2832,11 @@ fn handle_click(
             doc.is_html_element(hit, "iframe").then_some(frames::Focus::Inline(hit))
         }).flatten();
         let blurred_form = set_frame_focus(page, widget, focus);
-        match action {
-            Some((frames::Target::Frame(node), url)) => {
-                page.borrow().iframe_frames.lock().unwrap().navigate_inline_get(node, url);
-                rerender_page(page);
-            }
-            Some((frames::Target::Top, url)) => {
-                let id = page.borrow().tab_id;
-                load_url(id, page, url, url_entry, status);
-            }
-            Some((frames::Target::New(name), url)) => {
-                let sandboxed = with_document(page, |doc| {
-                    doc.is_html_element(hit, "iframe") && doc.has_attribute(hit, "sandbox")
-                }).unwrap_or(true);
-                if !sandboxed {
-                    open_link(page, url, name);
-                }
-                if blurred_form { rerender_page(page); }
-            }
-            None => {
-                if blurred_form { rerender_page(page); }
-            }
+        let navigating = action.is_some_and(|action| {
+            follow_child_link(page, frames::Focus::Inline(hit), action, url_entry, status)
+        });
+        if blurred_form && !navigating {
+            rerender_page(page);
         }
         return;
     }

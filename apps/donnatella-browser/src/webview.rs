@@ -209,12 +209,18 @@ mod imp {
                 player.snapshot(snapshot, &*obj);
             }
             if obj.has_focus() {
-                let bounds = obj.page().and_then(|page| crate::focused_frame_bounds(&page));
-                if let Some([x, y, width, height]) = bounds {
-                    let rect = gtk4::graphene::Rect::new(x as f32, y as f32, width as f32, height as f32);
-                    let outline = gtk4::gsk::RoundedRect::from_rect(rect, 0.0);
+                let focus = obj.page().and_then(|page| crate::focused_frame_rects(&page));
+                if let Some((bounds, rects)) = focus {
+                    let rect = |[x, y, width, height]: [f64; 4]| {
+                        gtk4::graphene::Rect::new(x as f32, y as f32, width as f32, height as f32)
+                    };
                     let color = gtk4::gdk::RGBA::new(0.15, 0.45, 1.0, 1.0);
-                    snapshot.append_border(&outline, &[2.0; 4], &[color; 4]);
+                    snapshot.push_clip(&rect(bounds));
+                    for bounds in rects {
+                        let outline = gtk4::gsk::RoundedRect::from_rect(rect(bounds), 0.0);
+                        snapshot.append_border(&outline, &[2.0; 4], &[color; 4]);
+                    }
+                    snapshot.pop();
                 }
             }
         }

@@ -23,8 +23,10 @@ pub(crate) struct EmbeddedDocument {
 
 impl EmbeddedDocument {
     pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
+        let links = crate::frames::child_links(&self.document, &self.tree);
         crate::frames::FrameContent {
             slot,
+            links,
             base_url: self.base_url,
             document: self.document,
             tree: self.tree,
@@ -736,11 +738,9 @@ mod object_tests {
             bounds: [20.0, 30.0, 200.0, 100.0],
         };
         let frame = resources.documents.remove(&child).unwrap().into_frame(slot.clone());
-        let mut state = FrameState {
-            slots: vec![slot],
-            content: vec![frame],
-            ..FrameState::default()
-        };
+        let mut state = FrameState::default();
+        state.slots.push(slot);
+        state.content.push(frame);
         let parent_link = doc.get_element_by_id("parent").unwrap();
         assert_eq!(state.inline_link_at(parent_link, 39.0, 52.0), None);
         assert_eq!(state.inline_link_at(child, 210.0, 110.0), Some(None));

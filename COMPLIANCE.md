@@ -1294,9 +1294,12 @@ Frame rendering uses the shared embedded-document pipeline and its resource
 and size limits. Click or Tab focuses a rendered frame or iframe. The focused
 viewport handles arrow keys, Page Up, Page Down, Home, and End. Scroll keys
 pass to the parent at the child's limit and when `scrolling=no` applies.
-Frame and iframe Tab stops currently focus their viewports. Child controls
-and links need their own keyboard focus support. Child scripts, forms,
-scrollbars, draggable borders, and frame history remain open.
+Tab and Shift-Tab traverse visible child hyperlinks in their own tabindex
+order, then continue through the parent page. A visible link selection is
+revealed within a scrollable child viewport. Enter shares pointer activation
+rules for URL resolution, named targets, local-file access, and sandboxed
+popups. Child form controls, scripts, scrollbars, draggable borders, and
+frame history remain open.
 
 An isolated GTK/Xvfb fixture verified viewport clipping and links after
 scrolling in both iframe and frameset documents. It also verified wheel
@@ -1305,7 +1308,10 @@ when resizing an iframe displaying a one-shot POST receipt. The receipt
 endpoint received one POST and no GET. A keyboard fixture verified click,
 Tab and Shift-Tab focus, independent frame scrolling, link activation at a
 scrolled position, parent datalist and URL-bar key handling, and retention of
-the one-shot POST receipt through keyboard scrolling and resize.
+the one-shot POST receipt through keyboard scrolling and resize. A second
+fixture verified child tabindex ordering, scrolling to reveal links, named
+frame targets, parent modal focus, sandboxed popup rejection, and link
+activation from a cached POST receipt after resize.
 
 ## Object and embed media
 

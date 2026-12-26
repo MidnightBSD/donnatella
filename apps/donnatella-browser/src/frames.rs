@@ -268,6 +268,38 @@ pub(crate) struct FrameContent {
     pub paint: crate::embedded::ChildPaint,
     pub offset: [f64; 2],
     pub scrolling: bool,
+    pub links: Vec<ChildLink>,
+}
+
+/// Visible fragments of a sequentially focusable child hyperlink.
+pub(crate) struct ChildLink {
+    node: NodeId,
+    rects: Vec<crate::link_focus::Rect>,
+}
+
+pub(crate) fn child_links(doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<ChildLink> {
+    let mut bounds = crate::link_focus::fragments(doc, &tree.root);
+    let mut links: Vec<_> = doc.get_elements_by_tag_name("*").into_iter().filter_map(|node| {
+        let rects = bounds.remove(&node)?;
+        if !crate::form_state::disclosure_visible(doc, node) {
+            return None;
+        }
+        let index = doc.get_attribute(node, "tabindex")
+            .and_then(|value| value.trim().parse::<i32>().ok()).unwrap_or(0);
+        (index >= 0).then_some((index, ChildLink { node, rects }))
+    }).collect();
+    links.sort_by_key(|&(index, _)| (index == 0, index));
+    links.into_iter().map(|(_, link)| link).collect()
+}
+
+/// The link selected in one child. Repaints may recreate the child DOM,
+/// so check the document, base and href again before reusing the selection.
+struct ChildLinkFocus {
+    frame: NodeId,
+    node: NodeId,
+    url: Option<String>,
+    base_url: String,
+    href: String,
 }
 
 /// Identity of a rendered named document across reparses of its parent.
@@ -360,6 +392,7 @@ pub(crate) struct FrameState {
     pub scene: Option<crate::frame_scroll::Scene>,
     pub presented: u64,
     pub reset_on_render: HashSet<NodeId>,
+    focused_link: Option<ChildLinkFocus>,
 }
 
 /// The child document receiving viewport keys in a tab.
@@ -406,6 +439,73 @@ impl FrameState {
 
     pub(crate) fn reset_scroll(&mut self, node: NodeId) {
         self.reset_on_render.insert(node);
+        if self.focused_link.as_ref().is_some_and(|focus| focus.frame == node) {
+            self.clear_link_focus();
+        }
+    }
+
+    pub(crate) fn clear_link_focus(&mut self) {
+        self.focused_link = None;
+    }
+
+    fn child(&self, node: NodeId) -> Option<&FrameContent> {
+        self.content.iter().find(|frame| frame.slot.node == node)
+    }
+
+    fn focused_child_link<'a>(&self, frame: &'a FrameContent) -> Option<&'a ChildLink> {
+        let focus = self.focused_link.as_ref()?;
+        if focus.frame != frame.slot.node || focus.url != frame.document.url
+            || focus.base_url != frame.base_url
+            || frame.document.get_attribute(focus.node, "href") != Some(focus.href.as_str())
+        {
+            return None;
+        }
+        frame.links.iter().find(|link| link.node == focus.node)
+    }
+
+    pub(crate) fn advance_link_focus(&mut self, node: NodeId, backward: bool) -> Option<crate::link_focus::Rect> {
+        let frame = self.child(node)?;
+        let current = self.focused_child_link(frame)
+            .and_then(|focus| frame.links.iter().position(|link| link.node == focus.node));
+        let index = match (current, backward) {
+            (Some(index), true) => index.checked_sub(1)?,
+            (Some(index), false) => index + 1,
+            (None, true) => frame.links.len().checked_sub(1)?,
+            (None, false) => 0,
+        };
+        let link = frame.links.get(index)?;
+        let rect = *link.rects.first()?;
+        self.focused_link = Some(ChildLinkFocus {
+            frame: node,
+            node: link.node,
+            url: frame.document.url.clone(),
+            base_url: frame.base_url.clone(),
+            href: frame.document.get_attribute(link.node, "href")?.to_owned(),
+        });
+        Some(rect)
+    }
+
+    pub(crate) fn focused_link_action(&self, node: NodeId) -> Option<(Target, String)> {
+        if self.presented != self.generation {
+            return None;
+        }
+        let frame = self.child(node)?;
+        frame.resolve_link(&self.slots, self.focused_child_link(frame)?.node)
+    }
+
+    pub(crate) fn focus_rects(&self, node: NodeId) -> Option<([f64; 4], Vec<[f64; 4]>)> {
+        let frame = self.child(node)?;
+        let bounds = frame.slot.bounds;
+        let rects = self.focused_child_link(frame).map_or_else(
+            || vec![bounds],
+            |link| link.rects.iter().map(|&(x, y, width, height)| {
+                let [left, top, w, h] = bounds;
+                let sx = w / f64::from(frame.image.width);
+                let sy = h / f64::from(frame.image.height);
+                [left + (x - frame.offset[0]) * sx, top + (y - frame.offset[1]) * sy, width * sx, height * sy]
+            }).collect(),
+        );
+        Some((bounds, rects))
     }
 
     pub(crate) fn scroll_offsets(&self) -> crate::frame_scroll::Offsets {
@@ -435,14 +535,16 @@ impl FrameContent {
         let child_y = (y - top) * f64::from(self.image.height) / height + self.offset[1];
         let doc = &self.document;
         let mut node = donnatella_layout::hit_test_visible_overflow(&self.tree.root, child_x, child_y)?;
-        let (href, name) = loop {
-            if doc.is_html_element(node, "a") {
-                if let Some(href) = doc.get_attribute(node, "href") {
-                    break (href, link_target(doc, node));
-                }
-            }
+        while !crate::link_focus::is_link(doc, node) {
             node = doc.parent(node)?;
-        };
+        }
+        self.resolve_link(slots, node)
+    }
+
+    fn resolve_link(&self, slots: &[FrameSlot], node: NodeId) -> Option<(Target, String)> {
+        let doc = &self.document;
+        let href = doc.get_attribute(node, "href")?;
+        let name = link_target(doc, node);
         let document_url = donnatella_net::Url::parse(doc.url.as_deref()?).ok()?;
         let base = donnatella_net::Url::parse(&self.base_url).ok().unwrap_or_else(|| document_url.clone());
         let destination = base.join(href).ok()?;
@@ -455,6 +557,33 @@ impl FrameContent {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+    #[test]
+    fn child_link_focus_uses_tabindex_and_clears_on_navigation() {
+        let slot = FrameSlot { node: 1, name: None, src: None, bounds: [20.0, 30.0, 200.0, 100.0] };
+        let child = crate::embedded::render_embedded_document(
+            "<base href='/base/'><a href='normal'>Normal</a>
+             <a href='skip' tabindex='-1'>Skip</a>
+             <a href='first' tabindex='1'>First</a>
+             <a href='hidden' style='visibility:hidden'>Hidden</a>",
+            "https://example.test/source", "text/html", 100, 50, &|_| None,
+        ).unwrap().into_frame(slot.clone());
+        let mut state = FrameState { slots: vec![slot], content: vec![child], ..Default::default() };
+        state.advance_link_focus(1, false).unwrap();
+        assert_eq!(state.focused_link_action(1), Some((Target::Frame(1), "https://example.test/base/first".into())));
+        let (_, before) = state.focus_rects(1).unwrap();
+        state.content[0].offset = [5.0, 10.0];
+        let (_, after) = state.focus_rects(1).unwrap();
+        assert_eq!(after[0][0], before[0][0] - 10.0);
+        assert_eq!(after[0][1], before[0][1] - 20.0);
+        state.advance_link_focus(1, false).unwrap();
+        assert_eq!(state.focused_link_action(1), Some((Target::Frame(1), "https://example.test/base/normal".into())));
+        assert!(state.advance_link_focus(1, false).is_none());
+        state.advance_link_focus(1, true).unwrap();
+        assert!(state.advance_link_focus(1, true).is_none());
+        state.reset_scroll(1);
+        assert!(state.focused_link_action(1).is_none());
+    }
+
     #[test]
     fn link_targets_another_frame_using_child_base_url() {
         let host = donnatella_html::parse("<frameset cols='*,*'><frame name='left'><frame name='right'></frameset>");
