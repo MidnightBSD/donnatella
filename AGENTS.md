@@ -156,7 +156,7 @@ same URL when unsure what "correct" looks like.
   originating element. The browser keeps the latest `BoxTree` in
   `PageState::tree` (filled by the render worker) and handles clicks/motion in
   `apps/donnatella-browser/src/main.rs` (`handle_click` → ancestor `<a href>` or
-  submit button → `form_get_url`; `handle_motion` → status-bar link preview).
+  submit button → `forms::build_submission_with_files`; `handle_motion` → status-bar link preview).
   HTML valueless attributes (`checked`, `selected`, ...) tokenize to `""`
   (see `AfterAttributeName` in `donnatella-html/src/tokenizer.rs`).
   Parser gotcha: `in_button_scope(target)` must treat `button` as a scope
@@ -167,20 +167,14 @@ same URL when unsure what "correct" looks like.
   produce `inf` geometry (cairo then fails with "Invalid Size").
   Note: `hit_test` treats zero-size boxes (line boxes are laid out width 0)
   as transparent containers — their children are still hit-tested.
-- Form control interaction (phase 7b): controls are keyed by stable DOM path
-  (child indices from the document node — `node_path`/`path_to_node` in
-  `apps/donnatella-browser/src/main.rs`) stored in `PageState::{focus_path,
-  input_values, checked_paths}`. `handle_click` focuses text-like
-  inputs (type text/search/url/tel/email/password/number, textarea) and
-  toggles checkbox/radio; a capture-phase `EventControllerKey` on the window
-  routes keys to the focused control: printable chars append, BackSpace
-  deletes, Enter submits the enclosing form via `form_get_url`, Esc blurs,
-  Ctrl/Alt/Meta combos pass through. `apply_control_state` re-applies values /
-  checked / the `focused` attribute onto the post-script DOM inside the
-  render worker; `BoxNode.focused` makes `donnatella-render` paint a blue
-  focus ring on the control. Focusing the URL bar blurs the page control.
-  Verified on :0: google.com search box → type → Enter submits
-  `google.com/search?q=...`.
+- Form control interaction is managed by `FormState` in
+  `apps/donnatella-browser/src/form_state.rs`. Persistent widget state is
+  keyed by DOM path and reapplied after scripts on each render. Successful
+  controls, ownership, and GET/POST encoding live in `forms.rs`. The
+  browser's `load_request` sends normal navigation and form requests
+  through the same worker and cookie jar. `form_widgets.rs` provides the
+  GTK options popup and file chooser. The password mask is produced in the
+  box tree so submission retains the typed value.
 - View source (B2): menu → "View source" or Ctrl+U opens a read-only monospace
   window with the raw response body (`PageState::html`, the pre-parse source);
   `show_source` in `apps/donnatella-browser/src/main.rs`. The Ctrl+U / Ctrl+L

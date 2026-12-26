@@ -21,7 +21,7 @@ pub mod http1;
 pub mod sync_io;
 pub mod url;
 
-pub use client::{fetch, fetch_with, fetch_with_version, Client, FetchResponse};
+pub use client::{fetch, fetch_with, fetch_with_version, post_with, Client, FetchResponse};
 pub use error::{Error, Result};
 pub use url::Url;
 

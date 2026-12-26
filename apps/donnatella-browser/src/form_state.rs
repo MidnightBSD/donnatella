@@ -1,0 +1,279 @@
+//! Form state that survives reparsing the current page for layout.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
+
+use crate::forms::{form_owner, is_disabled, options, UploadedFile};
+
+pub(crate) type NodePath = Vec<usize>;
+
+pub(crate) fn node_path(doc: &Document, mut node: NodeId) -> NodePath {
+    let mut path = Vec::new();
+    while let Some(parent) = doc.parent(node) {
+        let Some(index) = doc.children(parent).iter().position(|&child| child == node) else {
+            break;
+        };
+        path.push(index);
+        node = parent;
+    }
+    path.reverse();
+    path
+}
+
+pub(crate) fn path_to_node(doc: &Document, path: &[usize]) -> Option<NodeId> {
+    let mut node = DOCUMENT_NODE;
+    for &index in path {
+        node = *doc.children(node).get(index)?;
+    }
+    Some(node)
+}
+
+pub(crate) fn input_type(doc: &Document, node: NodeId) -> String {
+    doc.get_attribute(node, "type").unwrap_or("text").to_ascii_lowercase()
+}
+
+pub(crate) fn text_like(doc: &Document, node: NodeId) -> bool {
+    match doc.element_name(node) {
+        Some("textarea") => true,
+        Some("input") => matches!(
+            input_type(doc, node).as_str(),
+            "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn labelable(doc: &Document, node: NodeId) -> bool {
+    match doc.element_name(node) {
+        Some("input") => input_type(doc, node) != "hidden",
+        Some("button" | "textarea" | "select") => true,
+        _ => false,
+    }
+}
+
+fn first_labelable_descendant(doc: &Document, node: NodeId) -> Option<NodeId> {
+    doc.children(node).iter().find_map(|&child| {
+        if labelable(doc, child) {
+            Some(child)
+        } else {
+            first_labelable_descendant(doc, child)
+        }
+    })
+}
+
+/// The hit element, its form-control ancestor, or the control of an owning label.
+pub(crate) fn hit_control(doc: &Document, mut node: NodeId) -> Option<NodeId> {
+    loop {
+        if labelable(doc, node) {
+            return Some(node);
+        }
+        // A link within a label retains its own activation.
+        if doc.element_name(node) == Some("a") && doc.has_attribute(node, "href") {
+            return None;
+        }
+        if doc.element_name(node) == Some("label") {
+            return match doc.get_attribute(node, "for") {
+                Some(id) => doc.get_element_by_id(id).filter(|&control| labelable(doc, control)),
+                None => first_labelable_descendant(doc, node),
+            };
+        }
+        node = doc.parent(node)?;
+    }
+}
+
+fn initial_value(doc: &Document, node: NodeId) -> String {
+    if doc.element_name(node) == Some("textarea") {
+        doc.text_content(node)
+    } else {
+        doc.get_attribute(node, "value").unwrap_or("").to_owned()
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FormState {
+    pub focus: Option<NodePath>,
+    values: HashMap<NodePath, String>,
+    checked: HashMap<NodePath, bool>,
+    selections: HashMap<NodePath, HashSet<NodePath>>,
+    pub files: HashMap<NodePath, Arc<[UploadedFile]>>,
+}
+
+impl FormState {
+    pub fn focus_control(&mut self, doc: &Document, node: NodeId) {
+        if is_disabled(doc, node) {
+            return;
+        }
+        let path = node_path(doc, node);
+        if text_like(doc, node) {
+            self.values.entry(path.clone()).or_insert_with(|| initial_value(doc, node));
+        }
+        self.focus = Some(path);
+    }
+
+    pub fn edit(&mut self, doc: &Document, path: &[usize], edit: impl FnOnce(&mut String)) -> bool {
+        let Some(node) = path_to_node(doc, path) else { return false };
+        if !text_like(doc, node) || is_disabled(doc, node) || doc.has_attribute(node, "readonly") {
+            return false;
+        }
+        let value = self.values.entry(path.to_vec()).or_insert_with(|| initial_value(doc, node));
+        let mut edited = value.clone();
+        edit(&mut edited);
+        if let Some(max) = doc.get_attribute(node, "maxlength").and_then(|n| n.trim().parse::<usize>().ok()) {
+            let old_len = value.encode_utf16().count();
+            let new_len = edited.encode_utf16().count();
+            if new_len > max && new_len > old_len {
+                return false;
+            }
+        }
+        if edited == *value {
+            return false;
+        }
+        *value = edited;
+        true
+    }
+
+    pub fn toggle(&mut self, doc: &Document, node: NodeId) {
+        if is_disabled(doc, node) {
+            return;
+        }
+        let path = node_path(doc, node);
+        if input_type(doc, node) == "radio" {
+            if let Some(name) = doc.get_attribute(node, "name").filter(|name| !name.is_empty()) {
+                let owner = form_owner(doc, node);
+                for sibling in doc.get_elements_by_tag_name("input") {
+                    if sibling != node
+                        && input_type(doc, sibling) == "radio"
+                        && doc.get_attribute(sibling, "name") == Some(name)
+                        && form_owner(doc, sibling) == owner
+                    {
+                        self.checked.insert(node_path(doc, sibling), false);
+                    }
+                }
+            }
+            self.checked.insert(path, true);
+        } else {
+            let checked = self.checked.entry(path).or_insert_with(|| doc.has_attribute(node, "checked"));
+            *checked = !*checked;
+        }
+    }
+
+    pub fn select(&mut self, doc: &Document, select: NodeId, option: NodeId, active: bool) {
+        if is_disabled(doc, select) {
+            return;
+        }
+        let options = options(doc, select);
+        if !options.iter().any(|choice| choice.node == option && !choice.disabled) {
+            return;
+        }
+        let selection = self.selections.entry(node_path(doc, select)).or_insert_with(|| {
+            options.iter().filter(|choice| choice.selected)
+                .map(|choice| node_path(doc, choice.node)).collect()
+        });
+        let path = node_path(doc, option);
+        if !doc.has_attribute(select, "multiple") {
+            selection.clear();
+        }
+        if active {
+            selection.insert(path);
+        } else {
+            selection.remove(&path);
+        }
+    }
+
+    pub fn reset(&mut self, doc: &Document, form: NodeId) {
+        let keep = |path: &NodePath| path_to_node(doc, path).is_some_and(|node| form_owner(doc, node) != Some(form));
+        self.values.retain(|path, _| keep(path));
+        self.checked.retain(|path, _| keep(path));
+        self.selections.retain(|path, _| keep(path));
+        self.files.retain(|path, _| keep(path));
+    }
+
+    pub fn apply(&self, doc: &mut Document) {
+        for (path, value) in &self.values {
+            if let Some(node) = path_to_node(doc, path) {
+                if doc.element_name(node) == Some("textarea") {
+                    doc.set_text_content(node, value);
+                } else {
+                    doc.set_attribute(node, "value", value);
+                }
+            }
+        }
+        for (path, &checked) in &self.checked {
+            if let Some(node) = path_to_node(doc, path) {
+                set_boolean(doc, node, "checked", checked);
+            }
+        }
+        // If markup checks several radios initially, the last one wins.
+        let mut radios = HashMap::new();
+        for node in doc.get_elements_by_tag_name("input") {
+            if input_type(doc, node) == "radio" && doc.has_attribute(node, "checked") {
+                if let Some(name) = doc.get_attribute(node, "name").filter(|name| !name.is_empty()) {
+                    if let Some(previous) = radios.insert((form_owner(doc, node), name.to_owned()), node) {
+                        doc.remove_attribute(previous, "checked");
+                    }
+                }
+            }
+        }
+        for (path, selected) in &self.selections {
+            if let Some(node) = path_to_node(doc, path) {
+                for choice in options(doc, node) {
+                    let active = selected.contains(&node_path(doc, choice.node));
+                    set_boolean(doc, choice.node, "selected", active);
+                }
+            }
+        }
+        for (path, files) in &self.files {
+            if let (Some(node), Some(file)) = (path_to_node(doc, path), files.first()) {
+                doc.set_attribute(node, "value", &file.name);
+            }
+        }
+        if let Some(node) = self.focus.as_deref().and_then(|path| path_to_node(doc, path)) {
+            doc.set_attribute(node, "focused", "");
+        }
+    }
+}
+
+fn set_boolean(doc: &mut Document, node: NodeId, name: &str, value: bool) {
+    if value {
+        doc.set_attribute(node, name, "");
+    } else {
+        doc.remove_attribute(node, name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_textarea_readonly_and_radio_reset() {
+        let html = "<form id=f><label id=label for=comments>Comments</label><textarea id=comments>seed</textarea>
+                    <input id=one name=choice type=radio checked><input id=two name=choice type=radio>
+                    <input id=blocked disabled><input id=keep readonly value=original></form>";
+        let mut doc = donnatella_html::parse(html);
+        let id = |name| doc.get_element_by_id(name).unwrap();
+        let (form, comments, one, two, blocked, keep) =
+            (id("f"), id("comments"), id("one"), id("two"), id("blocked"), id("keep"));
+        assert_eq!(hit_control(&doc, id("label")), Some(comments));
+        let mut state = FormState::default();
+        state.focus_control(&doc, blocked);
+        assert!(state.focus.is_none());
+        assert!(!state.edit(&doc, &node_path(&doc, keep), |s| s.push('!')));
+        state.focus_control(&doc, comments);
+        assert!(state.edit(&doc, &node_path(&doc, comments), |s| s.push_str("\nnew")));
+        state.toggle(&doc, two);
+        state.toggle(&doc, two);
+        state.apply(&mut doc);
+        assert_eq!(doc.text_content(comments), "seed\nnew");
+        assert!(!doc.has_attribute(one, "checked"));
+        assert!(doc.has_attribute(two, "checked"));
+        state.reset(&doc, form);
+        let mut doc = donnatella_html::parse(html);
+        state.apply(&mut doc);
+        assert_eq!(doc.text_content(comments), "seed");
+        assert!(doc.has_attribute(one, "checked"));
+        assert!(!doc.has_attribute(two, "checked"));
+    }
+}

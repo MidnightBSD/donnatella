@@ -177,6 +177,16 @@ impl<S: Read + Write> BufferedStream<S> {
 
 /// Send one request and read one response on `stream`.
 pub fn send<S: Read + Write>(stream: S, req: &Request, host: &str) -> io::Result<Response> {
+    send_with_body(stream, req, host, &req.body)
+}
+
+/// Send a request with a borrowed body to avoid copying large payloads.
+pub(crate) fn send_with_body<S: Read + Write>(
+    stream: S,
+    req: &Request,
+    host: &str,
+    body: &[u8],
+) -> io::Result<Response> {
     let mut bs = BufferedStream::new(stream);
 
     // --- write request line + headers ---
@@ -213,8 +223,8 @@ pub fn send<S: Read + Write>(stream: S, req: &Request, host: &str) -> io::Result
             if !has_conn && req.version == Version::Http11 {
                 head.push_str("Connection: close\r\n");
             }
-            if !req.body.is_empty() && !has_cl {
-                head.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
+            if !has_cl && (!body.is_empty() || req.method.eq_ignore_ascii_case("POST")) {
+                head.push_str(&format!("Content-Length: {}\r\n", body.len()));
             }
             for (k, v) in &req.headers {
                 head.push_str(&format!("{}: {}\r\n", k, v));
@@ -223,8 +233,8 @@ pub fn send<S: Read + Write>(stream: S, req: &Request, host: &str) -> io::Result
         }
     }
     bs.write_all(head.as_bytes())?;
-    if !req.body.is_empty() {
-        bs.write_all(&req.body)?;
+    if !body.is_empty() {
+        bs.write_all(body)?;
     }
     bs.flush()?;
 
@@ -240,33 +250,43 @@ pub fn send<S: Read + Write>(stream: S, req: &Request, host: &str) -> io::Result
         });
     }
 
-    let status_line = bs.read_line()?;
-    let mut parts = status_line.splitn(3, ' ');
-    let version_str = parts.next().unwrap_or("");
-    let version = if version_str.contains("1.1") {
-        Version::Http11
-    } else if version_str.contains("1.0") {
-        Version::Http10
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("bad status line: {:?}", status_line),
-        ));
-    };
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| {
-            io::Error::new(
+    let (version, status, reason, headers) = loop {
+        let status_line = bs.read_line()?;
+        let mut parts = status_line.splitn(3, ' ');
+        let version_str = parts.next().unwrap_or("");
+        let version = if version_str.contains("1.1") {
+            Version::Http11
+        } else if version_str.contains("1.0") {
+            Version::Http10
+        } else {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("bad status code in {:?}", status_line),
-            )
-        })?;
-    let reason = parts.next().unwrap_or("").to_string();
+                format!("bad status line: {:?}", status_line),
+            ));
+        };
+        let status: u16 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("bad status code in {:?}", status_line),
+                )
+            })?;
+        let reason = parts.next().unwrap_or("").to_string();
 
-    let headers = read_headers(&mut bs)?;
+        let headers = read_headers(&mut bs)?;
 
-    let body = read_body(&mut bs, version, &headers)?;
+        if status == 101 || !(100..200).contains(&status) {
+            break (version, status, reason, headers);
+        }
+    };
+
+    let body = if req.method.eq_ignore_ascii_case("HEAD") || matches!(status, 101 | 204 | 304) {
+        Vec::new()
+    } else {
+        read_body(&mut bs, version, &headers)?
+    };
     Ok(Response {
         version,
         status,

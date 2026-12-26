@@ -759,6 +759,23 @@ pub enum BoxKind {
     TableCell,
 }
 
+/// Presentation of an HTML control. Submitted values remain in the DOM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlKind {
+    #[default]
+    Text,
+    Checkbox { checked: bool },
+    Radio { checked: bool },
+    Textarea { cols: u32, rows: u32 },
+    Select { rows: u32, dropdown: bool },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ControlAppearance {
+    pub kind: ControlKind,
+    pub disabled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
@@ -784,6 +801,7 @@ pub struct BoxNode {
     pub alt_text: Option<String>,
     /// label of a form control (input `value`, button/select/textarea text)
     pub control_label: Option<String>,
+    pub control_appearance: ControlAppearance,
     /// the element currently has focus (browser sets the `focused`
     /// attribute on the element); painted as a focus ring on controls
     pub focused: bool,
@@ -823,6 +841,7 @@ impl BoxNode {
             attr_size: None,
             alt_text: None,
             control_label: None,
+            control_appearance: ControlAppearance::default(),
             focused: false,
             colspan: 1,
             rowspan: 1,
@@ -1778,6 +1797,101 @@ fn list_marker(
     Some(marker)
 }
 
+fn positive_control_attr(doc: &Document, control: NodeId, name: &str, default: u32) -> u32 {
+    doc.get_attribute(control, name)
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(default)
+}
+
+fn is_control_disabled(doc: &Document, control: NodeId) -> bool {
+    if doc.has_attribute(control, "disabled") {
+        return true;
+    }
+    let mut child = control;
+    while let Some(parent) = doc.parent(child) {
+        if doc.element_name(parent) == Some("fieldset") && doc.has_attribute(parent, "disabled") {
+            let legend = doc.children(parent).iter().find(|&&node| doc.element_name(node) == Some("legend"));
+            if legend != Some(&child) {
+                return true;
+            }
+        }
+        child = parent;
+    }
+    false
+}
+
+fn select_label(doc: &Document, select: NodeId, multiple: bool, dropdown: bool) -> String {
+    let mut selected = Vec::new();
+    let mut first_enabled = None;
+    let mut consider = |option| {
+        if doc.has_attribute(option, "selected") {
+            selected.push(option);
+        }
+        let in_disabled_group = doc.parent(option).is_some_and(|parent| {
+            doc.element_name(parent) == Some("optgroup") && doc.has_attribute(parent, "disabled")
+        });
+        if first_enabled.is_none() && !doc.has_attribute(option, "disabled") && !in_disabled_group {
+            first_enabled = Some(option);
+        }
+    };
+    for &child in doc.children(select) {
+        match doc.element_name(child) {
+            Some("option") => consider(child),
+            Some("optgroup") => {
+                for &option in doc.children(child) {
+                    if doc.element_name(option) == Some("option") {
+                        consider(option);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !multiple {
+        selected = selected.pop().or_else(|| if dropdown { first_enabled } else { None })
+            .into_iter().collect();
+    }
+    selected.into_iter().map(|option| {
+        doc.get_attribute(option, "label")
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| doc.text_content(option).split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+    }).collect::<Vec<_>>().join("\n")
+}
+
+fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut BoxNode) {
+    let (kind, label) = match name {
+        "input" => {
+            let value = doc.get_attribute(node, "value").unwrap_or("");
+            let checked = doc.has_attribute(node, "checked");
+            match doc.get_attribute(node, "type").unwrap_or("").to_ascii_lowercase().as_str() {
+                "checkbox" => (ControlKind::Checkbox { checked }, String::new()),
+                "radio" => (ControlKind::Radio { checked }, String::new()),
+                "password" => (ControlKind::Text, "\u{2022}".repeat(value.chars().count())),
+                _ => (ControlKind::Text, value.to_owned()),
+            }
+        }
+        "textarea" => {
+            let cols = positive_control_attr(doc, node, "cols", 20);
+            let rows = positive_control_attr(doc, node, "rows", 2);
+            (ControlKind::Textarea { cols, rows }, doc.text_content(node))
+        }
+        "select" => {
+            let multiple = doc.has_attribute(node, "multiple");
+            let rows = positive_control_attr(doc, node, "size", if multiple { 4 } else { 1 });
+            let dropdown = !multiple && rows == 1;
+            (ControlKind::Select { rows, dropdown }, select_label(doc, node, multiple, dropdown))
+        }
+        _ => (ControlKind::Text, doc.text_content(node).trim().to_owned()),
+    };
+    let disabled = matches!(name, "input" | "textarea" | "select" | "button")
+        && is_control_disabled(doc, node);
+    b.control_label = Some(label);
+    b.control_appearance = ControlAppearance { kind, disabled };
+    b.focused = !disabled && doc.has_attribute(node, "focused");
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
@@ -1953,17 +2067,7 @@ fn build_children_with(
                     }
                 }
                 if b.kind == BoxKind::Replaced && name != "img" {
-                    // form control label: input value, or the element's text
-                    // (button label, textarea content, select text)
-                    // always Some: even an empty label marks the box as a form
-                    // control (so it paints as a white field, not a grey placeholder)
-                    let label: Option<String> = if name == "input" {
-                        Some(doc.get_attribute(child, "value").unwrap_or("").to_string())
-                    } else {
-                        Some(doc.text_content(child).trim().to_string())
-                    };
-                    b.control_label = label;
-                    b.focused = doc.has_attribute(child, "focused");
+                    apply_control_appearance(doc, child, name, &mut b);
                 }
                 if is_img {
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {

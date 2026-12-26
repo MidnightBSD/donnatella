@@ -3,7 +3,7 @@
 
 #![allow(deprecated)] // rustls ring provider deprecation (no PQ) is fine here
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use donnatella_net::client::{fetch_with, fetch_with_version, Client};
 use donnatella_net::http1::Version;
+use donnatella_net::{post_with, Error};
 use donnatella_net::sync_io::BlockingIo;
 use donnatella_net::url::Url;
 
@@ -66,6 +67,188 @@ fn http09_over_tcp() {
     let resp = fetch_with_version(&base, Version::Http09).unwrap();
     assert_eq!(resp.version, "HTTP/0.9");
     assert_eq!(resp.body, b"raw 0.9 body\n");
+}
+
+struct CapturedRequest {
+    line: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl CapturedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn capture_request(stream: &mut impl Read) -> CapturedRequest {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let line = line.trim_end().to_owned();
+    let mut headers = Vec::new();
+    loop {
+        let mut header = String::new();
+        assert_ne!(reader.read_line(&mut header).unwrap(), 0, "incomplete request");
+        if header == "\r\n" {
+            break;
+        }
+        let (name, value) = header.split_once(':').expect("request header");
+        headers.push((name.to_owned(), value.trim().to_owned()));
+    }
+    let mut captured = CapturedRequest { line, headers, body: Vec::new() };
+    let length = captured.header("Content-Length").map_or(0, |v| v.parse().unwrap());
+    captured.body.resize(length, 0);
+    reader.read_exact(&mut captured.body).unwrap();
+    captured
+}
+
+fn post_test_client() -> Client {
+    Client {
+        timeout: Some(Duration::from_secs(3)),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn post_sends_content_and_uses_the_cookie_jar() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/form?existing=1#fragment", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let request = capture_request(&mut stream);
+        stream.write_all(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: SID=after; Path=/\r\n\r\nok",
+        ).unwrap();
+        request
+    });
+    let store = Arc::new(donnatella_storage::Store::in_memory().unwrap());
+    store.store_set_cookie(&url, "SID=before; Path=/");
+    let client = Client {
+        cookies: Some(store.clone()),
+        ..post_test_client()
+    };
+    let content_type = "multipart/form-data; boundary=demo";
+    let body = b"--demo\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n\x00\xff\r\n--demo--\r\n";
+    let response = post_with(&client, &url, content_type, body).unwrap();
+    let captured = server.join().unwrap();
+    assert_eq!(captured.line, "POST /form?existing=1 HTTP/1.1");
+    assert_eq!(captured.header("Content-Type"), Some(content_type));
+    assert_eq!(captured.header("Content-Length").unwrap().parse::<usize>().unwrap(), body.len());
+    assert_eq!(captured.header("Cookie"), Some("SID=before"));
+    assert_eq!(captured.body, body);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+    assert_eq!(store.cookie_header(&url).as_deref(), Some("SID=after"));
+}
+
+#[test]
+fn post_redirects_rewrite_or_preserve_the_body_according_to_status() {
+    const BODY: &[u8] = b"query=example+term";
+    const CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+    for status in [301, 302, 303, 307, 308] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/form/start", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let first_request = capture_request(&mut first);
+            write!(
+                first,
+                "HTTP/1.1 {status} Redirect\r\nLocation: finish\r\nSet-Cookie: sid=redirect; Path=/\r\nContent-Length: 0\r\n\r\n",
+            ).unwrap();
+            let (mut next, _) = listener.accept().unwrap();
+            next.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let final_request = capture_request(&mut next);
+            next.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            (first_request, final_request)
+        });
+        let client = Client {
+            cookies: Some(Arc::new(donnatella_storage::Store::in_memory().unwrap())),
+            ..post_test_client()
+        };
+        let response = post_with(&client, &url, CONTENT_TYPE, BODY).unwrap();
+        let (first, redirected) = server.join().unwrap();
+        assert_eq!(first.line, "POST /form/start HTTP/1.1");
+        assert_eq!(first.body, BODY);
+        assert_eq!(redirected.header("Cookie"), Some("sid=redirect"));
+        if matches!(status, 307 | 308) {
+            assert_eq!(redirected.line, "POST /form/finish HTTP/1.1");
+            assert_eq!(redirected.header("Content-Type"), Some(CONTENT_TYPE));
+            assert_eq!(redirected.header("Content-Length").unwrap().parse::<usize>().unwrap(), BODY.len());
+            assert_eq!(redirected.body, BODY);
+        } else {
+            assert_eq!(redirected.line, "GET /form/finish HTTP/1.1");
+            assert_eq!(redirected.header("Content-Type"), None);
+            assert_eq!(redirected.header("Content-Length"), None);
+            assert!(redirected.body.is_empty());
+        }
+        assert_eq!(response.final_url.path, "/form/finish");
+        assert_eq!(response.body, b"ok");
+    }
+}
+
+#[test]
+fn post_with_an_empty_body_gets_content_length_zero() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/empty", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let request = capture_request(&mut stream);
+        stream.write_all(b"HTTP/1.0 204 No Content\r\n\r\n").unwrap();
+        // A correctly framed 204 returns before the server closes the stream.
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        request
+    });
+    let client = Client { forced_version: Some(Version::Http10), ..post_test_client() };
+    let response = post_with(&client, &url, "application/x-www-form-urlencoded", b"").unwrap();
+    assert_eq!(response.status, 204);
+    assert!(response.body.is_empty());
+    let request = server.join().unwrap();
+    assert_eq!(request.line, "POST /empty HTTP/1.0");
+    assert_eq!(request.header("Content-Length"), Some("0"));
+}
+
+#[test]
+fn post_protocol_failure_is_returned_without_replay() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/fault", listener.local_addr().unwrap());
+    let server_listener = listener.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = server_listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let request = capture_request(&mut stream);
+        stream.write_all(b"invalid response\r\n").unwrap();
+        request
+    });
+    let error = post_with(&post_test_client(), &url, "text/plain", b"already-received").unwrap_err();
+    assert!(matches!(error, Error::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidData));
+    let request = server.join().unwrap();
+    assert_eq!(request.line, "POST /fault HTTP/1.1");
+    assert_eq!(request.body, b"already-received");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn post_rejects_invalid_content_type_and_non_http_redirects() {
+    let error = post_with(
+        &post_test_client(),
+        "http://127.0.0.1:0/",
+        "text/plain\n",
+        b"invalid",
+    ).unwrap_err();
+    assert!(matches!(error, Error::Http(_)));
+    let base = spawn_http1_server(
+        "HTTP/1.1 303 See Other\r\nLocation: file:///tmp/form-redirect\r\nContent-Length: 0\r\n\r\n",
+    );
+    let error = post_with(&post_test_client(), &base, "text/plain", b"").unwrap_err();
+    assert!(matches!(error, Error::UnsupportedScheme(scheme) if scheme == "file"));
 }
 
 #[test]
@@ -209,28 +392,31 @@ fn test_client_config(
     Arc::new(cfg)
 }
 
-#[test]
-fn https11_with_self_signed() {
+fn https11_exchange(
+    request: &donnatella_net::http1::Request,
+) -> (donnatella_net::http1::Response, CapturedRequest) {
     let (ck, der) = rcgen_cert();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server_cfg = server_tls_config(&ck, vec![b"http/1.1".to_vec()]);
-    thread::spawn(move || {
+    let server = thread::spawn(move || {
         let (sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let conn = rustls::ServerConnection::new(server_cfg).unwrap();
         let mut stream = rustls::StreamOwned::new(conn, sock);
         while stream.conn.is_handshaking() {
             stream.conn.complete_io(&mut stream.sock).unwrap();
         }
-        let mut buf = [0u8; 4096];
-        let _ = stream.read(&mut buf);
+        let request = capture_request(&mut stream);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhttps")
             .unwrap();
         stream.flush().unwrap();
+        request
     });
 
     let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
     let cfg = test_client_config(&der, vec![b"http/1.1".to_vec()]);
     let conn = rustls::ClientConnection::new(cfg, server_name).unwrap();
@@ -239,10 +425,34 @@ fn https11_with_self_signed() {
         tls.conn.complete_io(&mut tls.sock).unwrap();
     }
     assert_eq!(tls.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+    let response = donnatella_net::http1::send(tls, request, "localhost").unwrap();
+    (response, server.join().unwrap())
+}
+
+#[test]
+fn https11_with_self_signed() {
     let req = donnatella_net::http1::Request::get("/secure", Version::Http11);
-    let resp = donnatella_net::http1::send(tls, &req, "localhost").unwrap();
-    assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"https");
+    let (response, request) = https11_exchange(&req);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"https");
+    assert_eq!(request.line, "GET /secure HTTP/1.1");
+}
+
+#[test]
+fn https11_writes_post_body_over_verified_tls() {
+    let mut req = donnatella_net::http1::Request {
+        method: "POST".into(),
+        target: "/secure".into(),
+        version: Version::Http11,
+        headers: Vec::new(),
+        body: b"query=example".to_vec(),
+    };
+    req.header("Content-Type", "application/x-www-form-urlencoded");
+    let (response, request) = https11_exchange(&req);
+    assert_eq!(response.status, 200);
+    assert_eq!(request.line, "POST /secure HTTP/1.1");
+    assert_eq!(request.header("Content-Type"), Some("application/x-www-form-urlencoded"));
+    assert_eq!(request.body, req.body);
 }
 
 #[test]

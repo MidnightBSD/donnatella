@@ -13,6 +13,9 @@
 //! drains it and updates widgets.
 
 mod devtools;
+mod form_state;
+mod form_widgets;
+mod forms;
 mod webview;
 
 use std::cell::{Cell, RefCell};
@@ -21,6 +24,9 @@ use std::sync::{Mutex, OnceLock};
 
 use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
+use donnatella_dom::{Document, NodeId};
+use form_state::{hit_control, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
+use forms::{build_submission_with_files, default_submitter, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
 
 const HOME_HTML: &str = "<!DOCTYPE html><html><head><title>Donnatella home</title>\
@@ -34,12 +40,15 @@ or a local <a href=\"file:///tmp/demo.html\">file</a>.</p></body></html>";
 enum InboxMsg {
     Loaded {
         tab_id: usize,
+        seq: u64,
+        requested_url: String,
         url: String,
         html: String,
         content_type: String,
     },
     LoadError {
         tab_id: usize,
+        seq: u64,
         message: String,
     },
     Rendered {
@@ -191,7 +200,7 @@ fn build_ui(app: &Application) {
         let focus = gtk4::EventControllerFocus::new();
         focus.connect_enter(move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
-                tab.page.borrow().focus_path.borrow_mut().take();
+                tab.page.borrow_mut().forms.focus = None;
             }
         });
         url_entry.add_controller(focus);
@@ -216,7 +225,19 @@ fn build_ui(app: &Application) {
             let Some(tab) = current_tab(&tabs, &notebook) else {
                 return gtk4::glib::Propagation::Proceed;
             };
-            let path = tab.page.borrow().focus_path.borrow().clone();
+            if !tab.webview.has_focus() {
+                return glib::Propagation::Proceed;
+            }
+            if key == gtk4::gdk::Key::Tab || key == gtk4::gdk::Key::ISO_Left_Tab {
+                let backward = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+                    || key == gtk4::gdk::Key::ISO_Left_Tab;
+                return if focus_next_control(&tab, backward) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                };
+            }
+            let path = tab.page.borrow().forms.focus.clone();
             let Some(path) = path else {
                 // no focused form control: drive the viewport with scroll keys
                 if let Some(sw) = tab
@@ -231,7 +252,6 @@ fn build_ui(app: &Application) {
                         adj.set_value((adj.value() + delta).clamp(0.0, max));
                     };
                     let step_v = (va.page_size() * 0.9).max(40.0);
-                    let step_h = (ha.page_size() * 0.9).max(40.0);
                     match key {
                         k if k == gtk4::gdk::Key::Page_Down || k == gtk4::gdk::Key::Next => {
                             scroll(&va, step_v)
@@ -253,32 +273,47 @@ fn build_ui(app: &Application) {
                 }
                 return gtk4::glib::Propagation::Proceed;
             };
+            let control = with_document(&tab.page, |doc| {
+                let node = path_to_node(doc, &path)?;
+                (!is_disabled(doc, node)).then(|| {
+                    (doc.element_name(node).unwrap_or("").to_owned(), text_like(doc, node))
+                })
+            }).flatten();
+            let Some((tag, is_text)) = control else {
+                return glib::Propagation::Proceed;
+            };
             match key {
-                gtk4::gdk::Key::BackSpace => {
-                    edit_focused_value(&tab.page, &path, |v| {
-                        v.pop();
-                    });
-                    return gtk4::glib::Propagation::Stop;
+                gtk4::gdk::Key::BackSpace if is_text => {
+                    edit_focused_value(&tab.page, &path, |value| { value.pop(); });
                 }
                 gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
-                    submit_focused_form(&tab.page, &path, &url_entry, &status);
-                    return gtk4::glib::Propagation::Stop;
+                    if tag == "textarea" {
+                        edit_focused_value(&tab.page, &path, |value| value.push('\n'));
+                    } else if is_text {
+                        submit_implicitly(&tab.page, &path, &url_entry, &status);
+                    } else {
+                        activate_focused_control(&tab, &path, &url_entry, &status);
+                    }
+                }
+                gtk4::gdk::Key::space if !is_text => {
+                    activate_focused_control(&tab, &path, &url_entry, &status);
+                }
+                gtk4::gdk::Key::Down | gtk4::gdk::Key::Up if tag == "select" => {
+                    move_select(&tab, &path, key == gtk4::gdk::Key::Down);
                 }
                 gtk4::gdk::Key::Escape => {
-                    tab.page.borrow().focus_path.borrow_mut().take();
+                    tab.page.borrow_mut().forms.focus = None;
                     rerender_page(&tab.page);
-                    return gtk4::glib::Propagation::Stop;
                 }
                 _ => {
-                    if let Some(ch) = key.to_unicode() {
-                        if !ch.is_control() {
-                            edit_focused_value(&tab.page, &path, |v| v.push(ch));
-                            return gtk4::glib::Propagation::Stop;
-                        }
+                    if let Some(ch) = key.to_unicode().filter(|ch| is_text && !ch.is_control()) {
+                        edit_focused_value(&tab.page, &path, |value| value.push(ch));
+                    } else {
+                        return glib::Propagation::Proceed;
                     }
-                    gtk4::glib::Propagation::Proceed
                 }
             }
+            glib::Propagation::Stop
         });
         window.add_controller(keys);
     }
@@ -495,6 +530,7 @@ fn build_ui(app: &Application) {
         let status = status.clone();
         let url_entry = url_entry.clone();
         let devtools = devtools.clone();
+        let notebook = notebook.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
             devtools.tick();
             let msgs: Vec<InboxMsg> = std::mem::take(&mut *inbox().lock().unwrap());
@@ -502,6 +538,8 @@ fn build_ui(app: &Application) {
                 match msg {
                     InboxMsg::Loaded {
                         tab_id,
+                        seq,
+                        requested_url,
                         url,
                         html,
                         content_type,
@@ -510,6 +548,9 @@ fn build_ui(app: &Application) {
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
                             {
                                 let mut p = tab.page.borrow_mut();
+                                if p.navigation_seq != seq {
+                                    continue;
+                                }
                                 p.url = url.clone();
                                 p.html = html;
                                 p.content_type = content_type;
@@ -522,11 +563,14 @@ fn build_ui(app: &Application) {
                                 p.js_cache.lock().unwrap().clear();
                                 p.img_cache.lock().unwrap().clear();
                                 // new page: no focused control / typed values
-                                p.focus_path.borrow_mut().take();
-                                p.input_values.borrow_mut().clear();
-                                p.checked_paths.borrow_mut().clear();
+                                p.forms = FormState::default();
                             }
-                            status.set_label(&format!("loaded {}", url));
+                            if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
+                                if url_entry.text() == requested_url {
+                                    url_entry.set_text(&url);
+                                }
+                                status.set_label(&format!("loaded {}", url));
+                            }
                             // render at the visible viewport width (the webview's
                             // parent is the GtkViewport inside the ScrolledWindow)
                             let vp = tab.webview.parent().unwrap_or_else(|| tab.webview.upcast());
@@ -544,9 +588,12 @@ fn build_ui(app: &Application) {
                             load_url(tab.id, &tab.page, url, &url_entry, &status);
                         }
                     }
-                    InboxMsg::LoadError { tab_id, message } => {
-                        let _ = tab_id;
-                        status.set_label(&message);
+                    InboxMsg::LoadError { tab_id, seq, message } => {
+                        if current_tab(&tabs, &notebook).is_some_and(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == seq
+                        }) {
+                            status.set_label(&message);
+                        }
                     }
                     InboxMsg::Rendered {
                         tab_id,
@@ -651,9 +698,8 @@ fn make_tab(
         render_seq: Cell::new(0),
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
         tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        focus_path: Rc::new(RefCell::new(None)),
-        input_values: Rc::new(RefCell::new(std::collections::HashMap::new())),
-        checked_paths: Rc::new(RefCell::new(std::collections::HashMap::new())),
+        forms: FormState::default(),
+        navigation_seq: 0,
     }));
     webview.set_page(page.clone());
 
@@ -662,7 +708,12 @@ fn make_tab(
         let page = page.clone();
         let url_entry = url_entry.clone();
         let status = status.clone();
-        move |x, y| handle_click(&page, x, y, &url_entry, &status)
+        let widget = webview.downgrade();
+        move |x, y| {
+            if let Some(widget) = widget.upgrade() {
+                handle_click(&page, &widget, x, y, &url_entry, &status);
+            }
+        }
     }));
     webview.set_motion_handler(Box::new({
         let page = page.clone();
@@ -779,41 +830,68 @@ fn load_url(
     url_entry: &Entry,
     status: &Label,
 ) {
-    eprintln!("[donnatella] load_url tab={} url={}", tab_id, url);
-    // browsers accept scheme-less input: assume https
+    // Browsers accept scheme-less input.
     let url = if !url.contains("://") && !url.starts_with("about:") && !url.starts_with("file:") {
-        format!("https://{}", url)
+        format!("https://{url}")
     } else {
         url
     };
-    url_entry.set_text(&url);
-    status.set_label(&format!("loading {}…", url));
-    let _ = page;
+    load_request(tab_id, page, Submission::Get { url }, url_entry, status);
+}
+
+fn load_request(
+    tab_id: usize,
+    page: &Rc<RefCell<PageState>>,
+    request: Submission,
+    url_entry: &Entry,
+    status: &Label,
+) {
+    let url = match &request {
+        Submission::Get { url } | Submission::Post { url, .. } => url,
+    };
+    url_entry.set_text(url);
+    status.set_label(&format!("loading {url}…"));
+    let requested_url = url.clone();
+    let seq = {
+        let mut page = page.borrow_mut();
+        page.navigation_seq += 1;
+        page.navigation_seq
+    };
     spawn_worker(move || {
-        let (body, ctype) = if url == "about:home" {
-            (HOME_HTML.as_bytes().to_vec(), "text/html".to_string())
-        } else if url == "about:blank" {
-            (b"<html><body></body></html>".to_vec(), "text/html".to_string())
-        } else {
-            match fetch_url(&url) {
-                Some(r) => (
-                    r.body.clone(),
-                    r.header("content-type").unwrap_or("text/html").to_string(),
-                ),
-                None => {
-                    let msg = format!("error loading {}", url);
-                    eprintln!("[donnatella] fetch error for {}", url);
-                    inbox().lock().unwrap().push(InboxMsg::LoadError { tab_id, message: msg });
-                    return;
+        let failed = |url: &str| {
+            inbox().lock().unwrap().push(InboxMsg::LoadError {
+                tab_id,
+                seq,
+                message: format!("error loading {url}"),
+            });
+        };
+        let response = match request {
+            Submission::Get { url } if url == "about:home" || url == "about:blank" => {
+                let html = if url == "about:home" { HOME_HTML } else { "<html><body></body></html>" };
+                inbox().lock().unwrap().push(InboxMsg::Loaded {
+                    tab_id, seq, requested_url, url, html: html.into(), content_type: "text/html".into(),
+                });
+                return;
+            }
+            Submission::Get { url } => match fetch_url(&url) {
+                Some(response) => response,
+                None => { failed(&url); return; }
+            },
+            Submission::Post { url, content_type, body } => {
+                let client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
+                match donnatella_net::post_with(&client, &url, &content_type, &body) {
+                    Ok(response) => response,
+                    Err(_) => { failed(&url); return; }
                 }
             }
         };
-        let html = String::from_utf8_lossy(&body).into_owned();
         inbox().lock().unwrap().push(InboxMsg::Loaded {
             tab_id,
-            url,
-            html,
-            content_type: ctype,
+            seq,
+            requested_url,
+            url: response.final_url.to_string(),
+            html: String::from_utf8_lossy(&response.body).into_owned(),
+            content_type: response.header("content-type").unwrap_or("text/html").into(),
         });
     });
 }
@@ -841,14 +919,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
     let img_cache = page.borrow().img_cache.clone();
     let dom_slot = page.borrow().dom.clone();
     let tree_slot = page.borrow().tree.clone();
-    // clone the control state out (Rc is not Send) so the worker can apply it
-    let (focus_path, input_values, checked_paths) = {
-        let p = page.borrow();
-        let focus = p.focus_path.borrow().clone();
-        let values = p.input_values.borrow().clone();
-        let checked = p.checked_paths.borrow().clone();
-        (focus, values, checked)
-    };
+    let forms = page.borrow().forms.clone();
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
         let mut doc = if ctype.contains("xml")
@@ -971,7 +1042,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         // re-apply interactive control state (typed values, toggled
         // checkboxes, focus ring) onto the post-script DOM so it survives
         // re-renders; keyed by DOM path, which is stable for identical HTML
-        apply_control_state(&mut doc, &focus_path, &input_values, &checked_paths);
+        forms.apply(&mut doc);
         eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
 
         // fetch + decode <img> resources (http(s)/file/data:), cached per tab
@@ -1086,379 +1157,308 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
 
 // ---------------------------------------------------------------- phase 7: interaction
 
-/// Percent-encode a query component (RFC 3986 unreserved + a few safe marks).
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
-/// Walk up the DOM from `node`; return the first ancestor-or-self element
-/// whose tag is `name`.
-fn ancestor_element(doc: &donnatella_dom::Document, mut node: donnatella_dom::NodeId, name: &str) -> Option<donnatella_dom::NodeId> {
+fn ancestor_element(doc: &Document, mut node: NodeId, name: &str) -> Option<NodeId> {
     loop {
-        if let donnatella_dom::NodeKind::Element { name: n, .. } = doc.kind(node) {
-            if n == name {
-                return Some(node);
-            }
+        if doc.element_name(node) == Some(name) {
+            return Some(node);
         }
-        match doc.parent(node) {
-            Some(p) => node = p,
-            None => return None,
-        }
+        node = doc.parent(node)?;
     }
 }
 
-/// DOM path of `node`: child indices from the document node down to it.
-/// Stable across re-parses of identical HTML, so it can key UI state.
-fn node_path(doc: &donnatella_dom::Document, mut node: donnatella_dom::NodeId) -> Vec<usize> {
-    let mut path = Vec::new();
-    while let Some(p) = doc.parent(node) {
-        let idx = doc.children(p).iter().position(|&c| c == node).unwrap_or(0);
-        path.push(idx);
-        node = p;
-    }
-    path.reverse();
-    path
-}
-
-/// Inverse of [`node_path`].
-fn path_to_node(doc: &donnatella_dom::Document, path: &[usize]) -> Option<donnatella_dom::NodeId> {
-    let mut node = donnatella_dom::DOCUMENT_NODE;
-    for &i in path {
-        node = *doc.children(node).get(i)?;
-    }
-    Some(node)
-}
-
-/// Walk up from `node`; return the first ancestor-or-self <input>/<textarea>.
-fn ancestor_control(doc: &donnatella_dom::Document, mut node: donnatella_dom::NodeId) -> Option<donnatella_dom::NodeId> {
-    loop {
-        if let donnatella_dom::NodeKind::Element { name, .. } = doc.kind(node) {
-            if name == "input" || name == "textarea" {
-                return Some(node);
-            }
-        }
-        match doc.parent(node) {
-            Some(p) => node = p,
-            None => return None,
-        }
-    }
-}
-
-/// Text-like control (accepts typed input)?
-fn control_is_textlike(doc: &donnatella_dom::Document, node: donnatella_dom::NodeId) -> bool {
-    match doc.element_name(node) {
-        Some("textarea") => true,
-        Some("input") => {
-            let ty = doc
-                .get_attribute(node, "type")
-                .map(|t| t.to_ascii_lowercase())
-                .unwrap_or_default();
-            matches!(
-                ty.as_str(),
-                "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
-            )
-        }
-        _ => false,
-    }
-}
-
-/// Checkbox/radio control?
-fn control_is_check(doc: &donnatella_dom::Document, node: donnatella_dom::NodeId) -> bool {
-    doc.element_name(node) == Some("input")
-        && doc
-            .get_attribute(node, "type")
-            .map(|t| {
-                let t = t.to_ascii_lowercase();
-                t == "checkbox" || t == "radio"
-            })
-            .unwrap_or(false)
-}
-
-/// Apply interactive control state (typed values, toggled checkboxes,
-/// focus marker) onto a freshly parsed/post-script DOM, keyed by DOM path.
-fn apply_control_state(
-    doc: &mut donnatella_dom::Document,
-    focus: &Option<Vec<usize>>,
-    values: &std::collections::HashMap<Vec<usize>, String>,
-    checked: &std::collections::HashMap<Vec<usize>, bool>,
-) {
-    for (path, val) in values {
-        if let Some(n) = path_to_node(doc, path) {
-            if doc.element_name(n) == Some("textarea") {
-                doc.set_text_content(n, val);
-            } else {
-                doc.set_attribute(n, "value", val);
-            }
-        }
-    }
-    for (path, on) in checked {
-        if let Some(n) = path_to_node(doc, path) {
-            if *on {
-                doc.set_attribute(n, "checked", "");
-            } else {
-                doc.remove_attribute(n, "checked");
-            }
-        }
-    }
-    if let Some(path) = focus {
-        if let Some(n) = path_to_node(doc, path) {
-            doc.set_attribute(n, "focused", "");
-        }
-    }
-}
-
-/// Re-render the current page at its last width (after control state changed).
 fn rerender_page(page: &Rc<RefCell<PageState>>) {
-    let (tab_id, w) = {
+    let (tab_id, width) = {
         let p = page.borrow();
         (p.tab_id, p.last_width.get())
     };
-    render_page(tab_id, page, if w > 0.0 { w } else { 960.0 });
+    render_page(tab_id, page, if width > 0.0 { width } else { 960.0 });
 }
 
-/// Apply an edit to the focused control's typed value, then re-render.
-fn edit_focused_value(
+fn with_document<T>(
     page: &Rc<RefCell<PageState>>,
-    path: &[usize],
-    edit: impl FnOnce(&mut String),
-) {
-    {
-        let p = page.borrow();
-        let mut vals = p.input_values.borrow_mut();
-        let e = vals.entry(path.to_vec()).or_default();
-        edit(e);
+    action: impl FnOnce(&mut Document) -> T,
+) -> Option<T> {
+    let slot = page.borrow().dom.clone();
+    let mut guard = slot.lock().unwrap();
+    guard.1.as_mut().map(action)
+}
+
+fn submission(
+    doc: &mut Document,
+    state: &FormState,
+    form: NodeId,
+    submitter: Option<Submitter>,
+) -> Option<Submission> {
+    state.apply(doc);
+    build_submission_with_files(doc, form, submitter, |node| {
+        state.files.get(&node_path(doc, node)).map(|files| files.as_ref())
+    })
+}
+
+fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
+    let request = with_document(page, |doc| {
+        let control = path_to_node(doc, path)?;
+        if is_disabled(doc, control) {
+            return None;
+        }
+        let form = form_owner(doc, control)?;
+        let default = default_submitter(doc, form);
+        let submitter = if let Some(node) = default {
+            if is_disabled(doc, node) {
+                return None;
+            }
+            Some(Submitter { node, image_coordinates: (0, 0) })
+        } else {
+            let text_controls = doc.get_elements_by_tag_name("input").into_iter().filter(|&node| {
+                text_like(doc, node) && form_owner(doc, node) == Some(form)
+            }).take(2).count();
+            if text_controls > 1 {
+                return None;
+            }
+            None
+        };
+        submission(doc, &page.borrow().forms, form, submitter)
+    }).flatten();
+    if let Some(request) = request {
+        let tab_id = page.borrow().tab_id;
+        load_request(tab_id, page, request, entry, status);
     }
+}
+
+fn edit_focused_value(page: &Rc<RefCell<PageState>>, path: &[usize], edit: impl FnOnce(&mut String)) {
+    if with_document(page, |doc| page.borrow_mut().forms.edit(doc, path, edit)) == Some(true) {
+        rerender_page(page);
+    }
+}
+
+fn focus_next_control(tab: &Tab, backward: bool) -> bool {
+    let page = &tab.page;
+    let target = with_document(page, |doc| {
+        let mut controls: Vec<_> = doc.get_elements_by_tag_name("*").into_iter()
+            .filter(|&node| labelable(doc, node) && !is_disabled(doc, node))
+            .filter_map(|node| {
+                let index = doc.get_attribute(node, "tabindex")
+                    .and_then(|value| value.trim().parse::<i32>().ok()).unwrap_or(0);
+                (index >= 0).then_some((index == 0, index, node))
+            }).collect();
+        controls.sort_by_key(|&(ordinary, index, _)| (ordinary, index));
+        if backward {
+            controls.reverse();
+        }
+        let current = page.borrow().forms.focus.as_deref().and_then(|path| path_to_node(doc, path));
+        let next = current.and_then(|node| controls.iter().position(|entry| entry.2 == node))
+            .map_or(0, |index| index + 1);
+        if let Some(&(_, _, node)) = controls.get(next) {
+            page.borrow_mut().forms.focus_control(doc, node);
+            Some(node)
+        } else {
+            page.borrow_mut().forms.focus = None;
+            None
+        }
+    }).flatten();
+
+    rerender_page(page);
+    if let Some(node) = target {
+        if let (Some((_, y, _, height)), Some(scrolled)) = (
+            control_rect(page, node),
+            tab.webview.ancestor(ScrolledWindow::static_type()).and_then(|w| w.downcast::<ScrolledWindow>().ok()),
+        ) {
+            let adjustment = scrolled.vadjustment();
+            if y < adjustment.value() {
+                adjustment.set_value(y);
+            } else if y + height > adjustment.value() + adjustment.page_size() {
+                adjustment.set_value(y + height - adjustment.page_size());
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn control_rect(page: &Rc<RefCell<PageState>>, node: NodeId) -> Option<(f64, f64, f64, f64)> {
+    fn find(box_node: &donnatella_layout::BoxNode, id: NodeId) -> Option<(f64, f64, f64, f64)> {
+        if box_node.element == Some(id) && box_node.width > 0.0 && box_node.height > 0.0 {
+            Some((box_node.x, box_node.y, box_node.width, box_node.height))
+        } else {
+            box_node.children.iter().find_map(|child| find(child, id))
+        }
+    }
+    let slot = page.borrow().tree.clone();
+    let guard = slot.lock().unwrap();
+    guard.as_ref().and_then(|tree| find(&tree.root, node))
+}
+
+enum ControlAction {
+    None,
+    Refresh,
+    Submit(Submission),
+    Select { path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
+    Upload { path: NodePath, multiple: bool, accept: Option<String> },
+}
+
+fn activate_control(
+    doc: &mut Document,
+    state: &mut FormState,
+    node: NodeId,
+    image_coordinates: (u32, u32),
+) -> ControlAction {
+    if is_disabled(doc, node) {
+        return if state.focus.take().is_some() {
+            ControlAction::Refresh
+        } else {
+            ControlAction::None
+        };
+    }
+    state.focus_control(doc, node);
+    let tag = doc.element_name(node).unwrap_or("");
+    let ty = input_type(doc, node);
+    if tag == "input" && matches!(ty.as_str(), "checkbox" | "radio") {
+        state.toggle(doc, node);
+    } else if tag == "select" {
+        state.apply(doc);
+        return ControlAction::Select {
+            path: node_path(doc, node),
+            choices: options(doc, node),
+            multiple: doc.has_attribute(node, "multiple"),
+        };
+    } else if tag == "input" && ty == "file" {
+        return ControlAction::Upload {
+            path: node_path(doc, node),
+            multiple: doc.has_attribute(node, "multiple"),
+            accept: doc.get_attribute(node, "accept").map(str::to_owned),
+        };
+    } else if matches!(tag, "input" | "button") && ty == "reset" {
+        if let Some(form) = form_owner(doc, node) {
+            state.reset(doc, form);
+        }
+    } else if is_submit_button(doc, node) {
+        if let Some(request) = form_owner(doc, node).and_then(|form| {
+            submission(doc, state, form, Some(Submitter { node, image_coordinates }))
+        }) {
+            return ControlAction::Submit(request);
+        }
+    }
+    ControlAction::Refresh
+}
+
+fn perform_control_action(
+    action: ControlAction,
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    x: f64,
+    y: f64,
+    entry: &Entry,
+    status: &Label,
+) {
+    match action {
+        ControlAction::None => {}
+        ControlAction::Refresh => rerender_page(page),
+        ControlAction::Submit(request) => {
+            let tab_id = page.borrow().tab_id;
+            load_request(tab_id, page, request, entry, status);
+        }
+        ControlAction::Select { path, choices, multiple } => {
+            let seq = page.borrow().navigation_seq;
+            let page = Rc::downgrade(page);
+            form_widgets::show_select(widget, x, y, choices, multiple, move |option, active| {
+                let Some(page) = page.upgrade() else { return };
+                if page.borrow().navigation_seq != seq {
+                    return;
+                }
+                with_document(&page, |doc| {
+                    if let Some(node) = path_to_node(doc, &path) {
+                        page.borrow_mut().forms.select(doc, node, option, active);
+                    }
+                });
+                rerender_page(&page);
+            });
+        }
+        ControlAction::Upload { path, multiple, accept } => {
+            let seq = page.borrow().navigation_seq;
+            let page = Rc::downgrade(page);
+            let status = status.clone();
+            form_widgets::choose_files(widget, multiple, accept.as_deref(), move |result| {
+                let Some(page) = page.upgrade() else { return };
+                if page.borrow().navigation_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(files) => {
+                        page.borrow_mut().forms.files.insert(path, files.into());
+                        rerender_page(&page);
+                    }
+                    Err(message) => status.set_label(&message),
+                }
+            });
+        }
+    }
+}
+
+fn activate_focused_control(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
+    let action = with_document(&tab.page, |doc| {
+        let node = path_to_node(doc, path)?;
+        let rect = control_rect(&tab.page, node);
+        let action = activate_control(doc, &mut tab.page.borrow_mut().forms, node, (0, 0));
+        Some((action, rect))
+    }).flatten();
+    if let Some((action, rect)) = action {
+        let (x, y) = rect.map_or((0.0, 0.0), |(x, y, width, height)| (x + width / 2.0, y + height));
+        perform_control_action(action, &tab.page, &tab.webview, x, y, entry, status);
+    }
+}
+
+fn move_select(tab: &Tab, path: &[usize], forward: bool) {
+    let page = &tab.page;
+    with_document(page, |doc| {
+        let Some(select) = path_to_node(doc, path) else { return };
+        if doc.has_attribute(select, "multiple") || is_disabled(doc, select) {
+            return;
+        }
+        let mut state = page.borrow_mut();
+        state.forms.apply(doc);
+        let mut available: Vec<_> = options(doc, select).into_iter().filter(|option| !option.disabled).collect();
+        if !forward {
+            available.reverse();
+        }
+        let next = available.iter().position(|option| option.selected).map_or(0, |index| index + 1);
+        if let Some(option) = available.get(next) {
+            state.forms.select(doc, select, option.node, true);
+        }
+    });
     rerender_page(page);
 }
 
-/// Enter in a focused control: submit the enclosing form (GET).
-fn submit_focused_form(
-    page: &Rc<RefCell<PageState>>,
-    path: &[usize],
-    url_entry: &Entry,
-    status: &Label,
-) {
-    let dom_slot = page.borrow().dom.clone();
-    let doc = { dom_slot.lock().unwrap().1.take() };
-    let Some(mut doc) = doc else { return };
-    {
-        let p = page.borrow();
-        let focus = p.focus_path.borrow().clone();
-        let values = p.input_values.borrow().clone();
-        let checked = p.checked_paths.borrow().clone();
-        apply_control_state(&mut doc, &focus, &values, &checked);
-    }
-    let url = path_to_node(&doc, path)
-        .and_then(|n| ancestor_element(&doc, n, "form"))
-        .map(|f| form_get_url(&doc, f));
-    dom_slot.lock().unwrap().1 = Some(doc);
-    if let Some(url) = url {
-        let tab_id = page.borrow().tab_id;
-        load_url(tab_id, page, url, url_entry, status);
-    }
-}
-
-/// Hit test the last rendered tree at widget coords and act: navigate for
-/// links, submit for form buttons, focus/toggle form controls.
 fn handle_click(
     page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
     x: f64,
     y: f64,
     url_entry: &Entry,
     status: &Label,
 ) {
     let hit = {
-        let p = page.borrow();
-        let tree_guard = p.tree.lock().unwrap();
-        tree_guard
-            .as_ref()
-            .and_then(|t| donnatella_layout::hit_test(&t.root, x, y))
+        let state = page.borrow();
+        let guard = state.tree.lock().unwrap();
+        guard.as_ref().and_then(|tree| donnatella_layout::hit_test(&tree.root, x, y))
     };
     let Some(hit) = hit else { return };
-    // take the DOM snapshot (devtools slot) for ancestor walks
-    let doc = {
-        let dom_slot = page.borrow().dom.clone();
-        let mut guard = dom_slot.lock().unwrap();
-        guard.1.take()
-    };
-    let Some(doc) = doc else {
-        return;
-    };
-    // form control interaction first: focus text inputs, toggle checkboxes
-    if let Some(ctrl) = ancestor_control(&doc, hit) {
-        let path = node_path(&doc, ctrl);
-        if control_is_textlike(&doc, ctrl) {
-            {
-                let p = page.borrow();
-                p.focus_path.borrow_mut().replace(path.clone());
-                p.input_values
-                    .borrow_mut()
-                    .entry(path)
-                    .or_insert_with(|| doc.get_attribute(ctrl, "value").unwrap_or("").to_string());
-            }
-            let dom_slot = page.borrow().dom.clone();
-            dom_slot.lock().unwrap().1 = Some(doc);
-            rerender_page(page);
-            return;
+    let action = with_document(page, |doc| {
+        if let Some(control) = hit_control(doc, hit) {
+            let image_coordinates = control_rect(page, control)
+                .map_or((0, 0), |(left, top, _, _)| ((x - left).max(0.0) as u32, (y - top).max(0.0) as u32));
+            return activate_control(doc, &mut page.borrow_mut().forms, control, image_coordinates);
         }
-        if control_is_check(&doc, ctrl) {
-            {
-                let p = page.borrow();
-                let mut cp = p.checked_paths.borrow_mut();
-                let cur = cp
-                    .entry(path)
-                    .or_insert_with(|| doc.has_attribute(ctrl, "checked"));
-                *cur = !*cur;
-                p.focus_path.borrow_mut().take();
-            }
-            let dom_slot = page.borrow().dom.clone();
-            dom_slot.lock().unwrap().1 = Some(doc);
-            rerender_page(page);
-            return;
+        let focused = page.borrow_mut().forms.focus.take().is_some();
+        if let Some(href) = ancestor_element(doc, hit, "a").and_then(|a| doc.get_attribute(a, "href")) {
+            let base = doc.url.as_deref().unwrap_or("");
+            let url = donnatella_net::Url::parse(base).and_then(|base| base.join(href))
+                .map_or_else(|_| href.to_owned(), |url| url.to_string());
+            return ControlAction::Submit(Submission::Get { url });
         }
-    } else {
-        // clicked non-control content: blur any focused control
-        page.borrow().focus_path.borrow_mut().take();
-    }
-    let result = (|| -> Option<String> {
-        // link?
-        if let Some(a) = ancestor_element(&doc, hit, "a") {
-            if let Some(href) = doc.get_attribute(a, "href") {
-                let base = doc.url.clone().unwrap_or_default();
-                return donnatella_net::Url::parse(&base)
-                    .and_then(|b| b.join(href))
-                    .map(|u| u.to_string())
-                    .ok()
-                    .or(Some(href.to_string()));
-            }
-        }
-        // form submit button?
-        let is_submit = |n: donnatella_dom::NodeId| -> bool {
-            match doc.kind(n) {
-                donnatella_dom::NodeKind::Element { name, .. } => {
-                    if name == "button" {
-                        return doc
-                            .get_attribute(n, "type")
-                            .map(|t| t.eq_ignore_ascii_case("submit"))
-                            .unwrap_or(true);
-                    }
-                    if name == "input" {
-                        return doc
-                            .get_attribute(n, "type")
-                            .map(|t| t.eq_ignore_ascii_case("submit") || t.eq_ignore_ascii_case("image"))
-                            .unwrap_or(false);
-                    }
-                    false
-                }
-                _ => false,
-            }
-        };
-        let mut n = hit;
-        let submit_node = loop {
-            if is_submit(n) {
-                break Some(n);
-            }
-            match doc.parent(n) {
-                Some(p) => n = p,
-                None => break None,
-            }
-        };
-        if let Some(sn) = submit_node {
-            if let Some(form) = ancestor_element(&doc, sn, "form") {
-                return Some(form_get_url(&doc, form));
-            }
-        }
-        None
-    })();
-    // put the DOM snapshot back
-    { let dom_slot = page.borrow().dom.clone(); dom_slot.lock().unwrap().1 = Some(doc); }
-    if let Some(url) = result {
-        let tab_id = page.borrow().tab_id;
-        load_url(tab_id, page, url, url_entry, status);
-    }
-}
-
-/// Build the GET submission URL for `form`: action + "?" + encoded fields.
-fn form_get_url(doc: &donnatella_dom::Document, form: donnatella_dom::NodeId) -> String {
-    let base = doc.url.clone().unwrap_or_default();
-    let action = doc.get_attribute(form, "action").unwrap_or("");
-    let mut target = donnatella_net::Url::parse(&base)
-        .and_then(|b| b.join(action))
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| action.to_string());
-    let mut pairs: Vec<String> = Vec::new();
-    let mut controls: Vec<donnatella_dom::NodeId> = Vec::new();
-    for tag in ["input", "textarea", "select"] {
-        controls.extend(doc.get_elements_by_tag_name(tag));
-    }
-    for c in controls {
-        // only controls inside this form
-        if ancestor_element(doc, c, "form") != Some(form) {
-            continue;
-        }
-        let Some(name) = doc.get_attribute(c, "name") else { continue };
-        if name.is_empty() {
-            continue;
-        }
-        let tag = match doc.kind(c) {
-            donnatella_dom::NodeKind::Element { name, .. } => name.clone(),
-            _ => continue,
-        };
-        let ty = doc
-            .get_attribute(c, "type")
-            .map(|t| t.to_ascii_lowercase())
-            .unwrap_or_default();
-        if tag == "input" {
-            if matches!(ty.as_str(), "checkbox" | "radio") && doc.get_attribute(c, "checked").is_none() {
-                continue;
-            }
-            if matches!(ty.as_str(), "submit" | "image" | "button" | "reset") {
-                continue;
-            }
-            // checkbox/radio default to "on" when no value attribute
-            let value = doc
-                .get_attribute(c, "value")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| if matches!(ty.as_str(), "checkbox" | "radio") { "on".to_string() } else { String::new() });
-            pairs.push(format!("{}={}", url_encode(name), url_encode(&value)));
-        } else if tag == "textarea" {
-            pairs.push(format!("{}={}", url_encode(name), url_encode(&doc.text_content(c))));
-        } else if tag == "select" {
-            // first selected option, else first option
-            let mut value = String::new();
-            for &opt in &doc.get_elements_by_tag_name("option") {
-                if ancestor_element(doc, opt, "select") != Some(c) {
-                    continue;
-                }
-                if value.is_empty() {
-                    value = doc.get_attribute(opt, "value").map(|s| s.to_string())
-                        .unwrap_or_else(|| doc.text_content(opt));
-                }
-                if doc.get_attribute(opt, "selected").is_some() {
-                    value = doc.get_attribute(opt, "value").map(|s| s.to_string())
-                        .unwrap_or_else(|| doc.text_content(opt));
-                    break;
-                }
-            }
-            pairs.push(format!("{}={}", url_encode(name), url_encode(&value)));
-        }
-    }
-    if !pairs.is_empty() {
-        let sep = if target.contains('?') { "&" } else { "?" };
-        target.push_str(sep);
-        target.push_str(&pairs.join("&"));
-    }
-    target
+        if focused { ControlAction::Refresh } else { ControlAction::None }
+    }).unwrap_or(ControlAction::None);
+    perform_control_action(action, page, widget, x, y, url_entry, status);
 }
 
 /// Hover: show the link target in the status bar.
@@ -1541,89 +1541,4 @@ fn show_source(window: &ApplicationWindow, tabs: &Rc<RefCell<Vec<Tab>>>, noteboo
     vbox.append(&sw);
     win.set_child(Some(&vbox));
     win.present();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const FORM_HTML: &str = r#"<!DOCTYPE html>
-<html><head><title>t</title></head>
-<body>
-<form action="/search" method="get">
-  <input type="text" name="q" value="">
-  <input type="checkbox" name="hl" checked>
-  <input type="submit" value="Go">
-</form>
-</body></html>"#;
-
-    fn form_doc() -> donnatella_dom::Document {
-        let mut doc = donnatella_html::parse(FORM_HTML);
-        doc.url = Some("https://example.com/".to_string());
-        doc
-    }
-
-    #[test]
-    fn node_path_round_trip() {
-        let doc = form_doc();
-        let inputs = doc.get_elements_by_tag_name("input");
-        assert_eq!(inputs.len(), 3);
-        for &inp in &inputs {
-            let path = node_path(&doc, inp);
-            assert_eq!(path_to_node(&doc, &path), Some(inp));
-        }
-        // distinct nodes -> distinct paths
-        let p0 = node_path(&doc, inputs[0]);
-        let p1 = node_path(&doc, inputs[1]);
-        assert_ne!(p0, p1);
-    }
-
-    #[test]
-    fn control_classification() {
-        let doc = form_doc();
-        let inputs = doc.get_elements_by_tag_name("input");
-        assert!(control_is_textlike(&doc, inputs[0]));
-        assert!(control_is_check(&doc, inputs[1]));
-        assert!(!control_is_textlike(&doc, inputs[1]));
-        assert!(!control_is_check(&doc, inputs[0]));
-        assert!(!control_is_textlike(&doc, inputs[2])); // submit
-        // default type (missing) is text
-        let mut d2 = donnatella_html::parse("<input name=x>");
-        let i = d2.get_elements_by_tag_name("input")[0];
-        assert!(control_is_textlike(&d2, i));
-    }
-
-    #[test]
-    fn apply_control_state_and_submit() {
-        let mut doc = form_doc();
-        let q = doc.get_elements_by_tag_name("input")[0];
-        let qpath = node_path(&doc, q);
-        let hl = doc.get_elements_by_tag_name("input")[1];
-        let hlpath = node_path(&doc, hl);
-        let mut values = std::collections::HashMap::new();
-        values.insert(qpath.clone(), "midnightbsd rocks".to_string());
-        let mut checked = std::collections::HashMap::new();
-        checked.insert(hlpath.clone(), false); // user unchecked it
-        let focus = Some(qpath.clone());
-        apply_control_state(&mut doc, &focus, &values, &checked);
-        // typed value visible on the element
-        assert_eq!(doc.get_attribute(q, "value"), Some("midnightbsd rocks"));
-        // unchecked override applied
-        assert!(doc.get_attribute(hl, "checked").is_none());
-        // focus marker set
-        assert!(doc.has_attribute(q, "focused"));
-        // form submission contains typed value, excludes unchecked box
-        let form = doc.get_elements_by_tag_name("form")[0];
-        let url = form_get_url(&doc, form);
-        assert!(url.starts_with("https://example.com/search?"), "url={url}");
-        assert!(url.contains("q=midnightbsd+rocks"), "url={url}");
-        assert!(!url.contains("hl="), "url={url}");
-    }
-
-    #[test]
-    fn url_encode_spaces_and_unicode() {
-        assert_eq!(url_encode("a b"), "a+b");
-        assert_eq!(url_encode("héllo"), "h%C3%A9llo");
-        assert_eq!(url_encode("a/b?c=d&e"), "a%2Fb%3Fc%3Dd%26e");
-    }
 }

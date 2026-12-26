@@ -4,6 +4,7 @@
 //! - `https://` — TLS via rustls with ALPN; HTTP/2 if negotiated, else HTTP/1.1
 //! - `file://`  — local file read
 //! - HTTP/0.9 and HTTP/1.0 are available via [`fetch_with_version`]
+//! - [`post_with`] submits a request body over HTTP/1.x
 //! - redirects (301/302/303/307/308) are followed up to `max_redirects`
 
 use std::io::Read;
@@ -77,9 +78,42 @@ pub fn fetch(url: &str) -> Result<FetchResponse> {
 }
 
 pub fn fetch_with(client: &Client, url: &str) -> Result<FetchResponse> {
+    request_with(client, url, None)
+}
+
+/// Submit a POST body over HTTP/1.1 or an explicitly selected HTTP/1.0.
+///
+/// Follows 301, 302 and 303 as GET, and preserves the method and body for
+/// 307 and 308. A transport or protocol error is returned without retrying
+/// the POST. Both the initial URL and its redirects must use HTTP or HTTPS.
+pub fn post_with(
+    client: &Client,
+    url: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<FetchResponse> {
+    http::HeaderValue::from_str(content_type)
+        .map_err(|_| Error::Http("invalid POST Content-Type".into()))?;
+    request_with(client, url, Some(PostBody { content_type, body }))
+}
+
+#[derive(Clone, Copy)]
+struct PostBody<'a> {
+    content_type: &'a str,
+    body: &'a [u8],
+}
+
+fn request_with(client: &Client, url: &str, mut post: Option<PostBody<'_>>) -> Result<FetchResponse> {
     let mut current = Url::parse(url)?;
+    let http_only = post.is_some();
     for _ in 0..=client.max_redirects {
-        let resp = fetch_once(client, &current)?;
+        if http_only && !matches!(current.scheme(), "http" | "https") {
+            return Err(Error::UnsupportedScheme(current.scheme().into()));
+        }
+        let resp = match post {
+            Some(post) => post_http(client, &current, post)?,
+            None => fetch_once(client, &current)?,
+        };
         // persist any cookies from this hop (including redirect hops)
         if matches!(current.scheme(), "http" | "https") {
             if let Some(store) = &client.cookies {
@@ -93,6 +127,9 @@ pub fn fetch_with(client: &Client, url: &str) -> Result<FetchResponse> {
         if resp.is_redirect() {
             if let Some(loc) = resp.header("location") {
                 current = current.join(loc)?;
+                if matches!(resp.status, 301 | 302 | 303) {
+                    post = None;
+                }
                 continue;
             }
         }
@@ -332,6 +369,33 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
     }
     let resp = http1::send(stream, &http1_req("GET", &target, version, client, cookie.as_deref()), &authority)?;
     Ok(into_fetch(resp, url.clone(), "http"))
+}
+
+fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResponse> {
+    let version = client.forced_version.unwrap_or(Version::Http11);
+    if version == Version::Http09 {
+        return Err(Error::Http("POST requires HTTP/1.0 or later".into()));
+    }
+    if url.scheme() == "http" && client.h2c_prior_knowledge && client.forced_version.is_none() {
+        return Err(Error::Http("POST over HTTP/2 cleartext is unsupported".into()));
+    }
+    let cookie = client
+        .cookies
+        .as_ref()
+        .and_then(|store| store.cookie_header(&url.to_string()));
+    let mut req = http1_req("POST", &url.request_target(), version, client, cookie.as_deref());
+    req.header("Content-Type", post.content_type);
+    let authority = url.authority();
+    let resp = if url.scheme() == "https" {
+        // Select HTTP/1.1 before sending anything so we can transmit the
+        // body once through the existing HTTP/1.x path.
+        let stream = tls_connect(url, client, &[b"http/1.1"])?;
+        http1::send_with_body(stream, &req, &authority, post.body)?
+    } else {
+        let stream = connect_tcp(url, client.timeout)?;
+        http1::send_with_body(stream, &req, &authority, post.body)?
+    };
+    Ok(into_fetch(resp, url.clone(), url.scheme()))
 }
 
 fn http1_req(method: &str, target: &str, version: Version, client: &Client, cookie: Option<&str>) -> http1::Request {

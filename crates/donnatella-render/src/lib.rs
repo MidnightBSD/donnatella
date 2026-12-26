@@ -310,6 +310,121 @@ fn radius_px(props: &ResolvedProps) -> [f64; 4] {
     ]
 }
 
+fn paint_form_control(
+    cr: &Context,
+    control: &BoxNode,
+    label: &str,
+    layout_for: &dyn Fn(&str) -> pango::Layout,
+) {
+    use donnatella_layout::box_tree::ControlKind;
+
+    let (x, y, w, h) = (control.x, control.y, control.width, control.height);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let appearance = control.control_appearance;
+    let disabled = appearance.disabled;
+    let focused = control.focused && !disabled;
+    let accent = if disabled { (0.52, 0.52, 0.52) } else { (0.10, 0.45, 0.91) };
+    let surface = if disabled { 0.93 } else { 1.0 };
+
+    match appearance.kind {
+        ControlKind::Checkbox { checked } | ControlKind::Radio { checked } => {
+            let radio = matches!(appearance.kind, ControlKind::Radio { .. });
+            let size = w.min(h);
+            let left = x + (w - size) / 2.0;
+            let top = y + (h - size) / 2.0;
+            let radius = size / 2.0;
+            let center_x = left + radius;
+            let center_y = top + radius;
+            if radio {
+                cr.arc(center_x, center_y, radius - 0.5_f64.min(radius), 0.0, std::f64::consts::TAU);
+            } else {
+                cr.rectangle(left + 0.5, top + 0.5, (size - 1.0).max(0.0), (size - 1.0).max(0.0));
+            }
+            if checked && !radio {
+                cr.set_source_rgb(accent.0, accent.1, accent.2);
+            } else {
+                cr.set_source_rgb(surface, surface, surface);
+            }
+            cr.fill_preserve().unwrap();
+            if focused || checked {
+                cr.set_source_rgb(accent.0, accent.1, accent.2);
+            } else {
+                cr.set_source_rgb(0.46, 0.46, 0.46);
+            }
+            cr.set_line_width(if focused { 2.0 } else { 1.0 });
+            cr.stroke().unwrap();
+            if checked && radio {
+                cr.arc(center_x, center_y, radius * 0.46, 0.0, std::f64::consts::TAU);
+                cr.fill().unwrap();
+            } else if checked {
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.set_line_width((size * 0.14).max(1.0));
+                cr.move_to(left + size * 0.22, top + size * 0.52);
+                cr.line_to(left + size * 0.41, top + size * 0.70);
+                cr.line_to(left + size * 0.78, top + size * 0.31);
+                cr.stroke().unwrap();
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    if !control.props.background.is_some_and(|color| color.a > 0.0) {
+        cr.rectangle(x, y, w, h);
+        cr.set_source_rgb(surface, surface, surface);
+        cr.fill_preserve().unwrap();
+        if focused {
+            cr.set_source_rgb(accent.0, accent.1, accent.2);
+        } else {
+            cr.set_source_rgb(0.46, 0.46, 0.46);
+        }
+        cr.set_line_width(if focused { 2.0 } else { 1.0 });
+        cr.stroke().unwrap();
+    }
+
+    let dropdown = matches!(appearance.kind, ControlKind::Select { dropdown: true, .. });
+    let textarea = matches!(appearance.kind, ControlKind::Textarea { .. });
+    let multiline = textarea || matches!(appearance.kind, ControlKind::Select { dropdown: false, .. });
+    if disabled {
+        cr.set_source_rgb(0.42, 0.42, 0.42);
+    } else {
+        set_color(cr, control.props.color);
+    }
+    if dropdown {
+        let cx = x + w - 8.0;
+        let cy = y + h / 2.0;
+        cr.move_to(cx - 3.0, cy - 1.0);
+        cr.line_to(cx, cy + 2.0);
+        cr.line_to(cx + 3.0, cy - 1.0);
+        cr.set_line_width(1.0);
+        cr.stroke().unwrap();
+    }
+    if label.is_empty() {
+        return;
+    }
+    let layout = layout_for(label);
+    let inset = if dropdown { 18.0 } else { 4.0 };
+    let label_width = (w - inset - 4.0).max(0.0);
+    if textarea {
+        layout.set_width((label_width * f64::from(SCALE)) as i32);
+        layout.set_wrap(pango::WrapMode::WordChar);
+    }
+    let text_y = if multiline {
+        y + 4.0
+    } else {
+        let (_, text_height) = layout.pixel_size();
+        y + ((h - f64::from(text_height)) / 2.0).max(0.0)
+    };
+    cr.save().unwrap();
+    cr.rectangle(x + 4.0, y, label_width, h);
+    cr.clip();
+    cr.move_to(x + 4.0, text_y);
+    pangocairo::functions::show_layout(cr, &layout);
+    cr.restore().unwrap();
+}
+
 fn paint_box_inner(
     cr: &Context,
     b: &BoxNode,
@@ -519,36 +634,8 @@ fn paint_box_inner(
                 return;
             }
         }
-        // form controls: white field with a border (unless a background is
-        // styled), plus the control's label clipped to the box
         if let Some(label) = &b.control_label {
-            let has_bg = b.props.background.map(|c| c.a > 0.0).unwrap_or(false);
-            if !has_bg {
-                cr.rectangle(b.x, b.y, b.width, b.height);
-                cr.set_source_rgb(1.0, 1.0, 1.0);
-                cr.fill_preserve().unwrap();
-                if b.focused {
-                    // focus ring
-                    cr.set_source_rgb(0.10, 0.45, 0.91);
-                    cr.set_line_width(2.0);
-                } else {
-                    cr.set_source_rgb(0.46, 0.46, 0.46);
-                    cr.set_line_width(1.0);
-                }
-                cr.stroke().unwrap();
-            }
-            if !label.is_empty() {
-                let layout = make_layout(cr, label, &b.props.font, 0.0, 0.0);
-                let (_, lh) = layout.pixel_size();
-                let lh = lh as f64;
-                set_color(cr, b.props.color);
-                cr.save().unwrap();
-                cr.rectangle(b.x + 2.0, b.y, (b.width - 4.0).max(0.0), b.height);
-                cr.clip();
-                cr.move_to(b.x + 4.0, b.y + ((b.height - lh) / 2.0).max(0.0));
-                pangocairo::functions::show_layout(cr, &layout);
-                cr.restore().unwrap();
-            }
+            paint_form_control(cr, b, label, &|label| make_layout(cr, label, &b.props.font, 0.0, 0.0));
             if clip {
                 cr.restore().unwrap();
             }

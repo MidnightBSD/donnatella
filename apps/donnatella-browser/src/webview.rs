@@ -42,14 +42,10 @@ pub struct PageState {
     /// Laid-out box tree of the last render, shared for hit testing
     /// (link clicks, devtools hover). Filled by the render worker.
     pub tree: std::sync::Arc<std::sync::Mutex<Option<donnatella_layout::BoxTree>>>,
-    /// DOM path (child indices from the document node) of the focused
-    /// form control. Paths are stable across re-parses of the same HTML.
-    pub focus_path: Rc<RefCell<Option<Vec<usize>>>>,
-    /// Typed values of text-like controls (input/textarea), keyed by DOM path.
-    pub input_values: Rc<RefCell<std::collections::HashMap<Vec<usize>, String>>>,
-    /// DOM paths of checkbox/radio controls the user toggled, with their
-    /// resulting on/off state (overrides the `checked` markup attribute).
-    pub checked_paths: Rc<RefCell<std::collections::HashMap<Vec<usize>, bool>>>,
+    pub(crate) forms: crate::form_state::FormState,
+    /// Sequence of the most recently requested navigation.
+    pub(crate) navigation_seq: u64,
+
 }
 
 pub struct WebViewImp {
@@ -119,6 +115,13 @@ mod imp {
                 }
             }
             self.parent_size_allocate(width, height, baseline);
+            let mut child = self.obj().first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if let Ok(popover) = widget.downcast::<gtk4::Popover>() {
+                    popover.present();
+                }
+            }
         }
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
@@ -159,7 +162,7 @@ impl WebView {
         let obj: Self = glib::Object::new();
         // focusable so the enclosing ScrolledWindow's key bindings
         // (arrows, Page Up/Down, Home/End) scroll the page
-        obj.set_can_focus(true);
+        obj.set_focusable(true);
         {
             let weak = obj.downgrade();
             let click = gtk4::GestureClick::new();

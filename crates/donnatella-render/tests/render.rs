@@ -375,3 +375,90 @@ fn size_less_gradient_and_svg_markers_use_marker_font_size() {
         assert_eq!(&data[offset..offset + 4], [255, 0, 0, 255]);
     }
 }
+
+fn control_pixels(html: &str) -> Vec<u8> {
+    let doc = donnatella_html::parse(html);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "", 340.0, &metrics);
+    let height = donnatella_render::content_height(&tree).ceil() as i32;
+    let mut surface = donnatella_render::render_to_surface(340, height, &tree).unwrap();
+    let pixels = surface.data().unwrap().to_vec();
+    pixels
+}
+
+#[test]
+fn passwords_mask_pixels_without_changing_the_dom_value() {
+    let first = control_pixels(r#"<input type="password" value="aaaaaa">"#);
+    let second = control_pixels(r#"<input type="PASSWORD" value="ZZZZZZ">"#);
+    let empty = control_pixels(r#"<input type="password" value="">"#);
+    assert_eq!(first, second);
+    assert_ne!(first, empty, "the password is visible as masking glyphs");
+
+    let text_first = control_pixels(r#"<input type="text" value="aaaaaa">"#);
+    let text_second = control_pixels(r#"<input type="text" value="ZZZZZZ">"#);
+    assert_ne!(text_first, text_second);
+    assert_ne!(first, text_first);
+
+    let doc = donnatella_html::parse(r#"<input type="password" value="a😊c">"#);
+    let input = doc.get_elements_by_tag_name("input")[0];
+    let tree = donnatella_layout::build_and_layout(&doc, "", 340.0, &PangoMetrics::new());
+    let control = find_control(&tree.root, input).unwrap();
+    assert_eq!(control.control_label.as_deref(), Some("•••"));
+    assert_eq!(doc.get_attribute(input, "value"), Some("a😊c"));
+}
+
+fn find_control(
+    node: &donnatella_layout::BoxNode,
+    element: donnatella_dom::NodeId,
+) -> Option<&donnatella_layout::BoxNode> {
+    if node.control_label.is_some() && node.element == Some(element) {
+        Some(node)
+    } else {
+        node.children.iter().find_map(|child| find_control(child, element))
+    }
+}
+
+#[test]
+fn toggles_paint_checked_radio_and_disabled_states() {
+    let unchecked = control_pixels(r#"<input type="checkbox" value="private">"#);
+    let other_value = control_pixels(r#"<input type="checkbox" value="other">"#);
+    let checked = control_pixels(r#"<input type="checkbox" checked>"#);
+    let disabled = control_pixels(r#"<input type="checkbox" checked disabled>"#);
+    let radio = control_pixels(r#"<input type="radio" checked>"#);
+    let empty_radio = control_pixels(r#"<input type="radio">"#);
+    assert_eq!(unchecked, other_value);
+    assert_ne!(unchecked, checked);
+    assert_ne!(checked, disabled);
+    assert_ne!(checked, radio);
+    assert_ne!(radio, empty_radio);
+}
+
+#[test]
+fn selects_and_textareas_paint_current_values() {
+    let doc = donnatella_html::parse(
+        r#"<select><option disabled>Disabled</option><optgroup disabled><option>Group disabled</option></optgroup><option label="Choice">Underlying value</option></select>
+           <select><option selected>Earlier</option><option selected>Final</option></select>
+           <select multiple><option selected>One</option><option>Ignored</option><option selected>Two</option></select>
+           <select multiple><option>Not selected</option></select>
+           <textarea rows=3 cols=10>  one
+two</textarea>"#,
+    );
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "", 340.0, &metrics);
+    let selects = doc.get_elements_by_tag_name("select");
+    for (select, expected) in selects.into_iter().zip(["Choice", "Final", "One\nTwo", ""]) {
+        assert_eq!(find_control(&tree.root, select).unwrap().control_label.as_deref(), Some(expected));
+    }
+    let textarea = doc.get_elements_by_tag_name("textarea")[0];
+    let control = find_control(&tree.root, textarea).unwrap();
+    assert_eq!(control.control_label.as_deref(), Some("  one\ntwo"));
+    assert!(control.height >= 3.0 * metrics.natural_line_height(&control.props.font));
+
+    let multiple = control_pixels("<textarea>One\nTwo</textarea>");
+    let one_line = control_pixels("<textarea>One Two</textarea>");
+    assert_ne!(multiple, one_line);
+    assert_eq!(
+        control_pixels("<select><option selected>Current</option><option>Ignored</option></select>"),
+        control_pixels("<select><option selected>Current</option><option>Different</option></select>"),
+    );
+}

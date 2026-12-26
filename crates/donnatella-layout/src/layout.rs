@@ -10,7 +10,7 @@
 use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
-    ClearSide, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Position,
+    ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Position,
     ResolvedProps, TableLayout, TableRules, TextAlign, VAlign,
 };
 use donnatella_css::{Color, FontSpec, Length};
@@ -2193,6 +2193,18 @@ fn layout_table_f(
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let css_w = b.props.width.map(|w| l.resolve_len(&w, &b.props, None));
     let css_h = b.props.height.map(|h| l.resolve_len(&h, &b.props, l.viewport_height.get()));
+    let control_size = match b.control_appearance.kind {
+        ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => Some((13.0, 13.0)),
+        ControlKind::Textarea { cols, rows } => {
+            let char_width = l.metrics.text_width("0", &b.props.font);
+            Some((char_width * f64::from(cols) + 8.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0))
+        }
+        ControlKind::Select { rows, .. } => Some((300.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0)),
+        ControlKind::Text => None,
+    };
+    if let Some((width, height)) = control_size {
+        return (css_w.unwrap_or(width), css_h.unwrap_or(height));
+    }
     let (attr_w, attr_h) = b.attr_size.unwrap_or((0.0, 0.0));
     let (nat_w, nat_h) = b.natural_size.unwrap_or((0.0, 0.0));
     let has_attr_w = b.attr_size.map(|(w, _)| w > 0.0).unwrap_or(false);
@@ -2532,8 +2544,7 @@ struct InlineItem {
     fixed_w: f64,
     element: Option<NodeId>,
     alt_text: Option<String>,
-    /// form-control label (input value / button text), carried from the box
-    control_label: Option<String>,
+    control: Option<(String, ControlAppearance, bool)>,
     font: FontSpec,
     color: donnatella_css::Color,
     line_height: f64,
@@ -2555,7 +2566,7 @@ impl InlineItem {
             fixed_w: 0.0,
             element: self.element,
             alt_text: None,
-            control_label: None,
+            control: None,
             font: self.font.clone(),
             color: self.color,
             line_height: self.line_height,
@@ -2609,7 +2620,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<Inl
                         fixed_w: marker_image_gap(l, &b.props),
                         element: b.element,
                         alt_text: None,
-                        control_label: None,
+                        control: None,
                         font: b.props.font.clone(),
                         color: b.props.color,
                         line_height: l.line_height_px(&b.props).max(h),
@@ -2630,7 +2641,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<Inl
                     fixed_w: 0.0,
                     element: b.element,
                     alt_text: None,
-                    control_label: None,
+                    control: None,
                     font: b.props.font.clone(),
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props),
@@ -2673,7 +2684,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<Inl
                     fixed_w: 0.0,
                     element: b.element,
                     alt_text: b.alt_text.clone(),
-                    control_label: b.control_label.clone(),
+                    control: b.control_label.map(|label| (label, b.control_appearance, b.focused)),
                     font: b.props.font.clone(),
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props).max(h),
@@ -2707,7 +2718,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<Inl
                     element,
                     alt_text: None,
                     font,
-                    control_label: None,
+                    control: None,
                     color,
                     line_height: lh,
                     force_break: false,
@@ -2852,7 +2863,11 @@ impl<'f> LineBuilder<'f> {
                 b.height = h0;
                 b.text = item.text.unwrap_or_default();
                 b.alt_text = item.alt_text;
-                b.control_label = item.control_label;
+                if let Some((label, appearance, focused)) = item.control {
+                    b.control_label = Some(label);
+                    b.control_appearance = appearance;
+                    b.focused = focused;
+                }
                 if let Some((rw, rh)) = item.replaced {
                     b.width = rw;
                     b.height = rh;

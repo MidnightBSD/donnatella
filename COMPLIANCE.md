@@ -477,6 +477,28 @@ exactly. Scripted coverage and 36 static differences remain open.
   nearly empty until boa can run that script — pre-existing JS limitation,
   not a layout regression.
 
+## HTML form interaction and submission
+
+- Password controls paint a mask while retaining the original value for
+  submission. Checkbox and radio appearance reflects checked and disabled
+  state. Textareas keep their initial text, accept line breaks, and use
+  `rows`/`cols` for default size. Selects display the current options and
+  open a GTK chooser for single and multiple selection.
+- Browser form state handles labels, Tab and Shift-Tab, readonly inputs,
+  disabled controls including fieldset descendants, radio groups, and
+  reset. File inputs use a GTK file chooser. Uploads carry the selected
+  file's basename and contents.
+- Successful controls are collected in document order, including externally
+  associated controls and the activated submitter. HTTP(S) forms support
+  GET and POST with URL-encoded, multipart, and plain-text POST bodies.
+  POST uses HTTP/1.x, and redirects preserve or change the method according
+  to the response status.
+- Verified in isolated GTK/Xvfb against a loopback server. Tests covered
+  GET escaping, multipart POST, textarea edits, disabled/readonly state,
+  labels, single-choice radio grouping, multiple selected values, and
+  reset. Render and transport tests cover password masks and HTTPS POST.
+  Native validation and the full scripted form-event lifecycle remain open.
+
 ## Update: yahoo.com renders (parser + layout fixes)
 
 - **HTML parser — `in_button_scope` boundary bug**: `in_button_scope(target)`
