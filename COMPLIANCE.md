@@ -505,6 +505,14 @@ All three independent controls pass. Both sides of the gradient fixture
 paint the expected blue marker, and the marker quotes fixture matches
 exactly. Scripted coverage and 36 static differences remain open.
 
+The HTML list DOM interfaces expose `ol.start`, `ol.reversed`, `li.value`,
+and the applicable legacy `type` and `compact` attributes. Ordered-list
+numbering and DOM getters share the same integer parsing rules. A reversed
+list with no `start` attribute reports `start === 1` through its DOM getter
+and starts rendering at its list length. All 39 assertion groups from six
+pinned list WPT files passed in the dump CLI with a local assertion shim.
+[HTML list interfaces](https://html.spec.whatwg.org/multipage/grouping-content.html#the-ol-element).
+
 ## Update: phase 8 — CSS flexbox + google.com rendering fixes
 
 - **Flexbox** (`display: flex`/`inline-flex`): `layout_flex_f` in

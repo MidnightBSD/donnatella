@@ -23,6 +23,12 @@ pub(super) enum Interface {
     IFrame,
     Frame,
     FrameSet,
+    OrderedList,
+    UnorderedList,
+    DefinitionList,
+    Menu,
+    Directory,
+    ListItem,
 }
 
 impl Interface {
@@ -46,6 +52,12 @@ impl Interface {
             "iframe" => Some(Self::IFrame),
             "frame" => Some(Self::Frame),
             "frameset" => Some(Self::FrameSet),
+            "ol" => Some(Self::OrderedList),
+            "ul" => Some(Self::UnorderedList),
+            "dl" => Some(Self::DefinitionList),
+            "menu" => Some(Self::Menu),
+            "dir" => Some(Self::Directory),
+            "li" => Some(Self::ListItem),
             _ => None,
         }
     }
@@ -57,7 +69,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 15]);
+struct Prototypes([JsObject; 21]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -66,6 +78,7 @@ enum Reflection {
     DomUrl,
     Boolean,
     Unsigned,
+    Signed(i32),
     NullAsEmptyString,
     Enumerated(&'static [&'static str], &'static str),
 }
@@ -87,6 +100,7 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     let long_desc = ("longDesc", "longdesc", UsvUrl);
     let margin_height = ("marginHeight", "marginheight", NullAsEmptyString);
     let margin_width = ("marginWidth", "marginwidth", NullAsEmptyString);
+    let compact = ("compact", "compact", Boolean);
     for (interface, name, attributes) in [
         (
             Interface::Base,
@@ -175,6 +189,16 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
             "HTMLFrameSetElement",
             &[("rows", "rows", DomString), ("cols", "cols", DomString)][..],
         ),
+        (
+            Interface::OrderedList,
+            "HTMLOListElement",
+            &[compact, ("reversed", "reversed", Boolean), ("start", "start", Signed(1)), media_type][..],
+        ),
+        (Interface::UnorderedList, "HTMLUListElement", &[compact, media_type][..]),
+        (Interface::DefinitionList, "HTMLDListElement", &[compact][..]),
+        (Interface::Menu, "HTMLMenuElement", &[compact][..]),
+        (Interface::Directory, "HTMLDirectoryElement", &[compact][..]),
+        (Interface::ListItem, "HTMLLIElement", &[("value", "value", Signed(0)), media_type][..]),
     ] {
         let prototype = &prototypes[interface as usize];
         let name = js_string!(name);
@@ -222,6 +246,7 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
                     UsvUrl | DomUrl => reflect_url(&doc, node, attribute),
                     Boolean => Ok(value.is_some().into()),
                     Unsigned => Ok(value.and_then(parse_unsigned).unwrap_or(0).into()),
+                    Signed(default) => Ok(value.and_then(donnatella_dom::parse_html_integer).unwrap_or(default).into()),
                     DomString | NullAsEmptyString => Ok(JsString::from(value.unwrap_or("")).into()),
                     Enumerated(keywords, fallback) => {
                         let keyword = value.and_then(|value| {
@@ -241,6 +266,7 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
                         let number = input.to_u32(ctx)?;
                         Some(i32::try_from(number).unwrap_or(0).to_string())
                     }
+                    Signed(_) => Some(input.to_i32(ctx)?.to_string()),
                     UsvUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
                     NullAsEmptyString if input.is_null() => Some(String::new()),
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),

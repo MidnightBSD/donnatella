@@ -47,13 +47,6 @@ fn parse_directives(value: &str, property: Property) -> Option<Vec<Directive>> {
     Some(directives)
 }
 
-fn html_integer(value: &str) -> Option<i32> {
-    let value = value.trim_start_matches(['\t', '\n', '\x0C', '\r', ' ']);
-    let sign = usize::from(value.starts_with(['+', '-']));
-    let digits = value[sign..].bytes().take_while(u8::is_ascii_digit).count();
-    value[..sign + digits].parse().ok()
-}
-
 fn html_hint(doc: &Document, node: NodeId, property: Property) -> Option<Directive> {
     let NodeKind::Element {
         name,
@@ -68,7 +61,7 @@ fn html_hint(doc: &Document, node: NodeId, property: Property) -> Option<Directi
             let reversed = doc.has_attribute(node, "reversed");
             let start = doc
                 .get_attribute(node, "start")
-                .and_then(html_integer)
+                .and_then(donnatella_dom::parse_html_integer)
                 .map(i64::from);
             let start = if reversed {
                 start.map(|value| value + 1)
@@ -82,7 +75,7 @@ fn html_hint(doc: &Document, node: NodeId, property: Property) -> Option<Directi
             start: Some(0),
         },
         (Property::Set, "li") => {
-            Change::Set(doc.get_attribute(node, "value").and_then(html_integer)?)
+            Change::Set(doc.get_attribute(node, "value").and_then(donnatella_dom::parse_html_integer)?)
         }
         _ => return None,
     };

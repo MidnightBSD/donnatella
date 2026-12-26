@@ -235,7 +235,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("baseURI", el_get_base_uri, None)?;
         accessor("classList", el_get_class_list, None)?;
         accessor("style", el_get_style, None)?;
-        if !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param)) {
+        if !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param | metadata::Interface::ListItem)) {
             accessor("value", el_get_value, Some(el_set_value))?;
         }
         if metadata == Some(metadata::Interface::Object) {
@@ -312,7 +312,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if is_form {
             accessor("onreset", output::get_reset_handler, Some(output::set_reset_handler))?;
         }
-        accessor("type", el_get_type, Some(el_set_type))?;
+        if !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList | metadata::Interface::ListItem)) {
+            accessor("type", el_get_type, Some(el_set_type))?;
+        }
         if host.doc.borrow().template_content(node).is_some() {
             accessor("content", el_get_template_content, None)?;
         }
