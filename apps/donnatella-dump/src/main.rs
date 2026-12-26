@@ -34,12 +34,29 @@ fn store() -> Arc<donnatella_storage::Store> {
 }
 
 /// Fetch with the shared cookie jar: sends `Cookie`, stores `Set-Cookie`.
+/// Rewrite URL prefixes per `DONNATELLA_URL_MAP="from=to;from=to"` — used by
+/// the WPT harness so absolute `/fonts/...` / `/resources/...` references in
+/// tests resolve into the local WPT checkout when rendering over file://.
+fn map_url(url: &str) -> String {
+    if let Ok(map) = std::env::var("DONNATELLA_URL_MAP") {
+        for pair in map.split(';') {
+            if let Some((from, to)) = pair.split_once('=') {
+                if !from.is_empty() && url.starts_with(from) {
+                    return format!("{}{}", to, &url[from.len()..]);
+                }
+            }
+        }
+    }
+    url.to_string()
+}
+
 fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
+    let url = map_url(url);
     let client = donnatella_net::Client {
         cookies: Some(store()),
         ..Default::default()
     };
-    donnatella_net::fetch_with(&client, url).ok()
+    donnatella_net::fetch_with(&client, &url).ok()
 }
 
 fn main() -> ExitCode {

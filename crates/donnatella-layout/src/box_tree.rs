@@ -344,6 +344,27 @@ pub enum TextAlign {
     Center,
     Right,
     Justify,
+    /// logical: start edge (left in ltr, right in rtl)
+    Start,
+    /// logical: end edge
+    End,
+    /// like start but based on the parent's direction (approximated as start)
+    MatchParent,
+    /// justify all lines including the last
+    JustifyAll,
+}
+
+/// CSS `direction` (ltr/rtl) — resolves logical text-align values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Ltr,
+    Rtl,
+}
+
+impl Default for Direction {
+    fn default() -> Self {
+        Direction::Ltr
+    }
 }
 
 /// CSS `float` (basic left/right support).
@@ -472,7 +493,66 @@ pub struct TextDecoration {
     pub line_through: bool,
 }
 
-/// `text-transform` (inherited).
+/// CSS `white-space` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+    BreakSpaces,
+}
+
+impl Default for WhiteSpace {
+    fn default() -> Self {
+        WhiteSpace::Normal
+    }
+}
+
+impl WhiteSpace {
+    pub fn preserves_spaces(self) -> bool {
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces)
+    }
+    pub fn preserves_newlines(self) -> bool {
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine)
+    }
+    pub fn wraps(self) -> bool {
+        !matches!(self, WhiteSpace::Nowrap | WhiteSpace::Pre)
+    }
+}
+
+// CSS `word-break`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordBreak {
+    Normal,
+    BreakAll,
+    KeepAll,
+}
+
+impl Default for WordBreak {
+    fn default() -> Self {
+        WordBreak::Normal
+    }
+}
+
+/// CSS `line-break`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineBreak {
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+impl Default for LineBreak {
+    fn default() -> Self {
+        LineBreak::Auto
+    }
+}
+
+/// CSS `text-transform` (inherited).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextTransform {
     None,
@@ -584,9 +664,16 @@ pub struct ResolvedProps {
     pub font: FontSpec,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
+    /// `text-align-last` (None = auto: like start, except justify stays un-justified)
+    pub text_align_last: Option<TextAlign>,
+    pub direction: Direction,
     /// Inline direction, used to lay out table columns.
     pub direction_rtl: bool,
     pub white_space_pre: bool,
+    /// full `white-space` model (normal/nowrap/pre/pre-wrap/pre-line/break-spaces)
+    pub white_space: WhiteSpace,
+    /// `tab-size` (number of space widths per tab stop)
+    pub tab_size: f64,
     pub float: FloatSide,
     pub position: Position,
     pub clear: ClearSide,
@@ -627,6 +714,10 @@ pub struct ResolvedProps {
     pub word_spacing: Length,
     /// `text-transform` (inherited)
     pub text_transform: TextTransform,
+    /// `word-break` (inherited)
+    pub word_break: WordBreak,
+    /// `line-break` (inherited)
+    pub line_break: LineBreak,
     /// `visibility` (inherited)
     pub visibility: Visibility,
     /// `z-index` (`None` = auto)
@@ -688,10 +779,15 @@ impl Default for ResolvedProps {
             color: Color::BLACK,
             font: FontSpec::default(),
             line_height: LineHeight::Normal,
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
+            text_align_last: None,
+            direction: Direction::Ltr,
             direction_rtl: false,
             white_space_pre: false,
+            white_space: WhiteSpace::Normal,
             float: FloatSide::None,
+            tab_size: 8.0,
+
             position: Position::Static,
             clear: ClearSide::None,
             offset: [None; 4],
@@ -716,6 +812,8 @@ impl Default for ResolvedProps {
             letter_spacing: Length::Px(0.0),
             word_spacing: Length::Px(0.0),
             text_transform: TextTransform::None,
+            word_break: WordBreak::Normal,
+            line_break: LineBreak::Auto,
             visibility: Visibility::Visible,
             z_index: None,
             list_style_type: ListStyleType::Disc,
@@ -1410,14 +1508,36 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             }
         }
     };
+    fn parse_align(v: Option<&str>) -> Option<TextAlign> {
+        Some(match v?.trim() {
+            "left" => TextAlign::Left,
+            "center" => TextAlign::Center,
+            "right" => TextAlign::Right,
+            "justify" => TextAlign::Justify,
+            "start" => TextAlign::Start,
+            "end" => TextAlign::End,
+            "match-parent" => TextAlign::MatchParent,
+            "justify-all" => TextAlign::JustifyAll,
+            _ => return None,
+        })
+    }
     p.direction_rtl = get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
-    p.text_align = match get("text-align").unwrap_or("left") {
-        "center" => TextAlign::Center,
-        "right" => TextAlign::Right,
-        "justify" => TextAlign::Justify,
-        _ => TextAlign::Left,
+    p.direction = match get("direction").unwrap_or("ltr") {
+        "rtl" => Direction::Rtl,
+        _ => Direction::Ltr,
     };
-    p.white_space_pre = get("white-space") == Some("pre") || get("white-space") == Some("pre-wrap");
+    p.text_align = parse_align(get("text-align")).unwrap_or(TextAlign::Start);
+    p.text_align_last = get("text-align-last").and_then(|v| parse_align(Some(v)));
+    p.white_space = match get("white-space").unwrap_or("normal") {
+        "nowrap" => WhiteSpace::Nowrap,
+        "pre" => WhiteSpace::Pre,
+        "pre-wrap" => WhiteSpace::PreWrap,
+        "pre-line" => WhiteSpace::PreLine,
+        "break-spaces" => WhiteSpace::BreakSpaces,
+        _ => WhiteSpace::Normal,
+    };
+    p.white_space_pre = p.white_space.preserves_spaces();
+    p.tab_size = get("tab-size").and_then(|v| v.trim().parse::<f64>().ok()).filter(|&n| n > 0.0).unwrap_or(8.0);
     p.float = match get("float") {
         Some("left") => FloatSide::Left,
         Some("right") => FloatSide::Right,
@@ -1480,6 +1600,17 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.text_indent = len_prop("text-indent").unwrap_or(Length::Px(0.0));
     p.letter_spacing = len_prop("letter-spacing").unwrap_or(Length::Px(0.0)); // "normal" -> 0
     p.word_spacing = len_prop("word-spacing").unwrap_or(Length::Px(0.0));
+    p.word_break = match get("word-break").unwrap_or("normal") {
+        "break-all" => WordBreak::BreakAll,
+        "keep-all" => WordBreak::KeepAll,
+        _ => WordBreak::Normal,
+    };
+    p.line_break = match get("line-break").unwrap_or("auto") {
+        "loose" => LineBreak::Loose,
+        "strict" => LineBreak::Strict,
+        "anywhere" => LineBreak::Anywhere,
+        _ => LineBreak::Auto,
+    };
     p.text_transform = match get("text-transform").unwrap_or("none") {
         "uppercase" => TextTransform::Uppercase,
         "lowercase" => TextTransform::Lowercase,
@@ -1770,8 +1901,30 @@ pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) ->
     if style.get("text-indent").is_none() {
         p.text_indent = parent.text_indent;
     }
+    if style.get("white-space").is_none() {
+        p.white_space = parent.white_space;
+        p.white_space_pre = parent.white_space_pre;
+    }
+    if style.get("tab-size").is_none() {
+        p.tab_size = parent.tab_size;
+    }
     if style.get("text-transform").is_none() {
         p.text_transform = parent.text_transform;
+    }
+    if style.get("word-break").is_none() {
+        p.word_break = parent.word_break;
+    }
+    if style.get("line-break").is_none() {
+        p.line_break = parent.line_break;
+    }
+    if style.get("text-align").is_none() {
+        p.text_align = parent.text_align;
+    }
+    if style.get("text-align-last").is_none() {
+        p.text_align_last = parent.text_align_last;
+    }
+    if style.get("direction").is_none() {
+        p.direction = parent.direction;
     }
     p
 }
@@ -1993,6 +2146,7 @@ fn pseudo_box(
                 letter_spacing: b.props.letter_spacing,
                 word_spacing: b.props.word_spacing,
                 white_space_pre: b.props.white_space_pre,
+                white_space: b.props.white_space,
                 ..Default::default()
             },
         );
@@ -2114,6 +2268,7 @@ fn list_marker(
             letter_spacing: item.props.letter_spacing,
             word_spacing: item.props.word_spacing,
             white_space_pre: true,
+            white_space: WhiteSpace::Pre,
             visibility: item.props.visibility,
             ..Default::default()
         },
@@ -2272,10 +2427,16 @@ fn build_children_with(
                             font: font.clone(),
                             color,
                             text_align: align,
+                            text_align_last: parent.text_align_last,
+                            direction: parent.direction,
+                            word_break: parent.word_break,
+                            line_break: parent.line_break,
                             text_decoration: parent.text_decoration,
                             letter_spacing: parent.letter_spacing,
                             word_spacing: parent.word_spacing,
                             white_space_pre: parent.white_space_pre,
+                            white_space: parent.white_space,
+                            tab_size: parent.tab_size,
                             visibility: parent.visibility,
                             ..Default::default()
                         },
@@ -2587,7 +2748,7 @@ fn build_children_with(
                 if is_row {
                     // HTML4 presentational attributes on rows (CSS wins);
                     // `valign` is inherited by cells that don't set their own
-                    if style.get("text-align").is_none() && b.props.text_align != TextAlign::Left {
+                    if style.get("text-align").is_none() && b.props.text_align != TextAlign::Start {
                         for c in &mut b.children {
                             if c.kind == BoxKind::TableCell {
                                 let own = match c.element {
@@ -2909,10 +3070,17 @@ fn make_anonymous_row(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode
         ResolvedProps {
             display: Display::TableRow,
             text_align: align,
+            text_align_last: parent.text_align_last,
+            direction: parent.direction,
+            word_break: parent.word_break,
+            line_break: parent.line_break,
             text_indent: parent.text_indent,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             visibility: parent.visibility,
+            white_space: parent.white_space,
+            white_space_pre: parent.white_space_pre,
+            tab_size: parent.tab_size,
             ..Default::default()
         },
     );
@@ -2945,11 +3113,18 @@ fn make_anonymous_cell(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNod
         ResolvedProps {
             display: Display::TableCell,
             text_align: align,
+            text_align_last: parent.text_align_last,
+            direction: parent.direction,
+            word_break: parent.word_break,
+            line_break: parent.line_break,
             text_indent: parent.text_indent,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             visibility: parent.visibility,
             empty_cells_hide: parent.empty_cells_hide,
+            white_space: parent.white_space,
+            white_space_pre: parent.white_space_pre,
+            tab_size: parent.tab_size,
             ..Default::default()
         },
     );
@@ -3000,9 +3175,16 @@ fn make_anonymous_block(run: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode {
     let mut b = BoxNode::new(BoxKind::AnonymousBlock, None, ResolvedProps {
         display: Display::Block,
         text_align: align,
+        text_align_last: parent.text_align_last,
+        direction: parent.direction,
+        word_break: parent.word_break,
+        line_break: parent.line_break,
         text_indent: parent.text_indent,
         letter_spacing: parent.letter_spacing,
         word_spacing: parent.word_spacing,
+        white_space: parent.white_space,
+        white_space_pre: parent.white_space_pre,
+        tab_size: parent.tab_size,
         visibility: parent.visibility,
         ..Default::default()
     });

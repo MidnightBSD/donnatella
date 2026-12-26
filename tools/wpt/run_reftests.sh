@@ -17,6 +17,12 @@ set -u
 
 WPT=$1
 DUMP=$2
+# map absolute /fonts/ and /resources/ URLs into the local WPT checkout so
+# file:// rendering can load Ahem etc. (test and ref get the same mapping);
+# both the bare path form (page loaded from a file path) and the file:/// URL
+# form (resolved against a file:// base) are covered
+WPT_ABS=$(cd "$WPT" && pwd)
+export DONNATELLA_URL_MAP="/fonts/=file://$WPT_ABS/fonts/;/resources/=file://$WPT_ABS/resources/;file:///fonts/=file://$WPT_ABS/fonts/;file:///resources/=file://$WPT_ABS/resources/"
 OUT=$3
 WIDTH=$4
 shift 4
