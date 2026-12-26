@@ -795,6 +795,22 @@ verified both expansions and the empty override on HTML 4.01, HTML5, and
 XHTML pages. Keyboard and embedded-document tooltips remain open.
 [HTML title attribute](https://html.spec.whatwg.org/multipage/dom.html#the-title-attribute).
 
+## Noscript fallback
+
+The dump CLI's `--no-scripting` option parses HTML fallback markup before
+layout. XHTML retains XML tree construction and shows its HTML-namespace
+fallback when scripting is disabled. With scripting enabled, the HTML
+`noscript` element is hidden even when author CSS sets its display.
+An iframe sandbox without `allow-scripts` also enables fallback parsing
+for both `src` and `srcdoc`.
+
+Enabled and disabled dump renders matched their references in HTML 4, HTML5,
+and XHTML modes. The pinned WPT `sandbox-parse-noscript.html` matched its
+reference exactly in GTK. A parser test covers nested `head` handling in a
+disabled `noscript`. Embedded script execution and a browser-wide scripting
+toggle remain open.
+[HTML noscript processing](https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element).
+
 ## HTML ruby annotations
 
 HTML and XHTML render `ruby` bases and `rt` annotations as paired inline

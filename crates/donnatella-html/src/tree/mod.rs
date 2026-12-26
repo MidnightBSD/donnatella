@@ -29,6 +29,7 @@ pub enum InsertionMode {
     BeforeHtml,
     BeforeHead,
     InHead,
+    InHeadNoscript,
     AfterHead,
     InFrameset,
     AfterFrameset,
@@ -124,11 +125,18 @@ pub fn parse(input: &str) -> Document {
 
 /// Parse `input` as HTML5 or HTML4 (see [`ParserMode`]).
 pub fn parse_with_mode(input: &str, parser_mode: ParserMode) -> Document {
+    parse_with_scripting(input, parser_mode, true)
+}
+
+/// Parse with the browsing context's scripting flag set before tokenization.
+pub fn parse_with_scripting(input: &str, parser_mode: ParserMode, scripting: bool) -> Document {
     // A decoded document can still carry its UTF-8 signature. It is not a
     // character of the HTML input stream.
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let mut doc = Document::new();
+    doc.scripting_enabled = scripting;
     let mut b = TreeBuilder {
-        doc: Document::new(),
+        doc,
         tok: Tokenizer::new(input),
         stack: Vec::new(),
         afe: Vec::new(),
@@ -691,6 +699,7 @@ impl TreeBuilder {
             InsertionMode::BeforeHtml => self.before_html(tok),
             InsertionMode::BeforeHead => self.before_head(tok),
             InsertionMode::InHead => self.in_head(tok),
+            InsertionMode::InHeadNoscript => self.in_head_noscript(tok),
             InsertionMode::AfterHead => self.after_head(tok),
             InsertionMode::InFrameset => self.in_frameset(tok),
             InsertionMode::AfterFrameset => self.after_frameset(tok),
@@ -926,7 +935,7 @@ impl TreeBuilder {
             }
             Token::StartTag {
                 name, attributes, ..
-            } if matches!(name.as_str(), "style" | "script") => {
+            } if matches!(name.as_str(), "style" | "script" | "noframes") => {
                 let attrs = attributes.clone();
                 let script = name == "script";
                 self.generic_rawtext(name, &attrs, script);
@@ -941,6 +950,7 @@ impl TreeBuilder {
                 } else {
                     let attrs = attributes.clone();
                     self.insert_element(name, &attrs);
+                    self.mode = InsertionMode::InHeadNoscript;
                 }
                 return;
             }
@@ -972,6 +982,31 @@ impl TreeBuilder {
         }
         self.stack.pop();
         self.mode = InsertionMode::AfterHead;
+        self.process(tok);
+    }
+
+    fn in_head_noscript(&mut self, tok: Token) {
+        match tok {
+            Token::Doctype { .. } => return,
+            Token::StartTag { ref name, .. } if name == "html" => return self.in_body(tok),
+            Token::Character(ref text) if text.chars().all(is_ws_char) => return self.in_head(tok),
+            Token::Comment(_) => return self.in_head(tok),
+            Token::StartTag { ref name, .. }
+                if matches!(name.as_str(), "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style") =>
+            {
+                return self.in_head(tok);
+            }
+            Token::StartTag { ref name, .. } if matches!(name.as_str(), "head" | "noscript") => return,
+            Token::EndTag { ref name } if name == "noscript" => {
+                self.stack.pop();
+                self.mode = InsertionMode::InHead;
+                return;
+            }
+            Token::EndTag { ref name } if name != "br" => return,
+            _ => {}
+        }
+        self.stack.pop();
+        self.mode = InsertionMode::InHead;
         self.process(tok);
     }
 

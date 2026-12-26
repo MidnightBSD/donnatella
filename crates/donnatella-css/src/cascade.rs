@@ -264,6 +264,10 @@ impl StyleEngine {
             let mut cs = ComputedStyle {
                 props: resolve_winners(&matched),
             };
+            // The HTML UA rule for noscript is namespace-scoped and important.
+            if doc.hides_noscript(el) {
+                cs.props.insert("display".into(), "none".into());
+            }
             if doc.element_namespace(el) == Some(&Namespace::Html) && cs.get("direction").is_none() {
                 if let Some(direction) = doc.get_attribute(el, "dir").map(str::to_ascii_lowercase)
                     .filter(|value| matches!(value.as_str(), "ltr" | "rtl"))

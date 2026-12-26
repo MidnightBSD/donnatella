@@ -19,4 +19,4 @@ pub mod tokenizer;
 pub mod tree;
 
 pub use tokenizer::{Token, Tokenizer};
-pub use tree::{parse, parse_fragment_into, parse_with_mode, ParserMode};
+pub use tree::{parse, parse_fragment_into, parse_with_mode, parse_with_scripting, ParserMode};

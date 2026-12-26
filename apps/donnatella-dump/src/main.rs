@@ -131,8 +131,8 @@ fn main() -> ExitCode {
     };
 
     let mut doc: Document = match mode.as_str() {
-        "html5" => donnatella_html::parse(&input),
-        "html4" => donnatella_html::parse_with_mode(&input, donnatella_html::ParserMode::Html4),
+        "html5" => donnatella_html::parse_with_scripting(&input, donnatella_html::ParserMode::Html5, scripting),
+        "html4" => donnatella_html::parse_with_scripting(&input, donnatella_html::ParserMode::Html4, scripting),
         "xhtml" | "xml" => match donnatella_xml::parse(&input) {
             Ok(d) => d,
             Err(e) => {

@@ -55,7 +55,7 @@ pub(crate) fn render_embedded_document(
     height: u32,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
-    render_embedded_document_with_base(source, base_url, base_url, base_url, content_type, width, height, load)
+    render_embedded_document_with_base(source, base_url, base_url, base_url, content_type, [width, height], true, load)
 }
 
 fn render_embedded_document_with_base(
@@ -64,20 +64,22 @@ fn render_embedded_document_with_base(
     inherited_base: &str,
     security_url: &str,
     content_type: &str,
-    width: u32,
-    height: u32,
+    [width, height]: [u32; 2],
+    scripting: bool,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     let width = width.clamp(1, 4096);
     let height = height.clamp(1, 4096);
+    let parse_html = || donnatella_html::parse_with_scripting(source, donnatella_html::ParserMode::Html5, scripting);
     let mut doc = if content_type.contains("xml")
         || document_url.ends_with(".xhtml")
         || source.trim_start().starts_with("<?xml")
     {
-        donnatella_xml::parse(source).unwrap_or_else(|_| donnatella_html::parse(source))
+        donnatella_xml::parse(source).unwrap_or_else(|_| parse_html())
     } else {
-        donnatella_html::parse(source)
+        parse_html()
     };
+    doc.scripting_enabled = scripting;
     let document_url = document_url.to_owned();
     doc.set_url(Some(document_url.clone()));
     if inherited_base != document_url {
@@ -250,14 +252,18 @@ pub(crate) fn load_iframe_documents(
         .into_iter()
         .filter(|&node| parent.is_html_element(node, "iframe"))
         .filter_map(|node| {
-            let [width, height] = used_viewport(node).unwrap_or_else(|| [
+            let viewport = used_viewport(node).unwrap_or_else(|| [
                 dimension(parent.get_attribute(node, "width"), 300),
                 dimension(parent.get_attribute(node, "height"), 150),
             ]);
+            let scripting = parent.scripting_enabled
+                && parent.get_attribute(node, "sandbox").is_none_or(|value| {
+                    value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("allow-scripts"))
+                });
             let child = if let Some(response) = posted_responses.get(&node) {
-                render_child_response(response, parent_url, width, height, load)?
+                render_child_response(response, parent_url, viewport, scripting, load)?
             } else if let Some(url) = navigated_urls.get(&node) {
-                fetch_child_document(url, parent_url, width, height, fetch, load)?
+                fetch_child_document(url, parent_url, viewport, scripting, fetch, load)?
             } else if let Some(srcdoc) = parent.get_attribute(node, "srcdoc") {
                 let srcdoc_load = |url: &str| allowed_from(parent_url, url).then(|| load(url)).flatten();
                 render_embedded_document_with_base(
@@ -266,8 +272,8 @@ pub(crate) fn load_iframe_documents(
                     &parent_base,
                     parent_url,
                     "text/html",
-                    width,
-                    height,
+                    viewport,
+                    scripting,
                     &srcdoc_load,
                 )?
             } else if let Some(src) = parent.get_attribute(node, "src").filter(|src| !src.is_empty()) {
@@ -275,14 +281,16 @@ pub(crate) fn load_iframe_documents(
                     .and_then(|base| base.join(src))
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| src.to_owned());
-                fetch_child_document(&url, parent_url, width, height, fetch, load)?
+                fetch_child_document(&url, parent_url, viewport, scripting, fetch, load)?
             } else {
-                render_embedded_document(
+                render_embedded_document_with_base(
                     "<!doctype html><html><body></body></html>",
                     "about:blank",
+                    "about:blank",
+                    "about:blank",
                     "text/html",
-                    width,
-                    height,
+                    viewport,
+                    scripting,
                     load,
                 )?
             };
@@ -383,34 +391,36 @@ fn is_object_document(mime: &str) -> bool {
 fn fetch_child_document(
     url: &str,
     parent_url: &str,
-    width: u32,
-    height: u32,
+    viewport: [u32; 2],
+    scripting: bool,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     if !allowed_from(parent_url, url) {
         return None;
     }
-    render_child_response(&fetch(url)?, parent_url, width, height, load)
+    render_child_response(&fetch(url)?, parent_url, viewport, scripting, load)
 }
 
 fn render_child_response(
     response: &EmbeddedResponse,
     parent_url: &str,
-    width: u32,
-    height: u32,
+    viewport: [u32; 2],
+    scripting: bool,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     if !allowed_from(parent_url, &response.url) {
         return None;
     }
     let source = String::from_utf8_lossy(&response.body);
-    render_embedded_document(
+    render_embedded_document_with_base(
         &source,
         &response.url,
+        &response.url,
+        &response.url,
         &response.content_type,
-        width,
-        height,
+        viewport,
+        scripting,
         load,
     )
 }
@@ -458,6 +468,33 @@ fn allowed_from(base_url: &str, target_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iframe_sandbox_parses_and_paints_noscript_fallback() {
+        let child = "<style>body{margin:0}</style><noscript><div id='fallback' style='background:#f00;height:24px'>P<b>AS</b>S</div></noscript>";
+        let mut parent = donnatella_html::parse(&format!(
+            "<iframe sandbox srcdoc=\"{child}\"></iframe><iframe sandbox src=child></iframe>
+             <iframe sandbox='allow-scripts' srcdoc=\"{child}\"></iframe>"
+        ));
+        parent.set_url(Some("https://example.test/index".into()));
+        let frames = load_iframe_documents(
+            &parent, &|_| Some([96, 40]), &|url| Some(EmbeddedResponse {
+                url: url.to_owned(),
+                content_type: "text/html".into(),
+                body: child.as_bytes().to_vec(),
+            }), &|_| None, &HashMap::new(), &HashMap::new(),
+        );
+        let nodes = parent.get_elements_by_tag_name("iframe");
+        for node in &nodes[..2] {
+            let frame = &frames[node];
+            let fallback = frame.document.get_element_by_id("fallback").unwrap();
+            assert_eq!(frame.document.text_content(fallback), "PASS");
+            assert_eq!(&frame.image.rgba[..4], &[255, 0, 0, 255]);
+        }
+        let script_frame = &frames[&nodes[2]];
+        assert!(script_frame.document.get_element_by_id("fallback").is_none());
+        assert_ne!(&script_frame.image.rgba[..4], &[255, 0, 0, 255]);
+    }
 
     #[test]
     fn inline_post_responses_render_by_element_without_fetching_the_sources() {

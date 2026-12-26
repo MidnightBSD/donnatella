@@ -670,3 +670,30 @@ fn ruby_closes_explicit_and_implied_base_and_annotation_tags() {
     assert_eq!(doc.text_content(ruby), "ABonetwo");
     assert_eq!(body_text(&doc), "ABonetwo tail");
 }
+#[test]
+fn noscript_parses_body_fallback_when_scripting_is_disabled() {
+    use donnatella_html::{parse_with_scripting, ParserMode};
+
+    let source = "<!doctype html><body><noscript>P<b>AS</b>S &amp;</noscript>";
+    for mode in [ParserMode::Html4, ParserMode::Html5] {
+        let enabled = parse_with_scripting(source, mode, true);
+        let noscript = enabled.get_elements_by_tag_name("noscript")[0];
+        assert_eq!(enabled.text_content(noscript), "P<b>AS</b>S &amp;");
+        assert!(enabled.get_elements_by_tag_name("b").is_empty());
+
+        let disabled = parse_with_scripting(source, mode, false);
+        let noscript = disabled.get_elements_by_tag_name("noscript")[0];
+        assert_eq!(disabled.text_content(noscript), "PASS &");
+        let bold = disabled.get_elements_by_tag_name("b")[0];
+        assert_eq!(disabled.parent(bold), Some(noscript));
+    }
+}
+
+#[test]
+fn head_noscript_ignores_nested_head_and_reprocesses_body_content() {
+    let source = "<!doctype html><head><noscript><head><style></style><p id=body>Visible";
+    let doc = donnatella_html::parse_with_scripting(source, donnatella_html::ParserMode::Html5, false);
+    let noscript = doc.get_elements_by_tag_name("noscript")[0];
+    assert!(doc.is_html_element(doc.children(noscript)[0], "style"));
+    assert_eq!(doc.parent(doc.get_element_by_id("body").unwrap()), doc.body());
+}

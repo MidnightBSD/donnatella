@@ -76,7 +76,7 @@ td, th { display: table-cell }
 th { font-weight: bold; text-align: center }
 col { display: table-column }
 colgroup { display: table-column-group }
-head, title, script, style, meta, link, base, template, noscript, source, datalist { display: none }
+head, title, script, style, meta, link, base, template, source, datalist { display: none }
 li { display: list-item }
 ol { list-style-type: decimal }
 ul, menu, dir { list-style-type: disc }

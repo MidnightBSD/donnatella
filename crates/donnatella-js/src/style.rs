@@ -186,6 +186,9 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 }
 
 fn computed_value(cap: &ElCap, name: &str) -> String {
+    if name == "display" && cap.host.doc.borrow().hides_noscript(cap.node) {
+        return "none".to_string();
+    }
     let Some(rect) = cap.host.element_boxes().get(&cap.node).copied() else {
         return value_of(cap, name);
     };

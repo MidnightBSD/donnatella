@@ -17,6 +17,11 @@ impl Document {
             && self.element_name(node) == Some(name)
     }
 
+    /// The HTML user-agent rule suppresses noscript content when scripting is enabled.
+    pub fn hides_noscript(&self, node: NodeId) -> bool {
+        self.scripting_enabled && self.is_html_element(node, "noscript")
+    }
+
     /// The first summary child is the disclosure control.
     pub fn details_summary(&self, details: NodeId) -> Option<NodeId> {
         self.is_html_element(details, "details").then_some(())?;

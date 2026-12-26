@@ -255,6 +255,19 @@ fn style_binding_writes_style_attribute() {
 }
 
 #[test]
+fn scripting_hides_only_html_noscript_in_computed_style() {
+    let mut e = engine_with(
+        r#"<svg><noscript id="foreign"></noscript></svg>
+        <noscript id="html" style="display:block !important">fallback</noscript>"#,
+    );
+    let result = e.eval(
+        "getComputedStyle(document.getElementById('html')).display === 'none' &&
+         getComputedStyle(document.getElementById('foreign')).display !== 'none'",
+    ).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn run_inline_document_script() {
     let mut e = engine_with(
         "<html><head><title>t</title></head><body><ul id='l'></ul>\

@@ -1159,7 +1159,7 @@ pub struct BoxTree {
 /// Elements that are replaced content.
 const REPLACED: &[&str] = &["img", "input", "select", "textarea", "button", "iframe", "audio", "video", "canvas", "embed"];
 /// Elements that never render.
-const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base", "title", "template", "noscript"];
+const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base", "title", "template"];
 
 /// Parse the optional outer and inner display keywords of a list item.
 pub(crate) fn list_display(value: &str) -> Option<Display> {
