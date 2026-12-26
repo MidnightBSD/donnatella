@@ -218,6 +218,69 @@ pub(crate) fn load_iframe_documents(
         .collect()
 }
 
+/// Load renderable object resources. Failed and unsupported objects are not
+/// returned, leaving their fallback children in the parent layout.
+pub(crate) fn load_object_resources(
+    parent: &Document,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> HashMap<NodeId, Image> {
+    let base_url = parent.url.as_deref().unwrap_or("about:blank");
+    let effective_base = parent.get_elements_by_tag_name("base").into_iter()
+        .find_map(|node| parent.get_attribute(node, "href"))
+        .and_then(|href| donnatella_net::Url::parse(base_url).ok()?.join(href).ok())
+        .map(|url| url.to_string()).unwrap_or_else(|| base_url.to_owned());
+    let mut images = HashMap::new();
+    for node in parent.get_elements_by_tag_name("object") {
+        if !parent.is_html_element(node, "object") { continue; }
+        let mut ancestor = parent.parent(node);
+        let mut hidden = false;
+        while let Some(id) = ancestor {
+            if images.contains_key(&id) { hidden = true; break; }
+            ancestor = parent.parent(id);
+        }
+        if hidden { continue; }
+        let declared = parent.get_attribute(node, "type").unwrap_or("")
+            .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if !declared.is_empty() && !is_object_document(&declared) && !declared.starts_with("image/") {
+            continue;
+        }
+        let Some(src) = parent.get_attribute(node, "data").filter(|src| !src.trim().is_empty()) else { continue };
+        let Ok(url) = donnatella_net::Url::parse(&effective_base).and_then(|base| base.join(src.trim())) else { continue };
+        let url = url.to_string();
+        if !allowed_from(base_url, &url) { continue; }
+        let Some(response) = fetch(&url) else { continue };
+        if !allowed_from(base_url, &response.url) { continue; }
+        let response_type = response.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let inferred = if declared.is_empty() && response_type.is_empty() {
+            donnatella_net::Url::parse(&response.url).ok().and_then(|url| {
+                let path = url.path.to_ascii_lowercase();
+                if path.ends_with(".xhtml") { Some("application/xhtml+xml") }
+                else if path.ends_with(".html") || path.ends_with(".htm") { Some("text/html") }
+                else { None }
+            }).unwrap_or("")
+        } else { "" };
+        let kind = if !declared.is_empty() { declared.as_str() }
+            else if !response_type.is_empty() { response_type.as_str() } else { inferred };
+        let image = if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
+            donnatella_render::decode_image(&response.body)
+        } else if is_object_document(kind) {
+            let source = String::from_utf8_lossy(&response.body);
+            if kind == "application/xhtml+xml" && donnatella_xml::parse(&source).is_err() { None } else {
+                render_embedded_document(&source, &response.url, kind,
+                    dimension(parent.get_attribute(node, "width"), 300),
+                    dimension(parent.get_attribute(node, "height"), 150), load).map(|child| child.image)
+            }
+        } else { None };
+        if let Some(image) = image { images.insert(node, image); }
+    }
+    images
+}
+
+fn is_object_document(mime: &str) -> bool {
+    matches!(mime, "text/html" | "application/xhtml+xml")
+}
+
 fn dimension(value: Option<&str>, default: u32) -> u32 {
     value
         .and_then(|value| value.trim().parse::<u32>().ok())
@@ -286,5 +349,50 @@ mod tests {
         }, &|_| None);
         assert!(documents.is_empty());
         assert!(!requested.get());
+    }
+}
+
+#[cfg(test)]
+mod object_tests {
+    use super::*;
+    #[test]
+    fn supported_documents_and_images_load_while_failures_keep_fallback() {
+        let mut doc = donnatella_html::parse("<base href='/assets/'><object id='html' type='text/html' data='child.html' width='96' height='48'>fallback</object><object id='image' type='image/svg+xml' data='image.svg'>fallback</object><object id='bad' type='image/png' data='bad.png'><a href='fallback'>fallback</a></object><object id='xml' type='application/xhtml+xml' data='broken.xhtml'>bad xml fallback</object><object id='media' type='video/webm' data='movie.webm'>media</object><object id='file' type='text/html' data='file:///tmp/secret'>private</object>");
+        doc.url = Some("https://example.test/path/page.html".into());
+        let requested = std::cell::RefCell::new(Vec::new());
+        let images = load_object_resources(&doc, &|url| {
+            requested.borrow_mut().push(url.to_owned());
+            let body = if url.ends_with("child.html") { b"<style>body{background:red}</style>child".to_vec() }
+                else if url.ends_with("image.svg") { b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>".to_vec() }
+                else { b"not valid content".to_vec() };
+            Some(EmbeddedResponse { url: url.into(), content_type: "application/octet-stream".into(), body })
+        }, &|_| None);
+        assert_eq!((images[&doc.get_element_by_id("html").unwrap()].width, images[&doc.get_element_by_id("html").unwrap()].height), (96, 48));
+        assert_eq!((images[&doc.get_element_by_id("image").unwrap()].width, images[&doc.get_element_by_id("image").unwrap()].height), (7, 5));
+        for id in ["bad", "xml", "media", "file"] { assert!(!images.contains_key(&doc.get_element_by_id(id).unwrap())); }
+        assert!(!requested.borrow().iter().any(|url| url.contains("movie.webm") || url.contains("secret")));
+        assert!(requested.borrow().iter().any(|url| url == "https://example.test/assets/child.html"));
+    }
+    #[test]
+    fn inferred_content_type_and_failed_redirect_do_not_expose_local_files() {
+        let mut doc = donnatella_html::parse("<object id='inferred' data='child.html'></object><object id='redirect' type='text/html' data='remote'></object>");
+        doc.url = Some("https://example.test/page.html".into());
+        let images = load_object_resources(&doc, &|url| Some(EmbeddedResponse {
+            url: if url.ends_with("remote") { "file:///tmp/private".into() } else { url.into() },
+            content_type: "text/html; charset=utf-8".into(), body: b"<p>hello</p>".to_vec(),
+        }), &|_| None);
+        assert!(images.contains_key(&doc.get_element_by_id("inferred").unwrap()));
+        assert!(!images.contains_key(&doc.get_element_by_id("redirect").unwrap()));
+    }
+    #[test]
+    fn xhtml_object_document_renders() {
+        let mut doc = donnatella_html::parse("<object id='x' type='application/xhtml+xml' data='child.xhtml' width='50' height='30'>fallback</object>");
+        doc.url = Some("https://example.test/page".into());
+        let images = load_object_resources(&doc, &|url| Some(EmbeddedResponse {
+            url: url.into(), content_type: "application/xhtml+xml".into(),
+            body: b"<html xmlns='http://www.w3.org/1999/xhtml'><body><p>child</p></body></html>".to_vec(),
+        }), &|_| None);
+        let image = &images[&doc.get_element_by_id("x").unwrap()];
+        assert_eq!((image.width, image.height), (50, 30));
     }
 }

@@ -1997,6 +1997,7 @@ impl MarkerImageSize {
 pub struct ImageSizes<'a> {
     pub replaced: &'a std::collections::HashMap<NodeId, (u32, u32)>,
     pub markers: &'a std::collections::HashMap<NodeId, MarkerImageSize>,
+    pub objects: &'a std::collections::HashSet<NodeId>,
 }
 
 /// Full version: also generates `:before`/`:after` pseudo-element boxes from
@@ -2010,6 +2011,7 @@ pub fn build_box_tree_full(
     build_box_tree_full_with_image_sizes(doc, styles, pseudo, ImageSizes {
         replaced: natural,
         markers: &std::collections::HashMap::new(),
+        objects: &std::collections::HashSet::new(),
     })
 }
 
@@ -2464,6 +2466,7 @@ fn build_children_with(
                 }
                 if style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"))
                     && !REPLACED.contains(&name.as_str())
+                    && !(doc.is_html_element(child, "object") && images.objects.contains(&child))
                 {
                     if is_gauge {
                         continue;
@@ -2480,7 +2483,8 @@ fn build_children_with(
                     continue;
                 }
                 let canvas = doc.is_html_element(child, "canvas");
-                let kind = if REPLACED.contains(&name.as_str()) && (!canvas || doc.scripting_enabled) {
+                let loaded_object = doc.is_html_element(child, "object") && images.objects.contains(&child);
+                let kind = if loaded_object || REPLACED.contains(&name.as_str()) && (!canvas || doc.scripting_enabled) {
                     BoxKind::Replaced
                 } else {
                     match props.display {
@@ -2634,8 +2638,11 @@ fn build_children_with(
                     let (width, height) = doc.canvas_dimensions(child);
                     b.natural_size = Some((f64::from(width), f64::from(height)));
                     b.alt_text = Some(String::new());
-                } else if b.kind == BoxKind::Replaced && name != "img" {
+                } else if b.kind == BoxKind::Replaced && name != "img" && !loaded_object {
                     apply_control_appearance(doc, child, name, &mut b);
+                }
+                if loaded_object {
+                    b.natural_size = images.replaced.get(&child).map(|&(w, h)| (f64::from(w), f64::from(h)));
                 }
                 if b.kind == BoxKind::Replaced
                     && (doc.is_html_element(child, "video") || doc.is_html_element(child, "audio"))
@@ -3171,7 +3178,10 @@ fn group_inline_runs(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode
         }
     };
     for b in boxes {
-        if is_inline_level(&b.kind) && b.props.float == FloatSide::None {
+        if b.kind == BoxKind::Replaced && b.props.display == Display::Block && b.props.float == FloatSide::None {
+            flush(std::mem::take(&mut run), &mut out);
+            out.push(make_anonymous_block(vec![b], parent));
+        } else if is_inline_level(&b.kind) && b.props.float == FloatSide::None {
             run.push(b);
         } else {
             flush(std::mem::take(&mut run), &mut out);

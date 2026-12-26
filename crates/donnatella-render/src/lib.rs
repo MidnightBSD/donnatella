@@ -1066,12 +1066,27 @@ pub fn layout_with_responsive_images(
     element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
+    layout_with_embedded_objects(doc, css, width, viewport_height, metrics, element_sizes, &std::collections::HashSet::new(), loader)
+}
+
+/// Lay out with the objects whose resources were successfully decoded.
+pub fn layout_with_embedded_objects(
+    doc: &donnatella_dom::Document,
+    css: &str,
+    width: f64,
+    viewport_height: Option<f64>,
+    metrics: &PangoMetrics,
+    element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
+    objects: &std::collections::HashSet<donnatella_dom::NodeId>,
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> (BoxTree, MarkerImages) {
     let page = donnatella_layout::style_page(doc, css, Some(width), viewport_height);
     let markers = image::collect_marker_images(doc, &page.elements, loader);
     let marker_sizes = markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
     let sizes = donnatella_layout::box_tree::ImageSizes {
         replaced: element_sizes,
         markers: &marker_sizes,
+        objects,
     };
     let mut tree = page.build_box_tree(doc, sizes);
     donnatella_layout::Layout::new(metrics).run_with_viewport(&mut tree, width, viewport_height);

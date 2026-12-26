@@ -1244,6 +1244,25 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             images = donnatella_render::load_selected_images(&final_sources, &image_loader);
             sources = final_sources;
         }
+        let object_resources = embedded::load_object_resources(
+            &doc,
+            &|u| {
+                let request = donnatella_net::Url::parse(u).ok()?;
+                let response = match request.scheme() {
+                    "http" | "https" => donnatella_net::fetch_http_with(&image_client, u),
+                    _ => donnatella_net::fetch_with(&image_client, u),
+                }.ok()?;
+                if !(200..300).contains(&response.status) { return None; }
+                Some(embedded::EmbeddedResponse {
+                    url: response.final_url.to_string(),
+                    content_type: response.header("content-type").unwrap_or("").into(),
+                    body: response.body,
+                })
+            },
+            &|u| donnatella_render::fetch_paint_resource(&image_client, u),
+        );
+        let loaded_objects = object_resources.keys().copied().collect();
+        images.extend(object_resources);
         let iframe_documents = embedded::load_iframe_documents(
             &doc,
             &|u| {
@@ -1282,13 +1301,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
         element_sizes.retain(|&node, _| !doc.is_html_element(node, "video"));
         element_sizes.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
-        let (tree, markers) = donnatella_render::layout_with_responsive_images(
+        let (tree, markers) = donnatella_render::layout_with_embedded_objects(
             &doc,
             &css,
             width,
             if vh > 0.0 { Some(vh) } else { None },
             &metrics,
             &element_sizes,
+            &loaded_objects,
             &|u| fetch_url(u).map(|r| r.body),
         );
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);

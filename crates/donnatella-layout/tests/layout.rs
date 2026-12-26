@@ -1808,3 +1808,38 @@ fn object_preserves_fallback_children_and_embed_dimensions() {
     let embed_box = find(&tree.root, &|b| b.element == Some(embed) && b.kind == BoxKind::Replaced).unwrap();
     assert_eq!((embed_box.width, embed_box.height), (160.0, 90.0));
 }
+
+#[test]
+fn only_successfully_loaded_objects_replace_their_fallback() {
+    use std::collections::{HashMap, HashSet};
+    let doc = donnatella_html::parse("<object id='ok' width='80' height='40'>not visible</object><object id='bad'>visible fallback</object>");
+    let ok = doc.get_element_by_id("ok").unwrap();
+    let bad = doc.get_element_by_id("bad").unwrap();
+    let natural = HashMap::from([(ok, (160, 80)), (bad, (1, 1))]);
+    let objects = HashSet::from([ok]);
+    let markers = HashMap::new();
+    let page = donnatella_layout::style_page(&doc, "", Some(400.0), None);
+    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &natural, markers: &markers, objects: &objects });
+    donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 400.0, None);
+    let success = find(&tree.root, &|b| b.element == Some(ok) && b.kind == BoxKind::Replaced).unwrap();
+    assert_eq!((success.width, success.height), (80.0, 40.0));
+    let failure = find(&tree.root, &|b| b.element == Some(bad) && b.kind == BoxKind::InlineBlock).unwrap();
+    assert!(find(failure, &|b| b.text.contains("fallback")).is_some());
+}
+
+#[test]
+fn block_replaced_objects_start_separate_lines() {
+    use std::collections::{HashMap, HashSet};
+    let doc = donnatella_html::parse("<object id='one' width='80' height='40'></object><object id='two' width='80' height='40'></object>");
+    let one = doc.get_element_by_id("one").unwrap();
+    let two = doc.get_element_by_id("two").unwrap();
+    let sizes = HashMap::from([(one, (80, 40)), (two, (80, 40))]);
+    let objects = HashSet::from([one, two]);
+    let markers = HashMap::new();
+    let page = donnatella_layout::style_page(&doc, "object { display:block }", Some(400.0), None);
+    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &sizes, markers: &markers, objects: &objects });
+    donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 400.0, None);
+    let first = find(&tree.root, &|b| b.element == Some(one) && b.kind == BoxKind::Replaced).unwrap();
+    let second = find(&tree.root, &|b| b.element == Some(two) && b.kind == BoxKind::Replaced).unwrap();
+    assert!(second.y >= first.y + first.height);
+}

@@ -998,3 +998,20 @@ remains available when the resource fails or media support is disabled.
 Unspecified MIME types, plugin formats, autoplay and embedded-document objects
 are not supported. Video-only WebM playback and pause were checked for both
 object and embed in isolated Xvfb; audio output was not tested.
+
+## Object documents and images
+
+The GTK browser loads HTML and XHTML `object data` through the shared embedded
+renderer, and decodes supported object images. Only successfully loaded and
+decoded resources replace the object's fallback; unsupported types, failed
+loads, malformed XHTML, and image decode errors keep fallback content. The
+existing optional GStreamer audio/video path remains separate. Relative URLs
+honor the parent base URL, and network pages cannot load local files through
+objects. Missing MIME types can use response type or local HTML/XHTML suffixes.
+
+An isolated Xvfb check verified a green SVG object, a blue HTML document object,
+and visible fallback for an invalid image. A separate video-only WebM check
+verified object playback and pause with GStreamer enabled; audio output was not
+tested. Object documents currently use width/height attributes (or 300×150)
+for their rendering viewport, even if CSS changes the painted object size;
+child interaction, scripts, navigation, and nested embedded content remain open.
