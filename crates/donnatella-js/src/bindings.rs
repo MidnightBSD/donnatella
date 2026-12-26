@@ -65,8 +65,8 @@ fn js_to_node(v: &JsValue) -> Option<NodeId> {
         .and_then(|o| o.downcast_ref::<ElementData>().map(|d| d.node))
 }
 
-// Table methods and collections must return the same objects for identical
-// nodes. Keep the cache in the JS context, whose lifetime bounds the wrappers.
+// Scripts must get the same object for the same node every time: libraries
+// keep state in expando properties. Keep the cache in the JS context, whose lifetime bounds the wrappers.
 #[derive(Default)]
 struct StableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 
@@ -94,12 +94,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "label"),
         )
     };
-    let object_key = (part.is_some() || is_canvas || is_image || is_output || is_form || is_label || metadata.is_some())
-        .then_some((Rc::as_ptr(host) as usize, node));
-    if let Some(key) = object_key {
-        if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
-            return Ok(cached);
-        }
+    let key = (Rc::as_ptr(host) as usize, node);
+    if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
+        return Ok(cached);
     }
     let prototype = if is_image {
         host.script_images.borrow_mut().insert(node);
@@ -287,6 +284,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("content", el_get_template_content, None)?;
         }
         accessor("title", el_get_title, Some(el_set_title))?;
+        accessor("attributes", el_get_attributes, None)?;
     }
     if is_output {
         output::install(&obj, &cap, ctx)?;
@@ -294,13 +292,11 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     if let Some(part) = part {
         table::install(&obj, &cap, part, ctx)?;
     }
-    if let Some(key) = object_key {
-        if !ctx.has_data::<StableNodes>() {
-            ctx.insert_data(StableNodes::default());
-        }
-        let nodes = ctx.get_data::<StableNodes>().expect("stable wrapper cache");
-        nodes.0.borrow_mut().insert(key, obj.clone());
+    if !ctx.has_data::<StableNodes>() {
+        ctx.insert_data(StableNodes::default());
     }
+    let nodes = ctx.get_data::<StableNodes>().expect("stable wrapper cache");
+    nodes.0.borrow_mut().insert(key, obj.clone());
     Ok(obj)
 }
 
@@ -592,85 +588,9 @@ fn el_get_first_child(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Conte
     }
 }
 
-/// `el.style`: setProperty/getPropertyValue/cssText backed by the `style` attribute.
+/// `el.style`, backed by the `style` attribute.
 fn el_get_style(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let style = JsObject::with_null_proto();
-    let cap2 = ElCap {
-        host: cap.host.clone(),
-        node: cap.node,
-    };
-    style.create_data_property_or_throw(
-        js_string!("setProperty"),
-        nf(NativeFunction::from_copy_closure_with_captures(style_set_property, cap2.clone()), ctx),
-        ctx,
-    )?;
-    style.create_data_property_or_throw(
-        js_string!("getPropertyValue"),
-        nf(NativeFunction::from_copy_closure_with_captures(style_get_property, cap2.clone()), ctx),
-        ctx,
-    )?;
-    style.define_property_or_throw(
-        js_string!("cssText"),
-        PropertyDescriptor::builder()
-            .get(nf(
-                NativeFunction::from_copy_closure_with_captures(style_get_css_text, cap2.clone()),
-                ctx,
-            ))
-            .set(nf(
-                NativeFunction::from_copy_closure_with_captures(style_set_css_text, cap2),
-                ctx,
-            ))
-            .enumerable(true)
-            .configurable(true)
-            .build(),
-        ctx,
-    )?;
-    Ok(JsValue::from(style))
-}
-
-fn style_get_css_text(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(JsString::from(
-        doc.get_attribute(cap.node, "style").unwrap_or(""),
-    )))
-}
-
-fn style_set_css_text(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let v = arg_string(args, 0, ctx)?;
-    cap.host.doc.borrow_mut().set_attribute(cap.node, "style", &v);
-    cap.host.mark_dirty();
-    Ok(JsValue::undefined())
-}
-
-fn style_set_property(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let name = arg_string(args, 0, ctx)?;
-    let value = arg_string(args, 1, ctx)?;
-    let mut doc = cap.host.doc.borrow_mut();
-    let cur = doc.get_attribute(cap.node, "style").unwrap_or("").to_string();
-    let merged = if cur.trim().is_empty() {
-        format!("{}: {}", name, value)
-    } else {
-        format!("{}; {}: {}", cur.trim_end_matches(';'), name, value)
-    };
-    doc.set_attribute(cap.node, "style", &merged);
-    drop(doc);
-    cap.host.mark_dirty();
-    Ok(JsValue::undefined())
-}
-
-fn style_get_property(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
-    let doc = cap.host.doc.borrow();
-    let cur = doc.get_attribute(cap.node, "style").unwrap_or("");
-    for decl in cur.split(';') {
-        let mut it = decl.splitn(2, ':');
-        if let (Some(k), Some(v)) = (it.next(), it.next()) {
-            if k.trim().eq_ignore_ascii_case(&name) {
-                return Ok(JsValue::from(JsString::from(v.trim())));
-            }
-        }
-    }
-    Ok(JsValue::from(JsString::default()))
+    crate::style::object(cap.clone(), ctx)
 }
 
 // ---- extended element surface ----------------------------------------------
@@ -1684,6 +1604,11 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     navigator.create_data_property_or_throw(js_string!("cookieEnabled"), JsValue::from(true), ctx)?;
     let langs = JsArray::from_iter([JsValue::from(JsString::from("en-US"))], ctx);
     navigator.create_data_property_or_throw(js_string!("languages"), JsValue::from(langs), ctx)?;
+    // no plugins: empty, but present, since older libraries index into them
+    for name in ["mimeTypes", "plugins"] {
+        let empty = JsArray::from_iter([], ctx);
+        navigator.create_data_property_or_throw(js_string!(name), JsValue::from(empty), ctx)?;
+    }
     ctx.register_global_property(js_string!("navigator"), JsValue::from(navigator), Attribute::all())?;
 
     let screen = JsObject::with_null_proto();
@@ -1870,23 +1795,12 @@ fn cancel_raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 }
 
 fn get_computed_style(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    // Return a style-like object reading the element's `style` attribute.
-    let style = JsObject::with_null_proto();
-    let node = args.get(0).and_then(js_to_node);
-    if let Some(n) = node {
-        let elcap = ElCap { host: cap.host.clone(), node: n };
-        style.create_data_property_or_throw(
-            js_string!("getPropertyValue"),
-            nf(NativeFunction::from_copy_closure_with_captures(style_get_property, elcap.clone()), ctx),
-            ctx,
-        )?;
-        style.create_data_property_or_throw(
-            js_string!("setProperty"),
-            nf(NativeFunction::from_copy_closure_with_captures(style_set_property, elcap), ctx),
-            ctx,
-        )?;
+    // Computed values are not available to scripts yet: the element's inline
+    // style stands in for them.
+    match args.first().and_then(js_to_node) {
+        Some(node) => crate::style::object(ElCap { host: cap.host.clone(), node }, ctx),
+        None => Ok(JsValue::from(JsObject::with_null_proto())),
     }
-    Ok(JsValue::from(style))
 }
 
 fn console_with_level(
@@ -2446,6 +2360,28 @@ fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) ->
         .max(1.0) as u64;
     let id = cap.host.schedule_timer_repeat(ms, f, Some(ms));
     Ok(JsValue::from(id as i64))
+}
+
+/// A snapshot of the element's attributes as an array of name/value objects.
+fn el_get_attributes(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let attributes: Vec<(String, String)> = cap
+        .host
+        .doc
+        .borrow()
+        .attributes(cap.node)
+        .unwrap_or_default()
+        .iter()
+        .map(|a| (a.name.clone(), a.value.clone()))
+        .collect();
+    let mut items = Vec::with_capacity(attributes.len());
+    for (name, value) in attributes {
+        let item = JsObject::with_null_proto();
+        for (key, text) in [("name", &name), ("value", &value), ("nodeName", &name), ("nodeValue", &value)] {
+            item.create_data_property_or_throw(JsString::from(key), JsString::from(text.as_str()), ctx)?;
+        }
+        items.push(JsValue::from(item));
+    }
+    Ok(JsValue::from(JsArray::from_iter(items, ctx)))
 }
 
 fn el_get_title(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {

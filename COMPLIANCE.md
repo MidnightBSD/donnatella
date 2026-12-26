@@ -164,6 +164,19 @@ had no width. They need `position: sticky`, grid lanes, or a correct static
 position: an absolute box without offsets is still placed at the top left.
 Heights are not stretched between `top` and `bottom`.
 
+### Script compatibility
+
+Legacy built-ins (`String.prototype.substr`) are enabled, a node keeps one
+wrapper object, `element.attributes` returns a snapshot, assigning
+`element.style` properties updates the `style` attribute, and
+`navigator.plugins`/`mimeTypes` are empty lists.
+
+Not covered: scripts cannot read layout sizes (`offsetWidth`,
+`getBoundingClientRect` returns zeros), `getComputedStyle` returns only the
+inline style, and the browser does not keep a page's scripts running after
+the first render. The HTML5 Gallery on midnightbsd.org/screenshots now
+starts but sizes itself to nothing.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin

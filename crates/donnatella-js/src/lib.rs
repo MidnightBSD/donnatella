@@ -20,6 +20,7 @@ mod canvas;
 mod gauge;
 pub use canvas::CanvasBitmap;
 pub mod host;
+mod style;
 
 use std::rc::Rc;
 use std::time::Instant;

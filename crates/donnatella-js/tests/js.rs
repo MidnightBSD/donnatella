@@ -815,3 +815,36 @@ fn parser_initial_open_queues_toggle_for_html_and_xhtml() {
         assert_eq!(seen, "closed>open");
     }
 }
+
+#[test]
+fn style_properties_read_and_write_the_style_attribute() {
+    let mut e = engine_with("<html><body><p id='p' style='color: red; background: url(\"a;b.png\")'></p></body></html>");
+    e.eval(
+        "var s = document.getElementById('p').style;
+         s.width = '10px'; s.marginLeft = '2px'; s['margin-top'] = '3px'; s.width = '20px';
+         s.color = ''; s.height = '1px; display: none';
+         document.title = s.width + ' ' + s.marginTop + ' ' + s.height + '|';",
+    )
+    .unwrap();
+    let doc = e.host.doc.borrow();
+    let p = doc.get_element_by_id("p").unwrap();
+    assert_eq!(
+        doc.get_attribute(p, "style"),
+        Some("background: url(\"a;b.png\"); margin-left: 2px; margin-top: 3px; width: 20px")
+    );
+}
+
+#[test]
+fn elements_keep_identity_and_list_their_attributes() {
+    let mut e = engine_with("<html><body><p id='p' data-a='1'></p></body></html>");
+    let v = e
+        .eval(
+            "document.getElementById('p').mark = 'kept';
+             var p = document.querySelector('p');
+             p.mark + ' ' + (p === document.getElementById('p')) + ' ' +
+             Array.prototype.map.call(p.attributes, function (a) { return a.name + '=' + a.value }).join(',') +
+             ' ' + 'abcd'.substr(1, 2)",
+        )
+        .unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "kept true id=p,data-a=1 bc");
+}

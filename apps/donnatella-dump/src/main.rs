@@ -190,7 +190,7 @@ fn main() -> ExitCode {
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[script error: {}]", e);
         }
-        let _ = engine.pump_timers();
+        let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
