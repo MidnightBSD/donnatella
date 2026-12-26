@@ -615,6 +615,9 @@ impl<'a> Parser<'a> {
             *attributes = attrs;
             *sc = self_closing;
         }
+        if self.doc.is_html_element(el, "details") && self.doc.has_attribute(el, "open") {
+            self.doc.queue_details_toggle(el, false, true);
+        }
 
         // (namespace scope was already pushed above, before resolving names)
         if self_closing {

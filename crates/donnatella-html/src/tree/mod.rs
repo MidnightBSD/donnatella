@@ -487,6 +487,9 @@ impl TreeBuilder {
                 });
             }
         }
+        if self.doc.is_html_element(id, "details") && self.doc.has_attribute(id, "open") {
+            self.doc.queue_details_toggle(id, false, true);
+        }
         id
     }
 

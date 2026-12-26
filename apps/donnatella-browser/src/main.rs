@@ -76,6 +76,8 @@ enum InboxMsg {
         width: i32,
         height: i32,
         title: String,
+        disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
+        disclosure_states: Vec<(NodePath, bool)>,
     },
     #[cfg(feature = "media")]
     MediaLoaded {
@@ -716,6 +718,8 @@ fn build_ui(app: &Application) {
                         width,
                         height,
                         title,
+                        disclosure_toggles,
+                        disclosure_states,
                     } => {
                         eprintln!("[donnatella] inbox Rendered tab={} seq={} {}x{} title={:?}", tab_id, seq, width, height, title);
                         let tab = tabs.borrow().iter().find(|t| t.id == tab_id).cloned();
@@ -729,6 +733,10 @@ fn build_ui(app: &Application) {
                             None => continue,
                         }
                         if let Some(tab) = tab {
+                            tab.page.borrow_mut().forms.pending_disclosure_toggles.retain(|pending| {
+                                !disclosure_toggles.iter().any(|sent| sent.0 == pending.0 && sent.3 == pending.3)
+                            });
+                            tab.page.borrow_mut().forms.update_disclosure_states(disclosure_states);
                             tab.webview.set_accessible_tables(tables);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
                             #[cfg(feature = "media")]
@@ -1107,6 +1115,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             doc = fallback;
         }
         doc.url = Some(url.clone());
+        if icon_navigation.is_none() {
+            doc.take_details_toggles();
+            forms.apply_disclosures(&mut doc);
+            doc.take_details_toggles();
+        } else {
+            forms.apply_disclosures(&mut doc);
+        }
         eprintln!("[donnatella] render tab={} phase=parsed", tab_id);
 
         // author CSS: inline <style> + <link rel=stylesheet>; cached per page
@@ -1217,6 +1232,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }));
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_timers_until_quiet(50);
+        {
+            let mut doc = engine.host.doc.borrow_mut();
+            for (path, old, new, _) in &forms.pending_disclosure_toggles {
+                if let Some(node) = path_to_node(&doc, path).filter(|&node| doc.is_html_element(node, "details")) {
+                    doc.queue_details_toggle(node, *old, *new);
+                }
+            }
+        }
+        let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.pump_animation_frame();
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
@@ -1228,9 +1252,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &mut *engine.host.doc.borrow_mut(),
             donnatella_dom::Document::new(),
         );
+        forms.apply_other_controls(&mut doc);
         // Reapply live form state. Load listeners may have changed the image
         // markup, so use the final selection for layout and paint.
-        forms.apply(&mut doc);
         if let Some(navigation) = icon_navigation {
             // Only an accepted page load schedules icon work. Resizes
             // and control state re-renders leave that request alone.
@@ -1394,6 +1418,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             .unwrap_or_default();
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         let tables = table_accessibility::tables(&doc, &tree);
+        let disclosure_states = forms.disclosure_states(&doc);
         // hand the post-script DOM to the devtools inspector (version = render seq)
         *dom_slot.lock().unwrap() = (seq, Some(doc));
         // and the laid-out box tree for hit testing (clicks / hover)
@@ -1410,6 +1435,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             width: w,
             height,
             title,
+            disclosure_toggles: forms.pending_disclosure_toggles.clone(),
+            disclosure_states,
         });
     });
 }
@@ -1470,7 +1497,7 @@ fn render_frameset(
     *tree_slot.lock().unwrap() = None;
     inbox().lock().unwrap().push(InboxMsg::Rendered {
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: None,
-        tables: Vec::new(), width: w, height: h, title,
+        tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
     });
 }
 

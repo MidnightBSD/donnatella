@@ -1,6 +1,16 @@
 use crate::{Document, Namespace, NodeId};
 
 impl Document {
+    pub fn queue_details_toggle(&mut self, node: NodeId, old: bool, new: bool) {
+        let old = self.pending_details_toggles.iter().position(|event| event.0 == node)
+            .map(|index| self.pending_details_toggles.remove(index).1).unwrap_or(old);
+        self.pending_details_toggles.push((node, old, new));
+    }
+
+    /// Take one task queue snapshot. A later mutation schedules a new task.
+    pub fn take_details_toggles(&mut self) -> Vec<(NodeId, bool, bool)> {
+        std::mem::take(&mut self.pending_details_toggles)
+    }
     /// Match a native HTML element, including one in an XHTML document.
     pub fn is_html_element(&self, node: NodeId, name: &str) -> bool {
         self.element_namespace(node) == Some(&Namespace::Html)

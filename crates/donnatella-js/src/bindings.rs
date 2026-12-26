@@ -230,6 +230,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if has_open {
             accessor("open", el_get_open, Some(el_set_open))?;
         }
+        if has_open && !is_dialog {
+            accessor("ontoggle", el_get_toggle, Some(el_set_toggle))?;
+        }
         accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
         accessor("href", el_get_href, Some(el_set_href))?;
         accessor("src", el_get_src, Some(el_set_src))?;
@@ -968,7 +971,9 @@ fn el_noop(_t: &JsValue, _a: &[JsValue], _cap: &ElCap, _ctx: &mut Context) -> Js
 }
 
 fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    crate::dispatch_event(ctx, &cap.host, cap.node, "click")?;
+    if crate::dispatch_click(ctx, &cap.host, cap.node)? {
+        return Ok(JsValue::undefined());
+    }
     let mut doc = cap.host.doc.borrow_mut();
     if let Some(details) = doc.summary_details(cap.node) {
         doc.toggle_details(details);
@@ -979,6 +984,15 @@ fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsR
 
 fn el_get_open(_t: &JsValue, _args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     Ok(JsValue::from(cap.host.doc.borrow().has_attribute(cap.node, "open")))
+}
+
+fn el_get_toggle(_t: &JsValue, _args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.element_handler(cap.node, "toggle"))
+}
+
+fn el_set_toggle(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    cap.host.set_element_handler(cap.node, "toggle", args.first().cloned().unwrap_or_else(JsValue::null));
+    Ok(JsValue::undefined())
 }
 
 fn el_set_open(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {

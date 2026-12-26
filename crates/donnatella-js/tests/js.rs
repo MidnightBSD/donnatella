@@ -760,3 +760,56 @@ fn canvas_gradients_keep_identity_and_follow_the_drawing_transform() {
     "#).unwrap();
     assert_eq!(result.as_boolean(), Some(true));
 }
+
+#[test]
+fn details_toggle_events_are_queued_coalesced_and_non_bubbling() {
+    let mut e = engine_with("<details id='a'><summary id='s'>A</summary></details><details id='b'></details>");
+    e.eval("var a=document.getElementById('a'), b=document.getElementById('b'), events=[]; document.addEventListener('toggle', function(){events.push('document')}); a.addEventListener('toggle', function(e){events.push(e.oldState+'>'+e.newState+':'+e.bubbles)}); b.ontoggle=function(e){events.push('b:'+e.oldState+'>'+e.newState)}; a.open=true; a.open=false; b.setAttribute('open',''); a.open=true;").unwrap();
+    assert_eq!(e.eval("events.length").unwrap().as_number(), Some(0.0));
+    e.pump_timers_until_quiet(10).unwrap();
+    let result = e.eval("events.join(',')").unwrap().to_string(&mut e.ctx).unwrap().to_std_string_escaped();
+    assert_eq!(result, "b:closed>open,closed>open:false");
+}
+
+#[test]
+fn details_toggle_group_and_click_emit_separate_queued_events() {
+    let mut e = engine_with("<details id='a' name='g' open><summary>A</summary></details><details id='b' name='g'><summary id='s'>B</summary></details>");
+    e.pump_timers_until_quiet(10).unwrap();
+    e.eval("var events=[], a=document.getElementById('a'), b=document.getElementById('b'); a.ontoggle=function(e){events.push('a:'+e.oldState+'>'+e.newState)}; b.ontoggle=function(e){events.push('b:'+e.oldState+'>'+e.newState)}; document.getElementById('s').click();").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    let result = e.eval("events.join(',')").unwrap().to_string(&mut e.ctx).unwrap().to_std_string_escaped();
+    assert_eq!(result, "b:closed>open,a:open>closed");
+}
+
+#[test]
+fn canceled_summary_click_does_not_toggle() {
+    let mut e = engine_with("<details id='d'><summary id='s'>Summary</summary></details>");
+    e.eval("var d=document.getElementById('d'), s=document.getElementById('s'), count=0; d.ontoggle=()=>count++; s.addEventListener('click',e=>e.preventDefault()); s.click();").unwrap();
+    e.pump_timers_until_quiet(10).unwrap();
+    assert_eq!(e.eval("d.open").unwrap().as_boolean(), Some(false));
+    assert_eq!(e.eval("count").unwrap().as_number(), Some(0.0));
+}
+
+#[test]
+fn toggle_listener_can_schedule_a_later_toggle_task() {
+    let mut e = engine_with("<details id='d'><summary>S</summary></details>");
+    e.eval("var d=document.getElementById('d'), count=0; d.ontoggle=function(){count++; if(count===1)d.open=false}; d.open=true; d.open=true;").unwrap();
+    assert_eq!(e.pump_timers().unwrap(), 1);
+    assert_eq!(e.eval("count").unwrap().as_number(), Some(1.0));
+    assert_eq!(e.pump_timers().unwrap(), 1);
+    assert_eq!(e.eval("count").unwrap().as_number(), Some(2.0));
+    assert_eq!(e.pump_timers().unwrap(), 0);
+}
+
+#[test]
+fn parser_initial_open_queues_toggle_for_html_and_xhtml() {
+    let html = donnatella_html::parse("<details id='d' open><summary>x</summary></details>");
+    let xhtml = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><body><details id='d' open='open'><summary>x</summary></details></body></html>").unwrap();
+    for doc in [html, xhtml] {
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval("var d=document.getElementById('d'), seen=''; d.ontoggle=e=>seen=e.oldState+'>'+e.newState;").unwrap();
+        assert_eq!(engine.pump_timers().unwrap(), 1);
+        let seen = engine.eval("seen").unwrap().to_string(&mut engine.ctx).unwrap().to_std_string_escaped();
+        assert_eq!(seen, "closed>open");
+    }
+}

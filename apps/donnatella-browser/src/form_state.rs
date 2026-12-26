@@ -135,6 +135,8 @@ pub(crate) struct FormState {
     values: HashMap<NodePath, String>,
     checked: HashMap<NodePath, bool>,
     disclosure_open: HashMap<NodePath, bool>,
+    pub(crate) pending_disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
+    disclosure_toggle_sequence: u64,
     closed_dialogs: HashMap<NodePath, String>,
     selections: HashMap<NodePath, HashSet<NodePath>>,
     pub files: HashMap<NodePath, Arc<[UploadedFile]>>,
@@ -143,7 +145,17 @@ pub(crate) struct FormState {
 impl FormState {
     pub fn toggle_disclosure(&mut self, doc: &mut Document, control: NodeId, details: NodeId) {
         self.focus_control(doc, control);
+        // A previous render may have reconstructed state; only this
+        // activation's mutations belong to the next event task.
+        doc.take_details_toggles();
         doc.toggle_details(details);
+        for (node, old, new) in doc.take_details_toggles() {
+            let path = node_path(doc, node);
+            let original = self.pending_disclosure_toggles.iter().position(|event| event.0 == path)
+                .map(|index| self.pending_disclosure_toggles.remove(index).1).unwrap_or(old);
+            self.disclosure_toggle_sequence += 1;
+            self.pending_disclosure_toggles.push((path, original, new, self.disclosure_toggle_sequence));
+        }
         self.disclosure_open.insert(node_path(doc, details), doc.has_attribute(details, "open"));
         if let Some(name) = doc.get_attribute(details, "name").filter(|name| !name.is_empty()) {
             for peer in doc.get_elements_by_tag_name("details") {
@@ -301,15 +313,34 @@ impl FormState {
     }
 
     pub fn apply(&self, doc: &mut Document) {
+        self.apply_disclosures(doc);
+        self.apply_other_controls(doc);
+    }
+
+    pub(crate) fn apply_disclosures(&self, doc: &mut Document) {
+        for (path, &open) in &self.disclosure_open {
+            if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "details")) {
+                set_boolean(doc, node, "open", open);
+            }
+        }
+    }
+
+    pub(crate) fn disclosure_states(&self, doc: &Document) -> Vec<(NodePath, bool)> {
+        self.disclosure_open.keys().filter_map(|path| {
+            let node = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "details"))?;
+            Some((path.clone(), doc.has_attribute(node, "open")))
+        }).collect()
+    }
+
+    pub(crate) fn update_disclosure_states(&mut self, states: Vec<(NodePath, bool)>) {
+        self.disclosure_open.extend(states);
+    }
+
+    pub(crate) fn apply_other_controls(&self, doc: &mut Document) {
         for (path, value) in &self.closed_dialogs {
             if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "dialog")) {
                 doc.close_dialog(node, None);
                 doc.set_dialog_return_value(node, value.clone());
-            }
-        }
-        for (path, &open) in &self.disclosure_open {
-            if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "details")) {
-                set_boolean(doc, node, "open", open);
             }
         }
         for (path, value) in &self.values {
@@ -425,6 +456,21 @@ mod tests {
 #[cfg(test)]
 mod disclosure_tests {
     use super::*;
+
+    #[test]
+    fn rapid_disclosure_activations_coalesce_until_acknowledged() {
+        let mut doc = donnatella_html::parse("<details id=d><summary id=s>open</summary></details>");
+        let details = doc.get_element_by_id("d").unwrap();
+        let summary = doc.get_element_by_id("s").unwrap();
+        let mut forms = FormState::default();
+        forms.toggle_disclosure(&mut doc, summary, details);
+        let prior = forms.pending_disclosure_toggles[0].clone();
+        forms.toggle_disclosure(&mut doc, summary, details);
+        let current = &forms.pending_disclosure_toggles[0];
+        assert_eq!((current.1, current.2), (false, false));
+        assert_ne!(current.3, prior.3);
+        assert_eq!(forms.pending_disclosure_toggles.len(), 1);
+    }
 
     #[test]
     fn disclosure_activation_survives_page_layout_and_hides_unreachable_controls() {

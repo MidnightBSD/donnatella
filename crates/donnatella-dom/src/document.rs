@@ -10,6 +10,7 @@ pub struct Document {
     arena: Vec<Node>,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
+    pub(crate) pending_details_toggles: Vec<(NodeId, bool, bool)>,
     pub(crate) modal_dialogs: Vec<NodeId>,
     pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
@@ -37,6 +38,7 @@ impl Document {
                 children: Vec::new(),
             }],
             template_contents: BTreeMap::new(),
+            pending_details_toggles: Vec::new(),
             modal_dialogs: Vec::new(),
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
@@ -343,6 +345,9 @@ impl Document {
             });
             false
         };
+        if name_lc == "open" && !replaced && self.is_html_element(id, "details") {
+            self.queue_details_toggle(id, false, true);
+        }
         if name_lc == "open" && !replaced {
             self.enforce_details_group(id, true);
         } else if name_lc == "name" {
@@ -356,6 +361,9 @@ impl Document {
             let name_lc = name.to_ascii_lowercase();
             if let Some(pos) = attributes.iter().position(|a| a.name == name_lc || a.name == name) {
                 attributes.remove(pos);
+                if name_lc == "open" && self.is_html_element(id, "details") {
+                    self.queue_details_toggle(id, true, false);
+                }
                 return true;
             }
         }

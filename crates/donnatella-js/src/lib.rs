@@ -127,9 +127,15 @@ impl JsEngine {
         Ok(())
     }
 
-    /// Run due timers and queued canvas export callbacks. Repeating timers
-    /// (setInterval) are rescheduled.
+    /// Run queued disclosure and canvas export tasks and due timers.
+    /// Repeating timers (setInterval) are rescheduled.
     pub fn pump_timers(&mut self) -> JsResult<usize> {
+        let toggles = self.host.doc.borrow_mut().take_details_toggles();
+        let toggle_count = toggles.len();
+        for (node, old, new) in toggles {
+            self.dispatch_toggle_event(node, old, new)?;
+            self.ctx.run_jobs()?;
+        }
         let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
             let mut timers = self.host.timers.borrow_mut();
             let now = Instant::now();
@@ -175,7 +181,29 @@ impl JsEngine {
             }
             self.ctx.run_jobs()?;
         }
-        Ok(n)
+        Ok(n + toggle_count)
+    }
+
+    /// Dispatch a non-bubbling details toggle task with its coalesced states.
+    fn dispatch_toggle_event(&mut self, node: NodeId, old: bool, new: bool) -> JsResult<()> {
+        let mut listeners = self.host.listeners_for(node, "toggle");
+        listeners.push(self.host.element_handler(node, "toggle"));
+        let target = bindings::element_obj(&self.host, node, &mut self.ctx)?;
+        let event = boa_engine::JsObject::with_null_proto();
+        for (key, value) in [("type", "toggle"), ("oldState", if old { "open" } else { "closed" }), ("newState", if new { "open" } else { "closed" })] {
+            event.create_data_property_or_throw(js_string!(key), JsValue::from(js_string!(value)), &mut self.ctx)?;
+        }
+        event.create_data_property_or_throw(js_string!("target"), JsValue::from(target.clone()), &mut self.ctx)?;
+        event.create_data_property_or_throw(js_string!("bubbles"), JsValue::from(false), &mut self.ctx)?;
+        event.create_data_property_or_throw(js_string!("cancelable"), JsValue::from(false), &mut self.ctx)?;
+        for listener in listeners {
+            if let Some(callback) = listener.as_callable() {
+                if let Err(error) = callback.call(&JsValue::from(target.clone()), &[JsValue::from(event.clone())], &mut self.ctx) {
+                    self.host.push_console("error", format!("Uncaught {error}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Run one snapshot's animation callbacks. Calls registered by these
@@ -274,6 +302,39 @@ pub fn dispatch_event(
         listeners.extend(host.listeners_for(DOCUMENT_NODE, ty));
     }
     call_event_listeners(ctx, host, node, ty, listeners)
+}
+
+/// Dispatch a cancelable click, returning whether its default was prevented.
+pub(crate) fn dispatch_click(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<bool> {
+    use boa_engine::{object::FunctionObjectBuilder, NativeFunction};
+    let target = bindings::element_obj(host, node, ctx)?;
+    let event = boa_engine::JsObject::with_null_proto();
+    event.create_data_property_or_throw(js_string!("type"), js_string!("click"), ctx)?;
+    event.create_data_property_or_throw(js_string!("target"), target.clone(), ctx)?;
+    event.create_data_property_or_throw(js_string!("cancelable"), true, ctx)?;
+    event.create_data_property_or_throw(js_string!("defaultPrevented"), false, ctx)?;
+    let prevent = NativeFunction::from_copy_closure(|this, _, ctx| {
+        if let Some(event) = this.as_object() {
+            event.set(js_string!("defaultPrevented"), true, true, ctx)?;
+        }
+        Ok(JsValue::undefined())
+    });
+    let prevent = FunctionObjectBuilder::new(ctx.realm(), prevent).build();
+    event.create_data_property_or_throw(js_string!("preventDefault"), prevent, ctx)?;
+    let mut current = Some(node);
+    while let Some(id) = current {
+        let receiver = bindings::element_obj(host, id, ctx)?;
+        event.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
+        for listener in host.listeners_for(id, "click") {
+            if let Some(callback) = listener.as_callable() {
+                if let Err(error) = callback.call(&JsValue::from(receiver.clone()), &[JsValue::from(event.clone())], ctx) {
+                    host.push_console("error", format!("Uncaught {error}"));
+                }
+            }
+        }
+        current = host.doc.borrow().parent(id);
+    }
+    Ok(event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
 }
 
 fn call_event_listeners(

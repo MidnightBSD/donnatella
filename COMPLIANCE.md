@@ -740,9 +740,20 @@ marker follows the open state. The GTK browser supports click and keyboard
 activation. Scripts can reflect `open` and activate the first summary with
 `click()`. Named groups keep one disclosure open at a time.
 
-Layout, JS, and browser state tests cover these behaviors. The
-`::details-content` pseudo-element, full activation event cancellation,
-and queued `toggle` events remain open.
+HTML and XHTML `details` open-state changes queue a non-bubbling `toggle`
+event with `oldState` and `newState`. Mutations before delivery coalesce per
+element, preserving the first old state; named-group peer closures queue their
+own events. Initial parser-created `open` attributes also queue an event.
+JavaScript listeners and `ontoggle` handlers run when the event queue is pumped;
+changes made by a handler schedule another task. Browser disclosure activations
+carry pending events through the current render workflow. A scripted
+`summary.click()` honors `preventDefault()` on click listeners.
+
+An isolated Xvfb test confirmed that a physical disclosure click invokes an
+`ontoggle` handler. Physical click handlers cannot yet cancel activation: the
+browser rebuilds the JS context for each render instead of keeping it live
+through user interaction. General DOM capture-phase dispatch and inline event
+handler attributes also remain incomplete. The `::details-content` pseudo-element remains open.
 [HTML disclosure elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element).
 
 ## HTML dialog elements
