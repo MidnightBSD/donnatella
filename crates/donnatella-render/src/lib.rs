@@ -114,6 +114,24 @@ pub fn font_description(font: &FontSpec) -> FontDescription {
 }
 
 impl FontMetrics for PangoMetrics {
+    fn bidi_levels(&self, text: &str, base: donnatella_layout::box_tree::Direction) -> Option<Vec<(usize, usize, u8)>> {
+        if text.is_empty() || text.len() > i32::MAX as usize { return None; }
+        let direction = match base {
+            donnatella_layout::box_tree::Direction::Ltr => pango::Direction::Ltr,
+            donnatella_layout::box_tree::Direction::Rtl => pango::Direction::Rtl,
+        };
+        Some(pango::itemize_with_base_dir(&self.context, direction, text, 0, text.len() as i32, &pango::AttrList::new(), None)
+            .into_iter().map(|item| (item.offset() as usize, (item.offset() + item.length()) as usize, item.analysis().level())).collect())
+    }
+
+    fn text_width_bidi_level(&self, text: &str, font: &FontSpec, letter: f64, word: f64, level: u8) -> f64 {
+        let wrapped = bidi_level_text(text, level);
+        let layout = self.layout_for(&wrapped, font);
+        if letter != 0.0 { set_override_letter_spacing(&layout, &wrapped, letter); }
+        (f64::from(layout.pixel_size().0) - if text.is_empty() { 0.0 } else { letter }).max(0.0)
+            + word * text.matches(' ').count() as f64
+    }
+
     fn text_width(&self, text: &str, font: &FontSpec) -> f64 {
         let layout = self.layout_for(text, font);
         let (w, _) = layout.pixel_size();
@@ -162,6 +180,11 @@ impl FontMetrics for PangoMetrics {
         }
         font.size_px * 1.2
     }
+}
+
+fn bidi_level_text(text: &str, level: u8) -> String {
+    let control = if level % 2 == 0 { '\u{202a}' } else { '\u{202b}' };
+    format!("{control}{text}\u{202c}")
 }
 
 /// Unicode directional override controls let Pango shape the logical text
@@ -862,7 +885,8 @@ fn paint_box_inner(
             let em = b.props.font.size_px;
             let ls = b.props.letter_spacing.to_px(em, 16.0, None);
             let ws = b.props.word_spacing.to_px(em, 16.0, None);
-            let directional = b.props.bidi_overrides.last().map(|scope| override_text(&b.text, scope.1));
+            let directional = b.props.bidi_overrides.last().map(|scope| override_text(&b.text, scope.1))
+                .or_else(|| b.props.resolved_bidi_level.map(|level| bidi_level_text(&b.text, level)));
             let layout = make_layout(cr, directional.as_deref().unwrap_or(&b.text), &b.props.font, if directional.is_some() { 0.0 } else { ls }, ws);
             if let Some(text) = directional.as_deref().filter(|_| ls != 0.0) {
                 set_override_letter_spacing(&layout, text, ls);

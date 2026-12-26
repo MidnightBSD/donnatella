@@ -77,6 +77,13 @@ pub trait FontMetrics {
         let spaces = text.matches(' ').count() as f64;
         base + letter_spacing * (chars - 1.0).max(0.0) + word_spacing * spaces
     }
+    /// Resolve logical UTF-8 byte ranges to Unicode bidi embedding levels.
+    /// Backends without a bidi resolver return None.
+    fn bidi_levels(&self, _text: &str, _base: crate::box_tree::Direction) -> Option<Vec<(usize, usize, u8)>> { None }
+    /// Measure a resolved directional run using the same shaping as painting.
+    fn text_width_bidi_level(&self, text: &str, font: &FontSpec, letter: f64, word: f64, _level: u8) -> f64 {
+        self.text_width_spacing(text, font, letter, word)
+    }
     /// Measure a run under a directional override. Deterministic metrics may
     /// ignore the override; shaping backends can apply Unicode bidi controls.
     fn text_width_override(&self, text: &str, font: &FontSpec, letter: f64, word: f64, _direction: Option<crate::box_tree::Direction>) -> f64 {
@@ -3641,6 +3648,8 @@ struct InlineItem {
     text_decoration: crate::box_tree::TextDecoration,
     visibility: crate::box_tree::Visibility,
     bidi_overrides: Vec<(NodeId, crate::box_tree::Direction)>,
+    bidi_scopes: Vec<crate::box_tree::BidiScope>,
+    resolved_bidi_level: Option<u8>,
 }
 
 impl InlineItem {
@@ -3667,12 +3676,21 @@ impl InlineItem {
             text_decoration: self.text_decoration,
             visibility: self.visibility,
             bidi_overrides: self.bidi_overrides.clone(),
+            bidi_scopes: self.bidi_scopes.clone(),
+            resolved_bidi_level: self.resolved_bidi_level,
         }
     }
 
     fn width(&self, l: &Layout) -> f64 {
         match &self.text {
-            Some(t) => l.metrics.text_width_override(t, &self.font, self.letter_spacing, self.word_spacing, self.bidi_overrides.last().map(|scope| scope.1)),
+            Some(t) => if self.bidi_overrides.is_empty() {
+                self.resolved_bidi_level.map_or_else(
+                    || l.metrics.text_width_spacing(t, &self.font, self.letter_spacing, self.word_spacing),
+                    |level| l.metrics.text_width_bidi_level(t, &self.font, self.letter_spacing, self.word_spacing, level),
+                )
+            } else {
+                l.metrics.text_width_override(t, &self.font, self.letter_spacing, self.word_spacing, self.bidi_overrides.last().map(|scope| scope.1))
+            },
             None => self
                 .replaced
                 .map(|(w, _)| w + self.fixed_w)
@@ -3746,6 +3764,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         text_decoration: Default::default(),
                         visibility: b.props.visibility,
                         bidi_overrides: b.props.bidi_overrides.clone(),
+                        bidi_scopes: b.props.bidi_scopes.clone(),
+                        resolved_bidi_level: None,
                     });
                     continue;
                 }
@@ -3772,6 +3792,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     text_decoration: deco,
                     visibility: b.props.visibility,
                     bidi_overrides: b.props.bidi_overrides.clone(),
+                    bidi_scopes: b.props.bidi_scopes.clone(),
+                    resolved_bidi_level: None,
                 };
                 if item.break_clear.is_some() || item.soft_break && b.props.white_space.wraps() {
                     out.push(item);
@@ -3819,6 +3841,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     text_decoration: Default::default(),
                     visibility: b.props.visibility,
                     bidi_overrides: b.props.bidi_overrides.clone(),
+                    bidi_scopes: b.props.bidi_scopes.clone(),
+                    resolved_bidi_level: None,
                 });
             }
             BoxKind::InlineBlock => {
@@ -3828,6 +3852,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 let line_height = l.line_height_px(&b.props);
                 let vis = b.props.visibility;
                 let bidi_overrides = b.props.bidi_overrides.clone();
+                let bidi_scopes = b.props.bidi_scopes.clone();
                 let (w, lh) = if b.props.display == Display::InlineTable {
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
@@ -3867,6 +3892,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     text_decoration: Default::default(),
                     visibility: vis,
                     bidi_overrides,
+                    bidi_scopes,
+                    resolved_bidi_level: None,
                 });
             }
             BoxKind::Inline | BoxKind::AnonymousBlock => {
@@ -3906,6 +3933,181 @@ fn reorder_overrides(items: &mut [(InlineItem, f64)], depth: usize, parent: crat
         reorder_overrides(&mut items[start..end], depth + 1, scope.1);
         start = end;
     }
+}
+
+/// Resolve an isolated line with the shaping backend's Unicode bidi engine.
+/// Directional controls are temporary: the resulting fragments retain their
+/// logical text and originating element for shaping and hit testing.
+fn reorder_isolated(
+    items: &mut Vec<(InlineItem, f64)>,
+    l: &Layout,
+    base: crate::box_tree::Direction,
+) -> bool {
+    use crate::box_tree::{BidiScope, BidiScopeKind};
+    if !items.iter().any(|(item, _)| {
+        item.bidi_scopes
+            .iter()
+            .any(|scope| scope.kind == BidiScopeKind::Isolate)
+    }) {
+        return false;
+    }
+    let mut input = String::new();
+    let mut ranges = Vec::with_capacity(items.len());
+    let mut open: Vec<BidiScope> = Vec::new();
+    for (item, _) in items.iter() {
+        let common = open
+            .iter()
+            .zip(&item.bidi_scopes)
+            .take_while(|(a, b)| a == b)
+            .count();
+        for scope in open.drain(common..).rev() {
+            input.push(match scope.kind {
+                BidiScopeKind::Isolate => '\u{2069}',
+                BidiScopeKind::Override => '\u{202c}',
+            });
+        }
+        for scope in &item.bidi_scopes[common..] {
+            input.push(match (scope.kind, scope.direction) {
+                (BidiScopeKind::Isolate, crate::box_tree::Direction::Ltr) => '\u{2066}',
+                (BidiScopeKind::Isolate, crate::box_tree::Direction::Rtl) => '\u{2067}',
+                (BidiScopeKind::Override, crate::box_tree::Direction::Ltr) => '\u{202d}',
+                (BidiScopeKind::Override, crate::box_tree::Direction::Rtl) => '\u{202e}',
+            });
+            open.push(*scope);
+        }
+        let start = input.len();
+        if let Some(text) = &item.text {
+            input.push_str(text);
+        } else {
+            input.push('\u{fffc}');
+        }
+        ranges.push((start, input.len()));
+    }
+    for scope in open.into_iter().rev() {
+        input.push(match scope.kind {
+            BidiScopeKind::Isolate => '\u{2069}',
+            BidiScopeKind::Override => '\u{202c}',
+        });
+    }
+    let Some(levels) = l.metrics.bidi_levels(&input, base) else {
+        return false;
+    };
+    // Validate backend byte ranges before splitting any original text.
+    for &(start, end) in &ranges {
+        let mut cursor = start;
+        for &(a, b, _) in &levels {
+            let a = a.max(start);
+            let b = b.min(end);
+            if a >= b {
+                continue;
+            }
+            if a != cursor || !input.is_char_boundary(a) || !input.is_char_boundary(b) {
+                return false;
+            }
+            cursor = b;
+        }
+        if cursor != end {
+            return false;
+        }
+    }
+    let mut resolved: Vec<(InlineItem, f64, u8, bool)> = Vec::new();
+    let ghost_template = items.first().map(|entry| entry.0.text_piece(String::new()));
+    let mut cursor = 0;
+    for ((item, original_width), (start, end)) in std::mem::take(items).into_iter().zip(ranges) {
+        // Isolate initiators and PDI participate in L2 even though they paint
+        // no glyph. Retain zero-width entries until after visual reordering.
+        for (offset, ch) in input[cursor..start].char_indices() {
+            if matches!(ch, '\u{2066}' | '\u{2067}' | '\u{2069}') {
+                let pos = cursor + offset;
+                let level = levels
+                    .iter()
+                    .find(|&&(a, b, _)| a <= pos && pos < b)
+                    .map_or(0, |entry| entry.2);
+                resolved.push((item.text_piece(String::new()), 0.0, level, true));
+            }
+        }
+        cursor = end;
+        if let Some(text) = item.text.as_ref() {
+            let mut chunks: Vec<(usize, usize, u8)> = Vec::new();
+            for &(a, b, level) in &levels {
+                let a = a.max(start);
+                let b = b.min(end);
+                if a >= b {
+                    continue;
+                }
+                if let Some(last) = chunks
+                    .last_mut()
+                    .filter(|last| last.1 == a && last.2 == level)
+                {
+                    last.1 = b;
+                } else {
+                    chunks.push((a, b, level));
+                }
+            }
+            if chunks.is_empty() {
+                resolved.push((item, original_width, 0, false));
+                continue;
+            }
+            for (a, b, level) in chunks {
+                let mut piece = item.text_piece(text[a - start..b - start].to_owned());
+                // An isolate starts a new directional context: an override
+                // outside the innermost isolate must not shape this run.
+                if piece.bidi_scopes.last().is_some_and(|scope| scope.kind == BidiScopeKind::Isolate) {
+                    piece.bidi_overrides.clear();
+                }
+                piece.resolved_bidi_level = Some(level);
+                let width = piece.width(l);
+                resolved.push((piece, width, level, false));
+            }
+        } else {
+            let level = levels
+                .iter()
+                .find(|&&(a, b, _)| a <= start && start < b)
+                .map_or(0, |entry| entry.2);
+            resolved.push((item, original_width, level, false));
+        }
+    }
+    if let Some(template) = ghost_template {
+        for (offset, ch) in input[cursor..].char_indices() {
+            if matches!(ch, '\u{2066}' | '\u{2067}' | '\u{2069}') {
+                let pos = cursor + offset;
+                let level = levels
+                    .iter()
+                    .find(|&&(a, b, _)| a <= pos && pos < b)
+                    .map_or(0, |entry| entry.2);
+                resolved.push((template.text_piece(String::new()), 0.0, level, true));
+            }
+        }
+    }
+    // UAX #9 L2: reverse each contiguous sequence at or above the level,
+    // from the highest level down to the lowest odd level.
+    let max = resolved.iter().map(|entry| entry.2).max().unwrap_or(0);
+    let lowest_odd = resolved
+        .iter()
+        .map(|entry| entry.2)
+        .filter(|level| level % 2 == 1)
+        .min();
+    if let Some(lowest) = lowest_odd {
+        for level in (lowest..=max).rev() {
+            let mut i = 0;
+            while i < resolved.len() {
+                if resolved[i].2 < level {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < resolved.len() && resolved[i].2 >= level {
+                    i += 1;
+                }
+                resolved[start..i].reverse();
+            }
+        }
+    }
+    *items = resolved
+        .into_iter()
+        .filter_map(|(item, width, _, ghost)| (!ghost).then_some((item, width)))
+        .collect();
+    true
 }
 
 struct LineBuilder<'f> {
@@ -4060,6 +4262,8 @@ impl<'f> LineBuilder<'f> {
             });
             self.cur_width = w;
         }
+        let isolated = reorder_isolated(&mut self.cur, l, self.direction);
+        if isolated { self.cur_width = self.cur.iter().map(|entry| entry.1).sum(); }
         let h0 = self.cur_height.max(break_height.unwrap_or(0.0));
         // shrink the line box around floats intruding into this line's band
         let left_intr = float_intrusion(
@@ -4093,7 +4297,7 @@ impl<'f> LineBuilder<'f> {
         };
         // The current line builder positions ordinary runs left-to-right;
         // override scopes are reordered relative to that physical order.
-        reorder_overrides(&mut self.cur, 0, crate::box_tree::Direction::Ltr);
+        if !isolated { reorder_overrides(&mut self.cur, 0, crate::box_tree::Direction::Ltr); }
         let mut cx = line_x + offset.max(0.0);
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
@@ -4148,6 +4352,7 @@ impl<'f> LineBuilder<'f> {
                         word_spacing: Length::Px(item.word_spacing),
                         visibility: item.visibility,
                         bidi_overrides: item.bidi_overrides,
+                        resolved_bidi_level: item.resolved_bidi_level,
                         ..Default::default()
                     }),
                 );

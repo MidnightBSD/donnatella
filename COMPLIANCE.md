@@ -1629,13 +1629,21 @@ use HTML directionality independently of author CSS `direction`, and the HTML
 mutations are reflected on the next style calculation. XHTML elements use
 the HTML namespace; other namespaces inherit directionality.
 
-This is a directionality foundation, not complete bidi isolation: ordinary
-inline fragments are still not reordered as a whole Unicode bidi paragraph,
-so `bdi` does not yet isolate surrounding text visually. At pinned WPT
-commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, the 16 bdi reftests and
-one DOM-directionality reftest remained 0/17, unchanged from the baseline;
-the four bdo reftests remained 4/4. Shadow-tree directionality and the JS
-`textarea.value` live-state distinction are also not implemented. The
-first-strong algorithm is exercised by independent HTML, XHTML, CSS-selector,
-form-value, and DOM-mutation tests.
+`bdi` now creates an isolation scope. For text lines in such a scope,
+Pango's Unicode bidi itemizer resolves the logical text and nested isolate
+and override controls; the resulting visual fragments retain their originating
+nodes and logical text for hit testing and shaping. The existing bdo-only path
+is unchanged. A metrics backend without a bidi resolver falls back to the
+previous ordering.
+
+This is partial isolation: bidi resolution currently runs independently on
+already-broken lines rather than on the entire paragraph, and general bidi
+outside a line containing `bdi` still uses the earlier path. Across the 16
+pinned bdi reftests and one DOM-directionality reftest at WPT commit
+`078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, 4/17 pass the runner's fuzz
+threshold versus 0/17 on the baseline. The wrapped case remains unmatched
+and its differing-pixel count increased from 2639 to 3049; the four bdo
+reftests remain 4/4. Shadow-tree directionality and the JS `textarea.value`
+live-state distinction remain unimplemented. Tests also compare nested and
+styled isolation order with Pango and check source-node preservation.
 [HTML directionality](https://html.spec.whatwg.org/multipage/dom.html#the-directionality).

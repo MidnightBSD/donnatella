@@ -650,6 +650,19 @@ pub enum LineHeight {
     Length(Length),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BidiScopeKind {
+    Isolate,
+    Override,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BidiScope {
+    pub node: NodeId,
+    pub direction: Direction,
+    pub kind: BidiScopeKind,
+}
+
 /// Resolved (typed) properties for one box.
 #[derive(Clone, Debug)]
 pub struct ResolvedProps {
@@ -674,6 +687,8 @@ pub struct ResolvedProps {
     pub direction: Direction,
     /// Nested bidi-override scopes, from outermost to innermost.
     pub bidi_overrides: Vec<(NodeId, Direction)>,
+    pub bidi_scopes: Vec<BidiScope>,
+    pub resolved_bidi_level: Option<u8>,
     /// Inline direction, used to lay out table columns.
     pub direction_rtl: bool,
     pub white_space_pre: bool,
@@ -792,6 +807,8 @@ impl Default for ResolvedProps {
             text_align_last: None,
             direction: Direction::Ltr,
             bidi_overrides: Vec::new(),
+            bidi_scopes: Vec::new(),
+            resolved_bidi_level: None,
             direction_rtl: false,
             white_space_pre: false,
             white_space: WhiteSpace::Normal,
@@ -1924,6 +1941,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
 pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) -> ResolvedProps {
     let mut p = resolve_props(style, &parent.font, parent.color);
     p.bidi_overrides = parent.bidi_overrides.clone();
+    p.bidi_scopes = parent.bidi_scopes.clone();
     if style.get("direction").is_none() {
         p.direction_rtl = parent.direction_rtl;
         p.direction = parent.direction;
@@ -2548,6 +2566,7 @@ fn build_children_with(
                             text_align_last: parent.text_align_last,
                             direction: parent.direction,
                             bidi_overrides: parent.bidi_overrides.clone(),
+                            bidi_scopes: parent.bidi_scopes.clone(),
                             word_break: parent.word_break,
                             line_break: parent.line_break,
                             text_decoration: parent.text_decoration,
@@ -2604,6 +2623,10 @@ fn build_children_with(
                     && style.get("unicode-bidi").is_none();
                 if css_override || html_override {
                     props.bidi_overrides.push((child, props.direction));
+                    props.bidi_scopes.push(BidiScope { node: child, direction: props.direction, kind: BidiScopeKind::Override });
+                } else if doc.is_html_element(child, "bdi")
+                    && style.get("unicode-bidi").is_none_or(|value| value.eq_ignore_ascii_case("isolate")) {
+                    props.bidi_scopes.push(BidiScope { node: child, direction: props.direction, kind: BidiScopeKind::Isolate });
                 }
                 let fieldset = doc.is_html_element(child, "fieldset");
                 if fieldset && props.display == Display::Inline {

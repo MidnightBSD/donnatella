@@ -646,3 +646,107 @@ fn bdo_rtl_shapes_words_and_nested_styles_in_visual_order() {
     assert!(spaced_pixels("<body><bdo dir=rtl>abc</bdo></body>") == spaced_pixels("<body>cba</body>"), "letter-spaced override pixels differ");
     assert!(spaced_pixels("<body><bdo dir=ltr>אב</bdo></body>") == spaced_pixels("<body>בא</body>"), "letter-spaced LTR override pixels differ");
 }
+
+#[test]
+fn bdi_isolation_resolves_styled_rtl_fragments_without_losing_elements() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out); }
+    }
+    let doc = donnatella_html::parse("<p>left <bdi dir=rtl>א <b>ב</b></bdi> right</p>");
+    let tree = build_and_layout(&doc, "", 600.0, &PangoMetrics::new());
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs);
+    runs.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["left", "ב", "א", "right"]);
+    for run in &runs { assert!(run.element.is_some()); }
+}
+
+#[test]
+fn nested_bdi_visual_order_matches_pango_paragraph() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out); }
+    }
+    let metrics = PangoMetrics::new();
+    let doc = donnatella_html::parse("<p>AA <bdi dir=rtl>א <bdi dir=ltr>BB</bdi> ב</bdi> ZZ</p>");
+    let tree = build_and_layout(&doc, "body,p {margin:0}", 800.0, &metrics);
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs);
+    runs.sort_by(|a,b| a.x.total_cmp(&b.x));
+    let actual: Vec<_> = runs.iter().map(|run| run.text.as_str()).collect();
+    let paragraph = "AA \u{2067}א \u{2066}BB\u{2069} ב\u{2069} ZZ";
+    let layout = pango::Layout::new(metrics.context());
+    layout.set_text(paragraph);
+    let mut expected = vec!["AA", "א", "BB", "ב", "ZZ"];
+    expected.sort_by_key(|word| {
+        let rect = layout.index_to_pos(paragraph.find(word).unwrap() as i32);
+        rect.x().min(rect.x() + rect.width())
+    });
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn bdi_inside_bdo_isolates_from_the_ancestor_override() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out); }
+    }
+    let metrics = PangoMetrics::new();
+    let doc = donnatella_html::parse("<p><bdo dir=rtl>AA <bdi dir=ltr>BB CC</bdi> ZZ</bdo></p>");
+    let tree = build_and_layout(&doc, "body,p {margin:0}", 800.0, &metrics);
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs);
+    runs.sort_by(|a,b| a.x.total_cmp(&b.x));
+    let actual: Vec<_> = runs.iter().map(|run| run.text.as_str()).collect();
+    let paragraph = "\u{202e}AA \u{2066}BB CC\u{2069} ZZ\u{202c}";
+    let layout = pango::Layout::new(metrics.context()); layout.set_text(paragraph);
+    let mut expected = vec!["AA", "BB", "CC", "ZZ"];
+    expected.sort_by_key(|word| { let rect = layout.index_to_pos(paragraph.find(word).unwrap() as i32); rect.x().min(rect.x() + rect.width()) });
+    assert_eq!(actual, expected);
+    let inner = runs.iter().find(|run| run.text == "BB").unwrap();
+    assert!(inner.props.bidi_overrides.is_empty());
+}
+
+#[test]
+fn bdi_splits_mixed_direction_text_without_losing_source_or_content() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>, source: u32) {
+        if node.kind == BoxKind::TextRun && node.element == Some(source) && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out, source); }
+    }
+    let doc = donnatella_html::parse("<p>left <bdi id=i>אבABCגד</bdi> right</p>");
+    let id = doc.get_element_by_id("i").unwrap();
+    let source = doc.children(id)[0];
+    let tree = build_and_layout(&doc, "", 600.0, &PangoMetrics::new());
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs, source);
+    assert!(runs.len() >= 3, "mixed levels should produce distinct runs");
+    assert!(runs.iter().all(|run| run.width > 0.0 && run.height > 0.0));
+    let mut actual: Vec<_> = runs.iter().flat_map(|run| run.text.chars()).collect();
+    let mut expected: Vec<_> = "אבABCגד".chars().collect();
+    actual.sort(); expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn block_bdi_uses_its_direction_for_styled_child_runs() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out); }
+    }
+    let doc = donnatella_html::parse("<bdi dir=rtl>א <b>ב</b></bdi>");
+    let tree = build_and_layout(&doc, "bdi {display:block}", 600.0, &PangoMetrics::new());
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs);
+    runs.sort_by(|a,b| a.x.total_cmp(&b.x));
+    assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["ב", "א"]);
+}
+
+#[test]
+fn simple_bdi_isolation_paints_the_expected_visual_order() {
+    let (_, isolated) = render("bdi-isolated", "<p>left <bdi dir=rtl>א <span>ב</span></bdi> right</p>", "", 600.0);
+    let (_, expected) = render("bdi-reference", "<p>left ב א right</p>", "", 600.0);
+    let mut actual = load(&isolated);
+    let mut reference = load(&expected);
+    assert_eq!(actual.data().unwrap().as_ref(), reference.data().unwrap().as_ref());
+}
