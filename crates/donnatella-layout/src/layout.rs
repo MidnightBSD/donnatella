@@ -91,6 +91,9 @@ pub struct Layout<'a> {
     pub viewport_height: Cell<Option<f64>>,
     /// The definite content height of the in-flow containing block.
     containing_height: Option<f64>,
+    /// The content width of the in-flow containing block, for percentage
+    /// sizes on replaced boxes.
+    containing_width: Option<f64>,
     inside_table_cell: bool,
 }
 
@@ -102,6 +105,7 @@ impl<'a> Layout<'a> {
             viewport_width: Cell::new(0.0),
             viewport_height: Cell::new(None),
             containing_height: None,
+            containing_width: None,
             inside_table_cell: false,
         }
     }
@@ -153,6 +157,7 @@ impl<'a> Layout<'a> {
             viewport_width: self.viewport_width.clone(),
             viewport_height: self.viewport_height.clone(),
             containing_height: height,
+            containing_width: self.containing_width,
             inside_table_cell: self.inside_table_cell,
         }
     }
@@ -351,7 +356,8 @@ fn layout_block_with_child_height(
             .map(content_box_height)
             .map(|height| l.clamp_height(height, &props, l.containing_height))
     });
-    let child_context = l.with_containing_height(child_height);
+    let mut child_context = l.with_containing_height(child_height);
+    child_context.containing_width = Some(content_width);
 
     // absolutely/fixed positioned children are taken out of flow
     let mut abs = Vec::new();
@@ -2786,11 +2792,20 @@ fn table_cell_backgrounds(
 /// attrs > intrinsic size > 300x150, preserving aspect ratio when only one
 /// dimension is specified.
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
-    let css_w = b.props.width.map(|w| l.resolve_len(&w, &b.props, None));
+    // `auto`, and a percentage with nothing definite to resolve against, both
+    // leave a dimension unspecified.
+    let definite = |length: Length, base: Option<f64>| match length {
+        Length::Auto => None,
+        Length::Percent(_) if base.is_none() => None,
+        length => Some(l.resolve_len(&length, &b.props, base)),
+    };
+    // table cells are sized from their content, so a percentage is cyclic there
+    let width_base = if l.inside_table_cell { None } else { l.containing_width };
+    let css_w = b.props.width.and_then(|w| definite(w, width_base));
     let css_h = if l.inside_table_cell {
         table_height_value(b.props.height, &b.props, l.containing_height, l)
     } else {
-        b.props.height.map(|h| l.resolve_len(&h, &b.props, l.viewport_height.get()))
+        b.props.height.and_then(|h| definite(h, l.containing_height))
     };
     let control_size = match b.control_appearance.kind {
         ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => Some((13.0, 13.0)),
@@ -2804,41 +2819,48 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     if let Some((width, height)) = control_size {
         return (css_w.unwrap_or(width), css_h.unwrap_or(height));
     }
-    let (attr_w, attr_h) = b.attr_size.unwrap_or((0.0, 0.0));
-    let (nat_w, nat_h) = b.natural_size.unwrap_or((0.0, 0.0));
-    let has_attr_w = b.attr_size.map(|(w, _)| w > 0.0).unwrap_or(false);
-    let has_attr_h = b.attr_size.map(|(_, h)| h > 0.0).unwrap_or(false);
-    let aspect = if nat_w > 0.0 && nat_h > 0.0 {
-        Some(nat_h / nat_w)
+    let attr = |value: f64| (value > 0.0).then_some(value);
+    let attr_w = b.attr_size.and_then(|(w, _)| attr(w));
+    let attr_h = b.attr_size.and_then(|(_, h)| attr(h));
+    let natural = b.natural_size.filter(|(w, h)| *w > 0.0 && *h > 0.0);
+    // height over width, from the image itself or else from its attributes
+    let aspect = natural.map(|(w, h)| h / w).or_else(|| Some(attr_h? / attr_w?));
+    // The attributes are only hints: an explicit CSS `auto` overrides them.
+    let is_auto = |length: Option<Length>| matches!(length, Some(Length::Auto));
+    let spec_w = css_w.or(attr_w.filter(|_| !is_auto(b.props.width)));
+    let spec_h = css_h.or(attr_h.filter(|_| !is_auto(b.props.height)));
+    let natural_w = b.natural_size.map_or(300.0, |(w, _)| w);
+    let natural_h = b.natural_size.map_or(150.0, |(_, h)| h);
+    let mut w = spec_w
+        .or_else(|| Some(spec_h? / aspect?))
+        .unwrap_or(natural_w);
+    let mut h = spec_h
+        .or_else(|| Some(spec_w? * aspect?))
+        .unwrap_or(natural_h);
+
+    // min/max constraints; an unspecified other side keeps the aspect ratio
+    let limit = |length: Option<Length>, base| length.and_then(|v| definite(v, base));
+    let max_w = limit(b.props.max_width, width_base).unwrap_or(f64::INFINITY);
+    let min_w = limit(b.props.min_width, width_base).unwrap_or(0.0);
+    let constrained = w.min(max_w).max(min_w);
+    if constrained != w {
+        w = constrained;
+        if let (None, Some(ratio)) = (spec_h, aspect) {
+            h = w * ratio;
+        }
+    }
+    let constrained = if l.inside_table_cell {
+        l.clamp_height(h, &b.props, l.containing_height)
     } else {
-        None
+        let max_h = limit(b.props.max_height, l.containing_height).unwrap_or(f64::INFINITY);
+        let min_h = limit(b.props.min_height, l.containing_height).unwrap_or(0.0);
+        h.min(max_h).max(min_h)
     };
-    let mut w = css_w
-        .or(if has_attr_w { Some(attr_w) } else { None })
-        .or(b.natural_size.map(|(width, _)| width))
-        .unwrap_or(300.0);
-    let mut h = css_h
-        .or(if has_attr_h { Some(attr_h) } else { None })
-        .or(b.natural_size.map(|(_, height)| height))
-        .unwrap_or(150.0);
-    if css_w.is_some() && css_h.is_none() && !has_attr_h {
-        if let Some(a) = aspect {
-            h = w * a;
-        }
-    }
-    if css_h.is_some() && css_w.is_none() && !has_attr_w {
-        if let Some(a) = aspect {
-            w = h / a;
-        }
-    }
-    if l.inside_table_cell {
-        let constrained = l.clamp_height(h, &b.props, l.containing_height);
-        if constrained != h && css_w.is_none() && !has_attr_w {
-            if let Some(ratio) = aspect {
-                w = constrained / ratio;
-            }
-        }
+    if constrained != h {
         h = constrained;
+        if let (None, Some(ratio)) = (spec_w, aspect) {
+            w = h / ratio;
+        }
     }
     (w, h)
 }

@@ -133,10 +133,23 @@ placed, and move down when a row is full. `margin` and `padding` shorthands
 expand to longhands in the cascade, and any author declaration for them
 beats the built-in style sheet (`ul { padding: 0 }` removes the list indent).
 
-Not covered: block formatting contexts from `overflow`, floats beside
-tables and other new contexts, and these changes have not been run against
-the WPT float tests. Separately, `img { height: auto }` still collapses an
-image to zero height, and some inline-blocks are narrower than their text.
+Not covered: block formatting contexts from `overflow`, and floats beside
+tables and other new contexts. Some inline-blocks are narrower than their
+text.
+
+### Images with `height: auto`
+
+`img { height: auto }` collapsed images to zero height. `auto` now keeps the
+aspect ratio, `max-`/`min-` sizes apply to replaced boxes, percentage widths
+resolve against the containing block, and percentage heights against a
+definite containing height. Grid does not re-resolve percentages after sizing
+its tracks.
+
+WPT at `632168c802cb34916c0400998424dbe0e4f65a9e`, Ubuntu 26.04, this
+repository's reftest script over the 19 `css/` directories in the table
+below: 3107/9364 before the float change and 3166/9364 with it (86 new
+passes, 27 new failures). The script's pass counts were all zero under
+ImageMagick 7 until it learned that output format.
 
 ## Known deviations (phase 3 scope)
 
