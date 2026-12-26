@@ -1093,3 +1093,32 @@ fn wpt_details_toggle_source_is_null_for_property_and_summary_click() {
     e.pump_timers_until_quiet(10).unwrap();
     assert_eq!(e.eval("sources.join(',')==='true,true'").unwrap().as_boolean(), Some(true));
 }
+
+#[test]
+fn directionality_and_dir_reflection_follow_dom_mutations() {
+    let mut e = engine_with("<div id='root' dir='auto'><span id='text'>English</span></div><input id='input'>");
+    let value = e.eval(r#"(() => {
+        const root = document.getElementById('root');
+        const text = document.getElementById('text');
+        const input = document.getElementById('input');
+        if (!root.matches(':dir(ltr)') || root.dir !== 'auto') return false;
+        text.textContent = 'אב';
+        if (!root.matches(':dir(rtl)')) return false;
+        input.dir = 'AUTO'; input.value = 'אב';
+        if (input.dir !== 'auto' || !input.matches(':dir(rtl)')) return false;
+        input.dir = 'invalid';
+        if (input.dir !== '' || !input.matches(':dir(ltr)')) return false;
+        for (const type of ['hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'submit', 'reset', 'button']) {
+            const field = document.createElement('input');
+            field.type = type; field.dir = 'auto'; field.value = 'אב';
+            if (!field.matches(':dir(rtl)')) return false;
+        }
+        for (const type of ['date', 'month', 'week', 'time', 'datetime-local', 'number', 'range', 'color', 'checkbox', 'radio', 'image']) {
+            const field = document.createElement('input');
+            field.type = type; field.dir = 'auto'; field.value = 'אב';
+            if (!field.matches(':dir(ltr)')) return false;
+        }
+        return true;
+    })()"#).unwrap();
+    assert_eq!(value.as_boolean(), Some(true));
+}

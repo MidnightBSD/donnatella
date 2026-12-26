@@ -209,6 +209,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             obj.define_property_or_throw(js_string!(name), b.build(), ctx)
         };
         accessor("id", el_get_id, Some(el_set_id))?;
+        if host.doc.borrow().element_namespace(node) == Some(&donnatella_dom::Namespace::Html) {
+            accessor("dir", el_get_dir, Some(el_set_dir))?;
+        }
         accessor("className", el_get_class_name, Some(el_set_class_name))?;
         accessor("tagName", el_get_tag_name, None)?;
         accessor("textContent", el_get_text_content, Some(el_set_text_content))?;
@@ -538,6 +541,19 @@ fn matches_any_selector(doc: &Document, node: NodeId, selectors: &[donnatella_cs
 }
 
 // ---- element accessors ------------------------------------------------------
+
+fn el_get_dir(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let value = doc.attributes(cap.node).into_iter().flatten()
+        .find(|attribute| attribute.namespace.is_none() && attribute.name == "dir")
+        .map(|attribute| attribute.value.to_ascii_lowercase()).unwrap_or_default();
+    let value = if matches!(value.as_str(), "ltr" | "rtl" | "auto") { value } else { String::new() };
+    Ok(JsValue::from(JsString::from(value)))
+}
+
+fn el_set_dir(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_set_attr_string("dir", args, cap, ctx)
+}
 
 fn el_get_id(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();

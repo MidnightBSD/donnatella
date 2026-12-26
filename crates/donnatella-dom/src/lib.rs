@@ -4,7 +4,7 @@
 //! CSS engine, the ECMAScript bindings and the renderer.
 //!
 //! Nodes live in a flat `Vec` inside [`Document`]; handles are [`NodeId`]s.
-//! This crate has no dependencies and no I/O, so it can be unit-tested and
+//! This crate has no I/O, so it can be unit-tested and
 //! reused independently of the rest of the engine.
 //!
 //! ```
@@ -21,6 +21,7 @@
 
 mod canvas;
 mod dialog;
+mod directionality;
 pub mod document;
 mod forms;
 mod fragment;
@@ -30,6 +31,7 @@ pub mod node;
 pub mod serialize;
 
 pub use document::Document;
+pub use directionality::Directionality;
 pub use fragment::IndicatedPart;
 pub use gauge::{Meter, MeterRegion, Progress};
 pub use node::{Attribute, Namespace, Node, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};

@@ -736,3 +736,45 @@ fn font_family_text_cannot_add_declarations() {
     let font = donnatella_css::font_from_props(&|name| cs.get(name));
     assert_eq!(font.family, "a; display: none");
 }
+
+#[test]
+fn html_first_strong_directionality_handles_isolates_boundaries_and_mutations() {
+    use donnatella_dom::Directionality::{Ltr, Rtl};
+    let mut doc = doc(r#"<body dir=rtl>
+        <span id=inherited>abc</span><bdi id=neutral>123 !</bdi>
+        <bdi id=he> 123 אבג</bdi><bdi id=invalid dir=foo>abc</bdi>
+        <div id=auto dir=auto><bdi>English</bdi><span dir=ltr>skip</span><script>skip</script> 123 العربية</div>
+        <div id=adlam dir=auto>123 𞤀</div><div id=empty dir=auto>123 !</div>
+        <input id=input dir=auto value='123 אב'><input id=telephone type=tel>
+        <textarea id=textarea dir=auto>אב</textarea><input id=number dir=auto type=number value='אב'>
+        <input id=unknown dir=auto type=unknown value='אב'>
+        <div id=nestedinvalid dir=auto><span dir=invalid>אב</span>English</div>
+        <div id=author dir=rtl style='direction:ltr'>abc</div>
+    </body>"#);
+    let direction = |id: &str| doc.directionality(doc.get_element_by_id(id).unwrap());
+    for (id, expected) in [("inherited", Rtl), ("neutral", Ltr), ("he", Rtl), ("invalid", Ltr), ("auto", Rtl), ("adlam", Rtl), ("empty", Ltr), ("input", Rtl), ("telephone", Ltr), ("textarea", Rtl), ("number", Ltr), ("unknown", Rtl), ("nestedinvalid", Rtl), ("author", Rtl)] {
+        assert_eq!(direction(id), expected, "{id}");
+    }
+    let styles = compute_styles(&doc, ":dir(rtl) { color:red } :dir(ltr) { color:blue }");
+    let style = |id: &str, name: &str| styles.get(&doc.get_element_by_id(id).unwrap()).unwrap().get(name).unwrap().to_string();
+    assert_eq!(style("he", "direction"), "rtl");
+    assert_eq!(style("neutral", "direction"), "ltr");
+    assert_eq!(style("inherited", "direction"), "rtl");
+    assert_eq!(style("author", "direction"), "ltr");
+    assert_eq!(style("author", "color"), "red");
+    assert_eq!(style("neutral", "color"), "blue");
+    let he = doc.get_element_by_id("he").unwrap();
+    doc.set_text_content(he, "123 hello");
+    assert_eq!(doc.directionality(he), Ltr);
+    let styles = compute_styles(&doc, ":dir(ltr) { color:blue }");
+    assert_eq!(styles[&he].get("direction"), Some("ltr"));
+    assert_eq!(styles[&he].get("color"), Some("blue"));
+}
+
+#[test]
+fn dir_selector_rejects_invalid_arguments() {
+    let doc = doc("<p id=x>text</p>");
+    let id = doc.get_element_by_id("x").unwrap();
+    let styles = compute_styles(&doc, "p:dir(auto) { color:red } p:dir(rtl,ltr) { color:red }");
+    assert_ne!(styles[&id].get("color"), Some("red"));
+}

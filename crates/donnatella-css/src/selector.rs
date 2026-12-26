@@ -6,7 +6,7 @@
 //! with optional `i`/`s` flag), combinators (descendant, `>`, `+`, `~`),
 //! pseudo-classes (`:first-child`, `:last-child`, `:only-child`,
 //! `:nth-child()`, `:nth-last-child()`, `:first-of-type`, `:last-of-type`,
-//! `:only-of-type`, `:nth-of-type()`, `:empty`, `:root`, `:not()`,
+//! `:only-of-type`, `:nth-of-type()`, `:empty`, `:root`, `:dir()`, `:not()`,
 //! `:is()`/`:where()`, `:hover`, `:active`, `:focus`, `:link`, `:visited`,
 //! `:checked`, `:disabled`, `:enabled`) and pseudo-elements (`::before`,
 //! `::after`, `::first-line`, `::first-letter` — parsed, matched as the
@@ -74,6 +74,7 @@ pub enum PseudoClass {
     NthOfType(AnPlusB),
     NthLastOfType(AnPlusB),
     Empty,
+    Dir(donnatella_dom::Directionality),
     Root,
     Modal,
     Open,
@@ -449,6 +450,11 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
                     _ => PseudoClass::NthLastOfType(ab),
                 })
             }
+            "dir" => match arg_str.trim().to_ascii_lowercase().as_str() {
+                "ltr" => Ok(PseudoClass::Dir(donnatella_dom::Directionality::Ltr)),
+                "rtl" => Ok(PseudoClass::Dir(donnatella_dom::Directionality::Rtl)),
+                _ => Err(SelectorError("invalid :dir() argument".into())),
+            },
             "not" | "is" | "where" => {
                 let sels = parse_selector_list(&args)?;
                 Ok(match name.as_str() {
@@ -758,6 +764,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                     || matches!(doc.kind(c), NodeKind::Text { data } if data.chars().all(|ch| ch.is_whitespace()))
             })
         }
+        PseudoClass::Dir(direction) => doc.directionality(el) == *direction,
         PseudoClass::Root => doc.parent(el) == Some(donnatella_dom::DOCUMENT_NODE),
         PseudoClass::Modal => doc.is_modal_dialog(el),
         PseudoClass::Open => (doc.is_html_element(el, "details") || doc.is_html_element(el, "dialog"))

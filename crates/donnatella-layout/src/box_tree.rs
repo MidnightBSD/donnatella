@@ -1926,6 +1926,7 @@ pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) ->
     p.bidi_overrides = parent.bidi_overrides.clone();
     if style.get("direction").is_none() {
         p.direction_rtl = parent.direction_rtl;
+        p.direction = parent.direction;
     }
     if style.get("visibility").is_none() {
         p.visibility = parent.visibility;

@@ -1564,3 +1564,26 @@ changes painting without changing sibling flow. Independent paragraph tests
 cover equal and unequal positive margins, negative and mixed-sign margins,
 consecutive siblings, and clearance. Parent/child collapse, empty-block
 through-collapse, and full margin-strut propagation remain unimplemented.
+
+## HTML directionality foundation
+
+HTML `dir=ltr`, `dir=rtl`, and `dir=auto` and the implicit auto direction
+of `bdi` now feed CSS direction. Auto uses Unicode Bidi_Class first-strong
+(L, R, AL), ignores nested `bdi`, `script`, `style`, `textarea`, and elements
+with a valid `dir`, and handles applicable form-control values. No strong
+character defaults to LTR. The CSS `:dir(ltr)`/`:dir(rtl)` pseudo-classes
+use HTML directionality independently of author CSS `direction`, and the HTML
+`dir` IDL attribute reflects the permitted keywords. Text and attribute
+mutations are reflected on the next style calculation. XHTML elements use
+the HTML namespace; other namespaces inherit directionality.
+
+This is a directionality foundation, not complete bidi isolation: ordinary
+inline fragments are still not reordered as a whole Unicode bidi paragraph,
+so `bdi` does not yet isolate surrounding text visually. At pinned WPT
+commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, the 16 bdi reftests and
+one DOM-directionality reftest remained 0/17, unchanged from the baseline;
+the four bdo reftests remained 4/4. Shadow-tree directionality and the JS
+`textarea.value` live-state distinction are also not implemented. The
+first-strong algorithm is exercised by independent HTML, XHTML, CSS-selector,
+form-value, and DOM-mutation tests.
+[HTML directionality](https://html.spec.whatwg.org/multipage/dom.html#the-directionality).

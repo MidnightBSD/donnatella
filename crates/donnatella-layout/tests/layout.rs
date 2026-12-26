@@ -2314,3 +2314,18 @@ fn clearance_prevents_a_block_from_moving_above_a_float() {
     };
     assert!(block("b").y >= block("f").y + block("f").height);
 }
+
+#[test]
+fn xhtml_directionality_respects_namespaces_and_own_dir() {
+    use donnatella_dom::Directionality::{Ltr, Rtl};
+    let doc = donnatella_xml::parse(r#"<html xmlns='http://www.w3.org/1999/xhtml' xmlns:x='urn:other'><body dir='rtl'><bdi id='a'>abc</bdi><bdi id='b' dir='bad'>אב</bdi><span id='c' x:dir='ltr'>text</span><svg xmlns='http://www.w3.org/2000/svg' id='foreign' dir='ltr'/></body></html>"#).unwrap();
+    for (id, expected) in [("a", Ltr), ("b", Rtl), ("c", Rtl), ("foreign", Rtl)] {
+        assert_eq!(doc.directionality(doc.get_element_by_id(id).unwrap()), expected, "{id}");
+    }
+    let node = doc.get_element_by_id("b").unwrap();
+    let styles = donnatella_css::compute_styles(&doc, "");
+    assert_eq!(styles[&node].get("direction"), Some("rtl"));
+    let tree = build_and_layout(&doc, "#b { display:block }", 400.0, &MockMetrics);
+    let bdi = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+    assert!(bdi.props.direction_rtl);
+}

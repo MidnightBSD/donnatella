@@ -285,10 +285,8 @@ impl StyleEngine {
                 cs.props.insert("display".into(), "none".into());
             }
             if doc.element_namespace(el) == Some(&Namespace::Html) && cs.get("direction").is_none() {
-                if let Some(direction) = doc.get_attribute(el, "dir").map(str::to_ascii_lowercase)
-                    .filter(|value| matches!(value.as_str(), "ltr" | "rtl"))
-                {
-                    cs.props.insert("direction".into(), direction);
+                if let Some(direction) = doc.directionality_hint(el) {
+                    cs.props.insert("direction".into(), direction.as_str().into());
                 }
             }
             let parent_style = doc.parent(el).and_then(|parent| out.get(&parent));
