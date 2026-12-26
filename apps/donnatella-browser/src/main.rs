@@ -1025,17 +1025,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
             fetch_url(u).map(|r| r.body)
         });
         eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
-        let natural: std::collections::HashMap<donnatella_dom::NodeId, (u32, u32)> =
-            images.iter().map(|(k, v)| (*k, (v.width, v.height))).collect();
-
         let metrics = donnatella_render::PangoMetrics::new();
-        let tree = donnatella_render::layout_with_pango_and_images_vh(
+        let (tree, markers) = donnatella_render::layout_with_pango_and_marker_images_vh(
             &doc,
             &css,
             width,
             if vh > 0.0 { Some(vh) } else { None },
             &metrics,
-            &natural,
+            &images,
+            &|u| fetch_url(u).map(|r| r.body),
         );
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
         // content may overflow a height:100% root box; size the surface to fit.
@@ -1046,7 +1044,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         let paint_width = (donnatella_render::content_width(&tree).ceil() as i32)
             .max(width as i32)
             .min(16384);
-        let mut surface = match donnatella_render::render_to_surface_with_metrics(paint_width, height, &tree, &images, &metrics) {
+        let resources = donnatella_render::ImageResources { elements: &images, markers: &markers };
+        let mut surface = match donnatella_render::render_to_surface_with_resources(paint_width, height, &tree, resources, &metrics) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[donnatella] render error: {}", e);

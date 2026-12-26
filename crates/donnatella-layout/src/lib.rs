@@ -13,6 +13,8 @@
 //! ```
 
 pub mod box_tree;
+mod counter_style;
+mod counters;
 pub mod layout;
 
 pub use box_tree::{
@@ -42,6 +44,12 @@ th { font-weight: bold; text-align: center }
 col, colgroup { display: none }
 head, title, script, style, meta, link, base, template, noscript { display: none }
 li { display: list-item }
+ol { list-style-type: decimal }
+ul, menu { list-style-type: disc }
+ol[type="a"] { list-style-type: lower-alpha }
+ol[type="A"] { list-style-type: upper-alpha }
+ol[type="i"] { list-style-type: lower-roman }
+ol[type="I"] { list-style-type: upper-roman }
 a, span, b, i, em, strong, code, small, u, s { display: inline }
 img, input, select, textarea, button, iframe, video, canvas, embed, object { display: inline-block }
 input[type=hidden] { display: none }
@@ -63,7 +71,7 @@ a { color: blue }
 /// Compute styles with the UA sheet plus author CSS.
 pub fn style_document(doc: &Document, author_css: &str) -> BTreeMap<NodeId, ComputedStyle> {
     let mut engine = StyleEngine::new();
-    engine.add_stylesheet_text(UA_STYLESHEET);
+    engine.set_user_agent_stylesheet_text(UA_STYLESHEET);
     engine.add_stylesheet_text(author_css);
     engine.compute_all(doc)
 }
@@ -96,8 +104,16 @@ pub fn style_document_full_vh(
     viewport_width: Option<f64>,
     viewport_height: Option<f64>,
 ) -> (BTreeMap<NodeId, ComputedStyle>, box_tree::PseudoStyles) {
+    document_style_engine(author_css, viewport_width, viewport_height).compute_all_pseudo(doc)
+}
+
+fn document_style_engine(
+    author_css: &str,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+) -> StyleEngine {
     let mut engine = StyleEngine::new();
-    engine.add_stylesheet_text(UA_STYLESHEET);
+    engine.set_user_agent_stylesheet_text(UA_STYLESHEET);
     engine.add_stylesheet_text(author_css);
     if let Some(w) = viewport_width {
         engine.set_viewport_width(w);
@@ -105,7 +121,34 @@ pub fn style_document_full_vh(
     if let Some(h) = viewport_height {
         engine.set_viewport_height(h);
     }
-    engine.compute_all_pseudo(doc)
+    engine
+}
+
+/// Computed styles and active counter style definitions for a single document.
+pub struct PageStyles {
+    pub elements: BTreeMap<NodeId, ComputedStyle>,
+    pseudo: box_tree::PseudoStyles,
+    counter_styles: counter_style::CounterStyles,
+}
+
+impl PageStyles {
+    pub fn build_box_tree(&self, doc: &Document, images: box_tree::ImageSizes<'_>) -> BoxTree {
+        box_tree::build_box_tree_full_with_counter_styles(
+            doc, &self.elements, &self.pseudo, images, &self.counter_styles,
+        )
+    }
+}
+
+pub fn style_page(
+    doc: &Document,
+    author_css: &str,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+) -> PageStyles {
+    let engine = document_style_engine(author_css, viewport_width, viewport_height);
+    let (elements, pseudo) = engine.compute_all_pseudo(doc);
+    let counter_styles = counter_style::CounterStyles::from_rules(engine.active_counter_style_rules());
+    PageStyles { elements, pseudo, counter_styles }
 }
 
 /// Build and layout a document in one call. `viewport_width` is the initial
@@ -153,8 +196,11 @@ pub fn build_and_layout_with_images_vh(
     metrics: &dyn FontMetrics,
     natural: &std::collections::HashMap<NodeId, (u32, u32)>,
 ) -> BoxTree {
-    let (styles, pseudo) = style_document_full_vh(doc, author_css, Some(viewport_width), viewport_height);
-    let mut tree = box_tree::build_box_tree_full(doc, &styles, &pseudo, natural);
+    let page = style_page(doc, author_css, Some(viewport_width), viewport_height);
+    let mut tree = page.build_box_tree(doc, box_tree::ImageSizes {
+        replaced: natural,
+        markers: &std::collections::HashMap::new(),
+    });
     Layout::new(metrics).run_with_viewport(&mut tree, viewport_width, viewport_height);
     tree
 }

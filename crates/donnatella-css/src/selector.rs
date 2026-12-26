@@ -92,6 +92,7 @@ pub enum PseudoClass {
 pub enum PseudoElement {
     Before,
     After,
+    Marker,
     FirstLine,
     FirstLetter,
 }
@@ -240,8 +241,11 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
             seen_ws = true;
         }
     }
-    if compounds.is_empty() {
+    let Some((_, ancestors)) = compounds.split_last() else {
         return Err(SelectorError("empty compound".into()));
+    };
+    if ancestors.iter().any(|compound| compound.pseudo_element == Some(PseudoElement::Marker)) {
+        return Err(SelectorError("::marker must end the selector".into()));
     }
     Ok(Selector {
         compounds,
@@ -287,12 +291,21 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                 p.bump();
                 if matches!(p.peek(), Some(Token::Delim(':'))) {
                     p.bump();
-                    c.pseudo_element = Some(parse_pseudo_element(p)?);
+                    let pseudo = parse_pseudo_element(p)?;
+                    if c.pseudo_element == Some(PseudoElement::Marker)
+                        || (c.pseudo_element.is_some() && pseudo == PseudoElement::Marker)
+                    {
+                        return Err(SelectorError("chained marker pseudo-element unsupported".into()));
+                    }
+                    c.pseudo_element = Some(pseudo);
                 } else {
                     // legacy single-colon pseudo-elements (CSS1/2 syntax)
                     if let Some(Token::Ident(name)) = p.peek() {
                         match name.to_ascii_lowercase().as_str() {
                             "before" | "after" | "first-line" | "first-letter" => {
+                                if c.pseudo_element == Some(PseudoElement::Marker) {
+                                    return Err(SelectorError("chained marker pseudo-element unsupported".into()));
+                                }
                                 c.pseudo_element = Some(parse_pseudo_element(p)?);
                                 any = true;
                                 continue;
@@ -399,6 +412,7 @@ fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorErro
         Some(Token::Ident(name)) => match name.to_ascii_lowercase().as_str() {
             "before" => Ok(PseudoElement::Before),
             "after" => Ok(PseudoElement::After),
+            "marker" => Ok(PseudoElement::Marker),
             "first-line" => Ok(PseudoElement::FirstLine),
             "first-letter" => Ok(PseudoElement::FirstLetter),
             other => Err(SelectorError(format!("unknown pseudo-element ::{}", other))),

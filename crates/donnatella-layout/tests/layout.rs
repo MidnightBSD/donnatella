@@ -1009,6 +1009,78 @@ fn misc_props_parse() {
 }
 
 #[test]
+fn inside_list_marker_participates_in_inline_layout() {
+    let tree = layout(
+        "<ol><li><span>one</span></li><li class=custom>two</li><li class=outside>three</li><li>four</li></ol>",
+        r#"li { list-style: decimal inside }
+           .custom { list-style-type: "  *  " }
+           .custom::before { content: "prefix" }
+           .outside { list-style-position: outside }"#,
+        400.0,
+    );
+    let mut markers = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Marker, &mut markers);
+    let text = |value| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap();
+    assert_eq!(markers.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["1. ", "  *  ", "4. "]);
+    assert_eq!(markers[0].x + markers[0].width, text("one").x);
+    assert_eq!(markers[1].x + markers[1].width, text("prefix").x);
+    assert_eq!(text("prefix").x + text("prefix").width, text("two").x);
+    assert_eq!(markers[1].y, text("two").y);
+    assert_eq!(markers[0].x, text("three").x, "outside marker reserves no inline space");
+}
+
+#[test]
+fn inline_list_item_keeps_an_outside_marker_inline() {
+    let tree = layout(
+        "<div>before<span>item</span>after</div>",
+        r#"span { display: inline list-item; list-style-type: "marker"; list-style-position: outside }"#,
+        400.0,
+    );
+    let run = |value| find(&tree.root, &|b| b.text == value).unwrap();
+    let before = run("before");
+    let marker = run("marker");
+    let item = run("item");
+    let after = run("after");
+    assert_eq!(marker.kind, BoxKind::Marker);
+    assert_eq!(before.y, after.y);
+    assert_eq!(before.x + before.width, marker.x);
+    assert_eq!(marker.x + marker.width, item.x);
+    assert_eq!(item.x + item.width, after.x);
+}
+
+#[test]
+fn marker_pseudo_element_styles_only_the_marker() {
+    let tree = layout(
+        "<ul><li class=inside>inside</li><li class=outside>outside</li><li class=none>none</li></ul>",
+        r#"li { font-size: 20px; color: blue; list-style-type: none }
+           .inside { list-style-position: inside }
+           li::marker { content: "[" "X" "]"; color: red; font-size: 150%; font-weight: bold; display: none }
+           .outside::marker { content: "+" }
+           .none::marker { content: none }"#,
+        400.0,
+    );
+    let text = |value| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap();
+    let inside_marker = find(&tree.root, &|b| b.kind == BoxKind::Marker).unwrap();
+    let outside_item = find(&tree.root, &|b| b.outside_marker.is_some()).unwrap();
+    let outside_marker = outside_item.outside_marker.as_ref().unwrap();
+    let red = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize("red")).unwrap();
+    let blue = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize("blue")).unwrap();
+    assert_eq!(inside_marker.text, "[X]");
+    assert_eq!(inside_marker.props.font.size_px, 30.0);
+    assert_eq!(inside_marker.props.font.weight, 700);
+    assert_eq!(inside_marker.props.color, red);
+    assert_eq!(inside_marker.x + inside_marker.width, text("inside").x);
+    assert_eq!(text("inside").props.font.size_px, 20.0);
+    assert_eq!(text("inside").props.color, blue);
+    assert_eq!(outside_marker.text, "+");
+    assert_eq!(outside_marker.props.color, red);
+    assert!(outside_marker.x + outside_marker.width < outside_item.x);
+    let mut outside_items = Vec::new();
+    find_all(&tree.root, &|b| b.outside_marker.is_some(), &mut outside_items);
+    assert_eq!(outside_items.len(), 1);
+}
+
+#[test]
 fn hit_test_finds_deepest_element() {
     let doc = donnatella_html::parse(
         "<body><p>plain</p><p><a href=\"/x\">linktext</a></p><div style=\"visibility: hidden\">gone</div></body>",
@@ -1461,4 +1533,21 @@ fn grid_anonymous_text_item() {
     assert_eq!(g.children[0].kind, BoxKind::AnonymousBlock);
     assert_eq!(g.children[0].x, 8.0);
     assert_eq!(g.children[1].x, 108.0);
+}
+
+#[test]
+fn html_ordinals_reach_marker_boxes_before_paint_sorting() {
+    use donnatella_layout::{build_and_layout, MockMetrics};
+
+    let doc = donnatella_html::parse(
+        "<ol reversed><li style='position:relative;z-index:2'>seven<li value=6>six<li>five</ol>",
+    );
+    let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+    let mut items = Vec::new();
+    collect(&tree.root, &|b| b.props.is_list_item, &mut items);
+    let markers: Vec<_> = items
+        .iter()
+        .map(|item| item.outside_marker.as_ref().unwrap().text.trim_end())
+        .collect();
+    assert_eq!(markers, ["7.", "6.", "5."]);
 }

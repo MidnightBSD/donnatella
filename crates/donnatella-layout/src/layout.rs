@@ -249,6 +249,18 @@ fn layout_block_f(
         }
     }
 
+    if let Some(marker) = &mut b.outside_marker {
+        let font = &marker.props.font;
+        let letter = l.resolve_len(&marker.props.letter_spacing, &marker.props, None);
+        let word = l.resolve_len(&marker.props.word_spacing, &marker.props, None);
+        (marker.width, marker.height) = marker.natural_size.unwrap_or_else(|| {
+            (l.metrics.text_width_spacing(&marker.text, font, letter, word),
+             l.line_height_px(&marker.props))
+        });
+        marker.x = b.x - marker.width - font.size_px * 0.4;
+        marker.y = b.y;
+    }
+
     let content_x = b.x + border[3] + padding[3];
     let content_y = b.y + border[0] + padding[0];
     let content_width = (width - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
@@ -1556,6 +1568,14 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
         s(&p.padding[1]) + s(&p.padding[3]) + s(&p.border_width[1]) + s(&p.border_width[3])
     };
     match b.kind {
+        BoxKind::Marker => {
+            let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
+            let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
+            match b.natural_size {
+                Some((width, _)) => width,
+                None => l.metrics.text_width_spacing(&b.text, &b.props.font, ls, ws),
+            }
+        }
         BoxKind::TextRun => {
             let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
             let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
@@ -2273,6 +2293,10 @@ fn layout_float(
 fn translate(b: &mut BoxNode, dx: f64, dy: f64) {
     b.x += dx;
     b.y += dy;
+    if let Some(marker) = &mut b.outside_marker {
+        marker.x += dx;
+        marker.y += dy;
+    }
     for c in &mut b.children {
         translate(c, dx, dy);
     }
@@ -2300,7 +2324,11 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
         s(&p.padding[1]) + s(&p.padding[3]) + s(&p.border_width[1]) + s(&p.border_width[3])
     };
     match b.kind {
-        BoxKind::TextRun => {
+        BoxKind::Marker if b.natural_size.is_some() => {
+            let (width, _) = b.natural_size.unwrap();
+            width + marker_image_gap(l, &b.props)
+        }
+        BoxKind::TextRun | BoxKind::Marker => {
             let t = if b.props.white_space_pre {
                 b.text.clone()
             } else {
@@ -2320,7 +2348,7 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
                     .iter()
                     .all(|c| matches!(
                         c.kind,
-                        BoxKind::Inline | BoxKind::TextRun | BoxKind::Replaced | BoxKind::InlineBlock
+                        BoxKind::Inline | BoxKind::TextRun | BoxKind::Marker | BoxKind::Replaced | BoxKind::InlineBlock
                     ) && c.props.float == FloatSide::None);
             let inner = if inline {
                 b.children.iter().map(|c| max_content_width(c, l)).sum()
@@ -2447,6 +2475,7 @@ struct InlineItem {
     color: donnatella_css::Color,
     line_height: f64,
     force_break: bool, // <br>
+    inside_marker: bool,
     letter_spacing: f64,
     word_spacing: f64,
     text_decoration: crate::box_tree::TextDecoration,
@@ -2459,11 +2488,18 @@ impl InlineItem {
             Some(t) => l.metrics.text_width_spacing(t, &self.font, self.letter_spacing, self.word_spacing),
             None => self
                 .replaced
-                .map(|(w, _)| w)
+                .map(|(w, _)| w + self.fixed_w)
                 .or_else(|| if self.ibox.is_some() { Some(self.fixed_w) } else { None })
                 .unwrap_or(0.0),
         }
     }
+}
+
+/// A list-style image is followed by a space in the marker's font.
+fn marker_image_gap(l: &Layout, props: &ResolvedProps) -> f64 {
+    let letter = l.resolve_len(&props.letter_spacing, props, None);
+    let word = l.resolve_len(&props.word_spacing, props, None);
+    l.metrics.text_width_spacing(" ", &props.font, letter, word)
 }
 
 /// Flatten inline-level boxes into measurable items. `avail` is the available
@@ -2472,13 +2508,35 @@ impl InlineItem {
 fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<InlineItem>) {
     for b in boxes {
         match b.kind {
-            BoxKind::TextRun => {
+            BoxKind::TextRun | BoxKind::Marker => {
                 let spacing = (
                     l.resolve_len(&b.props.letter_spacing, &b.props, None),
                     l.resolve_len(&b.props.word_spacing, &b.props, None),
                 );
                 let deco = b.props.text_decoration;
-                if b.text == "\n" {
+                let inside_marker = b.kind == BoxKind::Marker;
+                if let Some((w, h)) = b.natural_size.filter(|_| inside_marker) {
+                    out.push(InlineItem {
+                        text: None,
+                        replaced: Some((w, h)),
+                        ibox: None,
+                        fixed_w: marker_image_gap(l, &b.props),
+                        element: b.element,
+                        alt_text: None,
+                        control_label: None,
+                        font: b.props.font.clone(),
+                        color: b.props.color,
+                        line_height: l.line_height_px(&b.props).max(h),
+                        force_break: false,
+                        inside_marker,
+                        letter_spacing: 0.0,
+                        word_spacing: 0.0,
+                        text_decoration: Default::default(),
+                        visibility: b.props.visibility,
+                    });
+                    continue;
+                }
+                if !inside_marker && b.text == "\n" {
                     out.push(InlineItem {
                         text: None,
                         replaced: None,
@@ -2491,6 +2549,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<Inl
                         color: b.props.color,
                         line_height: l.line_height_px(&b.props),
                         force_break: true,
+                        inside_marker: false,
                         letter_spacing: spacing.0,
                         word_spacing: spacing.1,
                         text_decoration: deco,
@@ -2518,6 +2577,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<Inl
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props),
                     force_break: false,
+                    inside_marker,
                     letter_spacing: spacing.0,
                     word_spacing: spacing.1,
                     text_decoration: deco,
@@ -2538,6 +2598,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<Inl
                     color: b.props.color,
                     line_height: l.line_height_px(&b.props).max(h),
                     force_break: false,
+                    inside_marker: false,
                     letter_spacing: 0.0,
                     word_spacing: 0.0,
                     text_decoration: Default::default(),
@@ -2569,6 +2630,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, out: &mut Vec<Inl
                     color,
                     line_height: lh,
                     force_break: false,
+                    inside_marker: false,
                     letter_spacing: 0.0,
                     word_spacing: 0.0,
                     text_decoration: Default::default(),
@@ -2684,7 +2746,9 @@ impl<'f> LineBuilder<'f> {
                 h = h.max(ib.height);
                 placed.push(ib);
             } else {
-                let kind = if item.replaced.is_some() {
+                let kind = if item.inside_marker {
+                    BoxKind::Marker
+                } else if item.replaced.is_some() {
                     BoxKind::Replaced
                 } else {
                     BoxKind::TextRun
@@ -2712,6 +2776,9 @@ impl<'f> LineBuilder<'f> {
                 if let Some((rw, rh)) = item.replaced {
                     b.width = rw;
                     b.height = rh;
+                    if item.inside_marker {
+                        b.natural_size = Some((rw, rh));
+                    }
                 }
                 placed.push(b);
             }
@@ -2725,7 +2792,7 @@ impl<'f> LineBuilder<'f> {
         for mut b in placed {
             // text runs take the (possibly inline-block-grown) line height;
             // replaced/inline-block boxes keep their own height
-            if b.kind == BoxKind::TextRun {
+            if matches!(b.kind, BoxKind::TextRun | BoxKind::Marker) && b.natural_size.is_none() {
                 b.height = h;
             }
             line.children.push(b);
@@ -2774,8 +2841,8 @@ fn layout_inline_run_f(
             lb.flush(l, cb);
             continue;
         }
-        match item.text.clone() {
-            Some(t) => {
+        match item.text.as_deref() {
+            Some(t) if !item.inside_marker => {
                 // split into word pieces, keeping the leading space on all but
                 // the first piece so widths add up naturally
                 let mut first = true;
@@ -2815,6 +2882,7 @@ element: item.element,
                                         color: item.color,
                                         line_height: item.line_height,
                                         force_break: false,
+                                        inside_marker: false,
                                         letter_spacing: item.letter_spacing,
                                         word_spacing: item.word_spacing,
                                         text_decoration: item.text_decoration,
@@ -2843,6 +2911,7 @@ element: item.element,
                                     color: item.color,
                                     line_height: item.line_height,
                                     force_break: false,
+                                    inside_marker: false,
                                     letter_spacing: item.letter_spacing,
                                     word_spacing: item.word_spacing,
                                     text_decoration: item.text_decoration,
@@ -2866,6 +2935,7 @@ element: item.element,
                                 color: item.color,
                                 line_height: item.line_height,
                                 force_break: false,
+                                inside_marker: false,
                                 letter_spacing: item.letter_spacing,
                                 word_spacing: item.word_spacing,
                                 text_decoration: item.text_decoration,
@@ -2877,7 +2947,7 @@ element: item.element,
                     }
                 }
             }
-            None => {
+            _ => {
                 let w = item.width(l);
                 if !lb.fits(w) {
                     lb.flush(l, cb);

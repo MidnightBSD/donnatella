@@ -1,6 +1,7 @@
 //! Component values, declarations and rules produced by the CSS parser.
 
 use crate::tokenizer::Token;
+use std::fmt::Write;
 
 /// A component value is just a token (plus simple blocks handled by the
 /// parser as nested token runs).
@@ -110,12 +111,19 @@ pub fn tokens_to_string(tokens: &[Token]) -> String {
     for t in tokens {
         let (s, needs_space) = match t {
             Token::WhiteSpace => (" ".to_string(), true),
-            Token::Ident(s) => (s.clone(), true),
+            Token::Ident(s) => (serialize_ident(s), true),
             Token::Function(s) => (format!("{}(", s), false),
             Token::AtKeyword(s) => (format!("@{}", s), true),
             Token::Hash(s) => (format!("#{}", s), false),
-            Token::Str(s) => (format!("\"{}\"", s.replace('"', "\\\"")), true),
-            Token::Url(s) => (format!("url({})", s), true),
+            Token::Str(s) => (serialize_string(s), true),
+            Token::Url(s) => {
+                let escaped = if s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '\'' | '(' | ')')) {
+                    serialize_string(s)
+                } else {
+                    s.clone()
+                };
+                (format!("url({escaped})"), true)
+            }
             Token::Number(n) => (format_number(*n), true),
             Token::Percentage(n) => (format!("{}%", format_number(*n)), true),
             Token::Dimension(n, u) => (format!("{}{}", format_number(*n), u), true),
@@ -132,6 +140,37 @@ pub fn tokens_to_string(tokens: &[Token]) -> String {
         prev_needs_space = needs_space && !matches!(t, Token::Delim('(') | Token::Delim('[') | Token::Function(_));
     }
     out.trim().to_string()
+}
+
+fn serialize_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        if c.is_control() {
+            write!(out, "\\{:x} ", c as u32).unwrap();
+        } else {
+            if matches!(c, '"' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn serialize_ident(value: &str) -> String {
+    let mut out = String::new();
+    for (index, c) in value.chars().enumerate() {
+        if c.is_control() || (c.is_ascii_digit() && (index == 0 || (index == 1 && value.starts_with('-')))) {
+            write!(out, "\\{:x} ", c as u32).unwrap();
+        } else {
+            if !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()) || value == "-" {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn format_number(n: f64) -> String {
@@ -193,10 +232,37 @@ fn expand_imports_depth(
             }
         }
         let mut buf = String::new();
-        serialize_rule(rule, &mut buf);
+        let mut rule = rule.clone();
+        resolve_list_image_urls(&mut rule, base_url, resolve);
+        serialize_rule(&rule, &mut buf);
         out.push_str(&buf);
     }
     out
+}
+
+fn resolve_list_image_urls(rule: &mut Rule, base_url: &str, resolve: &dyn Fn(&str, &str) -> String) {
+    let declarations = match rule {
+        Rule::Qualified(rule) => &mut rule.block,
+        Rule::At(rule) => match &mut rule.block {
+            AtRuleBlock::Declarations(declarations) => declarations,
+            AtRuleBlock::Rules(rules) => {
+                for rule in rules {
+                    resolve_list_image_urls(rule, base_url, resolve);
+                }
+                return;
+            }
+            AtRuleBlock::None => return,
+        },
+    };
+    for decl in declarations {
+        if matches!(decl.name.as_str(), "list-style" | "list-style-image") {
+            for token in &mut decl.value {
+                if let Token::Url(url) = token {
+                    *url = resolve(base_url, url);
+                }
+            }
+        }
+    }
 }
 
 /// A parsed `@font-face` rule.

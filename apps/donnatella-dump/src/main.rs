@@ -214,22 +214,20 @@ fn main() -> ExitCode {
             fetch_url(u).map(|r| r.body)
         });
         eprintln!("[{} webfonts installed]", nfonts);
-        let natural: std::collections::HashMap<donnatella_dom::NodeId, (u32, u32)> = images
-            .iter()
-            .map(|(k, v)| (*k, v.natural_size()))
-            .collect();
         let metrics = donnatella_render::PangoMetrics::new();
-        let tree = donnatella_render::layout_with_pango_and_images_vh(
+        let (tree, markers) = donnatella_render::layout_with_pango_and_marker_images_vh(
             &doc,
             &css,
             width,
             viewport_height.map(f64::from),
             &metrics,
-            &natural,
+            &images,
+            &|u| fetch_url(u).map(|r| r.body),
         );
         let height = viewport_height
             .unwrap_or_else(|| (donnatella_render::content_height(&tree).ceil() as i32).max(8));
-        match donnatella_render::render_to_png_with_metrics(&png, width as i32, height, &tree, &images, &metrics) {
+        let resources = donnatella_render::ImageResources { elements: &images, markers: &markers };
+        match donnatella_render::render_to_png_with_resources(&png, width as i32, height, &tree, resources, &metrics) {
             Ok(()) => eprintln!(
                 "[rendered {}x{} -> {} ({} bytes of layout, quirks {:?})]",
                 width as i32,

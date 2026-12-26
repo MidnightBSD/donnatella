@@ -5,8 +5,9 @@
 //! (importance, inline-style, specificity, source order), then applies
 //! inheritance for inherited properties.
 
+use crate::lists::{cascade_declarations, LONGHANDS};
 use crate::parser;
-use crate::selector::{self, PseudoState, Selector, Specificity};
+use crate::selector::{self, PseudoElement, PseudoState, Selector, Specificity};
 use crate::tokenizer::Token;
 use crate::values::{tokens_to_string, AtRuleBlock, ComponentValue, Declaration, Rule, Stylesheet};
 use donnatella_dom::{Document, NodeId};
@@ -25,14 +26,20 @@ impl ComputedStyle {
     }
 }
 
+const BOX_PSEUDOS: [PseudoElement; 3] = [
+    PseudoElement::Before,
+    PseudoElement::After,
+    PseudoElement::Marker,
+];
+
 struct OwnedRule {
     selectors: Vec<Selector>,
     specificity: Specificity,
+    user_agent: bool,
     declarations: Vec<Declaration>,
     /// enclosing `@media` preludes (AND-ed); empty = always applies
     media: Vec<Vec<ComponentValue>>,
-    /// set for `:before`/`:after` rules: declarations style the pseudo
-    /// element, not the originating element
+    /// The pseudo-element styled by this rule, if any.
     pseudo: Option<crate::selector::PseudoElement>,
 }
 
@@ -43,10 +50,24 @@ struct MatchedDeclaration {
     order: u64,
     important: bool,
     inline: bool,
+    user_agent: bool,
 }
 
-/// Cascade rank: higher wins. Order: important > inline > specificity > order.
-type Rank = (bool, bool, Specificity, u64);
+/// Cascade rank: origin and importance, then inline status, specificity, and source order.
+type Rank = (u8, bool, Specificity, u64);
+
+impl MatchedDeclaration {
+    fn rank(&self) -> Rank {
+        // Preserve the existing ranking for properties outside the lists cascade.
+        let origin = match (self.important, self.user_agent && is_list_longhand(&self.decl.name)) {
+            (false, true) => 0,
+            (false, false) => 1,
+            (true, false) => 2,
+            (true, true) => 3,
+        };
+        (origin, self.inline, self.specificity, self.order)
+    }
+}
 
 /// Properties that inherit by default (CSS 2.1 inherited set + common CSS3).
 pub fn is_inherited_property(name: &str) -> bool {
@@ -71,6 +92,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "direction"
             | "list-style-type"
             | "list-style-position"
+            | "list-style-image"
             | "border-collapse"
             | "border-spacing"
             | "quotes"
@@ -84,6 +106,7 @@ pub fn is_inherited_property(name: &str) -> bool {
 pub struct StyleEngine {
     pub sheets: Vec<Stylesheet>,
     flat_rules: Vec<OwnedRule>,
+    user_agent_sheet: Option<Stylesheet>,
     /// viewport width used to evaluate `@media` min/max-width; `None`
     /// (the default) applies all media rules unconditionally
     viewport_width: Cell<Option<f64>>,
@@ -96,6 +119,7 @@ impl StyleEngine {
         StyleEngine {
             sheets: Vec::new(),
             flat_rules: Vec::new(),
+            user_agent_sheet: None,
             viewport_width: Cell::new(None),
             viewport_height: Cell::new(None),
         }
@@ -117,11 +141,46 @@ impl StyleEngine {
         self.add_stylesheet(sheet);
     }
 
+    /// Set the default stylesheet at the user-agent cascade origin.
+    pub fn set_user_agent_stylesheet_text(&mut self, css: &str) {
+        self.user_agent_sheet = Some(parser::parse_stylesheet(css));
+        self.rebuild_rules();
+    }
+
     pub fn add_stylesheet(&mut self, sheet: Stylesheet) {
-        self.flat_rules.clear();
         self.sheets.push(sheet);
+        self.rebuild_rules();
+    }
+
+    /// Active counter style definitions in stylesheet source order.
+    pub fn active_counter_style_rules(&self) -> Vec<&Rule> {
+        fn collect<'a>(rules: &'a [Rule], vw: Option<f64>, vh: Option<f64>, out: &mut Vec<&'a Rule>) {
+            for rule in rules {
+                if let Rule::At(at) = rule {
+                    if at.name.eq_ignore_ascii_case("counter-style") {
+                        out.push(rule);
+                    } else if let AtRuleBlock::Rules(children) = &at.block {
+                        if !at.name.eq_ignore_ascii_case("media") || media_prelude_matches(&at.prelude, vw, vh) {
+                            collect(children, vw, vh, out);
+                        }
+                    }
+                }
+            }
+        }
+        let mut rules = Vec::new();
+        for sheet in self.user_agent_sheet.iter().chain(&self.sheets) {
+            collect(&sheet.rules, self.viewport_width.get(), self.viewport_height.get(), &mut rules);
+        }
+        rules
+    }
+
+    fn rebuild_rules(&mut self) {
+        self.flat_rules.clear();
+        if let Some(sheet) = &self.user_agent_sheet {
+            collect_rules(&sheet.rules, &mut self.flat_rules, &mut Vec::new(), true);
+        }
         for sheet in &self.sheets {
-            collect_rules(&sheet.rules, &mut self.flat_rules, &mut Vec::new());
+            collect_rules(&sheet.rules, &mut self.flat_rules, &mut Vec::new(), false);
         }
     }
 
@@ -164,6 +223,7 @@ impl StyleEngine {
                             order,
                             important: d.important,
                             inline: false,
+                            user_agent: rule.user_agent,
                         };
                         match &rule.pseudo {
                             Some(pe) => pseudo_matched.push((pe.clone(), m)),
@@ -176,50 +236,40 @@ impl StyleEngine {
             // inline style attribute beats any selector (unless !important
             // elsewhere, handled by the rank tuple)
             if let Some(style) = doc.get_attribute(el, "style") {
-                for (i, d) in parser::parse_declarations(style).into_iter().enumerate() {
+                for (i, d) in parser::parse_declarations(style)
+                    .into_iter()
+                    .flat_map(cascade_declarations)
+                    .enumerate() {
                     matched.push(MatchedDeclaration {
                         decl: d.clone(),
                         specificity: Specificity { a: 1, b: 0, c: 0 },
                         order: 1_000_000 + i as u64,
                         important: d.important,
                         inline: true,
+                        user_agent: false,
                     });
                 }
             }
-            let resolve_winners = |matched: &[MatchedDeclaration]| -> BTreeMap<String, String> {
-                let mut winners: BTreeMap<String, (String, Rank)> = BTreeMap::new();
-                for m in matched {
-                    let rank: Rank = (m.important, m.inline, m.specificity, m.order);
-                    let better = match winners.get(&m.decl.name) {
-                        None => true,
-                        Some((_, existing)) => rank > *existing,
-                    };
-                    if better {
-                        winners.insert(m.decl.name.clone(), (tokens_to_string(&m.decl.value), rank));
-                    }
-                }
-                winners.into_iter().map(|(k, (v, _))| (k, v)).collect()
-            };
             let mut cs = ComputedStyle {
                 props: resolve_winners(&matched),
             };
-            if let Some(parent) = doc.parent(el) {
-                if let Some(parent_cs) = out.get(&parent) {
-                    let inherited: Vec<(String, String)> = parent_cs
-                        .props
-                        .iter()
-                        .filter(|(k, _)| is_inherited_property(k))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    for (k, v) in inherited {
-                        cs.props.entry(k).or_insert(v);
-                    }
+            let parent_style = doc.parent(el).and_then(|parent| out.get(&parent));
+            resolve_list_keywords(&mut cs, parent_style);
+            if let Some(parent_cs) = parent_style {
+                let inherited: Vec<(String, String)> = parent_cs
+                    .props
+                    .iter()
+                    .filter(|(k, _)| is_inherited_property(k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                for (k, v) in inherited {
+                    cs.props.entry(k).or_insert(v);
                 }
             }
             out.insert(el, cs);
             // pseudo-element styles (no inheritance from the element itself,
             // but they do inherit in CSS — approximate with the element style)
-            for pe in [selector::PseudoElement::Before, selector::PseudoElement::After] {
+            for pe in BOX_PSEUDOS {
                 let ms: Vec<MatchedDeclaration> = pseudo_matched
                     .iter()
                     .filter(|(p, _)| *p == pe)
@@ -231,8 +281,23 @@ impl StyleEngine {
                 let mut pcs = ComputedStyle {
                     props: resolve_winners(&ms),
                 };
+                // Markers inherit the item's resolved font and color in
+                // box construction, where relative lengths are already known.
+                if pe == PseudoElement::Marker {
+                    pcs.props.retain(|name, value| {
+                        matches!(
+                            name.as_str(),
+                            "content" | "color" | "font" | "font-family" | "font-size"
+                                | "font-style" | "font-weight" | "counter-reset" | "counter-increment" | "counter-set"
+                        ) && !matches!(value.to_ascii_lowercase().as_str(), "inherit" | "unset")
+                    });
+                    pseudo_out.insert((el, pe), pcs);
+                    continue;
+                }
                 // pseudo-elements inherit from their originating element
-                if let Some(el_cs) = out.get(&el) {
+                let element_style = out.get(&el);
+                resolve_list_keywords(&mut pcs, element_style);
+                if let Some(el_cs) = element_style {
                     for (k, v) in &el_cs.props {
                         if is_inherited_property(k) {
                             pcs.props.entry(k.clone()).or_insert_with(|| v.clone());
@@ -252,26 +317,80 @@ impl Default for StyleEngine {
     }
 }
 
-fn collect_rules(rules: &[Rule], out: &mut Vec<OwnedRule>, media: &mut Vec<Vec<ComponentValue>>) {
+fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
+    let mut winners = BTreeMap::<&str, &MatchedDeclaration>::new();
+    let mut ua_winners = BTreeMap::<&str, &MatchedDeclaration>::new();
+    for declaration in matched {
+        let name = declaration.decl.name.as_str();
+        if winners.get(name).is_none_or(|previous| declaration.rank() > previous.rank()) {
+            winners.insert(name, declaration);
+        }
+        if declaration.user_agent && ua_winners.get(name).is_none_or(|previous| declaration.rank() > previous.rank()) {
+            ua_winners.insert(name, declaration);
+        }
+    }
+    winners.into_iter().filter_map(|(name, mut winner)| {
+        if is_list_longhand(name) && is_revert(winner) {
+            if winner.user_agent {
+                return None;
+            }
+            winner = ua_winners.get(name)?;
+            if is_revert(winner) {
+                return None;
+            }
+        }
+        Some((name.into(), tokens_to_string(&winner.decl.value)))
+    }).collect()
+}
+
+fn is_list_longhand(name: &str) -> bool {
+    LONGHANDS.iter().any(|(property, _)| name == *property)
+}
+
+fn is_revert(declaration: &MatchedDeclaration) -> bool {
+    matches!(
+        declaration.decl.value.as_slice(),
+        [Token::Ident(value)] if value.eq_ignore_ascii_case("revert") || value.eq_ignore_ascii_case("revert-layer")
+    )
+}
+
+fn resolve_list_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
+    for (name, initial) in LONGHANDS {
+        let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {
+            Some("initial") => initial,
+            Some("inherit" | "unset") => {
+                parent.and_then(|parent| parent.get(name)).unwrap_or(initial)
+            }
+            _ => continue,
+        };
+        style.props.insert(name.into(), resolved.into());
+    }
+}
+
+fn collect_rules(
+    rules: &[Rule], out: &mut Vec<OwnedRule>, media: &mut Vec<Vec<ComponentValue>>, user_agent: bool,
+) {
     for rule in rules {
         match rule {
             Rule::Qualified(q) => {
                 if let Ok(sels) = selector::parse_selector_list(&q.prelude) {
-                    // split off :before/:after selectors into their own rule
+                    // Split selectors for generated boxes from element selectors.
                     let (pe_sels, el_sels): (Vec<Selector>, Vec<Selector>) = sels
                         .into_iter()
-                        .partition(|s| matches!(s.pseudo_element(), Some(selector::PseudoElement::Before) | Some(selector::PseudoElement::After)));
+                        .partition(|s| s.pseudo_element().is_some_and(|pe| BOX_PSEUDOS.contains(pe)));
+                    let declarations: Vec<_> = q.block.iter().cloned().flat_map(cascade_declarations).collect();
                     if !el_sels.is_empty() {
                         let spec = el_sels.iter().map(|s| s.specificity()).max().unwrap_or(Specificity::ZERO);
                         out.push(OwnedRule {
                             selectors: el_sels,
                             specificity: spec,
-                            declarations: q.block.clone(),
+                            declarations: declarations.clone(),
+                            user_agent,
                             media: media.clone(),
                             pseudo: None,
                         });
                     }
-                    for pe in [selector::PseudoElement::Before, selector::PseudoElement::After] {
+                    for pe in BOX_PSEUDOS {
                         let subset: Vec<Selector> = pe_sels
                             .iter()
                             .filter(|s| s.pseudo_element() == Some(&pe))
@@ -282,7 +401,8 @@ fn collect_rules(rules: &[Rule], out: &mut Vec<OwnedRule>, media: &mut Vec<Vec<C
                             out.push(OwnedRule {
                                 selectors: subset,
                                 specificity: spec,
-                                declarations: q.block.clone(),
+                                declarations: declarations.clone(),
+                            user_agent,
                                 media: media.clone(),
                                 pseudo: Some(pe),
                             });
@@ -294,10 +414,10 @@ fn collect_rules(rules: &[Rule], out: &mut Vec<OwnedRule>, media: &mut Vec<Vec<C
                 if let AtRuleBlock::Rules(rs) = &a.block {
                     if a.name.eq_ignore_ascii_case("media") {
                         media.push(a.prelude.clone());
-                        collect_rules(rs, out, media);
+                        collect_rules(rs, out, media, user_agent);
                         media.pop();
                     } else {
-                        collect_rules(rs, out, media);
+                        collect_rules(rs, out, media, user_agent);
                     }
                 }
             }

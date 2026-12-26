@@ -245,12 +245,17 @@ Newly supported in the cascade → box tree → layout → paint pipeline
   box), `opacity` (cairo group + `paint_with_alpha`), `visibility`
   (hidden boxes skipped at paint, children still painted; inherits),
   `z-index` (children painted in stable z order, static = 0).
-- **Lists**: `display: list-item` with disc, circle, square, decimal, lower-
-  and upper-alpha (including Latin aliases), and none. The renderer paints
-  outside markers to the left of the item and inside markers at its left edge.
-  Inside markers reserve no inline space. Numeric markers use sibling paint
-  order and ignore HTML `ol[start]`, `ol[reversed]`, and `li[value]`.
-  String and image markers, `::marker` styling, and CSS counters are unsupported.
+- **Lists**: `display: list-item` supports block and inline flow forms.
+  Inside markers participate in inline layout. Outside markers use the item's
+  top-left placement approximation. List shorthands expand before the cascade.
+  Marker boxes support string values, URL images, and basic `::marker` content,
+  color, and font styling. Ordered lists use signed document-order counters,
+  including `ol[start]`, `ol[reversed]`, and `li[value]`. CSS reset, increment,
+  set, and generated `counter()`/`counters()` share that evaluator. Built-in
+  formatting includes Latin, Greek, Roman, Armenian, and Georgian. Author
+  counter styles support extends and text-based cyclic, fixed, and symbolic
+  systems. Gradient marker images, complete outside-marker geometry, and the
+  remaining counter-style descriptors and systems are pending.
 - **`@media`**: proper `not`/`only`/`and` prelude logic, media types
   (`all`/`screen` match, others don't), and features `min/max-width`,
   `width`, `min/max-height`, `height` (viewport height threaded through
@@ -350,6 +355,33 @@ A pixel match can occur when both sides use an unsupported feature.
 numbering even though the expected sequence is 7, 6, 5.
 `list-style-image-gradients.html` matches its reference while both omit the
 blue image markers. These cases count as pixel matches in the table.
+
+### CSS Lists implementation milestone
+
+The checked-in fixed-viewport runner reproduced 69/160 on the grid branch
+before the list changes and measured **103/160 (64.4%)** with the list changes
+integrated. Both runs used the pinned WPT revision above. The integrated run
+had 38 new matches, four former matches now differing, zero render errors,
+and zero resource errors.
+
+| Static test family | Baseline | Integrated |
+|---|---:|---:|
+| CSS counter fixtures | 11 / 53 | 38 / 53 |
+| Reversed HTML numbering | 28 / 37 | 37 / 37 |
+| Inline and inline-block list fixtures | 0 / 5 | 1 / 5 |
+| Outside marker layout | 11 / 16 | 11 / 16 |
+| Marker text compared with generated counter content | 0 / 12 | 0 / 12 |
+| String marker types | 0 / 8 | 0 / 8 |
+
+The independent controls confirm reversed ordinals render 7, 6, 5 and
+inside markers reserve inline width. The gradient control still fails.
+`list-type-none-style-image.html` now matches with the green image marker
+present. `list-style-image-gradients.html` now differs because the URL
+reference paints its image and the gradient test still lacks a marker.
+The other former matches are `list-item-definition.html`,
+`marker-quotes.html`, and `nested-marker.html`. Generated list-item markers,
+quote content, and remaining layout and script gaps are tracked in the
+[CSS Lists plan](CSS-LISTS-PLAN.md).
 
 ## Update: phase 8 — CSS flexbox + google.com rendering fixes
 

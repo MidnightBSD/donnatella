@@ -484,3 +484,64 @@ fn media_not_negates_feature_query() {
     let s = engine.compute_all(&d);
     assert_eq!(s[&el].get("color"), None);
 }
+
+#[test]
+fn list_style_shorthand_participates_in_longhand_cascade() {
+    let doc = donnatella_html::parse(
+        "<ol><li id=reset>X</li><li id=priority style='list-style: none outside'>Y</li>         <li id=invalid>Z</li><li id=wide style='list-style: revert'>W</li></ol>",
+    );
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.set_user_agent_stylesheet_text("#wide { list-style: square outside }");
+    engine.add_stylesheet_text(
+        r#"ol { list-style: circle inside url(marker.png) }
+        #reset { list-style: '"X"\\ ' outside }
+        #priority { list-style-type: upper-roman !important }
+        #invalid { list-style: outside; list-style: square circle; list-style-type: symbols(numeric "a") }
+        #wide { list-style: lower-greek inside }"#,
+    );
+    let styles = engine.compute_all(&doc);
+    let items = doc.get_elements_by_tag_name("li");
+    let reset = &styles[&items[0]];
+    assert_eq!(reset.get("list-style-position"), Some("outside"));
+    assert_eq!(reset.get("list-style-image"), Some("none"));
+    assert_eq!(
+        donnatella_css::Tokenizer::tokenize(reset.get("list-style-type").unwrap()),
+        [donnatella_css::Token::Str("\"X\"\\ ".into())],
+    );
+    let priority = &styles[&items[1]];
+    assert_eq!(priority.get("list-style-type"), Some("upper-roman"));
+    assert_eq!(priority.get("list-style-position"), Some("outside"));
+    assert_eq!(priority.get("list-style-image"), Some("none"));
+    let invalid = &styles[&items[2]];
+    assert_eq!(invalid.get("list-style-type"), Some("disc"));
+    assert_eq!(invalid.get("list-style-image"), Some("none"));
+    let wide = &styles[&items[3]];
+    assert_eq!(wide.get("list-style-type"), Some("square"));
+    assert_eq!(wide.get("list-style-position"), Some("outside"));
+}
+
+#[test]
+fn list_style_image_uses_the_declaring_sheet_url() {
+    let resolve = |base: &str, path: &str| {
+        format!("{}/{}", base.rsplit_once('/').unwrap().0, path)
+    };
+    let load = |url: &str| {
+        assert_eq!(url, "https://example.test/styles/list.css");
+        Some(r#"@media screen { li { list-style: none url("marker one.png") inside } }"#.into())
+    };
+    let css = donnatella_css::expand_imports(
+        "@import 'styles/list.css';",
+        "https://example.test/index.html",
+        &resolve,
+        &load,
+    );
+    let doc = donnatella_html::parse("<ul><li>X</li></ul>");
+    let styles = donnatella_css::compute_styles(&doc, &css);
+    let li = doc.get_elements_by_tag_name("li")[0];
+    assert_eq!(styles[&li].get("list-style-type"), Some("none"));
+    assert_eq!(styles[&li].get("list-style-position"), Some("inside"));
+    assert_eq!(
+        donnatella_css::Tokenizer::tokenize(styles[&li].get("list-style-image").unwrap()),
+        [donnatella_css::Token::Url("https://example.test/styles/marker one.png".into())],
+    );
+}

@@ -21,7 +21,7 @@
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{Color, FontSpec};
 use donnatella_layout::{
-    BorderStyle, BoxKind, BoxNode, BoxTree, Display, FontMetrics, ListStylePosition, ResolvedProps, Visibility,
+    BorderStyle, BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps, Visibility,
 };
 use pango::prelude::*;
 use pango::{FontDescription, SCALE};
@@ -31,7 +31,7 @@ pub mod image;
 pub mod svg;
 pub mod webfont;
 
-pub use image::{collect_background_images, collect_images, decode_image, image_dimensions, paint_background, paint_image, Image};
+pub use image::{collect_background_images, collect_images, decode_image, image_dimensions, paint_background, paint_image, Image, MarkerImages};
 
 // ---------------------------------------------------------------- metrics
 
@@ -185,6 +185,13 @@ fn paint_canvas(cr: &Context, tree: &BoxTree) {
     cr.paint().unwrap();
 }
 
+/// Decoded images used for painting. Marker images are separate from
+/// replaced elements and backgrounds, which can share their originating node.
+pub struct ImageResources<'a> {
+    pub elements: &'a HashMap<donnatella_dom::NodeId, Image>,
+    pub markers: &'a MarkerImages,
+}
+
 /// Paint the whole tree into a cairo context. Origin is the context origin.
 pub fn render_tree(cr: &Context, tree: &BoxTree) {
     render_tree_with(cr, tree, &HashMap::new())
@@ -193,7 +200,8 @@ pub fn render_tree(cr: &Context, tree: &BoxTree) {
 /// Paint the tree, drawing decoded images for `<img>` replaced boxes.
 /// `images` maps element `NodeId` -> decoded image (see [`collect_images`]).
 pub fn render_tree_with(cr: &Context, tree: &BoxTree, images: &HashMap<donnatella_dom::NodeId, Image>) {
-    paint_box(cr, &tree.root, tree.root.width, images, None);
+    let resources = ImageResources { elements: images, markers: &HashMap::new() };
+    paint_box(cr, &tree.root, tree.root.width, &resources, None);
 }
 
 /// Like [`render_tree_with`], but text is shaped with `metrics`' fontmap
@@ -204,7 +212,8 @@ pub fn render_tree_with_metrics(
     images: &HashMap<donnatella_dom::NodeId, Image>,
     metrics: &PangoMetrics,
 ) {
-    paint_box(cr, &tree.root, tree.root.width, images, Some(metrics));
+    let resources = ImageResources { elements: images, markers: &HashMap::new() };
+    paint_box(cr, &tree.root, tree.root.width, &resources, Some(metrics));
 }
 
 /// Total paintable height: the root box height plus any overflowing
@@ -213,6 +222,9 @@ pub fn render_tree_with_metrics(
 pub fn content_height(tree: &BoxTree) -> f64 {
     fn max_bottom(b: &BoxNode, acc: &mut f64) {
         *acc = acc.max(b.y + b.height);
+        if let Some(marker) = &b.outside_marker {
+            *acc = acc.max(marker.y + marker.height);
+        }
         for c in &b.children {
             max_bottom(c, acc);
         }
@@ -243,7 +255,7 @@ fn paint_box(
     cr: &Context,
     b: &BoxNode,
     containing: f64,
-    images: &HashMap<donnatella_dom::NodeId, Image>,
+    images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
 ) {
     if b.props.visibility == Visibility::Hidden {
@@ -297,43 +309,16 @@ fn radius_px(props: &ResolvedProps) -> [f64; 4] {
     ]
 }
 
-/// Paint a `display: list-item` marker (bullet / number) just left of (or
-/// inside) the item box.
-fn paint_list_marker(cr: &Context, b: &BoxNode, index: usize, metrics: Option<&PangoMetrics>) {
-    let Some(marker) = b.props.list_style_type.marker(index) else {
-        return;
-    };
-    let em = b.props.font.size_px;
-    let mw = match metrics {
-        Some(m) => m.text_width(&marker, &b.props.font),
-        None => marker.chars().count() as f64 * em / 2.0,
-    };
-    let x = if b.props.list_style_position == ListStylePosition::Inside {
-        b.x + 2.0
-    } else {
-        b.x - mw - em * 0.4
-    };
-    let layout = match metrics {
-        Some(m) => m.paint_layout(cr, &marker, &b.props.font),
-        None => {
-            let layout = pangocairo::functions::create_layout(cr);
-            layout.set_font_description(Some(&font_description(&b.props.font)));
-            layout.set_text(&marker);
-            layout
-        }
-    };
-    set_color(cr, b.props.color);
-    cr.move_to(x, b.y);
-    pangocairo::functions::show_layout(cr, &layout);
-}
-
 fn paint_box_inner(
     cr: &Context,
     b: &BoxNode,
     _containing: f64,
-    images: &HashMap<donnatella_dom::NodeId, Image>,
+    images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
 ) {
+    if let Some(marker) = &b.outside_marker {
+        paint_box(cr, marker, b.width, images, metrics);
+    }
     let make_layout = |cr: &Context, text: &str, font: &FontSpec, letter: f64, word: f64| -> pango::Layout {
         let layout = match metrics {
             Some(m) => m.paint_layout(cr, text, font),
@@ -353,7 +338,13 @@ fn paint_box_inner(
         layout
     };
     match b.kind {
-        BoxKind::TextRun => {
+        BoxKind::Marker if b.natural_size.is_some() => {
+            if let Some(image) = b.element.and_then(|id| images.markers.get(&id)) {
+                paint_image(cr, image, b.x, b.y, b.width, b.height);
+            }
+            return;
+        }
+        BoxKind::TextRun | BoxKind::Marker => {
             if b.text.is_empty() {
                 return;
             }
@@ -415,7 +406,7 @@ fn paint_box_inner(
     }
     if let Some((_, repeat)) = &b.props.background_image {
         if let Some(el) = b.element {
-            if let Some(img) = images.get(&el) {
+            if let Some(img) = images.elements.get(&el) {
                 if any_radius {
                     cr.save().unwrap();
                     rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
@@ -439,7 +430,7 @@ fn paint_box_inner(
     }
     if let Some((_, repeat)) = &b.props.background_image {
         if let Some(el) = b.element {
-            if let Some(img) = images.get(&el) {
+            if let Some(img) = images.elements.get(&el) {
                 paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
             }
         }
@@ -506,7 +497,7 @@ fn paint_box_inner(
     }
     if b.kind == BoxKind::Replaced {
         if let Some(el) = b.element {
-            if let Some(img) = images.get(&el) {
+            if let Some(img) = images.elements.get(&el) {
                 paint_image(cr, img, b.x, b.y, b.width, b.height);
                 if clip {
                     cr.restore().unwrap();
@@ -578,8 +569,7 @@ fn paint_box_inner(
         }
         return;
     }
-    // children: painted in z-index order (stable, so DOM order wins ties);
-    // list-item markers are painted before their item box
+    // Children are painted in z-index order, with DOM order breaking ties.
     let mut order: Vec<usize> = (0..b.children.len()).collect();
     order.sort_by_key(|&i| {
         let c = &b.children[i];
@@ -589,14 +579,8 @@ fn paint_box_inner(
             c.props.z_index.unwrap_or(0)
         }
     });
-    let mut li_index = 0usize;
     for &ci in &order {
-        let c = &b.children[ci];
-        if c.props.display == Display::ListItem {
-            li_index += 1;
-            paint_list_marker(cr, c, li_index, metrics);
-        }
-        paint_box(cr, c, b.width, images, metrics);
+        paint_box(cr, &b.children[ci], b.width, images, metrics);
     }
     if clip {
         cr.restore().unwrap();
@@ -665,10 +649,23 @@ pub fn render_to_surface_with_metrics(
     images: &HashMap<donnatella_dom::NodeId, Image>,
     metrics: &PangoMetrics,
 ) -> Result<ImageSurface, cairo::Error> {
+    render_to_surface_with_resources(
+        width, height, tree, ImageResources { elements: images, markers: &HashMap::new() }, metrics,
+    )
+}
+
+/// Render a surface with decoded element and marker images.
+pub fn render_to_surface_with_resources(
+    width: i32,
+    height: i32,
+    tree: &BoxTree,
+    images: ImageResources<'_>,
+    metrics: &PangoMetrics,
+) -> Result<ImageSurface, cairo::Error> {
     let surface = ImageSurface::create(Format::ARgb32, width, height)?;
     let cr = Context::new(&surface)?;
     paint_canvas(&cr, tree);
-    render_tree_with_metrics(&cr, tree, images, metrics);
+    paint_box(&cr, &tree.root, tree.root.width, &images, Some(metrics));
     Ok(surface)
 }
 
@@ -681,11 +678,22 @@ pub fn render_to_png_with_metrics<P: AsRef<std::path::Path>>(
     images: &HashMap<donnatella_dom::NodeId, Image>,
     metrics: &PangoMetrics,
 ) -> std::io::Result<()> {
-    let surface = ImageSurface::create(Format::ARgb32, width, height)
+    render_to_png_with_resources(
+        path, width, height, tree, ImageResources { elements: images, markers: &HashMap::new() }, metrics,
+    )
+}
+
+/// Render a PNG with decoded element and marker images.
+pub fn render_to_png_with_resources<P: AsRef<std::path::Path>>(
+    path: P,
+    width: i32,
+    height: i32,
+    tree: &BoxTree,
+    images: ImageResources<'_>,
+    metrics: &PangoMetrics,
+) -> std::io::Result<()> {
+    let surface = render_to_surface_with_resources(width, height, tree, images, metrics)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let cr = Context::new(&surface).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    paint_canvas(&cr, tree);
-    render_tree_with_metrics(&cr, tree, images, metrics);
     let mut file = std::fs::File::create(&path)?;
     cairo::Surface::write_to_png(&surface, &mut file)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
@@ -724,4 +732,30 @@ pub fn layout_with_pango_and_images_vh(
     natural: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
 ) -> BoxTree {
     donnatella_layout::build_and_layout_with_images_vh(doc, css, width, viewport_height, metrics, natural)
+}
+
+
+/// Compute style once, decode URL marker images, and lay out using both
+/// element and marker image dimensions. Pass the returned marker images
+/// to the corresponding paint call.
+pub fn layout_with_pango_and_marker_images_vh(
+    doc: &donnatella_dom::Document,
+    css: &str,
+    width: f64,
+    viewport_height: Option<f64>,
+    metrics: &PangoMetrics,
+    elements: &HashMap<donnatella_dom::NodeId, Image>,
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> (BoxTree, MarkerImages) {
+    let page = donnatella_layout::style_page(doc, css, Some(width), viewport_height);
+    let markers = image::collect_marker_images(doc, &page.elements, loader);
+    let element_sizes = elements.iter().map(|(&id, image)| (id, image.natural_size())).collect();
+    let marker_sizes = markers.iter().map(|(&id, image)| (id, image.natural_size())).collect();
+    let sizes = donnatella_layout::box_tree::ImageSizes {
+        replaced: &element_sizes,
+        markers: &marker_sizes,
+    };
+    let mut tree = page.build_box_tree(doc, sizes);
+    donnatella_layout::Layout::new(metrics).run_with_viewport(&mut tree, width, viewport_height);
+    (tree, markers)
 }

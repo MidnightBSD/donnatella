@@ -1,11 +1,12 @@
 //! Box tree: built from the DOM + computed styles, then positioned by
 //! [`crate::layout`].
 
+use crate::counter_style::CounterStyles;
 use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Tokenizer};
 use donnatella_dom::{Document, NodeId, NodeKind};
 use std::collections::BTreeMap;
 
-/// Styles for `:before`/`:after` pseudo-elements, keyed by (element, pseudo).
+/// Styles for generated pseudo-elements, keyed by (element, pseudo).
 pub type PseudoStyles = BTreeMap<(NodeId, PseudoElement), ComputedStyle>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,7 +486,7 @@ pub enum Visibility {
 }
 
 /// `list-style-type` (inherited).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListStyleType {
     Disc,
     Circle,
@@ -494,32 +495,51 @@ pub enum ListStyleType {
     LowerAlpha,
     UpperAlpha,
     None,
+    String(String),
+    CounterStyle(String),
 }
 
 impl ListStyleType {
     pub fn parse(s: &str) -> ListStyleType {
-        match s.to_ascii_lowercase().as_str() {
+        let tokens = donnatella_css::Tokenizer::tokenize(s);
+        let name = match tokens.as_slice() {
+            [donnatella_css::Token::Str(text)] => return ListStyleType::String(text.clone()),
+            [donnatella_css::Token::Ident(name)] => name.as_str(),
+            _ => s,
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "disc" => ListStyleType::Disc,
             "circle" => ListStyleType::Circle,
             "square" => ListStyleType::Square,
             "decimal" => ListStyleType::Decimal,
             "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
             "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
             "none" => ListStyleType::None,
-            _ => ListStyleType::Disc,
+            _ => ListStyleType::CounterStyle(name.into()),
         }
     }
 
     /// Marker text for the n-th (1-based) list item.
     pub fn marker(&self, n: usize) -> Option<String> {
-        match self {
-            ListStyleType::None => None,
-            ListStyleType::Disc => Some("\u{2022}".to_string()),
-            ListStyleType::Circle => Some("\u{25E6}".to_string()),
-            ListStyleType::Square => Some("\u{25AA}".to_string()),
-            ListStyleType::Decimal => Some(format!("{}.", n)),
-            ListStyleType::LowerAlpha => Some(format!("{}.,", (b'a' + ((n - 1) % 26) as u8) as char)),
-            ListStyleType::UpperAlpha => Some(format!("{}.,", (b'A' + ((n - 1) % 26) as u8) as char)),
-        }
+        self.marker_for_ordinal(i32::try_from(n).unwrap_or(i32::MAX))
+    }
+
+    /// Marker text for a signed CSS list-item counter value.
+    pub(crate) fn marker_for_ordinal(&self, ordinal: i32) -> Option<String> {
+        let name = match self {
+            Self::None => return None,
+            Self::Disc => return Some("\u{2022}".into()),
+            Self::Circle => return Some("\u{25E6}".into()),
+            Self::Square => return Some("\u{25AA}".into()),
+            Self::String(text) => return Some(text.clone()),
+            Self::Decimal => "decimal",
+            Self::LowerAlpha => "lower-alpha",
+            Self::UpperAlpha => "upper-alpha",
+            Self::CounterStyle(name) => name,
+        };
+        let text = crate::counter_style::format_builtin(name, ordinal)
+            .unwrap_or_else(|| ordinal.to_string());
+        Some(format!("{text}."))
     }
 }
 
@@ -548,6 +568,8 @@ pub enum LineHeight {
 #[derive(Clone, Debug)]
 pub struct ResolvedProps {
     pub display: Display,
+    /// Whether the element generates a list marker.
+    pub is_list_item: bool,
     pub width: Option<Length>,
     pub height: Option<Length>,
     pub margin: [Length; 4],      // top right bottom left
@@ -602,6 +624,8 @@ pub struct ResolvedProps {
     pub list_style_type: ListStyleType,
     /// `list-style-position` (inherited)
     pub list_style_position: ListStylePosition,
+    /// Computed marker image, if present.
+    pub list_style_image: Option<String>,
     /// `box-sizing`
     pub box_sizing: BoxSizing,
     /// `overflow: hidden`/`clip` clips painting to the border box
@@ -643,6 +667,7 @@ impl Default for ResolvedProps {
     fn default() -> Self {
         ResolvedProps {
             display: Display::Inline,
+            is_list_item: false,
             width: None,
             height: None,
             margin: [Length::Px(0.0); 4],
@@ -679,6 +704,7 @@ impl Default for ResolvedProps {
             z_index: None,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
+            list_style_image: None,
             box_sizing: BoxSizing::ContentBox,
             overflow_hidden: false,
             border_radius: [Length::Px(0.0); 4],
@@ -717,6 +743,8 @@ pub enum BoxKind {
     Line,
     /// a run of text (leaf)
     TextRun,
+    /// A list-item marker.
+    Marker,
     /// replaced content (img, input, …)
     Replaced,
     /// `display: inline-block` on a non-replaced element: an inline-level
@@ -744,6 +772,8 @@ pub struct BoxNode {
     pub props: ResolvedProps,
     /// text content for TextRun boxes
     pub text: String,
+    /// An outside marker sits beside the item and takes no space in its flow.
+    pub outside_marker: Option<Box<BoxNode>>,
     /// intrinsic (natural) size of replaced content, e.g. an <img>'s pixels
     pub natural_size: Option<(f64, f64)>,
     /// size from the HTML width/height attributes (px)
@@ -785,6 +815,7 @@ impl BoxNode {
             height: 0.0,
             props,
             text: String::new(),
+            outside_marker: None,
             natural_size: None,
             attr_size: None,
             alt_text: None,
@@ -810,15 +841,40 @@ const REPLACED: &[&str] = &["img", "input", "select", "textarea", "button", "ifr
 /// Elements that never render.
 const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base", "title", "template", "noscript"];
 
+/// Parse the optional outer and inner display keywords of a list item.
+pub(crate) fn list_display(value: &str) -> Option<Display> {
+    let mut outer = None;
+    let mut inner = None;
+    let mut list_item = false;
+    for word in value.split_ascii_whitespace() {
+        match word.to_ascii_lowercase().as_str() {
+            "block" if outer.is_none() => outer = Some(false),
+            "inline" if outer.is_none() => outer = Some(true),
+            "flow" if inner.is_none() => inner = Some(false),
+            "flow-root" if inner.is_none() => inner = Some(true),
+            "list-item" if !list_item => list_item = true,
+            _ => return None,
+        }
+    }
+    list_item.then_some(match (outer, inner) {
+        (Some(true), Some(true)) => Display::InlineBlock,
+        (Some(true), _) => Display::Inline,
+        _ => Display::ListItem,
+    })
+}
+
 fn display_of(style: &ComputedStyle) -> Display {
-    match style.get("display").unwrap_or("inline") {
+    let value = style.get("display").unwrap_or("inline");
+    if let Some(display) = list_display(value) {
+        return display;
+    }
+    match value {
         "none" | "table-column" | "table-column-group" => Display::None,
         "block" => Display::Block,
         "grid" => Display::Grid,
         "inline-grid" => Display::InlineGrid,
         "flex" => Display::Flex,
         "inline-flex" => Display::InlineFlex,
-        "list-item" => Display::ListItem,
         "inline-block" => Display::InlineBlock,
         "table" | "inline-table" => Display::Table,
         "table-row" => Display::TableRow,
@@ -975,6 +1031,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     let get = |name: &str| style.get(name);
     let mut p = ResolvedProps::default();
     p.display = display_of(style);
+    p.is_list_item = get("display").and_then(list_display).is_some();
     p.width = get("width").and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
     p.height = get("height").and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
     p.margin = length4(style, "margin");
@@ -1137,35 +1194,17 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             v.parse::<i32>().ok()
         }
     });
-    // list-style shorthand: type and/or position idents (url() ignored)
-    let ls_short = get("list-style");
     p.list_style_type = get("list-style-type")
         .map(ListStyleType::parse)
-        .or_else(|| {
-            ls_short.and_then(|v| {
-                v.split_whitespace()
-                    .map(|t| t.to_ascii_lowercase())
-                    .find(|t| {
-                        matches!(
-                            t.as_str(),
-                            "disc" | "circle" | "square" | "decimal" | "lower-alpha" | "lower-latin"
-                                | "upper-alpha" | "upper-latin" | "none"
-                        )
-                    })
-                    .map(|t| ListStyleType::parse(&t))
-            })
-        })
         .unwrap_or(ListStyleType::Disc);
-    p.list_style_position = get("list-style-position")
-        .or(ls_short)
-        .map(|v| {
-            if v.split_whitespace().any(|t| t.eq_ignore_ascii_case("inside")) {
-                ListStylePosition::Inside
-            } else {
-                ListStylePosition::Outside
-            }
-        })
-        .unwrap_or(ListStylePosition::Outside);
+    p.list_style_position = if get("list-style-position").is_some_and(|v| v.eq_ignore_ascii_case("inside")) {
+        ListStylePosition::Inside
+    } else {
+        ListStylePosition::Outside
+    };
+    p.list_style_image = get("list-style-image")
+        .filter(|value| !value.eq_ignore_ascii_case("none"))
+        .map(str::to_owned);
     p.box_sizing = if get("box-sizing") == Some("border-box") {
         BoxSizing::BorderBox
     } else {
@@ -1405,11 +1444,14 @@ pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) ->
     if style.get("visibility").is_none() {
         p.visibility = parent.visibility;
     }
-    if style.get("list-style-type").is_none() && style.get("list-style").is_none() {
-        p.list_style_type = parent.list_style_type;
+    if style.get("list-style-type").is_none() {
+        p.list_style_type = parent.list_style_type.clone();
     }
-    if style.get("list-style-position").is_none() && style.get("list-style").is_none() {
+    if style.get("list-style-position").is_none() {
         p.list_style_position = parent.list_style_position;
+    }
+    if style.get("list-style-image").is_none() {
+        p.list_style_image = parent.list_style_image.clone();
     }
     if style.get("letter-spacing").is_none() {
         p.letter_spacing = parent.letter_spacing;
@@ -1447,7 +1489,10 @@ fn apply_transform(s: &str, t: TextTransform) -> String {
 }
 
 fn is_inline_level(kind: &BoxKind) -> bool {
-    matches!(kind, BoxKind::Inline | BoxKind::TextRun | BoxKind::Replaced | BoxKind::InlineBlock)
+    matches!(
+        kind,
+        BoxKind::Inline | BoxKind::TextRun | BoxKind::Marker | BoxKind::Replaced | BoxKind::InlineBlock
+    )
 }
 
 /// Build the box tree for a document given computed styles.
@@ -1465,6 +1510,12 @@ pub fn build_box_tree_with(
     build_box_tree_full(doc, styles, &BTreeMap::new(), natural)
 }
 
+/// Intrinsic image sizes in CSS pixels, separated by their role in the box tree.
+pub struct ImageSizes<'a> {
+    pub replaced: &'a std::collections::HashMap<NodeId, (u32, u32)>,
+    pub markers: &'a std::collections::HashMap<NodeId, (u32, u32)>,
+}
+
 /// Full version: also generates `:before`/`:after` pseudo-element boxes from
 /// `pseudo` (their `content` text + styles).
 pub fn build_box_tree_full(
@@ -1473,6 +1524,30 @@ pub fn build_box_tree_full(
     pseudo: &PseudoStyles,
     natural: &std::collections::HashMap<NodeId, (u32, u32)>,
 ) -> BoxTree {
+    build_box_tree_full_with_image_sizes(doc, styles, pseudo, ImageSizes {
+        replaced: natural,
+        markers: &std::collections::HashMap::new(),
+    })
+}
+
+/// Generate the box tree with intrinsic sizes for replaced elements and markers.
+pub fn build_box_tree_full_with_image_sizes(
+    doc: &Document,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    pseudo: &PseudoStyles,
+    images: ImageSizes<'_>,
+) -> BoxTree {
+    build_box_tree_full_with_counter_styles(doc, styles, pseudo, images, &CounterStyles::default())
+}
+
+pub(crate) fn build_box_tree_full_with_counter_styles(
+    doc: &Document,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    pseudo: &PseudoStyles,
+    images: ImageSizes<'_>,
+    counter_styles: &CounterStyles,
+) -> BoxTree {
+    let counters = crate::counters::resolve_counters(doc, styles, pseudo, counter_styles);
     let root_props = ResolvedProps {
         display: Display::Block,
         ..Default::default()
@@ -1499,7 +1574,8 @@ pub fn build_box_tree_full(
                 Some(body),
                 resolve_props(style, &FontSpec::default(), Color::BLACK),
             );
-            b.children = build_children_with(doc, body, styles, pseudo, &b.props, natural);
+            let children = build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles);
+            b.children = fixup_children(children, display_of(style), &b.props);
             root.children = vec![b];
         }
     }
@@ -1507,7 +1583,11 @@ pub fn build_box_tree_full(
 }
 
 /// Build a `:before`/`:after` box from its computed style + `content`.
-fn pseudo_box(pcs: &ComputedStyle, parent: &ResolvedProps) -> Option<BoxNode> {
+fn pseudo_box(
+    pcs: &ComputedStyle,
+    parent: &ResolvedProps,
+    generated: Option<&str>,
+) -> Option<BoxNode> {
     let content = pcs.get("content")?;
     let c = content.trim();
     if c == "none" || c == "normal" {
@@ -1526,13 +1606,16 @@ fn pseudo_box(pcs: &ComputedStyle, parent: &ResolvedProps) -> Option<BoxNode> {
         _ => BoxKind::Inline,
     };
     let mut b = BoxNode::new(kind, None, props);
-    // unquote a string literal; attr()/counter() are not supported
-    let text = c
-        .trim_matches('"')
-        .trim_matches('\'')
-        .replace("\\\"", "\"")
-        .replace("\\\\", "\\");
-    if !text.is_empty() && !text.contains("attr(") && !text.contains("counter(") {
+    // Counter output is already resolved in document order. Keep the legacy
+    // string path for other generated content until more functions are supported.
+    let text = generated.map(str::to_owned).unwrap_or_else(|| {
+        if c.contains("attr(") || c.contains("counter(") || c.contains("counters(") {
+            String::new()
+        } else {
+            c.trim_matches('"').trim_matches('\'').replace("\\\"", "\"").replace("\\\\", "\\")
+        }
+    });
+    if !text.is_empty() {
         let mut t = BoxNode::new(
             BoxKind::TextRun,
             None,
@@ -1551,13 +1634,133 @@ fn pseudo_box(pcs: &ComputedStyle, parent: &ResolvedProps) -> Option<BoxNode> {
     Some(b)
 }
 
+fn generated_box(
+    node: NodeId,
+    element: PseudoElement,
+    props: &ResolvedProps,
+    pseudo: &PseudoStyles,
+    counters: &crate::counters::CounterResults,
+) -> Option<BoxNode> {
+    let key = (node, element);
+    pseudo_box(
+        pseudo.get(&key)?,
+        props,
+        counters.generated_content.get(&key).map(String::as_str),
+    )
+}
+
+fn marker_font(style: &ComputedStyle, parent: &FontSpec) -> FontSpec {
+    let parsed = donnatella_css::font_from_props(&|name| style.get(name));
+    let mut font = if style.get("font").is_some() {
+        parsed.clone()
+    } else {
+        parent.clone()
+    };
+    if style.get("font-family").is_some() {
+        font.family = parsed.family;
+    }
+    if let Some(size) = style.get("font-size") {
+        font.size_px = donnatella_css::parse_length(
+            &donnatella_css::Tokenizer::tokenize(size),
+            parent.size_px,
+            16.0,
+            Some(parent.size_px),
+        ).unwrap_or(parsed.size_px);
+    }
+    if style.get("font-weight").is_some() {
+        font.weight = parsed.weight;
+    }
+    if style.get("font-style").is_some() {
+        font.italic = parsed.italic;
+    }
+    font
+}
+
+fn list_marker(
+    item: &BoxNode,
+    ordinal: i32,
+    style: Option<&ComputedStyle>,
+    generated: Option<&str>,
+    image_size: Option<(u32, u32)>,
+    counter_styles: &CounterStyles,
+) -> Option<BoxNode> {
+    use donnatella_css::{Token, Tokenizer};
+    if !matches!(item.kind, BoxKind::Block | BoxKind::Inline | BoxKind::InlineBlock) {
+        return None;
+    }
+
+    let mut literal = generated.map(str::to_owned);
+    if let Some(content) = style.and_then(|style| style.get("content")) {
+        let tokens = Tokenizer::tokenize(content);
+        match tokens.as_slice() {
+            [Token::Ident(value)] if value.eq_ignore_ascii_case("none") => return None,
+            _ if tokens.iter().all(|token| matches!(token, Token::Str(_) | Token::WhiteSpace)) => {
+                literal = Some(tokens.into_iter().filter_map(|token| match token {
+                    Token::Str(value) => Some(value),
+                    _ => None,
+                }).collect::<String>());
+            }
+            _ => {}
+        }
+    }
+    let image = if literal.is_none() { image_size } else { None };
+    let custom_name = match &item.props.list_style_type {
+        ListStyleType::CounterStyle(name) if counter_styles.contains(name) => Some(name.as_str()),
+        _ => None,
+    };
+    let text = if let Some(literal) = literal {
+        literal
+    } else if image.is_some() {
+        String::new()
+    } else if let Some(name) = custom_name {
+        counter_styles.marker(name, ordinal)
+    } else {
+        let mut text = item.props.list_style_type.marker_for_ordinal(ordinal)?;
+        if !matches!(item.props.list_style_type, ListStyleType::String(_)) {
+            text.push(' ');
+        }
+        text
+    };
+    if text.is_empty() && image.is_none() {
+        return None;
+    }
+    let color = style.and_then(|style| style.get("color"))
+        .and_then(|color| donnatella_css::parse_color(&Tokenizer::tokenize(color)))
+        .unwrap_or(item.props.color);
+    let mut marker = BoxNode::new(
+        BoxKind::Marker,
+        None,
+        ResolvedProps {
+            font: style.map_or_else(
+                || item.props.font.clone(),
+                |style| marker_font(style, &item.props.font),
+            ),
+            color,
+            line_height: item.props.line_height,
+            letter_spacing: item.props.letter_spacing,
+            word_spacing: item.props.word_spacing,
+            white_space_pre: true,
+            visibility: item.props.visibility,
+            ..Default::default()
+        },
+    );
+    marker.text = text;
+    if let Some((width, height)) = image {
+        marker.element = item.element;
+        marker.natural_size = Some((f64::from(width), f64::from(height)));
+    }
+    Some(marker)
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
     styles: &BTreeMap<NodeId, ComputedStyle>,
     pseudo: &PseudoStyles,
     parent: &ResolvedProps,
-    natural: &std::collections::HashMap<NodeId, (u32, u32)>,
+    images: &ImageSizes<'_>,
+    counters: &crate::counters::CounterResults,
+    counter_styles: &CounterStyles,
 ) -> Vec<BoxNode> {
     let font = &parent.font;
     let color = parent.color;
@@ -1593,6 +1796,14 @@ fn build_children_with(
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let props = resolve_props_inherited(&style, parent);
                 if props.display == Display::None {
+                    continue;
+                }
+                if style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"))
+                    && !REPLACED.contains(&name.as_str())
+                {
+                    out.extend(generated_box(child, PseudoElement::Before, &props, pseudo, counters));
+                    out.extend(build_children_with(doc, child, styles, pseudo, &props, images, counters, counter_styles));
+                    out.extend(generated_box(child, PseudoElement::After, &props, pseudo, counters));
                     continue;
                 }
                 if name == "br" {
@@ -1729,7 +1940,7 @@ fn build_children_with(
                     b.focused = doc.has_attribute(child, "focused");
                 }
                 if is_img {
-                    if let Some(&(nw, nh)) = natural.get(&child) {
+                    if let Some(&(nw, nh)) = images.replaced.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
                     }
                     let aw = doc
@@ -1767,19 +1978,39 @@ fn build_children_with(
                         };
                     }
                 }
+                let mut inside_marker = None;
+                if b.props.is_list_item {
+                    let key = (child, PseudoElement::Marker);
+                    let style = pseudo.get(&key);
+                    let ordinal = counters.ordinals.get(&child).copied().unwrap_or(1);
+                    let generated = counters.generated_content.get(&key).map(String::as_str);
+                    let inside = b.kind == BoxKind::Inline
+                        || b.props.list_style_position == ListStylePosition::Inside;
+                    let image_size = images.markers.get(&child).copied();
+                    let marker = list_marker(&b, ordinal, style, generated, image_size, counter_styles);
+                    if inside {
+                        inside_marker = marker;
+                    } else {
+                        b.outside_marker = marker.map(Box::new);
+                    }
+                }
                 if has_children {
-                    b.children = build_children_with(doc, child, styles, pseudo, &b.props, natural);
+                    b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles);
+                    if inside_marker.is_none() {
+                        b.children = fixup_children(b.children, display_of(&style), &b.props);
+                    }
                 }
                 // block-in-inline: CSS 2.1 §9.2.1.1 splits the inline box around
                 // block children; we approximate by making the element
                 // block-level so its block children are actually laid out
                 // (previously they were dropped by inline flattening, e.g. all
-                // of <center>'s content on google.com)
+                // of <center>'s content on google.com). Anonymous blocks
+                // here only wrap inline runs and must not trigger promotion.
                 if b.kind == BoxKind::Inline
                     && b.children.iter().any(|c| {
                         matches!(
                             c.kind,
-                            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table
+                            BoxKind::Block | BoxKind::Table
                                 | BoxKind::TableRow | BoxKind::TableCell
                         )
                     })
@@ -1924,26 +2155,23 @@ fn build_children_with(
                         }
                     };
                 }
-                // generated content: :before prepends, :after appends
-                if let Some(pcs) = pseudo.get(&(child, PseudoElement::Before)) {
-                    if let Some(pb) = pseudo_box(pcs, &b.props) {
-                        b.children.insert(0, pb);
-                    }
+                // Generated content brackets the originating element's children.
+                if let Some(before) = generated_box(child, PseudoElement::Before, &b.props, pseudo, counters) {
+                    b.children.insert(0, before);
                 }
-                if let Some(pcs) = pseudo.get(&(child, PseudoElement::After)) {
-                    if let Some(pb) = pseudo_box(pcs, &b.props) {
-                        b.children.push(pb);
-                    }
+                if let Some(after) = generated_box(child, PseudoElement::After, &b.props, pseudo, counters) {
+                    b.children.push(after);
+                }
+                if let Some(marker) = inside_marker {
+                    b.children.insert(0, marker);
+                    b.children = fixup_children(b.children, b.props.display, &b.props);
                 }
                 out.push(b);
             }
             _ => {}
         }
     }
-    // group inline-level runs inside block containers into anonymous blocks;
-    // inside table parts, generate anonymous rows/cells instead
-    let parent_display = styles.get(&node).map(display_of).unwrap_or(Display::Block);
-    fixup_children(out, parent_display, parent)
+    out
 }
 
 /// Fix up children of a box according to the parent's display type: inline

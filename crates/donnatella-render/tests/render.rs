@@ -243,3 +243,84 @@ fn content_width_detects_horizontal_overflow() {
     let ch = donnatella_render::content_height(&tree);
     assert!(ch.is_finite() && ch >= 50.0);
 }
+
+#[test]
+fn list_marker_images_use_distinct_resources_and_fall_back() {
+    use donnatella_layout::{BoxKind, BoxNode};
+    use donnatella_render::{Image, ImageResources};
+    use std::{cell::Cell, collections::HashMap};
+
+    fn find<'a>(node: &'a BoxNode, predicate: &dyn Fn(&BoxNode) -> bool) -> Option<&'a BoxNode> {
+        if predicate(node) {
+            Some(node)
+        } else {
+            node.children.iter().find_map(|child| find(child, predicate))
+        }
+    }
+
+    let mut doc = donnatella_html::parse(
+        "<ul><li class=inside>inside</li><li class=outside>outside</li>\
+        <li class=broken>broken</li><li class=override>override</li></ul>",
+    );
+    doc.url = Some("https://example.test/pages/lists.html".into());
+    let css = r#"
+        ul { margin: 0; list-style-type: none }
+        @media (height: 100px) { ul { list-style-image: url(stamp.svg) } }
+        .inside, .broken, .override { list-style-position: inside }
+        .outside { background-image: url(background.png); background-repeat: no-repeat }
+        .broken { list-style-image: url(missing.png); list-style-type: "fallback " }
+        .override::marker { content: "literal " }
+    "#;
+    let items = doc.get_elements_by_tag_name("li");
+    let element_images = HashMap::from([(items[1], Image {
+        width: 1,
+        height: 1,
+        rgba: vec![255, 0, 0, 255],
+    })]);
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7" fill="blue"/></svg>"#;
+    let good_loads = Cell::new(0);
+    let bad_loads = Cell::new(0);
+    let metrics = PangoMetrics::new();
+    let (tree, markers) = donnatella_render::layout_with_pango_and_marker_images_vh(
+        &doc, css, 240.0, Some(100.0), &metrics, &element_images,
+        &|url| match url {
+            "https://example.test/pages/stamp.svg" => {
+                good_loads.set(good_loads.get() + 1);
+                Some(svg.to_vec())
+            }
+            "https://example.test/pages/missing.png" => {
+                bad_loads.set(bad_loads.get() + 1);
+                Some(b"not an image".to_vec())
+            }
+            _ => panic!("unexpected image URL {url}"),
+        },
+    );
+    assert_eq!(good_loads.get(), 1);
+    assert_eq!(bad_loads.get(), 1);
+    let inside_marker = find(&tree.root, &|b| b.kind == BoxKind::Marker && b.element == Some(items[0])).unwrap();
+    let inside_text = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "inside").unwrap();
+    let outside_item = find(&tree.root, &|b| b.element == Some(items[1])).unwrap();
+    let outside_marker = outside_item.outside_marker.as_ref().unwrap();
+    assert_eq!((inside_marker.width, inside_marker.height), (12.0, 7.0));
+    assert_eq!((outside_marker.width, outside_marker.height), (12.0, 7.0));
+    assert_eq!(inside_marker.y, inside_text.y);
+    assert!(inside_text.x > inside_marker.x + inside_marker.width);
+    assert!(outside_marker.x + outside_marker.width <= outside_item.x);
+    for text in ["fallback ", "literal "] {
+        assert!(find(&tree.root, &|b| b.kind == BoxKind::Marker && b.text == text).is_some());
+    }
+
+    let resources = ImageResources { elements: &element_images, markers: &markers };
+    let mut surface = donnatella_render::render_to_surface_with_resources(
+        240, 100, &tree, resources, &metrics,
+    ).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |x: f64, y: f64| {
+        let index = y.round() as usize * stride + x.round() as usize * 4;
+        &data[index..index + 4]
+    };
+    assert_eq!(pixel(inside_marker.x + 5.0, inside_marker.y + 3.0), [255, 0, 0, 255]);
+    assert_eq!(pixel(outside_marker.x + 5.0, outside_marker.y + 3.0), [255, 0, 0, 255]);
+    assert_eq!(pixel(outside_item.x, outside_item.y), [0, 0, 255, 255]);
+}

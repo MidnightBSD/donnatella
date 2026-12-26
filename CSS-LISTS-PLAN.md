@@ -12,6 +12,24 @@ box tree. Build one counter evaluator for ordered lists and generated content.
 Keep this work in the CSS Lists worktree and coordinate changes to shared display
 and block layout code with the grid work.
 
+## Implementation status
+
+- The fixed-viewport runner and nested-list parser correction are published.
+- The integrated grid build matches 103/160 static tests, up from 69/160.
+  The [implementation results](COMPLIANCE.md#css-lists-implementation-milestone)
+  record individual test changes and remaining gaps.
+- List shorthands, string values, relative image URLs, marker boxes, basic
+  `::marker` styles, and URL marker resources are implemented. Outside
+  alignment, writing modes, and gradient image markers still need work.
+- HTML ordinals and CSS counter operations, including generated content, are
+  wired into box construction. Counter declaration validation before cascade
+  selection, full generated list-item markers, and preserved inline whitespace
+  still need work.
+- Predefined counter formats and the first custom counter-style systems are
+  implemented. Remaining systems, descriptors, and image symbols are pending.
+- Scripted WPT, CSSOM assertions, crash tests, and manual visual checks remain
+  open.
+
 ## 0. Make the baseline repeatable
 
 - Promote the static audit into a checked-in runner or extend
@@ -34,7 +52,7 @@ resource logs, and independent controls.
 ```sh
 WPT_REV=078ddfbdf50e1444e3de9f3f47de93bee84e28c0
 mkdir -p /tmp/donnatella-wpt-source
-git -C /path/to/wpt archive "$WPT_REV" css/css-lists css/support common resources fonts \
+git -C /path/to/wpt archive "$WPT_REV" css/css-lists css/support common resources fonts images \
   | tar -xf - -C /tmp/donnatella-wpt-source
 cargo build --locked -p donnatella-dump
 python3 tools/wpt/run_css_lists.py /tmp/donnatella-wpt-source \
@@ -127,7 +145,9 @@ Inspect resolved values before counting shared-render matches as fixed.
 
 **Acceptance.** Run all 12 static `content-property/` fixtures and assert
 representations directly for range boundaries and style fallback. Check the two
-manual Armenian fixtures against their expected columns.
+manual Armenian fixtures against their expected columns. Record the legacy
+expectations for 7,000 and values above 9,999 separately from the current
+specification.
 
 ## 5. Cover dynamic behavior and close out the suite
 

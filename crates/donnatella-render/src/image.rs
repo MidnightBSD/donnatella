@@ -233,3 +233,43 @@ pub fn collect_background_images(
     }
     out
 }
+
+/// Decoded list marker images keyed by the originating list item.
+pub type MarkerImages = HashMap<NodeId, std::sync::Arc<Image>>;
+
+/// Resolve marker image URLs using the same computed styles as layout.
+/// One decoded image can be shared by every item using that URL.
+pub(crate) fn collect_marker_images(
+    doc: &Document,
+    styles: &std::collections::BTreeMap<NodeId, donnatella_css::ComputedStyle>,
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> MarkerImages {
+    let base = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+    let mut images = HashMap::new();
+    let mut cache = HashMap::new();
+    for (&id, style) in styles {
+        if !style.get("display").is_some_and(|display| {
+            display.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("list-item"))
+        }) {
+            continue;
+        }
+        let Some(value) = style.get("list-style-image") else { continue };
+        let tokens = donnatella_css::Tokenizer::tokenize(value);
+        let [donnatella_css::Token::Url(url)] = tokens.as_slice() else { continue };
+        if url.is_empty() {
+            continue;
+        }
+        let absolute = base.as_ref()
+            .and_then(|base| base.join(url).ok())
+            .map_or_else(|| url.clone(), |url| url.to_string());
+        let decoded = cache.entry(absolute).or_insert_with_key(|url| {
+            loader(url).and_then(|bytes| decode_image(&bytes))
+                .filter(|image| image.width != 0 && image.height != 0)
+                .map(std::sync::Arc::new)
+        });
+        if let Some(image) = decoded {
+            images.insert(id, image.clone());
+        }
+    }
+    images
+}
