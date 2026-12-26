@@ -877,3 +877,15 @@ HTML frameset parsing keeps nested `frameset` and void `frame` siblings in
 place. Until frame browsing contexts are implemented, the browser parses and
 renders the `noframes` fallback for HTML and XHTML frameset documents. Frames,
 frame sizing, independent navigation, and target selection are not supported.
+
+## Object and embed media
+
+With the optional `media` feature, a click on an `object` with a supported
+explicit audio/video MIME type and `data` URL, or an `embed` with such a
+`type` and `src`, uses the same GStreamer playback and URL restrictions as
+HTML media. Object fallback children remain rendered until playback begins;
+links and controls in fallback retain their own interaction, and fallback
+remains available when the resource fails or media support is disabled.
+Unspecified MIME types, plugin formats, autoplay and embedded-document objects
+are not supported. Video-only WebM playback and pause were checked for both
+object and embed in isolated Xvfb; audio output was not tested.

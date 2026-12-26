@@ -29,14 +29,39 @@ enum Kind {
 /// Find supported media at the hit node without consuming clicks on links or
 /// fallback descendants inside the element.
 pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
+    let initial = node;
+    let mut node = node;
+    // Fallback links and controls keep their normal interaction.
+    loop {
+        if doc.is_html_element(node, "a") && doc.has_attribute(node, "href")
+            || ["button", "input", "select", "textarea"]
+                .iter()
+                .any(|name| doc.is_html_element(node, name))
+        {
+            return None;
+        }
+        if ["video", "audio", "object", "embed"]
+            .iter()
+            .any(|name| doc.is_html_element(node, name))
+        {
+            break;
+        }
+        node = doc.parent(node)?;
+    }
+    if node != initial && !doc.is_html_element(node, "object") {
+        return None;
+    }
+    let embedded = doc.is_html_element(node, "object") || doc.is_html_element(node, "embed");
     let kind = if doc.is_html_element(node, "video") {
         Kind::Video
     } else if doc.is_html_element(node, "audio") {
         Kind::Audio
+    } else if embedded {
+        embedded_kind(doc.get_attribute(node, "type")?)?
     } else {
         return None;
     };
-    if !doc.has_attribute(node, "controls") {
+    if !embedded && !doc.has_attribute(node, "controls") {
         return None;
     }
     let base = Url::parse(doc.url.as_deref()?).ok()?;
@@ -48,8 +73,15 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
             _ => None,
         }
     };
-    let urls: Vec<_> = if let Some(src) = doc.get_attribute(node, "src") {
+    let attr = if doc.is_html_element(node, "object") {
+        "data"
+    } else {
+        "src"
+    };
+    let urls: Vec<_> = if let Some(src) = doc.get_attribute(node, attr) {
         source(src).into_iter().collect()
+    } else if embedded {
+        Vec::new()
     } else {
         doc.children(node)
             .iter()
@@ -69,6 +101,18 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
         muted: doc.has_attribute(node, "muted"),
         looped: doc.has_attribute(node, "loop"),
     })
+}
+
+fn embedded_kind(value: &str) -> Option<Kind> {
+    let mime = value.split(';').next()?.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "video/webm" | "video/mp4" | "video/ogg" | "video/x-matroska" | "video/x-msvideo" => {
+            Some(Kind::Video)
+        }
+        "audio/webm" | "audio/mp4" | "audio/ogg" | "audio/mpeg" | "audio/wav" | "audio/x-wav"
+        | "audio/flac" => Some(Kind::Audio),
+        _ => None,
+    }
 }
 
 pub(crate) fn fetch(request: &Request) -> Result<Vec<u8>, String> {
@@ -351,5 +395,26 @@ mod tests {
         );
         assert_eq!(direct.urls.len(), 1);
         assert!(!is_media_file(b"#EXTM3U"));
+    }
+
+    #[test]
+    fn object_and_embed_media_keep_fallback_links_and_reject_unsupported_types() {
+        let mut doc = donnatella_html::parse("<object id=o type='video/webm; codecs=vp8' data='movie.webm'><span id=s>Play</span><a id=a href='fallback'>Fallback</a></object><embed id=e type='audio/ogg' src='sound.ogg'><object id=u type='application/pdf' data='x.pdf'>PDF</object><embed id=bad type='video/webm' src='file:///tmp/x.webm'>");
+        doc.url = Some("https://example.test/page".into());
+        let object = request(&doc, doc.get_element_by_id("s").unwrap()).unwrap();
+        assert!(object.kind == Kind::Video);
+        assert_eq!(
+            object.urls[0].to_string(),
+            "https://example.test/movie.webm"
+        );
+        assert!(request(&doc, doc.get_element_by_id("a").unwrap()).is_none());
+        assert!(
+            request(&doc, doc.get_element_by_id("e").unwrap())
+                .unwrap()
+                .kind
+                == Kind::Audio
+        );
+        assert!(request(&doc, doc.get_element_by_id("u").unwrap()).is_none());
+        assert!(request(&doc, doc.get_element_by_id("bad").unwrap()).is_none());
     }
 }

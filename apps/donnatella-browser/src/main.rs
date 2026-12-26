@@ -1599,7 +1599,13 @@ fn handle_click(
     };
     let Some(hit) = hit else { return };
     #[cfg(feature = "media")]
-    if let Some(request) = with_document(page, |doc| media::request(doc, hit)).flatten() {
+    if let Some(request) = with_document(page, |doc| {
+        if doc.dialog_allows_interaction(hit) {
+            media::request(doc, hit)
+        } else {
+            None
+        }
+    }).flatten() {
         match widget.toggle_media(&request.path) {
             Ok(Some(playing)) => status.set_label(if playing { "Playing media" } else { "Media paused" }),
             Err(error) => status.set_label(&error),

@@ -1010,7 +1010,7 @@ pub struct BoxTree {
 }
 
 /// Elements that are replaced content.
-const REPLACED: &[&str] = &["img", "input", "select", "textarea", "button", "iframe", "audio", "video", "canvas", "embed", "object"];
+const REPLACED: &[&str] = &["img", "input", "select", "textarea", "button", "iframe", "audio", "video", "canvas", "embed"];
 /// Elements that never render.
 const NEVER_RENDER: &[&str] = &["head", "script", "style", "meta", "link", "base", "title", "template", "noscript"];
 
@@ -2332,6 +2332,20 @@ fn build_children_with(
                     b.dialog_box = Some(DialogBox::Modeless);
                 }
 
+                if doc.is_html_element(child, "object") {
+                    let media = doc.get_attribute(child, "type").is_some_and(|value| {
+                        let mime = value.trim().to_ascii_lowercase();
+                        mime.starts_with("video/") || mime.starts_with("audio/")
+                    });
+                    if style.get("width").is_none() {
+                        b.props.width = doc.get_attribute(child, "width").and_then(parse_html_length)
+                            .or_else(|| media.then_some(Length::Px(300.0)));
+                    }
+                    if style.get("height").is_none() {
+                        b.props.height = doc.get_attribute(child, "height").and_then(parse_html_length)
+                            .or_else(|| media.then_some(Length::Px(150.0)));
+                    }
+                }
                 b.table_row_group_kind = TableRowGroupKind::from_style(&style);
                 if is_cell {
                     let border_keys = [
@@ -2433,6 +2447,11 @@ fn build_children_with(
                     if doc.has_attribute(child, "controls") {
                         b.control_label = Some("▶".into());
                     }
+                }
+                if b.kind == BoxKind::Replaced && doc.is_html_element(child, "embed") {
+                    let dimension = |name| doc.get_attribute(child, name)
+                        .and_then(|value| value.trim().parse::<u32>().ok()).map_or(0.0, f64::from);
+                    b.attr_size = Some((dimension("width"), dimension("height")));
                 }
                 if is_img {
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {

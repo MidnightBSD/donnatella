@@ -1795,3 +1795,16 @@ fn canvas_uses_bitmap_size_and_retains_fallback_without_scripting() {
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &MockMetrics);
     assert!(find(&tree.root, &|b| b.text == "Fallback").is_some());
 }
+
+#[test]
+fn object_preserves_fallback_children_and_embed_dimensions() {
+    let doc = donnatella_html::parse("<object id='o' type='application/pdf' width='180' height='80'><a href='fallback'>Fallback link</a></object><embed id='e' type='video/webm' width='160' height='90' src='movie.webm'>");
+    let tree = build_and_layout(&doc, "", 500.0, &MockMetrics);
+    let object = doc.get_element_by_id("o").unwrap();
+    let embed = doc.get_element_by_id("e").unwrap();
+    let object_box = find(&tree.root, &|b| b.element == Some(object) && b.kind == BoxKind::InlineBlock).unwrap();
+    assert_eq!((object_box.width, object_box.height), (180.0, 80.0));
+    assert!(find(object_box, &|b| b.text.contains("Fallback")).is_some());
+    let embed_box = find(&tree.root, &|b| b.element == Some(embed) && b.kind == BoxKind::Replaced).unwrap();
+    assert_eq!((embed_box.width, embed_box.height), (160.0, 90.0));
+}
