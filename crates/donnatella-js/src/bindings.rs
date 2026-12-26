@@ -1664,6 +1664,8 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     ctx.register_global_property(js_string!("Element"), JsValue::from(el_iface.clone()), Attribute::all())?;
     ctx.register_global_property(js_string!("HTMLElement"), JsValue::from(el_iface), Attribute::all())?;
 
+    crate::canvas::install_gradient(ctx)?;
+
     // Image constructor stub
     ctx.register_global_callable(js_string!("Image"), 0, NativeFunction::from_fn_ptr(image_ctor))?;
 

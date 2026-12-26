@@ -12,7 +12,10 @@ use donnatella_dom::NodeId;
 use crate::bindings::{element_obj, ElCap};
 use crate::host::DomHost;
 
+mod gradient;
 mod text;
+
+pub(crate) use gradient::install as install_gradient;
 
 pub struct CanvasBitmap {
     pub width: u32,
@@ -21,28 +24,47 @@ pub struct CanvasBitmap {
     pub rgba: Vec<u8>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Trace, Finalize)]
+enum Paint {
+    Solid(String, #[unsafe_ignore_trace] Color),
+    Gradient(JsObject),
+}
+
+impl Paint {
+    fn value(&self) -> JsValue {
+        match self {
+            Self::Solid(text, _) => JsString::from(text.as_str()).into(),
+            Self::Gradient(object) => object.clone().into(),
+        }
+    }
+}
+
+#[derive(Clone, Trace, Finalize)]
 struct Style {
-    fill: (String, Color),
-    stroke: (String, Color),
+    fill: Paint,
+    stroke: Paint,
     alpha: f64,
+    #[unsafe_ignore_trace]
     text: text::TextStyle,
 }
 
 impl Default for Style {
     fn default() -> Self {
         Self {
-            fill: ("#000000".into(), Color::BLACK),
-            stroke: ("#000000".into(), Color::BLACK),
+            fill: Paint::Solid("#000000".into(), Color::BLACK),
+            stroke: Paint::Solid("#000000".into(), Color::BLACK),
             alpha: 1.0,
             text: text::TextStyle::default(),
         }
     }
 }
 
+#[derive(Trace, Finalize)]
 pub(crate) struct Canvas {
     size: (u32, u32),
+    #[unsafe_ignore_trace]
     surface: ImageSurface,
+    #[unsafe_ignore_trace]
     draw: Drawing,
     style: Style,
     saved: Vec<Style>,
@@ -100,18 +122,25 @@ impl Canvas {
         })
     }
 
-    fn color(&self, stroke: bool) {
-        let color = if stroke {
-            self.style.stroke.1
-        } else {
-            self.style.fill.1
-        };
-        self.draw.set_source_rgba(
-            f64::from(color.r) / 255.0,
-            f64::from(color.g) / 255.0,
-            f64::from(color.b) / 255.0,
-            color.a * self.style.alpha,
-        );
+    fn paint(&self, stroke: bool) -> &Paint {
+        if stroke { &self.style.stroke } else { &self.style.fill }
+    }
+
+    fn set_source(&self, stroke: bool) -> bool {
+        match self.paint(stroke) {
+            Paint::Solid(_, color) => {
+                self.draw.set_source_rgba(
+                    f64::from(color.r) / 255.0,
+                    f64::from(color.g) / 255.0,
+                    f64::from(color.b) / 255.0,
+                    color.a * self.style.alpha,
+                );
+                true
+            }
+            Paint::Gradient(object) => object.downcast_ref::<gradient::Gradient>().is_some_and(|gradient| {
+                gradient.set_source(&self.draw, self.size, self.style.alpha, stroke)
+            }),
+        }
     }
 
     fn rectangle(&self, action: Action, [x, y, width, height]: [f64; 4]) {
@@ -122,12 +151,14 @@ impl Canvas {
         self.draw.rectangle(x, y, width, height);
         match action {
             Action::FillRect => {
-                self.color(false);
-                let _ = self.draw.fill();
+                if self.set_source(false) {
+                    let _ = self.draw.fill();
+                }
             }
             Action::StrokeRect => {
-                self.color(true);
-                let _ = self.draw.stroke();
+                if self.set_source(true) {
+                    let _ = self.draw.stroke();
+                }
             }
             Action::ClearRect => {
                 let op = self.draw.operator();
@@ -273,6 +304,14 @@ pub(crate) fn get_context(
         FunctionObjectBuilder::new(ctx.realm(), read).build(),
         ctx,
     )?;
+    for (name, kind) in [
+        ("createLinearGradient", gradient::Kind::Linear),
+        ("createRadialGradient", gradient::Kind::Radial),
+        ("createConicGradient", gradient::Kind::Conic),
+    ] {
+        let function = gradient::factory(name, kind, ctx);
+        object.create_data_property_or_throw(js_string!(name), function, ctx)?;
+    }
     for (name, operation) in [
         ("fillText", text::Operation::Fill),
         ("strokeText", text::Operation::Stroke),
@@ -458,8 +497,8 @@ fn get_style(cap: &ElCap, property: StyleProperty) -> JsValue {
     let canvases = cap.host.canvases.borrow();
     let canvas = &canvases[&cap.node];
     match property {
-        StyleProperty::Fill => JsString::from(canvas.style.fill.0.as_str()).into(),
-        StyleProperty::Stroke => JsString::from(canvas.style.stroke.0.as_str()).into(),
+        StyleProperty::Fill => canvas.style.fill.value(),
+        StyleProperty::Stroke => canvas.style.stroke.value(),
         StyleProperty::Alpha => canvas.style.alpha.into(),
         StyleProperty::LineWidth => canvas.draw.line_width().into(),
         StyleProperty::Text(property) => JsString::from(canvas.style.text.get(property)).into(),
@@ -480,16 +519,19 @@ fn set_style(
     }
     match property {
         StyleProperty::Fill | StyleProperty::Stroke => {
-            let text = value.to_string(ctx)?.to_std_string_escaped();
-            if let Some(color) = parse_color(&Tokenizer::tokenize(text.trim())) {
-                let mut canvases = cap.host.canvases.borrow_mut();
-                let Some(canvas) = canvases.get_mut(&cap.node) else {
-                    return Ok(JsValue::undefined());
-                };
-                match property {
-                    StyleProperty::Fill => canvas.style.fill = (text, color),
-                    StyleProperty::Stroke => canvas.style.stroke = (text, color),
-                    _ => unreachable!(),
+            let paint = if let Some(object) = value.as_object().filter(|object| object.is::<gradient::Gradient>()) {
+                Some(Paint::Gradient(object))
+            } else {
+                let text = value.to_string(ctx)?.to_std_string_escaped();
+                parse_color(&Tokenizer::tokenize(text.trim())).map(|color| Paint::Solid(text, color))
+            };
+            if let Some(paint) = paint {
+                if let Some(canvas) = cap.host.canvases.borrow_mut().get_mut(&cap.node) {
+                    if matches!(property, StyleProperty::Fill) {
+                        canvas.style.fill = paint;
+                    } else {
+                        canvas.style.stroke = paint;
+                    }
                 }
             }
         }
@@ -595,12 +637,14 @@ fn run(args: &[JsValue], cap: &ElCap, action: Action, ctx: &mut Context) -> JsRe
             }
         }
         Action::Fill => {
-            canvas.color(false);
-            let _ = draw.fill_preserve();
+            if canvas.set_source(false) {
+                let _ = draw.fill_preserve();
+            }
         }
         Action::Stroke => {
-            canvas.color(true);
-            let _ = draw.stroke_preserve();
+            if canvas.set_source(true) {
+                let _ = draw.stroke_preserve();
+            }
         }
         Action::Clip => draw.clip_preserve(),
         Action::Save => {

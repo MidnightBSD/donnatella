@@ -711,3 +711,52 @@ fn progress_and_meter_expose_numeric_state_and_labels() {
     "#).unwrap();
     assert_eq!(result.as_boolean(), Some(true));
 }
+
+#[test]
+fn canvas_gradients_keep_identity_and_follow_the_drawing_transform() {
+    let mut engine = engine_with("<canvas width=24 height=24></canvas><canvas width=24 height=24></canvas>");
+    let result = engine.eval(r#"
+        const [a, b] = document.querySelectorAll('canvas');
+        const x = a.getContext('2d');
+        const y = b.getContext('2d');
+        const gradient = x.createLinearGradient(0, 0, 12, 0);
+        const pixel = (ctx, x, y) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+        gradient.addColorStop(1, '#00f');
+        gradient.addColorStop(0, '#f00');
+        y.fillStyle = gradient;
+        y.save();
+        y.fillStyle = '#000';
+        y.restore();
+        gradient.addColorStop(0.5, '#0f0');
+        y.translate(6, 0);
+        y.globalAlpha = 0.5;
+        y.fillRect(0, 0, 12, 12);
+        const red = pixel(y, 6, 4);
+        const green = pixel(y, 12, 4);
+        const blue = pixel(y, 17, 4);
+        const linear = red[0] > 220 && green[1] > 220 && blue[2] > 220 &&
+            red[3] === 128 && green[3] === 128 && pixel(y, 5, 4)[3] === 0;
+
+        const radial = x.createRadialGradient(12, 12, 0, 12, 12, 8);
+        radial.addColorStop(0, '#fff');
+        radial.addColorStop(1, '#000');
+        x.fillStyle = radial;
+        x.fillRect(0, 0, 24, 24);
+        const circle = pixel(x, 12, 12)[0] > 220 && pixel(x, 0, 0)[0] === 0;
+        x.clearRect(0, 0, 24, 24);
+        const conic = x.createConicGradient(0, 12, 12);
+        conic.addColorStop(0, '#f00');
+        conic.addColorStop(0.5, '#f00');
+        conic.addColorStop(0.5, '#00f');
+        conic.addColorStop(1, '#00f');
+        x.beginPath();
+        x.rect(3, 3, 18, 18);
+        x.strokeStyle = conic;
+        x.lineWidth = 2;
+        x.stroke();
+        const angle = pixel(x, 10, 20)[0] === 255 && pixel(x, 10, 3)[2] === 255 &&
+            pixel(x, 10, 12)[3] === 0;
+        gradient instanceof CanvasGradient && y.fillStyle === gradient && linear && circle && angle;
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}

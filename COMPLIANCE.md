@@ -837,8 +837,14 @@ bodies run in the dump's script mode through a minimal test adapter.
 
 Layout and JS tests cover sizing, fallback, context identity, drawing,
 clipping, readback, and reset. A headless script verified clear, fill, and
-path colors after CSS scaling. Gradients, patterns, image drawing,
-image export, and WebGL remain open.
+path colors after CSS scaling. Canvas gradients support linear, radial,
+and conic geometry, ordered color stops, reuse across canvases, and fills
+and strokes for shapes and text. Gradient coordinates use the canvas
+transform at draw time. At WPT revision `078ddfbdf5`, 54 gradient
+assertion bodies passed through a minimal script adapter. The adapter
+verified the named errors through their `name` property. CSS Color 4
+interpolation controls and DOMException prototypes are still incomplete.
+Patterns, image drawing, image export, and WebGL remain open.
 [HTML canvas](https://html.spec.whatwg.org/multipage/canvas.html).
 
 ## Legacy HTML blink element
