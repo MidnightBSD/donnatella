@@ -1119,7 +1119,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         // Horizontal overflow: paint at the full content width so the
         // ScrolledWindow's horizontal scrollbar can reveal it (layout itself
         // is done at the viewport width).
-        let height = (donnatella_render::content_height(&tree).ceil() as i32).max(8);
+        // cairo image surfaces and gdk textures are limited (cairo 32767,
+        // gdk 16384) — clamp so huge pages still paint (bottom is clipped,
+        // the scrolled window can still scroll within the painted area)
+        let height = (donnatella_render::content_height(&tree).ceil() as i32)
+            .max(8)
+            .min(16384);
         let paint_width = (donnatella_render::content_width(&tree).ceil() as i32)
             .max(width as i32)
             .min(16384);

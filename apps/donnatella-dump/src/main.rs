@@ -224,8 +224,14 @@ fn main() -> ExitCode {
             &images,
             &|u| fetch_url(u).map(|r| r.body),
         );
+        // cairo image surfaces max out at 32767px — clamp (bottom is clipped)
         let height = viewport_height
-            .unwrap_or_else(|| (donnatella_render::content_height(&tree).ceil() as i32).max(8));
+            .map(|vh| vh.max(8).min(32000))
+            .unwrap_or_else(|| {
+                (donnatella_render::content_height(&tree).ceil() as i32)
+                    .max(8)
+                    .min(32000)
+            });
         let resources = donnatella_render::ImageResources { elements: &images, markers: &markers };
         match donnatella_render::render_to_png_with_resources(&png, width as i32, height, &tree, resources, &metrics) {
             Ok(()) => eprintln!(

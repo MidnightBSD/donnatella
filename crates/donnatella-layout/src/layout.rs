@@ -1081,25 +1081,43 @@ fn size_axis_tracks(
                     GridTrack::Auto => cmn,
                     GridTrack::MinContent => cmn,
                     GridTrack::MaxContent => cmx,
-                    GridTrack::Fr(f) => 0.0_f64.max(*f * 0.0),
+                    GridTrack::Fr(_) => 0.0,
                     other => track_min_size(other, avail, l, props),
                 };
-                let _ = hi;
-                (lo_v.max(0.0), 0.0)
+                // a fr max participates in flexible sizing (leftover share);
+                // auto/max-content max grows the base to the content size
+                let (hi_v, fr) = match &**hi {
+                    GridTrack::Fr(f) => (f64::INFINITY, *f),
+                    GridTrack::Auto | GridTrack::MaxContent => (cmx, 0.0),
+                    GridTrack::MinContent => (cmn, 0.0),
+                    other => (track_min_size(other, avail, l, props), 0.0),
+                };
+                (lo_v.max(0.0).min(hi_v.max(0.0)), fr)
             }
             GridTrack::Repeat(..) | GridTrack::RepeatAuto(..) => (0.0, 0.0),
         };
         fr_total += fr;
         sizes.push(base);
     }
-    // 2. distribute leftover to fr tracks (only with definite avail);
+    // 2. distribute leftover to flexible tracks (only with definite avail);
     // gaps are not part of track sizes, so subtract them from the leftover
+    fn fr_of(t: &GridTrack) -> f64 {
+        match t {
+            GridTrack::Fr(f) => *f,
+            GridTrack::MinMax(_, hi) => match &**hi {
+                GridTrack::Fr(f) => *f,
+                _ => 0.0,
+            },
+            _ => 0.0,
+        }
+    }
     if let Some(av) = avail {
         if fr_total > 0.0 {
             let gaps = gap * tracks.len().saturating_sub(1) as f64;
             let leftover = (av - sizes.iter().sum::<f64>() - gaps).max(0.0);
             for (i, t) in tracks.iter().enumerate() {
-                if let GridTrack::Fr(f) = t {
+                let f = fr_of(t);
+                if f > 0.0 {
                     sizes[i] = sizes[i].max(leftover * f / fr_total);
                 }
             }
@@ -1107,7 +1125,7 @@ fn size_axis_tracks(
     } else {
         // indefinite container size: fr behaves like max-content
         for (i, t) in tracks.iter().enumerate() {
-            if let GridTrack::Fr(_) = t {
+            if fr_of(t) > 0.0 {
                 sizes[i] = content.get(i).map(|c| c.1).unwrap_or(0.0);
             }
         }
@@ -1249,8 +1267,13 @@ fn layout_grid_f(
     // `order` applies to grid items too
     items.sort_by_key(|it| it.b.props.order);
 
-    let n_cols_explicit = props.grid_template_columns.len();
-    let n_rows_explicit = props.grid_template_rows.len();
+    // explicit track COUNTS must account for repeat() expansion, otherwise
+    // repeat(2, ...) looks like a single track and auto-placement wraps
+    // every item onto its own row
+    let n_cols_explicit =
+        expand_tracks(&props.grid_template_columns, Some(content_width), gap_c, l, &props).len();
+    let n_rows_explicit =
+        expand_tracks(&props.grid_template_rows, specified_content_height, gap_r, l, &props).len();
     let column_flow = matches!(props.grid_auto_flow, GridAutoFlow::Column | GridAutoFlow::ColumnDense);
 
     // ---- placement ----
@@ -1356,7 +1379,7 @@ fn layout_grid_f(
         it.row_span = rs;
     }
 
-    // implicit track templates
+    // implicit track templates (explicit tracks already expanded above)
     let auto_col = props.grid_auto_columns.first().cloned().unwrap_or(GridTrack::Auto);
     let auto_row = props.grid_auto_rows.first().cloned().unwrap_or(GridTrack::Auto);
     let mut col_tracks = expand_tracks(&props.grid_template_columns, Some(content_width), gap_c, l, &props);
