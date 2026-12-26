@@ -808,6 +808,18 @@ reftest matched exactly. Its flex container also exercises min/max-width
 constraints on auto-width flex boxes.
 [HTML line-break rendering](https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3).
 
+HTML 4 mode supports `basefont size` as the baseline for relative
+`font[size="+n"]` and `font[size="-n"]` values. The baseline starts at 3,
+invalid base values are ignored, and relative sizes clamp to 1–7. The base
+size applies to subsequent normal text but not headings; relative `font`
+sizing still applies inside headings. Absolute
+`font size` values use the common 1–7 browser scale (10, 13, 16, 18, 24, 32,
+48 CSS pixels); HTML4 leaves the exact metrics to each user agent. XHTML 1.0
+Transitional and Frameset documents use the same behavior. HTML5 and XHTML
+Strict keep these obsolete hints inert. Layout tests cover ordinary text,
+headings, relative font sizing, and author CSS precedence.
+Deprecated `basefont color` and `basefont face` behavior is not implemented.
+
 In top-level documents, the GTK browser shows advisory `title` text when the
 pointer rests over rendered content, including `abbr` and `acronym`.
 Descendants inherit the nearest title unless an element supplies its own,

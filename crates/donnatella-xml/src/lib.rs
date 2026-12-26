@@ -77,6 +77,8 @@ pub fn parse(input: &str) -> Result<Document> {
     p.run()?;
     // XHTML documents are standards-mode
     p.doc.quirks_mode = QuirksMode::NoQuirks;
+    p.doc.legacy_font_sizing &= p.doc.document_element()
+        .is_some_and(|root| p.doc.is_html_element(root, "html"));
     Ok(p.doc)
 }
 
@@ -226,8 +228,17 @@ impl<'a> Parser<'a> {
             let c = self.peek().unwrap();
             if c == '"' || c == '\'' {
                 let value = self.parse_quoted()?;
-                if public && root_name.as_deref() == Some("html") && value == "-//W3C//DTD XHTML 1.0 Transitional//EN" {
-                    self.doc.set_legacy_xhtml_transitional();
+                if public && root_name.as_deref() == Some("html") {
+                    match value.as_str() {
+                        "-//W3C//DTD XHTML 1.0 Transitional//EN" => {
+                            self.doc.set_legacy_xhtml_transitional();
+                            self.doc.legacy_font_sizing = true;
+                        }
+                        "-//W3C//DTD XHTML 1.0 Frameset//EN" => {
+                            self.doc.legacy_font_sizing = true;
+                        }
+                        _ => {}
+                    }
                 }
                 public = false;
             } else {

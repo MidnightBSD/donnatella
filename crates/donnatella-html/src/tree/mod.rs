@@ -173,6 +173,7 @@ pub fn parse_with_scripting(input: &str, parser_mode: ParserMode, scripting: boo
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut doc = Document::new();
     doc.scripting_enabled = scripting;
+    doc.legacy_font_sizing = parser_mode == ParserMode::Html4;
     let mut b = TreeBuilder {
         doc,
         tok: Tokenizer::new(input),

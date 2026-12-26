@@ -22,6 +22,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComputedStyle {
     pub props: BTreeMap<String, String>,
+    /// A local author declaration supplies the element's font size.
+    pub author_font_size: bool,
 }
 
 impl ComputedStyle {
@@ -273,6 +275,10 @@ impl StyleEngine {
             }
             let mut cs = ComputedStyle {
                 props: resolve_winners(&matched),
+                author_font_size: matched.iter()
+                    .filter(|declaration| declaration.decl.name == "font-size")
+                    .max_by_key(|declaration| declaration.rank())
+                    .is_some_and(|declaration| !declaration.user_agent && !is_revert(declaration)),
             };
             // The HTML UA rule for noscript is namespace-scoped and important.
             if doc.hides_noscript(el) {
@@ -316,6 +322,7 @@ impl StyleEngine {
                 }
                 let mut pcs = ComputedStyle {
                     props: resolve_winners(&ms),
+                    ..Default::default()
                 };
                 // Markers inherit the item's resolved font and color in
                 // box construction, where relative lengths are already known.
@@ -387,7 +394,7 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
 }
 
 fn has_origin_rank(name: &str) -> bool {
-    matches!(name, "color" | "empty-cells" | "visibility" | "min-width")
+    matches!(name, "color" | "font-size" | "empty-cells" | "visibility" | "min-width")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")

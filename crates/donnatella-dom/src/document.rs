@@ -18,6 +18,9 @@ pub struct Document {
     pub(crate) custom_form_errors: std::collections::BTreeSet<NodeId>,
     pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
+    /// Enable deprecated HTML4 `font size` presentation hints.
+    /// HTML5 documents leave these hints inert.
+    pub legacy_font_sizing: bool,
     /// URL the document was loaded from, if any (used for relative links,
     /// CSS `url()` resolution and the JS `document.URL` property).
     pub url: Option<String>,
@@ -53,6 +56,7 @@ impl Document {
             custom_form_errors: std::collections::BTreeSet::new(),
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
+            legacy_font_sizing: false,
             url: None,
             fragment_target: None,
             inherited_base_url: None,

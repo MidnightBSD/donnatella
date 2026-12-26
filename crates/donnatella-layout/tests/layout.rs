@@ -228,6 +228,74 @@ fn headings_use_ua_font_sizes() {
 }
 
 #[test]
+fn html4_basefont_sets_normal_and_relative_font_sizes() {
+    let html = "<html><body><p>early</p><basefont size='5'><p>ordinary</p><font size='+1'>larger</font><font size='-8'>clamped</font><font size='2'>absolute</font><basefont size='3'><h1>heading</h1><h1><font size='+1'>heading-font</font></h1></body></html>";
+    let legacy = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+    let modern = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html5);
+    for (doc, expected) in [
+        (&legacy, [16.0, 24.0, 32.0, 10.0, 13.0, 32.0, 18.0]),
+        (&modern, [16.0, 16.0, 16.0, 16.0, 16.0, 32.0, 32.0]),
+    ] {
+        let tree = build_and_layout(doc, "", 500.0, &MockMetrics);
+        let text = |value: &str| {
+            find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == value).unwrap()
+        };
+        for (value, size) in ["early", "ordinary", "larger", "clamped", "absolute", "heading", "heading-font"].into_iter().zip(expected) {
+            assert_eq!(text(value).props.font.size_px, size, "{value}");
+        }
+    }
+
+    let xhtml = donnatella_xml::parse(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body><basefont size='5'/><font size='+1'>larger</font></body></html>",
+    ).unwrap();
+    let tree = build_and_layout(&xhtml, "", 500.0, &MockMetrics);
+    let larger = find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == "larger").unwrap();
+    assert_eq!(larger.props.font.size_px, 32.0);
+
+    let doc = donnatella_html::parse_with_mode(
+        "<basefont size=5><small>smaller</small><big>bigger</big><font size=+32767>clamped</font>",
+        donnatella_html::ParserMode::Html4,
+    );
+    let tree = build_and_layout(&doc, "", 500.0, &MockMetrics);
+    let size = |label| find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == label)
+        .unwrap().props.font.size_px;
+    assert!(size("smaller") < 24.0);
+    assert!(size("bigger") > 24.0);
+    assert_eq!(size("clamped"), 48.0);
+
+    let strict_xhtml = donnatella_xml::parse(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body><basefont size='5'/><font size='+1'>ordinary</font></body></html>",
+    ).unwrap();
+    let tree = build_and_layout(&strict_xhtml, "", 500.0, &MockMetrics);
+    let ordinary = find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == "ordinary").unwrap();
+    assert_eq!(ordinary.props.font.size_px, 16.0);
+}
+
+#[test]
+fn author_font_size_overrides_html4_font_size_hints() {
+    let html = "<html><body><basefont size='5'><div style='font-size:20px'><font size='+1'>ancestor</font></div><font size='+1' style='font-size:22px'>local</font></body></html>";
+    let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "", 500.0, &MockMetrics);
+    let text = |value: &str| find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == value).unwrap();
+    assert_eq!(text("ancestor").props.font.size_px, 20.0);
+    assert_eq!(text("local").props.font.size_px, 22.0);
+
+    let author_rule = build_and_layout(&doc, "font { font-size: 24px }", 500.0, &MockMetrics);
+    let external = find(&author_rule.root, &|node| node.kind == BoxKind::TextRun && node.text == "ancestor").unwrap();
+    assert_eq!(external.props.font.size_px, 24.0);
+
+    let doc = donnatella_html::parse_with_mode(
+        "<basefont size=5><h1><font size=+1>heading</font></h1><p>paragraph</p>",
+        donnatella_html::ParserMode::Html4,
+    );
+    let tree = build_and_layout(&doc, "h1 { font-size: 32px } p { font-size: 16px }", 500.0, &MockMetrics);
+    for (value, expected) in [("heading", 32.0), ("paragraph", 16.0)] {
+        let text = find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == value).unwrap();
+        assert_eq!(text.props.font.size_px, expected);
+    }
+}
+
+#[test]
 fn html4_inline_text_elements_have_ua_presentation() {
     let html = "<html><body><p><b>bold</b><strong>strong</strong><i>italic</i><em>emphasis</em><cite>cite</cite><dfn>definition</dfn><var>variable</var><code>code</code><kbd>key</kbd><samp>sample</samp><tt>typewriter</tt><small>tiny</small><big>large</big><del>removed</del><s>strike</s><strike>struck</strike><ins>added</ins><u>underlined</u></p></body></html>";
     let docs = [
