@@ -1282,6 +1282,10 @@ Iframe policy attributes reflect their values. Child window and document
 objects, the sandbox token list, and iframe loading policies remain open.
 An isolated GTK test verified that scripted `src` and `srcdoc` assignments
 repainted both child documents. The fetched child received one GET.
+Changing the active source of an iframe or document object supersedes its
+previous child navigation and resets child scroll state. A separate GTK
+test navigated both children by link and then replaced them through
+`iframe.srcdoc` and `object.data`.
 [HTML iframe interfaces](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element).
 
 HTML frameset parsing keeps nested `frameset` and void `frame` siblings in

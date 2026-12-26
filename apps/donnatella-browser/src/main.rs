@@ -1385,6 +1385,7 @@ struct RenderRequest {
     dpr: f64,
     icon_navigation: Option<u64>,
     iframe_urls: HashMap<NodeId, String>,
+    inline_sources: HashMap<NodeId, frames::InlineSource>,
     child_offsets: frame_scroll::Offsets,
     inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
     forms: FormState,
@@ -1408,10 +1409,10 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     let seq = p.render_seq.get() + 1;
     p.render_seq.set(seq);
     p.frames.lock().unwrap().generation = seq;
-    let (iframe_urls, inline_posts, child_offsets) = {
+    let (iframe_urls, inline_sources, inline_posts, child_offsets) = {
         let mut state = p.iframe_frames.lock().unwrap();
         state.generation = seq;
-        (state.urls.clone(), state.inline_posts.snapshot(), state.scroll_offsets())
+        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.scroll_offsets())
     };
     RenderRequest {
         seq,
@@ -1420,6 +1421,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         dpr: p.device_pixel_ratio.get(),
         icon_navigation,
         iframe_urls,
+        inline_sources,
         inline_posts,
         child_offsets,
         forms: p.forms.clone(),
@@ -1670,7 +1672,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         };
         let RenderRequest {
-            seq, width, vh, dpr, icon_navigation, iframe_urls, inline_posts, child_offsets, forms,
+            seq, width, vh, dpr, icon_navigation, mut iframe_urls, inline_sources, inline_posts,
+            mut child_offsets, forms,
         } = request;
         shown = seq;
         repaint = false;
@@ -1694,6 +1697,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let script_values = live.script_values(&engine.host.doc.borrow());
         let mut doc = engine.host.doc.borrow().clone();
         forms.apply_output_resets(&mut doc);
+        let same_inline_source = |node| inline_sources.get(&node).is_some_and(|source| source.matches(&doc, node));
+        iframe_urls.retain(|&node, _| same_inline_source(node));
+        child_offsets.retain(|&node, _| same_inline_source(node));
         // Reapply live form state. Load listeners may have changed the image
         // markup, so use the final selection for layout and paint.
         if let Some(navigation) = icon_navigation {
@@ -1864,6 +1870,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 continue 'page;
             }
             state.inline_posts.update_targets(&doc, &child_slots);
+            state.update_inline_sources(&doc, &child_slots);
             state.slots = child_slots;
             state.reset_on_render.clear();
             state.scene = (!child_content.is_empty()).then_some(scene);

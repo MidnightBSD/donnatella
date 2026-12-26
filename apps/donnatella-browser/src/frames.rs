@@ -302,6 +302,45 @@ struct ChildLinkFocus {
     href: String,
 }
 
+/// Source attributes that identify a child across paints of its parent.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum InlineSource {
+    IframeUrl(Option<String>),
+    IframeSrcdoc(String),
+    Object {
+        data: Option<String>,
+        media_type: Option<String>,
+    },
+}
+
+impl InlineSource {
+    fn read(doc: &Document, node: NodeId) -> Option<Self> {
+        let attr = |name| doc.get_attribute(node, name).map(str::to_owned);
+        if doc.is_html_element(node, "iframe") {
+            Some(attr("srcdoc").map_or_else(|| Self::IframeUrl(attr("src")), Self::IframeSrcdoc))
+        } else if doc.is_html_element(node, "object") {
+            Some(Self::Object { data: attr("data"), media_type: attr("type") })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn matches(&self, doc: &Document, node: NodeId) -> bool {
+        if node as usize >= doc.node_count() || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE) {
+            return false;
+        }
+        let attr = |name| doc.get_attribute(node, name);
+        match self {
+            Self::IframeUrl(src) => doc.is_html_element(node, "iframe")
+                && attr("srcdoc").is_none() && src.as_deref() == attr("src"),
+            Self::IframeSrcdoc(srcdoc) => doc.is_html_element(node, "iframe")
+                && Some(srcdoc.as_str()) == attr("srcdoc"),
+            Self::Object { data, media_type } => doc.is_html_element(node, "object")
+                && data.as_deref() == attr("data") && media_type.as_deref() == attr("type"),
+        }
+    }
+}
+
 /// Identity of a rendered named document across reparses of its parent.
 /// Changes to the target's source, type or sandbox invalidate its responses.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -388,6 +427,7 @@ pub(crate) struct FrameState {
     pub slots: Vec<FrameSlot>,
     pub content: Vec<FrameContent>,
     pub urls: HashMap<NodeId, String>,
+    pub inline_sources: HashMap<NodeId, InlineSource>,
     pub inline_posts: InlinePosts,
     pub scene: Option<crate::frame_scroll::Scene>,
     pub presented: u64,
@@ -427,6 +467,19 @@ pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y:
 }
 
 impl FrameState {
+    pub(crate) fn update_inline_sources(&mut self, doc: &Document, slots: &[FrameSlot]) {
+        let next = slots.iter().filter_map(|slot| {
+            Some((slot.node, InlineSource::read(doc, slot.node)?))
+        }).collect::<HashMap<_, _>>();
+        self.urls.retain(|node, _| next.get(node).is_some_and(|source| self.inline_sources.get(node) == Some(source)));
+        if let Some(focus) = &self.focused_link {
+            if self.inline_sources.get(&focus.frame) != next.get(&focus.frame) {
+                self.clear_link_focus();
+            }
+        }
+        self.inline_sources = next;
+    }
+
     pub(crate) fn navigate_inline_get(&mut self, node: NodeId, url: String) {
         self.inline_posts.clear_frame(node);
         self.navigate_get(node, url);
@@ -602,6 +655,39 @@ mod navigation_tests {
 #[cfg(test)]
 mod inline_post_tests {
     use super::*;
+
+    #[test]
+    fn changing_an_inline_source_expires_saved_navigation() {
+        let mut doc = donnatella_html::parse(
+            "<iframe id=child src=first srcdoc='<p>inline</p>'></iframe>
+             <object id=object data=first type='text/html'></object>",
+        );
+        let iframe = doc.get_element_by_id("child").unwrap();
+        let object = doc.get_element_by_id("object").unwrap();
+        let slots = [iframe, object].map(|node| FrameSlot {
+            node,
+            name: None,
+            src: None,
+            bounds: [0.0, 0.0, 100.0, 100.0],
+        });
+        let mut state = FrameState::default();
+        state.update_inline_sources(&doc, &slots);
+        state.navigate_inline_get(iframe, "https://example.test/child-target".into());
+        state.navigate_inline_get(object, "https://example.test/object-target".into());
+
+        doc.set_attribute(iframe, "src", "second");
+        doc.set_attribute(iframe, "name", "renamed");
+        assert!(state.inline_sources[&iframe].matches(&doc, iframe));
+        state.update_inline_sources(&doc, &slots);
+        assert_eq!(state.urls.len(), 2);
+
+        doc.set_attribute(iframe, "srcdoc", "<p>replacement</p>");
+        doc.set_attribute(object, "data", "second");
+        assert!(!state.inline_sources[&iframe].matches(&doc, iframe));
+        assert!(!state.inline_sources[&object].matches(&doc, object));
+        state.update_inline_sources(&doc, &slots);
+        assert!(state.urls.is_empty());
+    }
 
     #[test]
     fn inline_post_cache_survives_relayout_and_discards_superseded_replies() {
