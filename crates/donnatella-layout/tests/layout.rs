@@ -1553,6 +1553,7 @@ fn html_ordinals_reach_marker_boxes_before_paint_sorting() {
 }
 
 #[test]
+
 fn inline_whitespace_collapses_across_generated_and_dom_runs() {
     let tree = layout(
         "<p> <span>A</span><em> \n </em><span class=count></span> \t <span>B</span> </p>",
@@ -1620,4 +1621,43 @@ fn inline_block_preferred_width_counts_collapsed_spaces_between_runs() {
     assert_eq!(lines.len(), 1);
     let text: String = lines[0].children.iter().map(|child| child.text.as_str()).collect();
     assert_eq!(text, "A B");
+}
+
+#[test]
+fn grid_repeat_template_auto_places_across_columns() {
+    // repeat() must count as N explicit tracks for auto-placement;
+    // otherwise every item wraps to its own row
+    let doc = donnatella_html::parse(
+        "<body><div id=g><div id=a>A</div><div id=b>B</div><div id=c>C</div><div id=d>D</div></div></body>",
+    );
+    let css = "#g { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 400px; } #g > div { height: 50px; }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &donnatella_layout::MockMetrics);
+    let pos = |id: &str| {
+        let el = doc.get_elements_by_tag_name("div").into_iter().find(|&e| doc.get_attribute(e, "id") == Some(id)).unwrap();
+        let b = find(&tree.root, &|b| b.element == Some(el)).unwrap();
+        (b.x, b.y, b.width)
+    };
+    // two 200px columns: a=(8,8) b=(208,8) c=(8,58) d=(208,58)
+    assert_eq!(pos("a"), (8.0, 8.0, 200.0));
+    assert_eq!(pos("b"), (208.0, 8.0, 200.0));
+    assert_eq!(pos("c"), (8.0, 58.0, 200.0));
+    assert_eq!(pos("d"), (208.0, 58.0, 200.0));
+    let g = find(&tree.root, &|b| b.element.is_some() && b.props.display == donnatella_layout::Display::Grid).unwrap();
+    assert_eq!(g.height, 100.0); // 2 rows of 50px, not 4
+}
+
+#[test]
+fn grid_minmax_fr_max_participates_in_leftover() {
+    // minmax(0, 1fr) must receive a share of the leftover space, not 0
+    let doc = donnatella_html::parse(
+        "<body><div id=g><div id=a>A</div><div id=b>B</div></div></body>",
+    );
+    let css = "#g { display: grid; grid-template-columns: 100px minmax(0, 1fr); width: 500px; } #g > div { height: 20px; }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &donnatella_layout::MockMetrics);
+    let w = |id: &str| {
+        let el = doc.get_elements_by_tag_name("div").into_iter().find(|&e| doc.get_attribute(e, "id") == Some(id)).unwrap();
+        find(&tree.root, &|b| b.element == Some(el)).unwrap().width
+    };
+    assert_eq!(w("a"), 100.0);
+    assert_eq!(w("b"), 400.0);
 }
