@@ -501,6 +501,16 @@ DOM and accessibility interfaces.
 [HTML 4.01 tables](https://www.w3.org/TR/html401/struct/tables.html) ·
 [CSS table layout](https://www.w3.org/TR/CSS22/tables.html).
 
+### Table DOM operations
+
+The JavaScript bindings expose live table and section `rows`, table
+`tBodies`, and row `cells`, including indexed and named access. Row and
+cell indices reflect the current tree. Insertion and deletion update these
+collections. The focused Rust tests and the pinned WPT table row-move
+assertions passed. The WPT assertions ran under a minimal assertion shim.
+Native `HTMLCollection` branding and enumeration, complete table
+interfaces, and table accessibility mappings remain open.
+
 ## Basic HTML text elements
 
 Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically

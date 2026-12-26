@@ -307,3 +307,104 @@ fn script_error_does_not_stop_later_scripts() {
     let msgs = e.host.take_console();
     assert!(msgs.iter().any(|(l, m)| l == "error" && m.contains("boom")), "msgs: {:?}", msgs);
 }
+
+#[test]
+fn table_rows_and_cells_are_live_in_table_order() {
+    let mut e = engine_with(
+        "<table id='outer'><tfoot><tr id='foot'><td>footer</td></tr></tfoot>
+         <tbody id='body'><tr id='body-row'><th id='column'>heading</th><td><table><tr><td>nested</td></tr></table></td></tr></tbody>
+         <thead><tr id='head'><th>header</th></tr></thead></table>",
+    );
+    let checks = e
+        .eval(
+            r#"
+            const table = document.getElementById("outer");
+            const group = document.getElementById("body");
+            const bodyRow = document.getElementById("body-row");
+            const cells = bodyRow.cells;
+            const rows = table.rows;
+
+            const initial = Array.from(rows).map(row => row.id).join(",");
+            const same = rows === table.rows && rows.item(1) === bodyRow &&
+                         rows.namedItem("body-row") === bodyRow && rows["body-row"] === bodyRow &&
+                         table.tBodies[0] === group && "body-row" in rows && 1 in rows;
+            const indices = rows[0].rowIndex === 0 && bodyRow.rowIndex === 1 &&
+                            rows[2].rowIndex === 2 && bodyRow.sectionRowIndex === 0 &&
+                            cells[0].cellIndex === 0 && cells[1].cellIndex === 1 &&
+                            cells[0] === document.getElementById("column");
+
+            const direct = table.appendChild(document.createElement("tr"));
+            direct.id = "direct";
+            const newOrder = Array.from(rows).map(row => row.id).join(",");
+            const liveIndices = direct.rowIndex === 2 && direct.sectionRowIndex === 2 &&
+                                rows[3].rowIndex === 3;
+            group.appendChild(direct);
+            const moved = rows[2] === direct && group.rows.item(1) === direct &&
+                          direct.sectionRowIndex === 1;
+            const empty = rows.item(4) === null && rows[4] === undefined &&
+                          rows.namedItem("") === null;
+            initial === "head,body-row,foot" && newOrder === "head,body-row,direct,foot" &&
+              same && indices && liveIndices && moved && empty;
+            "#,
+        )
+        .unwrap();
+    assert_eq!(checks.as_boolean(), Some(true));
+}
+
+#[test]
+fn table_row_and_cell_mutations_follow_index_and_parent_rules() {
+    let mut e = engine_with("<div id='container'></div>");
+    let checks = e
+        .eval(
+            r#"
+            const table = document.createElement("table");
+            const rows = table.rows;
+            const bodies = table.tBodies;
+            document.getElementById("container").appendChild(table);
+            const head = table.appendChild(document.createElement("thead"));
+            const foot = table.appendChild(document.createElement("tfoot"));
+            table.deleteRow(-1);
+
+            const first = table.insertRow();
+            const body = bodies[0];
+            const bodyCreated = table.children.length === 3 && body.tagName === "TBODY" &&
+                                first.parentElement === body && rows.length === 1;
+            const heading = head.insertRow();
+            const footer = foot.insertRow();
+            const last = table.insertRow(-1);
+            const before = table.insertRow(1);
+            const correctParents = last.parentElement === foot && before.parentElement === body &&
+                                   rows[0] === heading && rows[1] === before &&
+                                   rows[2] === first && rows[3] === footer && rows[4] === last;
+
+            const cells = first.cells;
+            first.deleteCell(-1);
+            const cell = first.insertCell();
+            const earlier = first.insertCell(0);
+            const cellOrder = cells.item(0) === earlier && earlier.cellIndex === 0 &&
+                              cell.cellIndex === 1 && cell.tagName === "TD";
+            first.deleteCell(-1);
+            table.deleteRow(1);
+            foot.deleteRow(-1);
+            const removals = cells.length === 1 && cell.cellIndex === -1 &&
+                             rows.length === 3 && before.rowIndex === -1 &&
+                             before.sectionRowIndex === -1 && last.rowIndex === -1;
+
+            let failures = [];
+            for (const f of [() => table.insertRow(-2), () => table.insertRow(4),
+                             () => head.deleteRow(1), () => first.deleteCell(1)]) {
+              try { f(); } catch (error) { failures.push(error.name); }
+            }
+            const errors = failures.length === 4 &&
+                           failures.every(name => name === "IndexSizeError") &&
+                           rows.length === 3;
+            const detached = document.createElement("tbody");
+            const detachedRow = detached.insertRow();
+            bodyCreated && correctParents && cellOrder && removals && errors &&
+              detachedRow.sectionRowIndex === 0 && detachedRow.rowIndex === -1;
+            "#,
+        )
+        .unwrap();
+    assert_eq!(checks.as_boolean(), Some(true));
+    assert!(e.take_dirty());
+}

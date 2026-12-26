@@ -1,6 +1,10 @@
 //! JS bindings: builds the `document`, element, `console`, `location` and
 //! timer objects on top of a [`DomHost`].
 
+mod table;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use boa_engine::gc::{Finalize, Trace};
@@ -59,8 +63,20 @@ fn js_to_node(v: &JsValue) -> Option<NodeId> {
         .and_then(|o| o.downcast_ref::<ElementData>().map(|d| d.node))
 }
 
+// Table methods and collections must return the same objects for identical
+// nodes. Keep the cache in the JS context, whose lifetime bounds the wrappers.
+#[derive(Default)]
+struct TableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
+
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
+    let part = table::part(&host.doc.borrow(), node);
+    let table_key = part.map(|_| (Rc::as_ptr(host) as usize, node));
+    if let Some(key) = table_key {
+        if let Some(cached) = ctx.get_data::<TableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
+            return Ok(cached);
+        }
+    }
     let obj = JsObject::from_proto_and_data(
         None,
         ElementData {
@@ -163,6 +179,14 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("name", el_get_name, Some(el_set_name))?;
         accessor("type", el_get_type, Some(el_set_type))?;
         accessor("title", el_get_title, Some(el_set_title))?;
+    }
+    if let (Some(part), Some(key)) = (part, table_key) {
+        table::install(&obj, &cap, part, ctx)?;
+        if !ctx.has_data::<TableNodes>() {
+            ctx.insert_data(TableNodes::default());
+        }
+        let nodes = ctx.get_data::<TableNodes>().expect("table wrapper cache");
+        nodes.0.borrow_mut().insert(key, obj.clone());
     }
     Ok(obj)
 }
