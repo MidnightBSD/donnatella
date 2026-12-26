@@ -603,3 +603,46 @@ fn unstyled_fieldset_draws_the_default_groove() {
     assert_ne!(above & 0x00ff_ffff, 0x00ff_ffff);
     assert_ne!(below & 0x00ff_ffff, 0x00ff_ffff);
 }
+
+#[test]
+fn bdo_rtl_shapes_words_and_nested_styles_in_visual_order() {
+    fn pixels_doc(doc: donnatella_dom::Document) -> Vec<u8> {
+        let metrics = PangoMetrics::new();
+        let tree = donnatella_layout::build_and_layout(&doc, "body { margin:0; font-family:monospace; font-size:24px }", 500.0, &metrics);
+        let mut surface = donnatella_render::render_to_surface_with_metrics(500, 80, &tree, &std::collections::HashMap::new(), &metrics).unwrap();
+        surface.flush();
+        let pixels = surface.data().unwrap().to_vec();
+        pixels
+    }
+    fn pixels(html: &str) -> Vec<u8> { pixels_doc(donnatella_html::parse(html)) }
+    let actual = pixels("<body>before <bdo dir=rtl>one <b>two</b> three</bdo> after</body>");
+    let expected = pixels("<body>before eerht <b>owt</b> eno after</body>");
+    assert!(actual == expected, "multi-word bidi pixels differ");
+    let xhtml = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><body>before <bdo dir='rtl'>one <b>two</b> three</bdo> after</body></html>").unwrap();
+    assert!(pixels_doc(xhtml) == expected, "XHTML bidi pixels differ");
+    // The accent stays attached to its base under Pango's bidi shaping.
+    assert!(pixels("<body><bdo dir=rtl>a\u{301}b</bdo></body>") == pixels("<body>ba\u{301}</body>"), "combining mark moved");
+    assert!(pixels("<body><bdo dir=ltr>אב</bdo></body>") == pixels("<body>בא</body>"), "LTR override differs");
+    assert!(pixels("<body><bdo dir=rtl>a(b)</bdo></body>") == pixels("<body>(b)a</body>"), "RTL mirrored punctuation differs");
+    assert!(pixels("<body><u><bdo dir=rtl>abc</bdo></u></body>") == pixels("<body><u>cba</u></body>"), "underlined override differs");
+    let metrics = PangoMetrics::new();
+    let font = donnatella_css::FontSpec::default();
+    let rtl = Some(donnatella_layout::box_tree::Direction::Rtl);
+    let base_override = metrics.text_width_override("abc", &font, 0.0, 0.0, rtl);
+    let base_plain = metrics.text_width_spacing("cba", &font, 0.0, 0.0);
+    let spaced_override = metrics.text_width_override("abc", &font, 2.0, 0.0, rtl);
+    let spaced_plain = metrics.text_width_spacing("cba", &font, 2.0, 0.0);
+    assert_eq!((base_override, spaced_override), (base_plain, spaced_plain));
+    assert_eq!(metrics.text_width_override("abc", &font, -2.0, 0.0, rtl), metrics.text_width_spacing("cba", &font, -2.0, 0.0));
+    fn spaced_pixels(html: &str) -> Vec<u8> {
+        let doc = donnatella_html::parse(html);
+        let metrics = PangoMetrics::new();
+        let tree = donnatella_layout::build_and_layout(&doc, "body { margin:0; font-family:monospace; font-size:24px; letter-spacing:2px }", 500.0, &metrics);
+        let mut surface = donnatella_render::render_to_surface_with_metrics(500, 80, &tree, &std::collections::HashMap::new(), &metrics).unwrap();
+        surface.flush();
+        let bytes = surface.data().unwrap().to_vec();
+        bytes
+    }
+    assert!(spaced_pixels("<body><bdo dir=rtl>abc</bdo></body>") == spaced_pixels("<body>cba</body>"), "letter-spaced override pixels differ");
+    assert!(spaced_pixels("<body><bdo dir=ltr>אב</bdo></body>") == spaced_pixels("<body>בא</body>"), "letter-spaced LTR override pixels differ");
+}

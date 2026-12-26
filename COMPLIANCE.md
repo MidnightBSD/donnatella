@@ -1412,3 +1412,25 @@ repainted the matching `:target` styles and scrolled without refetching.
 Hash-change events, arbitrary scroll position restoration, and embedded-
 document fragment scrolling remain open.
 [HTML fragment scrolling](https://html.spec.whatwg.org/multipage/browsing-the-web.html#scrolling-to-a-fragment).
+
+## HTML bidi override
+
+`bdo` with a valid `dir=ltr` or `dir=rtl` now creates a directional override
+in HTML4, HTML5 and XHTML. Inline `unicode-bidi: bidi-override` uses the same
+mechanism; author `unicode-bidi: normal` disables the HTML override. The line
+builder reorders split runs per line and preserves nested override scopes;
+Pango shapes logical text with Unicode override controls rather than reversing
+codepoints. Tests cover surrounding text, multiple words, nested formatting,
+line wraps, combining marks, mirrored punctuation, and LTR Hebrew.
+
+Against WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, the four
+`html/semantics/text-level-semantics/the-bdo-element` reftests produced 3/4
+pixel matches (5% fuzz), versus 1/4 at the baseline. `bdo-override.html` paints
+the expected text but differs from its reference's paragraph/div vertical
+spacing. On the twelve `css/css-writing-modes/bidi-override-001..012` pairs,
+the final build matched 0/12; the baseline's 012 match was false because both
+sides ignored a Unicode LRO spanning split runs. The reference controls and
+remaining mixed-direction cases need broader bidi work. The implementation does
+not yet run the full Unicode bidi algorithm over whole paragraphs, preserve
+all explicit control sequences across styled runs, or implement complete bidi
+isolation and line-breaking behavior.

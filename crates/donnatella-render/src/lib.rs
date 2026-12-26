@@ -135,6 +135,21 @@ impl FontMetrics for PangoMetrics {
         w as f64 + word_spacing * text.matches(' ').count() as f64
     }
 
+    fn text_width_override(&self, text: &str, font: &FontSpec, letter: f64, word: f64, direction: Option<donnatella_layout::box_tree::Direction>) -> f64 {
+        match direction {
+            Some(direction) => {
+                let wrapped = override_text(text, direction);
+                let layout = self.layout_for(&wrapped, font);
+                if letter != 0.0 { set_override_letter_spacing(&layout, &wrapped, letter); }
+                // Pango includes one extra letter-spacing advance at the
+                // boundary between the override controls and the run.
+                (f64::from(layout.pixel_size().0) - if text.is_empty() { 0.0 } else { letter }).max(0.0)
+                    + word * text.matches(' ').count() as f64
+            }
+            None => self.text_width_spacing(text, font, letter, word),
+        }
+    }
+
     fn text_baseline(&self, text: &str, font: &FontSpec) -> f64 {
         self.layout_for(text, font).baseline() as f64 / SCALE as f64
     }
@@ -147,6 +162,27 @@ impl FontMetrics for PangoMetrics {
         }
         font.size_px * 1.2
     }
+}
+
+/// Unicode directional override controls let Pango shape the logical text
+/// without reversing codepoints or breaking combining marks.
+fn override_text(text: &str, direction: donnatella_layout::box_tree::Direction) -> String {
+    let control = match direction {
+        donnatella_layout::box_tree::Direction::Ltr => '\u{202d}',
+        donnatella_layout::box_tree::Direction::Rtl => '\u{202e}',
+    };
+    format!("{control}{text}\u{202c}")
+}
+
+fn set_override_letter_spacing(layout: &pango::Layout, text: &str, letter: f64) {
+    let attrs = pango::AttrList::new();
+    let mut attr = pango::AttrInt::new_letter_spacing((letter * f64::from(SCALE)) as i32);
+    // The directional controls are three UTF-8 bytes each. They are not
+    // characters to which CSS letter-spacing should add advance.
+    attr.set_start_index(3);
+    attr.set_end_index(text.len().saturating_sub(3) as u32);
+    attrs.insert(attr);
+    layout.set_attributes(Some(&attrs));
 }
 
 // ---------------------------------------------------------------- painting
@@ -826,9 +862,18 @@ fn paint_box_inner(
             let em = b.props.font.size_px;
             let ls = b.props.letter_spacing.to_px(em, 16.0, None);
             let ws = b.props.word_spacing.to_px(em, 16.0, None);
-            let layout = make_layout(cr, &b.text, &b.props.font, ls, ws);
+            let directional = b.props.bidi_overrides.last().map(|scope| override_text(&b.text, scope.1));
+            let layout = make_layout(cr, directional.as_deref().unwrap_or(&b.text), &b.props.font, if directional.is_some() { 0.0 } else { ls }, ws);
+            if let Some(text) = directional.as_deref().filter(|_| ls != 0.0) {
+                set_override_letter_spacing(&layout, text, ls);
+            }
             set_color(cr, b.props.color);
-            cr.move_to(b.x, b.y);
+            let baseline_offset = if directional.is_some() {
+                let logical = make_layout(cr, &b.text, &b.props.font, ls, ws);
+                f64::from(logical.baseline() - layout.baseline()) / f64::from(SCALE)
+            } else { 0.0 };
+            let spacing_offset = if directional.is_some() { -ls / 2.0 } else { 0.0 };
+            cr.move_to(b.x + spacing_offset, b.y + baseline_offset);
             pangocairo::functions::show_layout(cr, &layout);
             // text-decoration lines
             let td = b.props.text_decoration;
@@ -842,13 +887,13 @@ fn paint_box_inner(
                     cr.stroke().unwrap();
                 };
                 if td.overline {
-                    line(b.y + 1.0);
+                    line(b.y + baseline_offset + 1.0);
                 }
                 if td.line_through {
-                    line(b.y + h / 2.0);
+                    line(b.y + baseline_offset + h / 2.0);
                 }
                 if td.underline {
-                    line(b.y + h - 2.0);
+                    line(b.y + baseline_offset + h - 2.0);
                 }
             }
             return;

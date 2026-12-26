@@ -672,6 +672,8 @@ pub struct ResolvedProps {
     /// `text-align-last` (None = auto: like start, except justify stays un-justified)
     pub text_align_last: Option<TextAlign>,
     pub direction: Direction,
+    /// Nested bidi-override scopes, from outermost to innermost.
+    pub bidi_overrides: Vec<(NodeId, Direction)>,
     /// Inline direction, used to lay out table columns.
     pub direction_rtl: bool,
     pub white_space_pre: bool,
@@ -789,6 +791,7 @@ impl Default for ResolvedProps {
             text_align: TextAlign::Start,
             text_align_last: None,
             direction: Direction::Ltr,
+            bidi_overrides: Vec::new(),
             direction_rtl: false,
             white_space_pre: false,
             white_space: WhiteSpace::Normal,
@@ -1565,10 +1568,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         })
     }
     p.direction_rtl = get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
-    p.direction = match get("direction").unwrap_or("ltr") {
-        "rtl" => Direction::Rtl,
-        _ => Direction::Ltr,
-    };
+    p.direction = if p.direction_rtl { Direction::Rtl } else { Direction::Ltr };
     p.text_align = parse_align(get("text-align")).unwrap_or(TextAlign::Start);
     p.text_align_last = get("text-align-last").and_then(|v| parse_align(Some(v)));
     p.white_space = match get("white-space").unwrap_or("normal") {
@@ -1920,6 +1920,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
 /// `text-indent`, `text-transform`) fall back to the parent's computed value.
 pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) -> ResolvedProps {
     let mut p = resolve_props(style, &parent.font, parent.color);
+    p.bidi_overrides = parent.bidi_overrides.clone();
     if style.get("direction").is_none() {
         p.direction_rtl = parent.direction_rtl;
     }
@@ -2495,6 +2496,7 @@ fn build_children_with(
                             text_align: align,
                             text_align_last: parent.text_align_last,
                             direction: parent.direction,
+                            bidi_overrides: parent.bidi_overrides.clone(),
                             word_break: parent.word_break,
                             line_break: parent.line_break,
                             text_decoration: parent.text_decoration,
@@ -2518,6 +2520,13 @@ fn build_children_with(
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let mut props = resolve_props_inherited(&style, parent);
+                let css_override = props.display == Display::Inline && style.get("unicode-bidi").is_some_and(|value| value.eq_ignore_ascii_case("bidi-override"));
+                let html_override = doc.is_html_element(child, "bdo")
+                    && doc.get_attribute(child, "dir").is_some_and(|dir| dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl"))
+                    && style.get("unicode-bidi").is_none();
+                if css_override || html_override {
+                    props.bidi_overrides.push((child, props.direction));
+                }
                 let fieldset = doc.is_html_element(child, "fieldset");
                 if fieldset && props.display == Display::Inline {
                     props.display = Display::InlineBlock;

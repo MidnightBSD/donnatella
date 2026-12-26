@@ -77,6 +77,11 @@ pub trait FontMetrics {
         let spaces = text.matches(' ').count() as f64;
         base + letter_spacing * (chars - 1.0).max(0.0) + word_spacing * spaces
     }
+    /// Measure a run under a directional override. Deterministic metrics may
+    /// ignore the override; shaping backends can apply Unicode bidi controls.
+    fn text_width_override(&self, text: &str, font: &FontSpec, letter: f64, word: f64, _direction: Option<crate::box_tree::Direction>) -> f64 {
+        self.text_width_spacing(text, font, letter, word)
+    }
 }
 
 pub struct Layout<'a> {
@@ -1805,7 +1810,7 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
             let longest = b
                 .text
                 .split_whitespace()
-                .map(|w| l.metrics.text_width_spacing(w, &b.props.font, ls, ws))
+                .map(|w| l.metrics.text_width_override(w, &b.props.font, ls, ws, b.props.bidi_overrides.last().map(|scope| scope.1)))
                 .fold(0.0, f64::max);
             longest + pad_border(&b.props)
         }
@@ -3193,7 +3198,7 @@ impl PreferredInlineWidth {
             BoxKind::TextRun => {
                 let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
                 let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
-                let width = |text| l.metrics.text_width_spacing(text, &b.props.font, ls, ws);
+                let width = |text| l.metrics.text_width_override(text, &b.props.font, ls, ws, b.props.bidi_overrides.last().map(|scope| scope.1));
                 if b.props.white_space_pre {
                     for segment in b.text.split_inclusive('\n') {
                         let text = segment.strip_suffix('\n').unwrap_or(segment);
@@ -3558,6 +3563,7 @@ struct InlineItem {
     word_spacing: f64,
     text_decoration: crate::box_tree::TextDecoration,
     visibility: crate::box_tree::Visibility,
+    bidi_overrides: Vec<(NodeId, crate::box_tree::Direction)>,
 }
 
 impl InlineItem {
@@ -3582,12 +3588,13 @@ impl InlineItem {
             word_spacing: self.word_spacing,
             text_decoration: self.text_decoration,
             visibility: self.visibility,
+            bidi_overrides: self.bidi_overrides.clone(),
         }
     }
 
     fn width(&self, l: &Layout) -> f64 {
         match &self.text {
-            Some(t) => l.metrics.text_width_spacing(t, &self.font, self.letter_spacing, self.word_spacing),
+            Some(t) => l.metrics.text_width_override(t, &self.font, self.letter_spacing, self.word_spacing, self.bidi_overrides.last().map(|scope| scope.1)),
             None => self
                 .replaced
                 .map(|(w, _)| w + self.fixed_w)
@@ -3659,6 +3666,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         word_spacing: 0.0,
                         text_decoration: Default::default(),
                         visibility: b.props.visibility,
+                        bidi_overrides: b.props.bidi_overrides.clone(),
                     });
                     continue;
                 }
@@ -3683,6 +3691,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     word_spacing: spacing.1,
                     text_decoration: deco,
                     visibility: b.props.visibility,
+                    bidi_overrides: b.props.bidi_overrides.clone(),
                 };
                 if item.force_break {
                     out.push(item);
@@ -3728,6 +3737,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     word_spacing: 0.0,
                     text_decoration: Default::default(),
                     visibility: b.props.visibility,
+                    bidi_overrides: b.props.bidi_overrides.clone(),
                 });
             }
             BoxKind::InlineBlock => {
@@ -3736,6 +3746,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 let color = b.props.color;
                 let line_height = l.line_height_px(&b.props);
                 let vis = b.props.visibility;
+                let bidi_overrides = b.props.bidi_overrides.clone();
                 let (w, lh) = if b.props.display == Display::InlineTable {
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
@@ -3773,6 +3784,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     word_spacing: 0.0,
                     text_decoration: Default::default(),
                     visibility: vis,
+                    bidi_overrides,
                 });
             }
             BoxKind::Inline | BoxKind::AnonymousBlock => {
@@ -3797,6 +3809,21 @@ fn collapse_ws(text: &str) -> String {
         }
     }
     collapsed
+}
+
+/// Reorder the already line-broken runs inside nested override scopes.
+/// Pango shapes each run with the same override; reversing run order here
+/// keeps styled fragments and spaces in visual order without reversing text.
+fn reorder_overrides(items: &mut [(InlineItem, f64)], depth: usize, parent: crate::box_tree::Direction) {
+    let mut start = 0;
+    while start < items.len() {
+        let Some(scope) = items[start].0.bidi_overrides.get(depth).copied() else { start += 1; continue };
+        let mut end = start + 1;
+        while end < items.len() && items[end].0.bidi_overrides.get(depth) == Some(&scope) { end += 1; }
+        if scope.1 != parent { items[start..end].reverse(); }
+        reorder_overrides(&mut items[start..end], depth + 1, scope.1);
+        start = end;
+    }
 }
 
 struct LineBuilder<'f> {
@@ -3934,8 +3961,8 @@ impl<'f> LineBuilder<'f> {
                 if let Some(t) = item.text.as_mut() {
                     let trimmed = t.trim_matches(|c: char| c.is_whitespace()).to_owned();
                     if trimmed.len() != t.len() {
-                        *iw = l.metrics.text_width_spacing(
-                            &trimmed, &item.font, item.letter_spacing, item.word_spacing,
+                        *iw = l.metrics.text_width_override(
+                            &trimmed, &item.font, item.letter_spacing, item.word_spacing, item.bidi_overrides.last().map(|scope| scope.1),
                         );
                     }
                     if trimmed.is_empty() {
@@ -3979,6 +4006,9 @@ impl<'f> LineBuilder<'f> {
             TextAlign::Right => line_w - self.cur_width,
             _ => 0.0,
         };
+        // The current line builder positions ordinary runs left-to-right;
+        // override scopes are reordered relative to that physical order.
+        reorder_overrides(&mut self.cur, 0, crate::box_tree::Direction::Ltr);
         let mut cx = line_x + offset.max(0.0);
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
@@ -4032,6 +4062,7 @@ impl<'f> LineBuilder<'f> {
                         letter_spacing: Length::Px(item.letter_spacing),
                         word_spacing: Length::Px(item.word_spacing),
                         visibility: item.visibility,
+                        bidi_overrides: item.bidi_overrides,
                         ..Default::default()
                     }),
                 );
@@ -4128,8 +4159,8 @@ impl<'f> LineBuilder<'f> {
         let mut fragment = String::new();
         for character in word.chars() {
             fragment.push(character);
-            let fw = l.metrics.text_width_spacing(
-                &fragment, &item.font, item.letter_spacing, item.word_spacing,
+            let fw = l.metrics.text_width_override(
+                &fragment, &item.font, item.letter_spacing, item.word_spacing, item.bidi_overrides.last().map(|scope| scope.1),
             );
             let avail = if self.cur_width > 0.0 {
                 let first = self.lines.is_empty();

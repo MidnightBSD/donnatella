@@ -2029,3 +2029,58 @@ fn fieldset_author_box_reset_clears_ua_decoration_before_later_properties() {
     let field = find(&tree.root, &|b| b.fieldset.is_some()).unwrap();
     assert_eq!((field.x, field.width, field.height), (8.0, 100.0, 100.0));
 }
+
+#[test]
+fn bdo_override_reorders_words_and_nested_formatting_in_each_parser_mode() {
+    let html = "<p>before <bdo dir='rtl'>one <b>two three</b> four</bdo> after</p>";
+    let docs = [
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_html::parse(html),
+        donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><body><p>before <bdo dir='rtl'>one <b>two three</b> four</bdo> after</p></body></html>").unwrap(),
+    ];
+    for doc in docs {
+        let tree = donnatella_layout::build_and_layout(&doc, "", 1000.0, &MockMetrics);
+        let mut runs = Vec::new();
+        find_all(&tree.root, &|b| b.kind == BoxKind::TextRun && !b.text.trim().is_empty(), &mut runs);
+        runs.sort_by(|a,b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        assert_eq!(runs.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["before", "four", "three", "two", "one", "after"]);
+        assert!(runs[1..5].iter().all(|b| b.props.bidi_overrides.last().is_some_and(|scope| scope.1 == donnatella_layout::box_tree::Direction::Rtl)));
+        assert!(runs[0].props.bidi_overrides.is_empty());
+        assert!(runs[5].props.bidi_overrides.is_empty());
+    }
+}
+
+#[test]
+fn bdo_nested_ltr_override_keeps_its_own_word_order() {
+    let tree = layout("<p><bdo dir=rtl>one <bdo dir=ltr>two three</bdo> four</bdo></p>", "", 600.0);
+    let mut runs = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::TextRun && !b.text.trim().is_empty(), &mut runs);
+    runs.sort_by(|a,b| a.x.total_cmp(&b.x));
+    assert_eq!(runs.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["four", "two", "three", "one"]);
+}
+
+#[test]
+fn bdo_override_wraps_per_line_and_author_normal_can_disable_it() {
+    let tree = layout("<p><bdo dir=rtl>one two three four</bdo></p>", "", 100.0);
+    let mut runs = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::TextRun && !b.text.trim().is_empty(), &mut runs);
+    runs.sort_by(|a,b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    assert_eq!(runs.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["two", "one", "four", "three"]);
+    let tree = layout("<p><bdo dir=rtl>one two</bdo></p>", "bdo { unicode-bidi: normal }", 500.0);
+    let mut runs = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::TextRun && !b.text.trim().is_empty(), &mut runs);
+    runs.sort_by(|a,b| a.x.total_cmp(&b.x));
+    assert_eq!(runs.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+    assert!(runs.iter().all(|b| b.props.bidi_overrides.is_empty()));
+}
+
+#[test]
+fn bdo_direction_follows_author_css_and_css_override_applies_to_inline_spans() {
+    let tree = layout("<p><bdo dir=rtl style='direction: LTR'>one two</bdo> <span>three four</span></p>", "span {direction: RTL; unicode-bidi: bidi-override}", 500.0);
+    let mut runs = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::TextRun && !b.text.trim().is_empty(), &mut runs);
+    runs.sort_by(|a,b| a.x.total_cmp(&b.x));
+    assert_eq!(runs.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["one", "two", "four", "three"]);
+    assert_eq!(runs[0].props.bidi_overrides.last().unwrap().1, donnatella_layout::box_tree::Direction::Ltr);
+    assert_eq!(runs[2].props.bidi_overrides.last().unwrap().1, donnatella_layout::box_tree::Direction::Rtl);
+}
