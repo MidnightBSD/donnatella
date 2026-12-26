@@ -245,10 +245,12 @@ Newly supported in the cascade → box tree → layout → paint pipeline
   box), `opacity` (cairo group + `paint_with_alpha`), `visibility`
   (hidden boxes skipped at paint, children still painted; inherits),
   `z-index` (children painted in stable z order, static = 0).
-- **Lists**: `display: list-item`, `list-style-type`
-  (disc/circle/square/decimal/lower-alpha/upper-roman/... via `marker(n)`),
-  `list-style-position: inside|outside`; markers painted left of the item at
-  the first-line top.
+- **Lists**: `display: list-item` with disc, circle, square, decimal, lower-
+  and upper-alpha (including Latin aliases), and none. The renderer paints
+  outside markers to the left of the item and inside markers at its left edge.
+  Inside markers reserve no inline space. Numeric markers use sibling paint
+  order and ignore HTML `ol[start]`, `ol[reversed]`, and `li[value]`.
+  String and image markers, `::marker` styling, and CSS counters are unsupported.
 - **`@media`**: proper `not`/`only`/`and` prelude logic, media types
   (`all`/`screen` match, others don't), and features `min/max-width`,
   `width`, `min/max-height`, `height` (viewport height threaded through
@@ -310,6 +312,43 @@ Ahem font metrics or absolute `/resources/...` URLs (unreachable under
 reference's expected browser rendering, not structural errors.
 
 Reproduce: `sh tools/wpt/run_reftests.sh /path/to/wpt ./target/debug/donnatella-dump /tmp/wpt-out 800 css/CSS2 ...`
+
+### CSS Lists baseline (2026-12-26)
+
+Donnatella `cb631ce`, WPT `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`.
+
+| Run | Matches / tests |
+|---|---:|
+| Static headless pixel comparison using WPT per-test tolerances | 69 / 160 (43.1%) |
+| Existing repository reftest script using its global tolerance | 101 / 180 (56.1%) |
+
+The static run used a clean dump build, loopback HTTP for WPT resources,
+the WPT Ahem font, and an 800 × 600 comparison area. The dump CLI lays out
+at width 800 without an explicit viewport height. The comparison used each
+test's `rel=match` and `rel=mismatch` references and required exact pixels
+unless the test declared a fuzzy tolerance. All 69 matches were exact, and
+all 160 tests rendered. The static score excludes 45 scripted reftests,
+38 testharness documents, 17 crash tests, and two visual checks without
+references. The existing script skips mismatch tests, leaves scripts off,
+and allows small differences through its global tolerance. For example,
+it accepted `list-type-none-style-image.html` and
+`counter-increment-inside-display-contents.html`, both of which visibly
+differed from their references in the static run.
+
+| Static test family | Pixel matches / tests |
+|---|---:|
+| CSS counter fixtures (`counter*`, `counters*`, `foo-counter*`, and `implicit-and-explicit*`) | 11 / 53 |
+| Marker text compared with generated counter content (`content-property/`) | 0 / 12 |
+| String marker types (`list-style-type-string-*`) | 0 / 8 |
+| Inline and inline-block list fixtures (`inline-list*` and `inline-block-list*`) | 0 / 5 |
+| Outside marker layout (`outside-marker-*`) | 11 / 16 |
+| Reversed HTML numbering (`li-value-reversed-*`) | 28 / 37 |
+
+A pixel match can occur when both sides use an unsupported feature.
+`li-value-reversed-001.html` and its reference both fall back to sequential
+numbering even though the expected sequence is 7, 6, 5.
+`list-style-image-gradients.html` matches its reference while both omit the
+blue image markers. These cases count as pixel matches in the table.
 
 ## Update: phase 8 — CSS flexbox + google.com rendering fixes
 
