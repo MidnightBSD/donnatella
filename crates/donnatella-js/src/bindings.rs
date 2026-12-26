@@ -222,6 +222,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("nodeType", el_get_node_type, None)?;
         accessor("nodeName", el_get_node_name, None)?;
         accessor("ownerDocument", el_get_owner_document, None)?;
+        accessor("baseURI", el_get_base_uri, None)?;
         accessor("classList", el_get_class_list, None)?;
         accessor("style", el_get_style, None)?;
         if metadata != Some(metadata::Interface::Data) {
@@ -256,7 +257,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("ontoggle", el_get_toggle, Some(el_set_toggle))?;
         }
         accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
-        accessor("href", el_get_href, Some(el_set_href))?;
+        if metadata != Some(metadata::Interface::Base) {
+            accessor("href", el_get_href, Some(el_set_href))?;
+        }
         accessor("src", el_get_src, Some(el_set_src))?;
         if is_video {
             accessor("poster", el_get_poster, Some(el_set_poster))?;
@@ -1046,6 +1049,9 @@ fn el_set_disabled(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 
 fn el_get_href(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
+    if doc.is_html_element(cap.node, "a") || doc.is_html_element(cap.node, "area") {
+        return reflect_url(&doc, cap.node, "href");
+    }
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, "href").unwrap_or(""),
     )))
@@ -1053,6 +1059,9 @@ fn el_get_href(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) ->
 
 fn el_get_src(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
+    if doc.is_html_element(cap.node, "img") {
+        return reflect_url(&doc, cap.node, "src");
+    }
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, "src").unwrap_or(""),
     )))
@@ -1062,19 +1071,45 @@ fn el_get_poster(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> Js
     reflect_url(&cap.host.doc.borrow(), cap.node, "poster")
 }
 
+fn base_uri(doc: &Document) -> JsValue {
+    let fallback = doc.inherited_base_url.as_deref().or(doc.url.as_deref()).unwrap_or("about:blank");
+    let parsed = donnatella_net::Url::parse(fallback).ok();
+    let uri = donnatella_render::resolve_document_base(doc, parsed.as_ref())
+        .map_or_else(|| fallback.to_owned(), |url| url.to_string());
+    JsString::from(uri).into()
+}
+
+fn el_get_base_uri(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(base_uri(&cap.host.doc.borrow()))
+}
+
+fn doc_get_base_uri(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(base_uri(&cap.host.doc.borrow()))
+}
+
 fn reflect_url(doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsValue> {
-    let Some(value) = doc.get_attribute(node, attribute) else {
-        return Ok(js_string!("").into());
+    let is_base = attribute == "href" && doc.is_html_element(node, "base");
+    let value = match doc.get_attribute(node, attribute) {
+        Some(value) => value,
+        None if is_base => "",
+        None => return Ok(js_string!("").into()),
     };
-    let document_url = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
-    let base = doc.get_elements_by_tag_name("base").into_iter()
-        .filter(|&node| doc.is_html_element(node, "base"))
-        .find_map(|node| doc.get_attribute(node, "href"))
-        .and_then(|url| donnatella_net::Url::parse_with_base(url, document_url.as_ref()).ok())
-        .or(document_url);
+    let fallback = doc.inherited_base_url.as_deref().or(doc.url.as_deref()).unwrap_or("about:blank");
+    let fallback_url = donnatella_net::Url::parse(fallback).ok();
+    let base = if is_base {
+        fallback_url
+    } else {
+        donnatella_render::resolve_document_base(doc, fallback_url.as_ref())
+    };
     let url = donnatella_net::Url::parse_with_base(value, base.as_ref())
         .map(|url| url.to_string())
-        .unwrap_or_else(|_| value.to_owned());
+        .unwrap_or_else(|_| {
+            if is_base && value.is_empty() && fallback == "about:blank" {
+                fallback.to_owned()
+            } else {
+                value.to_owned()
+            }
+        });
     Ok(JsString::from(url).into())
 }
 
@@ -1440,6 +1475,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("title", doc_get_title, Some(doc_set_title))?;
         accessor("URL", doc_get_url, None)?;
         accessor("documentURI", doc_get_url, None)?;
+        accessor("baseURI", doc_get_base_uri, None)?;
         accessor("nodeType", doc_get_node_type, None)?;
         accessor("nodeName", doc_get_node_name, None)?;
         accessor("readyState", doc_get_ready_state, None)?;

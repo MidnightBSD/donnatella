@@ -1274,3 +1274,20 @@ disabled, and JavaScript opener relationships and form targets remain open.
 The isolated GTK test followed a default `_blank` link, opened and reused a
 named tab, and navigated a named iframe from its parent page.
 [HTML base target rules](https://html.spec.whatwg.org/multipage/semantics.html#the-base-element).
+
+### Document base URLs
+
+HTML and XHTML `base` elements expose `HTMLBaseElement.href` and `target`.
+The first base href supplies the live `baseURI` for the document and nodes,
+including detached nodes. If that href is invalid, `data:`, or `javascript:`,
+resolution falls back to the document URL. The base element's own href
+getter resolves against the fallback URL. Hyperlinks and image URL getters,
+browser navigation, and image selection use the same base rules. An iframe
+`srcdoc` keeps its inherited base separate from the document URL, so a
+relative child base is applied once.
+
+Thirteen assertions from six pinned WPT base fixtures at `078ddfbdf5`
+pass with a local assertion shim, loopback URLs, and substitutions for
+`URL()` and `prepend()` in the test harness. The generic URL constructor,
+cross-frame script access, and the full DOM attribute-node API remain open.
+[HTML base URL rules](https://html.spec.whatwg.org/multipage/semantics.html#the-base-element).

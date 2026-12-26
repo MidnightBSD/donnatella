@@ -13,13 +13,7 @@ pub(super) struct Cue {
 }
 
 pub(super) fn default_track(doc: &Document, video: NodeId, origin: &Url) -> Option<Url> {
-    let base = doc
-        .get_elements_by_tag_name("base")
-        .into_iter()
-        .filter(|&node| doc.is_html_element(node, "base"))
-        .find_map(|node| doc.get_attribute(node, "href"))
-        .and_then(|href| origin.join(href).ok())
-        .unwrap_or_else(|| origin.clone());
+    let base = donnatella_render::resolve_document_base(doc, Some(origin)).unwrap_or_else(|| origin.clone());
     let track = doc.children(video).iter().copied().find(|&node| {
         doc.is_html_element(node, "track")
             && doc.has_attribute(node, "default")

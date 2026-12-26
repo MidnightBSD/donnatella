@@ -18,6 +18,8 @@ pub struct Document {
     /// URL the document was loaded from, if any (used for relative links,
     /// CSS `url()` resolution and the JS `document.URL` property).
     pub url: Option<String>,
+    /// Inherited fallback base for an inline child document such as iframe srcdoc.
+    pub inherited_base_url: Option<String>,
     /// Whether scripting is enabled (affects `<noscript>` parsing and the
     /// `document` object exposed to ECMAScript).
     pub scripting_enabled: bool,
@@ -45,6 +47,7 @@ impl Document {
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
             url: None,
+            inherited_base_url: None,
             scripting_enabled: true,
         }
     }

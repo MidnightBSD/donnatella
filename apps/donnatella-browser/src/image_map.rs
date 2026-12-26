@@ -109,13 +109,8 @@ pub(crate) fn image_box(root: &BoxNode, image: NodeId) -> Option<&BoxNode> {
 
 pub(crate) fn link_url(doc: &Document, href: &str) -> String {
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-    let base = doc
-        .get_elements_by_tag_name("base")
-        .into_iter()
-        .filter(|&node| doc.is_html_element(node, "base"))
-        .find_map(|node| doc.get_attribute(node, "href"))
-        .and_then(|href| Url::parse_with_base(href, document_url.as_ref()).ok());
-    Url::parse_with_base(href, base.as_ref().or(document_url.as_ref()))
+    let base = donnatella_render::resolve_document_base(doc, document_url.as_ref());
+    Url::parse_with_base(href, base.as_ref())
         .map_or_else(|_| href.to_owned(), |url| url.to_string())
 }
 

@@ -613,13 +613,8 @@ fn action_url(doc: &Document, action: &str) -> Option<Url> {
     if action.is_empty() {
         return document_url;
     }
-    let base = doc
-        .get_elements_by_tag_name("base")
-        .into_iter()
-        .filter(|&base| html_name(doc, base) == Some("base"))
-        .find_map(|base| doc.get_attribute(base, "href"))
-        .and_then(|href| Url::parse_with_base(href, document_url.as_ref()).ok());
-    Url::parse_with_base(action, base.as_ref().or(document_url.as_ref())).ok()
+    let base = donnatella_render::resolve_document_base(doc, document_url.as_ref());
+    Url::parse_with_base(action, base.as_ref()).ok()
 }
 
 pub(crate) fn dialog_submission(

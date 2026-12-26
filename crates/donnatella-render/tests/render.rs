@@ -4,6 +4,29 @@
 use donnatella_layout::FontMetrics;
 use donnatella_render::{render_to_png, PangoMetrics};
 
+#[test]
+fn css_images_use_the_document_base_without_adopting_a_remote_file_base() {
+    let mut doc = donnatella_html::parse("<base id='base' href='assets/'><div id='img'></div>");
+    doc.url = Some("https://example.test/docs/page.html".into());
+    let requested = std::cell::RefCell::new(Vec::new());
+    let loader = |url: &str| {
+        requested.borrow_mut().push(url.to_owned());
+        None
+    };
+    let css = "#img { background-image: url(relative.svg) }";
+    donnatella_render::collect_background_images(&doc, css, 800.0, &loader);
+    let base = doc.get_element_by_id("base").unwrap();
+    doc.set_attribute(base, "href", "file:///unused/");
+    donnatella_render::collect_background_images(&doc, css, 800.0, &loader);
+    assert_eq!(
+        *requested.borrow(),
+        [
+            "https://example.test/docs/assets/relative.svg",
+            "https://example.test/docs/relative.svg",
+        ]
+    );
+}
+
 fn render(name: &str, html: &str, css: &str, width: f64) -> (donnatella_layout::BoxTree, String) {
     let doc = donnatella_html::parse(html);
     let metrics = PangoMetrics::new();

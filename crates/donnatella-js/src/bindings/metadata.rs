@@ -8,6 +8,7 @@ use super::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Interface {
+    Base,
     Time,
     Data,
     Mod,
@@ -20,6 +21,7 @@ impl Interface {
             return None;
         }
         match doc.element_name(node)? {
+            "base" => Some(Self::Base),
             "time" => Some(Self::Time),
             "data" => Some(Self::Data),
             "ins" | "del" => Some(Self::Mod),
@@ -35,13 +37,18 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 4]);
+struct Prototypes([JsObject; 5]);
 
 pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     let prototypes = std::array::from_fn(|_| JsObject::with_object_proto(ctx.intrinsics()));
     let date_time = ("dateTime", "datetime", false);
     let cite = ("cite", "cite", true);
     for (interface, name, attributes) in [
+        (
+            Interface::Base,
+            "HTMLBaseElement",
+            &[("href", "href", true), ("target", "target", false)][..],
+        ),
         (Interface::Time, "HTMLTimeElement", &[date_time][..]),
         (
             Interface::Data,

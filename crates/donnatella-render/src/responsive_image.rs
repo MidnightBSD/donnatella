@@ -358,7 +358,7 @@ pub fn select_image_requests(
     script_images: &[NodeId],
 ) -> HashMap<NodeId, SelectedImage> {
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-    let base = document_base(doc, document_url.as_ref());
+    let base = resolve_document_base(doc, document_url.as_ref());
     let mut sources = HashMap::new();
     for node in doc.get_elements_by_tag_name("img").into_iter().chain(script_images.iter().copied()) {
         if !is_html(doc, node, "img") {
@@ -386,19 +386,24 @@ pub fn select_image_requests(
     sources
 }
 
-fn document_base(doc: &Document, document_url: Option<&Url>) -> Option<Url> {
+/// Resolve the first HTML base href, or keep the caller's fallback URL.
+/// A rejected href does not allow a later base element to take its place.
+pub fn resolve_document_base(doc: &Document, fallback: Option<&Url>) -> Option<Url> {
+    let inherited = doc.inherited_base_url.as_deref().and_then(|url| Url::parse(url).ok());
+    let fallback = inherited.as_ref().or(fallback);
     doc.get_elements_by_tag_name("base")
         .into_iter()
         .filter(|&node| is_html(doc, node, "base"))
         .find_map(|node| doc.get_attribute(node, "href"))
-        .and_then(|href| Url::parse_with_base(href, document_url).ok())
-        .or_else(|| document_url.cloned())
+        .and_then(|href| Url::parse_with_base(href, fallback).ok())
+        .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
+        .or_else(|| fallback.cloned())
 }
 
 /// Resolve video posters separately from image-element requests and events.
 pub fn select_video_posters(doc: &Document) -> HashMap<NodeId, SelectedImage> {
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-    let base = document_base(doc, document_url.as_ref());
+    let base = resolve_document_base(doc, document_url.as_ref());
     doc.get_elements_by_tag_name("video")
         .into_iter()
         .filter(|&node| is_html(doc, node, "video"))

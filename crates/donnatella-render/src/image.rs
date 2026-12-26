@@ -389,6 +389,15 @@ fn paint_background_pattern(
     cr.restore().unwrap();
 }
 
+fn css_document_base(doc: &Document) -> Option<donnatella_net::Url> {
+    let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+    let can_use_file_base = doc.url.is_none()
+        || fallback.as_ref().is_some_and(|url| url.scheme() == "file");
+    crate::resolve_document_base(doc, fallback.as_ref())
+        .filter(|url| url.scheme() != "file" || can_use_file_base)
+        .or(fallback)
+}
+
 /// Collect CSS `background-image: url(...)` images for every element:
 /// returns element `NodeId` -> decoded image (painted by `paint_box`).
 pub fn collect_background_images(
@@ -399,7 +408,7 @@ pub fn collect_background_images(
 ) -> HashMap<NodeId, Image> {
     let mut out = HashMap::new();
     let styles = donnatella_layout::style_document_with_viewport(doc, author_css, viewport_width);
-    let base = doc.url.as_deref();
+    let base = css_document_base(doc);
     for el in doc.get_elements_by_tag_name("*") {
         let Some(cs) = styles.get(&el) else { continue };
         let src = ["background-image", "background"].iter().find_map(|p| {
@@ -411,9 +420,8 @@ pub fn collect_background_images(
             })
         });
         let Some(src) = src else { continue };
-        let abs = match base {
-            Some(b) => donnatella_net::Url::parse(b)
-                .and_then(|u| u.join(&src))
+        let abs = match base.as_ref() {
+            Some(base) => base.join(&src)
                 .map(|u| u.to_string())
                 .unwrap_or(src.clone()),
             None => src.clone(),
@@ -478,7 +486,7 @@ pub(crate) fn collect_marker_images(
     styles: &std::collections::BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> MarkerImages {
-    let base = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+    let base = css_document_base(doc);
     let mut images = HashMap::new();
     let mut urls = HashMap::new();
     let mut gradients = HashMap::new();

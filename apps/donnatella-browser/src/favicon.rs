@@ -64,13 +64,7 @@ pub(crate) fn candidates(doc: &Document, width: f64, height: Option<f64>, scale:
     let Some(page) = doc.url.as_deref().and_then(|url| Url::parse(url).ok()) else {
         return Vec::new();
     };
-    let base = doc
-        .get_elements_by_tag_name("base")
-        .into_iter()
-        .filter(|&node| doc.is_html_element(node, "base"))
-        .find_map(|node| doc.get_attribute(node, "href"))
-        .and_then(|href| page.join(href).ok())
-        .unwrap_or_else(|| page.clone());
+    let base = donnatella_render::resolve_document_base(doc, Some(&page)).unwrap_or_else(|| page.clone());
     let desired = (f64::from(TAB_ICON_SIZE) * scale).round().max(1.0) as u32;
     let mut ranked = Vec::new();
     for (index, link) in doc.get_elements_by_tag_name("link").into_iter().enumerate() {
