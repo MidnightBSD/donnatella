@@ -848,3 +848,21 @@ fn elements_keep_identity_and_list_their_attributes() {
         .unwrap();
     assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "kept true id=p,data-a=1 bc");
 }
+
+#[test]
+fn scripts_measure_the_laid_out_page() {
+    let mut e = engine_with(
+        "<html><head><style>body { margin: 0 } #a { width: 100px; height: 50px; padding: 10px; border: 5px solid; margin: 7px }</style></head><body><div id='a'></div><div id='b'></div></body></html>",
+    );
+    e.set_viewport(600.0, Some(400.0));
+    let mut read = |script: &str| {
+        let v = e.eval(script).unwrap();
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped()
+    };
+    read("var a = document.getElementById('a'), b = document.getElementById('b')");
+    assert_eq!(read("[a.offsetWidth, a.offsetHeight, a.clientWidth, a.offsetLeft, b.offsetWidth]"), "130,80,120,7,600");
+    assert_eq!(read("var s = getComputedStyle(a); [s.width, s.getPropertyValue('padding-left'), s.display]"), "100px,10px,block");
+    assert_eq!(read("[window.innerWidth, innerHeight, document.documentElement.clientWidth]"), "600,400,600");
+    assert_eq!(read("a.style.width = '200px'; a.getBoundingClientRect().width"), "230");
+    assert_eq!(read("a.style.display = 'none'; [a.offsetWidth, a.getClientRects().length]"), "0,0");
+}

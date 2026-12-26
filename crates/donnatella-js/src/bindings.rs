@@ -4,6 +4,9 @@
 mod metadata;
 mod output;
 mod table;
+mod geometry;
+
+type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -151,7 +154,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("compareDocumentPosition", el_compare_document_position)?;
         add("contains", el_contains)?;
         add("remove", el_remove)?;
-        add("getBoundingClientRect", el_get_bounding_client_rect)?;
+        add("getBoundingClientRect", geometry::bounding_client_rect)?;
+        add("getClientRects", geometry::client_rects)?;
         add("focus", el_noop)?;
         add("blur", el_noop)?;
         add("click", el_click)?;
@@ -285,6 +289,19 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         accessor("title", el_get_title, Some(el_set_title))?;
         accessor("attributes", el_get_attributes, None)?;
+        for (name, get) in [
+            ("offsetWidth", geometry::offset_width as ElementGetter),
+            ("offsetHeight", geometry::offset_height),
+            ("offsetLeft", geometry::offset_left),
+            ("offsetTop", geometry::offset_top),
+            ("offsetParent", geometry::offset_parent),
+            ("clientWidth", geometry::client_width),
+            ("clientHeight", geometry::client_height),
+            ("scrollWidth", geometry::client_width),
+            ("scrollHeight", geometry::client_height),
+        ] {
+            accessor(name, get, None)?;
+        }
     }
     if is_output {
         output::install(&obj, &cap, ctx)?;
@@ -900,23 +917,6 @@ fn el_closest(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) ->
     Ok(JsValue::null())
 }
 
-fn el_get_bounding_client_rect(_t: &JsValue, _a: &[JsValue], _cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    // Layout metrics are not exposed to JS yet; return a zero rect.
-    let rect = JsObject::with_null_proto();
-    for (k, v) in [
-        ("x", 0.0),
-        ("y", 0.0),
-        ("top", 0.0),
-        ("left", 0.0),
-        ("right", 0.0),
-        ("bottom", 0.0),
-        ("width", 0.0),
-        ("height", 0.0),
-    ] {
-        rect.create_data_property_or_throw(js_string!(k), JsValue::from(v), ctx)?;
-    }
-    Ok(JsValue::from(rect))
-}
 
 fn el_noop(_t: &JsValue, _a: &[JsValue], _cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     Ok(JsValue::undefined())
@@ -1583,6 +1583,18 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
 
     let global = ctx.global_object();
     ctx.register_global_property(js_string!("window"), JsValue::from(global.clone()), Attribute::all())?;
+    for (name, getter) in [
+        ("innerWidth", inner_width as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>),
+        ("innerHeight", inner_height),
+    ] {
+        let getter = NativeFunction::from_copy_closure_with_captures(getter, cap.clone());
+        global.define_property_or_throw(
+            js_string!(name),
+            PropertyDescriptor::builder().get(nf(getter, ctx)).enumerable(true).configurable(true).build(),
+            ctx,
+        )?;
+    }
+
     for name in ["self", "top", "parent", "frames"] {
         ctx.register_global_property(js_string!(name), JsValue::from(global.clone()), Attribute::all())?;
     }
@@ -1651,7 +1663,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
         NativeFunction::from_copy_closure_with_captures(doc_dispatch_event, cap.clone()),
     )?;
 
-    // getComputedStyle: returns the element's inline style object
+    // getComputedStyle: measured box values, else the inline style
     ctx.register_global_callable(
         js_string!("getComputedStyle"),
         1,
@@ -1795,12 +1807,18 @@ fn cancel_raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 }
 
 fn get_computed_style(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    // Computed values are not available to scripts yet: the element's inline
-    // style stands in for them.
     match args.first().and_then(js_to_node) {
-        Some(node) => crate::style::object(ElCap { host: cap.host.clone(), node }, ctx),
+        Some(node) => crate::style::computed(ElCap { host: cap.host.clone(), node }, ctx),
         None => Ok(JsValue::from(JsObject::with_null_proto())),
     }
+}
+
+fn inner_width(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsValue::from(cap.host.viewport().0.round()))
+}
+
+fn inner_height(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsValue::from(cap.host.viewport().1.round()))
 }
 
 fn console_with_level(

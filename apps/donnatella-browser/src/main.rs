@@ -1201,6 +1201,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         };
         eprintln!("[donnatella] render tab={} phase=js css_bytes={}", tab_id, css.len());
+        engine.set_viewport(width, (vh > 0.0).then_some(vh));
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[donnatella] script error: {}", e);
         }

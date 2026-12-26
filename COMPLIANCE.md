@@ -171,11 +171,18 @@ wrapper object, `element.attributes` returns a snapshot, assigning
 `element.style` properties updates the `style` attribute, and
 `navigator.plugins`/`mimeTypes` are empty lists.
 
-Not covered: scripts cannot read layout sizes (`offsetWidth`,
-`getBoundingClientRect` returns zeros), `getComputedStyle` returns only the
-inline style, and the browser does not keep a page's scripts running after
-the first render. The HTML5 Gallery on midnightbsd.org/screenshots now
-starts but sizes itself to nothing.
+Scripts can measure the page: `offsetWidth`/`Height`/`Left`/`Top`/`Parent`,
+`clientWidth`/`Height`, `getBoundingClientRect`, `getClientRects`,
+`window.innerWidth`/`Height`, and box dimensions from `getComputedStyle`. The
+page is laid out on demand and reused until the DOM changes; after two
+seconds of layout on one page, scripts see the last result.
+
+Not covered: other `getComputedStyle` properties (only the inline style),
+scrolling offsets (`scrollWidth` equals `clientWidth`), static images that
+have not loaded yet and webfonts not yet installed (measured without them),
+and the browser does not keep a page's scripts running after the first
+render, so the HTML5 Gallery on midnightbsd.org/screenshots draws but does
+not respond to clicks.
 
 ## Known deviations (phase 3 scope)
 

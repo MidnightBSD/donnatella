@@ -12,6 +12,7 @@ pangocairo = "0.22"
 donnatella-css = { path = "../donnatella-css" }
 donnatella-dom = { path = "../donnatella-dom" }
 donnatella-html = { path = "../donnatella-html" }
+donnatella-layout = { path = "../donnatella-layout" }
 donnatella-net = { path = "../donnatella-net" }
 donnatella-render = { path = "../donnatella-render" }
 donnatella-storage = { path = "../donnatella-storage" }

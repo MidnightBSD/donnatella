@@ -21,6 +21,7 @@ mod gauge;
 pub use canvas::CanvasBitmap;
 pub mod host;
 mod style;
+mod geometry;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -58,6 +59,12 @@ impl JsEngine {
         let mut ctx = Context::default();
         bindings::install(&host, &mut ctx)?;
         Ok(JsEngine { ctx, host })
+    }
+
+    /// Set the viewport that scripts measure the page against (800x600 by
+    /// default).
+    pub fn set_viewport(&self, width: f64, height: Option<f64>) {
+        self.host.set_viewport(width, height);
     }
 
     /// Evaluate ECMAScript source in the global scope. Uncaught exceptions

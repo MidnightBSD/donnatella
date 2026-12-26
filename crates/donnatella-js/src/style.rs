@@ -4,10 +4,22 @@
 use crate::bindings::{ElCap, ElementData};
 use boa_engine::object::builtins::JsProxyBuilder;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
+use boa_engine::native_function::NativeFunctionPointer;
 use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue, NativeFunction};
+use donnatella_layout::box_tree::Display;
 
 /// Build the style object for one element.
 pub fn object(cap: ElCap, ctx: &mut Context) -> JsResult<JsValue> {
+    proxy(cap, get_trap, ctx)
+}
+
+/// The `getComputedStyle` view. Box dimensions come from layout; properties
+/// it does not measure fall back to the inline style.
+pub fn computed(cap: ElCap, ctx: &mut Context) -> JsResult<JsValue> {
+    proxy(cap, computed_trap, ctx)
+}
+
+fn proxy(cap: ElCap, get: NativeFunctionPointer, ctx: &mut Context) -> JsResult<JsValue> {
     let target = JsObject::from_proto_and_data(
         None,
         ElementData {
@@ -17,14 +29,14 @@ pub fn object(cap: ElCap, ctx: &mut Context) -> JsResult<JsValue> {
     );
     for (name, method) in [
         ("setProperty", set_property as Method),
-        ("getPropertyValue", get_property),
+        ("getPropertyValue", if get == get_trap as NativeFunctionPointer { get_property } else { get_computed_property }),
         ("removeProperty", remove_property),
     ] {
         let function = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
         let function = FunctionObjectBuilder::new(ctx.realm(), function).build();
         target.create_data_property_or_throw(JsString::from(name), function, ctx)?;
     }
-    let proxy = JsProxyBuilder::new(target).get(get_trap).set(set_trap).build(ctx)?;
+    let proxy = JsProxyBuilder::new(target).get(get).set(set_trap).build(ctx)?;
     Ok(JsValue::from(JsObject::from(proxy)))
 }
 
@@ -171,6 +183,66 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         value_of(&cap, &css_name(&key))
     };
     Ok(JsValue::from(JsString::from(value)))
+}
+
+fn computed_value(cap: &ElCap, name: &str) -> String {
+    let Some(rect) = cap.host.element_boxes().get(&cap.node).copied() else {
+        return value_of(cap, name);
+    };
+    let px = |value: f64| format!("{}px", (value * 100.0).round() / 100.0);
+    let edge = |name: &str| ["top", "right", "bottom", "left"].iter().position(|&side| side == name);
+    let inline = rect.display.is_none();
+    match name {
+        "width" | "height" if inline => "auto".to_string(),
+        "width" => px(rect.content_width()),
+        "height" => px(rect.content_height()),
+        "box-sizing" => "content-box".to_string(),
+        "position" if !rect.positioned => "static".to_string(),
+        "display" => match rect.display {
+            None | Some(Display::Inline) => "inline",
+            Some(Display::InlineBlock) => "inline-block",
+            Some(Display::ListItem) => "list-item",
+            Some(Display::Flex) => "flex",
+            Some(Display::InlineFlex) => "inline-flex",
+            Some(Display::Table) => "table",
+            Some(Display::TableRow) => "table-row",
+            Some(Display::TableCell) => "table-cell",
+            Some(_) => "block",
+        }
+        .to_string(),
+        _ => {
+            if let Some(i) = name.strip_prefix("padding-").and_then(edge) {
+                px(rect.padding[i])
+            } else if let Some(i) = name.strip_prefix("margin-").and_then(edge) {
+                px(rect.margin[i])
+            } else if let Some(i) = name
+                .strip_prefix("border-")
+                .and_then(|rest| rest.strip_suffix("-width"))
+                .and_then(edge)
+            {
+                px(rect.border[i])
+            } else {
+                value_of(cap, name)
+            }
+        }
+    }
+}
+
+fn get_computed_property(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
+    let name = text(args.get_or_undefined(0), ctx)?.to_ascii_lowercase();
+    Ok(JsValue::from(JsString::from(computed_value(cap, &name))))
+}
+
+fn computed_trap(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some((target, cap)) = target_cap(args.get_or_undefined(0)) else {
+        return Ok(JsValue::undefined());
+    };
+    let key = args.get_or_undefined(1);
+    if key.is_symbol() || target.has_own_property(key.to_property_key(ctx)?, ctx)? {
+        return get_trap(this, args, ctx);
+    }
+    let name = css_name(&text(key, ctx)?);
+    Ok(JsValue::from(JsString::from(computed_value(&cap, &name))))
 }
 
 fn set_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {

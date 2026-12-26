@@ -43,6 +43,11 @@ pub struct DomHost {
     /// Set by any DOM-mutating binding; the front end clears it after
     /// re-style/re-layout/re-paint.
     pub dirty: Cell<bool>,
+    /// Set with `dirty`, but cleared only when scripts' measurements are redone.
+    #[unsafe_ignore_trace]
+    pub(crate) layout_stale: Cell<bool>,
+    #[unsafe_ignore_trace]
+    pub(crate) geometry: RefCell<crate::geometry::Geometry>,
     #[unsafe_ignore_trace]
     pub loader: Option<Loader>,
     #[unsafe_ignore_trace]
@@ -92,6 +97,8 @@ impl DomHost {
             animation_frames: GcRefCell::new(Vec::new()),
             time_origin: Instant::now(),
             dirty: Cell::new(false),
+            layout_stale: Cell::new(false),
+            geometry: RefCell::default(),
             loader,
             image_requests: RefCell::new(HashMap::new()),
             script_images: RefCell::new(BTreeSet::new()),
@@ -120,6 +127,7 @@ impl DomHost {
 
     pub fn mark_dirty(&self) {
         self.dirty.set(true);
+        self.layout_stale.set(true);
     }
 
     pub fn add_listener(&self, node: NodeId, ty: &str, f: JsValue) {

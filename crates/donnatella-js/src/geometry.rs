@@ -1,0 +1,250 @@
+//! Layout measurements for scripts: `offsetWidth`, `getBoundingClientRect`
+//! and friends. The page is laid out when a script asks, and the result is
+//! reused until the DOM changes.
+
+use crate::host::DomHost;
+use donnatella_dom::{Document, NodeId};
+use donnatella_layout::box_tree::{BoxKind, BoxNode, BoxTree, Display, Position};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// Once a page has spent this long on script-driven layouts, scripts keep
+/// seeing the last result, so a read/write loop cannot stall the page.
+const LAYOUT_BUDGET: Duration = Duration::from_secs(2);
+
+/// One element's border box in document coordinates. Edges are ordered top,
+/// right, bottom, left.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ElementBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub margin: [f64; 4],
+    pub padding: [f64; 4],
+    pub border: [f64; 4],
+    /// `None` for inline elements, which have no box of their own.
+    pub display: Option<Display>,
+    pub positioned: bool,
+}
+
+impl ElementBox {
+    pub fn content_width(&self) -> f64 {
+        (self.width - self.padding[1] - self.padding[3] - self.border[1] - self.border[3]).max(0.0)
+    }
+
+    pub fn content_height(&self) -> f64 {
+        (self.height - self.padding[0] - self.padding[2] - self.border[0] - self.border[2]).max(0.0)
+    }
+
+    fn union(&mut self, other: &ElementBox) {
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        self.x = self.x.min(other.x);
+        self.y = self.y.min(other.y);
+        self.width = right - self.x;
+        self.height = bottom - self.y;
+    }
+}
+
+pub(crate) type Boxes = Rc<HashMap<NodeId, ElementBox>>;
+
+pub(crate) struct Geometry {
+    pub width: f64,
+    pub height: f64,
+    metrics: Option<donnatella_render::PangoMetrics>,
+    /// Fetched and `@import`-expanded linked stylesheets, by URL.
+    sheets: HashMap<String, String>,
+    cache: Option<Boxes>,
+    spent: Duration,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Geometry {
+            width: 800.0,
+            height: 600.0,
+            metrics: None,
+            sheets: HashMap::new(),
+            cache: None,
+            spent: Duration::ZERO,
+        }
+    }
+}
+
+impl DomHost {
+    /// Set the viewport that script measurements are made against.
+    pub fn set_viewport(&self, width: f64, height: Option<f64>) {
+        let mut geometry = self.geometry.borrow_mut();
+        geometry.width = width;
+        geometry.height = height.unwrap_or(600.0);
+        geometry.cache = None;
+    }
+
+    pub(crate) fn viewport(&self) -> (f64, f64) {
+        let geometry = self.geometry.borrow();
+        (geometry.width, geometry.height)
+    }
+
+    pub(crate) fn element_boxes(&self) -> Boxes {
+        let mut geometry = self.geometry.borrow_mut();
+        let stale = self.layout_stale.replace(false);
+        if let Some(cache) = &geometry.cache {
+            if !stale || geometry.spent >= LAYOUT_BUDGET {
+                return cache.clone();
+            }
+        }
+        let started = Instant::now();
+        let boxes = Rc::new(self.measure(&mut geometry));
+        geometry.spent += started.elapsed();
+        geometry.cache = Some(boxes.clone());
+        boxes
+    }
+
+    fn measure(&self, geometry: &mut Geometry) -> HashMap<NodeId, ElementBox> {
+        let doc = self.doc.borrow();
+        let css = self.stylesheets(&doc, &mut geometry.sheets);
+        let sizes: HashMap<NodeId, (u32, u32)> = self
+            .image_requests
+            .borrow()
+            .iter()
+            .filter_map(|(&node, request)| Some((node, request.natural_size?)))
+            .collect();
+        let width = geometry.width;
+        let height = geometry.height;
+        let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
+        let (tree, _) = donnatella_render::layout_with_responsive_images(
+            &doc,
+            &css,
+            width,
+            Some(height),
+            metrics,
+            &sizes,
+            &|_| None,
+        );
+        element_boxes(&doc, &tree)
+    }
+
+    /// The document's author CSS: `<style>` elements and linked sheets.
+    fn stylesheets(&self, doc: &Document, cache: &mut HashMap<String, String>) -> String {
+        let base = doc.url.clone().unwrap_or_default();
+        let join = |base: &str, url: &str| {
+            donnatella_net::Url::parse(base)
+                .and_then(|base| base.join(url))
+                .map(|url| url.to_string())
+                .unwrap_or_else(|_| url.to_string())
+        };
+        let load = |url: &str| {
+            let bytes = (self.loader.as_ref()?)(url)?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let mut css = String::new();
+        let mut elements = doc.get_elements_by_tag_name("style");
+        elements.extend(doc.get_elements_by_tag_name("link"));
+        for element in elements {
+            if doc.element_name(element) == Some("style") {
+                let text = doc.text_content(element);
+                css.push_str(&donnatella_css::expand_imports(&text, &base, &join, &load));
+            } else {
+                let is_sheet = doc.get_attribute(element, "rel").is_some_and(|rel| {
+                    rel.split_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                });
+                let Some(href) = doc.get_attribute(element, "href").filter(|_| is_sheet) else {
+                    continue;
+                };
+                let url = join(&base, href);
+                let sheet = cache.entry(url.clone()).or_insert_with(|| {
+                    load(&url)
+                        .map(|text| donnatella_css::expand_imports(&text, &url, &join, &load))
+                        .unwrap_or_default()
+                });
+                css.push_str(sheet);
+            }
+            css.push('\n');
+        }
+        css
+    }
+}
+
+fn element_boxes(doc: &Document, tree: &BoxTree) -> HashMap<NodeId, ElementBox> {
+    let mut own = HashMap::new();
+    let mut runs = HashMap::new();
+    collect(&tree.root, 0.0, &mut own, &mut runs);
+    include_inline(doc, donnatella_dom::DOCUMENT_NODE, &mut own, &runs);
+    own
+}
+
+fn add(boxes: &mut HashMap<NodeId, ElementBox>, node: NodeId, rect: ElementBox) {
+    boxes.entry(node).and_modify(|b| b.union(&rect)).or_insert(rect);
+}
+
+fn collect(
+    node: &BoxNode,
+    containing_width: f64,
+    own: &mut HashMap<NodeId, ElementBox>,
+    runs: &mut HashMap<NodeId, ElementBox>,
+) {
+    let props = &node.props;
+    let px = |length: &donnatella_css::Length| {
+        let value = length.to_px(props.font.size_px, 16.0, Some(containing_width));
+        if value.is_finite() { value } else { 0.0 }
+    };
+    let rect = ElementBox {
+        x: node.x,
+        y: node.y,
+        width: node.width,
+        height: node.height,
+        ..ElementBox::default()
+    };
+    if let Some(element) = node.element {
+        match node.kind {
+            BoxKind::TextRun => add(runs, element, rect),
+            BoxKind::Line | BoxKind::AnonymousBlock | BoxKind::Marker => {}
+            _ => {
+                own.insert(element, ElementBox {
+                    margin: std::array::from_fn(|i| px(&props.margin[i])),
+                    padding: std::array::from_fn(|i| px(&props.padding[i])),
+                    border: std::array::from_fn(|i| px(&props.border_width[i])),
+                    display: Some(props.display),
+                    positioned: props.position != Position::Static,
+                    ..rect
+                });
+            }
+        }
+    }
+    let inner = (node.width
+        - px(&props.padding[1]) - px(&props.padding[3])
+        - px(&props.border_width[1]) - px(&props.border_width[3]))
+        .max(0.0);
+    for child in &node.children {
+        collect(child, inner, own, runs);
+    }
+}
+
+/// Give elements without a box of their own the bounds of their contents.
+fn include_inline(
+    doc: &Document,
+    node: NodeId,
+    own: &mut HashMap<NodeId, ElementBox>,
+    runs: &HashMap<NodeId, ElementBox>,
+) {
+    for &child in doc.children(node) {
+        include_inline(doc, child, own, runs);
+    }
+    if own.contains_key(&node) || doc.element_name(node).is_none() {
+        return;
+    }
+    let mut bounds = runs.get(&node).copied();
+    for child in doc.children(node) {
+        if let Some(rect) = own.get(child) {
+            match &mut bounds {
+                Some(bounds) => bounds.union(rect),
+                None => bounds = Some(ElementBox { display: None, positioned: false, margin: [0.0; 4], padding: [0.0; 4], border: [0.0; 4], ..*rect }),
+            }
+        }
+    }
+    if let Some(bounds) = bounds {
+        own.insert(node, bounds);
+    }
+}

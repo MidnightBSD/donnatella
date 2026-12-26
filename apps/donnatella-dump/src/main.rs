@@ -187,6 +187,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        engine.set_viewport(width, viewport_height.map(f64::from));
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[script error: {}]", e);
         }
