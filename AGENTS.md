@@ -159,6 +159,12 @@ same URL when unsure what "correct" looks like.
   submit button → `form_get_url`; `handle_motion` → status-bar link preview).
   HTML valueless attributes (`checked`, `selected`, ...) tokenize to `""`
   (see `AfterAttributeName` in `donnatella-html/src/tokenizer.rs`).
+  Parser gotcha: `in_button_scope(target)` must treat `button` as a scope
+  *boundary*, not a target — otherwise a `<div>` inside `<button>` pops
+  body/html and ejects the rest of the page (bit yahoo.com).
+  Layout gotcha: `position: absolute` with `bottom:` and an indefinite
+  containing-block height must fall back to the static position, never
+  produce `inf` geometry (cairo then fails with "Invalid Size").
   Note: `hit_test` treats zero-size boxes (line boxes are laid out width 0)
   as transparent containers — their children are still hit-tested.
 - Form control interaction (phase 7b): controls are keyed by stable DOM path
