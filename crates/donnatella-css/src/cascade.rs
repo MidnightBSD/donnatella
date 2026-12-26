@@ -99,6 +99,8 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "visibility"
             | "cursor"
             | "direction"
+            | "ruby-position"
+            | "ruby-align"
             | "list-style-type"
             | "list-style-position"
             | "list-style-image"

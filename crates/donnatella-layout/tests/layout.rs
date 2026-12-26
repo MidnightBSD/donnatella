@@ -1843,3 +1843,49 @@ fn block_replaced_objects_start_separate_lines() {
     let second = find(&tree.root, &|b| b.element == Some(two) && b.kind == BoxKind::Replaced).unwrap();
     assert!(second.y >= first.y + first.height);
 }
+
+#[test]
+fn ruby_pairs_annotations_and_aligns_bases_with_neighboring_text() {
+    let tree = layout(
+        "<p>Lead <ruby>AB<rp>(<rt>read<rp>) <rb>CD<rt>say</ruby> tail</p>",
+        "p { margin: 0 }",
+        400.0,
+    );
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    let (lead, base, first, second, last, tail) =
+        (text("Lead"), text("AB"), text("read"), text("CD"), text("say"), text("tail"));
+    assert!(first.y < base.y && last.y < second.y);
+    assert!((lead.y - base.y).abs() < 0.01 && (tail.y - second.y).abs() < 0.01);
+    assert!((first.props.font.size_px * 2.0 - base.props.font.size_px).abs() < 0.01);
+    assert!((first.x + first.width / 2.0 - base.x - base.width / 2.0).abs() < 0.01);
+    assert!(last.x > first.x);
+    assert!(find(&tree.root, &|b| b.text == "(" || b.text == ")").is_none());
+}
+
+#[test]
+fn ruby_supports_legacy_annotation_levels_and_under_position() {
+    let tree = layout(
+        "<p><ruby><rb>AA<rb>BB<rtc><rt>one<rt>two<rtc class=under><rt>red<rt>blue</ruby></p>",
+        "p { margin: 0 } .under { ruby-position: under }",
+        400.0,
+    );
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    let (base, over, under) = (text("BB"), text("two"), text("blue"));
+    assert!(over.y < base.y && base.y < under.y);
+    assert!((over.x + over.width / 2.0 - base.x - base.width / 2.0).abs() < 0.01);
+    assert!((under.x + under.width / 2.0 - base.x - base.width / 2.0).abs() < 0.01);
+    assert!(text("one").x < over.x);
+}
+
+#[test]
+fn xhtml_ruby_lays_out_and_wraps_paired_columns() {
+    let doc = donnatella_xml::parse(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><body><p><ruby>AB<rt>one</rt>CD<rt>two</rt></ruby></p></body></html>",
+    ).unwrap();
+    let tree = build_and_layout(&doc, "body, p { margin: 0 }", 24.0, &MockMetrics);
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    assert!(text("one").y < text("AB").y);
+    assert!(text("AB").y < text("two").y);
+    assert!(text("two").y < text("CD").y);
+    assert!((text("one").x - text("two").x).abs() < 0.01);
+}

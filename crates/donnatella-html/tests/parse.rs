@@ -660,3 +660,13 @@ fn frameset_children_and_fallback_are_parsed_in_frameset_mode() {
         assert_eq!(doc.text_content(doc.get_elements_by_tag_name("noframes")[0]), "<body>fallback</body>");
     }
 }
+
+#[test]
+fn ruby_closes_explicit_and_implied_base_and_annotation_tags() {
+    let doc = parse("<p><ruby id=r><rb>A</rb><rb>B<rt>one</rt><rt>two</ruby> tail</p>");
+    let ruby = doc.get_element_by_id("r").unwrap();
+    let names: Vec<_> = doc.children(ruby).iter().map(|&node| doc.element_name(node)).collect();
+    assert_eq!(names, [Some("rb"), Some("rb"), Some("rt"), Some("rt")]);
+    assert_eq!(doc.text_content(ruby), "ABonetwo");
+    assert_eq!(body_text(&doc), "ABonetwo tail");
+}

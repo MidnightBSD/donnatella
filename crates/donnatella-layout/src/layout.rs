@@ -1887,10 +1887,34 @@ fn last_inline_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
     {
         return None;
     }
+    if let Some(index) = node.ruby_base_row {
+        return node.children.get(index).and_then(|base| last_inline_baseline(base, l));
+    }
     if node.kind == BoxKind::Line || node.props.display == Display::InlineTable {
         return first_table_baseline(node, l);
     }
     node.children.iter().rev().find_map(|child| last_inline_baseline(child, l))
+}
+
+/// Align each ruby column by its base and leave space for both annotation sides.
+fn align_ruby_line(items: &mut [BoxNode], top: f64, l: &Layout) -> f64 {
+    let baseline = |item: &BoxNode| match item.kind {
+        BoxKind::TextRun | BoxKind::Marker if !item.text.is_empty() => {
+            Some(item.y + l.metrics.text_baseline(&item.text, &item.props.font))
+        }
+        BoxKind::InlineBlock => last_inline_baseline(item, l),
+        BoxKind::Replaced => Some(item.y + item.height),
+        _ => None,
+    };
+    let target = items.iter().filter_map(baseline).reduce(f64::max).unwrap_or(top);
+    let mut height: f64 = 0.0;
+    for item in items {
+        if let Some(current) = baseline(item) {
+            translate(item, 0.0, target - current);
+        }
+        height = height.max(item.y + item.height - top);
+    }
+    height
 }
 
 /// Used grid positions after removing collapsed tracks and their gutters.
@@ -3547,6 +3571,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 let (w, lh) = if b.props.display == Display::InlineTable {
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
+                } else if b.ruby_base_row.is_some() {
+                    (max_content_width(&b, l), line_height)
                 } else {
                     let available = avail.max(0.0);
                     let min_content = min_content_width(&b, l).min(available);
@@ -3861,6 +3887,9 @@ impl<'f> LineBuilder<'f> {
                 placed.push(b);
             }
             cx += w;
+        }
+        if placed.iter().any(|item| item.ruby_base_row.is_some()) {
+            h = h.max(align_ruby_line(&mut placed, self.line_y, l));
         }
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
         line.x = line_x;

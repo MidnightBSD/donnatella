@@ -1,6 +1,8 @@
 //! Box tree: built from the DOM + computed styles, then positioned by
 //! [`crate::layout`].
 
+mod ruby;
+
 use crate::counter_style::CounterStyles;
 use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Tokenizer};
 use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind};
@@ -997,6 +999,8 @@ pub struct GaugeAppearance {
 pub struct BoxNode {
     pub kind: BoxKind,
     pub(crate) dialog_box: Option<DialogBox>,
+    /// The base row of an inline ruby column, used for baseline alignment.
+    pub(crate) ruby_base_row: Option<usize>,
     pub element: Option<NodeId>,
     pub children: Vec<BoxNode>,
     /// absolute position/size, filled in by layout
@@ -1070,6 +1074,7 @@ impl BoxNode {
         BoxNode {
             kind,
             dialog_box: None,
+            ruby_base_row: None,
             element,
             children: Vec::new(),
             x: 0.0,
@@ -2732,6 +2737,9 @@ fn build_children_with(
                 }
                 if has_children {
                     b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles);
+                    if style.get("display") == Some("ruby") {
+                        b.children = ruby::segments(doc, child, b.children, &b.props, styles);
+                    }
                 }
                 // Group generated and ordinary inline children together in
                 // their document order, including the initial inside marker.

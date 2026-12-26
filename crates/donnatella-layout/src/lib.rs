@@ -79,6 +79,13 @@ ol[type="i"] { list-style-type: lower-roman }
 ol[type="I"] { list-style-type: upper-roman }
 a, span, b, i, em, strong, code, kbd, samp, tt, cite, dfn, var, small, big, u, s,
 strike, del, ins, q, abbr, acronym { display: inline }
+ruby { display: ruby }
+rb { display: ruby-base }
+rt { display: ruby-text }
+rtc { display: ruby-text-container }
+rt, rtc { font-size: 50% }
+rtc rt { font-size: inherit }
+ruby rp { display: none }
 img, input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
 audio:not([controls]), source, track { display: none }

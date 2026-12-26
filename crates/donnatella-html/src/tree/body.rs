@@ -216,8 +216,11 @@ impl TreeBuilder {
                 self.reconstruct_afe();
                 self.insert_element(name, attrs);
             }
-            "rb" | "rtc" => {
-                self.reconstruct_afe();
+            "rb" | "rtc" | "rp" | "rt" => {
+                if self.in_scope(&["ruby"]) {
+                    let except = matches!(name, "rp" | "rt").then_some("rtc");
+                    self.generate_implied_end_tags(except);
+                }
                 self.insert_element(name, attrs);
             }
             "math" => {
@@ -360,7 +363,7 @@ impl TreeBuilder {
                 for &id in self.stack.iter().rev() {
                     let en = self.doc.element_name(id).unwrap_or("");
                     if en == name {
-                        self.generate_implied_end_tags(None);
+                        self.generate_implied_end_tags(Some(name));
                         self.pop_until(name);
                         if let Some(pos) = self
                             .afe

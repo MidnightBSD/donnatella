@@ -703,6 +703,22 @@ monospace code terms, small/big text, underline and deletion/strikethrough,
 and the legacy `address`, `center`, `listing`, `xmp`, `menu`, and `dir` blocks.
 Layout tests check those defaults with HTML 4, HTML5, and XHTML parsing.
 
+## HTML ruby annotations
+
+HTML and XHTML render `ruby` bases and `rt` annotations as paired inline
+columns. Bases align with surrounding text, columns can wrap as a unit, and
+`ruby-position: under` places annotations below the base. The parser handles
+explicit and omitted `rb`, `rt`, `rp`, and `rtc` endings. Parenthetical
+`rp` fallback stays in the DOM and is hidden in the default rendering.
+Explicit base and annotation display roles and separate `rtc` levels are
+supported for simple pairings.
+
+Three selected CSS Ruby reftests at WPT revision `078ddfbdf5` matched
+pixel-for-pixel (`ruby-annotation-pairing-001`, `rb-display-001`, and
+`rt-display-001`). `rbc-rtc-basic-001` still differs. Annotation spans across
+multiple bases, annotation overhang, vertical writing, and the full CSS
+ruby alignment and decoration model remain incomplete.
+
 ## HTML disclosure elements
 
 Closed `details` elements display their first `summary` or a default
