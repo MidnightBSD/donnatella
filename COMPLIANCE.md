@@ -1476,9 +1476,10 @@ line wraps, combining marks, mirrored punctuation, and LTR Hebrew.
 
 Against WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, the four
 `html/semantics/text-level-semantics/the-bdo-element` reftests produced 3/4
-pixel matches (5% fuzz), versus 1/4 at the baseline. `bdo-override.html` paints
-the expected text but differs from its reference's paragraph/div vertical
-spacing. On the twelve `css/css-writing-modes/bidi-override-001..012` pairs,
+pixel matches (5% fuzz), versus 1/4 at the baseline. A subsequent adjacent
+sibling margin-collapse fix brought the four cases to 4/4 matches, with zero
+differing pixels for each pair; before that fix the paragraph/div reference
+for `bdo-override.html` differed by 850 pixels. On the twelve `css/css-writing-modes/bidi-override-001..012` pairs,
 the final build matched 0/12; the baseline's 012 match was false because both
 sides ignored a Unicode LRO spanning split runs. The reference controls and
 remaining mixed-direction cases need broader bidi work. The implementation does
@@ -1526,3 +1527,14 @@ rendered the prompt and submitted `?cats+and+dogs` after typing and Enter.
 [HTML 4.01 section 17.8](https://www.w3.org/TR/html4/interact/forms.html#h-17.8),
 [2014 HTML5 parsing algorithm](https://www.w3.org/TR/2014/REC-html5-20141028/syntax.html),
 and [XHTML 1.0 Transitional schema](https://www.w3.org/TR/xhtml1-schema/).
+
+
+## Adjacent block margins
+
+The vertical margins of adjacent nonempty in-flow block siblings collapse to
+the largest positive margin plus the most negative margin. Float clearance
+prevents collapse when clearance is actually needed; relative positioning
+changes painting without changing sibling flow. Independent paragraph tests
+cover equal and unequal positive margins, negative and mixed-sign margins,
+consecutive siblings, and clearance. Parent/child collapse, empty-block
+through-collapse, and full margin-strut propagation remain unimplemented.

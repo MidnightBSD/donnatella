@@ -506,10 +506,10 @@ fn position_relative_shifts_whole_box_without_affecting_flow() {
     let third = run_of("third");
     let first = run_of("first");
     // the whole box (text included) is shifted right 20 / down 10 from its
-    // flow position (flow x = 8; flow y = 8 + 16+19.2+16 (first p) + 16 (own
-    // margin-top) = 75.2)
+    // flow position (flow x = 8; flow y = 8 + 16 + 19.2 + 16 = 59.2).
+    // The adjoining paragraph margins collapse to 16px.
     assert!((second.x - 28.0).abs() < 0.01, "second.x={}", second.x);
-    assert!((second.y - (75.2 + 10.0)).abs() < 0.01, "second.y={}", second.y);
+    assert!((second.y - (59.2 + 10.0)).abs() < 0.01, "second.y={}", second.y);
     // the following paragraph's flow position is unaffected by the shift
     assert!(third.y > first.y && (third.x - first.x).abs() < 0.01, "third=({},{}))", third.x, third.y);
 }
@@ -2204,4 +2204,45 @@ fn xhtml_transitional_isindex_head_and_body_render_without_dom_expansion() {
         let field = find(&tree.root, &|b| b.element == Some(node) && b.control_label.is_some()).unwrap();
         assert!(field.width > 0.0 && field.height > 0.0);
     }
+}
+
+#[test]
+fn adjacent_nonempty_block_margins_collapse_for_all_signs() {
+    for (bottom, top, expected) in [(16, 16, 16), (8, 24, 24), (-8, -16, -16), (20, -8, 12), (-20, 8, -12)] {
+        let doc = donnatella_html::parse("<body><p id=a>A</p><p id=b>B</p><p id=c>C</p></body>");
+        let css = format!("body {{ margin:0 }} p {{ margin:0; }} #a, #b {{ margin-bottom:{bottom}px }} #b, #c {{ margin-top:{top}px }}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let y = |id: &str| {
+            let node = doc.get_element_by_id(id).unwrap();
+            let b = find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).unwrap();
+            (b.y, b.height)
+        };
+        let (a, ah) = y("a");
+        let (b, bh) = y("b");
+        let (c, _) = y("c");
+        assert!((b - a - ah - f64::from(expected)).abs() < 0.01, "margins {bottom}, {top}");
+        assert!((c - b - bh - f64::from(expected)).abs() < 0.01, "second pair {bottom}, {top}");
+    }
+}
+
+#[test]
+fn clear_without_clearance_still_allows_adjacent_margins_to_collapse() {
+    let doc = donnatella_html::parse("<body><p id=a>A</p><p id=b>B</p></body>");
+    let tree = build_and_layout(&doc, "body { margin:0 } p { margin: 0 } #a { margin-bottom: 10px } #b { margin-top: 20px; clear: both }", 400.0, &MockMetrics);
+    let block = |id: &str| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).unwrap()
+    };
+    assert!((block("b").y - block("a").y - block("a").height - 20.0).abs() < 0.01);
+}
+
+#[test]
+fn clearance_prevents_a_block_from_moving_above_a_float() {
+    let doc = donnatella_html::parse("<body><div id=f></div><p id=a>A</p><p id=b>B</p></body>");
+    let tree = build_and_layout(&doc, "body { margin:0 } #f { float:left; width:10px; height:100px } p { margin:0 } #a { margin-bottom:10px } #b { margin-top:20px; clear:both }", 400.0, &MockMetrics);
+    let block = |id: &str| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).unwrap()
+    };
+    assert!(block("b").y >= block("f").y + block("f").height);
 }

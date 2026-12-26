@@ -4,8 +4,8 @@
 //! Phase-3 scope: block layout with width/margin/padding/border, height
 //! auto, simple greedy line breaking for inline content, text-align,
 //! replaced boxes, floats with `clear`, and `position`
-//! static/relative/absolute/fixed. No margin collapsing or table layout
-//! yet (documented deviations).
+//! static/relative/absolute/fixed, table layout, and partial sibling margin
+//! collapsing (remaining deviations are documented in COMPLIANCE.md).
 
 use crate::box_tree::DialogBox;
 use crate::box_tree::{
@@ -419,6 +419,11 @@ fn layout_block_with_child_height(
 
     // lay out children
     let mut cursor_y = content_y;
+    // The cursor includes the preceding block's bottom margin. For adjacent
+    // nonempty block siblings, replace the sum of the two margins with the
+    // largest positive plus the most negative margin (CSS 2.1 section 8.3.1).
+    // Parent/child and empty-block margin struts need separate handling.
+    let mut previous_block_margin: Option<f64> = None;
     let mut first_content = true;
     let mut i = 0;
     while i < b.children.len() {
@@ -437,7 +442,26 @@ fn layout_block_with_child_height(
             b.children[i].kind,
             BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell
         ) {
+            let child = &b.children[i];
+            let can_collapse = child.kind == BoxKind::Block && !child.children.is_empty();
+            if let (Some(previous), true) = (previous_block_margin, can_collapse) {
+                let top = l.resolve_len(&child.props.margin[0], &child.props, Some(content_width));
+                let collapsed = previous.max(top).max(0.0) + previous.min(top).min(0.0);
+                let adjustment = previous + top - collapsed;
+                let border_top = cursor_y - adjustment + top;
+                let clearance = floats.iter().any(|float| {
+                    matches!((child.props.clear, float.side),
+                        (ClearSide::Both, _) | (ClearSide::Left, FloatSide::Left) | (ClearSide::Right, FloatSide::Right))
+                        && float.y + float.h > border_top
+                });
+                if !clearance { cursor_y -= adjustment; }
+            }
             let h = layout_block_f(&mut b.children[i], content_x, cursor_y, content_width, &child_context, floats, cb);
+            previous_block_margin = if can_collapse && b.children[i].height > 0.0 {
+                Some(l.resolve_len(&b.children[i].props.margin[2], &b.children[i].props, Some(content_width)))
+            } else {
+                None
+            };
             if b.children[i].props.position == Position::Relative {
                 let (dx, dy) = relative_offset(&b.children[i].props, l, content_width);
                 translate(&mut b.children[i], dx, dy);
@@ -446,6 +470,8 @@ fn layout_block_with_child_height(
             first_content = false;
             i += 1;
         } else {
+            // Inline content separates adjoining block margins.
+            previous_block_margin = None;
             // gather inline run
             let start = i;
             while i < b.children.len()
