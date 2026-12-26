@@ -248,6 +248,7 @@ impl FormState {
             return false;
         }
         self.values.insert(path, value);
+        self.clear_output_resets_for_control(doc, node);
         true
     }
 

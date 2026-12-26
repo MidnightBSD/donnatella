@@ -1080,10 +1080,11 @@ matched 23. Both new matches cover border gaps.
   file's basename and contents.
 - `input[list]` can show prefix-matched datalist options in a GTK popup;
   Up/Down moves the highlighted option, Enter accepts it, and Escape closes
-  the popup. `input.list` resolves the associated datalist and
-  `datalist.options` returns the current option snapshot. Filtering is a
-  case-insensitive prefix match; the options property is an array snapshot,
-  not a live `HTMLOptionsCollection`.
+  the popup. A pointer click also accepts an option. An isolated GTK test
+  submitted values selected through both paths. `input.list` resolves the
+  associated datalist in an attached tree, and `datalist.options` returns an
+  array snapshot. Detached input association and a live `HTMLCollection`
+  remain open.
 - Successful controls are collected in document order, including externally
   associated controls and the activated submitter. HTTP(S) forms support
   GET and POST with URL-encoded, multipart, and plain-text POST bodies.

@@ -13,6 +13,10 @@ pub(crate) struct DatalistPopup {
 }
 
 impl DatalistPopup {
+    pub(crate) fn is_popover(&self, popover: &gtk4::Popover) -> bool {
+        self.popover == *popover
+    }
+
     pub(crate) fn select(&self, index: Option<usize>) {
         let row = index.and_then(|index| self.rows.get(index));
         self.list.select_row(row);
@@ -33,7 +37,7 @@ pub(crate) fn show_datalist(
     suggestions: &[crate::datalist::Suggestion],
     callback: impl Fn(usize) + 'static,
     on_key: impl Fn(gdk::Key) + 'static,
-    on_close: impl Fn() + 'static,
+    on_close: impl Fn(&gtk4::Popover) + 'static,
 ) -> Option<DatalistPopup> {
     if suggestions.is_empty() || widget.root().is_none() {
         return None;
@@ -68,29 +72,26 @@ pub(crate) fn show_datalist(
         rows.push(row);
     }
     let callback = Rc::new(callback);
-    let on_key = Rc::new(on_key);
-    let list_for_key = list.clone();
-    let rows_for_key = rows.clone();
+    let list_for_key = list.downgrade();
+    let count = rows.len();
     let callback_for_key = Rc::clone(&callback);
-    let on_key_for_key = Rc::clone(&on_key);
     let keys = gtk4::EventControllerKey::new();
     keys.connect_key_pressed(move |_, key, _, _| {
+        let Some(list) = list_for_key.upgrade() else { return glib::Propagation::Proceed };
         match key {
             gdk::Key::Down | gdk::Key::Up => {
-                let count = rows_for_key.len();
-                if count == 0 { return glib::Propagation::Stop; }
-                let selected = list_for_key.selected_row().map(|row| row.index() as usize);
+                let selected = list.selected_row().map(|row| row.index() as usize);
                 let next = match (selected, key == gdk::Key::Down) {
                     (None, true) => 0,
                     (None, false) => count - 1,
                     (Some(index), true) => (index + 1) % count,
                     (Some(index), false) => index.checked_sub(1).unwrap_or(count - 1),
                 };
-                list_for_key.select_row(rows_for_key.get(next));
+                list.select_row(list.row_at_index(next as i32).as_ref());
                 glib::Propagation::Stop
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
-                if let Some(index) = list_for_key.selected_row().map(|row| row.index() as usize) {
+                if let Some(index) = list.selected_row().map(|row| row.index() as usize) {
                     callback_for_key(index);
                     glib::Propagation::Stop
                 } else {
@@ -98,12 +99,12 @@ pub(crate) fn show_datalist(
                 }
             }
             gdk::Key::Escape | gdk::Key::BackSpace => {
-                on_key_for_key(key);
+                on_key(key);
                 glib::Propagation::Stop
             }
             _ => {
                 if key.to_unicode().is_some_and(|ch| !ch.is_control()) {
-                    on_key_for_key(key);
+                    on_key(key);
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
@@ -119,14 +120,11 @@ pub(crate) fn show_datalist(
     });
     scroller.set_child(Some(&list));
     popover.set_child(Some(&scroller));
-    let weak_popover = popover.downgrade();
-    let on_close = Rc::new(on_close);
-    let on_close_for_signal = Rc::clone(&on_close);
     popover.connect_closed(move |popover| {
-        if weak_popover.upgrade().is_some() && popover.parent().is_some() {
+        if popover.parent().is_some() {
             popover.unparent();
         }
-        on_close_for_signal();
+        on_close(popover);
     });
     popover.popup();
     popover.present();

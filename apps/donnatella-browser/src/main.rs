@@ -407,28 +407,15 @@ fn build_ui(app: &Application) {
             if is_datalist_input && tab.page.borrow().datalist.as_ref().is_some_and(|state| state.input == path) {
                 return glib::Propagation::Proceed;
             }
-            if is_datalist_input {
-                match key {
-                    gtk4::gdk::Key::Down | gtk4::gdk::Key::Up => {
-                        if tab.page.borrow().datalist.as_ref().is_some_and(|state| state.input == path) {
-                            return glib::Propagation::Proceed;
-                        }
-                        let forward = key == gtk4::gdk::Key::Down;
-                        show_datalist_popup(&tab, &path, Some(if forward { 0 } else { usize::MAX }));
-                        return glib::Propagation::Stop;
-                    }
-                    gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter
-                        if tab.page.borrow().datalist.as_ref().is_some_and(|state| state.input == path) =>
-                    {
-                        return glib::Propagation::Proceed;
-                    }
-                    _ => {}
-                }
+            if is_datalist_input && matches!(key, gtk4::gdk::Key::Down | gtk4::gdk::Key::Up) {
+                let forward = key == gtk4::gdk::Key::Down;
+                show_datalist_popup(&tab.page, &tab.webview, &path, Some(if forward { 0 } else { usize::MAX }));
+                return glib::Propagation::Stop;
             }
             match key {
                 gtk4::gdk::Key::BackSpace if is_text => {
                     edit_focused_value(&tab.page, &path, |value| { value.pop(); });
-                    if is_datalist_input { show_datalist_popup(&tab, &path, None); }
+                    if is_datalist_input { show_datalist_popup(&tab.page, &tab.webview, &path, None); }
                 }
                 gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
                     if tag == "textarea" {
@@ -452,7 +439,7 @@ fn build_ui(app: &Application) {
                 _ => {
                     if let Some(ch) = key.to_unicode().filter(|ch| is_text && !ch.is_control()) {
                         edit_focused_value(&tab.page, &path, |value| value.push(ch));
-                        if is_datalist_input { show_datalist_popup(&tab, &path, None); }
+                        if is_datalist_input { show_datalist_popup(&tab.page, &tab.webview, &path, None); }
                     } else {
                         return glib::Propagation::Proceed;
                     }
@@ -673,12 +660,12 @@ fn build_ui(app: &Application) {
                     } => {
                         eprintln!("[donnatella] inbox Loaded tab={} url={} bytes={} ctype={}", tab_id, url, html.len(), content_type);
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
+                            if tab.page.borrow().navigation_seq != seq {
+                                continue;
+                            }
                             close_datalist(&tab.page);
                             {
                                 let mut p = tab.page.borrow_mut();
-                                if p.navigation_seq != seq {
-                                    continue;
-                                }
                                 p.url = url.clone();
                                 p.title.clear();
                                 p.html = html;
@@ -2082,31 +2069,32 @@ fn close_datalist(page: &Rc<RefCell<PageState>>) -> bool {
     }
 }
 
-fn show_datalist_popup(tab: &Tab, path: &[usize], initial: Option<usize>) {
-    close_datalist(&tab.page);
-    let found = with_document(&tab.page, |doc| {
+fn show_datalist_popup(page: &Rc<RefCell<PageState>>, view: &WebView, path: &[usize], initial: Option<usize>) {
+    close_datalist(page);
+    let found = with_document(page, |doc| {
         let node = path_to_node(doc, path)?;
         if !datalist::is_suggestible_input(doc, node) { return None; }
-        let value = tab.page.borrow().forms.current_value(doc, node);
+        let value = page.borrow().forms.current_value(doc, node);
         let suggestions = datalist::suggestions(doc, node, &value);
         (!suggestions.is_empty()).then_some((node, suggestions))
     }).flatten();
     let Some((node, suggestions)) = found else { return };
-    let Some((x, y, _, height)) = control_rect(&tab.page, node) else { return };
-    let seq = tab.page.borrow().navigation_seq;
-    let page = Rc::downgrade(&tab.page);
-    let page_for_close = Rc::downgrade(&tab.page);
-    let tab_for_key = tab.clone();
+    let Some((x, y, _, height)) = control_rect(page, node) else { return };
+    let seq = page.borrow().navigation_seq;
+    let page_for_click = Rc::downgrade(page);
+    let page_for_close = Rc::downgrade(page);
+    let page_for_key = Rc::downgrade(page);
+    let view_for_key = view.downgrade();
     let input_path = path.to_vec();
     let input_key_path = path.to_vec();
     let values: Vec<_> = suggestions.iter().map(|suggestion| suggestion.value.clone()).collect();
     let Some(popup) = form_widgets::show_datalist(
-        &tab.webview,
+        view,
         x,
         y + height,
         &suggestions,
         move |index| {
-            let Some(page) = page.upgrade() else { return };
+            let Some(page) = page_for_click.upgrade() else { return };
             if page.borrow().navigation_seq != seq { return; }
             let Some(value) = values.get(index).cloned() else { return };
             let changed = with_document(&page, |doc| {
@@ -2117,20 +2105,25 @@ fn show_datalist_popup(tab: &Tab, path: &[usize], initial: Option<usize>) {
             if changed { rerender_page(&page); }
         },
         move |key| {
-            let page = &tab_for_key.page;
+            let (Some(page), Some(view)) = (page_for_key.upgrade(), view_for_key.upgrade()) else {
+                return;
+            };
             if key == gtk4::gdk::Key::Escape {
                 close_datalist(&page);
             } else if key == gtk4::gdk::Key::BackSpace {
                 edit_focused_value(&page, &input_key_path, |value| { value.pop(); });
-                show_datalist_popup(&tab_for_key, &input_key_path, None);
+                show_datalist_popup(&page, &view, &input_key_path, None);
             } else if let Some(ch) = key.to_unicode().filter(|ch| !ch.is_control()) {
                 edit_focused_value(&page, &input_key_path, |value| value.push(ch));
-                show_datalist_popup(&tab_for_key, &input_key_path, None);
+                show_datalist_popup(&page, &view, &input_key_path, None);
             }
         },
-        move || {
+        move |popover| {
             if let Some(page) = page_for_close.upgrade() {
-                let _ = page.borrow_mut().datalist.take();
+                let mut state = page.borrow_mut();
+                if state.datalist.as_ref().is_some_and(|active| active.popup.is_popover(popover)) {
+                    state.datalist = None;
+                }
             }
         },
     ) else { return };
@@ -2138,7 +2131,7 @@ fn show_datalist_popup(tab: &Tab, path: &[usize], initial: Option<usize>) {
         let selected = if index == usize::MAX { suggestions.len().saturating_sub(1) } else { index };
         popup.select(Some(selected));
     }
-    tab.page.borrow_mut().datalist = Some(datalist::ActivePopup {
+    page.borrow_mut().datalist = Some(datalist::ActivePopup {
         input: path.to_vec(),
         popup,
     });
