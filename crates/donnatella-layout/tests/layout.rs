@@ -1045,6 +1045,26 @@ fn hit_test_finds_deepest_element() {
     }
 }
 
+#[test]
+fn hit_test_reaches_control_inside_zero_width_line() {
+    // regression: Line boxes are laid out with width 0, so hit_test must not
+    // reject on a zero-width container's bounds (otherwise clicks never reach
+    // text/controls inside lines, e.g. a form control in a table cell)
+    let doc = donnatella_html::parse(
+        "<body><form><table><tr><td><div><input name=\"q\" value=\"hi\"></div></td></tr></table></form></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let mut ctrls = Vec::new();
+    collect(&tree.root, &|b| b.control_label.is_some(), &mut ctrls);
+    assert!(!ctrls.is_empty(), "expected a control box");
+    let c = ctrls[0];
+    assert!(c.width > 0.0 && c.height > 0.0);
+    let hit = donnatella_layout::hit_test(&tree.root, c.x + c.width / 2.0, c.y + c.height / 2.0)
+        .expect("click on the control must hit");
+    let input = doc.get_elements_by_tag_name("input")[0];
+    assert_eq!(Some(input), Some(hit), "hit should be the <input> element");
+}
+
 // ---------------------------------------------------------------- phase 8: flexbox
 
 use donnatella_layout::Display;

@@ -159,6 +159,22 @@ same URL when unsure what "correct" looks like.
   submit button → `form_get_url`; `handle_motion` → status-bar link preview).
   HTML valueless attributes (`checked`, `selected`, ...) tokenize to `""`
   (see `AfterAttributeName` in `donnatella-html/src/tokenizer.rs`).
+  Note: `hit_test` treats zero-size boxes (line boxes are laid out width 0)
+  as transparent containers — their children are still hit-tested.
+- Form control interaction (phase 7b): controls are keyed by stable DOM path
+  (child indices from the document node — `node_path`/`path_to_node` in
+  `apps/donnatella-browser/src/main.rs`) stored in `PageState::{focus_path,
+  input_values, checked_paths}`. `handle_click` focuses text-like
+  inputs (type text/search/url/tel/email/password/number, textarea) and
+  toggles checkbox/radio; a capture-phase `EventControllerKey` on the window
+  routes keys to the focused control: printable chars append, BackSpace
+  deletes, Enter submits the enclosing form via `form_get_url`, Esc blurs,
+  Ctrl/Alt/Meta combos pass through. `apply_control_state` re-applies values /
+  checked / the `focused` attribute onto the post-script DOM inside the
+  render worker; `BoxNode.focused` makes `donnatella-render` paint a blue
+  focus ring on the control. Focusing the URL bar blurs the page control.
+  Verified on :0: google.com search box → type → Enter submits
+  `google.com/search?q=...`.
 - View source (B2): menu → "View source" or Ctrl+U opens a read-only monospace
   window with the raw response body (`PageState::html`, the pre-parse source);
   `show_source` in `apps/donnatella-browser/src/main.rs`. The Ctrl+U / Ctrl+L

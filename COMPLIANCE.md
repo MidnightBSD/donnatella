@@ -363,3 +363,28 @@ Reproduce: `sh tools/wpt/run_reftests.sh /path/to/wpt ./target/debug/donnatella-
 - New debug tool: `cargo run -p donnatella-layout --example boxes --
   page.html --width 1024 --css style.css --filter substr` prints the laid-out
   box tree (kind/tag/x/y/w/h/display/control-label).
+
+## Update: phase 7b — interactive form controls (focus / typing / submit)
+
+- **`hit_test` fix (engine)**: zero-size boxes (line boxes are laid out with
+  width 0; empty table cells too) no longer reject the hit test — their
+  children are still searched, and a non-contained zero-size box never
+  claims the point itself. Previously a click anywhere inside a line box
+  fell through to the parent block, so controls inside table cells/lines
+  (e.g. the google.com search box) were unreachable. Regression test
+  `hit_test_reaches_control_inside_zero_width_line` in
+  `crates/donnatella-layout/tests/layout.rs`.
+- **Focus/typing/submit in the browser** (`apps/donnatella-browser`):
+  `PageState` gained `focus_path` / `input_values` / `checked_paths` keyed by
+  stable DOM path; `handle_click` focuses text-like inputs and toggles
+  checkboxes; a capture-phase key controller routes keys to the focused
+  control (chars append, BackSpace deletes, Enter submits the form via
+  `form_get_url`, Esc blurs, Ctrl/Alt/Meta pass through); state is re-applied
+  to the post-script DOM in the render worker (`apply_control_state`) and the
+  focused control paints a blue ring (`BoxNode.focused`, `donnatella-render`).
+  Live-verified on :0: google.com → click search box → type "midnightbsd" →
+  Enter → `https://www.google.com/search?...&q=midnightbsd&...` loads.
+  Note: google's `gbv=1` results shell hides all content in a
+  `display:none` div and injects results via JS, so the results page renders
+  nearly empty until boa can run that script — pre-existing JS limitation,
+  not a layout regression.

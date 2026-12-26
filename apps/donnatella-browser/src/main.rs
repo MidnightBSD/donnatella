@@ -184,6 +184,72 @@ fn build_ui(app: &Application) {
     let private_mode = Rc::new(Cell::new(false));
     let next_id = Rc::new(Cell::new(0usize));
 
+    // focusing the URL bar blurs any focused page control
+    {
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        let focus = gtk4::EventControllerFocus::new();
+        focus.connect_enter(move |_| {
+            if let Some(tab) = current_tab(&tabs, &notebook) {
+                tab.page.borrow().focus_path.borrow_mut().take();
+            }
+        });
+        url_entry.add_controller(focus);
+    }
+    // capture-phase keys: route typing to the focused page control
+    {
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        let url_entry = url_entry.clone();
+        let status = status.clone();
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            // leave shortcuts (Ctrl/Alt/Meta) to the rest of the app
+            if mods.intersects(
+                gtk4::gdk::ModifierType::CONTROL_MASK
+                    | gtk4::gdk::ModifierType::ALT_MASK
+                    | gtk4::gdk::ModifierType::META_MASK,
+            ) {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let Some(tab) = current_tab(&tabs, &notebook) else {
+                return gtk4::glib::Propagation::Proceed;
+            };
+            let path = tab.page.borrow().focus_path.borrow().clone();
+            let Some(path) = path else {
+                return gtk4::glib::Propagation::Proceed;
+            };
+            match key {
+                gtk4::gdk::Key::BackSpace => {
+                    edit_focused_value(&tab.page, &path, |v| {
+                        v.pop();
+                    });
+                    return gtk4::glib::Propagation::Stop;
+                }
+                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
+                    submit_focused_form(&tab.page, &path, &url_entry, &status);
+                    return gtk4::glib::Propagation::Stop;
+                }
+                gtk4::gdk::Key::Escape => {
+                    tab.page.borrow().focus_path.borrow_mut().take();
+                    rerender_page(&tab.page);
+                    return gtk4::glib::Propagation::Stop;
+                }
+                _ => {
+                    if let Some(ch) = key.to_unicode() {
+                        if !ch.is_control() {
+                            edit_focused_value(&tab.page, &path, |v| v.push(ch));
+                            return gtk4::glib::Propagation::Stop;
+                        }
+                    }
+                    gtk4::glib::Propagation::Proceed
+                }
+            }
+        });
+        window.add_controller(keys);
+    }
+
     // ---- developer tools panel (B1): console / DOM / storage ----
     let devtools = Rc::new(devtools::Devtools::build(&tabs, &notebook));
     vbox.insert_child_after(&devtools.root, Some(&notebook));
@@ -422,6 +488,10 @@ fn build_ui(app: &Application) {
                                 p.css_cache.lock().unwrap().clear();
                                 p.js_cache.lock().unwrap().clear();
                                 p.img_cache.lock().unwrap().clear();
+                                // new page: no focused control / typed values
+                                p.focus_path.borrow_mut().take();
+                                p.input_values.borrow_mut().clear();
+                                p.checked_paths.borrow_mut().clear();
                             }
                             status.set_label(&format!("loaded {}", url));
                             let w = gtk4::prelude::WidgetExt::width(&tab.webview) as f64;
@@ -545,6 +615,9 @@ fn make_tab(
         render_seq: Cell::new(0),
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
         tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        focus_path: Rc::new(RefCell::new(None)),
+        input_values: Rc::new(RefCell::new(std::collections::HashMap::new())),
+        checked_paths: Rc::new(RefCell::new(std::collections::HashMap::new())),
     }));
     webview.set_page(page.clone());
 
@@ -725,6 +798,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
     let img_cache = page.borrow().img_cache.clone();
     let dom_slot = page.borrow().dom.clone();
     let tree_slot = page.borrow().tree.clone();
+    // clone the control state out (Rc is not Send) so the worker can apply it
+    let (focus_path, input_values, checked_paths) = {
+        let p = page.borrow();
+        let focus = p.focus_path.borrow().clone();
+        let values = p.input_values.borrow().clone();
+        let checked = p.checked_paths.borrow().clone();
+        (focus, values, checked)
+    };
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
         let mut doc = if ctype.contains("xml")
@@ -840,10 +921,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64) {
         if let Some(nav) = engine.take_navigation() {
             inbox().lock().unwrap().push(InboxMsg::Navigate { tab_id, url: nav });
         }
-        let doc = std::mem::replace(
+        let mut doc = std::mem::replace(
             &mut *engine.host.doc.borrow_mut(),
             donnatella_dom::Document::new(),
         );
+        // re-apply interactive control state (typed values, toggled
+        // checkboxes, focus ring) onto the post-script DOM so it survives
+        // re-renders; keyed by DOM path, which is stable for identical HTML
+        apply_control_state(&mut doc, &focus_path, &input_values, &checked_paths);
         eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
 
         // fetch + decode <img> resources (http(s)/file/data:), cached per tab
@@ -984,8 +1069,159 @@ fn ancestor_element(doc: &donnatella_dom::Document, mut node: donnatella_dom::No
     }
 }
 
+/// DOM path of `node`: child indices from the document node down to it.
+/// Stable across re-parses of identical HTML, so it can key UI state.
+fn node_path(doc: &donnatella_dom::Document, mut node: donnatella_dom::NodeId) -> Vec<usize> {
+    let mut path = Vec::new();
+    while let Some(p) = doc.parent(node) {
+        let idx = doc.children(p).iter().position(|&c| c == node).unwrap_or(0);
+        path.push(idx);
+        node = p;
+    }
+    path.reverse();
+    path
+}
+
+/// Inverse of [`node_path`].
+fn path_to_node(doc: &donnatella_dom::Document, path: &[usize]) -> Option<donnatella_dom::NodeId> {
+    let mut node = donnatella_dom::DOCUMENT_NODE;
+    for &i in path {
+        node = *doc.children(node).get(i)?;
+    }
+    Some(node)
+}
+
+/// Walk up from `node`; return the first ancestor-or-self <input>/<textarea>.
+fn ancestor_control(doc: &donnatella_dom::Document, mut node: donnatella_dom::NodeId) -> Option<donnatella_dom::NodeId> {
+    loop {
+        if let donnatella_dom::NodeKind::Element { name, .. } = doc.kind(node) {
+            if name == "input" || name == "textarea" {
+                return Some(node);
+            }
+        }
+        match doc.parent(node) {
+            Some(p) => node = p,
+            None => return None,
+        }
+    }
+}
+
+/// Text-like control (accepts typed input)?
+fn control_is_textlike(doc: &donnatella_dom::Document, node: donnatella_dom::NodeId) -> bool {
+    match doc.element_name(node) {
+        Some("textarea") => true,
+        Some("input") => {
+            let ty = doc
+                .get_attribute(node, "type")
+                .map(|t| t.to_ascii_lowercase())
+                .unwrap_or_default();
+            matches!(
+                ty.as_str(),
+                "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Checkbox/radio control?
+fn control_is_check(doc: &donnatella_dom::Document, node: donnatella_dom::NodeId) -> bool {
+    doc.element_name(node) == Some("input")
+        && doc
+            .get_attribute(node, "type")
+            .map(|t| {
+                let t = t.to_ascii_lowercase();
+                t == "checkbox" || t == "radio"
+            })
+            .unwrap_or(false)
+}
+
+/// Apply interactive control state (typed values, toggled checkboxes,
+/// focus marker) onto a freshly parsed/post-script DOM, keyed by DOM path.
+fn apply_control_state(
+    doc: &mut donnatella_dom::Document,
+    focus: &Option<Vec<usize>>,
+    values: &std::collections::HashMap<Vec<usize>, String>,
+    checked: &std::collections::HashMap<Vec<usize>, bool>,
+) {
+    for (path, val) in values {
+        if let Some(n) = path_to_node(doc, path) {
+            if doc.element_name(n) == Some("textarea") {
+                doc.set_text_content(n, val);
+            } else {
+                doc.set_attribute(n, "value", val);
+            }
+        }
+    }
+    for (path, on) in checked {
+        if let Some(n) = path_to_node(doc, path) {
+            if *on {
+                doc.set_attribute(n, "checked", "");
+            } else {
+                doc.remove_attribute(n, "checked");
+            }
+        }
+    }
+    if let Some(path) = focus {
+        if let Some(n) = path_to_node(doc, path) {
+            doc.set_attribute(n, "focused", "");
+        }
+    }
+}
+
+/// Re-render the current page at its last width (after control state changed).
+fn rerender_page(page: &Rc<RefCell<PageState>>) {
+    let (tab_id, w) = {
+        let p = page.borrow();
+        (p.tab_id, p.last_width.get())
+    };
+    render_page(tab_id, page, if w > 0.0 { w } else { 960.0 });
+}
+
+/// Apply an edit to the focused control's typed value, then re-render.
+fn edit_focused_value(
+    page: &Rc<RefCell<PageState>>,
+    path: &[usize],
+    edit: impl FnOnce(&mut String),
+) {
+    {
+        let p = page.borrow();
+        let mut vals = p.input_values.borrow_mut();
+        let e = vals.entry(path.to_vec()).or_default();
+        edit(e);
+    }
+    rerender_page(page);
+}
+
+/// Enter in a focused control: submit the enclosing form (GET).
+fn submit_focused_form(
+    page: &Rc<RefCell<PageState>>,
+    path: &[usize],
+    url_entry: &Entry,
+    status: &Label,
+) {
+    let dom_slot = page.borrow().dom.clone();
+    let doc = { dom_slot.lock().unwrap().1.take() };
+    let Some(mut doc) = doc else { return };
+    {
+        let p = page.borrow();
+        let focus = p.focus_path.borrow().clone();
+        let values = p.input_values.borrow().clone();
+        let checked = p.checked_paths.borrow().clone();
+        apply_control_state(&mut doc, &focus, &values, &checked);
+    }
+    let url = path_to_node(&doc, path)
+        .and_then(|n| ancestor_element(&doc, n, "form"))
+        .map(|f| form_get_url(&doc, f));
+    dom_slot.lock().unwrap().1 = Some(doc);
+    if let Some(url) = url {
+        let tab_id = page.borrow().tab_id;
+        load_url(tab_id, page, url, url_entry, status);
+    }
+}
+
 /// Hit test the last rendered tree at widget coords and act: navigate for
-/// links, submit for form buttons.
+/// links, submit for form buttons, focus/toggle form controls.
 fn handle_click(
     page: &Rc<RefCell<PageState>>,
     x: f64,
@@ -996,10 +1232,9 @@ fn handle_click(
     let hit = {
         let p = page.borrow();
         let tree_guard = p.tree.lock().unwrap();
-        let r = tree_guard
+        tree_guard
             .as_ref()
-            .and_then(|t| donnatella_layout::hit_test(&t.root, x, y));
-        r
+            .and_then(|t| donnatella_layout::hit_test(&t.root, x, y))
     };
     let Some(hit) = hit else { return };
     // take the DOM snapshot (devtools slot) for ancestor walks
@@ -1011,6 +1246,42 @@ fn handle_click(
     let Some(doc) = doc else {
         return;
     };
+    // form control interaction first: focus text inputs, toggle checkboxes
+    if let Some(ctrl) = ancestor_control(&doc, hit) {
+        let path = node_path(&doc, ctrl);
+        if control_is_textlike(&doc, ctrl) {
+            {
+                let p = page.borrow();
+                p.focus_path.borrow_mut().replace(path.clone());
+                p.input_values
+                    .borrow_mut()
+                    .entry(path)
+                    .or_insert_with(|| doc.get_attribute(ctrl, "value").unwrap_or("").to_string());
+            }
+            let dom_slot = page.borrow().dom.clone();
+            dom_slot.lock().unwrap().1 = Some(doc);
+            rerender_page(page);
+            return;
+        }
+        if control_is_check(&doc, ctrl) {
+            {
+                let p = page.borrow();
+                let mut cp = p.checked_paths.borrow_mut();
+                let cur = cp
+                    .entry(path)
+                    .or_insert_with(|| doc.has_attribute(ctrl, "checked"));
+                *cur = !*cur;
+                p.focus_path.borrow_mut().take();
+            }
+            let dom_slot = page.borrow().dom.clone();
+            dom_slot.lock().unwrap().1 = Some(doc);
+            rerender_page(page);
+            return;
+        }
+    } else {
+        // clicked non-control content: blur any focused control
+        page.borrow().focus_path.borrow_mut().take();
+    }
     let result = (|| -> Option<String> {
         // link?
         if let Some(a) = ancestor_element(&doc, hit, "a") {
@@ -1222,4 +1493,89 @@ fn show_source(window: &ApplicationWindow, tabs: &Rc<RefCell<Vec<Tab>>>, noteboo
     vbox.append(&sw);
     win.set_child(Some(&vbox));
     win.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORM_HTML: &str = r#"<!DOCTYPE html>
+<html><head><title>t</title></head>
+<body>
+<form action="/search" method="get">
+  <input type="text" name="q" value="">
+  <input type="checkbox" name="hl" checked>
+  <input type="submit" value="Go">
+</form>
+</body></html>"#;
+
+    fn form_doc() -> donnatella_dom::Document {
+        let mut doc = donnatella_html::parse(FORM_HTML);
+        doc.url = Some("https://example.com/".to_string());
+        doc
+    }
+
+    #[test]
+    fn node_path_round_trip() {
+        let doc = form_doc();
+        let inputs = doc.get_elements_by_tag_name("input");
+        assert_eq!(inputs.len(), 3);
+        for &inp in &inputs {
+            let path = node_path(&doc, inp);
+            assert_eq!(path_to_node(&doc, &path), Some(inp));
+        }
+        // distinct nodes -> distinct paths
+        let p0 = node_path(&doc, inputs[0]);
+        let p1 = node_path(&doc, inputs[1]);
+        assert_ne!(p0, p1);
+    }
+
+    #[test]
+    fn control_classification() {
+        let doc = form_doc();
+        let inputs = doc.get_elements_by_tag_name("input");
+        assert!(control_is_textlike(&doc, inputs[0]));
+        assert!(control_is_check(&doc, inputs[1]));
+        assert!(!control_is_textlike(&doc, inputs[1]));
+        assert!(!control_is_check(&doc, inputs[0]));
+        assert!(!control_is_textlike(&doc, inputs[2])); // submit
+        // default type (missing) is text
+        let mut d2 = donnatella_html::parse("<input name=x>");
+        let i = d2.get_elements_by_tag_name("input")[0];
+        assert!(control_is_textlike(&d2, i));
+    }
+
+    #[test]
+    fn apply_control_state_and_submit() {
+        let mut doc = form_doc();
+        let q = doc.get_elements_by_tag_name("input")[0];
+        let qpath = node_path(&doc, q);
+        let hl = doc.get_elements_by_tag_name("input")[1];
+        let hlpath = node_path(&doc, hl);
+        let mut values = std::collections::HashMap::new();
+        values.insert(qpath.clone(), "midnightbsd rocks".to_string());
+        let mut checked = std::collections::HashMap::new();
+        checked.insert(hlpath.clone(), false); // user unchecked it
+        let focus = Some(qpath.clone());
+        apply_control_state(&mut doc, &focus, &values, &checked);
+        // typed value visible on the element
+        assert_eq!(doc.get_attribute(q, "value"), Some("midnightbsd rocks"));
+        // unchecked override applied
+        assert!(doc.get_attribute(hl, "checked").is_none());
+        // focus marker set
+        assert!(doc.has_attribute(q, "focused"));
+        // form submission contains typed value, excludes unchecked box
+        let form = doc.get_elements_by_tag_name("form")[0];
+        let url = form_get_url(&doc, form);
+        assert!(url.starts_with("https://example.com/search?"), "url={url}");
+        assert!(url.contains("q=midnightbsd+rocks"), "url={url}");
+        assert!(!url.contains("hl="), "url={url}");
+    }
+
+    #[test]
+    fn url_encode_spaces_and_unicode() {
+        assert_eq!(url_encode("a b"), "a+b");
+        assert_eq!(url_encode("héllo"), "h%C3%A9llo");
+        assert_eq!(url_encode("a/b?c=d&e"), "a%2Fb%3Fc%3Dd%26e");
+    }
 }

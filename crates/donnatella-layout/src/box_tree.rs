@@ -481,6 +481,9 @@ pub struct BoxNode {
     pub alt_text: Option<String>,
     /// label of a form control (input `value`, button/select/textarea text)
     pub control_label: Option<String>,
+    /// the element currently has focus (browser sets the `focused`
+    /// attribute on the element); painted as a focus ring on controls
+    pub focused: bool,
     /// `colspan` of a table cell (1 = normal)
     pub colspan: usize,
     /// `rowspan` of a table cell (1 = normal)
@@ -515,6 +518,7 @@ impl BoxNode {
             attr_size: None,
             alt_text: None,
             control_label: None,
+            focused: false,
             colspan: 1,
             rowspan: 1,
             col_widths: Vec::new(),
@@ -1355,6 +1359,7 @@ fn build_children_with(
                         Some(doc.text_content(child).trim().to_string())
                     };
                     b.control_label = label;
+                    b.focused = doc.has_attribute(child, "focused");
                 }
                 if is_img {
                     if let Some(&(nw, nh)) = natural.get(&child) {

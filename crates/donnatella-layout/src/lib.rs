@@ -165,7 +165,10 @@ pub fn build_and_layout_with_images_vh(
 /// point is outside the root box. Used by the front end for link clicks,
 /// form submits and devtools hover highlight.
 pub fn hit_test(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
-    if x < b.x || x > b.x + b.width || y < b.y || y > b.y + b.height {
+    let contained = x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height;
+    // zero-size containers (line boxes, empty cells) are layout artifacts:
+    // don't reject on their bounds, but don't claim the point themselves
+    if !contained && b.width > 0.0 && b.height > 0.0 {
         return None;
     }
     if b.props.visibility == Visibility::Hidden {
@@ -177,6 +180,9 @@ pub fn hit_test(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
         if let Some(n) = hit_test(c, x, y) {
             found = Some(n);
         }
+    }
+    if !contained {
+        return found;
     }
     found.or(b.element)
 }

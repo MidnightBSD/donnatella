@@ -521,8 +521,14 @@ fn paint_box_inner(
                 cr.rectangle(b.x, b.y, b.width, b.height);
                 cr.set_source_rgb(1.0, 1.0, 1.0);
                 cr.fill_preserve().unwrap();
-                cr.set_source_rgb(0.46, 0.46, 0.46);
-                cr.set_line_width(1.0);
+                if b.focused {
+                    // focus ring
+                    cr.set_source_rgb(0.10, 0.45, 0.91);
+                    cr.set_line_width(2.0);
+                } else {
+                    cr.set_source_rgb(0.46, 0.46, 0.46);
+                    cr.set_line_width(1.0);
+                }
                 cr.stroke().unwrap();
             }
             if !label.is_empty() {
