@@ -1065,6 +1065,37 @@ fn hit_test_reaches_control_inside_zero_width_line() {
     assert_eq!(Some(input), Some(hit), "hit should be the <input> element");
 }
 
+#[test]
+fn abs_bottom_with_indefinite_cb_height_is_finite() {
+    // regression: position:absolute with `bottom:` and no positioned ancestor
+    // used to compute y = cbh(inf) - ... = inf, making content_height inf and
+    // the cairo surface creation fail ("Invalid Size") — yahoo.com hit this
+    let doc = donnatella_html::parse(
+        "<body><div style=\"position:absolute; bottom:12px; left:8px; width:40px; height:40px\">x</div><p>hi</p></body>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    fn all_finite(b: &BoxNode) -> bool {
+        b.x.is_finite()
+            && b.y.is_finite()
+            && b.width.is_finite()
+            && b.height.is_finite()
+            && b.children.iter().all(all_finite)
+    }
+    assert!(all_finite(&tree.root), "all box geometry must be finite");
+    let ch = donnatella_layout::BoxTree { root: tree.root.clone() };
+    let _ = ch;
+    // content height must be finite too (recompute like the renderer does)
+    fn max_bottom(b: &BoxNode, acc: &mut f64) {
+        *acc = acc.max(b.y + b.height);
+        for c in &b.children {
+            max_bottom(c, acc);
+        }
+    }
+    let mut acc = tree.root.height;
+    max_bottom(&tree.root, &mut acc);
+    assert!(acc.is_finite(), "content height must be finite, got {}", acc);
+}
+
 // ---------------------------------------------------------------- phase 8: flexbox
 
 use donnatella_layout::Display;

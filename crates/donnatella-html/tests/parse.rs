@@ -385,3 +385,48 @@ fn multiple_tables_in_body_stay_in_body() {
     assert_eq!(doc.parent(tables[1]), Some(body), "second table must stay in body");
     assert_eq!(doc.get_elements_by_tag_name("td").len(), 2);
 }
+
+#[test]
+fn div_inside_button_stays_in_body() {
+    // regression: a <div> (or any block) inside <button> used to make
+    // in_button_scope("p") true (button counted as a target), so
+    // pop_until("p") popped body/html and everything after the button
+    // landed outside <body> (yahoo.com rendered empty because of this)
+    let doc = parse("<body><button><span></span><div class=\"tip\">hello</div></button><p>after</p></body>");
+    let body = doc.body().unwrap();
+    let divs = doc.get_elements_by_tag_name("div");
+    assert_eq!(divs.len(), 1);
+    let mut n = divs[0];
+    let mut in_body = false;
+    loop {
+        if n == body {
+            in_body = true;
+            break;
+        }
+        match doc.parent(n) {
+            Some(p) => n = p,
+            None => break,
+        }
+    }
+    assert!(in_body, "div inside <button> must remain inside <body>");
+    let ps = doc.get_elements_by_tag_name("p");
+    assert_eq!(ps.len(), 1);
+    assert_eq!(doc.parent(ps[0]), Some(body), "<p> after </button> must stay in body");
+    assert_eq!(doc.text_content(divs[0]), "hello");
+}
+
+#[test]
+fn button_scope_boundary_is_button_not_target() {
+    // <p> inside <button>: p IS in button scope (button is above p? no:
+    // scope walks from top: p found first -> true). <p> OUTSIDE a button
+    // but with a <button> deeper... use: body > button > (closed) ... p
+    // p after the button is NOT in button scope.
+    let doc = parse("<body><button>b</button><p>after</p><div><p>inner</p></div></body>");
+    let ps = doc.get_elements_by_tag_name("p");
+    assert_eq!(ps.len(), 2);
+    // serialize and make sure nothing landed after </body>
+    let s = donnatella_dom::serialize_document(&doc);
+    let pos = s.find("</body></html>").expect("body close");
+    let rest = s[pos + "</body></html>".len()..].trim();
+    assert!(rest.is_empty(), "content after </body></html>: {:?}", &rest[..rest.len().min(80)]);
+}

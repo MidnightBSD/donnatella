@@ -258,8 +258,21 @@ impl TreeBuilder {
         false
     }
 
+    /// "has an element in button scope": like default scope, but `button`
+    /// is an additional *boundary* (it does not count as a target unless
+    /// it is the target itself).
     pub fn in_button_scope(&self, target: &str) -> bool {
-        self.in_scope(&[target, "button"])
+        for &id in self.stack.iter().rev() {
+            if let Some(name) = self.doc.element_name(id) {
+                if name == target && self.is_html_element(id) {
+                    return true;
+                }
+                if (name == "button" && self.is_html_element(id)) || self.is_special(id) {
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     pub fn generate_implied_end_tags(&mut self, except: Option<&str>) {

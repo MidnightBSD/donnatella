@@ -1727,7 +1727,13 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
         let y = if let Some(to) = top {
             cby + mt + to
         } else if let Some(bo) = bottom {
-            cby + cbh - mb - bo - h
+            if cbh.is_finite() {
+                cby + cbh - mb - bo - h
+            } else {
+                // indefinite containing-block height: `bottom` cannot be
+                // resolved; use the static position instead of infinity
+                cby + mt
+            }
         } else {
             cby + mt
         };
@@ -1765,7 +1771,13 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
     let y = if let Some(to) = top {
         cby + mt + to
     } else if let Some(bo) = bottom {
-        cby + cbh - mb - bo - specified_h.unwrap_or(0.0)
+        if cbh.is_finite() {
+            cby + cbh - mb - bo - specified_h.unwrap_or(0.0)
+        } else {
+            // indefinite containing-block height: `bottom` cannot be
+            // resolved; use the static position instead of infinity
+            cby + mt
+        }
     } else {
         cby + mt
     };

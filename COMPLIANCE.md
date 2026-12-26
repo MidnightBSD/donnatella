@@ -388,3 +388,27 @@ Reproduce: `sh tools/wpt/run_reftests.sh /path/to/wpt ./target/debug/donnatella-
   `display:none` div and injects results via JS, so the results page renders
   nearly empty until boa can run that script — pre-existing JS limitation,
   not a layout regression.
+
+## Update: yahoo.com renders (parser + layout fixes)
+
+- **HTML parser — `in_button_scope` boundary bug**: `in_button_scope(target)`
+  implemented "target in button scope" as `in_scope(&[target, "button"])`,
+  which counted `button` itself as a *target*. With `<button>…</button>` on
+  the stack, `in_button_scope("p")` wrongly returned true, so `close_p()` ran
+  `pop_until("p")` and popped `button`, `body` and `html` — everything after
+  a `<div>` inside a `<button>` (yahoo.com uses these in its header) landed
+  outside `<body>` and the whole page rendered empty. `in_button_scope` now
+  walks the stack treating `button` as a boundary, per spec. Regression
+  tests: `div_inside_button_stays_in_body`,
+  `button_scope_boundary_is_button_not_target`.
+- **Layout — abspos `bottom:` with indefinite containing block**: when an
+  absolutely positioned box has no positioned ancestor, the containing block
+  is the initial containing block; with unknown viewport height we passed
+  `cbh = inf`, so `y = cby + cbh - bottom - h` became `inf`, `content_height`
+  became `inf` and cairo surface creation failed ("Invalid Size"). `bottom`
+  with an indefinite CB height now falls back to the static position.
+  Regression test: `abs_bottom_with_indefinite_cb_height_is_finite`.
+- Result: yahoo.com (1.1 MB HTML, 635 KB Tailwind CSS, 26 webfonts, 180 images)
+  renders headless (1498x9268 PNG) and live on :0 (1024x10884). Known gap:
+  CSS grid (`display: grid`, Tailwind `grid-cols-*`) is not supported, so
+  the lg+ two-column layout falls back to single column.
