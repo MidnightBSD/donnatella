@@ -20,6 +20,9 @@ pub(super) enum Interface {
     Br,
     Paragraph,
     Heading,
+    IFrame,
+    Frame,
+    FrameSet,
 }
 
 impl Interface {
@@ -40,6 +43,9 @@ impl Interface {
             "br" => Some(Self::Br),
             "p" => Some(Self::Paragraph),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some(Self::Heading),
+            "iframe" => Some(Self::IFrame),
+            "frame" => Some(Self::Frame),
+            "frameset" => Some(Self::FrameSet),
             _ => None,
         }
     }
@@ -51,7 +57,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 12]);
+struct Prototypes([JsObject; 15]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -61,6 +67,7 @@ enum Reflection {
     Boolean,
     Unsigned,
     NullAsEmptyString,
+    Enumerated(&'static [&'static str], &'static str),
 }
 
 pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
@@ -74,6 +81,12 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     let align = ("align", "align", DomString);
     let width = ("width", "width", DomString);
     let height = ("height", "height", DomString);
+    let src = ("src", "src", UsvUrl);
+    let scrolling = ("scrolling", "scrolling", DomString);
+    let frame_border = ("frameBorder", "frameborder", DomString);
+    let long_desc = ("longDesc", "longdesc", UsvUrl);
+    let margin_height = ("marginHeight", "marginheight", NullAsEmptyString);
+    let margin_width = ("marginWidth", "marginwidth", NullAsEmptyString);
     for (interface, name, attributes) in [
         (
             Interface::Base,
@@ -136,6 +149,32 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
         (Interface::Br, "HTMLBRElement", &[("clear", "clear", DomString)][..]),
         (Interface::Paragraph, "HTMLParagraphElement", &[align][..]),
         (Interface::Heading, "HTMLHeadingElement", &[align][..]),
+        (
+            Interface::IFrame,
+            "HTMLIFrameElement",
+            &[
+                src, name, width, height, align, scrolling, frame_border, long_desc,
+                margin_height, margin_width, ("srcdoc", "srcdoc", DomString),
+                ("allow", "allow", DomString), ("allowFullscreen", "allowfullscreen", Boolean),
+                ("loading", "loading", Enumerated(&["eager", "lazy"], "eager")),
+                ("referrerPolicy", "referrerpolicy", Enumerated(&[
+                    "", "no-referrer", "no-referrer-when-downgrade", "same-origin",
+                    "origin", "strict-origin", "origin-when-cross-origin",
+                    "strict-origin-when-cross-origin", "unsafe-url",
+                ], "")),
+            ][..],
+        ),
+        (
+            Interface::Frame,
+            "HTMLFrameElement",
+            &[src, name, scrolling, frame_border, long_desc, margin_height, margin_width,
+                ("noResize", "noresize", Boolean)][..],
+        ),
+        (
+            Interface::FrameSet,
+            "HTMLFrameSetElement",
+            &[("rows", "rows", DomString), ("cols", "cols", DomString)][..],
+        ),
     ] {
         let prototype = &prototypes[interface as usize];
         let name = js_string!(name);
@@ -184,6 +223,12 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
                     Boolean => Ok(value.is_some().into()),
                     Unsigned => Ok(value.and_then(parse_unsigned).unwrap_or(0).into()),
                     DomString | NullAsEmptyString => Ok(JsString::from(value.unwrap_or("")).into()),
+                    Enumerated(keywords, fallback) => {
+                        let keyword = value.and_then(|value| {
+                            keywords.iter().copied().find(|keyword| keyword.eq_ignore_ascii_case(value))
+                        }).unwrap_or(fallback);
+                        Ok(JsString::from(keyword).into())
+                    }
                 }
             });
             let setter = NativeFunction::from_copy_closure(move |this, args, ctx| {

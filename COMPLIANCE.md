@@ -1273,6 +1273,14 @@ request ending in `?item=5?23,17` from a click at `(23, 17)` on the server map.
 
 ## Framesets and fallback
 
+Scripts can read and write reflected attributes through `HTMLFrameElement`,
+`HTMLFrameSetElement`, and `HTMLIFrameElement`. The bindings cover resolved
+source URLs, inline source markup, frame names, dimensions, scrolling,
+legacy border and margin attributes, and frameset rows and columns.
+Iframe policy attributes reflect their values. Child window and document
+objects, the sandbox token list, and iframe loading policies remain open.
+[HTML iframe interfaces](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element).
+
 HTML frameset parsing keeps nested `frameset` and void `frame` siblings in
 place. The browser lays out frame rows and columns using pixel, percentage,
 and relative tracks, including nested framesets, and renders child HTML and

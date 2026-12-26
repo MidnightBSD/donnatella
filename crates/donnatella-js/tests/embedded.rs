@@ -1,6 +1,45 @@
 use donnatella_js::JsEngine;
 
 #[test]
+fn frame_elements_reflect_attributes_in_html_and_xhtml() {
+    let markup = "<html xmlns='http://www.w3.org/1999/xhtml'><head><base href='/frames/' /></head>
+        <body><iframe id='inline' src='child.html'></iframe></body></html>";
+    for mut doc in [donnatella_html::parse(markup), donnatella_xml::parse(markup).unwrap()] {
+        doc.set_url(Some("https://example.test/path/index.html".into()));
+        let mut engine = JsEngine::new(doc).unwrap();
+        let result = engine.eval(r#"
+            const iframe = document.getElementById('inline');
+            const frame = document.createElement('frame');
+            const frameset = document.createElement('frameset');
+            iframe.srcdoc = '<p>embedded</p>';
+            iframe.allowFullscreen = true;
+            iframe.loading = 'LAZY';
+            iframe.referrerPolicy = 'Same-Origin';
+            iframe.marginWidth = null;
+            frame.src = 'legacy.html';
+            frame.longDesc = 'description.html';
+            frame.noResize = true;
+            frame.scrolling = 'no';
+            frameset.rows = '25%,*';
+            frameset.cols = '2*,*';
+            iframe instanceof HTMLIFrameElement &&
+                iframe.src === 'https://example.test/frames/child.html' &&
+                iframe.getAttribute('srcdoc') === '<p>embedded</p>' &&
+                iframe.hasAttribute('allowfullscreen') &&
+                iframe.loading === 'lazy' && iframe.getAttribute('loading') === 'LAZY' &&
+                iframe.referrerPolicy === 'same-origin' && iframe.getAttribute('marginwidth') === '' &&
+                frame instanceof HTMLFrameElement && frame.hasAttribute('noresize') &&
+                frame.src === 'https://example.test/frames/legacy.html' &&
+                frame.longDesc === 'https://example.test/frames/description.html' &&
+                frame.getAttribute('scrolling') === 'no' &&
+                frameset instanceof HTMLFrameSetElement &&
+                frameset.getAttribute('rows') === '25%,*' && frameset.getAttribute('cols') === '2*,*'
+        "#).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
+    }
+}
+
+#[test]
 fn embedded_elements_reflect_standard_and_legacy_attributes() {
     let mut doc = donnatella_html::parse(
         "<base href='/assets/'><object name='child' data='page.html' width='100%'></object>\

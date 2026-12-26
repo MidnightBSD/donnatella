@@ -279,7 +279,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if metadata != Some(metadata::Interface::Base) {
             accessor("href", el_get_href, Some(el_set_href))?;
         }
-        if metadata != Some(metadata::Interface::Embed) {
+        if !matches!(metadata, Some(metadata::Interface::Embed | metadata::Interface::IFrame | metadata::Interface::Frame)) {
             accessor("src", el_get_src, Some(el_set_src))?;
         }
         if is_video {
@@ -303,7 +303,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("onerror", el_get_image_error, Some(el_set_image_error))?;
         }
 
-        accessor("name", el_get_name, Some(el_set_name))?;
+        if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame)) {
+            accessor("name", el_get_name, Some(el_set_name))?;
+        }
         if is_form {
             accessor("onreset", output::get_reset_handler, Some(output::set_reset_handler))?;
         }
