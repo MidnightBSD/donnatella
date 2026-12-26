@@ -856,7 +856,9 @@ fn paint_box_inner(
         _ => {}
     }
     // `overflow: hidden` clips painting to the border box
-    let clip = b.props.overflow_hidden || b.table_cell_clip;
+    // controls clip their own label; clipping the box would halve the outline
+    // drawn along its edge
+    let clip = (b.props.overflow_hidden && b.control_label.is_none()) || b.table_cell_clip;
     if clip {
         cr.save().unwrap();
         cr.rectangle(b.x, b.y, b.width, b.height);
