@@ -27,6 +27,7 @@ use pango::prelude::*;
 use pango::{FontDescription, SCALE};
 use std::collections::HashMap;
 
+mod gradient;
 pub mod image;
 pub mod svg;
 pub mod webfont;
@@ -340,7 +341,7 @@ fn paint_box_inner(
     match b.kind {
         BoxKind::Marker if b.natural_size.is_some() => {
             if let Some(image) = b.element.and_then(|id| images.markers.get(&id)) {
-                paint_image(cr, image, b.x, b.y, b.width, b.height);
+                image.paint(cr, b);
             }
             return;
         }
@@ -750,7 +751,7 @@ pub fn layout_with_pango_and_marker_images_vh(
     let page = donnatella_layout::style_page(doc, css, Some(width), viewport_height);
     let markers = image::collect_marker_images(doc, &page.elements, loader);
     let element_sizes = elements.iter().map(|(&id, image)| (id, image.natural_size())).collect();
-    let marker_sizes = markers.iter().map(|(&id, image)| (id, image.natural_size())).collect();
+    let marker_sizes = markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
     let sizes = donnatella_layout::box_tree::ImageSizes {
         replaced: &element_sizes,
         markers: &marker_sizes,

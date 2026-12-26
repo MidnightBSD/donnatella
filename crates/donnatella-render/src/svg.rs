@@ -9,17 +9,82 @@
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{parse_color, Tokenizer};
 use donnatella_dom::{Document, NodeId};
+use donnatella_layout::box_tree::MarkerImageSize;
 
 use crate::image::Image;
 
+pub(crate) struct SvgImage {
+    doc: Document,
+    root: NodeId,
+}
+
+impl SvgImage {
+    pub(crate) fn parse(src: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(src).ok()?;
+        let doc = donnatella_xml::parse(text).ok()?;
+        let root = doc.document_element()?;
+        (doc.element_name(root)? == "svg").then_some(Self { doc, root })
+    }
+
+    pub(crate) fn intrinsic_size(&self) -> MarkerImageSize {
+        let width = svg_dimension(&self.doc, self.root, "width");
+        let height = svg_dimension(&self.doc, self.root, "height");
+        let ratio = width.zip(height).map(|(width, height)| width / height)
+            .or_else(|| svg_view_box(&self.doc, self.root).map(|[_, _, width, height]| width / height));
+        MarkerImageSize { width, height, ratio }
+    }
+
+    pub(crate) fn paint(&self, cr: &Context, x: f64, y: f64, width: f64, height: f64) {
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        cr.save().unwrap();
+        cr.rectangle(x, y, width, height);
+        cr.clip();
+        cr.translate(x, y);
+        paint_root_background(cr, &self.doc, self.root);
+        if let Some([vx, vy, vw, vh]) = svg_view_box(&self.doc, self.root) {
+            let scale = (width / vw).min(height / vh);
+            cr.translate((width - vw * scale) / 2.0 - vx * scale,
+                         (height - vh * scale) / 2.0 - vy * scale);
+            cr.scale(scale, scale);
+        }
+        draw_children(cr, &self.doc, self.root, &Paint::default());
+        cr.restore().unwrap();
+    }
+}
+
+fn svg_dimension(doc: &Document, root: NodeId, name: &str) -> Option<f64> {
+    let attr = doc.get_attribute(root, name)?;
+    let value: f64 = attr.trim().trim_end_matches("px").trim().parse().ok()?;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn svg_view_box(doc: &Document, root: NodeId) -> Option<[f64; 4]> {
+    let value = doc.get_attribute(root, "viewBox")?;
+    let values = value.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<f64>)
+        .collect::<Result<Vec<_>, _>>().ok()?;
+    let bounds: [f64; 4] = values.try_into().ok()?;
+    (bounds.iter().all(|v| v.is_finite()) && bounds[2] > 0.0 && bounds[3] > 0.0).then_some(bounds)
+}
+
+fn paint_root_background(cr: &Context, doc: &Document, root: NodeId) {
+    let Some(style) = doc.get_attribute(root, "style") else { return };
+    let color = donnatella_css::parse_declarations(style).into_iter()
+        .filter(|decl| matches!(decl.name.as_str(), "background" | "background-color"))
+        .filter_map(|decl| Some((decl.important, parse_color(&decl.value)?)))
+        .max_by_key(|(important, _)| *important);
+    if let Some((_, color)) = color {
+        crate::set_color(cr, color);
+        cr.paint().ok();
+    }
+}
+
 /// Rasterize SVG source to an RGBA8 image. Returns None on parse failure.
 pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
-    let text = std::str::from_utf8(src).ok()?;
-    let doc = donnatella_xml::parse(text).ok()?;
-    let root = doc.document_element()?;
-    if doc.element_name(root)? != "svg" {
-        return None;
-    }
+    let SvgImage { doc, root } = SvgImage::parse(src)?;
     let (w, h, vw, vh, vx, vy) = svg_geometry(&doc, root);
     if w <= 0.0 || h <= 0.0 {
         return None;
@@ -28,6 +93,7 @@ pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
     let cr = Context::new(&surface).ok()?;
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
     cr.paint().ok()?; // transparent background
+    paint_root_background(&cr, &doc, root);
     if vw > 0.0 && vh > 0.0 {
         let s = (w / vw).min(h / vh);
         cr.translate(-vx * s, -vy * s);
@@ -64,32 +130,10 @@ pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
 }
 
 fn svg_geometry(doc: &Document, root: NodeId) -> (f64, f64, f64, f64, f64, f64) {
-    let attr = |n: &str| doc.get_attribute(root, n).map(|s| s.to_string());
-    let parse_len = |s: Option<String>| -> f64 {
-        s.and_then(|v| {
-            let v = v.trim().trim_end_matches("px").trim();
-            v.parse::<f64>().ok()
-        })
-        .unwrap_or(0.0)
-    };
-    let (mut w, mut h) = (parse_len(attr("width")), parse_len(attr("height")));
-    let (mut vx, mut vy, mut vw, mut vh) = (0.0, 0.0, 0.0, 0.0);
-    if let Some(vb) = attr("viewBox") {
-        let nums: Vec<f64> = vb
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .filter_map(|t| t.parse().ok())
-            .collect();
-        if nums.len() == 4 {
-            (vx, vy, vw, vh) = (nums[0], nums[1], nums[2], nums[3]);
-        }
-    }
-    if w <= 0.0 {
-        w = if vw > 0.0 { vw } else { 300.0 };
-    }
-    if h <= 0.0 {
-        h = if vh > 0.0 { vh } else { 150.0 };
-    }
-    (w, h, vw, vh, vx, vy)
+    let [vx, vy, vw, vh] = svg_view_box(doc, root).unwrap_or([0.0, 0.0, 0.0, 0.0]);
+    let width = svg_dimension(doc, root, "width").unwrap_or(if vw > 0.0 { vw } else { 300.0 });
+    let height = svg_dimension(doc, root, "height").unwrap_or(if vh > 0.0 { vh } else { 150.0 });
+    (width, height, vw, vh, vx, vy)
 }
 
 #[derive(Clone, Debug)]

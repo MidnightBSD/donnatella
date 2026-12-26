@@ -1510,10 +1510,32 @@ pub fn build_box_tree_with(
     build_box_tree_full(doc, styles, &BTreeMap::new(), natural)
 }
 
+/// A marker image may supply dimensions, a ratio, both, or neither.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarkerImageSize {
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub ratio: Option<f64>,
+}
+
+impl MarkerImageSize {
+    /// The default object size for markers is a 1em square.
+    fn resolve(self, em: f64) -> (f64, f64) {
+        match (self.width, self.height, self.ratio) {
+            (Some(width), Some(height), _) => (width, height),
+            (Some(width), None, ratio) => (width, ratio.map_or(em, |ratio| width / ratio)),
+            (None, Some(height), ratio) => (ratio.map_or(em, |ratio| height * ratio), height),
+            (None, None, Some(ratio)) if ratio >= 1.0 => (em, em / ratio),
+            (None, None, Some(ratio)) => (em * ratio, em),
+            (None, None, None) => (em, em),
+        }
+    }
+}
+
 /// Intrinsic image sizes in CSS pixels, separated by their role in the box tree.
 pub struct ImageSizes<'a> {
     pub replaced: &'a std::collections::HashMap<NodeId, (u32, u32)>,
-    pub markers: &'a std::collections::HashMap<NodeId, (u32, u32)>,
+    pub markers: &'a std::collections::HashMap<NodeId, MarkerImageSize>,
 }
 
 /// Full version: also generates `:before`/`:after` pseudo-element boxes from
@@ -1681,7 +1703,7 @@ fn list_marker(
     ordinal: i32,
     style: Option<&ComputedStyle>,
     generated: Option<&str>,
-    image_size: Option<(u32, u32)>,
+    image_size: Option<MarkerImageSize>,
     counter_styles: &CounterStyles,
 ) -> Option<BoxNode> {
     use donnatella_css::{Token, Tokenizer};
@@ -1745,9 +1767,9 @@ fn list_marker(
         },
     );
     marker.text = text;
-    if let Some((width, height)) = image {
+    if let Some(size) = image {
         marker.element = item.element;
-        marker.natural_size = Some((f64::from(width), f64::from(height)));
+        marker.natural_size = Some(size.resolve(marker.props.font.size_px));
     }
     Some(marker)
 }

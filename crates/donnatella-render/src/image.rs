@@ -234,11 +234,52 @@ pub fn collect_background_images(
     out
 }
 
-/// Decoded list marker images keyed by the originating list item.
-pub type MarkerImages = HashMap<NodeId, std::sync::Arc<Image>>;
+/// A CSS marker image, ready for painting at its used size.
+pub struct MarkerImage(MarkerSource);
 
-/// Resolve marker image URLs using the same computed styles as layout.
-/// One decoded image can be shared by every item using that URL.
+enum MarkerSource {
+    Bitmap(Image),
+    Svg(crate::svg::SvgImage),
+    Gradient(crate::gradient::Gradient),
+}
+
+impl MarkerImage {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if looks_like_svg(bytes) {
+            return Some(Self(MarkerSource::Svg(crate::svg::SvgImage::parse(bytes)?)));
+        }
+        let image = decode_image(bytes)?;
+        (image.width > 0 && image.height > 0).then_some(Self(MarkerSource::Bitmap(image)))
+    }
+
+    pub(crate) fn intrinsic_size(&self) -> donnatella_layout::box_tree::MarkerImageSize {
+        use donnatella_layout::box_tree::MarkerImageSize;
+        match &self.0 {
+            MarkerSource::Bitmap(image) => MarkerImageSize {
+                width: Some(f64::from(image.width)),
+                height: Some(f64::from(image.height)),
+                ratio: None,
+            },
+            MarkerSource::Svg(svg) => svg.intrinsic_size(),
+            MarkerSource::Gradient(_) => MarkerImageSize::default(),
+        }
+    }
+
+    pub(crate) fn paint(&self, cr: &Context, box_node: &donnatella_layout::BoxNode) {
+        let (x, y, w, h) = (box_node.x, box_node.y, box_node.width, box_node.height);
+        match &self.0 {
+            MarkerSource::Bitmap(image) => paint_image(cr, image, x, y, w, h),
+            MarkerSource::Svg(svg) => svg.paint(cr, x, y, w, h),
+            MarkerSource::Gradient(gradient) => gradient.paint(cr, x, y, w, h, box_node.props.font.size_px),
+        }
+    }
+}
+
+/// CSS marker images keyed by the originating list item.
+pub type MarkerImages = HashMap<NodeId, std::sync::Arc<MarkerImage>>;
+
+/// Resolve marker images using the same computed styles as layout.
+/// Items using the same URL or gradient share one image resource.
 pub(crate) fn collect_marker_images(
     doc: &Document,
     styles: &std::collections::BTreeMap<NodeId, donnatella_css::ComputedStyle>,
@@ -246,7 +287,8 @@ pub(crate) fn collect_marker_images(
 ) -> MarkerImages {
     let base = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
     let mut images = HashMap::new();
-    let mut cache = HashMap::new();
+    let mut urls = HashMap::new();
+    let mut gradients = HashMap::new();
     for (&id, style) in styles {
         if !style.get("display").is_some_and(|display| {
             display.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("list-item"))
@@ -255,18 +297,22 @@ pub(crate) fn collect_marker_images(
         }
         let Some(value) = style.get("list-style-image") else { continue };
         let tokens = donnatella_css::Tokenizer::tokenize(value);
-        let [donnatella_css::Token::Url(url)] = tokens.as_slice() else { continue };
-        if url.is_empty() {
-            continue;
-        }
-        let absolute = base.as_ref()
-            .and_then(|base| base.join(url).ok())
-            .map_or_else(|| url.clone(), |url| url.to_string());
-        let decoded = cache.entry(absolute).or_insert_with_key(|url| {
-            loader(url).and_then(|bytes| decode_image(&bytes))
-                .filter(|image| image.width != 0 && image.height != 0)
-                .map(std::sync::Arc::new)
-        });
+        let decoded = match tokens.as_slice() {
+            [donnatella_css::Token::Url(url)] if !url.is_empty() => {
+                let absolute = base.as_ref()
+                    .and_then(|base| base.join(url).ok())
+                    .map_or_else(|| url.clone(), |url| url.to_string());
+                urls.entry(absolute).or_insert_with_key(|url| {
+                    loader(url).and_then(|bytes| MarkerImage::decode(&bytes)).map(std::sync::Arc::new)
+                })
+            }
+            [donnatella_css::Token::Function(_), ..] => gradients.entry(value).or_insert_with(|| {
+                crate::gradient::Gradient::parse(&tokens).map(|gradient| {
+                    std::sync::Arc::new(MarkerImage(MarkerSource::Gradient(gradient)))
+                })
+            }),
+            _ => continue,
+        };
         if let Some(image) = decoded {
             images.insert(id, image.clone());
         }

@@ -19,8 +19,9 @@ and block layout code with the grid work.
   The [implementation results](COMPLIANCE.md#css-lists-implementation-milestone)
   record individual test changes and remaining gaps.
 - List shorthands, string values, relative image URLs, marker boxes, basic
-  `::marker` styles, and URL marker resources are implemented. Outside
-  alignment, writing modes, and gradient image markers still need work.
+  `::marker` styles, URL marker resources, and linear and centered radial
+  gradient markers are implemented. Outside alignment, writing modes, and
+  remaining gradient syntax still need work.
 - HTML ordinals and CSS counter operations, including generated content, are
   wired into box construction. Integer counter declarations are validated before
   cascade selection with the same grammar the evaluator uses. Counter values

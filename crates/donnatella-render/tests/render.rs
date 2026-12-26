@@ -324,3 +324,54 @@ fn list_marker_images_use_distinct_resources_and_fall_back() {
     assert_eq!(pixel(outside_marker.x + 5.0, outside_marker.y + 3.0), [255, 0, 0, 255]);
     assert_eq!(pixel(outside_item.x, outside_item.y), [0, 0, 255, 255]);
 }
+
+#[test]
+fn size_less_gradient_and_svg_markers_use_marker_font_size() {
+    use donnatella_render::ImageResources;
+    use std::collections::HashMap;
+
+    let doc = donnatella_html::parse("<ul><li class=gradient>gradient</li><li class=svg>svg</li><li class=ratio>ratio</li></ul>");
+    let css = r#"
+        li { font-size: 20px; list-style-type: none }
+        .gradient { list-style-image: radial-gradient(blue, blue) }
+        .svg { list-style-image: url(background.svg) }
+        .ratio { list-style-image: url(ratio.svg) }
+        .gradient::marker, .svg::marker { font-size: 1.5em }
+    "#;
+    let metrics = PangoMetrics::new();
+    let elements = HashMap::new();
+    let (tree, markers) = donnatella_render::layout_with_pango_and_marker_images_vh(
+        &doc, css, 240.0, None, &metrics, &elements, &|url| {
+            let source = match url {
+                "background.svg" => r#"<svg xmlns="http://www.w3.org/2000/svg" style="background: blue"/>"#,
+                "ratio.svg" => r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20" style="background: blue"/>"#,
+                _ => return None,
+            };
+            Some(source.as_bytes().to_vec())
+        },
+    );
+    fn collect_markers<'a>(node: &'a donnatella_layout::BoxNode, markers: &mut Vec<&'a donnatella_layout::BoxNode>) {
+        if let Some(marker) = &node.outside_marker {
+            markers.push(marker);
+        }
+        for child in &node.children {
+            collect_markers(child, markers);
+        }
+    }
+    let mut boxes = Vec::new();
+    collect_markers(&tree.root, &mut boxes);
+    assert_eq!(boxes.iter().map(|b| (b.width, b.height)).collect::<Vec<_>>(),
+               [(30.0, 30.0), (30.0, 30.0), (20.0, 10.0)]);
+    let resources = ImageResources { elements: &elements, markers: &markers };
+    let mut surface = donnatella_render::render_to_surface_with_resources(
+        240, 160, &tree, resources, &metrics,
+    ).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    for marker in boxes {
+        let x = (marker.x + marker.width / 2.0) as usize;
+        let y = (marker.y + marker.height / 2.0) as usize;
+        let offset = y * stride + x * 4;
+        assert_eq!(&data[offset..offset + 4], [255, 0, 0, 255]);
+    }
+}

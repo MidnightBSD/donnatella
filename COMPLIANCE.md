@@ -248,7 +248,8 @@ Newly supported in the cascade → box tree → layout → paint pipeline
 - **Lists**: `display: list-item` supports block and inline flow forms.
   Inside markers participate in inline layout. Outside markers use the item's
   top-left placement approximation. List shorthands expand before the cascade.
-  Marker boxes support string values, URL images, and basic `::marker` content,
+  Marker boxes support string values, URL images, linear and centered radial
+  gradients, and basic `::marker` content,
   color, and font styling. Ordered lists use signed document-order counters,
   including `ol[start]`, `ol[reversed]`, and `li[value]`. CSS reset, increment,
   set, and generated `counter()`/`counters()` share that evaluator. Invalid
@@ -256,8 +257,9 @@ Newly supported in the cascade → box tree → layout → paint pipeline
   values are supported. CSS math functions in counter values are pending. Built-in
   formatting includes Latin, Greek, Roman, Armenian, and Georgian. Author
   counter styles support extends and text-based cyclic, fixed, and symbolic
-  systems. Gradient marker images, complete outside-marker geometry, and the
-  remaining counter-style descriptors and systems are pending.
+  systems. Explicit radial centers and radii, gradient interpolation hints,
+  complete outside-marker geometry, and the remaining counter-style
+  descriptors and systems are pending.
 - **`@media`**: proper `not`/`only`/`and` prelude logic, media types
   (`all`/`screen` match, others don't), and features `min/max-width`,
   `width`, `min/max-height`, `height` (viewport height threaded through
