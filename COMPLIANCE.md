@@ -1357,3 +1357,22 @@ shim. An isolated GTK test verified that assigning `object.data` loaded a
 child document and that its links still navigated. Child-document DOM and
 window access, `getSVGDocument()`, and obsolete plugin execution remain open.
 [HTML embedded elements](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).
+
+### Top-level fragment navigation
+
+A same-document hyperlink changes the URL and scrolls to the indicated
+element without fetching the document again. The browser matches IDs before
+legacy anchor names and tries the literal fragment before decoding percent
+escapes as UTF-8. An empty fragment or an unmatched case-insensitive
+`top` fragment scrolls to the start. Cross-document links scroll after the
+new page has been laid out. Back and Forward traverse fragment entries
+without fetching the current document again. They scroll to the entry's
+fragment or the start of the document.
+
+An isolated GTK test verified a legacy named anchor, a percent-encoded UTF-8
+ID, Back and Forward, a script reading the updated document URL, and
+fragment scrolling on initial load. Each document was fetched once.
+The Rust tests cover precedence, case matching, invalid UTF-8, and empty
+inline landmarks. CSS `:target`, hash-change events, arbitrary scroll
+position restoration, and embedded-document fragment scrolling remain open.
+[HTML fragment scrolling](https://html.spec.whatwg.org/multipage/browsing-the-web.html#scrolling-to-a-fragment).

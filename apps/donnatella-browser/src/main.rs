@@ -23,6 +23,7 @@ mod media;
 mod form_widgets;
 mod page_runtime;
 mod forms;
+mod fragment;
 mod frames;
 mod image_map;
 mod link_focus;
@@ -53,11 +54,19 @@ const HOME_HTML: &str = "<!DOCTYPE html><html><head><title>Donnatella home</titl
 or a local <a href=\"file:///tmp/demo.html\">file</a>.</p></body></html>";
 
 /// Messages from worker threads to the UI thread.
+#[derive(Clone, Copy)]
+enum HistoryAction {
+    Push,
+    Traverse(usize),
+    Reload,
+}
+
 enum InboxMsg {
     Loaded {
         tab_id: usize,
         seq: u64,
         requested_url: String,
+        history: HistoryAction,
         url: String,
         html: String,
         content_type: String,
@@ -97,6 +106,7 @@ enum InboxMsg {
     },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, navigation: u64, url: String },
+    FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
     InlinePostLoaded {
         tab_id: usize,
         navigation: u64,
@@ -555,18 +565,7 @@ fn build_ui(app: &Application) {
         let status = status.clone();
         move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
-                let url = {
-                    let mut p = tab.page.borrow_mut();
-                    if p.history_pos > 0 {
-                        p.history_pos -= 1;
-                        Some(p.history[p.history_pos].clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(url) = url {
-                    load_url(tab.id, &tab.page, url, &url_entry, &status);
-                }
+                traverse_history(&tab, -1, &url_entry, &status);
             }
         }
     });
@@ -577,18 +576,7 @@ fn build_ui(app: &Application) {
         let status = status.clone();
         move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
-                let url = {
-                    let mut p = tab.page.borrow_mut();
-                    if p.history_pos + 1 < p.history.len() {
-                        p.history_pos += 1;
-                        Some(p.history[p.history_pos].clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(url) = url {
-                    load_url(tab.id, &tab.page, url, &url_entry, &status);
-                }
+                traverse_history(&tab, 1, &url_entry, &status);
             }
         }
     });
@@ -600,7 +588,9 @@ fn build_ui(app: &Application) {
         move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
                 let url = tab.page.borrow().url.clone();
-                load_url(tab.id, &tab.page, url, &url_entry, &status);
+                load_request_with_history(
+                    tab.id, &tab.page, Submission::Get { url }, HistoryAction::Reload, &url_entry, &status,
+                );
             }
         }
     });
@@ -637,6 +627,7 @@ fn build_ui(app: &Application) {
                         tab_id,
                         seq,
                         requested_url,
+                        history,
                         url,
                         html,
                         content_type,
@@ -652,10 +643,9 @@ fn build_ui(app: &Application) {
                                 p.title.clear();
                                 p.html = html;
                                 p.content_type = content_type;
-                                let pos = p.history_pos;
-                                p.history.truncate(pos + 1);
-                                p.history.push(url.clone());
-                                p.history_pos = p.history.len() - 1;
+                                p.loading_document = false;
+                                p.pending_fragment_scroll = true;
+                                record_history(&mut p, &url, history);
                                 // new page: drop cached CSS/scripts from the previous one
                                 p.css_cache.lock().unwrap().clear();
                                 p.js_cache.lock().unwrap().clear();
@@ -697,6 +687,27 @@ fn build_ui(app: &Application) {
                             .cloned();
                         if let Some(tab) = current {
                             load_url(tab.id, &tab.page, url, &url_entry, &status);
+                        }
+                    }
+                    InboxMsg::FragmentNavigation { tab_id, navigation, url, history } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        let Some(tab) = tab else { continue };
+                        {
+                            let mut page = tab.page.borrow_mut();
+                            page.url = url.clone();
+                            record_history(&mut page, &url, history);
+                            if let Some(live) = &page.live {
+                                let _ = live.sender.send(PageCmd::FragmentUrl(url.clone()));
+                            }
+                        }
+                        with_document(&tab.page, |doc| doc.url = Some(url.clone()));
+                        if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
+                            url_entry.set_text(&url);
+                        }
+                        if !tab.page.borrow().pending_fragment_scroll {
+                            scroll_to_fragment(&tab, None);
                         }
                     }
                     InboxMsg::InlinePostLoaded { tab_id, navigation, node, ticket, result } => {
@@ -771,6 +782,12 @@ fn build_ui(app: &Application) {
                         }
                     }
                     InboxMsg::LoadError { tab_id, seq, message } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| tab.id == tab_id) {
+                            let mut page = tab.page.borrow_mut();
+                            if page.navigation_seq == seq {
+                                page.loading_document = false;
+                            }
+                        }
                         if current_tab(&tabs, &notebook).is_some_and(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == seq
                         }) {
@@ -847,6 +864,15 @@ fn build_ui(app: &Application) {
                             }
                             tab.webview.set_accessible_tables(tables);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
+                            let current_url = tab.page.borrow().url.clone();
+                            with_document(&tab.page, |doc| doc.url = Some(current_url));
+                            let pending_scroll = {
+                                let mut page = tab.page.borrow_mut();
+                                std::mem::take(&mut page.pending_fragment_scroll)
+                            };
+                            if pending_scroll {
+                                scroll_to_fragment(&tab, Some(height));
+                            }
                             #[cfg(feature = "media")]
                             tab.webview.update_media_bounds(|path| {
                                 let id = with_document(&tab.page, |doc| path_to_node(doc, path)).flatten()?;
@@ -940,8 +966,10 @@ fn make_tab(
     let page = Rc::new(RefCell::new(PageState {
         url: url.to_string(),
         title: String::new(),
-        history: vec![url.to_string()],
+        history: Vec::new(),
         history_pos: 0,
+        loading_document: false,
+        pending_fragment_scroll: false,
         html: String::new(),
         content_type: String::new(),
         last_width: Cell::new(0.0),
@@ -1120,13 +1148,41 @@ fn load_request(
     url_entry: &Entry,
     status: &Label,
 ) {
+    load_request_with_history(tab_id, page, request, HistoryAction::Push, url_entry, status);
+}
+
+fn load_request_with_history(
+    tab_id: usize,
+    page: &Rc<RefCell<PageState>>,
+    request: Submission,
+    history: HistoryAction,
+    url_entry: &Entry,
+    status: &Label,
+) {
     let url = request.url();
+    let same_document = {
+        let p = page.borrow();
+        !p.loading_document
+            && !p.html.is_empty()
+            && matches!(request, Submission::Get { .. })
+            && !matches!(history, HistoryAction::Reload)
+            && (url.contains('#') || matches!(history, HistoryAction::Traverse(_)) && p.url.contains('#'))
+            && fragment::same_document(&p.url, url)
+    };
+    if same_document {
+        let navigation = page.borrow().navigation_seq;
+        inbox().lock().unwrap().push(InboxMsg::FragmentNavigation {
+            tab_id, navigation, url: url.to_owned(), history,
+        });
+        return;
+    }
     url_entry.set_text(url);
     status.set_label(&format!("loading {url}…"));
     let requested_url = url.to_owned();
     let seq = {
         let mut page = page.borrow_mut();
         page.navigation_seq += 1;
+        page.loading_document = true;
         page.navigation_seq
     };
     spawn_worker(move || {
@@ -1141,7 +1197,7 @@ fn load_request(
             Submission::Get { url } if url == "about:home" || url == "about:blank" => {
                 let html = if url == "about:home" { HOME_HTML } else { "<html><body></body></html>" };
                 inbox().lock().unwrap().push(InboxMsg::Loaded {
-                    tab_id, seq, requested_url, url, html: html.into(), content_type: "text/html".into(),
+                    tab_id, seq, requested_url, history, url, html: html.into(), content_type: "text/html".into(),
                 });
                 return;
             }
@@ -1160,10 +1216,95 @@ fn load_request(
             tab_id,
             seq,
             requested_url,
+            history,
             url: response.final_url.to_string(),
             html: String::from_utf8_lossy(&response.body).into_owned(),
             content_type: response.header("content-type").unwrap_or("text/html").into(),
         });
+    });
+}
+
+fn record_history(page: &mut PageState, url: &str, action: HistoryAction) {
+    if page.history.is_empty() {
+        page.history.push(url.to_owned());
+        return;
+    }
+    match action {
+        HistoryAction::Push => {
+            if page.history[page.history_pos] != url {
+                page.history.truncate(page.history_pos + 1);
+                page.history.push(url.to_owned());
+                page.history_pos = page.history.len() - 1;
+            }
+        }
+        HistoryAction::Traverse(position) => {
+            page.history_pos = position;
+            page.history[position] = url.to_owned();
+        }
+        HistoryAction::Reload => page.history[page.history_pos] = url.to_owned(),
+    }
+}
+
+fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label) {
+    let destination = {
+        let page = tab.page.borrow();
+        page.history_pos.checked_add_signed(delta)
+            .and_then(|position| page.history.get(position).map(|url| (position, url.clone())))
+    };
+    if let Some((position, url)) = destination {
+        load_request_with_history(
+            tab.id, &tab.page, Submission::Get { url }, HistoryAction::Traverse(position), entry, status,
+        );
+    }
+}
+
+fn scroll_to_fragment(tab: &Tab, rendered_height: Option<i32>) {
+    let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
+        .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok()) else { return };
+    let (url, seq) = {
+        let page = tab.page.borrow();
+        (page.url.clone(), page.navigation_seq)
+    };
+    let y = if let Some((_, fragment)) = url.split_once('#') {
+        with_document(&tab.page, |doc| {
+            let page = tab.page.borrow();
+            let tree = page.tree.lock().unwrap();
+            fragment::scroll_y(doc, &tree.as_ref()?.root, fragment)
+        }).flatten()
+    } else {
+        Some(0.0)
+    };
+    let Some(y) = y else {
+        if rendered_height.is_some() {
+            scrolled.vadjustment().set_value(0.0);
+        }
+        return;
+    };
+    let adjustment = scrolled.vadjustment();
+    let set_position = move || {
+        adjustment.set_value(y.clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
+    };
+    let Some(height) = rendered_height else {
+        set_position();
+        return;
+    };
+    let page = Rc::downgrade(&tab.page);
+    let adjustment = scrolled.vadjustment();
+    let mut remaining = 8;
+    // The GtkViewport updates its adjustment after the new texture is laid out.
+    glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        let Some(page) = page.upgrade() else { return glib::ControlFlow::Break };
+        let page = page.borrow();
+        if page.navigation_seq != seq || page.url != url {
+            return glib::ControlFlow::Break;
+        }
+        remaining -= 1;
+        if adjustment.upper() >= f64::from(height) || remaining == 0 {
+            set_position();
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
     });
 }
 
@@ -1196,6 +1337,7 @@ struct RenderRequest {
 
 enum PageCmd {
     Render(RenderRequest),
+    FragmentUrl(String),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation),
 }
@@ -1441,6 +1583,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 match command {
                     Ok(PageCmd::Render(request)) => request,
+                    Ok(PageCmd::FragmentUrl(url)) => {
+                        engine.host.doc.borrow_mut().url = Some(url);
+                        continue;
+                    }
                     Ok(PageCmd::Activate(forms, activation)) => {
                         live.apply(&mut engine, &forms);
                         let canceled = page_runtime::activate(&mut engine, &activation);

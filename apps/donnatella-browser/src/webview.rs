@@ -19,6 +19,8 @@ pub struct PageState {
     pub title: String,
     pub history: Vec<String>,
     pub history_pos: usize,
+    pub(crate) loading_document: bool,
+    pub(crate) pending_fragment_scroll: bool,
     pub html: String,
     pub content_type: String,
     pub last_width: std::cell::Cell<f64>,
