@@ -4,6 +4,20 @@ use super::*;
 use crate::tokenizer::Token;
 use donnatella_dom::Namespace;
 
+// HTML's special elements stop the start-tag scan except address, div, and p.
+// This set is broader than the default element-in-scope boundaries.
+#[rustfmt::skip]
+const LIST_ITEM_START_BOUNDARIES: &[&str] = &[
+    "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br",
+    "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "dl", "dt", "embed",
+    "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3",
+    "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "keygen",
+    "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes",
+    "noscript", "object", "ol", "param", "plaintext", "pre", "script", "search", "section",
+    "select", "source", "style", "summary", "table", "tbody", "td", "template", "textarea",
+    "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp",
+];
+
 impl TreeBuilder {
     pub fn in_body(&mut self, tok: Token) {
         match tok {
@@ -89,14 +103,10 @@ impl TreeBuilder {
                     self.form = Some(id);
                 }
             }
-            "li" => {
+            "li" | "dd" | "dt" => {
+                let previous_items: &[&str] = if name == "li" { &["li"] } else { &["dd", "dt"] };
+                self.close_list_item(previous_items);
                 self.close_p();
-                self.close_list_item("li");
-                self.insert_element(name, attrs);
-            }
-            "dd" | "dt" => {
-                self.close_p();
-                self.close_list_item(name);
                 self.insert_element(name, attrs);
             }
             "plaintext" => {
@@ -217,15 +227,19 @@ impl TreeBuilder {
         }
     }
 
-    fn close_list_item(&mut self, name: &str) {
+    fn close_list_item(&mut self, previous_items: &[&str]) {
         for &id in self.stack.iter().rev() {
-            let ename = self.doc.element_name(id).unwrap_or("");
-            if ename == name {
-                self.generate_implied_end_tags(Some(name));
-                self.pop_until(name);
-                return;
-            }
-            if self.is_special(id) && ename != "p" && ename != "button" {
+            if self.is_html_element(id) {
+                let name = self.doc.element_name(id).unwrap_or("");
+                if let Some(&target) = previous_items.iter().find(|&&target| target == name) {
+                    self.generate_implied_end_tags(Some(target));
+                    self.pop_until(target);
+                    return;
+                }
+                if LIST_ITEM_START_BOUNDARIES.contains(&name) {
+                    return;
+                }
+            } else if self.is_special(id) {
                 return;
             }
         }
@@ -267,13 +281,13 @@ impl TreeBuilder {
                 }
             }
             "li" => {
-                if self.in_button_scope("li") {
+                if self.in_list_item_scope("li") {
                     self.generate_implied_end_tags(Some("li"));
                     self.pop_until("li");
                 }
             }
             "dd" | "dt" => {
-                if self.in_button_scope(name) {
+                if self.in_scope(&[name]) {
                     self.generate_implied_end_tags(Some(name));
                     self.pop_until(name);
                 }

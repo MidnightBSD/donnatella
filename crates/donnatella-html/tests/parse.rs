@@ -158,6 +158,74 @@ fn list_items_auto_close() {
 }
 
 #[test]
+fn nested_ordered_list_items_close_in_their_own_list() {
+    let doc = parse(
+        "<ol start=-2><li>outer<ol reversed start=5><li>inner one<li>inner two</ol><li>last</ol>",
+    );
+    let lists = doc.get_elements_by_tag_name("ol");
+    let items = doc.get_elements_by_tag_name("li");
+
+    assert_eq!(items.len(), 4);
+    assert_eq!(doc.children(lists[0]), &[items[0], items[3]]);
+    assert_eq!(doc.parent(lists[1]), Some(items[0]));
+    assert_eq!(doc.children(lists[1]), &[items[1], items[2]]);
+    assert_eq!(doc.text_content(items[1]), "inner one");
+    assert_eq!(doc.text_content(items[2]), "inner two");
+}
+
+#[test]
+fn stray_list_item_end_tag_cannot_close_an_outer_item() {
+    let doc = parse("<ol><li>outer<ul></li><li>inner</ul><li>last</ol>");
+    let outer = doc.get_elements_by_tag_name("ol")[0];
+    let inner = doc.get_elements_by_tag_name("ul")[0];
+    let items = doc.get_elements_by_tag_name("li");
+
+    assert_eq!(items.len(), 3);
+    assert_eq!(doc.children(outer), &[items[0], items[2]]);
+    assert_eq!(doc.parent(inner), Some(items[0]));
+    assert_eq!(doc.children(inner), &[items[1]]);
+}
+
+#[test]
+fn description_items_close_the_previous_term_or_description() {
+    let doc = parse("<dl><dt><div>term A<dd>definition A<dt>term B<dd>definition B</dl>");
+    let list = doc.get_elements_by_tag_name("dl")[0];
+    let terms = doc.get_elements_by_tag_name("dt");
+    let descriptions = doc.get_elements_by_tag_name("dd");
+
+    assert_eq!(terms.len(), 2);
+    assert_eq!(descriptions.len(), 2);
+    assert_eq!(
+        doc.children(list),
+        &[terms[0], descriptions[0], terms[1], descriptions[1]]
+    );
+    assert_eq!(doc.text_content(terms[0]), "term A");
+}
+
+#[test]
+fn description_item_end_tag_uses_default_scope() {
+    let doc = parse("<dl><dd><button>button</dd>after</dl>");
+    let list = doc.get_elements_by_tag_name("dl")[0];
+    let description = doc.get_elements_by_tag_name("dd")[0];
+
+    assert_eq!(doc.text_content(description), "button");
+    assert_eq!(doc.text_content(list), "buttonafter");
+}
+
+#[test]
+fn special_elements_other_than_address_div_and_p_stop_list_item_autoclose() {
+    let doc = parse("<ul><li>outer<section><li>inner</section><li>last</ul>");
+    let list = doc.get_elements_by_tag_name("ul")[0];
+    let section = doc.get_elements_by_tag_name("section")[0];
+    let items = doc.get_elements_by_tag_name("li");
+
+    assert_eq!(items.len(), 3);
+    assert_eq!(doc.children(list), &[items[0], items[2]]);
+    assert_eq!(doc.parent(section), Some(items[0]));
+    assert_eq!(doc.children(section), &[items[1]]);
+}
+
+#[test]
 fn heading_closes_p() {
     let doc = parse("<body><p>text<h1>Title</h1></body>");
     let h1 = doc.get_elements_by_tag_name("h1")[0];

@@ -245,31 +245,32 @@ impl TreeBuilder {
 
     /// "has an element in scope" per the spec's default scope.
     pub fn in_scope(&self, targets: &[&str]) -> bool {
+        self.in_scope_with_boundaries(targets, &[])
+    }
+
+    /// Button scope adds a button boundary when the button is not the target.
+    pub fn in_button_scope(&self, target: &str) -> bool {
+        self.in_scope_with_boundaries(&[target], &["button"])
+    }
+
+    /// List item scope stops at an enclosing ordered or unordered list.
+    pub fn in_list_item_scope(&self, target: &str) -> bool {
+        self.in_scope_with_boundaries(&[target], &["ol", "ul"])
+    }
+
+    fn in_scope_with_boundaries(&self, targets: &[&str], extra_boundaries: &[&str]) -> bool {
         for &id in self.stack.iter().rev() {
-            if let Some(name) = self.doc.element_name(id) {
-                if targets.contains(&name) && self.is_html_element(id) {
+            if self.is_html_element(id) {
+                let name = self.doc.element_name(id).unwrap_or("");
+                if targets.contains(&name) {
                     return true;
+                }
+                if extra_boundaries.contains(&name) {
+                    return false;
                 }
             }
             if self.is_special(id) {
                 return false;
-            }
-        }
-        false
-    }
-
-    /// "has an element in button scope": like default scope, but `button`
-    /// is an additional *boundary* (it does not count as a target unless
-    /// it is the target itself).
-    pub fn in_button_scope(&self, target: &str) -> bool {
-        for &id in self.stack.iter().rev() {
-            if let Some(name) = self.doc.element_name(id) {
-                if name == target && self.is_html_element(id) {
-                    return true;
-                }
-                if (name == "button" && self.is_html_element(id)) || self.is_special(id) {
-                    return false;
-                }
             }
         }
         false
