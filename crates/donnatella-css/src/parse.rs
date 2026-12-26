@@ -262,8 +262,9 @@ pub fn normalize_family_list(s: &str) -> String {
 pub(crate) struct FontShorthand {
     pub italic: bool,
     pub weight: u16,
-    pub size: String,
-    pub family: String,
+    pub size: crate::tokenizer::Token,
+    /// The family list as written, with its quoting intact.
+    pub family: Vec<crate::tokenizer::Token>,
 }
 
 /// Pixel size of a `font-size` keyword, relative to the parent's size.
@@ -318,8 +319,8 @@ pub(crate) fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
     Some(FontShorthand {
         italic,
         weight,
-        size: tokens_to_string(&tokens[pos..=pos]),
-        family: normalize_family_list(&tokens_to_string(&tokens[family..])),
+        size: tokens[pos].clone(),
+        family: tokens.get(family..).unwrap_or_default().to_vec(),
     })
 }
 
@@ -329,14 +330,16 @@ pub fn font_from_props<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> FontSpec {
     if let Some(short) = get("font").and_then(parse_font_shorthand) {
         f.italic = short.italic;
         f.weight = short.weight;
-        let tokens = crate::tokenizer::Tokenizer::tokenize(&short.size);
-        if let Some(px) = font_size_keyword(&short.size, f.size_px)
-            .or_else(|| parse_length(&tokens, f.size_px, 16.0, Some(f.size_px)))
-        {
+        let px = match &short.size {
+            crate::tokenizer::Token::Ident(keyword) => font_size_keyword(keyword, f.size_px),
+            size => parse_length(std::slice::from_ref(size), f.size_px, 16.0, Some(f.size_px)),
+        };
+        if let Some(px) = px {
             f.size_px = px;
         }
-        if !short.family.is_empty() {
-            f.family = short.family;
+        let family = normalize_family_list(&tokens_to_string(&short.family));
+        if !family.is_empty() {
+            f.family = family;
         }
     }
     // longhands still win if also present

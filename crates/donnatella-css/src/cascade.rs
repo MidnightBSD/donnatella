@@ -403,33 +403,38 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
 /// Add the longhands of a `font` shorthand, so that each one cascades and
 /// inherits. The shorthand itself is kept for consumers that read it.
 fn font_declarations(declaration: Declaration) -> Vec<Declaration> {
+    // Longhand values are built from the tokens, never from re-parsed text:
+    // a `;` inside a quoted family name must not start a new declaration.
     let value = tokens_to_string(&declaration.value);
     let longhands = match value.trim().to_ascii_lowercase().as_str() {
         keyword @ ("inherit" | "initial" | "unset") => {
             ["font-style", "font-weight", "font-size", "font-family"]
-                .map(|name| format!("{name}: {keyword}"))
-                .join(";")
+                .map(|name| (name, vec![Token::Ident(keyword.into())]))
+                .to_vec()
         }
         _ => match parse_font_shorthand(&value) {
             Some(font) => {
                 let style = if font.italic { "italic" } else { "normal" };
-                let mut longhands = format!(
-                    "font-style: {style}; font-weight: {}; font-size: {}",
-                    font.weight, font.size
-                );
+                let mut longhands = vec![
+                    ("font-style", vec![Token::Ident(style.into())]),
+                    ("font-weight", vec![Token::Number(font.weight.into())]),
+                    ("font-size", vec![font.size]),
+                ];
                 if !font.family.is_empty() {
-                    longhands.push_str(&format!("; font-family: {}", font.family));
+                    longhands.push(("font-family", font.family));
                 }
                 longhands
             }
-            None => String::new(),
+            None => Vec::new(),
         },
     };
-    let mut declarations = parser::parse_declarations(&longhands);
-    for longhand in &mut declarations {
-        longhand.important = declaration.important;
-    }
-    declarations.insert(0, declaration);
+    let important = declaration.important;
+    let mut declarations = vec![declaration];
+    declarations.extend(longhands.into_iter().map(|(name, value)| Declaration {
+        name: name.into(),
+        value,
+        important,
+    }));
     declarations
 }
 

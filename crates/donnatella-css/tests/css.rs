@@ -724,3 +724,15 @@ fn font_shorthand_cascades_and_inherits() {
         assert_eq!(computed_font(css, body), (size, family.to_string()), "{css}");
     }
 }
+
+#[test]
+fn font_family_text_cannot_add_declarations() {
+    let d = doc("<body><p>x</p></body>");
+    let mut engine = StyleEngine::new();
+    engine.add_stylesheet_text(r#"p { font: 12px "a; display: none" }"#);
+    let styles = engine.compute_all(&d);
+    let cs = &styles[&d.get_elements_by_tag_name("p")[0]];
+    assert_eq!(cs.get("display"), None);
+    let font = donnatella_css::font_from_props(&|name| cs.get(name));
+    assert_eq!(font.family, "a; display: none");
+}
