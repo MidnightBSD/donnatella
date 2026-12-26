@@ -198,7 +198,7 @@ fn match_attribute_selectors() {
 
 #[test]
 fn match_structural_pseudos() {
-    let d = doc("<ul><li>1</li><li>2</li><li>3</li></ul>");
+    let d = doc("<ul> \n<li>1</li><!-- gap --><li>2</li><li>3</li> \n</ul>\n<div>text<span></span><!-- gap --></div>");
     let lis = d.get_elements_by_tag_name("li");
     let state = PseudoState::default();
     let sel = |s: &str| parse_selector_list(&Tokenizer::tokenize(s)).unwrap();
@@ -210,6 +210,9 @@ fn match_structural_pseudos() {
     assert!(selector_matches(&d, lis[2], &sel("li:nth-last-child(1)"), &state));
     assert!(selector_matches(&d, lis[1], &sel("li:not(:first-child)"), &state));
     assert!(!selector_matches(&d, lis[0], &sel("li:not(:first-child)"), &state));
+    assert!(!selector_matches(&d, lis[0], &sel("li:only-child"), &state));
+    let singleton = d.get_elements_by_tag_name("span")[0];
+    assert!(selector_matches(&d, singleton, &sel("span:only-child"), &state));
 }
 
 #[test]

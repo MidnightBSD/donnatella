@@ -639,27 +639,15 @@ fn match_from(doc: &Document, el: NodeId, sel: &Selector, idx: usize, state: &Ps
     }
 }
 
-fn element_index_among_siblings(doc: &Document, el: NodeId) -> i32 {
+fn sibling_elements(doc: &Document, el: NodeId) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
     doc.parent(el)
-        .map(|p| {
-            doc.children(p)
-                .iter()
-                .position(|&c| c == el)
-                .map(|i| i as i32 + 1)
-                .unwrap_or(1)
-        })
-        .unwrap_or(1)
+        .into_iter()
+        .flat_map(|parent| doc.children(parent).iter().copied())
+        .filter(|&node| doc.kind(node).is_element())
 }
 
-fn element_count_among_siblings(doc: &Document, el: NodeId) -> i32 {
-    doc.parent(el)
-        .map(|p| {
-            doc.children(p)
-                .iter()
-                .filter(|&&c| matches!(doc.kind(c), NodeKind::Element { .. }))
-                .count() as i32
-        })
-        .unwrap_or(1)
+fn element_index(mut siblings: impl Iterator<Item = NodeId>, el: NodeId) -> i32 {
+    siblings.position(|node| node == el).map_or(1, |index| index as i32 + 1)
 }
 
 fn type_index(doc: &Document, el: NodeId) -> (i32, i32) {
@@ -738,15 +726,11 @@ fn match_attr(doc: &Document, el: NodeId, a: &AttrSelector) -> bool {
 
 fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoState) -> bool {
     match pc {
-        PseudoClass::FirstChild => doc.prev_sibling(el).is_none(),
-        PseudoClass::LastChild => doc.next_sibling(el).is_none(),
-        PseudoClass::OnlyChild => {
-            doc.prev_sibling(el).is_none() && doc.next_sibling(el).is_none()
-        }
-        PseudoClass::NthChild(ab) => ab.matches(element_index_among_siblings(doc, el)),
-        PseudoClass::NthLastChild(ab) => {
-            ab.matches(element_count_among_siblings(doc, el) - element_index_among_siblings(doc, el) + 1)
-        }
+        PseudoClass::FirstChild => sibling_elements(doc, el).next().is_none_or(|node| node == el),
+        PseudoClass::LastChild => sibling_elements(doc, el).next_back().is_none_or(|node| node == el),
+        PseudoClass::OnlyChild => sibling_elements(doc, el).nth(1).is_none(),
+        PseudoClass::NthChild(ab) => ab.matches(element_index(sibling_elements(doc, el), el)),
+        PseudoClass::NthLastChild(ab) => ab.matches(element_index(sibling_elements(doc, el).rev(), el)),
         PseudoClass::FirstOfType => type_index(doc, el).0 == 1,
         PseudoClass::LastOfType => {
             let (i, n) = type_index(doc, el);
