@@ -12,6 +12,7 @@
 //!   --render <out.png>         lay out and render the page to a PNG
 //!   --css <file.css>           extra author stylesheet for --render
 //!   --width <px>               viewport width for --render (default 800)
+//!   --height <px>              fixed viewport and PNG height for --render
 //!   --run-scripts              execute <script> elements (boa) before output
 
 use donnatella_dom::{debug_tree, serialize_document, Document};
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
     let mut render: Option<String> = None;
     let mut css_file: Option<String> = None;
     let mut width: f64 = 800.0;
+    let mut viewport_height = None;
     let mut run_scripts = false;
     let mut file: Option<String> = None;
 
@@ -61,9 +63,17 @@ fn main() -> ExitCode {
             "--render" => render = args.next(),
             "--css" => css_file = args.next(),
             "--width" => width = args.next().and_then(|s| s.parse().ok()).unwrap_or(800.0),
+            "--height" => {
+                let height = args.next().and_then(|s| s.parse::<i32>().ok());
+                let Some(height) = height.filter(|height| *height > 0) else {
+                    eprintln!("error: --height requires a positive integer");
+                    return ExitCode::from(2);
+                };
+                viewport_height = Some(height);
+            }
             "--run-scripts" => run_scripts = true,
             "-h" | "--help" => {
-                eprintln!("usage: donnatella-dump [--mode html5|html4|xhtml] [--serialize] [--url URL] [--no-scripting] [--run-scripts] [--render out.png [--css file.css] [--width px]] <file|->");
+                eprintln!("usage: donnatella-dump [--mode html5|html4|xhtml] [--serialize] [--url URL] [--no-scripting] [--run-scripts] [--render out.png [--css file.css] [--width px] [--height px]] <file|->");
                 return ExitCode::from(2);
             }
             _ => file = Some(a),
@@ -209,8 +219,16 @@ fn main() -> ExitCode {
             .map(|(k, v)| (*k, v.natural_size()))
             .collect();
         let metrics = donnatella_render::PangoMetrics::new();
-        let tree = donnatella_render::layout_with_pango_and_images(&doc, &css, width, &metrics, &natural);
-        let height = (donnatella_render::content_height(&tree).ceil() as i32).max(8);
+        let tree = donnatella_render::layout_with_pango_and_images_vh(
+            &doc,
+            &css,
+            width,
+            viewport_height.map(f64::from),
+            &metrics,
+            &natural,
+        );
+        let height = viewport_height
+            .unwrap_or_else(|| (donnatella_render::content_height(&tree).ceil() as i32).max(8));
         match donnatella_render::render_to_png_with_metrics(&png, width as i32, height, &tree, &images, &metrics) {
             Ok(()) => eprintln!(
                 "[rendered {}x{} -> {} ({} bytes of layout, quirks {:?})]",
