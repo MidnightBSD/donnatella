@@ -47,3 +47,207 @@ mod tests {
         assert!(super::fallback(&donnatella_html::parse("<body>normal</body>"), false).is_none());
     }
 }
+
+/// A frame's rectangle in its containing document's viewport coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FrameSlot {
+    pub node: NodeId,
+    pub name: Option<String>,
+    pub src: Option<String>,
+    pub bounds: [f64; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Track { Pixels(f64), Percent(f64), Relative(f64) }
+
+fn tracks(value: Option<&str>) -> Vec<Track> {
+    let Some(value) = value else { return vec![Track::Relative(1.0)] };
+    value.split(',').map(|part| {
+        let part = part.trim();
+        let finite = |v: &str| v.trim().parse::<f64>().ok()
+            .filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.min(1_000_000.0));
+        if let Some(v) = part.strip_suffix('*') {
+            Track::Relative(if v.trim().is_empty() { 1.0 } else { finite(v).unwrap_or(1.0) })
+        } else if let Some(v) = part.strip_suffix('%') {
+            Track::Percent(finite(v).unwrap_or(0.0))
+        } else {
+            Track::Pixels(finite(part).unwrap_or(0.0))
+        }
+    }).collect()
+}
+
+fn track_sizes(spec: &[Track], available: f64) -> Vec<f64> {
+    let available = if available.is_finite() { available.max(0.0) } else { 0.0 };
+    let mut out: Vec<f64> = spec.iter().map(|t| match t {
+        Track::Pixels(n) => *n,
+        Track::Percent(n) => available * n / 100.0,
+        Track::Relative(_) => 0.0,
+    }).collect();
+    let total: f64 = out.iter().sum();
+    if total > available && total > 0.0 {
+        for size in &mut out { *size *= available / total; }
+        return out;
+    }
+    let remaining = available - total;
+    let weight: f64 = spec.iter().map(|t| if let Track::Relative(n) = t { *n } else { 0.0 }).sum();
+    if weight > 0.0 {
+        for (size, track) in out.iter_mut().zip(spec) {
+            if let Track::Relative(n) = track { *size = remaining * n / weight; }
+        }
+    } else if total > 0.0 {
+        for size in &mut out { *size += remaining * *size / total; }
+    } else if !out.is_empty() {
+        let each = available / out.len() as f64;
+        out.fill(each);
+    }
+    out
+}
+
+/// Lay out nested framesets in row-major order without manufacturing frames
+/// for missing cells. Borders and interactive resizing are not yet included.
+pub(crate) fn frame_slots(doc: &Document, width: f64, height: f64) -> Option<Vec<FrameSlot>> {
+    fn visit(doc: &Document, set: NodeId, bounds: [f64; 4], out: &mut Vec<FrameSlot>) {
+        let cols = track_sizes(&tracks(doc.get_attribute(set, "cols")), bounds[2]);
+        let rows = track_sizes(&tracks(doc.get_attribute(set, "rows")), bounds[3]);
+        let children = doc.children(set).iter().copied().filter(|&id| {
+            doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
+        });
+        for (index, child) in children.take(cols.len().saturating_mul(rows.len())).enumerate() {
+            let column = index % cols.len();
+            let row = index / cols.len();
+            let cell = [bounds[0] + cols[..column].iter().sum::<f64>(), bounds[1] + rows[..row].iter().sum::<f64>(), cols[column], rows[row]];
+            if doc.is_html_element(child, "frameset") {
+                visit(doc, child, cell, out);
+            } else {
+                out.push(FrameSlot { node: child, name: doc.get_attribute(child, "name").map(str::to_owned), src: doc.get_attribute(child, "src").map(str::to_owned), bounds: cell });
+            }
+        }
+    }
+    let root = frameset(doc)?;
+    let mut out = Vec::new();
+    visit(doc, root, [0.0, 0.0, width.max(0.0), height.max(0.0)], &mut out);
+    Some(out)
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    #[test]
+    fn mixed_tracks_and_nested_frames_are_row_major() {
+        let doc = donnatella_html::parse("<frameset cols='100,25%,*'><frame name='left'><frameset rows='*,2*'><frame name='top'><frame name='bottom'></frameset><frame name='right'></frameset>");
+        let slots = frame_slots(&doc, 800., 600.).unwrap();
+        assert_eq!(slots.len(), 4);
+        assert_eq!(slots[0].bounds, [0., 0., 100., 600.]);
+        assert_eq!(slots[1].bounds, [100., 0., 200., 200.]);
+        assert_eq!(slots[2].bounds, [100., 200., 200., 400.]);
+        assert_eq!(slots[3].bounds, [300., 0., 500., 600.]);
+    }
+    #[test]
+    fn excessive_fixed_sizes_stay_inside_viewport() {
+        let doc = donnatella_html::parse("<frameset cols='200,200,*'><frame><frame><frame></frameset>");
+        let slots = frame_slots(&doc, 100., 60.).unwrap();
+        assert_eq!(slots.iter().map(|f| f.bounds[2]).collect::<Vec<_>>(), vec![50., 50., 0.]);
+    }
+    #[test]
+    fn xhtml_frame_tree_is_recognized() {
+        let doc = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><frameset rows='50%,50%'><frame name='a'/><frame name='b'/></frameset></html>").unwrap();
+        let slots = frame_slots(&doc, 400., 200.).unwrap();
+        assert_eq!(slots[1].bounds, [0., 100., 400., 100.]);
+        assert_eq!(slots[1].name.as_deref(), Some("b"));
+    }
+}
+
+/// A frameset's nested sets do not create browsing contexts: every frame
+/// element here has the frameset document as its parent context.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Target { Frame(NodeId), Top, New }
+
+pub(crate) fn target(slots: &[FrameSlot], current: NodeId, name: Option<&str>) -> Target {
+    let Some(name) = name.filter(|name| !name.is_empty()) else { return Target::Frame(current) };
+    if name.eq_ignore_ascii_case("_self") { return Target::Frame(current); }
+    if name.eq_ignore_ascii_case("_parent") || name.eq_ignore_ascii_case("_top") { return Target::Top; }
+    if name.eq_ignore_ascii_case("_blank") { return Target::New; }
+    slots.iter().find(|slot| slot.name.as_deref() == Some(name))
+        .map_or(Target::New, |slot| Target::Frame(slot.node))
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    #[test]
+    fn targets_preserve_frame_scope_and_keyword_case() {
+        let doc = donnatella_html::parse("<frameset cols='*,*'><frame name='menu'><frame name='Main'></frameset>");
+        let slots = frame_slots(&doc, 500., 100.).unwrap();
+        let (menu, main) = (slots[0].node, slots[1].node);
+        assert_eq!(target(&slots, menu, None), Target::Frame(menu));
+        assert_eq!(target(&slots, menu, Some("_SELF")), Target::Frame(menu));
+        assert_eq!(target(&slots, menu, Some("Main")), Target::Frame(main));
+        assert_eq!(target(&slots, menu, Some("main")), Target::New);
+        assert_eq!(target(&slots, menu, Some("_parent")), Target::Top);
+        assert_eq!(target(&slots, menu, Some("_TOP")), Target::Top);
+        assert_eq!(target(&slots, menu, Some("_blank")), Target::New);
+    }
+}
+
+/// Child document and geometry retained for hit testing in its own viewport.
+pub(crate) struct FrameContent {
+    pub slot: FrameSlot,
+    pub document: Document,
+    pub tree: donnatella_layout::BoxTree,
+}
+
+#[derive(Default)]
+pub(crate) struct FrameState {
+    pub generation: u64,
+    pub slots: Vec<FrameSlot>,
+    pub content: Vec<FrameContent>,
+    pub urls: std::collections::HashMap<NodeId, String>,
+}
+
+/// A hyperlink activation inside a child frame. Coordinates are in the
+/// enclosing viewport; the hit test runs in child viewport coordinates.
+pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y: f64) -> Option<(Target, String)> {
+    let content = contents.iter().find(|frame| {
+        let [left, top, width, height] = frame.slot.bounds;
+        x >= left && x < left + width && y >= top && y < top + height
+    })?;
+    let doc = &content.document;
+    let mut node = donnatella_layout::hit_test(&content.tree.root, x - content.slot.bounds[0], y - content.slot.bounds[1])?;
+    let (href, name) = loop {
+        if doc.is_html_element(node, "a") {
+            if let Some(href) = doc.get_attribute(node, "href") {
+                let default = doc.get_elements_by_tag_name("base").into_iter()
+                    .find_map(|base| doc.get_attribute(base, "target"));
+                break (href, doc.get_attribute(node, "target").or(default));
+            }
+        }
+        node = doc.parent(node)?;
+    };
+    let document_url = donnatella_net::Url::parse(doc.url.as_deref()?).ok()?;
+    let base = doc.get_elements_by_tag_name("base").into_iter()
+        .find_map(|node| doc.get_attribute(node, "href"))
+        .and_then(|href| document_url.join(href).ok())
+        .unwrap_or_else(|| document_url.clone());
+    let destination = base.join(href).ok()?;
+    if destination.scheme() == "file" && document_url.scheme() != "file" { return None; }
+    let url = destination.to_string();
+    Some((target(slots, content.slot.node, name), url))
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    #[test]
+    fn link_targets_another_frame_using_child_base_url() {
+        let host = donnatella_html::parse("<frameset cols='*,*'><frame name='left'><frame name='right'></frameset>");
+        let slots = frame_slots(&host, 400., 200.).unwrap();
+        let mut left = donnatella_html::parse("<head><base href='/assets/' target='right'></head><body><a href='next.html'>next</a></body>");
+        left.url = Some("https://example.test/a/start.html".into());
+        let left_tree = donnatella_layout::build_and_layout(&left, "", 200., &donnatella_layout::MockMetrics);
+        let right = donnatella_html::parse("<body>right</body>");
+        let right_tree = donnatella_layout::build_and_layout(&right, "", 200., &donnatella_layout::MockMetrics);
+        let content = vec![FrameContent { slot: slots[0].clone(), document: left, tree: left_tree }, FrameContent { slot: slots[1].clone(), document: right, tree: right_tree }];
+        assert_eq!(link_at(&slots, &content, 10., 10.), Some((Target::Frame(slots[1].node), "https://example.test/assets/next.html".into())));
+        assert_eq!(link_at(&slots, &content, 410., 10.), None);
+    }
+}

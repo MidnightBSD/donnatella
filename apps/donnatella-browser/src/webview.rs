@@ -45,6 +45,7 @@ pub struct PageState {
     /// Laid-out box tree of the last render, shared for hit testing
     /// (link clicks, devtools hover). Filled by the render worker.
     pub tree: std::sync::Arc<std::sync::Mutex<Option<donnatella_layout::BoxTree>>>,
+    pub(crate) frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) forms: crate::form_state::FormState,
     /// Sequence of the most recently requested navigation.
     pub(crate) navigation_seq: u64,

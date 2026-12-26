@@ -636,6 +636,7 @@ fn build_ui(app: &Application) {
                                 p.css_cache.lock().unwrap().clear();
                                 p.js_cache.lock().unwrap().clear();
                                 p.img_cache.lock().unwrap().clear();
+                                *p.frames.lock().unwrap() = frames::FrameState::default();
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
                             }
@@ -838,6 +839,7 @@ fn make_tab(
         render_seq: Cell::new(0),
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
         tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         forms: FormState::default(),
         navigation_seq: 0,
     }));
@@ -1073,6 +1075,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     let img_cache = page.borrow().img_cache.clone();
     let dom_slot = page.borrow().dom.clone();
     let tree_slot = page.borrow().tree.clone();
+    let frame_state = page.borrow().frames.clone();
+    frame_state.lock().unwrap().generation = seq;
     let forms = page.borrow().forms.clone();
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
@@ -1091,6 +1095,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         } else {
             donnatella_html::parse(&html)
         };
+        if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
+            doc.url = Some(url.clone());
+            render_frameset(tab_id, seq, doc, width, vh, &url, &frame_state, &dom_slot, &tree_slot);
+            return;
+        }
         if let Some(fallback) = frames::fallback(&doc, is_xml) {
             doc = fallback;
         }
@@ -1335,6 +1344,66 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             height,
             title,
         });
+    });
+}
+
+/// Render each frame into its own viewport and composite the child bitmaps.
+fn render_frameset(
+    tab_id: usize, seq: u64, doc: Document, width: f64, height: f64, base_url: &str,
+    state: &std::sync::Arc<std::sync::Mutex<frames::FrameState>>,
+    dom_slot: &std::sync::Arc<std::sync::Mutex<(u64, Option<Document>)>>,
+    tree_slot: &std::sync::Arc<std::sync::Mutex<Option<donnatella_layout::BoxTree>>>,
+) {
+    let w = (width.ceil() as i32).clamp(1, 4096);
+    let h = (height.ceil() as i32).clamp(1, 4096);
+    let Some(slots) = frames::frame_slots(&doc, f64::from(w), f64::from(h)) else { return };
+    let urls = state.lock().unwrap().urls.clone();
+    let Ok(surface) = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, w, h) else { return };
+    let Ok(cr) = gtk4::cairo::Context::new(&surface) else { return };
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    let _ = cr.paint();
+    let mut content = Vec::new();
+    for slot in &slots {
+        let [x, y, sw, sh] = slot.bounds;
+        if sw <= 0.0 || sh <= 0.0 { continue; }
+        let selected = urls.get(&slot.node).map(String::as_str).or(slot.src.as_deref());
+        let base = donnatella_net::Url::parse(base_url).ok();
+        let requested = selected.and_then(|src| base.as_ref()?.join(src).ok());
+        let allowed = requested.as_ref().is_some_and(|u| {
+            matches!(u.scheme(), "http" | "https" | "data") ||
+            u.scheme() == "file" && base.as_ref().is_some_and(|b| b.scheme() == "file")
+        });
+        let response = if allowed { requested.as_ref().and_then(|u| fetch_url(&u.to_string()).filter(|r| r.final_url.scheme() != "file" || u.scheme() == "file")) } else { None };
+        let (child_url, ctype, source) = if let Some(response) = response {
+            let ctype = response.header("content-type").unwrap_or("text/html").to_owned();
+            (response.final_url.to_string(), ctype, String::from_utf8_lossy(&response.body).into_owned())
+        } else {
+            (base_url.to_owned(), "text/html".to_owned(), "<html><body></body></html>".to_owned())
+        };
+        let load = |u: &str| {
+            let resource = donnatella_net::Url::parse(u).ok()?;
+            let child_base = donnatella_net::Url::parse(&child_url).ok()?;
+            if resource.scheme() == "file" && child_base.scheme() != "file" { return None; }
+            fetch_url(u).map(|r| r.body)
+        };
+        if let Some(child) = embedded::render_embedded_document(&source, &child_url, &ctype, sw.ceil() as u32, sh.ceil() as u32, &load) {
+            donnatella_render::paint_image(&cr, &child.image, x, y, sw, sh);
+            content.push(frames::FrameContent { slot: slot.clone(), document: child.document, tree: child.tree });
+        }
+    }
+    drop(cr);
+    let title = doc.get_elements_by_tag_name("title").first().map(|&id| doc.text_content(id)).unwrap_or_default();
+    {
+        let mut state = state.lock().unwrap();
+        if state.generation != seq { return; }
+        state.slots = slots;
+        state.content = content;
+    }
+    *dom_slot.lock().unwrap() = (seq, Some(doc));
+    *tree_slot.lock().unwrap() = None;
+    inbox().lock().unwrap().push(InboxMsg::Rendered {
+        tab_id, seq, pixels: packed_pixels(surface), blink_pixels: None,
+        tables: Vec::new(), width: w, height: h, title,
     });
 }
 
@@ -1675,6 +1744,27 @@ fn handle_click(
     url_entry: &Entry,
     status: &Label,
 ) {
+    let frame_action = {
+        let state = page.borrow().frames.clone();
+        let state = state.lock().unwrap();
+        if state.slots.is_empty() { None }
+        else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
+    };
+    if let Some(action) = frame_action {
+        match action {
+            Some((frames::Target::Frame(node), url)) => {
+                page.borrow().frames.lock().unwrap().urls.insert(node, url);
+                rerender_page(page);
+            }
+            Some((frames::Target::Top, url)) => {
+                let id = page.borrow().tab_id;
+                load_url(id, page, url, url_entry, status);
+            }
+            Some((frames::Target::New, _)) => status.set_label("Opening a new frame target is not supported"),
+            None => {}
+        }
+        return;
+    }
     let hit = {
         let state = page.borrow();
         let guard = state.tree.lock().unwrap();
@@ -1745,6 +1835,16 @@ fn handle_click(
 
 /// Hover: show the link target in the status bar.
 fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) {
+    let frame_action = {
+        let state = page.borrow().frames.clone();
+        let state = state.lock().unwrap();
+        if state.slots.is_empty() { None }
+        else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
+    };
+    if let Some(action) = frame_action {
+        if let Some((_, url)) = action { status.set_label(&format!("→ {}", url)); }
+        return;
+    }
     let hit = {
         let p = page.borrow();
         let tree_guard = p.tree.lock().unwrap();

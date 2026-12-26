@@ -912,12 +912,17 @@ coordinates scaled to the painted image. Areas without `href` block links.
 This covers pointer navigation; keyboard navigation of map areas and
 server-side `ismap` are not implemented.
 
-## Frameset parsing and fallback
+## Framesets and fallback
 
 HTML frameset parsing keeps nested `frameset` and void `frame` siblings in
-place. Until frame browsing contexts are implemented, the browser parses and
-renders the `noframes` fallback for HTML and XHTML frameset documents. Frames,
-frame sizing, independent navigation, and target selection are not supported.
+place. The browser lays out frame rows and columns using pixel, percentage,
+and relative tracks, including nested framesets, and renders child HTML and
+XHTML documents in their own viewports. Links navigate their own frame by
+default and may target another named frame or the parent document. Framesets
+without frames render `noframes` fallback. This implementation does not yet
+support child scripts, forms, scrolling, draggable borders, frame history,
+or opening new targets. Frame rendering uses the shared embedded-document
+pipeline and has its resource and size limits.
 
 ## Object and embed media
 
