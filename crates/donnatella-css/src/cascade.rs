@@ -10,7 +10,7 @@ use crate::parser;
 use crate::selector::{self, PseudoElement, PseudoState, Selector, Specificity};
 use crate::tokenizer::Token;
 use crate::values::{tokens_to_string, AtRuleBlock, ComponentValue, Declaration, Rule, Stylesheet};
-use donnatella_dom::{Document, NodeId};
+use donnatella_dom::{Document, Namespace, NodeId};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
@@ -253,6 +253,13 @@ impl StyleEngine {
             let mut cs = ComputedStyle {
                 props: resolve_winners(&matched),
             };
+            if doc.element_namespace(el) == Some(&Namespace::Html) && cs.get("direction").is_none() {
+                if let Some(direction) = doc.get_attribute(el, "dir").map(str::to_ascii_lowercase)
+                    .filter(|value| matches!(value.as_str(), "ltr" | "rtl"))
+                {
+                    cs.props.insert("direction".into(), direction);
+                }
+            }
             let parent_style = doc.parent(el).and_then(|parent| out.get(&parent));
             resolve_inherited_keywords(&mut cs, parent_style);
             if let Some(parent_cs) = parent_style {
@@ -356,7 +363,7 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
 }
 
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
-    for (name, initial) in LONGHANDS.into_iter().chain([("quotes", "auto")]) {
+    for (name, initial) in LONGHANDS.into_iter().chain([("quotes", "auto"), ("direction", "ltr")]) {
         let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {
             Some("initial") => initial,
             Some("inherit" | "unset") => {

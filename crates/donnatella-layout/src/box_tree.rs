@@ -17,6 +17,7 @@ pub enum Display {
     ListItem,
     None,
     Table,
+    InlineTable,
     TableRowGroup,
     TableRow,
     TableCell,
@@ -580,6 +581,8 @@ pub struct ResolvedProps {
     pub font: FontSpec,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
+    /// Inline direction, used to lay out table columns.
+    pub direction_rtl: bool,
     pub white_space_pre: bool,
     pub float: FloatSide,
     pub position: Position,
@@ -678,6 +681,7 @@ impl Default for ResolvedProps {
             font: FontSpec::default(),
             line_height: LineHeight::Normal,
             text_align: TextAlign::Left,
+            direction_rtl: false,
             white_space_pre: false,
             float: FloatSide::None,
             position: Position::Static,
@@ -776,6 +780,24 @@ pub struct ControlAppearance {
     pub disabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum TableRowGroupKind {
+    #[default]
+    Body,
+    Header,
+    Footer,
+}
+
+impl TableRowGroupKind {
+    fn from_style(style: &ComputedStyle) -> Self {
+        match style.get("display") {
+            Some("table-header-group") => Self::Header,
+            Some("table-footer-group") => Self::Footer,
+            _ => Self::Body,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
@@ -807,8 +829,10 @@ pub struct BoxNode {
     pub focused: bool,
     /// `colspan` of a table cell (1 = normal)
     pub colspan: usize,
-    /// `rowspan` of a table cell (1 = normal)
+    /// `rowspan` of a table cell. Zero spans the remaining rows in its group.
     pub rowspan: usize,
+    pub(crate) table_row_group_kind: TableRowGroupKind,
+    pub(crate) table_row_group_start: bool,
     /// `<col>`/`<colgroup>` widths collected on a table box
     pub col_widths: Vec<Length>,
     /// the element's computed style set a `border*` property (cells: the
@@ -845,6 +869,8 @@ impl BoxNode {
             focused: false,
             colspan: 1,
             rowspan: 1,
+            table_row_group_kind: TableRowGroupKind::Body,
+            table_row_group_start: false,
             col_widths: Vec::new(),
             css_border: false,
             css_padding: false,
@@ -890,6 +916,17 @@ fn display_of(style: &ComputedStyle) -> Display {
     if let Some(display) = list_display(value) {
         return display;
     }
+    let mut keywords = value.split_ascii_whitespace();
+    let value = match (keywords.next(), keywords.next(), keywords.next()) {
+        (Some("inline"), Some("table"), None) | (Some("table"), Some("inline"), None) => {
+            return Display::InlineTable;
+        }
+        (Some("block"), Some("table"), None) | (Some("table"), Some("block"), None) => {
+            return Display::Table;
+        }
+        (Some(value), None, None) => value,
+        _ => return Display::Inline,
+    };
     match value {
         "none" | "table-column" | "table-column-group" => Display::None,
         "block" => Display::Block,
@@ -898,7 +935,8 @@ fn display_of(style: &ComputedStyle) -> Display {
         "flex" => Display::Flex,
         "inline-flex" => Display::InlineFlex,
         "inline-block" => Display::InlineBlock,
-        "table" | "inline-table" => Display::Table,
+        "table" => Display::Table,
+        "inline-table" => Display::InlineTable,
         "table-row" => Display::TableRow,
         "table-row-group" | "table-header-group" | "table-footer-group" => Display::TableRowGroup,
         "table-cell" => Display::TableCell,
@@ -1128,6 +1166,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             }
         }
     };
+    p.direction_rtl = get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
     p.text_align = match get("text-align").unwrap_or("left") {
         "center" => TextAlign::Center,
         "right" => TextAlign::Right,
@@ -1463,6 +1502,9 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
 /// `text-indent`, `text-transform`) fall back to the parent's computed value.
 pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) -> ResolvedProps {
     let mut p = resolve_props(style, &parent.font, parent.color);
+    if style.get("direction").is_none() {
+        p.direction_rtl = parent.direction_rtl;
+    }
     if style.get("visibility").is_none() {
         p.visibility = parent.visibility;
     }
@@ -1643,13 +1685,14 @@ fn pseudo_box(
     }
     let kind = match props.display {
         Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => BoxKind::Block,
-        Display::InlineBlock => BoxKind::InlineBlock,
+        Display::InlineBlock | Display::InlineTable => BoxKind::InlineBlock,
         Display::Table => BoxKind::Table,
         Display::TableRow => BoxKind::TableRow,
         Display::TableCell => BoxKind::TableCell,
         _ => BoxKind::Inline,
     };
     let mut b = BoxNode::new(kind, None, props);
+    b.table_row_group_kind = TableRowGroupKind::from_style(pcs);
     // Counter output is already resolved in document order. Keep the legacy
     // string path for other generated content until more functions are supported.
     let text = generated.map(str::to_owned).unwrap_or_else(|| {
@@ -1958,7 +2001,7 @@ fn build_children_with(
                 } else {
                     match props.display {
                         Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => BoxKind::Block,
-                        Display::InlineBlock => BoxKind::InlineBlock, // shrink-to-fit box in inline flow
+                        Display::InlineBlock | Display::InlineTable => BoxKind::InlineBlock, // shrink-to-fit box in inline flow
                         Display::Table => BoxKind::Table,
                         Display::TableRow => BoxKind::TableRow,
                         Display::TableCell => BoxKind::TableCell,
@@ -1977,9 +2020,10 @@ fn build_children_with(
                 );
                 let is_img = kind == BoxKind::Replaced && name == "img";
                 let is_cell = kind == BoxKind::TableCell;
-                let is_table = kind == BoxKind::Table;
+                let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                b.table_row_group_kind = TableRowGroupKind::from_style(&style);
                 if is_cell {
                     let border_keys = [
                         "border",
@@ -2013,14 +2057,10 @@ fn build_children_with(
                         b.props.padding = [Length::Px(1.0); 4];
                     }
                     if let Some(cs) = doc.get_attribute(child, "colspan") {
-                        if let Ok(n) = cs.trim().parse::<usize>() {
-                            b.colspan = n.max(1);
-                        }
+                        b.colspan = parse_table_span(cs, 1000).max(1);
                     }
                     if let Some(rs) = doc.get_attribute(child, "rowspan") {
-                        if let Ok(n) = rs.trim().parse::<usize>() {
-                            b.rowspan = n.max(1);
-                        }
+                        b.rowspan = parse_table_span(rs, 65534);
                     }
                     // HTML4 presentational attributes on cells (CSS wins);
                     // td/th default to valign=middle (applied here, not in
@@ -2208,6 +2248,13 @@ fn build_children_with(
                         }
                     }
                 }
+                if name == "caption"
+                    && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)
+                    && style.get("caption-side").is_none()
+                    && doc.get_attribute(child, "align").is_some_and(|value| value.eq_ignore_ascii_case("bottom"))
+                {
+                    b.props.caption_side = CaptionSide::Bottom;
+                }
                 if is_table {
                     b.col_widths = collect_col_widths(doc, child, styles);
                     // HTML presentational attrs (CSS wins when present)
@@ -2308,7 +2355,7 @@ fn build_children_with(
 fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, parent: &ResolvedProps) -> Vec<BoxNode> {
     let align = parent.text_align;
     match parent_display {
-        Display::Table | Display::TableRowGroup => {
+        Display::Table | Display::InlineTable | Display::TableRowGroup => {
             let mut out: Vec<BoxNode> = Vec::new();
             let mut run: Vec<BoxNode> = Vec::new();
             for b in boxes {
@@ -2332,6 +2379,24 @@ fn fixup_children(boxes: Vec<BoxNode>, parent_display: Display, parent: &Resolve
         }
         Display::TableRow => wrap_runs_into_cells(boxes, parent),
         _ => group_inline_runs(boxes, parent),
+    }
+}
+
+fn parse_table_span(value: &str, maximum: usize) -> usize {
+    let value = value.trim_start_matches(is_collapsible_space);
+    let negative = value.starts_with('-');
+    let value = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let mut digits = value.bytes().take_while(u8::is_ascii_digit);
+    let Some(first) = digits.next() else {
+        return 1;
+    };
+    let span = digits.fold(usize::from(first - b'0'), |span, digit| {
+        (span * 10 + usize::from(digit - b'0')).min(maximum)
+    });
+    if negative && span != 0 {
+        1
+    } else {
+        span
     }
 }
 

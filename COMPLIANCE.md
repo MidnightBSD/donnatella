@@ -501,6 +501,35 @@ DOM and accessibility interfaces.
 [HTML 4.01 tables](https://www.w3.org/TR/html401/struct/tables.html) ·
 [CSS table layout](https://www.w3.org/TR/CSS22/tables.html).
 
+### Table layout follow-up
+
+- The first header and footer groups lay out before and after body rows,
+  respectively. Zero row spans extend to the end of their own group, and
+  positive spans are bounded by that group. Group boundaries survive a
+  second layout as a grid item. Cell span values obey the HTML limits.
+- RTL tables place logical columns from right to left, with CSS
+  `direction` overriding the inherited HTML `dir` hint. Collapsed
+  bottom border candidates use the end of the row span.
+- Inline tables participate in normal inline flow. CSS caption placement
+  overrides the legacy `caption align="bottom"` hint.
+- Empty tables include their padding and borders. Definite row heights
+  contribute to the grid, and minimum table height is distributed among
+  auto rows when available.
+
+On the same pinned WPT revision, the static screen subset improved from
+26/151 to 33/151 pixel matches. The runner accepted 155 tests including four
+print fixtures, with 35 matches versus 28 before the changes. All seven
+changed outcomes became matches. No render or HTTP errors were reported.
+The CSS Lists regression run retained 124/160 matches.
+
+Complete collapsed-border segment painting, row and column background
+layers, baseline alignment, percentage height distribution, and table
+accessibility remain open. Inline-table baseline behavior and out-of-flow
+descendant placement still depend on the engine's existing inline and
+positioning approximations.
+[CSS table layout](https://drafts.csswg.org/css-tables-3/) ·
+[HTML table model](https://html.spec.whatwg.org/multipage/tables.html#table-model).
+
 ### Table DOM operations
 
 The JavaScript bindings expose live table and section `rows`, table

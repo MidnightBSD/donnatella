@@ -37,7 +37,9 @@ form, fieldset, section, article, header, footer, nav, aside, main, figure,
 figcaption, address, center, details, dialog { display: block }
 table { display: table }
 caption { display: table-caption; text-align: center }
-thead, tbody, tfoot { display: table-row-group }
+thead { display: table-header-group }
+tbody { display: table-row-group }
+tfoot { display: table-footer-group }
 tr { display: table-row }
 td, th { display: table-cell }
 th { font-weight: bold; text-align: center }
