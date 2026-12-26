@@ -1,0 +1,92 @@
+use donnatella_layout::{build_and_layout, BoxKind, BoxNode, BoxTree, MockMetrics};
+
+/// Lay out `body` with no built-in body margin in a viewport 600px wide.
+fn layout(css: &str, body: &str) -> (donnatella_dom::Document, BoxTree) {
+    let doc = donnatella_html::parse(body);
+    let css = format!("body {{ margin: 0 }} {css}");
+    let tree = build_and_layout(&doc, &css, 600.0, &MockMetrics);
+    (doc, tree)
+}
+
+/// (x, y, width, height) of every element box with the given class.
+fn boxes(css: &str, body: &str) -> Vec<(f64, f64, f64, f64)> {
+    fn walk(b: &BoxNode, doc: &donnatella_dom::Document, out: &mut Vec<(f64, f64, f64, f64)>) {
+        let marked = b.element.is_some_and(|e| doc.get_attribute(e, "class") == Some("m"));
+        if marked && !matches!(b.kind, BoxKind::TextRun | BoxKind::Line | BoxKind::AnonymousBlock) {
+            out.push((b.x, b.y, b.width, b.height));
+        }
+        for child in &b.children {
+            walk(child, doc, out);
+        }
+    }
+    let (doc, tree) = layout(css, body);
+    let mut out = Vec::new();
+    walk(&tree.root, &doc, &mut out);
+    out
+}
+
+fn xs(boxes: &[(f64, f64, f64, f64)]) -> Vec<f64> {
+    boxes.iter().map(|b| b.0).collect()
+}
+
+#[test]
+fn auto_width_floats_shrink_to_fit_across_sibling_lists() {
+    let found = boxes(
+        "ul { margin: 0; padding: 0 } li { float: left; margin-left: 43px } a { float: left }",
+        "<ul><li class=m><a>Home</a></li></ul><ul><li class=m><a>About</a></li></ul>",
+    );
+    assert_eq!(found.iter().map(|b| b.2).collect::<Vec<_>>(), [32.0, 40.0]);
+    assert_eq!(xs(&found), [43.0, 43.0 + 32.0 + 43.0]);
+    assert!(found[0].3 > 0.0, "a float contains its floated children");
+}
+
+#[test]
+fn nested_floats_are_counted_once_and_margins_separate_floats() {
+    let found = boxes(
+        "div { float: left; width: 100px; height: 20px; margin: 0 10px } p { float: left; width: 100px; height: 20px; margin: 0 }",
+        "<div class=m><p></p></div><div class=m><p></p></div><div class=m><p></p></div>",
+    );
+    assert_eq!(xs(&found), [10.0, 130.0, 250.0]);
+}
+
+#[test]
+fn floats_wrap_when_the_row_is_full() {
+    let found = boxes(
+        "div { float: left; width: 250px; height: 20px }",
+        "<div class=m></div><div class=m></div><div class=m></div>",
+    );
+    assert_eq!(
+        found.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(),
+        [(0.0, 0.0), (250.0, 0.0), (0.0, 20.0)]
+    );
+}
+
+#[test]
+fn right_floats_and_long_text_stay_inside_the_container() {
+    let found = boxes(
+        "div { float: right }",
+        &format!("<div class=m>Right</div><div class=m>{}</div>", "word ".repeat(200)),
+    );
+    assert_eq!((found[0].0, found[0].2), (560.0, 40.0));
+    assert_eq!((found[1].0, found[1].2), (0.0, 600.0));
+    assert!(found[1].1 >= found[0].1 + found[0].3);
+}
+
+#[test]
+fn floats_fit_tables_and_flex_rows() {
+    let found = boxes(
+        ".m { float: left } .row { display: flex }",
+        "<div class=m><table cellspacing=0 cellpadding=0><tr><td>aaaa</td><td>bbbb</td></tr></table></div>\
+         <div class=m><div class=row><span>cc</span><span>dd</span></div></div>",
+    );
+    assert!(found[0].2 >= 64.0 && found[0].2 < 100.0, "{found:?}");
+    assert_eq!(found[1].2, 32.0);
+}
+
+#[test]
+fn author_box_shorthands_override_built_in_longhands() {
+    for css in ["ul { padding: 0; margin: 0 }", "* { padding: 0; margin: 0 }"] {
+        let found = boxes(css, "<ul><li class=m>x</li></ul>");
+        assert_eq!((found[0].0, found[0].1), (0.0, 0.0), "{css}");
+    }
+}

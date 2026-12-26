@@ -125,6 +125,19 @@ Still missing: the shorthand's line height is ignored, `line-height` in
 `%`/`em` is inherited as specified instead of as a computed length, and
 `rem` outside `font-size` is always 16px.
 
+### Floated menus pushed off screen
+
+Only "Home" showed in the navigation menu. Floats with `width: auto` now
+shrink to fit, hold and grow around their own floats, include margins when
+placed, and move down when a row is full. `margin` and `padding` shorthands
+expand to longhands in the cascade, and any author declaration for them
+beats the built-in style sheet (`ul { padding: 0 }` removes the list indent).
+
+Not covered: block formatting contexts from `overflow`, floats beside
+tables and other new contexts, and these changes have not been run against
+the WPT float tests. Separately, `img { height: auto }` still collapses an
+image to zero height, and some inline-blocks are narrower than their text.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin

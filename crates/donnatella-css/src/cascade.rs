@@ -7,7 +7,9 @@
 
 use crate::lists::LONGHANDS;
 use crate::{borders, lists};
-use crate::parse::{font_size_keyword, parse_font_shorthand, parse_length};
+use crate::parse::{
+    expand_box, font_size_keyword, parse_font_shorthand, parse_length, split_shorthand,
+};
 use crate::parser;
 use crate::selector::{self, PseudoElement, PseudoState, Selector, Specificity};
 use crate::tokenizer::{Token, Tokenizer};
@@ -370,6 +372,9 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
 
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "empty-cells" | "visibility")
+        // any author `* { margin: 0 }` beats a more specific built-in rule
+        || name.starts_with("margin")
+        || name.starts_with("padding")
         || borders::initial(name).is_some()
         || LONGHANDS.iter().any(|(property, _)| name == *property)
 }
@@ -390,6 +395,9 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         );
         return valid.then_some(declaration).into_iter().collect();
     }
+    if matches!(declaration.name.as_str(), "margin" | "padding") {
+        return box_declarations(declaration);
+    }
     if declaration.name == "font" {
         return font_declarations(declaration);
     }
@@ -398,6 +406,24 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     } else {
         lists::cascade_declarations(declaration)
     }
+}
+
+/// Add the per-side longhands of `margin` or `padding`, so that a shorthand
+/// and a longhand compete in the cascade. The shorthand itself is kept.
+fn box_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let parts = split_shorthand(&declaration.value);
+    let mut declarations = vec![declaration];
+    if (1..=4).contains(&parts.len()) {
+        let sides = expand_box(&parts);
+        for (side, value) in ["top", "right", "bottom", "left"].into_iter().zip(sides) {
+            declarations.push(Declaration {
+                name: format!("{}-{side}", declarations[0].name),
+                value,
+                important: declarations[0].important,
+            });
+        }
+    }
+    declarations
 }
 
 /// Add the longhands of a `font` shorthand, so that each one cascades and

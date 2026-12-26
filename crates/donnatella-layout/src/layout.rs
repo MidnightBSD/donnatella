@@ -37,13 +37,25 @@ impl FloatRect {
     }
 }
 
-/// Width of all left/right floats intruding into [y0, y1).
-fn float_intrusion(floats: &[FloatRect], y0: f64, y1: f64, side: FloatSide) -> f64 {
+/// How far the floats on one side reach into the span [left, right] within
+/// the vertical band [y0, y1).
+fn float_intrusion(
+    floats: &[FloatRect],
+    y0: f64,
+    y1: f64,
+    side: FloatSide,
+    left: f64,
+    right: f64,
+) -> f64 {
     floats
         .iter()
         .filter(|f| f.side == side && f.intrudes(y0, y1))
-        .map(|f| f.w)
-        .sum()
+        .filter(|f| f.x < right && f.x + f.w > left)
+        .map(|f| match side {
+            FloatSide::Right => right - f.x,
+            _ => f.x + f.w - left,
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Text measurement, supplied by the renderer (pango in `donnatella-render`, a
@@ -2835,43 +2847,119 @@ fn layout_float(
             y = clear_y;
         }
     }
+    // `auto` margins are zero on a float
+    for margin in &mut b.props.margin {
+        if matches!(margin, Length::Auto) {
+            *margin = Length::Px(0.0);
+        }
+    }
+    let side = |i: usize| l.resolve_len(&b.props.margin[i], &b.props, Some(content_width));
+    let (mt, mr, mb, ml) = (side(0), side(1), side(2), side(3));
     if b.kind == BoxKind::Replaced {
         let (w, h) = replaced_size(b, l);
-        let intr = float_intrusion(floats, y, y + h, side);
-        let x = match side {
-            FloatSide::Left => content_x + intr,
-            FloatSide::Right => content_x + content_width - intr - w,
-            FloatSide::None => content_x,
-        };
-        b.x = x;
-        b.y = y;
+        let (x, y) = place_float(
+            floats, b.props.float, content_x, content_width, y, ml + w + mr, mt + h + mb,
+        );
+        b.x = x + ml;
+        b.y = y + mt;
         b.width = w;
         b.height = h;
-        floats.push(FloatRect { x, y, w, h, side });
+        floats.push(FloatRect { x, y, w: ml + w + mr, h: mt + h + mb, side: b.props.float });
         return;
     }
-    // block-level float; pin the resolved width so layout_block_f does not
-    // re-resolve the percentage against the float's own width
-    let w = b
-        .props
-        .width
-        .map(|w| l.resolve_len(&w, &b.props, Some(content_width)))
-        .unwrap_or(content_width);
-    b.props.width = Some(Length::Px(w));
-    let intr = float_intrusion(floats, y, y + 1.0, side);
-    let x = match side {
-        FloatSide::Left => content_x + intr,
-        FloatSide::Right => content_x + content_width - intr - w,
-        FloatSide::None => content_x,
+    let available = (content_width - ml - mr).max(0.0);
+    let pad_border = [1, 3]
+        .into_iter()
+        .map(|i| {
+            l.resolve_len(&b.props.padding[i], &b.props, Some(content_width))
+                + l.resolve_len(&b.props.border_width[i], &b.props, None)
+        })
+        .sum::<f64>();
+    let border_box = b.props.box_sizing == crate::box_tree::BoxSizing::BorderBox;
+    let original_width = b.props.width;
+    // The border-box width, which decides where the float goes.
+    let width = if matches!(b.props.display, Display::Table) {
+        // tables size themselves
+        let mut probe = b.clone();
+        layout_table_f(&mut probe, 0.0, 0.0, available, l, &mut Vec::new(), cb);
+        probe.width
+    } else {
+        let specified = match original_width {
+            Some(w) => l.resolve_len(&w, &b.props, Some(content_width)),
+            None => {
+                let shrink = if matches!(b.props.display, Display::Grid) {
+                    available
+                } else {
+                    max_content_width(b, l)
+                        .ceil()
+                        .min(min_content_width(b, l).ceil().max(available))
+                };
+                if border_box { shrink } else { (shrink - pad_border).max(0.0) }
+            }
+        };
+        let specified = l.clamp_width(specified, &b.props, content_width);
+        // pin it so layout does not resolve a percentage a second time
+        b.props.width = Some(Length::Px(specified));
+        if border_box { specified } else { specified + pad_border }
     };
-    let h = layout_block_f(b, x, y, w, l, floats, cb);
+    let outer_width = ml + width + mr;
+    let float_side = b.props.float;
+    let (x, y) = place_float(floats, float_side, content_x, content_width, y, outer_width, 1.0);
+    // A float holds its own floats: they neither see nor affect outer ones.
+    let mut inner = Vec::new();
+    layout_block_f(b, x, y, content_width, l, &mut inner, cb);
+    b.props.width = original_width;
+    // and it grows to contain them
+    if b.props.height.is_none() {
+        let bottom = inner.iter().map(|f| f.y + f.h).fold(0.0, f64::max);
+        let below = l.resolve_len(&b.props.padding[2], &b.props, Some(content_width))
+            + l.resolve_len(&b.props.border_width[2], &b.props, None);
+        b.height = b.height.max(bottom + below - b.y);
+    }
     floats.push(FloatRect {
-        x: b.x,
-        y: b.y,
-        w: b.width,
-        h,
-        side,
+        x,
+        y,
+        w: outer_width,
+        h: b.y - y + b.height + mb,
+        side: float_side,
     });
+}
+
+/// Top-left corner of a float's margin box: as high as `y` allows, moving
+/// down past earlier floats until it fits beside the rest.
+fn place_float(
+    floats: &[FloatRect],
+    side: FloatSide,
+    content_x: f64,
+    content_width: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
+    let right_edge = content_x + content_width;
+    // a float may not sit higher than an earlier one
+    let mut y = floats.iter().map(|f| f.y).fold(y, f64::max);
+    loop {
+        let y1 = y + height.max(1.0);
+        let left = float_intrusion(floats, y, y1, FloatSide::Left, content_x, right_edge);
+        let right = float_intrusion(floats, y, y1, FloatSide::Right, content_x, right_edge);
+        let next = floats
+            .iter()
+            .filter(|f| f.intrudes(y, y1))
+            .map(|f| f.y + f.h)
+            .fold(f64::INFINITY, f64::min);
+        if width <= content_width - left - right + 0.01
+            || (left == 0.0 && right == 0.0)
+            || !next.is_finite()
+        {
+            let x = match side {
+                FloatSide::Right => right_edge - right - width,
+                _ => content_x + left,
+            };
+            return (x, y);
+        }
+        y = next;
+    }
 }
 
 /// Shift a box and its whole subtree (used for `position: relative`).
@@ -3004,11 +3092,51 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
             if inline {
                 preferred_inline_width(&b.children, l)
             } else {
-                b.children.iter().map(|child| max_content_width(child, l)).fold(0.0, f64::max)
+                block_max_content_width(b, l)
             }
         }
     };
     inner + inline_padding_and_border(&b.props, l)
+}
+
+/// Widest line of block-level children. Adjacent floats share a line, as do
+/// the items of a flex row.
+fn block_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    let flex_row = matches!(b.props.display, Display::Flex | Display::InlineFlex)
+        && matches!(
+            b.props.flex_direction,
+            crate::box_tree::FlexDirection::Row | crate::box_tree::FlexDirection::RowReverse
+        );
+    let (mut widest, mut row) = (0.0_f64, 0.0_f64);
+    for child in &b.children {
+        if matches!(child.props.position, Position::Absolute | Position::Fixed) {
+            continue;
+        }
+        let width = outer_max_content_width(child, l);
+        if flex_row || child.props.float != FloatSide::None {
+            row += width;
+        } else {
+            widest = widest.max(row).max(width);
+            row = 0.0;
+        }
+    }
+    widest.max(row)
+}
+
+/// Max-content width of a child's margin box.
+fn outer_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    let margins = l.resolve_len(&b.props.margin[1], &b.props, None)
+        + l.resolve_len(&b.props.margin[3], &b.props, None);
+    let width = if matches!(b.props.display, Display::Table) && b.props.width.is_none() {
+        let mut probe = b.clone();
+        layout_table_f(&mut probe, 0.0, 0.0, 1e6, l, &mut Vec::new(), (0.0, 0.0, 1e6, 0.0));
+        probe.width
+    } else if b.props.width.is_some() && b.props.box_sizing != crate::box_tree::BoxSizing::BorderBox {
+        max_content_width(b, l) + inline_padding_and_border(&b.props, l)
+    } else {
+        max_content_width(b, l)
+    };
+    width + margins
 }
 
 /// Position and lay out an absolutely/fixed positioned box. `cb` is the
@@ -3587,8 +3715,12 @@ impl<'f> LineBuilder<'f> {
         }
         let h0 = self.cur_height.max(break_height.unwrap_or(0.0));
         // shrink the line box around floats intruding into this line's band
-        let left_intr = float_intrusion(self.floats, self.line_y, self.line_y + h0, FloatSide::Left);
-        let right_intr = float_intrusion(self.floats, self.line_y, self.line_y + h0, FloatSide::Right);
+        let left_intr = float_intrusion(
+            self.floats, self.line_y, self.line_y + h0, FloatSide::Left, self.x, self.x + self.width,
+        );
+        let right_intr = float_intrusion(
+            self.floats, self.line_y, self.line_y + h0, FloatSide::Right, self.x, self.x + self.width,
+        );
         let first = self.lines.is_empty();
         let line_x = self.x + left_intr + if first { self.first_indent } else { 0.0 };
         let line_w = (self.width - left_intr - right_intr - if first { self.first_indent } else { 0.0 }).max(0.0);
