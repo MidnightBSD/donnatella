@@ -1,0 +1,73 @@
+use donnatella_js::JsEngine;
+
+#[test]
+fn reflects_quote_edit_time_and_data_attributes() {
+    let mut doc = donnatella_html::parse(
+        "<base href='/references/'><q id='quote'></q><blockquote cite='source.html'></blockquote>\
+         <ins></ins><del datetime='not a date'></del><time datetime='2026-12-26'></time><data>Visible</data>",
+    );
+    doc.url = Some("https://example.test/a/page.html".into());
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert_eq!(
+        engine.eval(r#"
+            (() => {
+                const quote = document.getElementById('quote');
+                const block = document.querySelector('blockquote');
+                const edit = document.querySelector('ins');
+                const deletion = document.querySelector('del');
+                const time = document.querySelector('time');
+                const data = document.querySelector('data');
+                if (!(quote instanceof HTMLQuoteElement && block instanceof HTMLQuoteElement &&
+                      edit instanceof HTMLModElement && deletion instanceof HTMLModElement &&
+                      time instanceof HTMLTimeElement && data instanceof HTMLDataElement)) return false;
+                if (quote !== document.querySelector('q') || quote.cite !== '' ||
+                    block.cite !== 'https://example.test/references/source.html') return false;
+                quote.cite = 'original.html';
+                edit.cite = '';
+                if (quote.getAttribute('cite') !== 'original.html' ||
+                    quote.cite !== 'https://example.test/references/original.html' ||
+                    edit.cite !== 'https://example.test/references/') return false;
+                if (edit.dateTime !== '' || deletion.dateTime !== 'not a date' ||
+                    time.dateTime !== '2026-12-26' || data.value !== '') return false;
+                edit.dateTime = 43;
+                time.removeAttribute('datetime');
+                time.textContent = '2026-12-27';
+                data.value = null;
+                if (edit.getAttribute('datetime') !== '43' || time.dateTime !== '' ||
+                    data.getAttribute('value') !== 'null' || data.textContent !== 'Visible') return false;
+                const descriptor = Object.getOwnPropertyDescriptor(HTMLTimeElement.prototype, 'dateTime');
+                try {
+                    descriptor.get.call(edit);
+                    return false;
+                } catch (e) {
+                    return e instanceof TypeError && descriptor.get.call(time) === '';
+                }
+            })()
+        "#).unwrap().as_boolean(),
+        Some(true)
+    );
+}
+
+#[test]
+fn uses_html_metadata_interfaces_only_in_html_namespace() {
+    let doc = donnatella_xml::parse(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:other="urn:other"><body>
+            <time id="html" datetime="2026-12-26"/><other:time id="foreign" datetime="2026-12-26"/>
+        </body></html>"#,
+    )
+    .unwrap();
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert_eq!(
+        engine
+            .eval(
+                r#"
+            document.getElementById('html') instanceof HTMLTimeElement &&
+            document.getElementById('html').dateTime === '2026-12-26' &&
+            document.getElementById('foreign').dateTime === undefined
+        "#
+            )
+            .unwrap()
+            .as_boolean(),
+        Some(true)
+    );
+}

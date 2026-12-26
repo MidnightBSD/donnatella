@@ -1134,3 +1134,19 @@ verified object playback and pause with GStreamer enabled; audio output was not
 tested. Object documents currently use width/height attributes (or 300×150)
 for their rendering viewport, even if CSS changes the painted object size;
 child interaction, scripts, navigation, and nested embedded content remain open.
+
+## Quotation, edit, date and data DOM attributes
+
+HTML and XHTML `q` and `blockquote` expose `HTMLQuoteElement.cite`.
+`ins` and `del` expose `HTMLModElement.cite` and `dateTime`.
+`time` exposes `HTMLTimeElement.dateTime`, and `data` exposes
+`HTMLDataElement.value`. These properties reflect live content attributes.
+Citation getters resolve relative URLs against the document base and preserve
+unparseable values. Date and data properties return the attribute string
+as supplied, with an empty string for an absent attribute.
+
+All eight assertions from the pinned WPT
+`html/semantics/text-level-semantics/the-time-element/001.html` pass with
+a minimal assertion shim. Rust regression tests cover the reflected
+properties and XHTML namespace handling. The shared `HTMLElement` prototype
+hierarchy and storage of unpaired UTF-16 surrogates remain open.

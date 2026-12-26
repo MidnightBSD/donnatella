@@ -1,6 +1,7 @@
 //! JS bindings: builds the `document`, element, `console`, `location` and
 //! timer objects on top of a [`DomHost`].
 
+mod metadata;
 mod output;
 mod table;
 
@@ -75,6 +76,7 @@ struct ImagePrototype(JsObject);
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
+    let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let (is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter, is_video, is_output, is_form, is_label) = {
         let doc = host.doc.borrow();
         let is_dialog = doc.is_html_element(node, "dialog");
@@ -92,7 +94,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "label"),
         )
     };
-    let object_key = (part.is_some() || is_canvas || is_image || is_output || is_form || is_label)
+    let object_key = (part.is_some() || is_canvas || is_image || is_output || is_form || is_label || metadata.is_some())
         .then_some((Rc::as_ptr(host) as usize, node));
     if let Some(key) = object_key {
         if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
@@ -103,7 +105,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         host.script_images.borrow_mut().insert(node);
         ctx.get_data::<ImagePrototype>().map(|prototype| prototype.0.clone())
     } else {
-        None
+        metadata.and_then(|interface| interface.prototype(ctx))
     };
     let obj = JsObject::from_proto_and_data(
         prototype,
@@ -221,7 +223,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("ownerDocument", el_get_owner_document, None)?;
         accessor("classList", el_get_class_list, None)?;
         accessor("style", el_get_style, None)?;
-        accessor("value", el_get_value, Some(el_set_value))?;
+        if metadata != Some(metadata::Interface::Data) {
+            accessor("value", el_get_value, Some(el_set_value))?;
+        }
         if is_progress || is_meter {
             use crate::gauge;
             accessor("max", gauge::max, Some(gauge::set_max))?;
@@ -1117,8 +1121,11 @@ fn el_get_src(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> 
 }
 
 fn el_get_poster(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    let Some(value) = doc.get_attribute(cap.node, "poster") else {
+    reflect_url(&cap.host.doc.borrow(), cap.node, "poster")
+}
+
+fn reflect_url(doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsValue> {
+    let Some(value) = doc.get_attribute(node, attribute) else {
         return Ok(js_string!("").into());
     };
     let document_url = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
@@ -1782,6 +1789,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     ctx.register_global_property(js_string!("Element"), JsValue::from(el_iface.clone()), Attribute::all())?;
     ctx.register_global_property(js_string!("HTMLElement"), JsValue::from(el_iface), Attribute::all())?;
 
+    metadata::install(ctx)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     ctx.register_global_class::<crate::blob::Blob>()?;
