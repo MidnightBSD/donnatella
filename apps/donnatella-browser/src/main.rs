@@ -635,6 +635,7 @@ fn build_ui(app: &Application) {
                                 p.js_cache.lock().unwrap().clear();
                                 p.img_cache.lock().unwrap().clear();
                                 *p.frames.lock().unwrap() = frames::FrameState::default();
+                                *p.iframe_frames.lock().unwrap() = frames::FrameState::default();
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
                             }
@@ -838,6 +839,7 @@ fn make_tab(
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
         tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
         frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
+        iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         forms: FormState::default(),
         navigation_seq: 0,
     }));
@@ -1075,6 +1077,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     let tree_slot = page.borrow().tree.clone();
     let frame_state = page.borrow().frames.clone();
     frame_state.lock().unwrap().generation = seq;
+    let iframe_state = page.borrow().iframe_frames.clone();
+    iframe_state.lock().unwrap().generation = seq;
+    let iframe_urls = iframe_state.lock().unwrap().urls.clone();
     let forms = page.borrow().forms.clone();
     spawn_worker(move || {
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
@@ -1273,6 +1278,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 })
             },
             &|u| donnatella_render::fetch_paint_resource(&image_client, u),
+            &iframe_urls,
         );
         images.extend(iframe_documents.iter().map(|(&node, child)| (node, child.image.clone())));
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
@@ -1311,6 +1317,31 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &loaded_objects,
             &|u| fetch_url(u).map(|r| r.body),
         );
+        let mut iframe_slots = Vec::new();
+        let mut iframe_content = Vec::new();
+        for (node, child) in iframe_documents {
+            let Some(bounds) = iframe_box_bounds(&tree.root, node) else { continue };
+            let slot = frames::FrameSlot {
+                node,
+                name: doc.get_attribute(node, "name").map(str::to_owned),
+                src: doc.get_attribute(node, "src").map(str::to_owned),
+                bounds,
+            };
+            iframe_slots.push(slot.clone());
+            iframe_content.push(frames::FrameContent {
+                slot,
+                base_url: child.base_url,
+                document: child.document,
+                tree: child.tree,
+            });
+        }
+        {
+            let mut state = iframe_state.lock().unwrap();
+            if state.generation == seq {
+                state.slots = iframe_slots;
+                state.content = iframe_content;
+            }
+        }
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
         // content may overflow a height:100% root box; size the surface to fit.
         // Horizontal overflow: paint at the full content width so the
@@ -1423,7 +1454,7 @@ fn render_frameset(
         };
         if let Some(child) = embedded::render_embedded_document(&source, &child_url, &ctype, sw.ceil() as u32, sh.ceil() as u32, &load) {
             donnatella_render::paint_image(&cr, &child.image, x, y, sw, sh);
-            content.push(frames::FrameContent { slot: slot.clone(), document: child.document, tree: child.tree });
+            content.push(frames::FrameContent { slot: slot.clone(), base_url: child.base_url, document: child.document, tree: child.tree });
         }
     }
     drop(cr);
@@ -1454,6 +1485,13 @@ fn packed_pixels(mut surface: gtk4::cairo::ImageSurface) -> Vec<u8> {
         pixels.extend_from_slice(&row[..row_bytes]);
     }
     pixels
+}
+
+fn iframe_box_bounds(box_node: &donnatella_layout::BoxNode, node: NodeId) -> Option<[f64; 4]> {
+    if box_node.element == Some(node) && box_node.kind == donnatella_layout::BoxKind::Replaced {
+        return Some([box_node.x, box_node.y, box_node.width, box_node.height]);
+    }
+    box_node.children.iter().find_map(|child| iframe_box_bounds(child, node))
 }
 
 // ---------------------------------------------------------------- phase 7: interaction
@@ -1828,6 +1866,27 @@ fn handle_click(
         }
         return;
     }
+    let iframe_action = {
+        let state = page.borrow().iframe_frames.clone();
+        let state = state.lock().unwrap();
+        if state.slots.is_empty() { None }
+        else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
+    };
+    if let Some(action) = iframe_action {
+        match action {
+            Some((frames::Target::Frame(node), url)) => {
+                page.borrow().iframe_frames.lock().unwrap().urls.insert(node, url);
+                rerender_page(page);
+            }
+            Some((frames::Target::Top, url)) => {
+                let id = page.borrow().tab_id;
+                load_url(id, page, url, url_entry, status);
+            }
+            Some((frames::Target::New, _)) => status.set_label("Opening a new frame target is not supported"),
+            None => {}
+        }
+        return;
+    }
     let hit = {
         let state = page.borrow();
         let guard = state.tree.lock().unwrap();
@@ -1908,6 +1967,16 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) 
         else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
     };
     if let Some(action) = frame_action {
+        if let Some((_, url)) = action { status.set_label(&format!("→ {}", url)); }
+        return;
+    }
+    let iframe_action = {
+        let state = page.borrow().iframe_frames.clone();
+        let state = state.lock().unwrap();
+        if state.slots.is_empty() { None }
+        else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
+    };
+    if let Some(action) = iframe_action {
         if let Some((_, url)) = action { status.set_label(&format!("→ {}", url)); }
         return;
     }

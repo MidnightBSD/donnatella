@@ -192,6 +192,7 @@ mod target_tests {
 /// Child document and geometry retained for hit testing in its own viewport.
 pub(crate) struct FrameContent {
     pub slot: FrameSlot,
+    pub base_url: String,
     pub document: Document,
     pub tree: donnatella_layout::BoxTree,
 }
@@ -224,10 +225,7 @@ pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y:
         node = doc.parent(node)?;
     };
     let document_url = donnatella_net::Url::parse(doc.url.as_deref()?).ok()?;
-    let base = doc.get_elements_by_tag_name("base").into_iter()
-        .find_map(|node| doc.get_attribute(node, "href"))
-        .and_then(|href| document_url.join(href).ok())
-        .unwrap_or_else(|| document_url.clone());
+    let base = donnatella_net::Url::parse(&content.base_url).ok().unwrap_or_else(|| document_url.clone());
     let destination = base.join(href).ok()?;
     if destination.scheme() == "file" && document_url.scheme() != "file" { return None; }
     let url = destination.to_string();
@@ -246,7 +244,7 @@ mod navigation_tests {
         let left_tree = donnatella_layout::build_and_layout(&left, "", 200., &donnatella_layout::MockMetrics);
         let right = donnatella_html::parse("<body>right</body>");
         let right_tree = donnatella_layout::build_and_layout(&right, "", 200., &donnatella_layout::MockMetrics);
-        let content = vec![FrameContent { slot: slots[0].clone(), document: left, tree: left_tree }, FrameContent { slot: slots[1].clone(), document: right, tree: right_tree }];
+        let content = vec![FrameContent { slot: slots[0].clone(), base_url: "https://example.test/assets/".into(), document: left, tree: left_tree }, FrameContent { slot: slots[1].clone(), base_url: "about:blank".into(), document: right, tree: right_tree }];
         assert_eq!(link_at(&slots, &content, 10., 10.), Some((Target::Frame(slots[1].node), "https://example.test/assets/next.html".into())));
         assert_eq!(link_at(&slots, &content, 410., 10.), None);
     }

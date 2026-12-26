@@ -49,6 +49,8 @@ pub struct PageState {
     pub(crate) forms: crate::form_state::FormState,
     /// Sequence of the most recently requested navigation.
     pub(crate) navigation_seq: u64,
+    /// Child browsing contexts created by ordinary `<iframe>` elements.
+    pub(crate) iframe_frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
 
 }
 

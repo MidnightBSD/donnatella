@@ -469,12 +469,14 @@ exactly. Scripted coverage and 36 static differences remain open.
 - **Embedded HTML documents**: browser iframes with `src` and `srcdoc` are
   parsed and painted as independent child documents at the iframe's width and
   height. Child CSS and images resolve against the child's effective URL;
-  `srcdoc` inherits the parent URL, and remote documents cannot fetch local
+  `srcdoc` inherits the parent's effective base URL (including `<base href>`),
+  and remote documents cannot fetch local
   `file:` URLs. A shared embedded-document renderer returns the child DOM,
-  layout tree, effective URL, and bitmap for frameset and future object
-  integration. Child scripts, nested embedded contexts, and child browsing
-  interactions/history are not implemented yet; clicks inside an iframe do not
-  navigate the top-level page.
+  layout tree, effective URL, and bitmap for framesets and object documents.
+  Links inside an iframe navigate that child context; named sibling targets and
+  `_top`/`_parent` are routed through the frame target logic. Child scripts,
+  nested embedded contexts, and child-specific history are not implemented;
+  `_blank` targets are reported as unsupported.
 - **Form controls** (`input`/`button`/`select`/`textarea`) paint as white
   bordered fields with their label (input `value` / element text, stored in
   `BoxNode::control_label`, clipped to the box) instead of grey boxes — unless

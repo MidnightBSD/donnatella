@@ -14,6 +14,7 @@ use donnatella_render::{Image, ImageResources, PangoMetrics};
 /// box tree to route hit tests within the child instead of the parent page.
 pub(crate) struct EmbeddedDocument {
     pub(crate) url: String,
+    pub(crate) base_url: String,
     pub(crate) document: Document,
     pub(crate) tree: BoxTree,
     pub(crate) image: Image,
@@ -38,18 +39,34 @@ pub(crate) fn render_embedded_document(
     height: u32,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
+    render_embedded_document_with_base(source, base_url, base_url, base_url, content_type, width, height, load)
+}
+
+fn render_embedded_document_with_base(
+    source: &str,
+    document_url: &str,
+    inherited_base: &str,
+    security_url: &str,
+    content_type: &str,
+    width: u32,
+    height: u32,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<EmbeddedDocument> {
     let width = width.clamp(1, 4096);
     let height = height.clamp(1, 4096);
     let mut doc = if content_type.contains("xml")
-        || base_url.ends_with(".xhtml")
+        || document_url.ends_with(".xhtml")
         || source.trim_start().starts_with("<?xml")
     {
         donnatella_xml::parse(source).unwrap_or_else(|_| donnatella_html::parse(source))
     } else {
         donnatella_html::parse(source)
     };
-    doc.url = Some(base_url.to_owned());
-    let resource_allowed = |url: &str| allowed_from(base_url, url);
+    let document_url = document_url.to_owned();
+    doc.url = Some(document_url.clone());
+    let effective_base = document_base_url_from(&doc, inherited_base);
+    doc.url = Some(effective_base.clone());
+    let resource_allowed = |url: &str| allowed_from(security_url, url);
     let safe_load = |url: &str| resource_allowed(url).then(|| load(url)).flatten();
 
     let join = |base: &str, relative: &str| {
@@ -65,7 +82,7 @@ pub(crate) fn render_embedded_document(
     for &style in &doc.get_elements_by_tag_name("style") {
         css.push_str(&donnatella_css::expand_imports(
             &doc.text_content(style),
-            base_url,
+            &effective_base,
             &join,
             &load_text,
         ));
@@ -79,7 +96,7 @@ pub(crate) fn render_embedded_document(
             continue;
         }
         let Some(href) = doc.get_attribute(link, "href") else { continue };
-        let stylesheet_url = join(base_url, href);
+        let stylesheet_url = join(&effective_base, href);
         if let Some(bytes) = safe_load(&stylesheet_url) {
             let text = String::from_utf8_lossy(&bytes);
             css.push_str(&donnatella_css::expand_imports(
@@ -156,8 +173,10 @@ pub(crate) fn render_embedded_document(
             ]);
         }
     }
+    doc.url = Some(document_url.clone());
     Some(EmbeddedDocument {
-        url: base_url.to_owned(),
+        url: document_url,
+        base_url: effective_base,
         document: doc,
         tree,
         image: Image { width, height, rgba },
@@ -172,37 +191,36 @@ pub(crate) fn load_iframe_documents(
     parent: &Document,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    navigated_urls: &HashMap<NodeId, String>,
 ) -> HashMap<NodeId, EmbeddedDocument> {
     let parent_url = parent.url.as_deref().unwrap_or("about:blank");
+    let parent_base = document_base_url(parent);
     parent
         .get_elements_by_tag_name("iframe")
         .into_iter()
         .filter_map(|node| {
             let width = dimension(parent.get_attribute(node, "width"), 300);
             let height = dimension(parent.get_attribute(node, "height"), 150);
-            let child = if let Some(srcdoc) = parent.get_attribute(node, "srcdoc") {
-                render_embedded_document(srcdoc, parent_url, "text/html", width, height, load)?
+            let child = if let Some(url) = navigated_urls.get(&node) {
+                fetch_child_document(url, parent_url, width, height, fetch, load)?
+            } else if let Some(srcdoc) = parent.get_attribute(node, "srcdoc") {
+                let srcdoc_load = |url: &str| allowed_from(parent_url, url).then(|| load(url)).flatten();
+                render_embedded_document_with_base(
+                    srcdoc,
+                    parent_url,
+                    &parent_base,
+                    parent_url,
+                    "text/html",
+                    width,
+                    height,
+                    &srcdoc_load,
+                )?
             } else if let Some(src) = parent.get_attribute(node, "src").filter(|src| !src.is_empty()) {
-                let url = donnatella_net::Url::parse(parent_url)
+                let url = donnatella_net::Url::parse(&parent_base)
                     .and_then(|base| base.join(src))
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| src.to_owned());
-                if !allowed_from(parent_url, &url) {
-                    return None;
-                }
-                let response = fetch(&url)?;
-                if !allowed_from(parent_url, &response.url) {
-                    return None;
-                }
-                let source = String::from_utf8_lossy(&response.body);
-                render_embedded_document(
-                    &source,
-                    &response.url,
-                    &response.content_type,
-                    width,
-                    height,
-                    load,
-                )?
+                fetch_child_document(&url, parent_url, width, height, fetch, load)?
             } else {
                 render_embedded_document(
                     "<!doctype html><html><body></body></html>",
@@ -281,12 +299,77 @@ fn is_object_document(mime: &str) -> bool {
     matches!(mime, "text/html" | "application/xhtml+xml")
 }
 
+fn fetch_child_document(
+    url: &str,
+    parent_url: &str,
+    width: u32,
+    height: u32,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<EmbeddedDocument> {
+    if !allowed_from(parent_url, url) {
+        return None;
+    }
+    let response = fetch(url)?;
+    if !allowed_from(parent_url, &response.url) {
+        return None;
+    }
+    let source = String::from_utf8_lossy(&response.body);
+    render_embedded_document(
+        &source,
+        &response.url,
+        &response.content_type,
+        width,
+        height,
+        load,
+    )
+}
+
 fn dimension(value: Option<&str>, default: u32) -> u32 {
     value
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(default)
         .clamp(1, 4096)
+}
+
+pub(crate) fn document_base_url(doc: &Document) -> String {
+    document_base_url_from(doc, doc.url.as_deref().unwrap_or("about:blank"))
+}
+
+fn document_base_url_from(doc: &Document, inherited_base: &str) -> String {
+    let Some(href) = doc
+        .get_elements_by_tag_name("base")
+        .into_iter()
+        .find_map(|base| doc.get_attribute(base, "href"))
+    else {
+        return inherited_base.to_owned();
+    };
+    donnatella_net::Url::parse(inherited_base)
+        .and_then(|base| base.join(href))
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| inherited_base.to_owned())
+}
+
+pub(crate) fn link_for_hit(doc: &Document, hit: NodeId) -> Option<(String, Option<String>)> {
+    let mut node = hit;
+    loop {
+        if doc.is_html_element(node, "a") {
+            let href = doc.get_attribute(node, "href")?;
+            let base = document_base_url(doc);
+            let url = donnatella_net::Url::parse(&base)
+                .and_then(|base| base.join(href))
+                .map(|url| url.to_string())
+                .unwrap_or_else(|_| href.to_owned());
+            let target = doc.get_attribute(node, "target").map(str::to_owned).or_else(|| {
+                doc.get_elements_by_tag_name("base")
+                    .into_iter()
+                    .find_map(|base| doc.get_attribute(base, "target").map(str::to_owned))
+            });
+            return Some((url, target));
+        }
+        node = doc.parent(node)?;
+    }
 }
 
 fn allowed_from(base_url: &str, target_url: &str) -> bool {
@@ -307,11 +390,7 @@ mod tests {
             "<iframe width='96' height='48' srcdoc='<style>body{background:#ff0000}</style><p>child</p>'></iframe>",
         );
         parent.url = Some("https://example.test/page.html".into());
-        let images = load_iframe_documents(
-            &parent,
-            &|_| None,
-            &|_| None,
-        );
+        let images = load_iframe_documents(&parent, &|_| None, &|_| None, &HashMap::new());
         let frame = parent.get_elements_by_tag_name("iframe")[0];
         let child = images.get(&frame).expect("srcdoc child document");
         let image = &child.image;
@@ -334,7 +413,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: b"<p>child</p>".to_vec(),
             })
-        }, &|_| None);
+        }, &|_| None, &HashMap::new());
         assert!(requested.borrow().iter().any(|url| url == "https://example.test/dir/child.html"));
     }
 
@@ -346,9 +425,93 @@ mod tests {
         let documents = load_iframe_documents(&parent, &|_| {
             requested.set(true);
             None
-        }, &|_| None);
+        }, &|_| None, &HashMap::new());
         assert!(documents.is_empty());
         assert!(!requested.get());
+    }
+
+    #[test]
+    fn remote_srcdoc_cannot_use_a_file_base_to_load_local_resources() {
+        let mut parent = donnatella_html::parse(
+            "<base href='file:///tmp/'><iframe name='remote' srcdoc=\"<img src='private.png'><a href='secret.html'>secret</a>\"></iframe>",
+        );
+        parent.url = Some("https://example.test/page.html".into());
+        let requested = std::cell::Cell::new(false);
+        let mut children = load_iframe_documents(&parent, &|_| None, &|_| {
+            requested.set(true);
+            None
+        }, &HashMap::new());
+        assert_eq!(children.len(), 1);
+        assert!(!requested.get());
+        let iframe = parent.get_elements_by_tag_name("iframe")[0];
+        let child = children.remove(&iframe).unwrap();
+        let slot = crate::frames::FrameSlot { node: iframe, name: Some("remote".into()), src: None, bounds: [0.0, 0.0, 300.0, 150.0] };
+        let content = [crate::frames::FrameContent { slot: slot.clone(), base_url: child.base_url, document: child.document, tree: child.tree }];
+        assert_eq!(crate::frames::link_at(&[slot], &content, 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn srcdoc_resources_and_child_links_use_inherited_or_declared_base() {
+        let mut parent = donnatella_html::parse(
+            "<iframe srcdoc=\"<base href='/assets/'><img src='pixel.png'><a href='next.html'>next</a>\"></iframe>",
+        );
+        parent.url = Some("https://example.test/dir/page.html".into());
+        let requested = std::cell::RefCell::new(Vec::new());
+        let children = load_iframe_documents(&parent, &|_| None, &|url| {
+            requested.borrow_mut().push(url.to_owned());
+            None
+        }, &HashMap::new());
+        let iframe = parent.get_elements_by_tag_name("iframe")[0];
+        let child = children.get(&iframe).expect("srcdoc rendered");
+        assert!(requested.borrow().iter().any(|url| url == "https://example.test/assets/pixel.png"));
+        let anchor = child.document.get_elements_by_tag_name("a")[0];
+        let (url, _) = link_for_hit(&child.document, anchor).expect("child link URL");
+        assert_eq!(url, "https://example.test/assets/next.html");
+    }
+
+    #[test]
+    fn srcdoc_precedes_src_and_inherits_the_parent_base() {
+        let mut parent = donnatella_html::parse(
+            "<base href='/shared/'><iframe src='ignored.html' srcdoc=\"<img src='pixel.png'>\"></iframe>",
+        );
+        parent.url = Some("https://example.test/docs/page.html".into());
+        let fetched_src = std::cell::Cell::new(false);
+        let requested = std::cell::RefCell::new(Vec::new());
+        let children = load_iframe_documents(&parent, &|_| {
+            fetched_src.set(true);
+            None
+        }, &|url| {
+            requested.borrow_mut().push(url.to_owned());
+            None
+        }, &HashMap::new());
+        assert!(!fetched_src.get());
+        assert!(requested.borrow().iter().any(|url| url == "https://example.test/shared/pixel.png"));
+        let iframe = parent.get_elements_by_tag_name("iframe")[0];
+        assert_eq!(children[&iframe].url, "https://example.test/docs/page.html");
+        assert_eq!(children[&iframe].base_url, "https://example.test/shared/");
+    }
+
+    #[test]
+    fn iframe_child_links_stay_in_the_child_or_resolve_named_targets() {
+        let mut parent = donnatella_html::parse(
+            "<iframe name='left' width='150' height='60' srcdoc=\"<a href='next.html' target='right'>next</a>\"></iframe><iframe name='right' width='150' height='60' srcdoc='<p>right</p>'></iframe>",
+        );
+        parent.url = Some("https://example.test/docs/page.html".into());
+        let mut children = load_iframe_documents(&parent, &|_| None, &|_| None, &HashMap::new());
+        let left = parent.get_elements_by_tag_name("iframe")[0];
+        let right = parent.get_elements_by_tag_name("iframe")[1];
+        let slots = vec![
+            crate::frames::FrameSlot { node: left, name: Some("left".into()), src: None, bounds: [0.0, 0.0, 150.0, 60.0] },
+            crate::frames::FrameSlot { node: right, name: Some("right".into()), src: None, bounds: [150.0, 0.0, 150.0, 60.0] },
+        ];
+        let content = slots.iter().map(|slot| {
+            let child = children.remove(&slot.node).unwrap();
+            crate::frames::FrameContent { slot: slot.clone(), base_url: child.base_url, document: child.document, tree: child.tree }
+        }).collect::<Vec<_>>();
+        assert_eq!(
+            crate::frames::link_at(&slots, &content, 10.0, 10.0),
+            Some((crate::frames::Target::Frame(right), "https://example.test/docs/next.html".into())),
+        );
     }
 }
 
