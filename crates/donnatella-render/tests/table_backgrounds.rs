@@ -136,3 +136,140 @@ fn css_column_boxes_can_supply_backgrounds_without_paint_boxes() {
         [red, green, blue]
     );
 }
+
+#[test]
+fn separated_empty_cells_hide_the_own_and_track_paint() {
+    let doc = donnatella_html::parse(
+        "<table><colgroup span=4></colgroup><tr>
+          <td id=hidden>   </td><td id=shown></td><td id=content><span></span></td>
+          <td id=track></td></tr></table>",
+    );
+    let css = "
+        table { table-layout: fixed; width: 168px; background: lime; empty-cells: hide }
+        colgroup { background: blue }
+        td { height: 18px; border: 2px solid red; background: orange; padding: 0 }
+        #shown { empty-cells: initial; empty-cells: invalid }
+        #track { border: 0; background: transparent }
+    ";
+    for collapse in [false, true] {
+        let css = if collapse {
+            format!("{css} table {{ border-collapse: collapse }}")
+        } else {
+            css.into()
+        };
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 280.0, &MockMetrics);
+        let mut surface = image(&tree);
+        let hidden = cell(&doc, &tree, "hidden");
+        let track = cell(&doc, &tree, "track");
+        let orange = [255, 165, 0];
+        let green = [0, 255, 0];
+        assert_eq!(center(&mut surface, hidden), if collapse { orange } else { green });
+        assert_eq!(center(&mut surface, track), if collapse { [0, 0, 255] } else { green });
+        for id in ["shown", "content"] {
+            assert_eq!(center(&mut surface, cell(&doc, &tree, id)), orange);
+        }
+        if !collapse {
+            assert_eq!(pixel(&mut surface, hidden.x + 1.0, hidden.y + 4.0), green);
+        }
+    }
+}
+
+#[test]
+fn unoccupied_table_slots_show_the_table_background() {
+    let doc = donnatella_html::parse(
+        "<table><colgroup span=2></colgroup><tr><td></td><td></td></tr>
+         <tr><td id=second_row></td></tr></table>",
+    );
+    let css = "
+        table { table-layout: fixed; width: 96px; background: lime; border-spacing: 4px }
+        colgroup { background: blue }
+        td { height: 16px; padding: 0 }
+    ";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 280.0, &MockMetrics);
+    let second_row = cell(&doc, &tree, "second_row");
+    let mut surface = image(&tree);
+    assert_eq!(center(&mut surface, second_row), [0, 0, 255]);
+    assert_eq!(
+        pixel(&mut surface, second_row.x + second_row.width * 1.5 + 4.0, second_row.y + 8.0),
+        [0, 255, 0],
+    );
+}
+
+#[test]
+fn table_bitmap_backgrounds_keep_track_position_across_separated_cells() {
+    let doc = donnatella_html::parse(
+        "<table><colgroup><col class=first><col></colgroup>
+         <tbody><tr class=first><td id=tl></td><td id=tr></td></tr>
+         <tr><td id=bl></td><td></td></tr></tbody></table>",
+    );
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::write_buffer_with_format(
+        &mut png, &[255, 0, 0, 255], 1, 1, ::image::ColorType::Rgba8, ::image::ImageFormat::Png,
+    ).unwrap();
+    for (selector, check_across_columns, check_across_rows) in [
+        ("colgroup", true, true),
+        ("col.first", false, true),
+        ("tbody", true, true),
+        ("tr.first", true, false),
+    ] {
+        let css = format!("
+            table {{ position: relative; left: 5px; width: 86px; border-spacing: 2px; table-layout: fixed; background: yellow }}
+            td {{ height: 20px; padding: 0 }}
+            {selector} {{ background-image: url(tile.png); background-position: center;
+                background-size: 20px 12px; background-repeat: no-repeat }}
+        ");
+        let mut tree = donnatella_layout::build_and_layout(&doc, &css, 280.0, &MockMetrics);
+        let images = donnatella_render::collect_background_images(&doc, &css, 280.0, &|src| {
+            assert_eq!(src, "tile.png");
+            Some(png.get_ref().clone())
+        });
+        assert_eq!(images.len(), 1);
+        for _ in 0..2 {
+            let mut surface = donnatella_render::render_to_surface_with(280, 240, &tree, &images).unwrap();
+            let tl = cell(&doc, &tree, "tl");
+            let tr = cell(&doc, &tree, "tr");
+            let bl = cell(&doc, &tree, "bl");
+            let x = if check_across_columns { tl.x + tl.width - 3.0 } else { tl.x + tl.width / 2.0 };
+            let y = if check_across_rows { tl.y + tl.height - 3.0 } else { tl.y + tl.height / 2.0 };
+            let red = [255, 0, 0];
+            let yellow = [255, 255, 0];
+            assert_eq!(pixel(&mut surface, x, y), red, "{selector}");
+            assert_eq!(pixel(&mut surface, tl.x + 1.0, tl.y + 1.0), yellow, "{selector}");
+            if check_across_columns {
+                assert_eq!(pixel(&mut surface, tr.x + 2.0, y), red, "{selector}");
+                assert_eq!(pixel(&mut surface, tr.x - 1.0, y), yellow, "{selector}");
+            }
+            if check_across_rows {
+                assert_eq!(pixel(&mut surface, x, bl.y + 2.0), red, "{selector}");
+                assert_eq!(pixel(&mut surface, x, bl.y - 1.0), yellow, "{selector}");
+            }
+            Layout::new(&MockMetrics).run(&mut tree, 280.0);
+        }
+    }
+}
+
+#[test]
+fn table_gradients_repeat_from_the_track_origin_and_clip_to_cells() {
+    let doc = donnatella_html::parse(
+        "<table><tr><td id=first></td><td id=second></td></tr></table>",
+    );
+    let css = "
+        table { width: 86px; border-spacing: 2px; table-layout: fixed; background: yellow }
+        td { height: 20px; padding: 0 }
+        tr { background: linear-gradient(to right, red, red 50%, blue 50%, blue) left top / 12px 8px repeat-x }
+    ";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 280.0, &MockMetrics);
+    let mut surface = image(&tree);
+    let first = cell(&doc, &tree, "first");
+    let second = cell(&doc, &tree, "second");
+    let y = first.y + 4.0;
+    let red = [255, 0, 0];
+    let blue = [0, 0, 255];
+    let yellow = [255, 255, 0];
+    assert_eq!(pixel(&mut surface, first.x + 2.0, y), red);
+    assert_eq!(pixel(&mut surface, first.x + 8.0, y), blue);
+    assert_eq!(pixel(&mut surface, first.x + 14.0, y), red);
+    assert_eq!(pixel(&mut surface, second.x + 2.0, y), blue);
+    assert_eq!(pixel(&mut surface, second.x - 1.0, y), yellow);
+    assert_eq!(pixel(&mut surface, second.x + 2.0, first.y + 12.0), yellow);
+}

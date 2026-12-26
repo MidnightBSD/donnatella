@@ -258,32 +258,19 @@ impl CollapsedGrid {
                         entries.next();
                         end += 1;
                     }
-                    let mut from = along[start];
-                    let mut to = along[end];
-                    // Join the outer horizontal edges to the outside of the
-                    // adjacent vertical borders, filling the corner quadrant.
-                    if horizontal && (line_index == 0 || line_index == rows.len()) {
-                        let row = line_index.min(rows.len() - 1);
-                        if start == 0 {
-                            from -= self.vertical[0]
-                                .get(&row)
-                                .map_or(0.0, Candidate::paint_width)
-                                / 2.0;
-                        }
-                        if end == cols.len() {
-                            to += self.vertical[end]
-                                .get(&row)
-                                .map_or(0.0, Candidate::paint_width)
-                                / 2.0;
-                        }
-                    }
+                    let (start, start_join) =
+                        self.corner(along, line_index, start, true, horizontal, winner);
+                    let (end, end_join) =
+                        self.corner(along, line_index, end, false, horizontal, winner);
                     segments.push((
                         winner,
                         CollapsedBorderSegment {
                             horizontal,
                             center,
-                            start: from,
-                            end: to,
+                            start,
+                            end,
+                            start_join,
+                            end_join,
                             width: winner.width,
                             style: winner.style,
                             color: winner.color,
@@ -296,5 +283,63 @@ impl CollapsedGrid {
         // owns their overlap.
         segments.sort_by(|(a, _), (b, _)| a.strength(b));
         segments.into_iter().map(|(_, segment)| segment).collect()
+    }
+
+    fn corner(
+        &self,
+        along: &[f64],
+        line: usize,
+        endpoint: usize,
+        start: bool,
+        horizontal: bool,
+        border: Candidate,
+    ) -> (f64, f64) {
+        let center = along[endpoint];
+        let (parallel, perpendicular) = if horizontal {
+            (&self.horizontal, &self.vertical)
+        } else {
+            (&self.vertical, &self.horizontal)
+        };
+        let painted = |candidate: &&Candidate| candidate.paint_width() > 0.0;
+        let opposite = if start {
+            endpoint.checked_sub(1)
+        } else {
+            Some(endpoint)
+        };
+        if opposite
+            .and_then(|index| parallel[line].get(&index))
+            .filter(painted)
+            .is_some()
+        {
+            return (center, 0.0);
+        }
+        let before = line
+            .checked_sub(1)
+            .and_then(|index| perpendicular[endpoint].get(&index));
+        let after = perpendicular[endpoint].get(&line);
+        let (neighbor, far) = match (before.filter(painted), after.filter(painted)) {
+            (Some(border), None) => (border, true),
+            (None, Some(border)) => (border, false),
+            _ => return (center, 0.0),
+        };
+        let half = neighbor.paint_width() / 2.0;
+        if border.style == BorderStyle::Solid
+            && neighbor.style == BorderStyle::Solid
+            && border.color == neighbor.color
+            && border.color.a == 1.0
+        {
+            // Identical solid colors can cover the corner with one
+            // rectangular extension, also avoiding an antialias seam.
+            let extra = if horizontal { half } else { 0.0 };
+            return (
+                if start {
+                    center - extra
+                } else {
+                    center + extra
+                },
+                0.0,
+            );
+        }
+        (center, if start == far { half } else { -half })
     }
 }

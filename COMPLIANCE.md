@@ -548,10 +548,40 @@ from 35/155 to 50/155. The screen subset improved from 33/151 to 48/151.
 CSS Lists improved from 124/160 to 125/160, with all three independent
 controls passing. Both runs reported zero HTTP resource errors.
 
-Open rendering cases include collapsed-border joins and relief styles,
-some collapsed visibility and paint ordering, track background images,
-empty-cell and missing-cell backgrounds, absolute positioning in baseline
-cells, and percentage heights on cell descendants and row groups.
+### Table painting and sizing refinements
+
+- Collapsed borders draw diagonal outer and L-shaped joins and shade
+  relief styles. Shared borders paint over in-flow block backgrounds and
+  below atomic inline content.
+- URL images and supported gradients on rows, row groups, columns, and
+  column groups use the originating track's positioning area and each
+  cell's painting area.
+  Separated cells with `empty-cells: hide` expose the table background.
+  Missing slots also leave the table background visible.
+- Percentage row-group heights contribute to row distribution, and
+  percentage descendants resolve against the final content height of a
+  definite cell. Direct absolutely positioned children retain their
+  static position when baseline alignment moves in-flow content.
+- In an auto-width table, definite spanning cell widths contribute to
+  column sizing after accounting for the gutters inside the span.
+
+The pinned CSS2 manual `empty-cells-002`, `003`, and `014` XHTML cases
+passed their no-red condition. The `001` visible-cell control matched its
+previous rendering exactly.
+
+On the pinned WPT revision above, CSS Tables matched 60/155 static
+reftests, up from 50/155. The screen subset matched 57/151, up from 48/151.
+Twelve additional fixtures matched. Two collapsed gradient fixtures
+previously rendered both test and reference blank. They now paint gradients
+and expose differences in geometry. Static CSS2 Tables improved from
+38/250 to 40/250 and retained all previous matches. CSS Lists retained
+125/160 matches and passed all three independent controls. All three
+runs reported zero HTTP resource errors.
+
+Remaining work includes collapsed visibility, T-junctions and crossings
+in collapsed borders, multiple background image layers, some collapsed
+gradient geometry, mixed row-height constraints, and baseline alignment
+in vertical-writing tables.
 [CSS table layout](https://drafts.csswg.org/css-tables-3/).
 
 ### Table DOM operations

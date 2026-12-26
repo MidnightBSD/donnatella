@@ -272,12 +272,12 @@ fn paint_box(
     }
     if b.props.opacity < 1.0 {
         cr.push_group();
-        paint_box_inner(cr, b, containing, images, metrics);
+        paint_box_inner(cr, b, containing, images, metrics, true);
         cr.pop_group_to_source();
         cr.paint_with_alpha(b.props.opacity);
         return;
     }
-    paint_box_inner(cr, b, containing, images, metrics);
+    paint_box_inner(cr, b, containing, images, metrics, true);
 }
 
 /// Rounded-rectangle path (corner radii: [tl, tr, br, bl]).
@@ -430,12 +430,218 @@ fn paint_form_control(
     cr.restore().unwrap();
 }
 
+fn paint_box_background_image(
+    cr: &Context,
+    b: &BoxNode,
+    images: &ImageResources<'_>,
+    border: [f64; 4],
+    radius: Option<[f64; 4]>,
+) {
+    if b.props.background_image.is_none() && b.props.background_gradient.is_none() {
+        return;
+    }
+    if let Some(radius) = radius {
+        cr.save().unwrap();
+        rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
+        cr.clip();
+    }
+    let clip = [b.x, b.y, b.width, b.height];
+    let area = [
+        b.x + border[3],
+        b.y + border[0],
+        b.width - border[3] - border[1],
+        b.height - border[0] - border[2],
+    ];
+    let position = b.props.background_position;
+    let size = b.props.background_size;
+    let em = b.props.font.size_px;
+    if let Some((_, repeat)) = b.props.background_image.as_ref() {
+        let surface = b.element.and_then(|node| images.elements.get(&node))
+            .and_then(image::background_surface);
+        if let Some(surface) = surface {
+            image::paint_positioned_background(cr, &surface, area, clip, *repeat, position, size, em);
+        }
+    }
+    if let Some((tokens, repeat)) = b.props.background_gradient.as_ref() {
+        if let Some(gradient) = gradient::Gradient::parse(tokens) {
+            image::paint_background_gradient(cr, &gradient, area, clip, *repeat, position, size, em);
+        }
+    }
+    if radius.is_some() {
+        cr.restore().unwrap();
+    }
+}
+
+fn paint_table_backgrounds(cr: &Context, table: &BoxNode, images: &ImageResources<'_>) {
+    use donnatella_layout::box_tree::TableBackgroundSource;
+    if table.table_cell_backgrounds.is_empty() {
+        return;
+    }
+    let antialias = cr.antialias();
+    cr.set_antialias(cairo::Antialias::None);
+    let mut surfaces = HashMap::new();
+    let mut gradients = HashMap::new();
+    for background in &table.table_cell_backgrounds {
+        let clip = [background.x, background.y, background.width, background.height];
+        for layer in &background.layers {
+            if let Some(color) = layer.color {
+                set_color(cr, color);
+                cr.rectangle(clip[0], clip[1], clip[2], clip[3]);
+                cr.fill().unwrap();
+            }
+            let Some(image) = &layer.image else { continue };
+            let [x, y, width, height] = image.area;
+            let area = [table.x + x, table.y + y, width, height];
+            match &image.source {
+                TableBackgroundSource::Bitmap(node) => {
+                    let surface = surfaces.entry(*node).or_insert_with(|| {
+                        images.elements.get(node).and_then(image::background_surface)
+                    });
+                    if let Some(surface) = surface {
+                        image::paint_positioned_background(
+                            cr, surface, area, clip, image.repeat, image.position, image.size, image.em,
+                        );
+                    }
+                }
+                TableBackgroundSource::Gradient(tokens) => {
+                    let gradient = gradients.entry(tokens.as_ptr())
+                        .or_insert_with(|| gradient::Gradient::parse(tokens));
+                    if let Some(gradient) = gradient {
+                        image::paint_background_gradient(
+                            cr, gradient, area, clip, image.repeat, image.position, image.size, image.em,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    cr.set_antialias(antialias);
+}
+
+fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) {
+    let border = if b.suppress_border_paint || b.suppress_empty_cell_paint {
+        [0.0; 4]
+    } else {
+        border_px(&b.props)
+    };
+    let radius = radius_px(&b.props);
+    let any_radius = radius.iter().any(|&r| r > 0.0);
+    // background color, then background image on top (all box kinds except
+    // text runs, which return early above)
+    let paints_background = !b.table_paints_row_color && !b.suppress_empty_cell_paint;
+    let background_color = if paints_background { b.props.background } else { None };
+    if let Some(bg) = background_color {
+        if bg.a > 0.0 {
+            set_color(cr, bg);
+            if any_radius {
+                rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
+                cr.fill().unwrap();
+            } else {
+                let antialias = (b.kind == BoxKind::TableCell).then(|| cr.antialias());
+                if antialias.is_some() {
+                    // Nearby cells share fractional track boundaries. Their
+                    // rectangular fills must meet on the same device pixel.
+                    cr.set_antialias(cairo::Antialias::None);
+                }
+                cr.rectangle(b.x, b.y, b.width, b.height);
+                cr.fill().unwrap();
+                if let Some(antialias) = antialias {
+                    cr.set_antialias(antialias);
+                }
+            }
+        }
+    }
+    // Table background layers must each composite only once. Keep the
+    // existing second background pass outside the table paint path.
+    if !matches!(b.props.display,
+        donnatella_layout::Display::Table
+        | donnatella_layout::Display::InlineTable
+        | donnatella_layout::Display::TableRow
+        | donnatella_layout::Display::TableRowGroup
+        | donnatella_layout::Display::TableCell
+        | donnatella_layout::Display::TableCaption
+    ) {
+        if let Some(bg) = background_color {
+            if bg.a > 0.0 {
+                set_color(cr, bg);
+                cr.rectangle(b.x, b.y, b.width, b.height);
+                cr.fill().unwrap();
+            }
+        }
+    }
+    if paints_background {
+        paint_box_background_image(cr, b, images, border, any_radius.then_some(radius));
+    }
+    paint_table_backgrounds(cr, b, images);
+    // border: one rectangle per side, each in its own border-<side>-color,
+    // honoring border-style (dashed/dotted via dash patterns, double as two
+    // lines; ridge/outset/groove/inset paint as solid — no 3D shading yet).
+    // With uniform widths + equal radii, stroke a rounded outline instead.
+    let uniform_border = border.iter().all(|&w| (w - border[0]).abs() < 0.01) && border[0] > 0.0;
+    let uniform_radius = radius.iter().all(|&r| (r - radius[0]).abs() < 0.01) && radius[0] > 0.0;
+    if uniform_border && uniform_radius && any_radius {
+        set_color(cr, b.props.border_color[0]);
+        cr.set_line_width(border[0]);
+        let inset = border[0] / 2.0;
+        rounded_rect(cr, b.x + inset, b.y + inset, b.width - border[0], b.height - border[0], [radius[0] - inset; 4]);
+        cr.stroke().unwrap();
+    } else if border.iter().any(|&w| w > 0.0) {
+        // [top, right, bottom, left]
+        let rects = [
+            (b.x, b.y, b.width, border[0]),
+            (b.x + b.width - border[1], b.y, border[1], b.height),
+            (b.x, b.y + b.height - border[2], b.width, border[2]),
+            (b.x, b.y, border[3], b.height),
+        ];
+        for i in 0..4 {
+            let (x, y, w, h) = rects[i];
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            set_color(cr, b.props.border_color[i]);
+            let style = b.props.border_style[i];
+            match style {
+                BorderStyle::Dashed => {
+                    let d = w.max(h);
+                    cr.set_dash(&[d * 3.0, d * 2.0], 0.0);
+                }
+                BorderStyle::Dotted => {
+                    let d = w.max(h).max(1.0);
+                    cr.set_dash(&[d, d], 0.0);
+                }
+                _ => {}
+            }
+            if style == BorderStyle::Double && (w >= 3.0 || h >= 3.0) {
+                // two lines: outer and inner third of the border band
+                if i == 0 || i == 2 {
+                    let t = h / 3.0;
+                    cr.rectangle(x, y, w, t);
+                    cr.fill().unwrap();
+                    cr.rectangle(x, y + h - t, w, t);
+                    cr.fill().unwrap();
+                } else {
+                    let t = w / 3.0;
+                    cr.rectangle(x, y, t, h);
+                    cr.fill().unwrap();
+                    cr.rectangle(x + w - t, y, t, h);
+                    cr.fill().unwrap();
+                }
+            } else {
+                cr.rectangle(x, y, w, h);
+                cr.fill().unwrap();
+            }
+            cr.set_dash(&[], 0.0);
+        }
+    }
+}
+
 fn paint_box_inner(
     cr: &Context,
     b: &BoxNode,
     _containing: f64,
     images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
+    decorate: bool,
 ) {
     if let Some(marker) = &b.outside_marker {
         paint_box(cr, marker, b.width, images, metrics);
@@ -502,150 +708,14 @@ fn paint_box_inner(
         _ => {}
     }
     // `overflow: hidden` clips painting to the border box
-    let border = if b.suppress_border_paint { [0.0; 4] } else { border_px(&b.props) };
     let clip = b.props.overflow_hidden;
     if clip {
         cr.save().unwrap();
         cr.rectangle(b.x, b.y, b.width, b.height);
         cr.clip();
     }
-    let radius = radius_px(&b.props);
-    let any_radius = radius.iter().any(|&r| r > 0.0);
-    // background color, then background image on top (all box kinds except
-    // text runs, which return early above)
-    let background_color = if b.table_paints_row_color { None } else { b.props.background };
-    if let Some(bg) = background_color {
-        if bg.a > 0.0 {
-            set_color(cr, bg);
-            if any_radius {
-                rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
-                cr.fill().unwrap();
-            } else {
-                let antialias = (b.kind == BoxKind::TableCell).then(|| cr.antialias());
-                if antialias.is_some() {
-                    // Nearby cells share fractional track boundaries. Their
-                    // rectangular fills must meet on the same device pixel.
-                    cr.set_antialias(cairo::Antialias::None);
-                }
-                cr.rectangle(b.x, b.y, b.width, b.height);
-                cr.fill().unwrap();
-                if let Some(antialias) = antialias {
-                    cr.set_antialias(antialias);
-                }
-            }
-        }
-    }
-    if let Some((_, repeat)) = &b.props.background_image {
-        if let Some(el) = b.element {
-            if let Some(img) = images.elements.get(&el) {
-                if any_radius {
-                    cr.save().unwrap();
-                    rounded_rect(cr, b.x, b.y, b.width, b.height, radius);
-                    cr.clip();
-                    paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
-                    cr.restore().unwrap();
-                } else {
-                    paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
-                }
-            }
-        }
-    }
-    // Table background layers must each composite only once. Keep the
-    // existing second background pass outside the table paint path.
-    if !matches!(b.props.display,
-        donnatella_layout::Display::Table
-        | donnatella_layout::Display::InlineTable
-        | donnatella_layout::Display::TableRow
-        | donnatella_layout::Display::TableRowGroup
-        | donnatella_layout::Display::TableCell
-        | donnatella_layout::Display::TableCaption
-    ) {
-        if let Some(bg) = background_color {
-            if bg.a > 0.0 {
-                set_color(cr, bg);
-                cr.rectangle(b.x, b.y, b.width, b.height);
-                cr.fill().unwrap();
-            }
-        }
-        if let Some((_, repeat)) = &b.props.background_image {
-            if let Some(el) = b.element {
-                if let Some(img) = images.elements.get(&el) {
-                    paint_background(cr, img, b.x, b.y, b.width, b.height, *repeat);
-                }
-            }
-        }
-    }
-    if !b.table_cell_backgrounds.is_empty() {
-        let antialias = cr.antialias();
-        cr.set_antialias(cairo::Antialias::None);
-        for background in &b.table_cell_backgrounds {
-            for color in background.layers.iter().flatten() {
-                set_color(cr, *color);
-                cr.rectangle(background.x, background.y, background.width, background.height);
-                cr.fill().unwrap();
-            }
-        }
-        cr.set_antialias(antialias);
-    }
-    // border: one rectangle per side, each in its own border-<side>-color,
-    // honoring border-style (dashed/dotted via dash patterns, double as two
-    // lines; ridge/outset/groove/inset paint as solid — no 3D shading yet).
-    // With uniform widths + equal radii, stroke a rounded outline instead.
-    let uniform_border = border.iter().all(|&w| (w - border[0]).abs() < 0.01) && border[0] > 0.0;
-    let uniform_radius = radius.iter().all(|&r| (r - radius[0]).abs() < 0.01) && radius[0] > 0.0;
-    if uniform_border && uniform_radius && any_radius {
-        set_color(cr, b.props.border_color[0]);
-        cr.set_line_width(border[0]);
-        let inset = border[0] / 2.0;
-        rounded_rect(cr, b.x + inset, b.y + inset, b.width - border[0], b.height - border[0], [radius[0] - inset; 4]);
-        cr.stroke().unwrap();
-    } else if border.iter().any(|&w| w > 0.0) {
-        // [top, right, bottom, left]
-        let rects = [
-            (b.x, b.y, b.width, border[0]),
-            (b.x + b.width - border[1], b.y, border[1], b.height),
-            (b.x, b.y + b.height - border[2], b.width, border[2]),
-            (b.x, b.y, border[3], b.height),
-        ];
-        for i in 0..4 {
-            let (x, y, w, h) = rects[i];
-            if w <= 0.0 || h <= 0.0 {
-                continue;
-            }
-            set_color(cr, b.props.border_color[i]);
-            let style = b.props.border_style[i];
-            match style {
-                BorderStyle::Dashed => {
-                    let d = w.max(h);
-                    cr.set_dash(&[d * 3.0, d * 2.0], 0.0);
-                }
-                BorderStyle::Dotted => {
-                    let d = w.max(h).max(1.0);
-                    cr.set_dash(&[d, d], 0.0);
-                }
-                _ => {}
-            }
-            if style == BorderStyle::Double && (w >= 3.0 || h >= 3.0) {
-                // two lines: outer and inner third of the border band
-                if i == 0 || i == 2 {
-                    let t = h / 3.0;
-                    cr.rectangle(x, y, w, t);
-                    cr.fill().unwrap();
-                    cr.rectangle(x, y + h - t, w, t);
-                    cr.fill().unwrap();
-                } else {
-                    let t = w / 3.0;
-                    cr.rectangle(x, y, t, h);
-                    cr.fill().unwrap();
-                    cr.rectangle(x + w - t, y, t, h);
-                    cr.fill().unwrap();
-                }
-            } else {
-                cr.rectangle(x, y, w, h);
-                cr.fill().unwrap();
-            }
-            cr.set_dash(&[], 0.0);
-        }
+    if decorate {
+        paint_box_decoration(cr, b, images);
     }
     if b.kind == BoxKind::Replaced {
         if let Some(el) = b.element {
@@ -703,10 +773,25 @@ fn paint_box_inner(
             c.props.z_index.unwrap_or(0)
         }
     });
-    for &ci in &order {
-        paint_box(cr, &b.children[ci], b.width, images, metrics);
+    let collapsed = !b.collapsed_borders.is_empty();
+    if collapsed {
+        for &index in &order {
+            let child = &b.children[index];
+            if table_border::is_background_child(b, child) {
+                table_border::paint_part_backgrounds(cr, child, images);
+            }
+        }
+        table_border::paint(cr, b);
     }
-    table_border::paint(cr, b);
+    for &index in &order {
+        let child = &b.children[index];
+        let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
+        if prepainted {
+            paint_box_inner(cr, child, b.width, images, metrics, false);
+        } else {
+            paint_box(cr, child, b.width, images, metrics);
+        }
+    }
     if clip {
         cr.restore().unwrap();
     }

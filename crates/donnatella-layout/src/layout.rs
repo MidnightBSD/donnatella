@@ -11,11 +11,11 @@ use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
     ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Position,
-    ResolvedProps, TableCellBackground, TableColumnStyle, TableLayout, TableRowGroupKind, TableRules,
-    TableTrackStyle, TextAlign, VAlign, Visibility,
+    ResolvedProps, TableCellBackground, TableLayout, TableRowGroupKind, TableRules,
+    TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
 };
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
-use donnatella_css::{Color, FontSpec, Length};
+use donnatella_css::{FontSpec, Length};
 use donnatella_dom::NodeId;
 use std::cell::Cell;
 
@@ -76,6 +76,9 @@ pub struct Layout<'a> {
     /// containing block's height depends on content (CSS 2.1 §10.5), in
     /// which case percentage heights behave as `auto`.
     pub viewport_height: Cell<Option<f64>>,
+    /// The definite content height of the in-flow containing block.
+    containing_height: Option<f64>,
+    inside_table_cell: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -85,6 +88,8 @@ impl<'a> Layout<'a> {
             root_font_size: 16.0,
             viewport_width: Cell::new(0.0),
             viewport_height: Cell::new(None),
+            containing_height: None,
+            inside_table_cell: false,
         }
     }
 
@@ -98,15 +103,32 @@ impl<'a> Layout<'a> {
         self.viewport_width.set(viewport_width);
         self.viewport_height.set(viewport_height);
         let mut floats = Vec::new();
-        layout_block_f(
+        let context = self.with_containing_height(viewport_height);
+        layout_block_with_child_height(
             &mut tree.root,
             0.0,
             0.0,
             viewport_width,
-            self,
+            &context,
             &mut floats,
             (0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY)),
+            Some(viewport_height),
         );
+    }
+
+    fn with_containing_height(&self, height: Option<f64>) -> Self {
+        Self {
+            metrics: self.metrics,
+            root_font_size: self.root_font_size,
+            viewport_width: self.viewport_width.clone(),
+            viewport_height: self.viewport_height.clone(),
+            containing_height: height,
+            inside_table_cell: self.inside_table_cell,
+        }
+    }
+
+    fn percentage_height(&self) -> Option<f64> {
+        if self.inside_table_cell { self.containing_height } else { self.viewport_height.get() }
     }
 
     fn em_base(&self, props: &ResolvedProps) -> f64 {
@@ -123,8 +145,7 @@ impl<'a> Layout<'a> {
     fn resolve_height(&self, l: &Length, props: &ResolvedProps, containing_width: f64) -> Option<f64> {
         match l {
             Length::Percent(_) => self
-                .viewport_height
-                .get()
+                .percentage_height()
                 .map(|vh| l.to_px(self.em_base(props), self.root_font_size, Some(vh))),
             _ => Some(self.resolve_len(l, props, Some(containing_width))),
         }
@@ -153,10 +174,10 @@ impl<'a> Layout<'a> {
 
     fn clamp_height(&self, h: f64, props: &ResolvedProps, pct_base: Option<f64>) -> f64 {
         let mut h = h;
-        if let Some(mx) = props.max_height {
+        if let Some(mx) = props.max_height.filter(|v| pct_base.is_some() || !matches!(v, Length::Percent(_))) {
             h = h.min(self.resolve_len(&mx, props, pct_base));
         }
-        if let Some(mn) = props.min_height {
+        if let Some(mn) = props.min_height.filter(|v| pct_base.is_some() || !matches!(v, Length::Percent(_))) {
             h = h.max(self.resolve_len(&mn, props, pct_base));
         }
         h
@@ -176,6 +197,19 @@ fn layout_block_f(
     l: &Layout,
     floats: &mut Vec<FloatRect>,
     cb: Cb,
+) -> f64 {
+    layout_block_with_child_height(b, x, y, containing_width, l, floats, cb, None)
+}
+
+fn layout_block_with_child_height(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+    child_height: Option<Option<f64>>,
 ) -> f64 {
     let props = b.props.clone();
     if matches!(props.display, Display::Table | Display::InlineTable) {
@@ -272,12 +306,29 @@ fn layout_block_f(
     let content_y = b.y + border[0] + padding[0];
     let content_width = (width - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
 
+    let content_box_height = |height: f64| {
+        if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
+            (height - padding[0] - padding[2] - border[0] - border[2]).max(0.0)
+        } else {
+            height
+        }
+    };
+    let child_height = child_height.unwrap_or_else(|| {
+        if b.kind == BoxKind::AnonymousBlock {
+            return l.containing_height;
+        }
+        table_height_value(props.height, &props, l.containing_height, l)
+            .map(content_box_height)
+            .map(|height| l.clamp_height(height, &props, l.containing_height))
+    });
+    let child_context = l.with_containing_height(child_height);
+
     // absolutely/fixed positioned children are taken out of flow
-    let mut abs: Vec<BoxNode> = Vec::new();
+    let mut abs = Vec::new();
     let mut i = 0;
     while i < b.children.len() {
         if matches!(b.children[i].props.position, Position::Absolute | Position::Fixed) {
-            abs.push(b.children.remove(i));
+            abs.push((i, b.children.remove(i)));
         } else {
             i += 1;
         }
@@ -293,17 +344,17 @@ fn layout_block_f(
             && b.children[i].kind != BoxKind::AnonymousBlock
         {
             // floated inline-level/replaced box: place it and keep going
-            layout_float(&mut b.children[i], content_x, cursor_y, content_width, l, floats, cb);
+            layout_float(&mut b.children[i], content_x, cursor_y, content_width, &child_context, floats, cb);
             i += 1;
         } else if b.children[i].props.float != FloatSide::None {
             // floated block box
-            layout_float(&mut b.children[i], content_x, cursor_y, content_width, l, floats, cb);
+            layout_float(&mut b.children[i], content_x, cursor_y, content_width, &child_context, floats, cb);
             i += 1;
         } else if matches!(
             b.children[i].kind,
             BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell
         ) {
-            let h = layout_block_f(&mut b.children[i], content_x, cursor_y, content_width, l, floats, cb);
+            let h = layout_block_f(&mut b.children[i], content_x, cursor_y, content_width, &child_context, floats, cb);
             if b.children[i].props.position == Position::Relative {
                 let (dx, dy) = relative_offset(&b.children[i].props, l, content_width);
                 translate(&mut b.children[i], dx, dy);
@@ -334,7 +385,7 @@ fn layout_block_f(
                 content_x,
                 cursor_y,
                 content_width,
-                l,
+                &child_context,
                 b.props.text_align,
                 floats,
                 indent,
@@ -351,17 +402,11 @@ fn layout_block_f(
     let specified_height = props
         .height
         .and_then(|h| l.resolve_height(&h, &props, containing_width))
-        .map(|h| {
-            if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
-                (h - padding[0] - padding[2] - border[0] - border[2]).max(0.0)
-            } else {
-                h
-            }
-        });
+        .map(content_box_height);
     let used_height = l.clamp_height(
         specified_height.unwrap_or(content_height),
         &props,
-        l.viewport_height.get(),
+        l.percentage_height(),
     );
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
 
@@ -378,8 +423,19 @@ fn layout_block_f(
         } else {
             cb
         };
-        for mut child in abs {
-            layout_abs(&mut child, child_cb, l, floats);
+        let in_flow_children = b.children.len();
+        for (index, mut child) in abs {
+            if b.kind == BoxKind::TableCell {
+                // A table cell's final dimensions and static position are only
+                // known after its rows have been sized and positioned.
+                child.x = content_x;
+                child.y = b.children[..index.min(in_flow_children)].iter().rev()
+                    .find(|sibling| sibling.props.float == FloatSide::None)
+                    .map_or(content_y, |sibling| sibling.y + sibling.height
+                        + l.resolve_len(&sibling.props.margin[2], &sibling.props, Some(content_width)));
+            } else {
+                layout_abs(&mut child, child_cb, l, floats);
+            }
             b.children.push(child);
         }
     }
@@ -1659,6 +1715,7 @@ fn collect_table_rows(children: Vec<BoxNode>) -> TableRows {
                     .collect();
                 if let Some(first) = rows.first_mut() {
                     first.table_row_group_style = Some(std::sync::Arc::new(TableTrackStyle {
+                        node: child.element,
                         props: child.props,
                     }));
                 }
@@ -1729,6 +1786,38 @@ fn cell_vertical_edges(cell: &BoxNode, l: &Layout) -> f64 {
         l.resolve_len(&cell.props.padding[side], &cell.props, Some(cell.width))
             + l.resolve_len(&cell.props.border_width[side], &cell.props, None)
     }).sum()
+}
+
+fn has_percentage_height(node: &BoxNode) -> bool {
+    [node.props.height, node.props.min_height, node.props.max_height]
+        .into_iter()
+        .any(|height| matches!(height, Some(Length::Percent(_))))
+        || node.children.iter().any(has_percentage_height)
+}
+
+fn layout_cell_content(
+    cell: &mut BoxNode,
+    x: f64,
+    y: f64,
+    width: f64,
+    l: &Layout,
+    cb: Cb,
+) {
+    // Cell height constrains the grid, while alignment measures the content.
+    let specified_width = cell.props.width.take();
+    let margin = std::mem::replace(&mut cell.props.margin, [Length::Px(0.0); 4]);
+    let height = cell.props.height.take();
+    let min_height = cell.props.min_height.take();
+    let max_height = cell.props.max_height.take();
+    layout_block_with_child_height(
+        cell, x, y, width, l, &mut Vec::new(), cb, Some(l.containing_height),
+    );
+    cell.props.width = specified_width;
+    cell.props.margin = margin;
+    cell.props.height = height;
+    cell.props.min_height = min_height;
+    cell.props.max_height = max_height;
+    cell.width = width;
 }
 
 fn first_table_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
@@ -1835,6 +1924,9 @@ fn layout_table_f(
             CollapsedGrid::restore(cell);
         }
     }
+    for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
+        cell.suppress_empty_cell_paint = !collapse && cell.table_cell_empty;
+    }
     // HTML cellpadding: default padding for cells without CSS padding
     if let Some(cp) = b.cell_padding {
         for row in &mut rows {
@@ -1845,10 +1937,7 @@ fn layout_table_f(
             }
         }
     }
-    let resolve_table_height = |value: Option<Length>| {
-        value.filter(|value| !matches!(value, Length::Auto))
-            .and_then(|value| l.resolve_height(&value, &props, containing_width))
-    };
+    let resolve_table_height = |value| table_height_value(value, &props, l.containing_height, l);
     let mut table_min_height = resolve_table_height(props.height).unwrap_or(0.0);
     if let Some(maximum) = resolve_table_height(props.max_height) {
         table_min_height = table_min_height.min(maximum);
@@ -1884,7 +1973,7 @@ fn layout_table_f(
     let mut placements: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(nrows);
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); nrows];
     let mut ncols = 1usize;
-    for group in groups {
+    for group in &groups {
         for r in group.clone() {
             let mut cursor = 0usize;
             let mut pl = Vec::new();
@@ -2040,6 +2129,26 @@ fn layout_table_f(
                 }
             }
         }
+        // A spanned width includes its internal gutters. Contribute any
+        // remaining explicit width to the tracks before sizing cell content.
+        if specified.is_none() {
+            for (row, placement) in rows.iter().zip(&placements) {
+                for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
+                    if span < 2 || !cell.props.width.is_some_and(|width| {
+                        !matches!(width, Length::Auto | Length::Percent(_))
+                    }) {
+                        continue;
+                    }
+                    let tracks = &mut pref[col..col + span];
+                    let internal_spacing = (span - 1) as f64 * hs;
+                    let extra = (max_content_width(cell, l) - internal_spacing
+                        - tracks.iter().sum::<f64>()).max(0.0) / span as f64;
+                    for width in tracks {
+                        *width += extra;
+                    }
+                }
+            }
+        }
         let auto_content: f64 = pref.iter().sum::<f64>().min(avail);
         let content_w = match specified {
             Some(w) => (w - padding[1] - padding[3] - border[1] - border[3]).max(0.0),
@@ -2184,20 +2293,20 @@ fn layout_table_f(
     let cell_x_of = |col: usize| -> f64 { content_x + cols[..col].iter().sum::<f64>() + col as f64 * hs };
     let mut cell_baselines = Vec::with_capacity(nrows);
     let mut row_baselines = Vec::with_capacity(nrows);
+    let table_height_specified = props.height.is_some_and(|height| height != Length::Auto);
+    let table_height_definite = resolve_table_height(props.height).is_some();
+    let mut intrinsic_context = l.with_containing_height(None);
+    intrinsic_context.inside_table_cell = true;
     for (row, placement) in rows.iter_mut().zip(&placements) {
         let mut baselines = Vec::with_capacity(placement.len());
         for (cell, &(col, cs, _)) in row.children.iter_mut().zip(placement) {
             let cw = cell_w_of(col, cs);
-            // Specified cell heights constrain row sizing, not the natural
-            // height used for vertical alignment.
-            let height = cell.props.height.take();
-            let min_height = cell.props.min_height.take();
-            let max_height = cell.props.max_height.take();
-            layout_block_f(cell, cell_x_of(col), 0.0, cw, l, floats, cb);
-            cell.props.height = height;
-            cell.props.min_height = min_height;
-            cell.props.max_height = max_height;
-            cell.width = cw;
+            if let Some(content) = &cell.table_cell_percentage_content {
+                cell.children = content.to_vec();
+            } else if cell.children.iter().any(has_percentage_height) {
+                cell.table_cell_percentage_content = Some(cell.children.clone().into());
+            }
+            layout_cell_content(cell, cell_x_of(col), 0.0, cw, &intrinsic_context, cb);
             let baseline = if cell.props.vertical_align == VAlign::Baseline {
                 let baseline = first_table_baseline(cell, l).map(|baseline| baseline - cell.y);
                 baseline.or_else(|| {
@@ -2258,6 +2367,17 @@ fn layout_table_f(
                 *height += extra;
             }
         }
+        for group in &groups {
+            let Some(style) = &rows[group.start].table_row_group_style else { continue };
+            let Some(minimum) = table_height_value(style.props.height, &style.props, percentage_base, l) else { continue };
+            let current = heights[group.clone()].iter().sum::<f64>() + vs * (group.len() - 1) as f64;
+            if current < minimum {
+                let extra = (minimum - current) / group.len() as f64;
+                for height in &mut heights[group.clone()] {
+                    *height += extra;
+                }
+            }
+        }
         heights
     };
     let mut row_h = measure_rows(None);
@@ -2277,9 +2397,13 @@ fn layout_table_f(
         let has_height = |props: &ResolvedProps| {
             table_height_value(props.height, props, definite_height, l).is_some()
         };
-        let auto_rows: Vec<_> = rows.iter().enumerate()
-            .filter(|(_, row)| !has_height(&row.props) && !row.children.iter().any(|cell| has_height(&cell.props)))
-            .map(|(index, _)| index)
+        let auto_rows: Vec<_> = groups.iter()
+            .filter(|group| !rows[group.start].table_row_group_style.as_ref().is_some_and(|group| has_height(&group.props)))
+            .flat_map(|group| group.clone())
+            .filter(|&index| {
+                let row = &rows[index];
+                !has_height(&row.props) && !row.children.iter().any(|cell| has_height(&cell.props))
+            })
             .collect();
         if auto_rows.is_empty() {
             // Weight the extra space by the existing row heights when every
@@ -2329,6 +2453,12 @@ fn layout_table_f(
             cap_top.push(cap);
         }
     }
+    let table_cb = if props.position == Position::Static {
+        cb
+    } else {
+        let height = row_h.iter().sum::<f64>() + vs * (nrows + 1) as f64;
+        (b.x + border[3], cursor_y, (b.width - border[1] - border[3]).max(0.0), height + padding[0] + padding[2])
+    };
     cursor_y += vs;
     for r in 0..nrows {
         let row_y = cursor_y;
@@ -2337,6 +2467,18 @@ fn layout_table_f(
             let cx = cell_x_of(col);
             let end = (r + rs).min(nrows);
             let spanned = (r..end).map(|x| row_h[x]).sum::<f64>() + vs * (end - r - 1) as f64;
+            // An unresolvable table percentage does not make an
+            // anonymous cell's block-size definite.
+            let table_sets_cell_height = table_height_definite || (table_height_specified && cell.element.is_some());
+            let cell_height_specified = table_height_value(cell.props.height, &cell.props, None, l).is_some();
+            if table_sets_cell_height || cell_height_specified {
+                if let Some(children) = &cell.table_cell_percentage_content {
+                    let height = (spanned - cell_vertical_edges(cell, l)).max(0.0);
+                    let final_context = intrinsic_context.with_containing_height(Some(height));
+                    cell.children = children.to_vec();
+                    layout_cell_content(cell, cx, row_y, cell.width, &final_context, cb);
+                }
+            }
             // vertical-align: shift the cell's content inside the spanned height
             let extra = (spanned - cell.height).max(0.0);
             let dy = match cell.props.vertical_align {
@@ -2354,6 +2496,21 @@ fn layout_table_f(
                 }
             }
             cell.height = spanned;
+            if cell.children.iter().any(|child| matches!(child.props.position, Position::Absolute | Position::Fixed)) {
+                let edge = cell.props.border_width.map(|width| l.resolve_len(&width, &cell.props, None));
+                let cell_cb = if cell.props.position == Position::Static {
+                    table_cb
+                } else {
+                    (cell.x + edge[3], cell.y + edge[0], (cell.width - edge[1] - edge[3]).max(0.0),
+                        (cell.height - edge[0] - edge[2]).max(0.0))
+                };
+                for child in &mut cell.children {
+                    if matches!(child.props.position, Position::Absolute | Position::Fixed) {
+                        let static_position = Some((child.x, child.y));
+                        layout_abs_with_static(child, cell_cb, &intrinsic_context, &mut Vec::new(), static_position);
+                    }
+                }
+            }
         }
         rows[r].x = content_x;
         rows[r].y = row_y;
@@ -2373,7 +2530,9 @@ fn layout_table_f(
         cap_end += h;
     }
     cursor_y = cap_end + vs;
-    b.table_cell_backgrounds = table_cell_backgrounds(&mut rows, &placements, &b.table_columns);
+    b.table_cell_backgrounds = table_cell_backgrounds(
+        b, &mut rows, &placements, &cols, content_x, hs,
+    );
     b.children = cap_top;
     b.children.extend(rows);
     b.children.extend(cap_bottom);
@@ -2381,40 +2540,117 @@ fn layout_table_f(
     (b.y - y) + b.height + margin[2]
 }
 
-/// Collect the lower solid-color layers at each originating cell. The
-/// cell bounds include its spans and leave separated border gaps unpainted.
+/// Lower layers use their track bounds to position images. The starting
+/// cell supplies the visible clip, including any span over adjacent tracks.
 fn table_cell_backgrounds(
+    table: &BoxNode,
     rows: &mut [BoxNode],
     placements: &[Vec<(usize, usize, usize)>],
-    columns: &[TableColumnStyle],
+    widths: &[f64],
+    grid_x: f64,
+    spacing: f64,
 ) -> Vec<TableCellBackground> {
-    fn color(props: &ResolvedProps) -> Option<Color> {
-        props.background.filter(|color| props.visibility == Visibility::Visible && color.a > 0.0)
+    fn layer(props: &ResolvedProps, node: Option<NodeId>, area: [f64; 4]) -> TableBackgroundLayer {
+        if props.visibility != Visibility::Visible {
+            return TableBackgroundLayer::default();
+        }
+        let image = node.zip(props.background_image.as_ref())
+            .map(|(node, (_, repeat))| (TableBackgroundSource::Bitmap(node), *repeat))
+            .or_else(|| props.background_gradient.as_ref().map(|(tokens, repeat)| {
+                (TableBackgroundSource::Gradient(tokens.clone()), *repeat)
+            }));
+        TableBackgroundLayer {
+            color: props.background.filter(|color| color.a > 0.0),
+            image: image.map(|(source, repeat)| std::sync::Arc::new(TableBackgroundImage {
+                source,
+                area,
+                repeat,
+                position: props.background_position,
+                size: props.background_size,
+                em: props.font.size_px,
+            })),
+        }
+    }
+
+    let mut x = grid_x - table.x;
+    let column_x: Vec<_> = widths.iter().map(|width| {
+        let start = x;
+        x += width + spacing;
+        start
+    }).collect();
+    let grid_width = x - (grid_x - table.x) - spacing;
+    let grid_y = rows[0].y - table.y;
+    let last_row = &rows[rows.len() - 1];
+    let grid_height = last_row.y + last_row.height - rows[0].y;
+    let column_tracks: Vec<_> = (0..widths.len()).map(|col| {
+        let logical = if table.props.direction_rtl { widths.len() - col - 1 } else { col };
+        table.table_columns.get(logical)
+    }).collect();
+    let mut column_layers = Vec::with_capacity(widths.len());
+    let mut group_end = 0;
+    let mut column_group = TableBackgroundLayer::default();
+    for (col, track) in column_tracks.iter().enumerate() {
+        if col == group_end {
+            group_end = col + 1;
+            column_group = TableBackgroundLayer::default();
+            if let Some(group) = track.and_then(|track| track.group.as_ref()) {
+                while column_tracks.get(group_end).and_then(|track| *track)
+                    .and_then(|track| track.group.as_ref())
+                    .is_some_and(|next| std::sync::Arc::ptr_eq(group, next))
+                {
+                    group_end += 1;
+                }
+                let last_col = group_end - 1;
+                let width = column_x[last_col] + widths[last_col] - column_x[col];
+                column_group = layer(&group.props, group.node, [column_x[col], grid_y, width, grid_height]);
+            }
+        }
+        let column = track.and_then(|track| track.column.as_ref()).map_or_else(
+            TableBackgroundLayer::default,
+            |style| layer(&style.props, style.node, [column_x[col], grid_y, widths[col], grid_height]),
+        );
+        column_layers.push([column_group.clone(), column]);
     }
 
     let mut backgrounds = Vec::new();
-    let mut group_color = None;
-    for (row, placements) in rows.iter_mut().zip(placements) {
-        if row.table_row_group_start {
-            group_color = row.table_row_group_style.as_ref().and_then(|style| color(&style.props));
-        }
-        let row_color = color(&row.props);
-        row.table_paints_row_color = true;
-        for (cell, &(col, _, _)) in row.children.iter().zip(placements) {
-            let column = columns.get(col);
-            let group = column.and_then(|track| track.group.as_ref()).and_then(|style| color(&style.props));
-            let column = column.and_then(|track| track.column.as_ref()).and_then(|style| color(&style.props));
-            let layers = [group, column, group_color, row_color];
-            if layers.iter().any(Option::is_some) && cell.width > 0.0 && cell.height > 0.0 {
-                backgrounds.push(TableCellBackground {
-                    x: cell.x,
-                    y: cell.y,
-                    width: cell.width,
-                    height: cell.height,
-                    layers,
-                });
+    let mut first = 0;
+    while first < rows.len() {
+        let end = rows[first + 1..].iter().position(|row| row.table_row_group_start)
+            .map_or(rows.len(), |offset| first + 1 + offset);
+        let group_y = rows[first].y;
+        let group_height = rows[end - 1].y + rows[end - 1].height - group_y;
+        let group = rows[first].table_row_group_style.as_ref().map_or_else(
+            TableBackgroundLayer::default,
+            |style| layer(&style.props, style.node, [
+                grid_x - table.x, group_y - table.y, grid_width, group_height,
+            ]),
+        );
+        for (row, placement) in rows[first..end].iter_mut().zip(&placements[first..end]) {
+            let row_layer = layer(&row.props, row.element, [
+                grid_x - table.x, row.y - table.y, grid_width, row.height,
+            ]);
+            row.table_paints_row_color = true;
+            for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
+                if cell.suppress_empty_cell_paint {
+                    continue;
+                }
+                let origin = if table.props.direction_rtl { col + span - 1 } else { col };
+                let [column_group, column] = &column_layers[origin];
+                let layers = [column_group.clone(), column.clone(), group.clone(), row_layer.clone()];
+                if cell.width > 0.0 && cell.height > 0.0
+                    && layers.iter().any(|layer| layer.color.is_some() || layer.image.is_some())
+                {
+                    backgrounds.push(TableCellBackground {
+                        x: cell.x,
+                        y: cell.y,
+                        width: cell.width,
+                        height: cell.height,
+                        layers,
+                    });
+                }
             }
         }
+        first = end;
     }
     backgrounds
 }
@@ -2424,7 +2660,11 @@ fn table_cell_backgrounds(
 /// dimension is specified.
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let css_w = b.props.width.map(|w| l.resolve_len(&w, &b.props, None));
-    let css_h = b.props.height.map(|h| l.resolve_len(&h, &b.props, l.viewport_height.get()));
+    let css_h = if l.inside_table_cell {
+        table_height_value(b.props.height, &b.props, l.containing_height, l)
+    } else {
+        b.props.height.map(|h| l.resolve_len(&h, &b.props, l.viewport_height.get()))
+    };
     let control_size = match b.control_appearance.kind {
         ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => Some((13.0, 13.0)),
         ControlKind::Textarea { cols, rows } => {
@@ -2463,6 +2703,15 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         if let Some(a) = aspect {
             w = h / a;
         }
+    }
+    if l.inside_table_cell {
+        let constrained = l.clamp_height(h, &b.props, l.containing_height);
+        if constrained != h && css_w.is_none() && !has_attr_w {
+            if let Some(ratio) = aspect {
+                w = constrained / ratio;
+            }
+        }
+        h = constrained;
     }
     (w, h)
 }
@@ -2675,8 +2924,17 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
 /// containing block: the padding box of the nearest positioned ancestor,
 /// or the viewport for `fixed` (and for boxes with no positioned ancestor).
 fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) {
-    let fixed = b.props.position == Position::Fixed;
-    let (cbx, cby, cbw, cbh) = if fixed {
+    layout_abs_with_static(b, cb, l, floats, None);
+}
+
+fn layout_abs_with_static(
+    b: &mut BoxNode,
+    cb: Cb,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    static_position: Option<(f64, f64)>,
+) {
+    let (cbx, cby, cbw, cbh) = if b.props.position == Position::Fixed {
         (
             0.0,
             0.0,
@@ -2686,6 +2944,7 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
     } else {
         cb
     };
+    let (static_x, static_y) = static_position.unwrap_or((cbx, cby));
     let props = b.props.clone();
     let ml = l.resolve_len(&props.margin[3], &props, Some(cbw));
     let mr = l.resolve_len(&props.margin[1], &props, Some(cbw));
@@ -2707,7 +2966,7 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
         } else if let Some(ro) = right {
             cbx + cbw - mr - ro - w
         } else {
-            cbx + ml
+            static_x + ml
         };
         let y = if let Some(to) = top {
             cby + mt + to
@@ -2717,10 +2976,10 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
             } else {
                 // indefinite containing-block height: `bottom` cannot be
                 // resolved; use the static position instead of infinity
-                cby + mt
+                static_y + mt
             }
         } else {
-            cby + mt
+            static_y + mt
         };
         b.x = x;
         b.y = y;
@@ -2733,7 +2992,7 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
     let x0 = if let Some(lo) = left {
         cbx + ml + lo
     } else {
-        cbx + ml
+        static_x + ml
     };
     let width = match props.width {
         Some(w) => l.clamp_width(l.resolve_len(&w, &props, Some(cbw)), &props, cbw),
@@ -2761,12 +3020,13 @@ fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) 
         } else {
             // indefinite containing-block height: `bottom` cannot be
             // resolved; use the static position instead of infinity
-            cby + mt
+            static_y + mt
         }
     } else {
-        cby + mt
+        static_y + mt
     };
-    layout_block_f(b, x, y, width, l, floats, cb);
+    let context = l.with_containing_height(h_base);
+    layout_block_f(b, x, y, width, &context, floats, cb);
 }
 
 /// One inline item: a text run or a replaced box.
@@ -2963,11 +3223,16 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
                 } else {
-                    // shrink-to-fit: clamp(preferred=max-content, min, available)
-                    let min_c = min_content_width(&b, l);
-                    let max_c = max_content_width(&b, l);
-                    let preferred = b.props.width.map_or(max_c, |width| l.resolve_len(&width, &b.props, Some(avail)));
-                    (preferred.clamp(min_c.min(avail), avail.max(0.0)), line_height)
+                    let available = avail.max(0.0);
+                    let min_content = min_content_width(&b, l).min(available);
+                    let width = match b.props.width {
+                        Some(width) if width != Length::Auto => {
+                            // A specified width can overflow the line.
+                            l.resolve_len(&width, &b.props, Some(available)).max(min_content)
+                        }
+                        _ => max_content_width(&b, l).clamp(min_content, available),
+                    };
+                    (width, line_height)
                 };
                 out.push(InlineItem {
                     text: None,

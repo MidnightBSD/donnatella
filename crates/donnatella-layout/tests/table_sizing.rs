@@ -120,3 +120,103 @@ fn explicit_cell_height_keeps_natural_content_for_middle_alignment() {
     assert_eq!(cell.height, 100.0);
     assert!((content.y - cell.y - (100.0 - content.height) / 2.0).abs() < 0.001);
 }
+
+#[test]
+fn cell_children_resolve_against_the_final_content_height() {
+    let html = "<table id=table><tr><td id=cell><div id=half><div id=nested></div></div></td></tr></table>";
+    let css = "table { height: 120px; border-spacing: 0 } td { padding: 10px }
+               #half, #nested { height: 50% }";
+    assert_eq!(geometry(html, css, "table").1, 120.0);
+    assert_eq!(geometry(html, css, "cell").1, 120.0);
+    assert_eq!(geometry(html, css, "half").1, 50.0);
+    assert_eq!(geometry(html, css, "nested").1, 25.0);
+}
+
+#[test]
+fn auto_cell_children_do_not_size_against_the_viewport_or_a_sibling() {
+    let html = "<table id=table><tr><td><div id=child></div></td><td id=sibling></td></tr></table>";
+    let css = "table { border-spacing: 0 } td { padding: 0 }
+               #child { height: 100%; min-height: 20px } #sibling { height: 90px }";
+    assert_eq!(geometry(html, css, "table").1, 90.0);
+    assert_eq!(geometry(html, css, "child").1, 20.0);
+    let explicit_cell = format!("{css} td:first-child {{ height: 45px }}");
+    assert_eq!(geometry(html, &explicit_cell, "child").1, 90.0);
+}
+
+#[test]
+fn percent_table_height_uses_its_containing_block() {
+    let html = "<main><table id=table><tr><td><div id=child><div></div></div></td></tr></table></main>";
+    let css = "table { height: 100%; border-spacing: 0 } td { padding: 0 }
+               #child { height: 100% } #child div { height: 32px }";
+    assert_eq!(geometry(html, css, "table").1, 32.0);
+    assert_eq!(geometry(html, css, "child").1, 32.0);
+    let definite_parent = format!("{css} main {{ height: 120px }}");
+    assert_eq!(geometry(html, &definite_parent, "table").1, 120.0);
+    assert_eq!(geometry(html, &definite_parent, "child").1, 120.0);
+}
+
+#[test]
+fn table_row_group_heights_reserve_space_before_auto_groups() {
+    let html = "<table id=table>
+        <thead><tr id=head><td></td></tr></thead>
+        <tbody id=measured><tr id=first><td></td></tr><tr id=second><td></td></tr></tbody>
+        <tbody><tr id=auto><td></td></tr></tbody></table>";
+    let css = "table { height: 120px; border-spacing: 0 } td { padding: 0 }
+               thead { height: 20px } #measured { height: 50% }";
+    assert_eq!(geometry(html, css, "table").1, 120.0);
+    assert_eq!(geometry(html, css, "head").1, 20.0);
+    assert_eq!(geometry(html, css, "first").1, 30.0);
+    assert_eq!(geometry(html, css, "second").1, 30.0);
+    assert_eq!(geometry(html, css, "auto").1, 40.0);
+}
+
+#[test]
+fn baseline_alignment_does_not_move_a_positioned_cells_static_origin() {
+    let html = "<p>Before</p><table><tr>
+        <td><div class=baseline></div></td><td id=cell><div id=abs></div></td>
+        </tr></table>";
+    let css = "table { position: relative; width: 100px; height: 100px; border-spacing: 0 }
+               td { vertical-align: baseline; width: 50px; padding: 0 }
+               .baseline, #abs { width: 50px; height: 100px }
+               .baseline { display: inline-block } #abs { position: absolute }";
+    let doc = donnatella_html::parse(html);
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let cell = element_box(&tree.root, &doc, "cell");
+    let abs = element_box(&tree.root, &doc, "abs");
+    assert_eq!((abs.x, abs.y), (cell.x, cell.y));
+}
+
+#[test]
+fn an_unresolvable_table_percentage_keeps_an_anonymous_cell_child_intrinsic() {
+    let html = "<div id=table><div id=child><div></div></div></div>";
+    let css = "#table { display: table; height: 100% } #child { height: 50% }
+               #child div { width: 100px; height: 100px }";
+    assert_eq!(geometry(html, css, "table").1, 100.0);
+    assert_eq!(geometry(html, css, "child").1, 100.0);
+}
+
+#[test]
+fn replaced_cell_descendants_keep_percentages_when_grid_remeasures_the_table() {
+    let doc = donnatella_html::parse(
+        "<div class=grid><table><tr><td><img id=image></td></tr></table></div>",
+    );
+    let css = ".grid { display: grid; grid-template-columns: 240px }
+               table { height: 100px; width: 200px; border-spacing: 0 }
+               td { padding: 0 } img { height: 50%; max-height: 25% }";
+    let id = doc.get_element_by_id("image").unwrap();
+    let sizes = std::collections::HashMap::from([(id, (20, 10))]);
+    let tree = donnatella_layout::build_and_layout_with_images_vh(
+        &doc, css, 640.0, Some(480.0), &MockMetrics, &sizes,
+    );
+    let node = element_box(&tree.root, &doc, "image");
+    assert_eq!((node.width, node.height), (50.0, 25.0));
+}
+
+#[test]
+fn definite_spanning_cell_width_includes_internal_gutters() {
+    let html = "<table><tr><td id=cell colspan=3><div id=child></div></td></tr></table>";
+    let css = "table { border-spacing: 20px } td { width: 100px; padding: 0 }
+               div { height: 100px }";
+    assert_eq!(geometry(html, css, "cell"), (100.0, 100.0));
+    assert_eq!(geometry(html, css, "child"), (100.0, 100.0));
+}

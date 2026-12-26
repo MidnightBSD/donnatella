@@ -1405,6 +1405,16 @@ fn inline_block_shrink_to_fit() {
 }
 
 #[test]
+fn inline_block_can_overflow_a_narrow_line_by_its_specified_width() {
+    let doc = donnatella_html::parse(
+        "<div style='width:50px'><span style='display:inline-block;width:100px'>x</span></div>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let inline = find(&tree.root, &|b| b.kind == BoxKind::InlineBlock).unwrap();
+    assert_eq!(inline.width, 100.0);
+}
+
+#[test]
 fn inline_block_with_specified_width() {
     let tree = layout(
         "<body><div style=\"display:inline-block;width:120px;height:40px\">x</div></body>",

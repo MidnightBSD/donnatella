@@ -147,52 +147,166 @@ pub fn paint_background(
     h: f64,
     repeat: donnatella_layout::BgRepeat,
 ) {
-    use cairo::{Extend, SurfacePattern};
-    if w <= 0.0 || h <= 0.0 || img.width == 0 || img.height == 0 {
+    use donnatella_css::Length;
+    if let Some(surface) = background_surface(img) {
+        let area = [x, y, w, h];
+        paint_positioned_background(
+            cr, &surface, area, area, repeat, [Length::Percent(0.0); 2], Default::default(), 16.0,
+        );
+    }
+}
+
+pub(crate) fn background_surface(image: &Image) -> Option<ImageSurface> {
+    ImageSurface::create_for_data(
+        rgba_to_premultiplied_argb32(&image.rgba),
+        Format::ARgb32,
+        i32::try_from(image.width).ok()?,
+        i32::try_from(image.height).ok()?,
+        i32::try_from(image.width).ok()?.checked_mul(4)?,
+    ).ok()
+}
+
+pub(crate) fn paint_positioned_background(
+    cr: &Context,
+    surface: &ImageSurface,
+    area: [f64; 4],
+    clip: [f64; 4],
+    repeat: donnatella_layout::BgRepeat,
+    position: [donnatella_css::Length; 2],
+    size: donnatella_layout::box_tree::BackgroundSize,
+    em: f64,
+) {
+    let natural = [f64::from(surface.width()), f64::from(surface.height())];
+    if natural[0] <= 0.0 || natural[1] <= 0.0 {
         return;
     }
-    let argb = rgba_to_premultiplied_argb32(&img.rgba);
-    let surface = match ImageSurface::create_for_data(
-        argb,
-        Format::ARgb32,
-        img.width as i32,
-        img.height as i32,
-        img.width as i32 * 4,
-    ) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let pattern = SurfacePattern::create(&surface);
-    let iw = img.width as f64;
-    let ih = img.height as f64;
-    cr.save().unwrap();
-    match repeat {
-        donnatella_layout::BgRepeat::Repeat => {
-            pattern.set_extend(Extend::Repeat);
-            cr.set_source(&pattern).unwrap();
-            cr.rectangle(x, y, w, h);
-            cr.fill().unwrap();
-        }
-        donnatella_layout::BgRepeat::RepeatX => {
-            pattern.set_extend(Extend::Repeat);
-            cr.set_source(&pattern).unwrap();
-            cr.rectangle(x, y, w, ih.min(h));
-            cr.fill().unwrap();
-        }
-        donnatella_layout::BgRepeat::RepeatY => {
-            pattern.set_extend(Extend::Repeat);
-            cr.set_source(&pattern).unwrap();
-            cr.rectangle(x, y, iw.min(w), h);
-            cr.fill().unwrap();
-        }
-        donnatella_layout::BgRepeat::NoRepeat => {
-            pattern.set_extend(Extend::None);
-            cr.translate(x, y);
-            cr.set_source(&pattern).unwrap();
-            cr.rectangle(0.0, 0.0, iw.min(w), ih.min(h));
-            cr.fill().unwrap();
-        }
+    if let Some(tile) = background_tile(area, position, size, em, Some(natural)) {
+        paint_background_pattern(cr, surface.as_ref(), natural, tile, clip, repeat);
     }
+}
+
+pub(crate) fn paint_background_gradient(
+    cr: &Context,
+    gradient: &crate::gradient::Gradient,
+    area: [f64; 4],
+    clip: [f64; 4],
+    repeat: donnatella_layout::BgRepeat,
+    position: [donnatella_css::Length; 2],
+    size: donnatella_layout::box_tree::BackgroundSize,
+    em: f64,
+) {
+    use cairo::{Content, RecordingSurface, Rectangle};
+    use donnatella_layout::BgRepeat;
+
+    let Some(tile) = background_tile(area, position, size, em, None) else { return };
+    let [x, y, width, height] = tile;
+    let [left, top, clip_width, clip_height] = clip;
+    let tile_contains_clip = left >= x && top >= y
+        && left + clip_width <= x + width && top + clip_height <= y + height;
+    if repeat == BgRepeat::NoRepeat || tile_contains_clip {
+        cr.save().unwrap();
+        cr.rectangle(left, top, clip_width, clip_height);
+        cr.clip();
+        gradient.paint(cr, x, y, width, height, em);
+        cr.restore().unwrap();
+    } else {
+        let Ok(surface) = RecordingSurface::create(
+            Content::ColorAlpha, Some(Rectangle::new(0.0, 0.0, width, height)),
+        ) else {
+            return;
+        };
+        let Ok(tile_context) = Context::new(&surface) else { return };
+        gradient.paint(&tile_context, 0.0, 0.0, width, height, em);
+        paint_background_pattern(cr, surface.as_ref(), [width, height], tile, clip, repeat);
+    }
+}
+
+fn background_tile(
+    area: [f64; 4],
+    position: [donnatella_css::Length; 2],
+    size: donnatella_layout::box_tree::BackgroundSize,
+    em: f64,
+    natural: Option<[f64; 2]>,
+) -> Option<[f64; 4]> {
+    use donnatella_css::Length;
+    use donnatella_layout::box_tree::BackgroundSize;
+    let [x, y, width, height] = area;
+    let (tile_width, tile_height) = match size {
+        BackgroundSize::Dimensions([w, h]) => {
+            let specified = |value: Length, base| {
+                (value != Length::Auto).then(|| value.to_px(em, 16.0, Some(base)))
+            };
+            let w = specified(w, width);
+            let h = specified(h, height);
+            match natural {
+                Some([natural_width, natural_height]) => {
+                    let ratio = natural_width / natural_height;
+                    (
+                        w.or_else(|| h.map(|h| h * ratio)).unwrap_or(natural_width),
+                        h.or_else(|| w.map(|w| w / ratio)).unwrap_or(natural_height),
+                    )
+                }
+                None => (w.unwrap_or(width), h.unwrap_or(height)),
+            }
+        }
+        BackgroundSize::Contain | BackgroundSize::Cover => match natural {
+            Some([natural_width, natural_height]) => {
+                let sx = width / natural_width;
+                let sy = height / natural_height;
+                let scale = if size == BackgroundSize::Contain { sx.min(sy) } else { sx.max(sy) };
+                (natural_width * scale, natural_height * scale)
+            }
+            None => (width, height),
+        },
+    };
+    let tile_x = x + position[0].to_px(em, 16.0, Some(width - tile_width));
+    let tile_y = y + position[1].to_px(em, 16.0, Some(height - tile_height));
+    let tile = [tile_x, tile_y, tile_width, tile_height];
+    (tile.into_iter().all(f64::is_finite) && tile_width > 0.0 && tile_height > 0.0).then_some(tile)
+}
+
+fn paint_background_pattern(
+    cr: &Context,
+    surface: &cairo::Surface,
+    natural: [f64; 2],
+    tile: [f64; 4],
+    clip: [f64; 4],
+    repeat: donnatella_layout::BgRepeat,
+) {
+    use cairo::{Extend, Matrix, SurfacePattern};
+    use donnatella_layout::BgRepeat;
+    let [tile_x, tile_y, tile_width, tile_height] = tile;
+    let [natural_width, natural_height] = natural;
+    let sx = natural_width / tile_width;
+    let sy = natural_height / tile_height;
+    let transform = [sx, sy, -tile_x * sx, -tile_y * sy];
+    if !transform.into_iter().all(f64::is_finite) {
+        return;
+    }
+
+    let pattern = SurfacePattern::create(surface);
+    pattern.set_matrix(Matrix::new(sx, 0.0, 0.0, sy, transform[2], transform[3]));
+    pattern.set_extend(if repeat == BgRepeat::NoRepeat { Extend::Pad } else { Extend::Repeat });
+
+    let [mut left, mut top, clip_width, clip_height] = clip;
+    let mut right = left + clip_width;
+    let mut bottom = top + clip_height;
+    if matches!(repeat, BgRepeat::RepeatY | BgRepeat::NoRepeat) {
+        left = left.max(tile_x);
+        right = right.min(tile_x + tile_width);
+    }
+    if matches!(repeat, BgRepeat::RepeatX | BgRepeat::NoRepeat) {
+        top = top.max(tile_y);
+        bottom = bottom.min(tile_y + tile_height);
+    }
+    if left >= right || top >= bottom {
+        return;
+    }
+
+    cr.save().unwrap();
+    cr.set_source(&pattern).unwrap();
+    cr.rectangle(left, top, right - left, bottom - top);
+    cr.fill().unwrap();
     cr.restore().unwrap();
 }
 

@@ -351,10 +351,20 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
 }
 
 fn has_origin_rank(name: &str) -> bool {
-    borders::initial(name).is_some() || LONGHANDS.iter().any(|(property, _)| name == *property)
+    name == "empty-cells" || borders::initial(name).is_some() || LONGHANDS.iter().any(|(property, _)| name == *property)
 }
 
 fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
+    if declaration.name == "empty-cells" {
+        let valid = matches!(
+            declaration.value.as_slice(),
+            [Token::Ident(value)] if {
+                let value = value.to_ascii_lowercase();
+                matches!(value.as_str(), "hide" | "show") || crate::values::css_wide(&value)
+            }
+        );
+        return valid.then_some(declaration).into_iter().collect();
+    }
     if declaration.name.starts_with("border") {
         borders::cascade_declarations(declaration)
     } else {
@@ -370,7 +380,7 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
 }
 
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
-    for (name, initial) in LONGHANDS.into_iter().chain([("quotes", "auto"), ("direction", "ltr")]) {
+    for (name, initial) in LONGHANDS.into_iter().chain([("quotes", "auto"), ("direction", "ltr"), ("empty-cells", "show")]) {
         let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {
             Some("initial") => initial,
             Some("inherit" | "unset") => {

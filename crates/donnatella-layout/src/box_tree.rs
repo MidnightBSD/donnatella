@@ -601,8 +601,13 @@ pub struct ResolvedProps {
     pub border_style: [BorderStyle; 4],
     /// `background-image` url + repeat mode (painted over background-color)
     pub background_image: Option<(String, BgRepeat)>,
+    pub background_gradient: Option<(std::sync::Arc<[donnatella_css::Token]>, BgRepeat)>,
+    pub background_position: [Length; 2],
+    pub background_size: BackgroundSize,
     /// `border-collapse: collapse` (table boxes)
     pub border_collapse: bool,
+    /// Whether separated empty cells suppress their backgrounds and borders.
+    pub(crate) empty_cells_hide: bool,
     /// `border-spacing`: [horizontal, vertical] (table boxes)
     pub border_spacing: [Length; 2],
     /// `vertical-align` (table cells)
@@ -696,7 +701,11 @@ impl Default for ResolvedProps {
             border_color: [Color::BLACK; 4],
             border_style: [BorderStyle::None; 4],
             background_image: None,
+            background_gradient: None,
+            background_position: [Length::Percent(0.0); 2],
+            background_size: BackgroundSize::default(),
             border_collapse: false,
+            empty_cells_hide: false,
             border_spacing: [Length::Px(0.0); 2],
             vertical_align: VAlign::Baseline,
             table_layout: TableLayout::Auto,
@@ -803,6 +812,7 @@ impl TableRowGroupKind {
 /// Style of a table track or group that does not have its own paint box.
 #[derive(Clone, Debug)]
 pub(crate) struct TableTrackStyle {
+    pub(crate) node: Option<NodeId>,
     pub(crate) props: ResolvedProps,
 }
 
@@ -821,7 +831,30 @@ pub struct TableCellBackground {
     pub width: f64,
     pub height: f64,
     /// Column group, column, row group, and row, ordered back to front.
-    pub layers: [Option<Color>; 4],
+    pub layers: [TableBackgroundLayer; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TableBackgroundLayer {
+    pub color: Option<Color>,
+    pub image: Option<std::sync::Arc<TableBackgroundImage>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum TableBackgroundSource {
+    Bitmap(NodeId),
+    Gradient(std::sync::Arc<[donnatella_css::Token]>),
+}
+
+#[derive(Clone, Debug)]
+pub struct TableBackgroundImage {
+    pub source: TableBackgroundSource,
+    /// Positioning area [x, y, width, height], relative to the table box.
+    pub area: [f64; 4],
+    pub repeat: BgRepeat,
+    pub position: [Length; 2],
+    pub size: BackgroundSize,
+    pub em: f64,
 }
 
 /// One winning border run, in coordinates relative to the table box.
@@ -831,6 +864,10 @@ pub struct CollapsedBorderSegment {
     pub center: f64,
     pub start: f64,
     pub end: f64,
+    /// Longitudinal offset at the negative cross-axis edge of a border
+    /// corner. The opposite edge uses the negated offset.
+    pub start_join: f64,
+    pub end_join: f64,
     pub width: f64,
     pub style: BorderStyle,
     pub color: Color,
@@ -898,6 +935,10 @@ pub struct BoxNode {
     pub table_rules: TableRules,
     pub collapsed_borders: Vec<CollapsedBorderSegment>,
     pub suppress_border_paint: bool,
+    pub(crate) table_cell_empty: bool,
+    /// Unlaid content needed again when percentage heights are remeasured.
+    pub(crate) table_cell_percentage_content: Option<std::sync::Arc<[BoxNode]>>,
+    pub suppress_empty_cell_paint: bool,
     pub(crate) table_border_style: Option<Box<TableBorderStyle>>,
 }
 
@@ -936,6 +977,9 @@ impl BoxNode {
             table_rules: TableRules::None,
             collapsed_borders: Vec::new(),
             suppress_border_paint: false,
+            table_cell_empty: false,
+            table_cell_percentage_content: None,
+            suppress_empty_cell_paint: false,
             table_border_style: None,
         }
     }
@@ -1124,27 +1168,131 @@ fn parse_border_shorthand(toks: &[donnatella_css::Token]) -> (Option<Length>, Op
     (w, s, c)
 }
 
-/// Extract a `url(...)` and repeat mode from a `background` /
-/// `background-image` value.
-fn parse_bg_image(value: Option<&str>) -> Option<(String, BgRepeat)> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackgroundSize {
+    Dimensions([Length; 2]),
+    Contain,
+    Cover,
+}
+
+impl Default for BackgroundSize {
+    fn default() -> Self {
+        Self::Dimensions([Length::Auto; 2])
+    }
+}
+
+/// Split the first background layer into keywords, lengths, and complete
+/// function values, so color stops cannot become shorthand components.
+fn background_components(value: &str) -> Vec<Vec<donnatella_css::Token>> {
     use donnatella_css::{Token, Tokenizer};
-    let toks = Tokenizer::tokenize(value?);
-    let mut url = None;
-    let mut repeat = BgRepeat::Repeat;
-    for t in &toks {
-        match t {
-            Token::Url(u) => url = Some(u.clone()),
-            Token::Ident(id) => match id.to_ascii_lowercase().as_str() {
-                "repeat" => repeat = BgRepeat::Repeat,
-                "repeat-x" => repeat = BgRepeat::RepeatX,
-                "repeat-y" => repeat = BgRepeat::RepeatY,
-                "no-repeat" => repeat = BgRepeat::NoRepeat,
-                _ => {}
-            },
+    let mut components = Vec::new();
+    let mut depth = 0;
+    for token in Tokenizer::tokenize(value) {
+        if depth == 0 {
+            match token {
+                Token::WhiteSpace | Token::Eof => continue,
+                Token::Delim(',') => break,
+                _ => components.push(Vec::new()),
+            }
+        }
+        match token {
+            Token::Function(_) | Token::Delim('(') => depth += 1,
+            Token::Delim(')') if depth > 0 => depth -= 1,
             _ => {}
         }
+        components.last_mut().unwrap().push(token);
     }
-    url.map(|u| (u, repeat))
+    components
+}
+
+fn resolve_background_image(props: &mut ResolvedProps, style: &ComputedStyle, shorthand: &[Vec<donnatella_css::Token>]) {
+    use donnatella_css::{parse_length_raw, Token, Tokenizer};
+    let image = style.get("background-image").map(background_components);
+    let image = image.as_deref().unwrap_or(shorthand);
+    let image = image.iter().find(|component| match component.as_slice() {
+        [Token::Url(_)] => true,
+        [Token::Function(name), .., Token::Delim(')')] => matches!(name.to_ascii_lowercase().as_str(),
+            "linear-gradient" | "repeating-linear-gradient" | "radial-gradient" | "repeating-radial-gradient"),
+        _ => false,
+    });
+    let Some(image) = image else { return };
+    let shorthand: Vec<_> = shorthand.iter().filter_map(|tokens| match tokens.as_slice() {
+        [token] => Some(token.clone()),
+        _ => None,
+    }).collect();
+
+    let repeat = |token: &Token| {
+        let Token::Ident(keyword) = token else { return None };
+        match keyword.to_ascii_lowercase().as_str() {
+            "repeat" => Some(BgRepeat::Repeat),
+            "repeat-x" => Some(BgRepeat::RepeatX),
+            "repeat-y" => Some(BgRepeat::RepeatY),
+            "no-repeat" => Some(BgRepeat::NoRepeat),
+            _ => None,
+        }
+    };
+    let repeats = style.get("background-repeat").map(Tokenizer::tokenize);
+    let mut repeats = repeats.as_deref().unwrap_or(&shorthand).iter().filter_map(repeat);
+    let repeat = match (repeats.next(), repeats.next()) {
+        (Some(BgRepeat::Repeat), Some(BgRepeat::NoRepeat)) => BgRepeat::RepeatX,
+        (Some(BgRepeat::NoRepeat), Some(BgRepeat::Repeat)) => BgRepeat::RepeatY,
+        (first, _) => first.unwrap_or(BgRepeat::Repeat),
+    };
+    if let [Token::Url(url)] = image.as_slice() {
+        props.background_image = Some((url.clone(), repeat));
+    } else {
+        props.background_gradient = Some((std::sync::Arc::from(image.as_slice()), repeat));
+    }
+
+    // A directional keyword identifies its axis; lengths and center can
+    // fill whichever axis remains.
+    let position = |token: &Token| match token {
+        Token::Ident(keyword) => match keyword.to_ascii_lowercase().as_str() {
+            "left" => Some((Some(0), Length::Percent(0.0))),
+            "right" => Some((Some(0), Length::Percent(100.0))),
+            "top" => Some((Some(1), Length::Percent(0.0))),
+            "bottom" => Some((Some(1), Length::Percent(100.0))),
+            "center" => Some((None, Length::Percent(50.0))),
+            _ => None,
+        },
+        _ => parse_length_raw(std::slice::from_ref(token)).map(|length| (None, length)),
+    };
+    let slash = shorthand.iter().position(|token| *token == Token::Delim('/')).unwrap_or(shorthand.len());
+    let positions = style.get("background-position").map(Tokenizer::tokenize);
+    let positions = positions.as_deref().unwrap_or(&shorthand[..slash]);
+    let values: Vec<_> = positions.iter().filter_map(position).collect();
+    if let [first] = values.as_slice() {
+        props.background_position = [Length::Percent(50.0); 2];
+        props.background_position[first.0.unwrap_or(0)] = first.1;
+    } else if let [first, second] = values.as_slice() {
+        let axis = first.0.or_else(|| second.0.map(|axis| 1 - axis)).unwrap_or(0);
+        props.background_position[axis] = first.1;
+        props.background_position[1 - axis] = second.1;
+    }
+    for (axis, name) in ["background-position-x", "background-position-y"].into_iter().enumerate() {
+        if let Some((_, length)) = style.get(name).map(Tokenizer::tokenize)
+            .and_then(|tokens| tokens.iter().find_map(position))
+        {
+            props.background_position[axis] = length;
+        }
+    }
+
+    let parse_size = |token: &Token| parse_length_raw(std::slice::from_ref(token));
+    let sizes = style.get("background-size").map(Tokenizer::tokenize);
+    let sizes = sizes.as_deref().unwrap_or(&shorthand[(slash + 1).min(shorthand.len())..]);
+    if let Some(keyword) = sizes.iter().find_map(|token| match token {
+        Token::Ident(keyword) if keyword.eq_ignore_ascii_case("cover") => Some(BackgroundSize::Cover),
+        Token::Ident(keyword) if keyword.eq_ignore_ascii_case("contain") => Some(BackgroundSize::Contain),
+        _ => None,
+    }) {
+        props.background_size = keyword;
+    } else {
+        let mut dimensions = sizes.iter().filter_map(parse_size);
+        props.background_size = BackgroundSize::Dimensions([
+            dimensions.next().unwrap_or(Length::Auto),
+            dimensions.next().unwrap_or(Length::Auto),
+        ]);
+    }
 }
 
 /// Resolve a ComputedStyle into layout-ready props (lengths in px where
@@ -1181,18 +1329,13 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             p.border_width[i] = Length::Px(0.0);
         }
     }
+    let background = get("background").map(background_components).unwrap_or_default();
     p.background = get("background-color")
-        .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
-        .or_else(|| {
-            // `background` shorthand may mix color + url() + repeat etc.:
-            // take the first token that parses as a color
-            get("background").and_then(|v| {
-                let toks = Tokenizer::tokenize(v);
-                toks.iter().find_map(|t| parse_color(std::slice::from_ref(t)))
-            })
-        });
-    p.background_image = parse_bg_image(get("background-image")).or_else(|| parse_bg_image(get("background")));
+        .and_then(|value| parse_color(&Tokenizer::tokenize(value)))
+        .or_else(|| background.iter().find_map(|component| parse_color(component)));
+    resolve_background_image(&mut p, style, &background);
     p.border_collapse = matches!(get("border-collapse"), Some("collapse"));
+    p.empty_cells_hide = get("empty-cells").is_some_and(|value| value.eq_ignore_ascii_case("hide"));
     p.border_spacing = match get("border-spacing") {
         Some(v) => {
             let tokens = Tokenizer::tokenize(v);
@@ -2252,6 +2395,9 @@ fn build_children_with(
                     b.children.insert(0, marker);
                 }
                 b.children = fixup_children(b.children, b.props.display, &b.props);
+                if is_cell && b.props.empty_cells_hide {
+                    b.table_cell_empty = cell_is_empty(&b);
+                }
                 // block-in-inline: CSS 2.1 §9.2.1.1 splits the inline box around
                 // block children; we approximate by making the element
                 // block-level so its block children are actually laid out
@@ -2525,7 +2671,7 @@ fn collect_table_columns(
         let props = styles.get(&node)
             .map(|style| resolve_props_inherited(style, table_props))
             .unwrap_or_default();
-        Arc::new(TableTrackStyle { props })
+        Arc::new(TableTrackStyle { node: Some(node), props })
     };
     let mut widths = Vec::new();
     let mut columns = Vec::new();
@@ -2606,6 +2752,23 @@ fn make_anonymous_row(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode
     b
 }
 
+fn cell_is_empty(cell: &BoxNode) -> bool {
+    fn has_content(child: &BoxNode) -> bool {
+        if matches!(child.props.position, Position::Absolute | Position::Fixed) {
+            return false;
+        }
+        match child.kind {
+            BoxKind::AnonymousBlock => child.children.iter().any(has_content),
+            BoxKind::TextRun => child.forced_break
+                || !child.text.is_empty()
+                    && (child.props.white_space_pre || !child.text.chars().all(is_collapsible_space)),
+            _ => true,
+        }
+    }
+
+    cell.props.visibility == Visibility::Hidden || !cell.children.iter().any(has_content)
+}
+
 fn make_anonymous_cell(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode {
     let align = parent.text_align;
     let mut b = BoxNode::new(
@@ -2618,10 +2781,14 @@ fn make_anonymous_cell(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNod
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             visibility: parent.visibility,
+            empty_cells_hide: parent.empty_cells_hide,
             ..Default::default()
         },
     );
     b.children = group_inline_runs(children, parent);
+    if b.props.empty_cells_hide {
+        b.table_cell_empty = cell_is_empty(&b);
+    }
     b
 }
 
