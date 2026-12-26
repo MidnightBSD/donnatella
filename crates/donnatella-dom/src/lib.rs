@@ -23,12 +23,14 @@ mod canvas;
 mod dialog;
 pub mod document;
 mod forms;
+mod fragment;
 mod gauge;
 mod interactive;
 pub mod node;
 pub mod serialize;
 
 pub use document::Document;
+pub use fragment::IndicatedPart;
 pub use gauge::{Meter, MeterRegion, Progress};
 pub use node::{Attribute, Namespace, Node, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
 pub use serialize::{debug_tree, is_void, serialize_document, serialize_node};

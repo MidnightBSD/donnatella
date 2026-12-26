@@ -145,7 +145,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    doc.url = url;
+    doc.set_url(url);
     doc.scripting_enabled = scripting;
 
     let viewport = donnatella_render::ImageViewport {

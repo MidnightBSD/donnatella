@@ -2,15 +2,9 @@
 
 use std::collections::HashMap;
 
-use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
+use donnatella_dom::{DOCUMENT_NODE, Document, IndicatedPart, NodeId};
 use donnatella_layout::{BoxKind, BoxNode};
 use donnatella_net::Url;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Target {
-    Top,
-    Element(NodeId),
-}
 
 pub(crate) fn same_document(current: &str, destination: &str) -> bool {
     let without_fragment = |input: &str| {
@@ -21,47 +15,8 @@ pub(crate) fn same_document(current: &str, destination: &str) -> bool {
     without_fragment(current).is_some_and(|url| without_fragment(destination) == Some(url))
 }
 
-fn target(doc: &Document, fragment: &str) -> Option<Target> {
-    if fragment.is_empty() {
-        return Some(Target::Top);
-    }
-    let find = |value: &str| {
-        doc.get_element_by_id(value).or_else(|| {
-            doc.get_elements_by_tag_name("a").into_iter().find(|&node| {
-                doc.is_html_element(node, "a") && doc.get_attribute(node, "name") == Some(value)
-            })
-        })
-    };
-    if let Some(node) = find(fragment) {
-        return Some(Target::Element(node));
-    }
-    let decoded = percent_decode(fragment);
-    find(&decoded)
-        .map(Target::Element)
-        .or_else(|| decoded.eq_ignore_ascii_case("top").then_some(Target::Top))
-}
-
-fn percent_decode(fragment: &str) -> String {
-    let mut decoded = Vec::with_capacity(fragment.len());
-    let mut bytes = fragment.as_bytes();
-    while let Some((&byte, rest)) = bytes.split_first() {
-        if let (b'%', [high, low, tail @ ..]) = (byte, rest) {
-            if let (Some(high), Some(low)) =
-                ((*high as char).to_digit(16), (*low as char).to_digit(16))
-            {
-                decoded.push(((high << 4) | low) as u8);
-                bytes = tail;
-                continue;
-            }
-        }
-        decoded.push(byte);
-        bytes = rest;
-    }
-    String::from_utf8_lossy(&decoded).into_owned()
-}
-
 pub(crate) fn scroll_y(doc: &Document, root: &BoxNode, fragment: &str) -> Option<f64> {
-    let Target::Element(id) = target(doc, fragment)? else {
+    let IndicatedPart::Element(id) = doc.indicated_part(fragment)? else {
         return Some(0.0);
     };
     fn collect(node: &BoxNode, positions: &mut HashMap<NodeId, f64>) {
@@ -115,15 +70,18 @@ mod tests {
             "<a name=example></a><p id=example>chosen</p><a id=legacy name=legacy></a>
              <p id='résumé'>accented</p><p id='r%C3%A9sum%C3%A9'>literal</p><p id='bad�'>bytes</p>",
         );
-        let id = |name| Some(Target::Element(doc.get_element_by_id(name).unwrap()));
-        assert_eq!(target(&doc, "example"), id("example"));
-        assert_eq!(target(&doc, "legacy"), id("legacy"));
-        assert_eq!(target(&doc, "r%C3%A9sum%C3%A9"), id("r%C3%A9sum%C3%A9"));
-        assert_eq!(target(&doc, "r%c3%a9sum%c3%a9"), id("résumé"));
-        assert_eq!(target(&doc, "bad%FF"), id("bad�"));
-        assert_eq!(target(&doc, "LEGACY"), None);
-        assert_eq!(target(&doc, "%54op"), Some(Target::Top));
-        assert_eq!(target(&doc, ""), Some(Target::Top));
+        let id = |name| Some(IndicatedPart::Element(doc.get_element_by_id(name).unwrap()));
+        assert_eq!(doc.indicated_part("example"), id("example"));
+        assert_eq!(doc.indicated_part("legacy"), id("legacy"));
+        assert_eq!(
+            doc.indicated_part("r%C3%A9sum%C3%A9"),
+            id("r%C3%A9sum%C3%A9")
+        );
+        assert_eq!(doc.indicated_part("r%c3%a9sum%c3%a9"), id("résumé"));
+        assert_eq!(doc.indicated_part("bad%FF"), id("bad�"));
+        assert_eq!(doc.indicated_part("LEGACY"), None);
+        assert_eq!(doc.indicated_part("%54op"), Some(IndicatedPart::Top));
+        assert_eq!(doc.indicated_part(""), Some(IndicatedPart::Top));
     }
 
     #[test]

@@ -495,30 +495,25 @@ fn descendants(doc: &Document, root: NodeId) -> Vec<NodeId> {
     out
 }
 
-/// Minimal selector engine: compound selectors (`tag`, `.class`, `#id`,
-/// combinations like `span.b#x`) with descendant combinators and comma lists.
-fn select(doc: &Document, root: NodeId, sel: &str) -> Vec<NodeId> {
-    let mut out = Vec::new();
-    for list in sel.split(',') {
-        let mut current = vec![root];
-        for part in list.split_whitespace() {
-            let mut next = Vec::new();
-            for &r in &current {
-                for el in descendants(doc, r) {
-                    if matches_compound(doc, el, part) {
-                        next.push(el);
-                    }
-                }
-            }
-            current = next;
-        }
-        for n in current {
-            if n != root && !out.contains(&n) {
-                out.push(n);
-            }
-        }
-    }
-    out
+fn select(doc: &Document, root: NodeId, text: &str) -> Vec<NodeId> {
+    let selectors = dom_selectors(text);
+    descendants(doc, root)
+        .into_iter()
+        .filter(|&node| matches_any_selector(doc, node, &selectors))
+        .collect()
+}
+
+fn dom_selectors(text: &str) -> Vec<donnatella_css::Selector> {
+    donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(text))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|selector| selector.compounds.iter().all(|compound| compound.pseudo_element.is_none()))
+        .collect()
+}
+
+fn matches_any_selector(doc: &Document, node: NodeId, selectors: &[donnatella_css::Selector]) -> bool {
+    let state = donnatella_css::PseudoState::default();
+    selectors.iter().any(|selector| donnatella_css::matches_selector(doc, node, selector, &state))
 }
 
 // ---- element accessors ------------------------------------------------------
@@ -688,76 +683,6 @@ fn sibling_element(doc: &Document, id: NodeId, next: bool) -> Option<NodeId> {
     }
 }
 
-/// Match a compound selector (tag or `*`, then any number of `.class` /
-/// `#id` tokens, no combinators).
-fn matches_compound(doc: &Document, el: NodeId, sel: &str) -> bool {
-    let (tag, mut rest) = split_tag(sel);
-    if !tag.is_empty()
-        && tag != "*"
-        && !doc
-            .element_name(el)
-            .map(|n| n.eq_ignore_ascii_case(tag))
-            .unwrap_or(false)
-    {
-        return false;
-    }
-    while !rest.is_empty() {
-        if let Some(t) = rest.strip_prefix('#') {
-            let (tok, tail) = split_token(t);
-            if doc.get_attribute(el, "id") != Some(tok) {
-                return false;
-            }
-            rest = tail;
-        } else if let Some(t) = rest.strip_prefix('.') {
-            let (tok, tail) = split_token(t);
-            let ok = doc
-                .get_attribute(el, "class")
-                .map(|v| v.split_whitespace().any(|x| x == tok))
-                .unwrap_or(false);
-            if !ok {
-                return false;
-            }
-            rest = tail;
-        } else if let Some(t) = rest.strip_prefix(':') {
-            let (pseudo, tail) = split_token(t);
-            let matches = if pseudo.eq_ignore_ascii_case("modal") {
-                doc.is_modal_dialog(el)
-            } else if pseudo.eq_ignore_ascii_case("open") {
-                (doc.is_html_element(el, "dialog") || doc.is_html_element(el, "details"))
-                    && doc.has_attribute(el, "open")
-            } else if pseudo.eq_ignore_ascii_case("indeterminate") {
-                doc.progress(el).is_some_and(|progress| progress.value.is_none())
-            } else {
-                false
-            };
-            if !matches {
-                return false;
-            }
-            rest = tail;
-        } else {
-            // unsupported token (attribute selector, pseudo, ...) -> no match
-            return false;
-        }
-    }
-    true
-}
-
-/// Split off the leading identifier token ([A-Za-z0-9_-]+), returning
-/// (token, rest).
-fn split_token(s: &str) -> (&str, &str) {
-    let end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-        .unwrap_or(s.len());
-    (&s[..end], &s[end..])
-}
-
-fn split_tag(s: &str) -> (&str, &str) {
-    let end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-') && c != '*')
-        .unwrap_or(s.len());
-    (&s[..end], &s[end..])
-}
-
 fn el_get_node_type(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
     Ok(JsValue::from(node_type_of(&doc, cap.node) as i64))
@@ -925,20 +850,16 @@ fn el_query_selector(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
 fn el_matches(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let sel = arg_string(args, 0, ctx)?;
     let doc = cap.host.doc.borrow();
-    // matches() takes the last compound of a selector list
-    let last = sel.split(',').last().unwrap_or("").trim();
-    let last = last.split_whitespace().last().unwrap_or("");
-    Ok(JsValue::from(matches_compound(&doc, cap.node, last)))
+    Ok(JsValue::from(matches_any_selector(&doc, cap.node, &dom_selectors(&sel))))
 }
 
 fn el_closest(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let sel = arg_string(args, 0, ctx)?;
     let doc = cap.host.doc.borrow();
-    let last = sel.split(',').last().unwrap_or("").trim();
-    let last = last.split_whitespace().last().unwrap_or("");
+    let selectors = dom_selectors(&sel);
     let mut cur = Some(cap.node);
     while let Some(n) = cur {
-        if doc.is_element(n) && matches_compound(&doc, n, last) {
+        if matches_any_selector(&doc, n, &selectors) {
             return node_to_js(&cap.host, n, ctx);
         }
         cur = doc.parent(n);
@@ -1483,6 +1404,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("title", doc_get_title, Some(doc_set_title))?;
         accessor("URL", doc_get_url, None)?;
         accessor("documentURI", doc_get_url, None)?;
+        accessor("compatMode", doc_get_compat_mode, None)?;
         accessor("baseURI", doc_get_base_uri, None)?;
         accessor("nodeType", doc_get_node_type, None)?;
         accessor("nodeName", doc_get_node_name, None)?;
@@ -1633,7 +1555,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
             )
         };
         accessor("search", loc_get_search)?;
-        accessor("hash", loc_get_hash)?;
+
         accessor("pathname", loc_get_pathname)?;
         accessor("host", loc_get_host)?;
         accessor("hostname", loc_get_hostname)?;
@@ -1641,6 +1563,16 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
         accessor("protocol", loc_get_protocol)?;
         accessor("origin", loc_get_origin)?;
     }
+    location.define_property_or_throw(
+        js_string!("hash"),
+        PropertyDescriptor::builder()
+            .get(nf(NativeFunction::from_copy_closure_with_captures(loc_get_hash, cap.clone()), ctx))
+            .set(nf(NativeFunction::from_copy_closure_with_captures(loc_set_hash, cap.clone()), ctx))
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+        ctx,
+    )?;
     ctx.register_global_property(js_string!("location"), JsValue::from(location), Attribute::all())?;
 
     let global = ctx.global_object();
@@ -2059,6 +1991,11 @@ fn doc_set_title(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -
     Ok(JsValue::undefined())
 }
 
+fn doc_get_compat_mode(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    let quirks = cap.host.doc.borrow().quirks_mode == donnatella_dom::QuirksMode::Quirks;
+    Ok(js_string!(if quirks { "BackCompat" } else { "CSS1Compat" }).into())
+}
+
 fn doc_get_url(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
     Ok(JsValue::from(JsString::from(doc.url.clone().unwrap_or_default())))
@@ -2396,8 +2333,40 @@ fn loc_get_search(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -
 }
 
 fn loc_get_hash(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let fr = loc_part(cap, |u| u.fragment.as_deref().map(|f| format!("#{}", f)).unwrap_or_default());
+    let fr = loc_part(cap, |u| u.fragment.as_deref().filter(|f| !f.is_empty()).map(|f| format!("#{}", f)).unwrap_or_default());
     Ok(JsValue::from(JsString::from(fr)))
+}
+
+fn loc_set_hash(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let undefined = JsValue::undefined();
+    let value = args.first().unwrap_or(&undefined).to_string(ctx)?.to_std_string_lossy();
+    let raw = value.strip_prefix('#').unwrap_or(&value);
+    let mut fragment = String::new();
+    for byte in raw.bytes() {
+        match byte {
+            b'\t' | b'\n' | b'\r' => {}
+            0..=32 | 127..=255 | b'"' | b'<' | b'>' | b'`' => {
+                use std::fmt::Write;
+                let _ = write!(fragment, "%{byte:02X}");
+            }
+            _ => fragment.push(char::from(byte)),
+        }
+    }
+
+    let mut doc = cap.host.doc.borrow_mut();
+    let Some(mut address) = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok()) else {
+        return Ok(JsValue::undefined());
+    };
+    if address.fragment.as_deref().unwrap_or("") != fragment {
+        address.fragment = Some(fragment);
+        let url = address.to_string();
+        // Script can read the new hash and query :target before returning to
+        // the event loop. The browser records history and handles scrolling.
+        doc.set_url(Some(url.clone()));
+        *cap.host.navigated_to.borrow_mut() = Some(url);
+        cap.host.mark_dirty();
+    }
+    Ok(JsValue::undefined())
 }
 
 fn loc_get_pathname(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {

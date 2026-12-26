@@ -75,7 +75,7 @@ fn render_embedded_document_with_base(
         donnatella_html::parse(source)
     };
     let document_url = document_url.to_owned();
-    doc.url = Some(document_url.clone());
+    doc.set_url(Some(document_url.clone()));
     if inherited_base != document_url {
         doc.inherited_base_url = Some(inherited_base.to_owned());
     }

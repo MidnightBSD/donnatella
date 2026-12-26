@@ -61,6 +61,12 @@ enum HistoryAction {
     Reload,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FragmentScroll {
+    NewDocument,
+    SameDocument,
+}
+
 enum InboxMsg {
     Loaded {
         tab_id: usize,
@@ -644,7 +650,7 @@ fn build_ui(app: &Application) {
                                 p.html = html;
                                 p.content_type = content_type;
                                 p.loading_document = false;
-                                p.pending_fragment_scroll = true;
+                                p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
                                 record_history(&mut p, &url, history);
                                 // new page: drop cached CSS/scripts from the previous one
                                 p.css_cache.lock().unwrap().clear();
@@ -698,17 +704,16 @@ fn build_ui(app: &Application) {
                             let mut page = tab.page.borrow_mut();
                             page.url = url.clone();
                             record_history(&mut page, &url, history);
+                            page.pending_fragment_scroll.get_or_insert(FragmentScroll::SameDocument);
                             if let Some(live) = &page.live {
                                 let _ = live.sender.send(PageCmd::FragmentUrl(url.clone()));
                             }
                         }
-                        with_document(&tab.page, |doc| doc.url = Some(url.clone()));
+                        with_document(&tab.page, |doc| doc.set_url(Some(url.clone())));
                         if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                             url_entry.set_text(&url);
                         }
-                        if !tab.page.borrow().pending_fragment_scroll {
-                            scroll_to_fragment(&tab, None);
-                        }
+                        rerender_page(&tab.page);
                     }
                     InboxMsg::InlinePostLoaded { tab_id, navigation, node, ticket, result } => {
                         let tab = tabs.borrow().iter().find(|tab| {
@@ -865,13 +870,17 @@ fn build_ui(app: &Application) {
                             tab.webview.set_accessible_tables(tables);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
                             let current_url = tab.page.borrow().url.clone();
-                            with_document(&tab.page, |doc| doc.url = Some(current_url));
+                            with_document(&tab.page, |doc| {
+                                if doc.url.as_deref() != Some(current_url.as_str()) {
+                                    doc.set_url(Some(current_url));
+                                }
+                            });
                             let pending_scroll = {
                                 let mut page = tab.page.borrow_mut();
                                 std::mem::take(&mut page.pending_fragment_scroll)
                             };
-                            if pending_scroll {
-                                scroll_to_fragment(&tab, Some(height));
+                            if let Some(scroll) = pending_scroll {
+                                scroll_to_fragment(&tab, height, scroll);
                             }
                             #[cfg(feature = "media")]
                             tab.webview.update_media_bounds(|path| {
@@ -969,7 +978,7 @@ fn make_tab(
         history: Vec::new(),
         history_pos: 0,
         loading_document: false,
-        pending_fragment_scroll: false,
+        pending_fragment_scroll: None,
         html: String::new(),
         content_type: String::new(),
         last_width: Cell::new(0.0),
@@ -1258,7 +1267,7 @@ fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label) {
     }
 }
 
-fn scroll_to_fragment(tab: &Tab, rendered_height: Option<i32>) {
+fn scroll_to_fragment(tab: &Tab, height: i32, scroll: FragmentScroll) {
     let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
         .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok()) else { return };
     let (url, seq) = {
@@ -1274,19 +1283,14 @@ fn scroll_to_fragment(tab: &Tab, rendered_height: Option<i32>) {
     } else {
         Some(0.0)
     };
-    let Some(y) = y else {
-        if rendered_height.is_some() {
-            scrolled.vadjustment().set_value(0.0);
-        }
-        return;
+    let y = match (y, scroll) {
+        (Some(y), _) => y,
+        (None, FragmentScroll::NewDocument) => 0.0,
+        (None, FragmentScroll::SameDocument) => return,
     };
     let adjustment = scrolled.vadjustment();
     let set_position = move || {
         adjustment.set_value(y.clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
-    };
-    let Some(height) = rendered_height else {
-        set_position();
-        return;
     };
     let page = Rc::downgrade(&tab.page);
     let adjustment = scrolled.vadjustment();
@@ -1420,14 +1424,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
-            doc.url = Some(url.clone());
+            doc.set_url(Some(url.clone()));
             render_frameset(tab_id, seq, doc, width, vh, &url, &frame_state, &dom_slot, &tree_slot);
             return;
         }
         if let Some(fallback) = frames::fallback(&doc, is_xml) {
             doc = fallback;
         }
-        doc.url = Some(url.clone());
+        doc.set_url(Some(url.clone()));
         if icon_navigation.is_none() {
             doc.take_details_toggles();
             forms.apply_disclosures(&mut doc);
@@ -1584,7 +1588,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 match command {
                     Ok(PageCmd::Render(request)) => request,
                     Ok(PageCmd::FragmentUrl(url)) => {
-                        engine.host.doc.borrow_mut().url = Some(url);
+                        engine.host.doc.borrow_mut().set_url(Some(url));
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation)) => {

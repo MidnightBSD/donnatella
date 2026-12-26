@@ -1372,7 +1372,15 @@ fragment or the start of the document.
 An isolated GTK test verified a legacy named anchor, a percent-encoded UTF-8
 ID, Back and Forward, a script reading the updated document URL, and
 fragment scrolling on initial load. Each document was fetched once.
-The Rust tests cover precedence, case matching, invalid UTF-8, and empty
-inline landmarks. CSS `:target`, hash-change events, arbitrary scroll
-position restoration, and embedded-document fragment scrolling remain open.
+CSS `:target`, `querySelector`, and `matches` use the same indicated element.
+Writing `location.hash` updates the live document URL and selector state.
+The browser applies the new styles before scrolling. Reading `compatMode`
+distinguishes full quirks mode from standards and limited quirks modes.
+
+Twelve assertions from the pinned quirks-mode anchor matching and malformed
+UTF-8 fragment WPT fixtures passed with a local assertion shim and an
+`appendChild` substitution. GTK verified that assigning `location.hash`
+repainted the matching `:target` styles and scrolled without refetching.
+Hash-change events, arbitrary scroll position restoration, and embedded-
+document fragment scrolling remain open.
 [HTML fragment scrolling](https://html.spec.whatwg.org/multipage/browsing-the-web.html#scrolling-to-a-fragment).

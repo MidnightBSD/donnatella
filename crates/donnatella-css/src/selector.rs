@@ -83,6 +83,7 @@ pub enum PseudoClass {
     Hover,
     Active,
     Focus,
+    Target,
     Link,
     Visited,
     Checked,
@@ -474,6 +475,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "hover" => PseudoClass::Hover,
         "active" => PseudoClass::Active,
         "focus" => PseudoClass::Focus,
+        "target" => PseudoClass::Target,
         "link" => PseudoClass::Link,
         "visited" => PseudoClass::Visited,
         "checked" => PseudoClass::Checked,
@@ -769,6 +771,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         PseudoClass::Hover => state.hover,
         PseudoClass::Active => state.active,
         PseudoClass::Focus => state.focus,
+        PseudoClass::Target => doc.fragment_target() == Some(el),
         PseudoClass::Link => {
             matches!(doc.element_name(el), Some("a") | Some("area"))
                 && doc.has_attribute(el, "href")

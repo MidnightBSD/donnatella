@@ -69,10 +69,11 @@ impl JsEngine {
     /// Engine for `doc` with a loader and a cookie/storage store backing
     /// `document.cookie`, `localStorage` and `sessionStorage`.
     pub fn with_storage(
-        doc: Document,
+        mut doc: Document,
         loader: Option<Loader>,
         store: Option<std::sync::Arc<donnatella_storage::Store>>,
     ) -> JsResult<JsEngine> {
+        doc.refresh_fragment_target();
         let loader = loader.map(|loader| confine_to_origin_kind(doc.url.as_deref(), loader));
         let host = DomHost::with_storage(doc, loader, store);
         let mut ctx = Context::default();
