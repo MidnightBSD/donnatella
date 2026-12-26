@@ -88,6 +88,7 @@ enum InboxMsg {
     },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, url: String },
+    OpenLink { tab_id: usize, navigation: u64, url: String, name: Option<String> },
 }
 
 fn inbox() -> &'static Mutex<Vec<InboxMsg>> {
@@ -133,6 +134,8 @@ fn main() {
 #[derive(Clone)]
 pub(crate) struct Tab {
     id: usize,
+    target_name: Option<String>,
+    context_group: usize,
     webview: WebView,
     tab_title: Label,
     tab_icon: gtk4::Image,
@@ -428,7 +431,6 @@ fn build_ui(app: &Application) {
     menu_btn.set_popover(Some(&popover));
 
     let make_new_tab = {
-        let window = window.clone();
         let notebook = notebook.clone();
         let url_entry = url_entry.clone();
         let status = status.clone();
@@ -437,7 +439,7 @@ fn build_ui(app: &Application) {
         move || {
             let id = next_id.get();
             next_id.set(id + 1);
-            make_tab(&window, &notebook, &url_entry, &status, &tabs, id, "about:home");
+            make_tab(&notebook, &url_entry, &status, &tabs, id, "about:home", None, id);
         }
     };
     mi_new_tab.connect_clicked({
@@ -604,6 +606,7 @@ fn build_ui(app: &Application) {
         let url_entry = url_entry.clone();
         let devtools = devtools.clone();
         let notebook = notebook.clone();
+        let next_id = next_id.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
             devtools.tick();
             let msgs: Vec<InboxMsg> = std::mem::take(&mut *inbox().lock().unwrap());
@@ -668,6 +671,28 @@ fn build_ui(app: &Application) {
                         eprintln!("[donnatella] inbox Navigate tab={} url={}", tab_id, url);
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
                             load_url(tab.id, &tab.page, url, &url_entry, &status);
+                        }
+                    }
+                    InboxMsg::OpenLink { tab_id, navigation, url, name } => {
+                        let group = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).map(|tab| tab.context_group);
+                        let Some(group) = group else { continue };
+                        let existing = name.as_ref().and_then(|name| {
+                            tabs.borrow().iter().find(|tab| {
+                                tab.context_group == group && tab.target_name.as_ref() == Some(name)
+                            }).cloned()
+                        });
+                        if let Some(tab) = existing {
+                            if let Some(panel) = tab.webview.ancestor(ScrolledWindow::static_type()) {
+                                notebook.set_current_page(notebook.page_num(&panel));
+                            }
+                            load_url(tab.id, &tab.page, url, &url_entry, &status);
+                        } else {
+                            let id = next_id.get();
+                            next_id.set(id + 1);
+                            let group = if name.is_some() { group } else { id };
+                            make_tab(&notebook, &url_entry, &status, &tabs, id, &url, name, group);
                         }
                     }
                     InboxMsg::LoadError { tab_id, seq, message } => {
@@ -813,13 +838,14 @@ pub(crate) fn current_tab(tabs: &Rc<RefCell<Vec<Tab>>>, notebook: &Notebook) -> 
 
 #[allow(clippy::too_many_arguments)]
 fn make_tab(
-    _window: &ApplicationWindow,
     notebook: &Notebook,
     url_entry: &Entry,
     status: &Label,
     tabs: &Rc<RefCell<Vec<Tab>>>,
     id: usize,
     url: &str,
+    target_name: Option<String>,
+    context_group: usize,
 ) {
     let webview = WebView::new();
     let scrolled = ScrolledWindow::new();
@@ -962,6 +988,8 @@ fn make_tab(
 
     tabs.borrow_mut().push(Tab {
         id,
+        target_name,
+        context_group,
         webview: webview.clone(),
         tab_title: lbl.clone(),
         tab_icon: icon,
@@ -1711,6 +1739,7 @@ fn image_map_hit<'a>(page: &Rc<RefCell<PageState>>, doc: &'a Document, node: Nod
 
 enum ControlAction {
     None,
+    FollowLink { url: String, target: Option<String> },
     Refresh,
     Submit(Submission),
     Select { path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
@@ -1774,6 +1803,7 @@ fn perform_control_action(
 ) {
     match action {
         ControlAction::None => {}
+        ControlAction::FollowLink { url, target } => follow_link(page, url, target, entry, status),
         ControlAction::Refresh => rerender_page(page),
         ControlAction::Submit(request) => {
             let tab_id = page.borrow().tab_id;
@@ -1824,7 +1854,7 @@ fn activate_focused_control(tab: &Tab, path: &[usize], entry: &Entry, status: &L
             with_image_box(&tab.page, image, |b| image_map::focus_bounds(doc, node, box_rect(b), b.natural_size)).flatten()?;
             let href = image_map::area_href(doc, image, node)?;
             let url = image_map::link_url(doc, href);
-            return Some((ControlAction::Submit(Submission::Get { url }), None));
+            return Some((link_action(doc, node, url), None));
         }
         let rect = control_rect(&tab.page, node);
         let mut state = tab.page.borrow_mut();
@@ -1866,6 +1896,54 @@ fn move_select(tab: &Tab, path: &[usize], forward: bool) {
     rerender_page(page);
 }
 
+fn link_action(doc: &Document, node: NodeId, url: String) -> ControlAction {
+    if donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file")
+        && !doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok())
+            .is_some_and(|url| url.scheme() == "file")
+    {
+        return ControlAction::None;
+    }
+    ControlAction::FollowLink { url, target: frames::link_target(doc, node).map(str::to_owned) }
+}
+
+fn open_link(page: &Rc<RefCell<PageState>>, url: String, name: Option<String>) {
+    let page = page.borrow();
+    inbox().lock().unwrap().push(InboxMsg::OpenLink {
+        tab_id: page.tab_id,
+        navigation: page.navigation_seq,
+        url,
+        name,
+    });
+}
+
+fn follow_link(
+    page: &Rc<RefCell<PageState>>,
+    url: String,
+    target: Option<String>,
+    entry: &Entry,
+    status: &Label,
+) {
+    let Some(name) = target.filter(|name| !name.is_empty() && !frames::same_top_level(name)) else {
+        let id = page.borrow().tab_id;
+        load_url(id, page, url, entry, status);
+        return;
+    };
+    if name.eq_ignore_ascii_case("_blank") {
+        open_link(page, url, None);
+        return;
+    }
+    let state = page.borrow().iframe_frames.clone();
+    let existing = state.lock().unwrap().slots.iter()
+        .find(|slot| slot.name.as_deref() == Some(name.as_str()))
+        .map(|slot| slot.node);
+    if let Some(node) = existing {
+        state.lock().unwrap().urls.insert(node, url);
+        rerender_page(page);
+    } else {
+        open_link(page, url, Some(name));
+    }
+}
+
 fn inline_child_link(
     page: &Rc<RefCell<PageState>>,
     hit: NodeId,
@@ -1903,7 +1981,7 @@ fn handle_click(
                 let id = page.borrow().tab_id;
                 load_url(id, page, url, url_entry, status);
             }
-            Some((frames::Target::New, _)) => status.set_label("Opening a new frame target is not supported"),
+            Some((frames::Target::New(name), url)) => open_link(page, url, name),
             None => {}
         }
         return;
@@ -1924,7 +2002,14 @@ fn handle_click(
                 let id = page.borrow().tab_id;
                 load_url(id, page, url, url_entry, status);
             }
-            Some((frames::Target::New, _)) => status.set_label("Opening a new frame target is not supported"),
+            Some((frames::Target::New(name), url)) => {
+                let sandboxed = with_document(page, |doc| {
+                    doc.is_html_element(hit, "iframe") && doc.has_attribute(hit, "sandbox")
+                }).unwrap_or(true);
+                if !sandboxed {
+                    open_link(page, url, name);
+                }
+            }
             None => {}
         }
         return;
@@ -1967,9 +2052,9 @@ fn handle_click(
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();
         match image_map_hit(page, doc, hit, x, y) {
-            Some(image_map::MapHit::Link(href)) => {
+            Some(image_map::MapHit::Link { area, href }) => {
                 let url = image_map::link_url(doc, href);
-                return ControlAction::Submit(Submission::Get { url });
+                return link_action(doc, area, url);
             }
             Some(image_map::MapHit::NoLink) => return if focused { ControlAction::Refresh } else { ControlAction::None },
             None => {}
@@ -1982,7 +2067,7 @@ fn handle_click(
                         url.push_str(&suffix);
                     }
                 }
-                return ControlAction::Submit(Submission::Get { url });
+                return link_action(doc, link, url);
             }
         }
         if let Some((control, details)) = hit_disclosure(doc, hit) {
@@ -2029,7 +2114,7 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) 
         return;
     }
     let href = match image_map_hit(page, &doc, hit, x, y) {
-        Some(image_map::MapHit::Link(href)) => Some(href),
+        Some(image_map::MapHit::Link { href, .. }) => Some(href),
         Some(image_map::MapHit::NoLink) => None,
         None => ancestor_element(&doc, hit, "a").and_then(|a| doc.get_attribute(a, "href")),
     };

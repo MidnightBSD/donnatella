@@ -5,7 +5,7 @@ use donnatella_net::Url;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum MapHit<'a> {
-    Link(&'a str),
+    Link { area: NodeId, href: &'a str },
     NoLink,
 }
 
@@ -36,7 +36,7 @@ pub(crate) fn hit<'a>(
             y,
         ) {
             return Some(match doc.get_attribute(area, "href") {
-                Some(href) => MapHit::Link(href),
+                Some(href) => MapHit::Link { area, href },
                 None => MapHit::NoLink,
             });
         }
@@ -275,7 +275,7 @@ mod tests {
         );
         assert_eq!(
             hit(&doc, img, (160., 170.), rect, Some((100., 100.))),
-            Some(MapHit::Link("last"))
+            Some(MapHit::Link { area: doc.get_elements_by_tag_name("area")[1], href: "last" })
         );
     }
     #[test]
@@ -343,7 +343,7 @@ mod tests {
         let img = doc.get_elements_by_tag_name("img")[0];
         assert_eq!(
             hit(&doc, img, (10., 10.), (0., 0., 30., 30.), None),
-            Some(MapHit::Link("next"))
+            Some(MapHit::Link { area: doc.get_elements_by_tag_name("area")[0], href: "next" })
         );
     }
 
@@ -356,7 +356,7 @@ mod tests {
         let img = doc.get_elements_by_tag_name("img")[0];
         assert_eq!(
             hit(&doc, img, (10., 10.), (0., 0., 30., 30.), None),
-            Some(MapHit::Link("next"))
+            Some(MapHit::Link { area: doc.get_elements_by_tag_name("area")[0], href: "next" })
         );
     }
 }

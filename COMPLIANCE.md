@@ -1193,8 +1193,8 @@ in embedded documents navigate within the object by default and can target
 the parent or another named inline child. Parent links and controls remain
 interactive alongside inline objects and iframes. An isolated GTK/Xvfb test
 followed a relative link inside a CSS-scaled object and a parent link while
-an iframe was present. Child scripts, keyboard focus, history, new targets,
-and nested embedded content remain open.
+an iframe was present. Child scripts, keyboard focus, history, and nested
+embedded content remain open.
 
 ## Quotation, edit, date and data DOM attributes
 
@@ -1229,3 +1229,17 @@ differences include inline spacing and baselines when font fallback crosses
 generated-text boundaries. The dynamic language test matches with explicit
 `getElementById` access because the engine lacks named window properties.
 The CSS Lists marker quote reftest still matches.
+
+## Hyperlink targets
+
+Browser navigation from `a` and image-map `area` honors the element's
+`target` or the first HTML `base` with a `target` attribute. A named target
+can select an inline child or open and reuse a named tab within the same
+group of related tabs. `_blank` opens a separate tab. A named link with
+`rel=noopener` or `rel=noreferrer` also opens a separate tab. Child-document
+links can open tabs. Popup navigation from sandboxed iframes remains
+disabled, and JavaScript opener relationships and form targets remain open.
+
+The isolated GTK test followed a default `_blank` link, opened and reused a
+named tab, and navigated a named iframe from its parent page.
+[HTML base target rules](https://html.spec.whatwg.org/multipage/semantics.html#the-base-element).

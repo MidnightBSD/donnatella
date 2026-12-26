@@ -160,20 +160,63 @@ mod geometry_tests {
 /// A frameset's nested sets do not create browsing contexts: every frame
 /// element here has the frameset document as its parent context.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Target { Frame(NodeId), Top, New }
+pub(crate) enum Target { Frame(NodeId), Top, New(Option<String>) }
 
 pub(crate) fn target(slots: &[FrameSlot], current: NodeId, name: Option<&str>) -> Target {
     let Some(name) = name.filter(|name| !name.is_empty()) else { return Target::Frame(current) };
     if name.eq_ignore_ascii_case("_self") { return Target::Frame(current); }
     if name.eq_ignore_ascii_case("_parent") || name.eq_ignore_ascii_case("_top") { return Target::Top; }
-    if name.eq_ignore_ascii_case("_blank") { return Target::New; }
+    if name.eq_ignore_ascii_case("_blank") { return Target::New(None); }
     slots.iter().find(|slot| slot.name.as_deref() == Some(name))
-        .map_or(Target::New, |slot| Target::Frame(slot.node))
+        .map_or_else(|| Target::New(Some(name.to_owned())), |slot| Target::Frame(slot.node))
+}
+
+/// Explicit targets, including an empty one, override the first HTML base target.
+pub(crate) fn link_target(doc: &Document, node: NodeId) -> Option<&str> {
+    let name = doc.get_attribute(node, "target").or_else(|| {
+        doc.get_elements_by_tag_name("base")
+            .into_iter()
+            .filter(|&base| doc.is_html_element(base, "base"))
+            .find_map(|base| doc.get_attribute(base, "target"))
+    })?;
+    if name.contains('<') && name.contains(['\t', '\n', '\r']) {
+        return Some("_blank");
+    }
+    if !name.is_empty() && !same_top_level(name)
+        && doc.get_attribute(node, "rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|part| part.eq_ignore_ascii_case("noopener") || part.eq_ignore_ascii_case("noreferrer"))
+        })
+    {
+        return Some("_blank");
+    }
+    Some(name)
+}
+
+pub(crate) fn same_top_level(name: &str) -> bool {
+    ["_self", "_parent", "_top"].iter().any(|keyword| name.eq_ignore_ascii_case(keyword))
 }
 
 #[cfg(test)]
 mod target_tests {
     use super::*;
+    #[test]
+    fn hyperlink_target_uses_first_base_and_preserves_explicit_overrides() {
+        let doc = donnatella_html::parse(
+            "<base href='/assets/'><base target=work><base target=ignored>
+             <a id=inherit href=one>one</a><a id=empty target='' href=two>two</a>
+             <a id=explicit target=_top href=three>three</a>
+             <area id=noopener rel='NoOpener' href=four>
+             <a id=invalid target='tab&#9;&lt;' href=five>five</a>",
+        );
+        let name = |id| link_target(&doc, doc.get_element_by_id(id).unwrap());
+        assert_eq!(name("inherit"), Some("work"));
+        assert_eq!(name("empty"), Some(""));
+        assert_eq!(name("explicit"), Some("_top"));
+        assert_eq!(name("noopener"), Some("_blank"));
+        assert_eq!(name("invalid"), Some("_blank"));
+    }
+
     #[test]
     fn targets_preserve_frame_scope_and_keyword_case() {
         let doc = donnatella_html::parse("<frameset cols='*,*'><frame name='menu'><frame name='Main'></frameset>");
@@ -182,10 +225,10 @@ mod target_tests {
         assert_eq!(target(&slots, menu, None), Target::Frame(menu));
         assert_eq!(target(&slots, menu, Some("_SELF")), Target::Frame(menu));
         assert_eq!(target(&slots, menu, Some("Main")), Target::Frame(main));
-        assert_eq!(target(&slots, menu, Some("main")), Target::New);
+        assert_eq!(target(&slots, menu, Some("main")), Target::New(Some("main".into())));
         assert_eq!(target(&slots, menu, Some("_parent")), Target::Top);
         assert_eq!(target(&slots, menu, Some("_TOP")), Target::Top);
-        assert_eq!(target(&slots, menu, Some("_blank")), Target::New);
+        assert_eq!(target(&slots, menu, Some("_blank")), Target::New(None));
     }
 }
 
@@ -237,9 +280,7 @@ impl FrameContent {
         let (href, name) = loop {
             if doc.is_html_element(node, "a") {
                 if let Some(href) = doc.get_attribute(node, "href") {
-                    let default = doc.get_elements_by_tag_name("base").into_iter()
-                        .find_map(|base| doc.get_attribute(base, "target"));
-                    break (href, doc.get_attribute(node, "target").or(default));
+                    break (href, link_target(doc, node));
                 }
             }
             node = doc.parent(node)?;

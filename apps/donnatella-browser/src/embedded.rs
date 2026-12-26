@@ -389,11 +389,7 @@ pub(crate) fn link_for_hit(doc: &Document, hit: NodeId) -> Option<(String, Optio
                 .and_then(|base| base.join(href))
                 .map(|url| url.to_string())
                 .unwrap_or_else(|_| href.to_owned());
-            let target = doc.get_attribute(node, "target").map(str::to_owned).or_else(|| {
-                doc.get_elements_by_tag_name("base")
-                    .into_iter()
-                    .find_map(|base| doc.get_attribute(base, "target").map(str::to_owned))
-            });
+            let target = crate::frames::link_target(doc, node).map(str::to_owned);
             return Some((url, target));
         }
         node = doc.parent(node)?;
