@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use donnatella_css::counters::{counter_name, parse_counter_values, CounterProperty as Property};
 use donnatella_css::{ComputedStyle, PseudoElement, Token, Tokenizer};
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind, DOCUMENT_NODE};
 
@@ -9,23 +10,6 @@ use crate::box_tree::{list_display, PseudoStyles};
 use crate::counter_style::CounterStyles;
 
 const LIST_ITEM: &str = "list-item";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Property {
-    Reset,
-    Increment,
-    Set,
-}
-
-impl Property {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Reset => "counter-reset",
-            Self::Increment => "counter-increment",
-            Self::Set => "counter-set",
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Change {
@@ -39,72 +23,28 @@ struct Directive {
     change: Change,
 }
 
-fn counter_name(token: &Token) -> Option<&str> {
-    match token {
-        Token::Ident(name)
-            if !matches!(
-                name.to_ascii_lowercase().as_str(),
-                "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-            ) =>
-        {
-            Some(name)
-        }
-        _ => None,
-    }
-}
-
 fn parse_directives(value: &str, property: Property) -> Option<Vec<Directive>> {
-    if matches!(
-        value.to_ascii_lowercase().as_str(),
-        "none" | "initial" | "unset"
-    ) {
+    if value.eq_ignore_ascii_case("initial") || value.eq_ignore_ascii_case("unset") {
         return Some(Vec::new());
     }
     let tokens = Tokenizer::tokenize(value);
-    let mut tokens = tokens
-        .iter()
-        .filter(|token| **token != Token::WhiteSpace)
-        .peekable();
-    let mut directives: Vec<Directive> = Vec::new();
-    while let Some(token) = tokens.next() {
-        let (name, reversed) = match token {
-            Token::Function(function)
-                if property == Property::Reset && function.eq_ignore_ascii_case("reversed") =>
-            {
-                let name = counter_name(tokens.next()?)?;
-                if tokens.next()? != &Token::Delim(')') {
-                    return None;
-                }
-                (name, true)
-            }
-            _ => (counter_name(token)?, false),
-        };
-        let value = match tokens.peek() {
-            Some(Token::Number(value)) if value.is_finite() && value.fract() == 0.0 => {
-                let value = *value as i32;
-                tokens.next();
-                Some(value)
-            }
-            Some(Token::Number(_)) => return None,
-            _ => None,
-        };
+    let values = parse_counter_values(&tokens, property)?;
+    let mut directives = Vec::<Directive>::new();
+    for value in values {
         let change = match property {
             Property::Reset => {
-                directives.retain(|directive| directive.name != name);
+                directives.retain(|directive| directive.name != value.name);
                 Change::Reset {
-                    reversed,
-                    start: value.map(i64::from).or((!reversed).then_some(0)),
+                    reversed: value.reversed,
+                    start: value.integer.map(i64::from).or((!value.reversed).then_some(0)),
                 }
             }
-            Property::Increment => Change::Increment(value.unwrap_or(1)),
-            Property::Set => Change::Set(value.unwrap_or(0)),
+            Property::Increment => Change::Increment(value.integer.unwrap_or(1)),
+            Property::Set => Change::Set(value.integer.unwrap_or(0)),
         };
-        directives.push(Directive {
-            name: name.into(),
-            change,
-        });
+        directives.push(Directive { name: value.name.into(), change });
     }
-    (!directives.is_empty()).then_some(directives)
+    Some(directives)
 }
 
 fn html_integer(value: &str) -> Option<i32> {
@@ -765,6 +705,19 @@ mod tests {
                  .set { counter-set: list-item 10 } .no-set { counter-set: none }",
             ),
             vec![Some(4), Some(10), Some(12), Some(14)]
+        );
+    }
+
+    #[test]
+    fn invalid_counter_winners_leave_the_previous_value_in_effect() {
+        assert_eq!(
+            ordinals(
+                "<ol start=42><li><li value=42>",
+                "ol { counter-reset: list-item 6; counter-reset: reversed(none) }
+                 li { counter-increment: list-item 2; counter-increment: list-item 1.5 }
+                 li[value] { counter-set: list-item 12; counter-set: reversed(list-item) !important }",
+            ),
+            vec![Some(8), Some(12)]
         );
     }
 

@@ -251,7 +251,9 @@ Newly supported in the cascade → box tree → layout → paint pipeline
   Marker boxes support string values, URL images, and basic `::marker` content,
   color, and font styling. Ordered lists use signed document-order counters,
   including `ol[start]`, `ol[reversed]`, and `li[value]`. CSS reset, increment,
-  set, and generated `counter()`/`counters()` share that evaluator. Built-in
+  set, and generated `counter()`/`counters()` share that evaluator. Invalid
+  counter declarations are filtered before cascade selection. Integer counter
+  values are supported. CSS math functions in counter values are pending. Built-in
   formatting includes Latin, Greek, Roman, Armenian, and Georgian. Author
   counter styles support extends and text-based cyclic, fixed, and symbolic
   systems. Gradient marker images, complete outside-marker geometry, and the

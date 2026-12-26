@@ -22,9 +22,10 @@ and block layout code with the grid work.
   `::marker` styles, and URL marker resources are implemented. Outside
   alignment, writing modes, and gradient image markers still need work.
 - HTML ordinals and CSS counter operations, including generated content, are
-  wired into box construction. Counter declaration validation before cascade
-  selection, full generated list-item markers, and preserved inline whitespace
-  still need work.
+  wired into box construction. Integer counter declarations are validated before
+  cascade selection with the same grammar the evaluator uses. Counter values
+  using CSS math expressions, full generated list-item markers, and preserved
+  inline whitespace still need work.
 - Predefined counter formats and the first custom counter-style systems are
   implemented. Remaining systems, descriptors, and image symbols are pending.
 - Scripted WPT, CSSOM assertions, crash tests, and manual visual checks remain

@@ -16,6 +16,7 @@
 
 pub mod cascade;
 pub mod colors;
+pub mod counters;
 mod lists;
 pub mod parse;
 pub mod parser;

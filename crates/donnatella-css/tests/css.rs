@@ -545,3 +545,38 @@ fn list_style_image_uses_the_declaring_sheet_url() {
         [donnatella_css::Token::Url("https://example.test/styles/marker one.png".into())],
     );
 }
+
+#[test]
+fn invalid_counter_values_do_not_enter_the_cascade() {
+    let doc = donnatella_html::parse(
+        "<p id=item style='counter-set: chapter 4; counter-set: reversed(chapter) !important'>text",
+    );
+    let css = r#"
+        p {
+            counter-reset: reversed(chapter) 6;
+            counter-increment: chapter -2;
+        }
+        #item {
+            counter-reset: reversed(none) !important;
+            counter-increment: chapter 1.5 !important;
+        }"#;
+    let styles = donnatella_css::compute_styles(&doc, css);
+    let computed = &styles[&doc.get_element_by_id("item").unwrap()];
+    let reset = donnatella_css::Tokenizer::tokenize(computed.get("counter-reset").unwrap());
+    use donnatella_css::counters::{parse_counter_values, CounterProperty};
+    let reset = parse_counter_values(&reset, CounterProperty::Reset).unwrap();
+    assert_eq!(reset.len(), 1);
+    assert_eq!(reset[0].name, "chapter");
+    assert!(reset[0].reversed);
+    assert_eq!(reset[0].integer, Some(6));
+    for (property, name, expected) in [
+        (CounterProperty::Increment, "counter-increment", -2),
+        (CounterProperty::Set, "counter-set", 4),
+    ] {
+        let tokens = donnatella_css::Tokenizer::tokenize(computed.get(name).unwrap());
+        let values = parse_counter_values(&tokens, property).unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].name, "chapter");
+        assert_eq!(values[0].integer, Some(expected));
+    }
+}

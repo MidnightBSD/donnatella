@@ -1,5 +1,6 @@
 //! Parsing and shorthand expansion for the CSS list-style properties.
 
+use crate::counters::{parse_counter_values, CounterProperty};
 use crate::{Declaration, Token};
 use std::ops::Range;
 
@@ -167,6 +168,17 @@ fn shorthand(decl: &Declaration) -> Option<Vec<Declaration>> {
 pub(crate) fn cascade_declarations(decl: Declaration) -> Vec<Declaration> {
     if decl.name == "list-style" {
         return shorthand(&decl).unwrap_or_default();
+    }
+    if let Some(property) = CounterProperty::from_name(&decl.name) {
+        let wide_keyword = matches!(
+            decl.value.as_slice(),
+            [Token::Ident(keyword)] if css_wide(&keyword.to_ascii_lowercase())
+        );
+        return if wide_keyword || parse_counter_values(&decl.value, property).is_some() {
+            vec![decl]
+        } else {
+            Vec::new()
+        };
     }
     let validator = match decl.name.as_str() {
         "list-style-type" => valid_type,
