@@ -17,6 +17,7 @@ mod devtools;
 mod form_state;
 mod form_widgets;
 mod forms;
+mod image_map;
 mod table_accessibility;
 mod webview;
 
@@ -1327,6 +1328,17 @@ fn control_rect(page: &Rc<RefCell<PageState>>, node: NodeId) -> Option<(f64, f64
     guard.as_ref().and_then(|tree| find(&tree.root, node))
 }
 
+fn image_map_hit<'a>(page: &Rc<RefCell<PageState>>, doc: &'a Document, node: NodeId, x: f64, y: f64) -> Option<image_map::MapHit<'a>> {
+    fn find(b: &donnatella_layout::BoxNode, node: NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if b.element == Some(node) && b.kind == donnatella_layout::BoxKind::Replaced { Some(b) }
+        else { b.children.iter().find_map(|c| find(c, node)) }
+    }
+    let slot = page.borrow().tree.clone();
+    let guard = slot.lock().unwrap();
+    let b = find(&guard.as_ref()?.root, node)?;
+    image_map::hit(doc, node, (x, y), (b.x, b.y, b.width, b.height), b.natural_size)
+}
+
 enum ControlAction {
     None,
     Refresh,
@@ -1497,6 +1509,16 @@ fn handle_click(
             return activate_control(doc, &mut page.borrow_mut().forms, control, image_coordinates);
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();
+        match image_map_hit(page, doc, hit, x, y) {
+            Some(image_map::MapHit::Link(href)) => {
+                let base = doc.url.as_deref().unwrap_or("");
+                let url = donnatella_net::Url::parse(base).and_then(|base| base.join(href))
+                    .map_or_else(|_| href.to_owned(), |url| url.to_string());
+                return ControlAction::Submit(Submission::Get { url });
+            }
+            Some(image_map::MapHit::NoLink) => return if focused { ControlAction::Refresh } else { ControlAction::None },
+            None => {}
+        }
         if let Some(href) = ancestor_element(doc, hit, "a").and_then(|a| doc.get_attribute(a, "href")) {
             let base = doc.url.as_deref().unwrap_or("");
             let url = donnatella_net::Url::parse(base).and_then(|base| base.join(href))
@@ -1528,8 +1550,12 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) 
         guard.1.take()
     };
     let Some(doc) = doc else { return };
-    let label = ancestor_element(&doc, hit, "a")
-        .and_then(|a| doc.get_attribute(a, "href"))
+    let href = match image_map_hit(page, &doc, hit, x, y) {
+        Some(image_map::MapHit::Link(href)) => Some(href),
+        Some(image_map::MapHit::NoLink) => None,
+        None => ancestor_element(&doc, hit, "a").and_then(|a| doc.get_attribute(a, "href")),
+    };
+    let label = href
         .map(|href| {
             let base = doc.url.clone().unwrap_or_default();
             donnatella_net::Url::parse(&base)

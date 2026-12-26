@@ -790,3 +790,12 @@ while the adjacent text stayed pixel-identical.
   tracks size to 0 and text columns get narrow, so yahoo renders taller
   than a networked browser — fidelity gap, not a crash. Workspace tests:
   334 green.
+
+## Client-side image maps
+
+The browser resolves an HTML or XHTML image's fragment-only `usemap` against
+`map name` and navigates or previews the first matching `area` on click or
+hover. Rectangle, circle, polygon and default areas use intrinsic image
+coordinates scaled to the painted image. Areas without `href` block links.
+This covers pointer navigation; keyboard navigation of map areas and
+server-side `ismap` are not implemented.
