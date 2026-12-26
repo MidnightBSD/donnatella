@@ -78,9 +78,21 @@ impl Scene {
         children: &[FrameContent],
         metrics: &PangoMetrics,
     ) -> Result<(ImageSurface, Option<ImageSurface>), cairo::Error> {
+        self.render_with_child_image(children, metrics, None)
+    }
+
+    pub(crate) fn render_with_child_image(
+        &self,
+        children: &[FrameContent],
+        metrics: &PangoMetrics,
+        updated: Option<(NodeId, &Image)>,
+    ) -> Result<(ImageSurface, Option<ImageSurface>), cairo::Error> {
         if let Some(page) = &self.page {
             let mut images = page.images.clone();
             images.extend(children.iter().map(|child| (child.slot.node, child.image.clone())));
+            if let Some((node, image)) = updated {
+                images.insert(node, image.clone());
+            }
             let paint = |tree: &BoxTree, focus: &[Rect]| -> Result<_, cairo::Error> {
                 let resources = ImageResources {
                     elements: &images, markers: &page.markers, posters: &page.posters,
@@ -110,7 +122,9 @@ impl Scene {
         cr.paint()?;
         for child in children {
             let [x, y, width, height] = child.slot.bounds;
-            donnatella_render::paint_image(&cr, &child.image, x, y, width, height);
+            let image = updated.filter(|(node, _)| *node == child.slot.node)
+                .map_or(&child.image, |(_, image)| image);
+            donnatella_render::paint_image(&cr, image, x, y, width, height);
         }
         Ok((surface, None))
     }

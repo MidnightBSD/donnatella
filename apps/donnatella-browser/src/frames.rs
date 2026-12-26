@@ -6,6 +6,8 @@ use std::sync::Arc;
 use donnatella_dom::{Document, Namespace, NodeId};
 
 use crate::embedded::EmbeddedResponse;
+use crate::forms::{is_disabled, is_submit_button};
+use crate::form_state::{FormState, hit_control, input_type, text_like};
 use crate::form_state::{node_path, path_to_node, NodePath};
 
 fn frameset(doc: &Document) -> Option<NodeId> {
@@ -268,17 +270,45 @@ pub(crate) struct FrameContent {
     pub paint: crate::embedded::ChildPaint,
     pub offset: [f64; 2],
     pub scrolling: bool,
-    pub links: Vec<ChildLink>,
+    pub targets: Vec<ChildFocusTarget>,
+    pub forms: FormState,
+    pub source: Arc<str>,
 }
 
-/// Visible fragments of a sequentially focusable child hyperlink.
-pub(crate) struct ChildLink {
+/// Visible fragments of a sequentially focusable child element.
+pub(crate) struct ChildFocusTarget {
     node: NodeId,
     rects: Vec<crate::link_focus::Rect>,
 }
 
-pub(crate) fn child_links(doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<ChildLink> {
+pub(crate) fn form_control(doc: &Document, node: NodeId) -> bool {
+    let kind = input_type(doc, node);
+    ["input", "textarea", "button"].into_iter().any(|tag| doc.is_html_element(node, tag))
+        && !is_disabled(doc, node)
+        && (text_like(doc, node) || is_submit_button(doc, node)
+            || doc.is_html_element(node, "button")
+            || doc.is_html_element(node, "input") && matches!(kind.as_str(), "checkbox" | "radio" | "reset"))
+}
+
+fn control_boxes(doc: &Document, root: &donnatella_layout::BoxNode, bounds: &mut HashMap<NodeId, Vec<crate::link_focus::Rect>>) {
+    if root.table_cell_fully_collapsed {
+        return;
+    }
+    if root.kind == donnatella_layout::BoxKind::Replaced && root.width > 0.0 && root.height > 0.0
+        && root.props.visibility == donnatella_layout::Visibility::Visible
+    {
+        if let Some(node) = root.element.filter(|&node| form_control(doc, node)) {
+            bounds.insert(node, vec![(root.x, root.y, root.width, root.height)]);
+        }
+    }
+    for child in &root.children {
+        control_boxes(doc, child, bounds);
+    }
+}
+
+pub(crate) fn child_focus_targets(doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<ChildFocusTarget> {
     let mut bounds = crate::link_focus::fragments(doc, &tree.root);
+    control_boxes(doc, &tree.root, &mut bounds);
     let mut links: Vec<_> = doc.get_elements_by_tag_name("*").into_iter().filter_map(|node| {
         let rects = bounds.remove(&node)?;
         if !crate::form_state::disclosure_visible(doc, node) {
@@ -286,20 +316,21 @@ pub(crate) fn child_links(doc: &Document, tree: &donnatella_layout::BoxTree) -> 
         }
         let index = doc.get_attribute(node, "tabindex")
             .and_then(|value| value.trim().parse::<i32>().ok()).unwrap_or(0);
-        (index >= 0).then_some((index, ChildLink { node, rects }))
+        (index >= 0).then_some((index, ChildFocusTarget { node, rects }))
     }).collect();
     links.sort_by_key(|&(index, _)| (index == 0, index));
     links.into_iter().map(|(_, link)| link).collect()
 }
 
-/// The link selected in one child. Repaints may recreate the child DOM,
+/// The element selected in one child. Repaints may recreate the child DOM,
 /// so check the document, base and href again before reusing the selection.
-struct ChildLinkFocus {
+struct ChildElementFocus {
     frame: NodeId,
     node: NodeId,
     url: Option<String>,
     base_url: String,
-    href: String,
+    source: Arc<str>,
+    href: Option<String>,
 }
 
 /// Source attributes that identify a child across paints of its parent.
@@ -341,7 +372,7 @@ impl InlineSource {
     }
 }
 
-/// Identity of a rendered named document across reparses of its parent.
+/// Identity of a rendered child across reparses of its parent.
 /// Changes to the target's source, type or sandbox invalidate its responses.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct InlineTarget {
@@ -352,8 +383,7 @@ pub(crate) struct InlineTarget {
 
 impl InlineTarget {
     pub(crate) fn from_document(doc: &Document, node: NodeId) -> Option<Self> {
-        let kind = ["iframe", "object"].into_iter().find(|name| doc.is_html_element(node, name))?;
-        doc.get_attribute(node, "name").filter(|name| !name.is_empty())?;
+        let kind = ["frame", "iframe", "object"].into_iter().find(|name| doc.is_html_element(node, name))?;
         let attributes = ["name", "id", "src", "srcdoc", "data", "type", "sandbox"]
             .map(|attr| doc.get_attribute(node, attr).map(str::to_owned));
         Some(Self { path: node_path(doc, node), kind, attributes })
@@ -432,7 +462,7 @@ pub(crate) struct FrameState {
     pub scene: Option<crate::frame_scroll::Scene>,
     pub presented: u64,
     pub reset_on_render: HashSet<NodeId>,
-    focused_link: Option<ChildLinkFocus>,
+    focused_element: Option<ChildElementFocus>,
 }
 
 /// The child document receiving viewport keys in a tab.
@@ -472,70 +502,97 @@ impl FrameState {
             Some((slot.node, InlineSource::read(doc, slot.node)?))
         }).collect::<HashMap<_, _>>();
         self.urls.retain(|node, _| next.get(node).is_some_and(|source| self.inline_sources.get(node) == Some(source)));
-        if let Some(focus) = &self.focused_link {
+        if let Some(focus) = &self.focused_element {
             if self.inline_sources.get(&focus.frame) != next.get(&focus.frame) {
-                self.clear_link_focus();
+                self.clear_element_focus();
             }
         }
         self.inline_sources = next;
     }
 
-    pub(crate) fn navigate_inline_get(&mut self, node: NodeId, url: String) {
-        self.inline_posts.clear_frame(node);
-        self.navigate_get(node, url);
-    }
-
     pub(crate) fn navigate_get(&mut self, node: NodeId, url: String) {
+        self.inline_posts.clear_frame(node);
         self.reset_scroll(node);
         self.urls.insert(node, url);
     }
 
     pub(crate) fn reset_scroll(&mut self, node: NodeId) {
         self.reset_on_render.insert(node);
-        if self.focused_link.as_ref().is_some_and(|focus| focus.frame == node) {
-            self.clear_link_focus();
+        if self.focused_element.as_ref().is_some_and(|focus| focus.frame == node) {
+            self.clear_element_focus();
         }
     }
 
-    pub(crate) fn clear_link_focus(&mut self) {
-        self.focused_link = None;
+    pub(crate) fn clear_element_focus(&mut self) {
+        self.focused_element = None;
     }
 
-    fn child(&self, node: NodeId) -> Option<&FrameContent> {
+    pub(crate) fn child(&self, node: NodeId) -> Option<&FrameContent> {
         self.content.iter().find(|frame| frame.slot.node == node)
     }
 
-    fn focused_child_link<'a>(&self, frame: &'a FrameContent) -> Option<&'a ChildLink> {
-        let focus = self.focused_link.as_ref()?;
-        if focus.frame != frame.slot.node || focus.url != frame.document.url
-            || focus.base_url != frame.base_url
-            || frame.document.get_attribute(focus.node, "href") != Some(focus.href.as_str())
-        {
-            return None;
-        }
-        frame.links.iter().find(|link| link.node == focus.node)
+    fn selected_node(&self, frame: &FrameContent) -> Option<NodeId> {
+        let focus = self.focused_element.as_ref()?;
+        (focus.frame == frame.slot.node && focus.url == frame.document.url
+            && focus.base_url == frame.base_url && focus.source == frame.source
+            && frame.document.get_attribute(focus.node, "href") == focus.href.as_deref())
+            .then_some(focus.node)
     }
 
-    pub(crate) fn advance_link_focus(&mut self, node: NodeId, backward: bool) -> Option<crate::link_focus::Rect> {
+    fn focused_child_target<'a>(&self, frame: &'a FrameContent) -> Option<&'a ChildFocusTarget> {
+        let node = self.selected_node(frame)?;
+        frame.targets.iter().find(|target| target.node == node)
+    }
+
+    pub(crate) fn advance_element_focus(&mut self, node: NodeId, backward: bool) -> Option<crate::link_focus::Rect> {
         let frame = self.child(node)?;
-        let current = self.focused_child_link(frame)
-            .and_then(|focus| frame.links.iter().position(|link| link.node == focus.node));
+        let current = self.focused_child_target(frame)
+            .and_then(|focus| frame.targets.iter().position(|link| link.node == focus.node));
         let index = match (current, backward) {
             (Some(index), true) => index.checked_sub(1)?,
             (Some(index), false) => index + 1,
-            (None, true) => frame.links.len().checked_sub(1)?,
+            (None, true) => frame.targets.len().checked_sub(1)?,
             (None, false) => 0,
         };
-        let link = frame.links.get(index)?;
+        let link = frame.targets.get(index)?;
         let rect = *link.rects.first()?;
-        self.focused_link = Some(ChildLinkFocus {
-            frame: node,
-            node: link.node,
-            url: frame.document.url.clone(),
-            base_url: frame.base_url.clone(),
-            href: frame.document.get_attribute(link.node, "href")?.to_owned(),
-        });
+        self.select_element(node, link.node);
         Some(rect)
+    }
+
+    pub(crate) fn select_element(&mut self, frame: NodeId, node: NodeId) {
+        let Some(child) = self.child(frame) else { return };
+        self.focused_element = Some(ChildElementFocus {
+            frame,
+            node,
+            url: child.document.url.clone(),
+            base_url: child.base_url.clone(),
+            source: child.source.clone(),
+            href: child.document.get_attribute(node, "href").map(str::to_owned),
+        });
+    }
+
+    pub(crate) fn focused_control(&self, frame: NodeId) -> Option<NodeId> {
+        let child = self.child(frame)?;
+        let selected = self.selected_node(child)?;
+        form_control(&child.document, selected).then_some(selected)
+    }
+
+    pub(crate) fn child_mut(&mut self, node: NodeId) -> Option<&mut FrameContent> {
+        self.content.iter_mut().find(|frame| frame.slot.node == node)
+    }
+
+    pub(crate) fn form_states(&self) -> FormSnapshots {
+        self.content.iter().filter_map(|frame| {
+            if self.reset_on_render.contains(&frame.slot.node) || frame.forms.is_empty() {
+                return None;
+            }
+            Some((frame.slot.node, FormSnapshot {
+                url: frame.document.url.clone(),
+                source: frame.source.clone(),
+                forms: frame.forms.clone(),
+            }))
+        }).collect()
     }
 
     pub(crate) fn focused_link_action(&self, node: NodeId) -> Option<(Target, String)> {
@@ -543,13 +600,13 @@ impl FrameState {
             return None;
         }
         let frame = self.child(node)?;
-        frame.resolve_link(&self.slots, self.focused_child_link(frame)?.node)
+        frame.resolve_link(&self.slots, self.focused_child_target(frame)?.node)
     }
 
     pub(crate) fn focus_rects(&self, node: NodeId) -> Option<([f64; 4], Vec<[f64; 4]>)> {
         let frame = self.child(node)?;
         let bounds = frame.slot.bounds;
-        let rects = self.focused_child_link(frame).map_or_else(
+        let rects = self.focused_child_target(frame).map_or_else(
             || vec![bounds],
             |link| link.rects.iter().map(|&(x, y, width, height)| {
                 let [left, top, w, h] = bounds;
@@ -575,17 +632,81 @@ impl FrameState {
     }
 }
 
+pub(crate) type FormSnapshots = HashMap<NodeId, FormSnapshot>;
+
+pub(crate) struct FormSnapshot {
+    url: Option<String>,
+    source: Arc<str>,
+    forms: FormState,
+}
+
+pub(crate) struct FormPaint {
+    tree: donnatella_layout::BoxTree,
+    targets: Vec<ChildFocusTarget>,
+    pub image: donnatella_render::Image,
+    offset: [f64; 2],
+    extent: [f64; 2],
+}
+
 impl FrameContent {
     pub(crate) fn contains(&self, x: f64, y: f64) -> bool {
         let [left, top, width, height] = self.slot.bounds;
         x >= left && x < left + width && y >= top && y < top + height
     }
 
-    fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<(Target, String)> {
+    fn child_position(&self, x: f64, y: f64) -> Option<[f64; 2]> {
         if !self.contains(x, y) { return None; }
         let [left, top, width, height] = self.slot.bounds;
-        let child_x = (x - left) * f64::from(self.image.width) / width + self.offset[0];
-        let child_y = (y - top) * f64::from(self.image.height) / height + self.offset[1];
+        Some([
+            (x - left) * f64::from(self.image.width) / width + self.offset[0],
+            (y - top) * f64::from(self.image.height) / height + self.offset[1],
+        ])
+    }
+
+    pub(crate) fn control_at(&self, x: f64, y: f64) -> Option<(NodeId, (u32, u32))> {
+        let [cx, cy] = self.child_position(x, y)?;
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
+        let node = hit_control(&self.document, hit)?;
+        if !form_control(&self.document, node) {
+            return None;
+        }
+        let (left, top, _, _) = self.targets.iter().find(|target| target.node == node)
+            .and_then(|target| target.rects.first()).copied().unwrap_or((cx, cy, 0.0, 0.0));
+        Some((node, ((cx - left).max(0.0) as u32, (cy - top).max(0.0) as u32)))
+    }
+
+    pub(crate) fn paint_controls(&self, metrics: &donnatella_render::PangoMetrics) -> Option<FormPaint> {
+        let mut doc = self.document.clone();
+        self.forms.apply(&mut doc);
+        self.forms.apply_output_resets(&mut doc);
+        let tree = self.paint.layout(&doc, metrics);
+        let extent = crate::embedded::ChildPaint::extent(&tree);
+        let offset = self.paint.constrain_to(self.offset, extent);
+        let image = self.paint.render(&tree, offset, metrics)?;
+        let targets = child_focus_targets(&doc, &tree);
+        Some(FormPaint { tree, targets, image, offset, extent })
+    }
+
+    pub(crate) fn install_form_paint(&mut self, paint: FormPaint) {
+        self.tree = paint.tree;
+        self.targets = paint.targets;
+        self.image = paint.image;
+        self.offset = paint.offset;
+        self.paint.set_extent(paint.extent);
+    }
+
+    pub(crate) fn restore_forms(&mut self, snapshots: &FormSnapshots, metrics: &donnatella_render::PangoMetrics) {
+        let Some(snapshot) = snapshots.get(&self.slot.node) else { return };
+        if self.document.url == snapshot.url && self.source == snapshot.source {
+            self.forms = snapshot.forms.clone();
+            if let Some(paint) = self.paint_controls(metrics) {
+                self.install_form_paint(paint);
+            }
+        }
+    }
+
+    fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<(Target, String)> {
+        let [child_x, child_y] = self.child_position(x, y)?;
         let doc = &self.document;
         let mut node = donnatella_layout::hit_test_visible_overflow(&self.tree.root, child_x, child_y)?;
         while !crate::link_focus::is_link(doc, node) {
@@ -611,6 +732,39 @@ impl FrameContent {
 mod navigation_tests {
     use super::*;
     #[test]
+    fn child_control_values_survive_layout_for_the_same_response() {
+        let html = "<form action='/submit'><input name='query'><button>Go</button></form>";
+        let make_frame = |html: &str| {
+            let slot = FrameSlot { node: 1, name: None, src: None, bounds: [0.0, 0.0, 240.0, 100.0] };
+            crate::embedded::render_embedded_document(
+                html, "https://example.test/form", "text/html", 240, 100, &|_| None,
+            ).unwrap().into_frame(slot)
+        };
+        let mut frame = make_frame(html);
+        let field = frame.document.get_elements_by_tag_name("input")[0];
+        assert!(frame.forms.set_value(&frame.document, field, "a b".into()));
+        let mut state = FrameState { content: vec![frame], ..Default::default() };
+        assert!(state.advance_element_focus(1, false).is_some());
+        assert_eq!(state.focused_control(1), Some(field));
+        let snapshots = state.form_states();
+        let metrics = donnatella_render::PangoMetrics::new();
+        let mut same = make_frame(html);
+        same.restore_forms(&snapshots, &metrics);
+        let mut filled = same.document.clone();
+        same.forms.apply(&mut filled);
+        let form = filled.get_elements_by_tag_name("form")[0];
+        assert_eq!(
+            crate::forms::build_submission(&filled, form, None),
+            Some(crate::forms::Submission::Get { url: "https://example.test/submit?query=a+b".into() }),
+        );
+        let mut changed = make_frame("<form><input name='other'></form>");
+        changed.restore_forms(&snapshots, &metrics);
+        assert!(changed.forms.is_empty());
+        state.navigate_get(1, "https://example.test/form".into());
+        assert!(state.form_states().is_empty());
+    }
+
+    #[test]
     fn child_link_focus_uses_tabindex_and_clears_on_navigation() {
         let slot = FrameSlot { node: 1, name: None, src: None, bounds: [20.0, 30.0, 200.0, 100.0] };
         let child = crate::embedded::render_embedded_document(
@@ -621,18 +775,18 @@ mod navigation_tests {
             "https://example.test/source", "text/html", 100, 50, &|_| None,
         ).unwrap().into_frame(slot.clone());
         let mut state = FrameState { slots: vec![slot], content: vec![child], ..Default::default() };
-        state.advance_link_focus(1, false).unwrap();
+        state.advance_element_focus(1, false).unwrap();
         assert_eq!(state.focused_link_action(1), Some((Target::Frame(1), "https://example.test/base/first".into())));
         let (_, before) = state.focus_rects(1).unwrap();
         state.content[0].offset = [5.0, 10.0];
         let (_, after) = state.focus_rects(1).unwrap();
         assert_eq!(after[0][0], before[0][0] - 10.0);
         assert_eq!(after[0][1], before[0][1] - 20.0);
-        state.advance_link_focus(1, false).unwrap();
+        state.advance_element_focus(1, false).unwrap();
         assert_eq!(state.focused_link_action(1), Some((Target::Frame(1), "https://example.test/base/normal".into())));
-        assert!(state.advance_link_focus(1, false).is_none());
-        state.advance_link_focus(1, true).unwrap();
-        assert!(state.advance_link_focus(1, true).is_none());
+        assert!(state.advance_element_focus(1, false).is_none());
+        state.advance_element_focus(1, true).unwrap();
+        assert!(state.advance_element_focus(1, true).is_none());
         state.reset_scroll(1);
         assert!(state.focused_link_action(1).is_none());
     }
@@ -672,8 +826,8 @@ mod inline_post_tests {
         });
         let mut state = FrameState::default();
         state.update_inline_sources(&doc, &slots);
-        state.navigate_inline_get(iframe, "https://example.test/child-target".into());
-        state.navigate_inline_get(object, "https://example.test/object-target".into());
+        state.navigate_get(iframe, "https://example.test/child-target".into());
+        state.navigate_get(object, "https://example.test/object-target".into());
 
         doc.set_attribute(iframe, "src", "second");
         doc.set_attribute(iframe, "name", "renamed");
@@ -718,7 +872,7 @@ mod inline_post_tests {
         assert_eq!(stored.url, "https://example.test/thanks");
 
         let (cancelled, _) = state.inline_posts.start(node).unwrap();
-        state.navigate_inline_get(node, "https://example.test/elsewhere".into());
+        state.navigate_get(node, "https://example.test/elsewhere".into());
         assert!(state.inline_posts.snapshot().is_empty());
         assert!(!state.inline_posts.finish(node, cancelled, Some(response())));
         assert_eq!(state.urls[&node], "https://example.test/elsewhere");

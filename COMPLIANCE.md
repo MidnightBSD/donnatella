@@ -1313,8 +1313,21 @@ Tab and Shift-Tab traverse visible child hyperlinks in their own tabindex
 order, then continue through the parent page. A visible link selection is
 revealed within a scrollable child viewport. Enter shares pointer activation
 rules for URL resolution, named targets, local-file access, and sandboxed
-popups. Child form controls, scripts, scrollbars, draggable borders, and
-frame history remain open.
+popups. Child text inputs, textareas, checkboxes, radio buttons, and submit
+and reset controls share the parent browser's form state and serialization.
+Click and Tab focus child controls. Enter can submit a child text field.
+Edits survive relayout of the same response and are discarded on child
+navigation. Native GET and POST can target the child, a named sibling, or
+the enclosing page. POST receipts are cached as child responses. A sandboxed
+iframe needs `allow-forms` to submit, and its native form submissions are
+limited to its own browsing context. Child select and file popovers,
+datalist suggestions, scripts, scrollbars, draggable borders, and frame
+history remain open.
+
+An isolated GTK/Xvfb form fixture verified child editing and checkbox state
+through resize and GET submission, sandbox blocking and `allow-forms`, a
+named sibling POST, and exactly one POST for each unnamed iframe and HTML4
+frame receipt across resize.
 
 An isolated GTK/Xvfb fixture verified viewport clipping and links after
 scrolling in both iframe and frameset documents. It also verified wheel

@@ -453,7 +453,8 @@ impl MarkerImage {
         (image.width > 0 && image.height > 0).then_some(Self(MarkerSource::Bitmap(image)))
     }
 
-    pub(crate) fn intrinsic_size(&self) -> donnatella_layout::box_tree::MarkerImageSize {
+    /// Natural dimensions used when rebuilding layout from decoded resources.
+    pub fn intrinsic_size(&self) -> donnatella_layout::box_tree::MarkerImageSize {
         use donnatella_layout::box_tree::MarkerImageSize;
         match &self.0 {
             MarkerSource::Bitmap(image) => MarkerImageSize {

@@ -5,6 +5,7 @@
 //! the embedding document.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_layout::BoxTree;
@@ -19,14 +20,17 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) tree: BoxTree,
     pub(crate) image: Image,
     paint: ChildPaint,
+    source: Arc<str>,
 }
 
 impl EmbeddedDocument {
     pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
-        let links = crate::frames::child_links(&self.document, &self.tree);
+        let targets = crate::frames::child_focus_targets(&self.document, &self.tree);
         crate::frames::FrameContent {
             slot,
-            links,
+            targets,
+            source: self.source,
+            forms: Default::default(),
             base_url: self.base_url,
             document: self.document,
             tree: self.tree,
@@ -169,10 +173,12 @@ fn render_embedded_document_with_base(
     );
     let paint = ChildPaint {
         viewport: [width, height],
-        extent: [donnatella_render::content_width(&tree), donnatella_render::content_height(&tree)],
+        extent: ChildPaint::extent(&tree),
         images,
         markers,
         posters,
+        css,
+        natural,
     };
     let image = paint.render(&tree, [0.0; 2], &metrics)?;
     Some(EmbeddedDocument {
@@ -182,6 +188,7 @@ fn render_embedded_document_with_base(
         tree,
         image,
         paint,
+        source: Arc::from(source),
     })
 }
 
@@ -192,13 +199,40 @@ pub(crate) struct ChildPaint {
     images: HashMap<NodeId, Image>,
     markers: donnatella_render::MarkerImages,
     posters: HashMap<NodeId, Image>,
+    css: String,
+    natural: HashMap<NodeId, (u32, u32)>,
 }
 
 impl ChildPaint {
-    pub(crate) fn constrain(&self, offset: [f64; 2]) -> [f64; 2] {
+    pub(crate) fn layout(&self, doc: &Document, metrics: &PangoMetrics) -> BoxTree {
+        let [width, height] = self.viewport.map(f64::from);
+        let styles = donnatella_layout::style_page(doc, &self.css, Some(width), Some(height));
+        let markers = self.markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
+        let mut tree = styles.build_box_tree(doc, donnatella_layout::box_tree::ImageSizes {
+            replaced: &self.natural,
+            markers: &markers,
+            objects: &Default::default(),
+        });
+        donnatella_layout::Layout::new(metrics).run_with_viewport(&mut tree, width, Some(height));
+        tree
+    }
+
+    pub(crate) fn extent(tree: &BoxTree) -> [f64; 2] {
+        [donnatella_render::content_width(tree), donnatella_render::content_height(tree)]
+    }
+
+    pub(crate) fn set_extent(&mut self, extent: [f64; 2]) {
+        self.extent = extent;
+    }
+
+    pub(crate) fn constrain_to(&self, offset: [f64; 2], extent: [f64; 2]) -> [f64; 2] {
         std::array::from_fn(|axis| {
-            offset[axis].clamp(0.0, (self.extent[axis] - f64::from(self.viewport[axis])).max(0.0))
+            offset[axis].clamp(0.0, (extent[axis] - f64::from(self.viewport[axis])).max(0.0))
         })
+    }
+
+    pub(crate) fn constrain(&self, offset: [f64; 2]) -> [f64; 2] {
+        self.constrain_to(offset, self.extent)
     }
 
     pub(crate) fn render(&self, tree: &BoxTree, offset: [f64; 2], metrics: &PangoMetrics) -> Option<Image> {

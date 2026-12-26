@@ -146,6 +146,11 @@ pub(crate) struct FormState {
 }
 
 impl FormState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.checked.is_empty() && self.selections.is_empty()
+            && self.files.is_empty() && self.closed_dialogs.is_empty() && self.output_resets.is_empty()
+    }
+
     pub fn toggle_disclosure(&mut self, doc: &mut Document, control: NodeId, details: NodeId) {
         self.focus_control(doc, control);
         // A previous render may have reconstructed state; only this

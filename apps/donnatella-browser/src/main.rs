@@ -117,6 +117,7 @@ enum InboxMsg {
     Navigate { tab_id: usize, navigation: u64, url: String },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
     InlinePostLoaded {
+        scope: frames::Focus,
         tab_id: usize,
         navigation: u64,
         node: NodeId,
@@ -323,7 +324,7 @@ fn build_ui(app: &Application) {
                 close_datalist(&tab.page);
                 tab.page.borrow_mut().forms.focus = None;
                 let focus = tab.page.borrow_mut().frame_focus.take();
-                clear_frame_link_focus(&tab.page, focus);
+                clear_frame_element_focus(&tab.page, focus);
                 tab.webview.queue_draw();
             }
         });
@@ -385,6 +386,10 @@ fn build_ui(app: &Application) {
                 (path, doc.active_modal_dialog().is_some())
             }).unwrap_or_default();
             if let Some(focus) = focused_frame(&tab.page) {
+                if let Some(action) = child_control_key(&tab.page, focus, key) {
+                    perform_child_control_action(action, &tab.page, &tab.webview, focus, &url_entry, &status);
+                    return glib::Propagation::Stop;
+                }
                 if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter) {
                     let action = {
                         let page = tab.page.borrow();
@@ -755,7 +760,7 @@ fn build_ui(app: &Application) {
                         }
                         rerender_page(&tab.page);
                     }
-                    InboxMsg::InlinePostLoaded { tab_id, navigation, node, ticket, result } => {
+                    InboxMsg::InlinePostLoaded { scope, tab_id, navigation, node, ticket, result } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
@@ -765,9 +770,9 @@ fn build_ui(app: &Application) {
                             Err(error) => (None, error),
                         };
                         let repaint = response.is_some();
-                        let state = tab.page.borrow().iframe_frames.clone();
                         {
-                            let mut state = state.lock().unwrap();
+                            let page = tab.page.borrow();
+                            let mut state = page.child_frames(scope).lock().unwrap();
                             if !state.inline_posts.finish(node, ticket, response) { continue; }
                             if repaint { state.reset_scroll(node); }
                         }
@@ -1387,6 +1392,7 @@ struct RenderRequest {
     iframe_urls: HashMap<NodeId, String>,
     inline_sources: HashMap<NodeId, frames::InlineSource>,
     child_offsets: frame_scroll::Offsets,
+    child_forms: frames::FormSnapshots,
     inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
     forms: FormState,
 }
@@ -1409,10 +1415,10 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     let seq = p.render_seq.get() + 1;
     p.render_seq.set(seq);
     p.frames.lock().unwrap().generation = seq;
-    let (iframe_urls, inline_sources, inline_posts, child_offsets) = {
+    let (iframe_urls, inline_sources, inline_posts, child_offsets, child_forms) = {
         let mut state = p.iframe_frames.lock().unwrap();
         state.generation = seq;
-        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.scroll_offsets())
+        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.scroll_offsets(), state.form_states())
     };
     RenderRequest {
         seq,
@@ -1424,6 +1430,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         inline_sources,
         inline_posts,
         child_offsets,
+        child_forms,
         forms: p.forms.clone(),
     }
 }
@@ -1673,7 +1680,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let RenderRequest {
             seq, width, vh, dpr, icon_navigation, mut iframe_urls, inline_sources, inline_posts,
-            mut child_offsets, forms,
+            mut child_offsets, mut child_forms, forms,
         } = request;
         shown = seq;
         repaint = false;
@@ -1700,6 +1707,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let same_inline_source = |node| inline_sources.get(&node).is_some_and(|source| source.matches(&doc, node));
         iframe_urls.retain(|&node, _| same_inline_source(node));
         child_offsets.retain(|&node, _| same_inline_source(node));
+        child_forms.retain(|&node, _| same_inline_source(node));
         // Reapply live form state. Load listeners may have changed the image
         // markup, so use the final selection for layout and paint.
         if let Some(navigation) = icon_navigation {
@@ -1815,6 +1823,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 child_slots.push(slot.clone());
                 let mut frame = child.into_frame(slot);
                 frame.scrolling = scrolling_enabled(&doc, node);
+                frame.restore_forms(&child_forms, &metrics);
                 frame_scroll::restore(&mut frame, &child_offsets, &metrics);
                 child_content.push(frame);
             }
@@ -1925,10 +1934,13 @@ fn render_frameset(
     let w = (width.ceil() as i32).clamp(1, 4096);
     let h = (height.ceil() as i32).clamp(1, 4096);
     let Some(slots) = frames::frame_slots(&doc, f64::from(w), f64::from(h)) else { return };
-    let (urls, offsets) = {
+    let (urls, offsets, posts, forms) = {
         let state = state.lock().unwrap();
-        (state.urls.clone(), state.scroll_offsets())
+        (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.form_states())
     };
+    let responses: HashMap<_, _> = posts.iter()
+        .filter_map(|(target, response)| Some((target.resolve(&doc)?, response)))
+        .collect();
     let metrics = donnatella_render::PangoMetrics::new();
     let mut content = Vec::new();
     for slot in &slots {
@@ -1941,8 +1953,15 @@ fn render_frameset(
             matches!(u.scheme(), "http" | "https" | "data") ||
             u.scheme() == "file" && base.as_ref().is_some_and(|b| b.scheme() == "file")
         });
-        let response = if allowed { requested.as_ref().and_then(|u| fetch_url(&u.to_string()).filter(|r| r.final_url.scheme() != "file" || u.scheme() == "file")) } else { None };
-        let (child_url, ctype, source) = if let Some(response) = response {
+        let posted = responses.get(&slot.node);
+        let response = if posted.is_none() && allowed {
+            requested.as_ref().and_then(|u| fetch_url(&u.to_string()).filter(|r| r.final_url.scheme() != "file" || u.scheme() == "file"))
+        } else {
+            None
+        };
+        let (child_url, ctype, source) = if let Some(response) = posted {
+            (response.url.clone(), response.content_type.clone(), String::from_utf8_lossy(&response.body).into_owned())
+        } else if let Some(response) = response {
             let ctype = response.header("content-type").unwrap_or("text/html").to_owned();
             (response.final_url.to_string(), ctype, String::from_utf8_lossy(&response.body).into_owned())
         } else {
@@ -1957,6 +1976,7 @@ fn render_frameset(
         if let Some(child) = embedded::render_embedded_document(&source, &child_url, &ctype, sw.ceil() as u32, sh.ceil() as u32, &load) {
             let mut frame = child.into_frame(slot.clone());
             frame.scrolling = scrolling_enabled(&doc, slot.node);
+            frame.restore_forms(&forms, &metrics);
             frame_scroll::restore(&mut frame, &offsets, &metrics);
             content.push(frame);
         }
@@ -1967,6 +1987,7 @@ fn render_frameset(
     {
         let mut state = state.lock().unwrap();
         if state.generation != seq { return; }
+        state.inline_posts.update_targets(&doc, &slots);
         state.slots = slots;
         state.reset_on_render.clear();
         state.scene = Some(scene);
@@ -2094,26 +2115,7 @@ fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entr
 fn submit_implicitly_default(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
     let action = with_document(page, |doc| {
         let control = path_to_node(doc, path)?;
-        if is_disabled(doc, control) {
-            return None;
-        }
-        let form = form_owner(doc, control)?;
-        let default = default_submitter(doc, form);
-        let submitter = if let Some(node) = default {
-            if is_disabled(doc, node) {
-                return None;
-            }
-            Some(Submitter { node, image_coordinates: (0, 0) })
-        } else {
-            let text_controls = doc.get_elements_by_tag_name("input").into_iter().filter(|&node| {
-                text_like(doc, node) && form_owner(doc, node) == Some(form)
-            }).take(2).count();
-            if text_controls > 1 {
-                return None;
-            }
-            None
-        };
-        Some(submit_form(doc, &mut page.borrow_mut().forms, form, submitter))
+        Some(implicit_form_action(doc, &mut page.borrow_mut().forms, control))
     }).flatten();
     match action {
         Some(ControlAction::Navigate { request, target }) => follow_target(page, request, target, entry, status),
@@ -2121,6 +2123,28 @@ fn submit_implicitly_default(page: &Rc<RefCell<PageState>>, path: &[usize], entr
         Some(ControlAction::Blocked(reason)) => status.set_label(reason),
         _ => {}
     }
+}
+
+fn implicit_form_action(doc: &mut Document, forms: &mut FormState, control: NodeId) -> ControlAction {
+    if is_disabled(doc, control) {
+        return ControlAction::None;
+    }
+    let Some(form) = form_owner(doc, control) else { return ControlAction::None };
+    let submitter = if let Some(node) = default_submitter(doc, form) {
+        if is_disabled(doc, node) {
+            return ControlAction::None;
+        }
+        Some(Submitter { node, image_coordinates: (0, 0) })
+    } else {
+        let text_controls = doc.get_elements_by_tag_name("input").into_iter().filter(|&node| {
+            text_like(doc, node) && form_owner(doc, node) == Some(form)
+        }).take(2).count();
+        if text_controls > 1 {
+            return ControlAction::None;
+        }
+        None
+    };
+    submit_form(doc, forms, form, submitter)
 }
 
 fn edit_focused_value(page: &Rc<RefCell<PageState>>, path: &[usize], edit: impl FnOnce(&mut String)) {
@@ -2210,7 +2234,7 @@ fn show_datalist_popup(page: &Rc<RefCell<PageState>>, view: &WebView, path: &[us
 fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     let page = &tab.page;
     if let Some(focus) = focused_frame(page) {
-        if advance_frame_link_focus(tab, focus, backward) {
+        if advance_frame_element_focus(tab, focus, backward) {
             return true;
         }
     }
@@ -2294,9 +2318,9 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
         (target, frame, modal, rect, repaint)
     }).unwrap_or_default();
 
-    clear_frame_link_focus(page, previous_frame);
+    clear_frame_element_focus(page, previous_frame);
     if let Some(focus) = frame {
-        advance_frame_link_focus(tab, focus, backward);
+        advance_frame_element_focus(tab, focus, backward);
     }
     if repaint {
         rerender_page(page);
@@ -2559,44 +2583,52 @@ fn follow_target(
             let id = page.borrow().tab_id;
             load_request(id, page, request, entry, status);
         }
-        frames::Target::Frame(node) => match request {
-            Submission::Get { url } => {
-                state.lock().unwrap().navigate_inline_get(node, url);
-                rerender_page(page);
-            }
-            Submission::Post { url, content_type, body } => {
-                let Some((ticket, is_object)) = state.lock().unwrap().inline_posts.start(node) else {
+        frames::Target::Frame(node) => {
+            navigate_child_request(page, frames::Focus::Inline(node), request, status);
+        }
+        frames::Target::New(name) => open_target(page, request, name),
+    }
+}
+
+fn navigate_child_request(page: &Rc<RefCell<PageState>>, target: frames::Focus, request: Submission, status: &Label) {
+    let node = target.node();
+    match request {
+        Submission::Get { url } => {
+            page.borrow().child_frames(target).lock().unwrap().navigate_get(node, url);
+            rerender_page(page);
+        }
+        Submission::Post { url, content_type, body } => {
+            let (tab_id, navigation, ticket, is_object) = {
+                let page = page.borrow();
+                let mut state = page.child_frames(target).lock().unwrap();
+                let Some((ticket, is_object)) = state.inline_posts.start(node) else {
                     status.set_label("Embedded form target is no longer available");
                     return;
                 };
-                let (tab_id, navigation) = {
-                    let page = page.borrow();
-                    (page.tab_id, page.navigation_seq)
-                };
-                status.set_label("Submitting form to embedded frame…");
-                spawn_worker(move || {
-                    let result = post_navigation(&url, &content_type, &body)
-                        .map_err(|_| "Error submitting form to embedded frame")
-                        .and_then(|response| {
-                            if matches!(response.status, 204 | 205) {
-                                return Ok(None);
-                            }
-                            if is_object && !(200..300).contains(&response.status) {
-                                return Err("Embedded form target rejected the response");
-                            }
-                            Ok(Some(embedded::EmbeddedResponse {
-                                url: response.final_url.to_string(),
-                                content_type: response.header("content-type").unwrap_or("text/html").to_owned(),
-                                body: response.body,
-                            }))
-                        });
-                    inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
-                        tab_id, navigation, node, ticket, result,
+                (page.tab_id, page.navigation_seq, ticket, is_object)
+            };
+            status.set_label("Submitting form to embedded frame…");
+            spawn_worker(move || {
+                let result = post_navigation(&url, &content_type, &body)
+                    .map_err(|_| "Error submitting form to embedded frame")
+                    .and_then(|response| {
+                        if matches!(response.status, 204 | 205) {
+                            return Ok(None);
+                        }
+                        if is_object && !(200..300).contains(&response.status) {
+                            return Err("Embedded form target rejected the response");
+                        }
+                        Ok(Some(embedded::EmbeddedResponse {
+                            url: response.final_url.to_string(),
+                            content_type: response.header("content-type").unwrap_or("text/html").to_owned(),
+                            body: response.body,
+                        }))
                     });
+                inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
+                    scope: target, tab_id, navigation, node, ticket, result,
                 });
-            }
-        },
-        frames::Target::New(name) => open_target(page, request, name),
+            });
+        }
     }
 }
 
@@ -2681,14 +2713,14 @@ fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[
     state.focus_rects(focus.node())
 }
 
-fn advance_frame_link_focus(tab: &Tab, focus: frames::Focus, backward: bool) -> bool {
+fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) -> bool {
     let surfaces = {
         let page = tab.page.borrow();
         let mut state = page.child_frames(focus).lock().unwrap();
         if state.presented != state.generation {
             return true;
         }
-        let Some(rect) = state.advance_link_focus(focus.node(), backward) else { return false };
+        let Some(rect) = state.advance_element_focus(focus.node(), backward) else { return false };
         frame_scroll::repaint(&mut state, focus.node(), frame_scroll::Motion::Reveal(rect))
     };
     if !show_frame_repaint(&tab.webview, surfaces) {
@@ -2697,9 +2729,9 @@ fn advance_frame_link_focus(tab: &Tab, focus: frames::Focus, backward: bool) -> 
     true
 }
 
-fn clear_frame_link_focus(page: &Rc<RefCell<PageState>>, focus: Option<frames::Focus>) {
+fn clear_frame_element_focus(page: &Rc<RefCell<PageState>>, focus: Option<frames::Focus>) {
     if let Some(focus) = focus {
-        page.borrow().child_frames(focus).lock().unwrap().clear_link_focus();
+        page.borrow().child_frames(focus).lock().unwrap().clear_element_focus();
     }
 }
 
@@ -2749,7 +2781,7 @@ fn set_frame_focus(page: &Rc<RefCell<PageState>>, widget: &WebView, focus: Optio
         let previous = std::mem::replace(&mut state.frame_focus, focus);
         (previous, focus.is_some() && state.forms.focus.take().is_some())
     };
-    clear_frame_link_focus(page, previous);
+    clear_frame_element_focus(page, previous);
     if previous.is_some() || focus.is_some() {
         widget.queue_draw();
     }
@@ -2767,15 +2799,11 @@ fn follow_child_link(
 ) -> bool {
     match target {
         frames::Target::Frame(node) => {
-            {
-                let page = page.borrow();
-                let mut state = page.child_frames(source).lock().unwrap();
-                match source {
-                    frames::Focus::Frameset(_) => state.navigate_get(node, url),
-                    frames::Focus::Inline(_) => state.navigate_inline_get(node, url),
-                }
-            }
-            rerender_page(page);
+            let target = match source {
+                frames::Focus::Frameset(_) => frames::Focus::Frameset(node),
+                frames::Focus::Inline(_) => frames::Focus::Inline(node),
+            };
+            navigate_child_request(page, target, Submission::Get { url }, status);
             true
         }
         frames::Target::Top => {
@@ -2796,6 +2824,134 @@ fn follow_child_link(
             false
         }
     }
+}
+
+fn child_control_key(page: &Rc<RefCell<PageState>>, focus: frames::Focus, key: gtk4::gdk::Key) -> Option<ControlAction> {
+    use gtk4::gdk::Key;
+    let page = page.borrow();
+    let mut state = page.child_frames(focus).lock().unwrap();
+    if state.presented != state.generation {
+        return None;
+    }
+    let node = state.focused_control(focus.node())?;
+    let frame = state.child_mut(focus.node())?;
+    let doc = &frame.document;
+    let text = text_like(doc, node);
+    let path = node_path(doc, node);
+    let action = match key {
+        Key::Return | Key::KP_Enter if doc.is_html_element(node, "textarea") => {
+            frame.forms.edit(doc, &path, |value| value.push('\n'));
+            ControlAction::Refresh
+        }
+        Key::Return | Key::KP_Enter if text => implicit_form_action(&mut doc.clone(), &mut frame.forms, node),
+        Key::Return | Key::KP_Enter => activate_control(&mut doc.clone(), &mut frame.forms, node, (0, 0)),
+        Key::space if !text => activate_control(&mut doc.clone(), &mut frame.forms, node, (0, 0)),
+        Key::BackSpace if text => {
+            frame.forms.edit(doc, &path, |value| { value.pop(); });
+            ControlAction::Refresh
+        }
+        _ => {
+            let ch = key.to_unicode().filter(|ch| text && !ch.is_control())?;
+            frame.forms.edit(doc, &path, |value| value.push(ch));
+            ControlAction::Refresh
+        }
+    };
+    frame.forms.focus = None;
+    Some(action)
+}
+
+fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64, y: f64) -> Option<ControlAction> {
+    let page = page.borrow();
+    let mut state = page.child_frames(focus).lock().unwrap();
+    if state.presented != state.generation {
+        return None;
+    }
+    let (node, coordinates) = state.child(focus.node())?.control_at(x, y)?;
+    state.select_element(focus.node(), node);
+    let frame = state.child_mut(focus.node())?;
+    let action = activate_control(&mut frame.document.clone(), &mut frame.forms, node, coordinates);
+    frame.forms.focus = None;
+    Some(action)
+}
+
+fn repaint_child_controls(page: &Rc<RefCell<PageState>>, widget: &WebView, focus: frames::Focus) {
+    let surfaces = {
+        let page = page.borrow();
+        let mut state = page.child_frames(focus).lock().unwrap();
+        let metrics = donnatella_render::PangoMetrics::new();
+        let node = focus.node();
+        let Some(paint) = state.child(node).and_then(|frame| frame.paint_controls(&metrics)) else { return };
+        let Some(scene) = &state.scene else { return };
+        let surfaces = match scene.render_with_child_image(&state.content, &metrics, Some((node, &paint.image))) {
+            Ok(surfaces) => surfaces,
+            Err(error) => {
+                eprintln!("[donnatella] child controls paint error: {error}");
+                return;
+            }
+        };
+        state.child_mut(node).expect("painted child remains available").install_form_paint(paint);
+        Some(surfaces)
+    };
+    if !show_frame_repaint(widget, surfaces) {
+        widget.queue_draw();
+    }
+}
+
+/// Returns whether this action already requested an enclosing render or navigation.
+fn perform_child_control_action(
+    action: ControlAction,
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    source: frames::Focus,
+    entry: &Entry,
+    status: &Label,
+) -> bool {
+    match action {
+        ControlAction::Blocked(reason) => status.set_label(reason),
+        ControlAction::Refresh => repaint_child_controls(page, widget, source),
+        ControlAction::Navigate { request, target } => {
+            let sandbox = match source {
+                frames::Focus::Frameset(_) => None,
+                frames::Focus::Inline(node) => {
+                    let Some(sandbox) = with_document(page, |doc| {
+                        doc.get_attribute(node, "sandbox").map(str::to_owned)
+                    }) else { return false };
+                    sandbox
+                }
+            };
+            let destination = {
+                let page = page.borrow();
+                let state = page.child_frames(source).lock().unwrap();
+                frames::target(&state.slots, source.node(), target.as_deref())
+            };
+            if let Some(sandbox) = sandbox {
+                let allows_forms = sandbox.split_ascii_whitespace().any(|value| value.eq_ignore_ascii_case("allow-forms"));
+                if !allows_forms || destination != frames::Target::Frame(source.node()) {
+                    status.set_label("Sandboxed frame blocked the form submission");
+                    return false;
+                }
+            }
+            match destination {
+                frames::Target::Frame(node) => {
+                    let target = match source {
+                        frames::Focus::Frameset(_) => frames::Focus::Frameset(node),
+                        frames::Focus::Inline(_) => frames::Focus::Inline(node),
+                    };
+                    let renders = matches!(request, Submission::Get { .. });
+                    navigate_child_request(page, target, request, status);
+                    return renders;
+                }
+                frames::Target::Top => {
+                    let id = page.borrow().tab_id;
+                    load_request(id, page, request, entry, status);
+                    return true;
+                }
+                frames::Target::New(name) => open_target(page, request, name),
+            }
+        }
+        _ => {}
+    }
+    false
 }
 
 fn handle_click(
@@ -2820,8 +2976,12 @@ fn handle_click(
     };
     if let Some((focus, action)) = frame_action {
         set_frame_focus(page, widget, focus);
-        if let (Some(source), Some(action)) = (focus, action) {
-            follow_child_link(page, source, action, url_entry, status);
+        if let Some(source) = focus {
+            if let Some(control) = child_control_at(page, source, x, y) {
+                perform_child_control_action(control, page, widget, source, url_entry, status);
+            } else if let Some(action) = action {
+                follow_child_link(page, source, action, url_entry, status);
+            }
         }
         return;
     }
@@ -2839,9 +2999,13 @@ fn handle_click(
             doc.is_html_element(hit, "iframe").then_some(frames::Focus::Inline(hit))
         }).flatten();
         let blurred_form = set_frame_focus(page, widget, focus);
-        let navigating = action.is_some_and(|action| {
-            follow_child_link(page, frames::Focus::Inline(hit), action, url_entry, status)
-        });
+        let navigating = if let Some((source, control)) = focus.and_then(|source| {
+            Some((source, child_control_at(page, source, x, y)?))
+        }) {
+            perform_child_control_action(control, page, widget, source, url_entry, status)
+        } else {
+            action.is_some_and(|action| follow_child_link(page, frames::Focus::Inline(hit), action, url_entry, status))
+        };
         if blurred_form && !navigating {
             rerender_page(page);
         }
