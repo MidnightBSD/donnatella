@@ -13,6 +13,7 @@
 //! drains it and updates widgets.
 
 mod blink;
+mod bookmarks;
 mod devtools;
 mod form_state;
 #[cfg(feature = "media")]
@@ -207,6 +208,34 @@ fn build_ui(app: &Application) {
     let tabs: Rc<RefCell<Vec<Tab>>> = Rc::new(RefCell::new(Vec::new()));
     let private_mode = Rc::new(Cell::new(false));
     let next_id = Rc::new(Cell::new(0usize));
+    header.pack_end(&bookmarks::menu(
+        {
+            let tabs = tabs.clone();
+            let notebook = notebook.clone();
+            move || {
+                let tab = current_tab(&tabs, &notebook)?;
+                let page = tab.page.borrow();
+                Some((page.url.clone(), page.title.clone()))
+            }
+        },
+        {
+            let tabs = tabs.clone();
+            let notebook = notebook.clone();
+            let url_entry = url_entry.clone();
+            let status = status.clone();
+            move |url| {
+                if let Some(tab) = current_tab(&tabs, &notebook) {
+                    load_request(
+                        tab.id,
+                        &tab.page,
+                        Submission::Get { url: url.to_owned() },
+                        &url_entry,
+                        &status,
+                    );
+                }
+            }
+        },
+    ));
 
     // focusing the URL bar blurs any focused page control
     {
@@ -588,6 +617,7 @@ fn build_ui(app: &Application) {
                                     continue;
                                 }
                                 p.url = url.clone();
+                                p.title.clear();
                                 p.html = html;
                                 p.content_type = content_type;
                                 let pos = p.history_pos;

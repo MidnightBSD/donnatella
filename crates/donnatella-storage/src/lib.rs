@@ -7,6 +7,7 @@
 //!   Expires/Max-Age, Secure, HttpOnly, SameSite), domain/path/secure
 //!   matching, expiry, `Cookie:` request headers, and `document.cookie`.
 //! - **localStorage** — per-origin key/value, persisted in sqlite.
+//! - **bookmarks** — saved pages in the same browser profile.
 //! - **sessionStorage** — per-origin key/value, in-memory only (per spec it
 //!   dies with the browsing session; here: with the process).
 //!
@@ -261,8 +262,33 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 // ---------------------------------------------------------------- store
 
-/// One sqlite database holding cookies + localStorage; sessionStorage is
-/// kept in memory. All methods take `&self` (interior mutability).
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS cookies (
+      name TEXT NOT NULL, value TEXT NOT NULL,
+      domain TEXT NOT NULL, path TEXT NOT NULL,
+      expires INTEGER, host_only INTEGER NOT NULL,
+      secure INTEGER NOT NULL, http_only INTEGER NOT NULL,
+      created INTEGER NOT NULL,
+      PRIMARY KEY (name, domain, path)
+    );
+    CREATE TABLE IF NOT EXISTS local_storage (
+      origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+      PRIMARY KEY (origin, key)
+    );
+    CREATE TABLE IF NOT EXISTS bookmarks (
+      url TEXT PRIMARY KEY NOT NULL,
+      title TEXT NOT NULL
+    );";
+
+/// A saved page in the browser profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    pub url: String,
+    pub title: String,
+}
+
+/// One SQLite database holding cookies, localStorage, and bookmarks.
+/// SessionStorage stays in memory.
 #[derive(Debug)]
 pub struct Store {
     conn: Mutex<Connection>,
@@ -276,45 +302,18 @@ impl Store {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS cookies (
-               name TEXT NOT NULL, value TEXT NOT NULL,
-               domain TEXT NOT NULL, path TEXT NOT NULL,
-               expires INTEGER, host_only INTEGER NOT NULL,
-               secure INTEGER NOT NULL, http_only INTEGER NOT NULL,
-               created INTEGER NOT NULL,
-               PRIMARY KEY (name, domain, path)
-             );
-             CREATE TABLE IF NOT EXISTS local_storage (
-               origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-               PRIMARY KEY (origin, key)
-             );",
-        )?;
-        Ok(Store {
-            conn: Mutex::new(conn),
-            session: Mutex::new(HashMap::new()),
-        })
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        Self::initialize(conn)
     }
 
     /// In-memory database (tests).
     pub fn in_memory() -> rusqlite::Result<Store> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS cookies (
-               name TEXT NOT NULL, value TEXT NOT NULL,
-               domain TEXT NOT NULL, path TEXT NOT NULL,
-               expires INTEGER, host_only INTEGER NOT NULL,
-               secure INTEGER NOT NULL, http_only INTEGER NOT NULL,
-               created INTEGER NOT NULL,
-               PRIMARY KEY (name, domain, path)
-             );
-             CREATE TABLE IF NOT EXISTS local_storage (
-               origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-               PRIMARY KEY (origin, key)
-             );",
-        )?;
-        Ok(Store {
+        Self::initialize(Connection::open_in_memory()?)
+    }
+
+    fn initialize(conn: Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
             conn: Mutex::new(conn),
             session: Mutex::new(HashMap::new()),
         })
@@ -328,6 +327,41 @@ impl Store {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         base.join("donnatella").join("donnatella.sqlite")
+    }
+
+    /// Save a URL or refresh the title of an existing bookmark.
+    pub fn add_bookmark(&self, url: &str, title: &str) -> rusqlite::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO bookmarks (url, title) VALUES (?1, ?2)
+             ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+            rusqlite::params![url, title],
+        )?;
+        Ok(())
+    }
+
+    /// List saved pages alphabetically by display title.
+    pub fn bookmarks(&self) -> rusqlite::Result<Vec<Bookmark>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT url, title FROM bookmarks
+             ORDER BY COALESCE(NULLIF(title, ''), url) COLLATE NOCASE, url",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(Bookmark {
+                url: row.get(0)?,
+                title: row.get(1)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Remove an exact URL, returning whether it was present.
+    pub fn remove_bookmark(&self, url: &str) -> rusqlite::Result<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "DELETE FROM bookmarks WHERE url = ?1",
+            [url],
+        )?;
+        Ok(changed != 0)
     }
 
     // ---- cookies ---------------------------------------------------------
@@ -763,6 +797,42 @@ mod tests {
             assert_eq!(s.local_get("https://example.com", "theme"), None);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmarks_migrate_and_persist_without_duplicate_urls() {
+        let path = std::env::temp_dir().join(format!(
+            "donnatella-bookmarks-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        {
+            let previous = Connection::open(&path).unwrap();
+            previous.execute_batch(
+                "CREATE TABLE local_storage (
+                   origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                   PRIMARY KEY (origin, key)
+                 );
+                 INSERT INTO local_storage VALUES ('https://example.test', 'theme', 'dark');"
+            ).unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            store.add_bookmark("https://example.test/a", "Old title").unwrap();
+            store.add_bookmark("https://example.test/b", "Second").unwrap();
+            store.add_bookmark("https://example.test/a", "First").unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.local_get("https://example.test", "theme").as_deref(), Some("dark"));
+            let saved = store.bookmarks().unwrap();
+            assert_eq!(saved.len(), 2);
+            assert_eq!((saved[0].url.as_str(), saved[0].title.as_str()), ("https://example.test/a", "First"));
+            assert!(store.remove_bookmark("https://example.test/a").unwrap());
+            assert!(!store.remove_bookmark("https://example.test/a").unwrap());
+        }
+        assert_eq!(Store::open(&path).unwrap().bookmarks().unwrap()[0].url, "https://example.test/b");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

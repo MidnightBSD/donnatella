@@ -629,6 +629,14 @@ the page still need coverage.
 [HTML accessibility mappings](https://www.w3.org/TR/html-aam-1.0/) ·
 [GTK accessibility relations](https://docs.gtk.org/gtk4/enum.AccessibleRelation.html).
 
+## Browser bookmarks
+
+The GTK Bookmarks menu saves the current page, opens saved pages in the
+active tab, and removes entries. Bookmarks use the existing SQLite profile
+and persist across restarts. Saving the same URL refreshes its title.
+Storage tests cover existing-profile migration, duplicate URLs, and reopening
+the database after a removal.
+
 ## Basic HTML text elements
 
 Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically
