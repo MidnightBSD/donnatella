@@ -213,6 +213,72 @@ impl CollapsedGrid {
         }
     }
 
+    pub(crate) fn paint_compacted_segments(
+        &self,
+        columns: (&[f64], &[bool]),
+        rows: (&[f64], &[bool]),
+        origin: [f64; 2],
+        border: [f64; 4],
+    ) -> Vec<CollapsedBorderSegment> {
+        let (widths, removed_columns) = columns;
+        let (heights, removed_rows) = rows;
+        let [x, y] = origin;
+        if !removed_columns.iter().chain(removed_rows).any(|removed| *removed) {
+            return self.paint_segments(widths, heights, x, y, border);
+        }
+
+        // Multiple grid lines can meet at the same edge after collapse.
+        // Resolve conflicts at that edge once, skipping segments in removed tracks.
+        fn lines(source: &[Line], across: &[bool], along: &[bool], horizontal: bool) -> Vec<Line> {
+            let mut next = 0;
+            let mut tracks = Vec::with_capacity(along.len());
+            for &removed in along {
+                let index = (!removed).then_some(next);
+                next += usize::from(!removed);
+                tracks.push(index);
+            }
+            let mut out = vec![Line::new()];
+            let all_removed = across.iter().all(|removed| *removed);
+            for (index, line) in source.iter().enumerate() {
+                let merged = out.last_mut().unwrap();
+                for (&segment, &candidate) in line {
+                    let Some(segment) = tracks[segment] else { continue };
+                    merged.entry(segment).and_modify(|winner| {
+                        if candidate.compare(winner, horizontal).is_gt() {
+                            *winner = candidate;
+                        }
+                    }).or_insert(candidate);
+                }
+                // Keep distinct outer edges even when the entire grid
+                // between them is removed.
+                if across.get(index) == Some(&false) || (all_removed && index == 0) {
+                    out.push(Line::new());
+                }
+            }
+            out
+        }
+
+        let visible_sizes = |sizes: &[f64], removed: &[bool]| {
+            sizes.iter().copied().zip(removed)
+                .filter_map(|(size, &removed)| (!removed).then_some(size))
+                .collect::<Vec<_>>()
+        };
+        let mut widths = visible_sizes(widths, removed_columns);
+        let mut heights = visible_sizes(heights, removed_rows);
+        if widths.is_empty() {
+            widths.push(0.0);
+        }
+        if heights.is_empty() {
+            heights.push(0.0);
+        }
+        let compacted = Self {
+            horizontal: lines(&self.horizontal, removed_rows, removed_columns, true),
+            vertical: lines(&self.vertical, removed_columns, removed_rows, false),
+            rtl: self.rtl,
+        };
+        compacted.paint_segments(&widths, &heights, x, y, border)
+    }
+
     pub(crate) fn paint_segments(
         &self,
         cols: &[f64],

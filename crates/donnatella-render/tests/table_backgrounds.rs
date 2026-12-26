@@ -273,3 +273,34 @@ fn table_gradients_repeat_from_the_track_origin_and_clip_to_cells() {
     assert_eq!(pixel(&mut surface, second.x - 1.0, y), yellow);
     assert_eq!(pixel(&mut surface, second.x + 2.0, first.y + 12.0), yellow);
 }
+
+#[test]
+fn collapsed_table_tracks_clip_spanning_content_and_exclude_removed_cells() {
+    let doc = donnatella_html::parse(
+        "<table><tr><td id=span rowspan=2><div id=overflow></div></td><td></td></tr>
+         <tr class=closed><td id=gone><div></div></td></tr>
+         <tr><td id=below colspan=2></td></tr></table>",
+    );
+    let css = "
+        body { margin: 0 }
+        table { background: yellow; width: 100px; table-layout: fixed; border-spacing: 0 }
+        td { height: 20px; padding: 0; vertical-align: top }
+        .closed { visibility: collapse }
+        #gone div { visibility: visible; width: 500px; height: 60px; background: red }
+        #overflow { width: 45px; height: 60px; background: blue }
+        #below { background: lime }
+    ";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 280.0, &MockMetrics);
+    let span = cell(&doc, &tree, "span");
+    let below = cell(&doc, &tree, "below");
+    let mut surface = image(&tree);
+    assert!(span.table_cell_clip);
+    assert_eq!(span.height, 20.0);
+    assert_eq!(below.y, 20.0);
+    assert_eq!(pixel(&mut surface, 5.0, 10.0), [0, 0, 255]);
+    assert_eq!(pixel(&mut surface, 5.0, 25.0), [0, 255, 0]);
+    assert_eq!(pixel(&mut surface, 60.0, 10.0), [255, 255, 0]);
+    assert_eq!(donnatella_render::content_height(&tree), 40.0);
+    assert_eq!(donnatella_render::content_width(&tree), 280.0);
+    assert_eq!(donnatella_layout::hit_test(&tree.root, 5.0, 25.0), below.element);
+}

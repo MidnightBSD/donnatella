@@ -220,3 +220,37 @@ fn definite_spanning_cell_width_includes_internal_gutters() {
     assert_eq!(geometry(html, css, "cell"), (100.0, 100.0));
     assert_eq!(geometry(html, css, "child"), (100.0, 100.0));
 }
+
+#[test]
+fn collapsed_row_group_keeps_intrinsic_width_and_removes_its_row_gutters() {
+    let html = "<table id=table><tbody class=closed><tr id=removed><td class=wide></td></tr></tbody>
+                <tbody><tr id=kept><td></td></tr></tbody></table>";
+    let css = "table { border-spacing: 10px 5px } td { height: 20px; padding: 0 }
+               .wide { width: 80px } .closed { visibility: COLLAPSE; visibility: bogus }
+               tr { visibility: visible }";
+    assert_eq!(geometry(html, css, "table"), (100.0, 30.0));
+    assert_eq!(geometry(html, css, "removed").1, 0.0);
+    assert_eq!(geometry(html, css, "kept").1, 20.0);
+}
+
+#[test]
+fn collapsed_column_group_removes_width_and_gutter_without_resizing_other_tracks() {
+    let html = "<table id=table><colgroup class=closed><col></colgroup><colgroup><col></colgroup>
+                <tr><td id=gone></td><td id=kept></td></tr>
+                <tr><td id=span colspan=2></td></tr></table>";
+    let css = "table { border-spacing: 5px 0; direction: rtl }
+               .closed { visibility: collapse } .closed col { visibility: visible }
+               td { width: 35px; height: 20px; padding: 0 } #span { width: auto }";
+    assert_eq!(geometry(html, css, "table"), (45.0, 40.0));
+    assert_eq!(geometry(html, css, "gone").0, 0.0);
+    assert_eq!(geometry(html, css, "kept").0, 35.0);
+    assert_eq!(geometry(html, css, "span").0, 35.0);
+}
+
+#[test]
+fn collapsed_cell_and_non_table_box_retain_their_geometry() {
+    let html = "<table><tr><td id=cell></td></tr></table><div id=block></div>";
+    let css = "#cell, #block { visibility: collapse; width: 40px; height: 20px; padding: 0 }";
+    assert_eq!(geometry(html, css, "cell"), (40.0, 20.0));
+    assert_eq!(geometry(html, css, "block"), (40.0, 20.0));
+}

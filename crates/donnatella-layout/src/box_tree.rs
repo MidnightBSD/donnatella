@@ -486,6 +486,7 @@ pub enum TextTransform {
 pub enum Visibility {
     Visible,
     Hidden,
+    Collapse,
 }
 
 /// `list-style-type` (inherited).
@@ -939,6 +940,10 @@ pub struct BoxNode {
     /// Unlaid content needed again when percentage heights are remeasured.
     pub(crate) table_cell_percentage_content: Option<std::sync::Arc<[BoxNode]>>,
     pub suppress_empty_cell_paint: bool,
+    /// No row or column survives in one dimension of this cell's span.
+    pub table_cell_fully_collapsed: bool,
+    /// Contents use uncollapsed sizing but clip to the compacted cell box.
+    pub table_cell_clip: bool,
     pub(crate) table_border_style: Option<Box<TableBorderStyle>>,
 }
 
@@ -980,6 +985,8 @@ impl BoxNode {
             table_cell_empty: false,
             table_cell_percentage_content: None,
             suppress_empty_cell_paint: false,
+            table_cell_fully_collapsed: false,
+            table_cell_clip: false,
             table_border_style: None,
         }
     }
@@ -1457,10 +1464,10 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         "capitalize" => TextTransform::Capitalize,
         _ => TextTransform::None,
     };
-    p.visibility = if get("visibility") == Some("hidden") {
-        Visibility::Hidden
-    } else {
-        Visibility::Visible
+    p.visibility = match get("visibility").map(str::to_ascii_lowercase).as_deref() {
+        Some("hidden") => Visibility::Hidden,
+        Some("collapse") => Visibility::Collapse,
+        _ => Visibility::Visible,
     };
     p.z_index = get("z-index").and_then(|v| {
         let v = v.trim();
@@ -2766,7 +2773,7 @@ fn cell_is_empty(cell: &BoxNode) -> bool {
         }
     }
 
-    cell.props.visibility == Visibility::Hidden || !cell.children.iter().any(has_content)
+    cell.props.visibility != Visibility::Visible || !cell.children.iter().any(has_content)
 }
 
 fn make_anonymous_cell(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode {

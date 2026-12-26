@@ -1858,6 +1858,44 @@ fn last_inline_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
     node.children.iter().rev().find_map(|child| last_inline_baseline(child, l))
 }
 
+/// Used grid positions after removing collapsed tracks and their gutters.
+/// Intrinsic sizing still uses the original track sizes.
+struct TableTracks {
+    sizes: Vec<f64>,
+    offsets: Vec<f64>,
+    removed: Vec<bool>,
+    spacing: f64,
+    end: f64,
+}
+
+impl TableTracks {
+    fn new(sizes: &[f64], removed: Vec<bool>, spacing: f64) -> Self {
+        let mut end = 0.0;
+        let mut offsets = Vec::with_capacity(sizes.len());
+        let mut visible_sizes = Vec::with_capacity(sizes.len());
+        for (&size, &removed) in sizes.iter().zip(&removed) {
+            offsets.push(end);
+            visible_sizes.push(if removed { 0.0 } else { size });
+            if !removed {
+                end += size + spacing;
+            }
+        }
+        Self { sizes: visible_sizes, offsets, removed, spacing, end }
+    }
+
+    fn leading_spacing(&self) -> f64 {
+        if self.removed.iter().all(|removed| *removed) { 0.0 } else { self.spacing }
+    }
+
+    fn extent(&self, range: std::ops::Range<usize>) -> f64 {
+        let start = range.start;
+        self.removed[range].iter().rposition(|removed| !removed).map_or(0.0, |last| {
+            let last = start + last;
+            self.offsets[last] - self.offsets[start] + self.sizes[last]
+        })
+    }
+}
+
 /// Lay out a `display: table` box (CSS 2.1 §17.5): automatic or fixed table
 /// layout, `colspan`/`rowspan`, `border-collapse` with full conflict
 /// resolution (§17.6.2.1), `border-spacing`, `caption-side`, and the HTML
@@ -1873,6 +1911,7 @@ fn layout_table_f(
     cb: Cb,
 ) -> f64 {
     b.table_cell_backgrounds.clear();
+    b.collapsed_borders.clear();
     CollapsedGrid::restore(b);
     let props = b.props.clone();
     let margin = [
@@ -2278,7 +2317,15 @@ fn layout_table_f(
         l.resolve_len(&b.props.border_width[2], &b.props, None),
         l.resolve_len(&b.props.border_width[3], &b.props, None),
     ];
-    let table_inner_w = cols.iter().sum::<f64>() + (ncols + 1) as f64 * hs;
+    let collapsed_columns = (0..ncols).map(|col| {
+        let logical = if props.direction_rtl { ncols - col - 1 } else { col };
+        b.table_columns.get(logical).is_some_and(|track| {
+            [&track.column, &track.group].into_iter().flatten()
+                .any(|part| part.props.visibility == Visibility::Collapse)
+        })
+    }).collect();
+    let column_tracks = TableTracks::new(&cols, collapsed_columns, hs);
+    let table_inner_w = column_tracks.end + column_tracks.leading_spacing();
     b.width = table_inner_w + padding[1] + padding[3] + border[1] + border[3];
     b.x = x + margin[3];
     if matches!(props.margin[1], Length::Auto) && matches!(props.margin[3], Length::Auto) {
@@ -2286,7 +2333,7 @@ fn layout_table_f(
     }
 
     // pass 4: lay out each cell at its final column width (at y=0), measure
-    let content_x = b.x + border[3] + padding[3] + hs;
+    let content_x = b.x + border[3] + padding[3] + column_tracks.leading_spacing();
     let cell_w_of = |col: usize, cs: usize| -> f64 {
         cols[col..(col + cs).min(ncols)].iter().sum::<f64>() + (cs.saturating_sub(1)) as f64 * hs
     };
@@ -2420,6 +2467,15 @@ fn layout_table_f(
             }
         }
     }
+    let mut collapsed_rows = vec![false; nrows];
+    for group in &groups {
+        let group_collapsed = rows[group.start].table_row_group_style.as_ref()
+            .is_some_and(|style| style.props.visibility == Visibility::Collapse);
+        for index in group.clone() {
+            collapsed_rows[index] = group_collapsed || rows[index].props.visibility == Visibility::Collapse;
+        }
+    }
+    let row_tracks = TableTracks::new(&row_h, collapsed_rows, vs);
     // pass 5: final positions — captions above/below, rows top-to-bottom, and
     // each cell stretched over its spanned rows with `vertical-align`
     b.y = y + margin[0];
@@ -2438,7 +2494,7 @@ fn layout_table_f(
             b.y = clear_y;
         }
     }
-    let content_x = b.x + border[3] + padding[3] + hs;
+    let content_x = b.x + border[3] + padding[3] + column_tracks.leading_spacing();
     // captions are laid out at the final table width, top ones above the grid
     let mut cap_top: Vec<BoxNode> = Vec::new();
     let mut cap_bottom: Vec<BoxNode> = Vec::new();
@@ -2456,17 +2512,24 @@ fn layout_table_f(
     let table_cb = if props.position == Position::Static {
         cb
     } else {
-        let height = row_h.iter().sum::<f64>() + vs * (nrows + 1) as f64;
+        let height = row_tracks.end + row_tracks.leading_spacing();
         (b.x + border[3], cursor_y, (b.width - border[1] - border[3]).max(0.0), height + padding[0] + padding[2])
     };
-    cursor_y += vs;
+    let content_y = cursor_y + row_tracks.leading_spacing();
     for r in 0..nrows {
-        let row_y = cursor_y;
+        let row_y = content_y + row_tracks.offsets[r];
         for (i, cell) in rows[r].children.iter_mut().enumerate() {
-            let (col, _cs, rs) = placements[r][i];
+            let (col, cs, rs) = placements[r][i];
             let cx = cell_x_of(col);
             let end = (r + rs).min(nrows);
-            let spanned = (r..end).map(|x| row_h[x]).sum::<f64>() + vs * (end - r - 1) as f64;
+            let spanned = row_h[r..end].iter().sum::<f64>() + vs * (end - r - 1) as f64;
+            let row_range = r..end;
+            let col_range = col..col + cs;
+            let removed_rows = &row_tracks.removed[row_range.clone()];
+            let removed_columns = &column_tracks.removed[col_range.clone()];
+            cell.table_cell_fully_collapsed = removed_rows.iter().all(|removed| *removed)
+                || removed_columns.iter().all(|removed| *removed);
+            cell.table_cell_clip = removed_rows.iter().chain(removed_columns).any(|removed| *removed);
             // An unresolvable table percentage does not make an
             // anonymous cell's block-size definite.
             let table_sets_cell_height = table_height_definite || (table_height_specified && cell.element.is_some());
@@ -2495,7 +2558,14 @@ fn layout_table_f(
                     }
                 }
             }
-            cell.height = spanned;
+            let visible_width = column_tracks.extent(col_range);
+            if props.direction_rtl && removed_columns.iter().any(|removed| *removed) {
+                for child in &mut cell.children {
+                    translate(child, visible_width - cell.width, 0.0);
+                }
+            }
+            cell.width = visible_width;
+            cell.height = row_tracks.extent(row_range);
             if cell.children.iter().any(|child| matches!(child.props.position, Position::Absolute | Position::Fixed)) {
                 let edge = cell.props.border_width.map(|width| l.resolve_len(&width, &cell.props, None));
                 let cell_cb = if cell.props.position == Position::Static {
@@ -2515,28 +2585,32 @@ fn layout_table_f(
         rows[r].x = content_x;
         rows[r].y = row_y;
         rows[r].width = table_inner_w;
-        rows[r].height = row_h[r];
-        cursor_y += row_h[r] + vs;
+        rows[r].height = row_tracks.sizes[r];
+        if row_tracks.removed[r] {
+            rows[r].suppress_border_paint = true;
+        }
     }
     if let Some(grid) = collapsed_grid {
-        b.collapsed_borders = grid.paint_segments(
-            &cols, &row_h, content_x - b.x, rows[0].y - b.y, border,
+        b.collapsed_borders = grid.paint_compacted_segments(
+            (&column_tracks.sizes, &column_tracks.removed),
+            (&row_tracks.sizes, &row_tracks.removed),
+            [content_x - b.x, content_y - b.y],
+            border,
         );
     }
     // bottom captions below the grid
-    let mut cap_end = cursor_y;
+    let mut cap_end = content_y + row_tracks.end;
     for cap in &mut cap_bottom {
         let h = layout_block_f(cap, b.x, cap_end, b.width, l, floats, cb);
         cap_end += h;
     }
-    cursor_y = cap_end + vs;
     b.table_cell_backgrounds = table_cell_backgrounds(
-        b, &mut rows, &placements, &cols, content_x, hs,
+        b, &mut rows, &placements, &column_tracks, &row_tracks, content_x,
     );
     b.children = cap_top;
     b.children.extend(rows);
     b.children.extend(cap_bottom);
-    b.height = (cursor_y - vs - b.y) + padding[2] + border[2];
+    b.height = (cap_end - b.y) + padding[2] + border[2];
     (b.y - y) + b.height + margin[2]
 }
 
@@ -2546,9 +2620,9 @@ fn table_cell_backgrounds(
     table: &BoxNode,
     rows: &mut [BoxNode],
     placements: &[Vec<(usize, usize, usize)>],
-    widths: &[f64],
+    columns: &TableTracks,
+    row_tracks: &TableTracks,
     grid_x: f64,
-    spacing: f64,
 ) -> Vec<TableCellBackground> {
     fn layer(props: &ResolvedProps, node: Option<NodeId>, area: [f64; 4]) -> TableBackgroundLayer {
         if props.visibility != Visibility::Visible {
@@ -2572,16 +2646,11 @@ fn table_cell_backgrounds(
         }
     }
 
-    let mut x = grid_x - table.x;
-    let column_x: Vec<_> = widths.iter().map(|width| {
-        let start = x;
-        x += width + spacing;
-        start
-    }).collect();
-    let grid_width = x - (grid_x - table.x) - spacing;
+    let widths = &columns.sizes;
+    let column_x: Vec<_> = columns.offsets.iter().map(|offset| grid_x - table.x + offset).collect();
+    let grid_width = columns.extent(0..widths.len());
     let grid_y = rows[0].y - table.y;
-    let last_row = &rows[rows.len() - 1];
-    let grid_height = last_row.y + last_row.height - rows[0].y;
+    let grid_height = row_tracks.extent(0..rows.len());
     let column_tracks: Vec<_> = (0..widths.len()).map(|col| {
         let logical = if table.props.direction_rtl { widths.len() - col - 1 } else { col };
         table.table_columns.get(logical)
@@ -2600,8 +2669,7 @@ fn table_cell_backgrounds(
                 {
                     group_end += 1;
                 }
-                let last_col = group_end - 1;
-                let width = column_x[last_col] + widths[last_col] - column_x[col];
+                let width = columns.extent(col..group_end);
                 column_group = layer(&group.props, group.node, [column_x[col], grid_y, width, grid_height]);
             }
         }
@@ -2618,7 +2686,7 @@ fn table_cell_backgrounds(
         let end = rows[first + 1..].iter().position(|row| row.table_row_group_start)
             .map_or(rows.len(), |offset| first + 1 + offset);
         let group_y = rows[first].y;
-        let group_height = rows[end - 1].y + rows[end - 1].height - group_y;
+        let group_height = row_tracks.extent(first..end);
         let group = rows[first].table_row_group_style.as_ref().map_or_else(
             TableBackgroundLayer::default,
             |style| layer(&style.props, style.node, [
@@ -2631,7 +2699,7 @@ fn table_cell_backgrounds(
             ]);
             row.table_paints_row_color = true;
             for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
-                if cell.suppress_empty_cell_paint {
+                if cell.suppress_empty_cell_paint || cell.table_cell_fully_collapsed {
                     continue;
                 }
                 let origin = if table.props.direction_rtl { col + span - 1 } else { col };

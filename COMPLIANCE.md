@@ -578,11 +578,28 @@ and expose differences in geometry. Static CSS2 Tables improved from
 125/160 matches and passed all three independent controls. All three
 runs reported zero HTTP resource errors.
 
-Remaining work includes collapsed visibility, T-junctions and crossings
-in collapsed borders, multiple background image layers, some collapsed
+Remaining work includes T-junctions and crossings in collapsed borders,
+multiple background image layers, some collapsed
 gradient geometry, mixed row-height constraints, and baseline alignment
 in vertical-writing tables.
 [CSS table layout](https://drafts.csswg.org/css-tables-3/).
+
+### Collapsed table tracks
+
+`visibility: collapse` on a row, column, or track group removes those
+tracks and their associated gutters after intrinsic sizing. Other tracks
+keep their measured sizes. Spanning cells keep their original content
+layout and clip it to the reduced grid. Fully collapsed cells do not
+paint, receive hit tests, or contribute scroll overflow. A cell or
+ordinary non-table box with `visibility: collapse` keeps its dimensions
+and uses hidden painting behavior.
+
+Pinned static CSS Tables improved from 60/155 to 62/155 and CSS2 Tables
+from 40/250 to 43/250. CSS Lists retained 125/160. Two CSS Tables cases
+for a collapsed rowspan and its border spacing now match. The
+column-span clipping and row-group outline references still differ. Scripted WPT geometry assertions were outside this run because
+the JavaScript bindings do not expose live layout geometry.
+[CSS table collapse rendering](https://drafts.csswg.org/css-tables-3/#visibility-collapse-rendering).
 
 ### Table DOM operations
 

@@ -219,10 +219,10 @@ pub fn hit_test(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
     let contained = x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height;
     // zero-size containers (line boxes, empty cells) are layout artifacts:
     // don't reject on their bounds, but don't claim the point themselves
-    if !contained && b.width > 0.0 && b.height > 0.0 {
+    if !contained && (b.table_cell_clip || b.width > 0.0 && b.height > 0.0) {
         return None;
     }
-    if b.props.visibility == Visibility::Hidden {
+    if b.table_cell_fully_collapsed {
         return None;
     }
     // later children paint on top, so the last matching descendant wins
@@ -232,7 +232,7 @@ pub fn hit_test(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
             found = Some(n);
         }
     }
-    if !contained {
+    if !contained || b.props.visibility != Visibility::Visible {
         return found;
     }
     found.or(b.element)

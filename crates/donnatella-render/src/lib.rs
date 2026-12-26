@@ -227,7 +227,13 @@ pub fn render_tree_with_metrics(
 /// viewport height but content is taller).
 pub fn content_height(tree: &BoxTree) -> f64 {
     fn max_bottom(b: &BoxNode, acc: &mut f64) {
+        if b.table_cell_fully_collapsed {
+            return;
+        }
         *acc = acc.max(b.y + b.height);
+        if b.table_cell_clip {
+            return;
+        }
         if let Some(marker) = &b.outside_marker {
             *acc = acc.max(marker.y + marker.height);
         }
@@ -244,7 +250,13 @@ pub fn content_height(tree: &BoxTree) -> f64 {
 /// horizontally).
 pub fn content_width(tree: &BoxTree) -> f64 {
     fn max_right(b: &BoxNode, acc: &mut f64) {
+        if b.table_cell_fully_collapsed {
+            return;
+        }
         *acc = acc.max(b.x + b.width);
+        if b.table_cell_clip {
+            return;
+        }
         for c in &b.children {
             max_right(c, acc);
         }
@@ -264,9 +276,20 @@ fn paint_box(
     images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
 ) {
-    if b.props.visibility == Visibility::Hidden {
+    if b.table_cell_fully_collapsed {
+        return;
+    }
+    if b.props.visibility != Visibility::Visible {
+        if b.table_cell_clip {
+            cr.save().unwrap();
+            cr.rectangle(b.x, b.y, b.width, b.height);
+            cr.clip();
+        }
         for c in &b.children {
             paint_box(cr, c, b.width, images, metrics);
+        }
+        if b.table_cell_clip {
+            cr.restore().unwrap();
         }
         return;
     }
@@ -708,7 +731,7 @@ fn paint_box_inner(
         _ => {}
     }
     // `overflow: hidden` clips painting to the border box
-    let clip = b.props.overflow_hidden;
+    let clip = b.props.overflow_hidden || b.table_cell_clip;
     if clip {
         cr.save().unwrap();
         cr.rectangle(b.x, b.y, b.width, b.height);

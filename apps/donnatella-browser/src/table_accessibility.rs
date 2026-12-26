@@ -216,7 +216,10 @@ fn table(doc: &Document, id: NodeId, node: &BoxNode) -> Table {
                 .element
                 .filter(|&id| matches!(html_name(doc, id), Some("td" | "th")))
             {
-                if cell.props.visibility == Visibility::Visible && !aria_hidden(doc, cell_id) {
+                if cell.props.visibility == Visibility::Visible
+                    && !cell.table_cell_fully_collapsed
+                    && !aria_hidden(doc, cell_id)
+                {
                     let role = if html_name(doc, cell_id) == Some("th") {
                         match doc
                             .get_attribute(cell_id, "scope")

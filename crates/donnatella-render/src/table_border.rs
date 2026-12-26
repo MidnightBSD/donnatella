@@ -28,13 +28,13 @@ pub(crate) fn is_background_child(parent: &BoxNode, b: &BoxNode) -> bool {
 }
 
 fn with_clip(cr: &Context, b: &BoxNode, draw: impl FnOnce()) {
-    if b.props.overflow_hidden {
+    if b.props.overflow_hidden || b.table_cell_clip {
         cr.save().unwrap();
         cr.rectangle(b.x, b.y, b.width, b.height);
         cr.clip();
     }
     draw();
-    if b.props.overflow_hidden {
+    if b.props.overflow_hidden || b.table_cell_clip {
         cr.restore().unwrap();
     }
 }
