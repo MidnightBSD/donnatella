@@ -126,6 +126,38 @@ fn template_inner_html_mutation_stays_out_of_the_document_tree() {
 }
 
 #[test]
+fn template_table_fragment_clones_and_inserts_without_losing_parser_structure() {
+    let mut e = engine_with(
+        "<html><body><main id='main'></main><template id='t'><table><tr><td>one</td><td>two</td></tr></table></template></body></html>",
+    );
+    let passed = e
+        .eval(
+            r#"(function() {
+              const template = document.getElementById('t');
+              const fragment = template.content.cloneNode(true);
+              const table = fragment.querySelector('table');
+              if (!table || !fragment.querySelector('tbody') || fragment.querySelectorAll('td').length !== 2) return false;
+              document.getElementById('main').appendChild(fragment);
+              return fragment.childNodes.length === 0 &&
+                document.querySelectorAll('table').length === 1 &&
+                document.getElementById('main').querySelectorAll('td').length === 2;
+            })()"#,
+        )
+        .unwrap();
+    assert!(passed.to_boolean(), "template fragment table cloning and insertion");
+
+    let doc = e.host.doc.borrow();
+    let main = doc.get_element_by_id("main").unwrap();
+    let template = doc.get_element_by_id("t").unwrap();
+    let content = doc.template_content(template).unwrap();
+    let table = doc.children(main)[0];
+    assert_eq!(doc.element_name(table), Some("table"));
+    assert_eq!(doc.parent(table), Some(main));
+    assert_eq!(doc.children(content).len(), 1, "template keeps its source table");
+    assert_eq!(doc.text_content(doc.children(content)[0]), "onetwo");
+}
+
+#[test]
 fn style_binding_writes_style_attribute() {
     let mut e = engine_with("<html><body><p id='p'></p></body></html>");
     e.eval("var p = document.getElementById('p'); p.style.setProperty('color', 'red');")
