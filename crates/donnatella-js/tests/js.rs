@@ -174,6 +174,69 @@ fn input_list_and_datalist_options_expose_associated_elements() {
 }
 
 #[test]
+fn datalist_options_are_a_stable_live_collection_with_option_labels() {
+    let mut e = engine_with(
+        "<html><body><datalist id='numbers'><label><select id='num'><option label='zero' value='0'><option label='one' value='1'><option label='two'>2<option label='three' disabled>3<option></select></label></datalist><select id='ordinary'></select></body></html>",
+    );
+    let value = e.eval(r#"
+        const datalist = document.getElementById('numbers');
+        const options = datalist.options;
+        const initial = options === datalist.options && options.length === 5 &&
+            options[0] === options.item(0) && options.item(5) === null &&
+            options[0].label === 'zero' && options[1].label === 'one' &&
+            options[2].label === 'two' && options[3].label === 'three' &&
+            options[4].label === '' && options[2].value === '2' && options[4].value === '';
+        const added = document.createElement('option');
+        added.id = 'added';
+        datalist.appendChild(added);
+        initial && options.length === 6 && options[5] === added &&
+            options.namedItem('added') === added &&
+            document.getElementById('num').willValidate === false &&
+            document.getElementById('ordinary').willValidate === true;
+    "#).unwrap();
+    assert_eq!(value.as_boolean(), Some(true));
+}
+
+#[test]
+fn input_list_finds_detached_tree_targets_and_obeys_first_duplicate_id() {
+    let mut e = engine_with("<html><body></body></html>");
+    let value = e.eval(r#"
+        const root = document.createElement('div');
+        const input = document.createElement('input');
+        input.setAttribute('list', 'suggestions');
+        const datalist = document.createElement('datalist');
+        datalist.id = 'suggestions';
+        root.appendChild(input);
+        root.appendChild(datalist);
+        const detachedMatch = input.list === datalist;
+
+        const firstRoot = document.createElement('div');
+        const firstInput = document.createElement('input');
+        firstInput.setAttribute('list', 'duplicate');
+        const nonDatalist = document.createElement('div');
+        nonDatalist.id = 'duplicate';
+        const laterDatalist = document.createElement('datalist');
+        laterDatalist.id = 'duplicate';
+        firstRoot.appendChild(firstInput);
+        firstRoot.appendChild(nonDatalist);
+        firstRoot.appendChild(laterDatalist);
+
+        const secondRoot = document.createElement('div');
+        const secondInput = document.createElement('input');
+        secondInput.setAttribute('list', 'duplicate');
+        const firstDatalist = document.createElement('datalist');
+        firstDatalist.id = 'duplicate';
+        const laterNonDatalist = document.createElement('div');
+        laterNonDatalist.id = 'duplicate';
+        secondRoot.appendChild(secondInput);
+        secondRoot.appendChild(firstDatalist);
+        secondRoot.appendChild(laterNonDatalist);
+        detachedMatch && firstInput.list === null && secondInput.list === firstDatalist;
+    "#).unwrap();
+    assert_eq!(value.as_boolean(), Some(true));
+}
+
+#[test]
 fn style_binding_writes_style_attribute() {
     let mut e = engine_with("<html><body><p id='p'></p></body></html>");
     e.eval("var p = document.getElementById('p'); p.style.setProperty('color', 'red');")

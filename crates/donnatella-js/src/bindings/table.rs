@@ -91,13 +91,41 @@ pub(super) fn install(
     Ok(())
 }
 
+/// Install the stable live option collection exposed by HTMLDataListElement.
+pub(super) fn install_datalist_options(
+    object: &JsObject,
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult2<()> {
+    let descriptor = PropertyDescriptor::builder()
+        .value(new_collection(cap, Collection::DatalistOptions, ctx)?)
+        .configurable(true)
+        .build();
+    object
+        .define_property_or_throw(js_string!("options"), descriptor, ctx)
+        .map(|_| ())
+}
+
 #[derive(Clone)]
 enum Collection {
     TableRows,
     SectionRows,
     Cells,
     Bodies,
+    DatalistOptions,
     Classes(Vec<String>),
+}
+
+fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut result = Vec::new();
+    let mut pending: Vec<_> = doc.children(root).iter().rev().copied().collect();
+    while let Some(node) = pending.pop() {
+        if doc.is_element(node) {
+            result.push(node);
+        }
+        pending.extend(doc.children(node).iter().rev().copied());
+    }
+    result
 }
 
 impl Collection {
@@ -106,20 +134,21 @@ impl Collection {
             if classes.is_empty() {
                 return Vec::new();
             }
-            let mut result = Vec::new();
-            let mut nodes: Vec<_> = doc.children(root).iter().rev().copied().collect();
             let quirks = doc.quirks_mode == donnatella_dom::QuirksMode::Quirks;
-            while let Some(node) = nodes.pop() {
-                if doc.get_attribute(node, "class").is_some_and(|value| {
+            return descendant_elements(doc, root)
+                .into_iter()
+                .filter(|&node| doc.get_attribute(node, "class").is_some_and(|value| {
                     classes.iter().all(|class| value.split(is_html_space).any(|token| {
                         token == class || (quirks && token.eq_ignore_ascii_case(class))
                     }))
-                }) {
-                    result.push(node);
-                }
-                nodes.extend(doc.children(node).iter().rev());
-            }
-            return result;
+                }))
+                .collect();
+        }
+        if matches!(self, Self::DatalistOptions) {
+            return descendant_elements(doc, root)
+                .into_iter()
+                .filter(|&node| html_name(doc, node) == Some("option"))
+                .collect();
         }
         if matches!(self, Self::TableRows) {
             let mut result = Vec::new();

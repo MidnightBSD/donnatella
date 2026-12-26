@@ -1086,9 +1086,16 @@ matched 23. Both new matches cover border gaps.
   Up/Down moves the highlighted option, Enter accepts it, and Escape closes
   the popup. A pointer click also accepts an option. An isolated GTK test
   submitted values selected through both paths. `input.list` resolves the
-  associated datalist in an attached tree, and `datalist.options` returns an
-  array snapshot. Detached input association and a live `HTMLCollection`
-  remain open.
+  associated datalist, and `datalist.options` is a stable live indexed
+  collection with `item()` and named lookup. The proxy lacks native
+  `HTMLCollection` branding.
+  Detached inputs resolve a list in their own tree, and the first matching ID
+  determines the result. Option `label` and `value` use normalized text when
+  their attributes are absent. A select inside a datalist reports
+  `willValidate === false`; general constraint validation remains incomplete.
+  All nine assertions from `datalistoptions.html`, `input-list-detached.html`,
+  and `input-list.html` at WPT revision `078ddfb` passed in the dump CLI
+  using a local assertion shim and an `appendChild` substitution.
 - Successful controls are collected in document order, including externally
   associated controls and the activated submitter. HTTP(S) forms support
   GET and POST with URL-encoded, multipart, and plain-text POST bodies.

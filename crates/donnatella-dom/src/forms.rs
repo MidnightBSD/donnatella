@@ -20,12 +20,6 @@ impl Document {
             })
     }
 
-    fn tree_root(&self, node: NodeId) -> NodeId {
-        std::iter::successors(Some(node), |&node| self.parent(node))
-            .last()
-            .unwrap_or(node)
-    }
-
     fn form_by_id(&self, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;

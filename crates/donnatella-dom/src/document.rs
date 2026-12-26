@@ -268,6 +268,13 @@ impl Document {
         self.arena[id as usize].parent
     }
 
+    /// Root of the node's current tree, including detached element trees.
+    pub fn tree_root(&self, node: NodeId) -> NodeId {
+        std::iter::successors(Some(node), |&current| self.parent(current))
+            .last()
+            .unwrap_or(node)
+    }
+
     pub fn children(&self, id: NodeId) -> &[NodeId] {
         &self.arena[id as usize].children
     }
@@ -399,9 +406,20 @@ impl Document {
 
     /// First element with the given `id` attribute (depth-first).
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
-        self.get_elements_by_tag_name("*")
-            .into_iter()
-            .find(|&n| self.get_attribute(n, "id") == Some(id))
+        self.get_element_by_id_in_tree(DOCUMENT_NODE, id)
+    }
+
+    /// First element with the given `id` in the root's tree, including the
+    /// root when it is itself an element. This also works for detached trees.
+    pub fn get_element_by_id_in_tree(&self, root: NodeId, id: &str) -> Option<NodeId> {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if self.is_element(node) && self.get_attribute(node, "id") == Some(id) {
+                return Some(node);
+            }
+            pending.extend(self.children(node).iter().rev().copied());
+        }
+        None
     }
 
     /// All descendant elements with the given tag name (`*` matches all).
