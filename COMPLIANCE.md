@@ -783,6 +783,14 @@ monospace code terms, small/big text, underline and deletion/strikethrough,
 and the legacy `address`, `center`, `listing`, `xmp`, `menu`, and `dir` blocks.
 Layout tests check those defaults with HTML 4, HTML5, and XHTML parsing.
 
+In top-level documents, the GTK browser shows advisory `title` text when the
+pointer rests over rendered content, including `abbr` and `acronym`.
+Descendants inherit the nearest title unless an element supplies its own,
+and an empty title suppresses the inherited tooltip. Isolated GTK tests
+verified both expansions and the empty override on HTML 4.01, HTML5, and
+XHTML pages. Keyboard and embedded-document tooltips remain open.
+[HTML title attribute](https://html.spec.whatwg.org/multipage/dom.html#the-title-attribute).
+
 ## HTML ruby annotations
 
 HTML and XHTML render `ruby` bases and `rt` annotations as paired inline

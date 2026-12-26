@@ -29,6 +29,7 @@ mod frames;
 mod image_map;
 mod link_focus;
 mod table_accessibility;
+mod title_tooltip;
 mod webview;
 
 use std::cell::{Cell, RefCell};
@@ -1034,6 +1035,7 @@ fn make_tab(
         navigation_seq: 0,
     }));
     webview.set_page(page.clone());
+    title_tooltip::connect(&webview, &page);
     scrolled.connect_scale_factor_notify({
         let page = Rc::downgrade(&page);
         move |scrolled| {
