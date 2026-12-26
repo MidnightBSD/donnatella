@@ -886,3 +886,21 @@ fn remote_pages_cannot_load_local_files() {
         assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), expected, "{page}");
     }
 }
+
+#[test]
+fn remote_pages_cannot_navigate_to_local_files() {
+    for (page, target, allowed) in [
+        ("https://example.org/", "file:///etc/passwd", false),
+        ("https://example.org/", " FILE:///etc/passwd", false),
+        ("https://example.org/", "https://example.org/next", true),
+        ("file:///srv/page.html", "file:///srv/next.html", true),
+    ] {
+        let mut doc = donnatella_html::parse("<body></body>");
+        doc.url = Some(page.to_string());
+        let mut e = JsEngine::new(doc).unwrap();
+        for script in [format!("location.href = '{target}'"), format!("location.assign('{target}')")] {
+            e.eval(&script).unwrap();
+            assert_eq!(e.take_navigation().is_some(), allowed, "{page} -> {target}");
+        }
+    }
+}

@@ -34,11 +34,14 @@ pub use host::{DomHost, ImageRequest, Loader};
 /// Keep a page that did not come from disk from loading local files through
 /// its scripts and stylesheets.
 fn confine_to_origin_kind(document_url: Option<&str>, loader: host::Loader) -> host::Loader {
-    let is_file = |url: &str| donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file");
-    if document_url.is_none_or(is_file) {
+    if document_url.is_none_or(is_file_url) {
         return loader;
     }
-    Box::new(move |url: &str| if is_file(url) { None } else { loader(url) })
+    Box::new(move |url: &str| if is_file_url(url) { None } else { loader(url) })
+}
+
+fn is_file_url(url: &str) -> bool {
+    donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file")
 }
 
 /// A JS engine bound to one DOM document.
@@ -345,7 +348,10 @@ impl JsEngine {
 
     /// A navigation requested via `location.href = ...` / `location.assign`.
     pub fn take_navigation(&self) -> Option<String> {
-        self.host.navigated_to.borrow_mut().take()
+        let target = self.host.navigated_to.borrow_mut().take()?;
+        // only a local page may send the browser to a local file
+        let page_is_local = self.host.doc.borrow().url.as_deref().is_none_or(is_file_url);
+        (page_is_local || !is_file_url(&target)).then_some(target)
     }
 }
 
