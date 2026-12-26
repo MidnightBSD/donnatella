@@ -2,7 +2,7 @@
 //! listeners, timers, the dirty flag, and the external-resource loader.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,6 +19,8 @@ pub type Loader = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
 pub struct ImageRequest {
     pub url: String,
     pub natural_size: Option<(u32, u32)>,
+    pub bitmap: Option<donnatella_render::Image>,
+    pub origin_clean: bool,
 }
 
 /// State shared between the JS context and the Rust DOM. Stored in an `Rc`
@@ -45,6 +47,8 @@ pub struct DomHost {
     pub loader: Option<Loader>,
     #[unsafe_ignore_trace]
     pub image_requests: RefCell<HashMap<NodeId, ImageRequest>>,
+    #[unsafe_ignore_trace]
+    pub(crate) script_images: RefCell<BTreeSet<NodeId>>,
     pub(crate) canvases: GcRefCell<HashMap<NodeId, crate::canvas::Canvas>>,
     pub(crate) canvas_blob_tasks: GcRefCell<Vec<crate::canvas::export::BlobTask>>,
     pub(crate) canvas_contexts: GcRefCell<Vec<(NodeId, JsObject)>>,
@@ -90,6 +94,7 @@ impl DomHost {
             dirty: Cell::new(false),
             loader,
             image_requests: RefCell::new(HashMap::new()),
+            script_images: RefCell::new(BTreeSet::new()),
             canvases: GcRefCell::new(HashMap::new()),
             canvas_blob_tasks: GcRefCell::new(Vec::new()),
             canvas_contexts: GcRefCell::new(Vec::new()),

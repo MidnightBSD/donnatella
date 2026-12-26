@@ -64,6 +64,7 @@ impl Default for Style {
 
 #[derive(Trace, Finalize)]
 pub(crate) struct Canvas {
+    origin_clean: bool,
     size: (u32, u32),
     #[unsafe_ignore_trace]
     surface: ImageSurface,
@@ -87,6 +88,7 @@ impl Canvas {
         let surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32).ok()?;
         let draw = Drawing::new(&surface).ok()?;
         Some(Self {
+            origin_clean: true,
             size,
             surface,
             draw,
@@ -244,6 +246,16 @@ pub(crate) fn attribute_changed(cap: &ElCap, name: &str) {
     {
         reset(&cap.host, cap.node);
     }
+}
+
+fn require_origin_clean(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
+    let size = cap.host.doc.borrow().canvas_dimensions(cap.node);
+    if cap.host.canvases.borrow().get(&cap.node)
+        .is_some_and(|canvas| canvas.size == size && !canvas.origin_clean)
+    {
+        return Err(named_error("SecurityError", "Canvas contains cross-origin pixels", ctx)?);
+    }
+    Ok(())
 }
 
 fn reset(host: &DomHost, node: NodeId) {

@@ -249,22 +249,62 @@ impl JsEngine {
         dispatch_event(&mut self.ctx, &self.host, node, ty)
     }
 
+    /// Complete selected image requests through the front end's paint loader.
+    /// Callbacks and timers can enqueue further requests in subsequent rounds.
+    pub fn pump_image_tasks(
+        &mut self,
+        viewport: donnatella_render::ImageViewport,
+        load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+    ) -> JsResult<()> {
+        for _ in 0..50 {
+            self.ctx.run_jobs()?;
+            let (selected, document_url) = {
+                let doc = self.host.doc.borrow();
+                let nodes: Vec<_> = self.host.script_images.borrow().iter().copied().collect();
+                let selected = donnatella_render::select_image_requests(&doc, viewport, &nodes);
+                let url = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+                (selected, url)
+            };
+            let mut selected: Vec<_> = selected.into_iter().collect();
+            selected.sort_unstable_by_key(|(node, _)| *node);
+            let count = self.update_image_requests(selected.into_iter().map(|(node, source)| {
+                let resource = load(&source.url);
+                let origin_clean = resource.as_ref().is_some_and(|image| image.origin_clean(document_url.as_ref()));
+                let bitmap = resource.map(|resource| resource.image);
+                let natural_size = bitmap.as_ref().map(|image| source.intrinsic_size(image.width, image.height));
+                (node, ImageRequest { url: source.url, natural_size, bitmap, origin_clean })
+            }))?;
+            let timers = self.pump_timers()?;
+            if count == 0 && timers == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Install the current image requests and deliver newly completed image events.
     pub fn update_image_requests(
         &mut self,
         requests: impl IntoIterator<Item = (NodeId, ImageRequest)>,
-    ) -> JsResult<()> {
+    ) -> JsResult<usize> {
         let requests: std::collections::HashMap<_, _> = requests.into_iter().collect();
         let previous = self.host.image_requests.replace(requests);
         let mut events: Vec<_> = self.host.image_requests.borrow().iter()
-            .filter(|(node, request)| previous.get(node).is_none_or(|old| old.url != request.url))
+            .filter(|(node, request)| previous.get(node).is_none_or(|old| {
+                old.url != request.url || old.natural_size.is_some() != request.natural_size.is_some()
+            }))
             .map(|(&node, request)| (node, if request.natural_size.is_some() { "load" } else { "error" }))
             .collect();
         events.sort_unstable_by_key(|&(node, _)| node);
+        let mut count = 0;
         for (node, event) in events {
-            self.dispatch_image_event(node, event)?;
+            // Earlier callbacks may have changed this element's source.
+            if self.host.image_requests.borrow().contains_key(&node) {
+                self.dispatch_image_event(node, event)?;
+                count += 1;
+            }
         }
-        Ok(())
+        Ok(count)
     }
 
     /// Load and error signals on images do not bubble to document listeners.

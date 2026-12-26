@@ -275,7 +275,7 @@ fn list_marker_images_use_distinct_resources_and_fall_back() {
     let element_images = HashMap::from([(items[1], Image {
         width: 1,
         height: 1,
-        rgba: vec![255, 0, 0, 255],
+        rgba: vec![255, 0, 0, 255].into(),
     })]);
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7" fill="blue"/></svg>"#;
     let good_loads = Cell::new(0);

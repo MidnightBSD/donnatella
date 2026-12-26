@@ -69,6 +69,9 @@ fn js_to_node(v: &JsValue) -> Option<NodeId> {
 #[derive(Default)]
 struct StableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
 
+#[derive(Trace, Finalize, JsData)]
+struct ImagePrototype(JsObject);
+
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     let part = table::part(&host.doc.borrow(), node);
@@ -89,14 +92,21 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "label"),
         )
     };
-    let object_key = (part.is_some() || is_canvas || is_output || is_form || is_label).then_some((Rc::as_ptr(host) as usize, node));
+    let object_key = (part.is_some() || is_canvas || is_image || is_output || is_form || is_label)
+        .then_some((Rc::as_ptr(host) as usize, node));
     if let Some(key) = object_key {
         if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
             return Ok(cached);
         }
     }
+    let prototype = if is_image {
+        host.script_images.borrow_mut().insert(node);
+        ctx.get_data::<ImagePrototype>().map(|prototype| prototype.0.clone())
+    } else {
+        None
+    };
     let obj = JsObject::from_proto_and_data(
-        None,
+        prototype,
         ElementData {
             host: host.clone(),
             node,
@@ -255,6 +265,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if is_image {
             accessor("currentSrc", el_get_current_src, None)?;
+            accessor("complete", el_get_complete, None)?;
+            accessor("width", el_get_image_width, Some(el_set_image_width))?;
+            accessor("height", el_get_image_height, Some(el_set_image_height))?;
             accessor("naturalWidth", el_get_natural_width, None)?;
             accessor("naturalHeight", el_get_natural_height, None)?;
             accessor("onload", el_get_image_load, Some(el_set_image_load))?;
@@ -303,6 +316,7 @@ fn el_set_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
     let value = arg_string(args, 1, ctx)?;
     cap.host.doc.borrow_mut().set_attribute(cap.node, &name, &value);
     crate::canvas::attribute_changed(cap, &name);
+    invalidate_image_request(cap, &name);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -316,6 +330,7 @@ fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
     let name = arg_string(args, 0, ctx)?;
     if cap.host.doc.borrow_mut().remove_attribute(cap.node, &name) {
         crate::canvas::attribute_changed(cap, &name);
+        invalidate_image_request(cap, &name);
     }
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
@@ -1130,6 +1145,7 @@ fn el_set_attr_string(
 ) -> JsResult2<JsValue> {
     let v = arg_string(args, 0, ctx)?;
     cap.host.doc.borrow_mut().set_attribute(cap.node, attr, &v);
+    invalidate_image_request(cap, attr);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -1229,6 +1245,58 @@ fn el_get_media(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsR
 
 fn el_set_media(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     el_set_attr_string("media", a, cap, ctx)
+}
+
+fn invalidate_image_request(cap: &ElCap, attr: &str) {
+    if !["src", "srcset", "sizes", "media", "type", "crossorigin"].iter().any(|name| attr.eq_ignore_ascii_case(name)) {
+        return;
+    }
+    let doc = cap.host.doc.borrow();
+    if doc.is_html_element(cap.node, "img") {
+        cap.host.image_requests.borrow_mut().remove(&cap.node);
+    } else if doc.is_html_element(cap.node, "source") {
+        if let Some(picture) = doc.parent(cap.node).filter(|&parent| doc.is_html_element(parent, "picture")) {
+            let mut requests = cap.host.image_requests.borrow_mut();
+            for child in doc.children(picture) {
+                requests.remove(child);
+            }
+        }
+    }
+}
+
+fn el_get_complete(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let no_source = ["src", "srcset"].iter().all(|name| doc.get_attribute(cap.node, name).is_none_or(str::is_empty))
+        && !doc.parent(cap.node).is_some_and(|node| doc.is_html_element(node, "picture"));
+    Ok((no_source || cap.host.image_requests.borrow().contains_key(&cap.node)).into())
+}
+
+fn image_dimension(cap: &ElCap, attr: &str, fallback: u32) -> u32 {
+    cap.host.doc.borrow().get_attribute(cap.node, attr)
+        .and_then(|value| value.parse().ok()).unwrap_or(fallback)
+}
+
+fn el_get_image_width(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(image_dimension(cap, "width", natural_image_size(cap).0).into())
+}
+
+fn el_get_image_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(image_dimension(cap, "height", natural_image_size(cap).1).into())
+}
+
+fn set_image_dimension(cap: &ElCap, attr: &str, value: &JsValue, ctx: &mut Context) -> JsResult2<JsValue> {
+    let dimension = value.to_u32(ctx)?;
+    cap.host.doc.borrow_mut().set_attribute(cap.node, attr, &dimension.to_string());
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn el_set_image_width(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    set_image_dimension(cap, "width", args.first().unwrap_or(&JsValue::undefined()), ctx)
+}
+
+fn el_set_image_height(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    set_image_dimension(cap, "height", args.first().unwrap_or(&JsValue::undefined()), ctx)
 }
 
 fn el_get_current_src(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -1718,8 +1786,20 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     ctx.register_global_class::<crate::blob::Blob>()?;
 
-    // Image constructor stub
-    ctx.register_global_callable(js_string!("Image"), 0, NativeFunction::from_fn_ptr(image_ctor))?;
+    let image_prototype = JsObject::with_object_proto(ctx.intrinsics());
+    let image_ctor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure_with_captures(image_ctor, cap.clone()))
+        .name(js_string!("Image"))
+        .constructor(true)
+        .build();
+    image_ctor.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(image_prototype.clone()).build(), ctx)?;
+    let interface = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|_, _, _| {
+        Err(JsNativeError::typ().with_message("Illegal constructor").into())
+    })).name(js_string!("HTMLImageElement")).constructor(true).build();
+    interface.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(image_prototype.clone()).build(), ctx)?;
+    image_prototype.define_property_or_throw(js_string!("constructor"), PropertyDescriptor::builder().value(interface.clone()).writable(true).configurable(true).build(), ctx)?;
+    ctx.insert_data(ImagePrototype(image_prototype));
+    ctx.register_global_property(js_string!("Image"), image_ctor, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
+    ctx.register_global_property(js_string!("HTMLImageElement"), interface, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
 
     // Event constructor: function Event(type) { this.type = type }
     ctx.register_global_callable(js_string!("Event"), 1, NativeFunction::from_fn_ptr(event_ctor))?;
@@ -1739,12 +1819,20 @@ fn prompt_fn(_t: &JsValue, _a: &[JsValue], _ctx: &mut Context) -> JsResult2<JsVa
     Ok(JsValue::from(JsString::default()))
 }
 
-fn image_ctor(_t: &JsValue, _a: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let img = JsObject::with_null_proto();
-    img.create_data_property_or_throw(js_string!("src"), JsValue::from(JsString::default()), ctx)?;
-    img.create_data_property_or_throw(js_string!("width"), JsValue::from(0), ctx)?;
-    img.create_data_property_or_throw(js_string!("height"), JsValue::from(0), ctx)?;
-    Ok(JsValue::from(img))
+fn image_ctor(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let width = args.first().filter(|value| !value.is_undefined()).map(|value| value.to_u32(ctx)).transpose()?;
+    let height = args.get(1).filter(|value| !value.is_undefined()).map(|value| value.to_u32(ctx)).transpose()?;
+    let node = {
+        let mut doc = cap.host.doc.borrow_mut();
+        let node = doc.create_element("img", Namespace::Html);
+        for (attr, dimension) in [("width", width), ("height", height)] {
+            if let Some(dimension) = dimension {
+                doc.set_attribute(node, attr, &dimension.to_string());
+            }
+        }
+        node
+    };
+    node_to_js(&cap.host, node, ctx)
 }
 
 fn event_ctor(_t: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {

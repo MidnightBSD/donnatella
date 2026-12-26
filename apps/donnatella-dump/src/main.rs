@@ -155,12 +155,15 @@ fn main() -> ExitCode {
     };
     let image_cache = std::cell::RefCell::new(std::collections::HashMap::new());
     let image_client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
-    let image_loader = |url: &str| {
+    let allow_file_images = doc.url.as_deref().is_none_or(|url| {
+        donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file")
+    });
+    let load_image = |url: &str| {
         image_cache.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
-            donnatella_render::fetch_paint_resource(&image_client, url)
-                .and_then(|bytes| donnatella_render::decode_image(&bytes))
+            donnatella_render::fetch_decoded_image(&image_client, url, allow_file_images)
         }).clone()
     };
+    let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
 
     let mut canvas_bitmaps = Vec::new();
     if run_scripts && scripting {
@@ -189,15 +192,11 @@ fn main() -> ExitCode {
         }
         let _ = engine.pump_timers();
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
-        let sources = donnatella_render::select_image_sources(&engine.host.doc.borrow(), viewport);
-        let images = donnatella_render::load_selected_images(&sources, &image_loader);
-        let _ = engine.update_image_requests(sources.iter().map(|(&node, source)| {
-            let natural_size = images.get(&node).map(|image| source.intrinsic_size(image.width, image.height));
-            (node, donnatella_js::ImageRequest { url: source.url.clone(), natural_size })
-        }));
+        let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
-        let _ = engine.pump_timers();
+        let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_animation_frame();
+        let _ = engine.pump_image_tasks(viewport, &load_image);
         for (level, text) in engine.host.take_console() {
             eprintln!("[console.{}] {}", level, text);
         }
@@ -260,7 +259,7 @@ fn main() -> ExitCode {
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
         images.extend(canvas_bitmaps.into_iter().map(|(node, bitmap)| {
             (node, donnatella_render::Image {
-                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba,
+                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
             })
         }));
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {

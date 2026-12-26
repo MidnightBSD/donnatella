@@ -48,6 +48,8 @@ impl Default for Client {
 #[derive(Debug, Clone)]
 pub struct FetchResponse {
     pub final_url: Url,
+    /// At least one redirect crossed or left an HTTP(S) tuple origin.
+    pub crossed_origin: bool,
     pub status: u16,
     pub reason: String,
     /// e.g. "HTTP/1.1", "HTTP/2", "HTTP/3", "HTTP/0.9"
@@ -115,11 +117,12 @@ fn request_with(
     http_only: bool,
 ) -> Result<FetchResponse> {
     let mut current = Url::parse(url)?;
+    let mut crossed_origin = false;
     for _ in 0..=client.max_redirects {
         if http_only && !matches!(current.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(current.scheme().into()));
         }
-        let resp = match post {
+        let mut resp = match post {
             Some(post) => post_http(client, &current, post)?,
             None => fetch_once(client, &current)?,
         };
@@ -135,13 +138,16 @@ fn request_with(
         }
         if resp.is_redirect() {
             if let Some(loc) = resp.header("location") {
-                current = current.join(loc)?;
+                let next = current.join(loc)?;
+                crossed_origin |= !current.same_http_origin(&next);
+                current = next;
                 if matches!(resp.status, 301 | 302 | 303) {
                     post = None;
                 }
                 continue;
             }
         }
+        resp.crossed_origin = crossed_origin;
         return Ok(resp);
     }
     Err(Error::TooManyRedirects)
@@ -176,6 +182,7 @@ fn fetch_data(url: &Url) -> Result<FetchResponse> {
     };
     Ok(FetchResponse {
         final_url: url.clone(),
+        crossed_origin: false,
         status: 200,
         reason: "OK".into(),
         version: "DATA".into(),
@@ -227,6 +234,7 @@ fn fetch_file(url: &Url) -> Result<FetchResponse> {
     })?;
     Ok(FetchResponse {
         final_url: url.clone(),
+        crossed_origin: false,
         status: 200,
         reason: "OK".into(),
         version: "FILE".into(),
@@ -428,6 +436,7 @@ fn http1_req(method: &str, target: &str, version: Version, client: &Client, cook
 fn into_fetch(r: http1::Response, url: Url, _scheme: &str) -> FetchResponse {
     FetchResponse {
         final_url: url,
+        crossed_origin: false,
         status: r.status,
         reason: r.reason,
         version: r.version.as_str().to_string(),

@@ -244,6 +244,8 @@ fn responsive_image_properties_reflect_the_current_request_and_load_once() {
         e.update_image_requests([(node, donnatella_js::ImageRequest {
             url: "https://example.test/wide.png".into(),
             natural_size: Some((200, 100)),
+            bitmap: None,
+            origin_clean: false,
         })]).unwrap();
     }
     let value = e.eval("fields + ' ' + documentLoads + ' ' + image.sizes").unwrap();

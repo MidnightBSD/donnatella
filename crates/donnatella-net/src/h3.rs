@@ -130,6 +130,7 @@ async fn fetch_async(url: &Url, user_agent: &str, timeout: Option<Duration>) -> 
 
     Ok(FetchResponse {
         final_url: url.clone(),
+        crossed_origin: false,
         status,
         reason: String::new(),
         version: "HTTP/3".into(),

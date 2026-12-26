@@ -29,7 +29,8 @@ impl SvgImage {
     pub(crate) fn intrinsic_size(&self) -> MarkerImageSize {
         let width = svg_dimension(&self.doc, self.root, "width");
         let height = svg_dimension(&self.doc, self.root, "height");
-        let ratio = width.zip(height).map(|(width, height)| width / height)
+        let ratio = width.zip(height).filter(|&(width, height)| width > 0.0 && height > 0.0)
+            .map(|(width, height)| width / height)
             .or_else(|| svg_view_box(&self.doc, self.root).map(|[_, _, width, height]| width / height));
         MarkerImageSize { width, height, ratio }
     }
@@ -57,7 +58,7 @@ impl SvgImage {
 fn svg_dimension(doc: &Document, root: NodeId, name: &str) -> Option<f64> {
     let attr = doc.get_attribute(root, name)?;
     let value: f64 = attr.trim().trim_end_matches("px").trim().parse().ok()?;
-    (value.is_finite() && value > 0.0).then_some(value)
+    (value.is_finite() && value >= 0.0).then_some(value)
 }
 
 fn svg_view_box(doc: &Document, root: NodeId) -> Option<[f64; 4]> {
@@ -90,8 +91,8 @@ pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
 pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Image> {
     let SvgImage { doc, root } = SvgImage::parse(src)?;
     let (w, h, vw, vh, vx, vy) = svg_geometry(&doc, root);
-    if w <= 0.0 || h <= 0.0 {
-        return None;
+    if w == 0.0 || h == 0.0 {
+        return max.is_none().then(|| Image { width: w as u32, height: h as u32, rgba: Vec::new().into() });
     }
     let (pixel_width, pixel_height) = if let Some(max) = max {
         let scale = (f64::from(max) / w.max(h)).min(1.0);
@@ -143,7 +144,7 @@ pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Im
     Some(Image {
         width: pixel_width as u32,
         height: pixel_height as u32,
-        rgba,
+        rgba: rgba.into(),
     })
 }
 

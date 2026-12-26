@@ -71,7 +71,7 @@ fn sizes_and_pixel_ratio_select_candidates_without_fetching_fallbacks() {
         Some(Image {
             width: 800,
             height: 400,
-            rgba: Vec::new(),
+            rgba: Vec::new().into(),
         })
     });
     assert_eq!(

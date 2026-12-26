@@ -277,6 +277,35 @@ fn redirect_followed() {
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, b"end");
     assert_eq!(resp.final_url.path, "/final");
+    assert!(!resp.crossed_origin);
+}
+
+#[test]
+fn redirect_remembers_an_origin_change_even_when_the_final_origin_matches() {
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_addr = first.local_addr().unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_addr = other.local_addr().unwrap();
+    let first_server = thread::spawn(move || {
+        let (mut start, _) = first.accept().unwrap();
+        assert_eq!(capture_request(&mut start).line, "GET /start HTTP/1.1");
+        write!(start, "HTTP/1.1 302 Found\r\nLocation: http://{other_addr}/hop\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let (mut end, _) = first.accept().unwrap();
+        assert_eq!(capture_request(&mut end).line, "GET /end HTTP/1.1");
+        end.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+    });
+    let other_server = thread::spawn(move || {
+        let (mut hop, _) = other.accept().unwrap();
+        assert_eq!(capture_request(&mut hop).line, "GET /hop HTTP/1.1");
+        write!(hop, "HTTP/1.1 302 Found\r\nLocation: http://{first_addr}/end\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+    let start = format!("http://{first_addr}/start");
+    let response = donnatella_net::fetch_http_with(&post_test_client(), &start).unwrap();
+    assert!(response.final_url.same_http_origin(&Url::parse(&start).unwrap()));
+    assert!(response.crossed_origin);
+    assert_eq!(response.body, b"ok");
+    first_server.join().unwrap();
+    other_server.join().unwrap();
 }
 
 #[test]

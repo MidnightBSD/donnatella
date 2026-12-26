@@ -179,7 +179,7 @@ fn render_embedded_document_with_base(
         base_url: effective_base,
         document: doc,
         tree,
-        image: Image { width, height, rgba },
+        image: Image { width, height, rgba: rgba.into() },
     })
 }
 

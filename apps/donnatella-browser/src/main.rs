@@ -1216,22 +1216,21 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             device_pixel_ratio: dpr,
         };
         let image_client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
-        let image_loader = |url: &str| {
+        let allow_file_images = donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file");
+        let load_image = |url: &str| {
+            if !allow_file_images && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {
+                return None;
+            }
             let mut cache = img_cache.lock().unwrap();
             cache.entry(url.to_owned()).or_insert_with(|| {
-                donnatella_render::fetch_paint_resource(&image_client, url)
-                .and_then(|bytes| donnatella_render::decode_image(&bytes))
+                donnatella_render::fetch_decoded_image(&image_client, url, allow_file_images)
             }).clone()
         };
+        let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
-        let mut sources = donnatella_render::select_image_sources(&engine.host.doc.borrow(), viewport);
-        let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
-        let _ = engine.update_image_requests(sources.iter().map(|(&node, source)| {
-            let natural_size = images.get(&node).map(|image| source.intrinsic_size(image.width, image.height));
-            (node, donnatella_js::ImageRequest { url: source.url.clone(), natural_size })
-        }));
+        let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
-        let _ = engine.pump_timers_until_quiet(50);
+        let _ = engine.pump_image_tasks(viewport, &load_image);
         {
             let mut doc = engine.host.doc.borrow_mut();
             for (path, old, new, _) in &forms.pending_disclosure_toggles {
@@ -1242,6 +1241,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.pump_animation_frame();
+        let _ = engine.pump_image_tasks(viewport, &load_image);
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }
@@ -1269,11 +1269,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         }
 
-        let final_sources = donnatella_render::select_image_sources(&doc, viewport);
-        if final_sources != sources {
-            images = donnatella_render::load_selected_images(&final_sources, &image_loader);
-            sources = final_sources;
-        }
+        let sources = donnatella_render::select_image_sources(&doc, viewport);
+        let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
         let object_resources = embedded::load_object_resources(
             &doc,
             &|u| {
@@ -1308,7 +1305,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         images.extend(iframe_documents.iter().map(|(&node, child)| (node, child.image.clone())));
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
             (node, donnatella_render::Image {
-                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba,
+                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
             })
         }));
         eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);

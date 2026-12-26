@@ -507,6 +507,7 @@ dependencies = [
  "donnatella-dom",
  "donnatella-html",
  "donnatella-net",
+ "donnatella-render",
  "donnatella-storage",
  "donnatella-xml",
  "image",

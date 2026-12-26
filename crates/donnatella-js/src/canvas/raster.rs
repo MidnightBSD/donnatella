@@ -1,4 +1,4 @@
-//! Canvas bitmap readback, pixel writes and canvas-to-canvas drawing.
+//! Canvas bitmap readback, pixel writes and drawing from canvas or image sources.
 
 use std::rc::Rc;
 
@@ -9,13 +9,14 @@ use boa_engine::object::builtins::{JsArrayBuffer, JsUint8ClampedArray};
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::property::Attribute;
 use boa_engine::symbol::JsSymbol;
-use boa_engine::{Context, JsData, JsNativeError, JsResult, JsValue, js_string};
+use boa_engine::{js_string, Context, JsData, JsNativeError, JsResult, JsValue};
 use cairo::{
     Context as Drawing, Extend, Filter, Format, ImageSurface, Matrix, Operator, SurfacePattern,
 };
 
-use super::{Canvas, ElCap, ensure_canvas, named_error};
+use super::{ensure_canvas, named_error, Canvas, ElCap};
 use crate::bindings::ElementData;
+use crate::host::DomHost;
 
 #[derive(Clone, Trace, Finalize, JsData)]
 pub(crate) struct ImageData {
@@ -233,7 +234,9 @@ pub(super) fn read_pixels(
     let [x, y, w, h] = integers::<4>(args, ctx)?;
     check_settings(args.get(4), ctx)?;
     let size = (w.unsigned_abs(), h.unsigned_abs());
-    let mut rgba = vec![0; image_data_len(size, ctx)?];
+    let len = image_data_len(size, ctx)?;
+    super::require_origin_clean(cap, ctx)?;
+    let mut rgba = vec![0; len];
     if ensure_canvas(&cap.host, cap.node) {
         cap.host.canvases.borrow()[&cap.node].read_region(
             i64::from(x) + i64::from(w.min(0)),
@@ -444,27 +447,59 @@ pub(super) fn draw_image(
         return Ok(JsValue::undefined());
     }
     let (source_host, source_node) = element;
-    let size = {
-        let doc = source_host.doc.borrow();
-        if !doc.is_html_element(source_node, "canvas") {
-            if ["img", "video", "image"]
-                .iter()
-                .any(|name| doc.is_html_element(source_node, name))
-            {
-                return Ok(JsValue::undefined());
-            }
-            return Err(JsNativeError::typ()
-                .with_message("Expected a canvas image source")
-                .into());
+    let doc = source_host.doc.borrow();
+    let (size, raster, mut clean) = if doc.is_html_element(source_node, "canvas") {
+        let size = doc.canvas_dimensions(source_node);
+        if size.0 == 0 || size.1 == 0 {
+            return Err(named_error(
+                "InvalidStateError",
+                "Canvas source has no pixels",
+                ctx,
+            )?);
         }
-        doc.canvas_dimensions(source_node)
+        (size, None, true)
+    } else if doc.is_html_element(source_node, "img") {
+        let requests = source_host.image_requests.borrow();
+        let Some(request) = requests.get(&source_node) else {
+            return Ok(JsValue::undefined());
+        };
+        let Some(size) = request.natural_size else {
+            return Err(named_error(
+                "InvalidStateError",
+                "Image source failed to load",
+                ctx,
+            )?);
+        };
+        let Some(bitmap) = &request.bitmap else {
+            return Ok(JsValue::undefined());
+        };
+        if size.0 == 0 || size.1 == 0 || !Canvas::supports_size(bitmap.natural_size()) {
+            return Ok(JsValue::undefined());
+        }
+        (size, Some(bitmap.clone()), request.origin_clean)
+    } else if doc.is_html_element(source_node, "video")
+        || doc.element_namespace(source_node) == Some(&donnatella_dom::Namespace::Svg)
+            && doc.element_name(source_node) == Some("image")
+    {
+        return Ok(JsValue::undefined());
+    } else {
+        return Err(JsNativeError::typ()
+            .with_message("Expected a canvas image source")
+            .into());
     };
-    if size.0 == 0 || size.1 == 0 {
-        return Err(named_error(
-            "InvalidStateError",
-            "Canvas source has no pixels",
-            ctx,
-        )?);
+    drop(doc);
+    let same_document = Rc::ptr_eq(&source_host, &cap.host);
+    if !same_document {
+        let origin = |host: &DomHost| {
+            host.doc
+                .borrow()
+                .url
+                .as_deref()
+                .and_then(|url| donnatella_net::Url::parse(url).ok())
+        };
+        clean &= origin(&source_host)
+            .zip(origin(&cap.host))
+            .is_some_and(|(source, target)| source.same_http_origin(&target));
     }
     let default_source = [0.0, 0.0, f64::from(size.0), f64::from(size.1)];
     let (src, dst) = match (count, coordinates) {
@@ -474,39 +509,65 @@ pub(super) fn draw_image(
     };
     let src = Rectangle::from(src);
     let dst = Rectangle::from(dst);
-    let Some((rect, matrix)) = mapped_rect(src, dst, size) else {
+    let Some((rect, mut matrix)) = mapped_rect(src, dst, size) else {
         return Ok(JsValue::undefined());
     };
-    if !ensure_canvas(&source_host, source_node) || !ensure_canvas(&cap.host, cap.node) {
+    if !ensure_canvas(&cap.host, cap.node) {
         return Ok(JsValue::undefined());
     }
-    let source = source_host.canvases.borrow()[&source_node].surface.clone();
-    let source = if Rc::ptr_eq(&source_host, &cap.host) && source_node == cap.node {
-        // Freeze overlapping self-copies before writing to the destination.
-        let copy = ImageSurface::create(Format::ARgb32, size.0 as i32, size.1 as i32);
-        let Ok(copy) = copy else {
+    let source = if let Some(bitmap) = raster {
+        let raster_x = f64::from(bitmap.width) / f64::from(size.0);
+        let raster_y = f64::from(bitmap.height) / f64::from(size.1);
+        matrix = Matrix::new(
+            matrix.xx() * raster_x,
+            0.0,
+            0.0,
+            matrix.yy() * raster_y,
+            matrix.x0() * raster_x,
+            matrix.y0() * raster_y,
+        );
+        let Ok(surface) = surface_from_rgba(
+            (bitmap.width as i32, bitmap.height as i32),
+            bitmap.rgba.chunks_exact(4),
+        ) else {
             return Ok(JsValue::undefined());
         };
-        let Ok(draw) = Drawing::new(&copy) else {
-            return Ok(JsValue::undefined());
-        };
-        if draw
-            .set_source_surface(&source, 0.0, 0.0)
-            .and_then(|()| draw.paint())
-            .is_err()
-        {
+        surface
+    } else {
+        if !ensure_canvas(&source_host, source_node) {
             return Ok(JsValue::undefined());
         }
-        copy
-    } else {
-        source
+        let canvases = source_host.canvases.borrow();
+        let canvas = &canvases[&source_node];
+        clean &= canvas.origin_clean;
+        let source = canvas.surface.clone();
+        if same_document && source_node == cap.node {
+            let Some(copy) = copy_image_surface(&source, size) else {
+                return Ok(JsValue::undefined());
+            };
+            copy
+        } else {
+            source
+        }
     };
-    let canvases = cap.host.canvases.borrow();
-    let canvas = &canvases[&cap.node];
+    let mut canvases = cap.host.canvases.borrow_mut();
+    let canvas = canvases
+        .get_mut(&cap.node)
+        .expect("destination canvas ensured");
     if paint_image(canvas, &source, rect, matrix) {
+        canvas.origin_clean &= clean;
         cap.host.mark_dirty();
     }
     Ok(JsValue::undefined())
+}
+
+fn copy_image_surface(source: &ImageSurface, size: (u32, u32)) -> Option<ImageSurface> {
+    // Freeze overlapping self-copies before writing to the destination.
+    let copy = ImageSurface::create(Format::ARgb32, size.0 as i32, size.1 as i32).ok()?;
+    let draw = Drawing::new(&copy).ok()?;
+    draw.set_source_surface(source, 0.0, 0.0).ok()?;
+    draw.paint().ok()?;
+    Some(copy)
 }
 
 fn mapped_rect(src: Rectangle, dst: Rectangle, size: (u32, u32)) -> Option<(Rectangle, Matrix)> {

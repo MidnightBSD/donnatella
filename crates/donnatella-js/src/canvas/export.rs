@@ -111,6 +111,7 @@ pub(crate) fn data_url(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let format = Format::from_args(args, ctx)?;
+    super::require_origin_clean(cap, ctx)?;
     let url = snapshot(cap)
         .and_then(|bitmap| format.encode(&bitmap))
         .map_or_else(
@@ -131,6 +132,7 @@ pub(crate) fn to_blob(
         .and_then(JsValue::as_callable)
         .ok_or_else(|| JsNativeError::typ().with_message("Canvas toBlob expects a callback"))?;
     let format = Format::from_args(&args[1..], ctx)?;
+    super::require_origin_clean(cap, ctx)?;
     let bitmap = snapshot(cap);
     cap.host.canvas_blob_tasks.borrow_mut().push(BlobTask {
         callback,

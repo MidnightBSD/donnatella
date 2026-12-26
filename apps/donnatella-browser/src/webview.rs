@@ -33,7 +33,7 @@ pub struct PageState {
     pub js_cache: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     /// Decoded images (resolved URL -> image, None = failed), cached.
     pub img_cache: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, Option<donnatella_render::Image>>>>,
+        std::sync::Mutex<std::collections::HashMap<String, Option<donnatella_render::DecodedImageResource>>>>,
     /// Width waiting for the debounced resize re-render.
     pub pending_width: Cell<Option<f64>>,
     pub resize_scheduled: Cell<bool>,

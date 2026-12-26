@@ -66,3 +66,123 @@ fn draw_image_clips_source_and_snapshots_overlapping_self_copies() {
         .unwrap();
     assert_eq!(result.as_boolean(), Some(true));
 }
+
+#[test]
+fn detached_images_draw_decoded_export_pixels_and_follow_up_loads() {
+    let mut engine = engine();
+    let pending = engine.eval(r#"
+        var c = document.getElementById('source');
+        var ctx = c.getContext('2d');
+        ctx.fillStyle = '#f00';
+        ctx.fillRect(0, 0, 3, 4);
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(3, 0, 3, 4);
+        var url = c.toDataURL();
+        var dest = document.getElementById('dest').getContext('2d');
+        dest.imageSmoothingEnabled = false;
+        var image = new Image(7, 4);
+        var loads = 0;
+        var interfaces = image instanceof Image && image instanceof HTMLImageElement && image.width === 7;
+        image.onload = function(event) {
+            interfaces &&= this === image && event.target === image && image.complete && image.naturalWidth === 3;
+            dest.drawImage(image, 0, 0);
+            const second = document.createElement('img');
+            second.onload = () => {
+                dest.drawImage(second, 3, 0, 3, 4, 3, 0, 3, 4);
+                ++loads;
+            };
+            second.src = url;
+            ++loads;
+        };
+        image.srcset = url + ' 2x';
+        image.src = url;
+        dest.drawImage(image, 0, 0);
+        !image.complete && String(dest.getImageData(0, 0, 1, 1).data) === '0,0,0,0';
+    "#).unwrap();
+    assert_eq!(pending.as_boolean(), Some(true));
+    let client = donnatella_net::Client::default();
+    let viewport = donnatella_render::ImageViewport {
+        width: 800.0,
+        height: None,
+        device_pixel_ratio: 2.0,
+    };
+    engine
+        .pump_image_tasks(viewport, &|url| {
+            donnatella_render::fetch_decoded_image(&client, url, false)
+        })
+        .unwrap();
+    let drawn = engine.eval(r#"
+        const pixel = (x,y) => String(dest.getImageData(x,y,1,1).data);
+        const valid = interfaces && loads === 2 && pixel(0,0) === '255,0,0,255' &&
+            pixel(2,0) === '0,255,0,255' && pixel(2,2) === '0,0,0,0' && pixel(5,3) === '0,255,0,255';
+        image.srcset = '';
+        image.src = 'data:,broken-image';
+        dest.drawImage(image, 6, 0);
+        valid && pixel(6,0) === '0,0,0,0';
+    "#).unwrap();
+    assert_eq!(drawn.as_boolean(), Some(true));
+    engine
+        .pump_image_tasks(viewport, &|url| {
+            donnatella_render::fetch_decoded_image(&client, url, false)
+        })
+        .unwrap();
+    let broken = engine
+        .eval("try { dest.drawImage(image, 0, 0); '' } catch (error) { error.name }")
+        .unwrap();
+    assert_eq!(
+        broken.as_string().unwrap().to_std_string_lossy(),
+        "InvalidStateError"
+    );
+}
+
+#[test]
+fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
+    let mut engine = engine();
+    let image = engine
+        .host
+        .doc
+        .borrow_mut()
+        .create_element("img", donnatella_dom::Namespace::Html);
+    engine
+        .host
+        .doc
+        .borrow_mut()
+        .set_attribute(image, "id", "foreign");
+    let body = engine.host.doc.borrow().body().unwrap();
+    engine.host.doc.borrow_mut().append_child(body, image);
+    engine
+        .update_image_requests([(
+            image,
+            donnatella_js::ImageRequest {
+                url: "https://other.example/image.png".into(),
+                natural_size: Some((1, 1)),
+                bitmap: Some(donnatella_render::Image {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 128, 32, 255].into(),
+                }),
+                origin_clean: false,
+            },
+        )])
+        .unwrap();
+    let guarded = engine.eval(r#"
+        const source = document.getElementById('source');
+        const dest = document.getElementById('dest');
+        const image = document.getElementById('foreign');
+        const ctx = source.getContext('2d');
+        const copy = dest.getContext('2d');
+        const secure = fn => { try { fn(); return false; } catch (e) { return e.name === 'SecurityError'; } };
+        ctx.drawImage(image, 100, 0, 1, 1, 0, 0, 1, 1);
+        const skipped = ctx.getImageData(0, 0, 1, 1).data[3] === 0;
+        ctx.drawImage(image, 0, 0);
+        copy.drawImage(source, 0, 0);
+        const guarded = secure(() => ctx.getImageData(0, 0, 1, 1)) && secure(() => source.toDataURL()) &&
+            secure(() => source.toBlob(() => { throw Error('must not queue'); })) && secure(() => dest.toDataURL());
+        ctx.clearRect(0, 0, 6, 4);
+        const stillTainted = secure(() => source.toDataURL());
+        source.width = source.width;
+        skipped && guarded && stillTainted && source.toDataURL().startsWith('data:image/png') && secure(() => dest.toDataURL());
+    "#).unwrap();
+    assert_eq!(guarded.as_boolean(), Some(true));
+    assert_eq!(engine.pump_timers().unwrap(), 0);
+}

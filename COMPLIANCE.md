@@ -915,20 +915,23 @@ unsupported MIME types. JPEG accepts numeric quality and composites alpha
 onto black. Empty canvases return `data:,` or a deferred callback with `null`.
 `toBlob()` preserves the pixels at call time and delivers an immutable Blob
 with byte, text, and slice access through the existing task pump. The exporter
-supports 8-bit canvas pixels. Blob streams, object URLs, and origin taint for
-external-image sources remain open, along with patterns and WebGL.
+supports 8-bit canvas pixels. Blob streams, object URLs, patterns, and WebGL
+remain open.
 
-At WPT revision `078ddfbdf5`, 19 canvas export assertion bodies passed through
-the headless script adapter. Six cases depending on image drawing or another
-browsing realm were skipped. Rust integration tests decode the exported PNG
-and JPEG and check pixels, dimensions, and asynchronous Blob behavior.
-A headless render reloaded the generated PNG data URL through an `img`
-and verified the original red and blue pixels.
+`drawImage()` accepts an HTML canvas or a decoded HTML image, including a
+detached `new Image()` loaded from a canvas export. Image elements use the
+browser's normal resource loader and their selected image density. Source
+cropping, destination scaling, clipping, transforms, opacity, image smoothing,
+and overlapping canvas self-copies are supported. SVG image elements, video
+frames, ImageBitmap, and OffscreenCanvas remain open.
 
-`drawImage()` can copy an HTML canvas, including detached canvases and
-overlapping self-copies. It supports source cropping, destination scaling,
-clip, transforms, opacity, and the image smoothing switch. This path does
-not yet import image elements, video frames, ImageBitmap, or OffscreenCanvas.
+Drawing cross-origin or local-file pixels taints the output and any canvas
+that copies it. A redirect that leaves the document origin still taints the
+canvas if the final image comes from the document origin. `getImageData()`,
+`toDataURL()`, and `toBlob()` throw `SecurityError` for a tainted bitmap.
+Changing the bitmap dimensions resets it. Same-origin HTTP(S) and `data:`
+images allow readback. CORS-enabled cross-origin readback remains open, and
+HTTP pages cannot load local files through the image loader.
 `ImageData` supports sRGB 8-bit RGBA, with creation, readback, and dirty
 rectangle writes. Writes replace pixels directly and preserve the current
 transform, clip, and path. Float16 and wider color spaces remain open.
@@ -936,7 +939,12 @@ transform, clip, and path. Float16 and wider color spaces remain open.
 At WPT revision `078ddfbdf5`, 64 adapted raster cases passed. Two cases that
 require OffscreenCanvas or ImageBitmap were skipped. A headless render
 verified the original red, green, and blue pixel values after a detached
-canvas copy and CSS scaling.
+canvas copy and CSS scaling. The image-source and export adapter run passed
+39 cases, including all 24 single-realm export cases and the five PNG/JPEG
+roundtrips. Twenty-four cases requiring ImageBitmap, OffscreenCanvas, a
+second realm, or delayed GIF timing were skipped. A two-origin loopback run
+verified same-origin pixels, redirect provenance, taint propagation, and
+rejection of a local-file image requested by an HTTP document.
 [HTML canvas](https://html.spec.whatwg.org/multipage/canvas.html).
 
 ## Legacy HTML blink element

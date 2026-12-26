@@ -199,6 +199,14 @@ impl Url {
         self.port.or_else(|| default_port(&self.scheme))
     }
 
+    /// Compare the tuple origins of two HTTP(S) URLs.
+    pub fn same_http_origin(&self, other: &Self) -> bool {
+        matches!(self.scheme(), "http" | "https")
+            && self.scheme() == other.scheme()
+            && self.host == other.host
+            && self.port_or_default() == other.port_or_default()
+    }
+
     /// Authority for Host header / TLS SNI: host[:port] with explicit port.
     pub fn authority(&self) -> String {
         let host = self.host_str();

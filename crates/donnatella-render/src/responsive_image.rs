@@ -31,6 +31,9 @@ impl SelectedImage {
             1.0
         };
         let css_pixels = |pixels| {
+            if pixels == 0 {
+                return 0;
+            }
             (f64::from(pixels) / density)
                 .round()
                 .clamp(1.0, f64::from(u32::MAX)) as u32
@@ -345,10 +348,19 @@ pub fn select_image_sources(
     doc: &Document,
     viewport: ImageViewport,
 ) -> HashMap<NodeId, SelectedImage> {
+    select_image_requests(doc, viewport, &[])
+}
+
+/// Select both document images and detached elements tracked by the script engine.
+pub fn select_image_requests(
+    doc: &Document,
+    viewport: ImageViewport,
+    script_images: &[NodeId],
+) -> HashMap<NodeId, SelectedImage> {
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = document_base(doc, document_url.as_ref());
     let mut sources = HashMap::new();
-    for node in doc.get_elements_by_tag_name("img") {
+    for node in doc.get_elements_by_tag_name("img").into_iter().chain(script_images.iter().copied()) {
         if !is_html(doc, node, "img") {
             continue;
         }

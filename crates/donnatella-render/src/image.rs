@@ -5,6 +5,7 @@
 //! (e.g. `donnatella_net::fetch`), so this crate stays usable offline and in tests.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cairo::{Context, Format, ImageSurface};
 use donnatella_dom::{Document, NodeId};
@@ -14,7 +15,7 @@ use donnatella_dom::{Document, NodeId};
 pub struct Image {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
 }
 
 impl Image {
@@ -35,7 +36,7 @@ pub fn decode_image(bytes: &[u8]) -> Option<Image> {
     Some(Image {
         width: w,
         height: h,
-        rgba: rgba.into_raw(),
+        rgba: rgba.into_raw().into(),
     })
 }
 
@@ -61,7 +62,7 @@ pub fn decode_favicon(bytes: &[u8], size: u32) -> Option<Image> {
         image.into_rgba8()
     };
     let (width, height) = rgba.dimensions();
-    (width > 0 && height > 0).then(|| Image { width, height, rgba: rgba.into_raw() })
+    (width > 0 && height > 0).then(|| Image { width, height, rgba: rgba.into_raw().into() })
 }
 
 /// SVG detection: leading whitespace/XML decl followed by an `<svg` tag
@@ -99,13 +100,48 @@ pub fn collect_images(
 
 /// Fetch a paint resource while keeping HTTP redirects within HTTP(S).
 pub fn fetch_paint_resource(client: &donnatella_net::Client, url: &str) -> Option<Vec<u8>> {
+    fetch_paint_response(client, url).map(|response| response.body)
+}
+
+fn fetch_paint_response(client: &donnatella_net::Client, url: &str) -> Option<donnatella_net::FetchResponse> {
     let parsed = donnatella_net::Url::parse(url).ok()?;
     let response = match parsed.scheme() {
         "http" | "https" => donnatella_net::fetch_http_with(client, url),
         "file" | "data" => donnatella_net::fetch_with(client, url),
         _ => return None,
     }.ok()?;
-    (200..300).contains(&response.status).then_some(response.body)
+    (200..300).contains(&response.status).then_some(response)
+}
+
+/// Shared pixels and fetch provenance for painting and canvas imports.
+#[derive(Clone)]
+pub struct DecodedImageResource {
+    pub image: Image,
+    final_url: donnatella_net::Url,
+    crossed_origin: bool,
+}
+
+impl DecodedImageResource {
+    pub fn origin_clean(&self, document_url: Option<&donnatella_net::Url>) -> bool {
+        !self.crossed_origin && (self.final_url.scheme() == "data"
+            || document_url.is_some_and(|document| document.same_http_origin(&self.final_url)))
+    }
+}
+
+pub fn fetch_decoded_image(
+    client: &donnatella_net::Client,
+    url: &str,
+    allow_file: bool,
+) -> Option<DecodedImageResource> {
+    if !allow_file && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {
+        return None;
+    }
+    let response = fetch_paint_response(client, url)?;
+    Some(DecodedImageResource {
+        image: decode_image(&response.body)?,
+        final_url: response.final_url,
+        crossed_origin: response.crossed_origin,
+    })
 }
 
 /// Load only the winning resource for each element. The loader may reuse

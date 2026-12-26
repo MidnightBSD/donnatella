@@ -94,6 +94,7 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
 
     Ok(FetchResponse {
         final_url: url,
+        crossed_origin: false,
         status,
         reason: String::new(),
         version: "HTTP/2".into(),
