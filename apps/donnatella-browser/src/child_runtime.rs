@@ -8,6 +8,7 @@ use std::time::Duration;
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 
+use crate::child_events;
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse};
 
 pub(crate) enum Source<'a> {
@@ -58,6 +59,8 @@ struct Child {
     source: Arc<str>,
     document: ChildDocument,
     viewport: [u32; 2],
+    token: Arc<()>,
+    events: child_events::State,
 }
 
 enum ChildDocument {
@@ -181,6 +184,8 @@ impl Child {
             source: markup,
             document,
             viewport,
+            token: Arc::default(),
+            events: child_events::State::default(),
         })
     }
 
@@ -196,6 +201,7 @@ impl Child {
                 let _ = engine.pump_animation_frame();
                 report(engine);
                 engine.take_dirty();
+                self.events.sync_script_values(engine);
                 engine.host.doc.borrow().clone()
             }
             ChildDocument::Static(document) => document.clone(),
@@ -261,6 +267,20 @@ impl ChildDocuments {
         dirty
     }
 
+    pub(crate) fn interact(
+        &mut self,
+        source: NodeId,
+        token: &Arc<()>,
+        action: child_events::Action,
+    ) -> Option<child_events::Result> {
+        let child = self.slots.get_mut(&source)?;
+        if !Arc::ptr_eq(&child.token, token) {
+            return None;
+        }
+        let engine = child.document.engine_mut()?;
+        Some(child.events.interact(engine, action))
+    }
+
     pub(crate) fn render(
         &mut self,
         node: NodeId,
@@ -303,7 +323,16 @@ impl ChildDocuments {
         let document = child.snapshot(viewport, margins);
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
-        embedded::paint_embedded_document(document, body, viewport, &security_url, load)
+        let mut snapshot =
+            embedded::paint_embedded_document(document, body, viewport, &security_url, load)?;
+        if child.document.engine().is_some() {
+            snapshot.runtime = Some(child_events::Snapshot {
+                token: child.token.clone(),
+                forms: child.events.forms.clone(),
+                revision: child.events.revision,
+            });
+        }
+        Some(snapshot)
     }
 }
 

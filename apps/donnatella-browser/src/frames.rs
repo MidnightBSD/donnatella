@@ -274,6 +274,8 @@ pub(crate) struct FrameContent {
     pub forms: FormState,
     pub source: Arc<str>,
     pub document_token: Arc<()>,
+    pub scripted: bool,
+    pub revision: u64,
 }
 
 /// Visible fragments of a sequentially focusable child element.
@@ -468,6 +470,7 @@ pub(crate) struct FrameState {
     pub inline_posts: InlinePosts,
     pub scene: Option<crate::frame_scroll::Scene>,
     pub presented: u64,
+    presented_documents: HashMap<NodeId, Arc<()>>,
     pub reset_on_render: HashSet<NodeId>,
     pub child_epochs: HashMap<NodeId, u64>,
     focused_element: Option<ChildElementFocus>,
@@ -613,6 +616,10 @@ impl FrameState {
         });
     }
 
+    pub(crate) fn focused_node(&self, frame: NodeId) -> Option<NodeId> {
+        self.selected_node(self.child(frame)?)
+    }
+
     pub(crate) fn focused_control(&self, frame: NodeId) -> Option<NodeId> {
         let child = self.child(frame)?;
         let selected = self.selected_node(child)?;
@@ -623,11 +630,29 @@ impl FrameState {
         self.content.iter_mut().find(|frame| frame.slot.node == node)
     }
 
+    pub(crate) fn present(&mut self, generation: u64) {
+        self.presented = generation;
+        self.presented_documents = self.content.iter()
+            .map(|frame| (frame.slot.node, frame.document_token.clone()))
+            .collect();
+    }
+
+    /// An ordinary repaint keeps the displayed document valid for an action.
+    /// A published replacement must wait until the new pixels are presented.
+    pub(crate) fn child_was_presented(&self, frame: &FrameContent) -> bool {
+        self.has_child_document(frame.slot.node, &frame.document_token)
+            && self.presented_documents.get(&frame.slot.node)
+                .is_some_and(|token| Arc::ptr_eq(token, &frame.document_token))
+    }
+
     /// A native chooser may outlive the child that opened it. A resize can
     /// replace the raster, while navigation must replace the document token.
     pub(crate) fn child_document_is_current(&self, node: NodeId, token: &Arc<()>) -> bool {
-        self.presented == self.generation && !self.reset_on_render.contains(&node)
-            && self.child(node).is_some_and(|frame| Arc::ptr_eq(&frame.document_token, token))
+        self.presented == self.generation && self.has_child_document(node, token)
+    }
+
+    pub(crate) fn has_child_document(&self, node: NodeId, token: &Arc<()>) -> bool {
+        !self.reset_on_render.contains(&node) && self.child(node).is_some_and(|frame| Arc::ptr_eq(&frame.document_token, token))
     }
 
     pub(crate) fn form_states(&self) -> FormSnapshots {
@@ -797,8 +822,14 @@ impl FrameContent {
         let same_base = self.base_url == snapshot.base_url
             || crate::fragment::same_document(&self.base_url, &snapshot.base_url);
         if same_document && same_base && self.source == snapshot.source {
-            self.document_token = snapshot.document_token.clone();
-            self.forms = snapshot.forms.clone();
+            if self.scripted {
+                if !Arc::ptr_eq(&self.document_token, &snapshot.document_token) {
+                    return;
+                }
+            } else {
+                self.document_token = snapshot.document_token.clone();
+                self.forms = snapshot.forms.clone();
+            }
             let location_changed = self.document.url != snapshot.url;
             if location_changed {
                 self.document.set_url(snapshot.url.clone());
@@ -812,13 +843,24 @@ impl FrameContent {
     }
 
     fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<(Target, String)> {
-        let [child_x, child_y] = self.child_position(x, y)?;
+        self.link_from_hit(slots, self.hit_at(x, y)?)
+    }
+
+    pub(crate) fn link_from_hit(&self, slots: &[FrameSlot], node: NodeId) -> Option<(Target, String)> {
+        self.resolve_link(slots, self.link_node(node)?)
+    }
+
+    pub(crate) fn link_node(&self, mut node: NodeId) -> Option<NodeId> {
         let doc = &self.document;
-        let mut node = donnatella_layout::hit_test_visible_overflow(&self.tree.root, child_x, child_y)?;
+        if node as usize >= doc.node_count() || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+            || !doc.dialog_allows_interaction(node)
+        {
+            return None;
+        }
         while !crate::link_focus::is_link(doc, node) {
             node = doc.parent(node)?;
         }
-        self.resolve_link(slots, node)
+        Some(node)
     }
 
     fn resolve_link(&self, slots: &[FrameSlot], node: NodeId) -> Option<(Target, String)> {
@@ -910,15 +952,21 @@ mod navigation_tests {
         let original = frame(html, 200);
         let token = original.document_token.clone();
         let mut state = FrameState { content: vec![original], ..Default::default() };
+        state.present(0);
+        assert!(state.child_was_presented(&state.content[0]));
         assert!(state.child_document_is_current(1, &token));
         assert!(state.advance_element_focus(1, false).is_some());
         assert!(state.focused_control(1).is_some());
 
+        state.generation = 1;
+        assert!(state.child_was_presented(&state.content[0]));
         let snapshots = state.form_states();
         let metrics = donnatella_render::PangoMetrics::new();
         let mut resized = frame(html, 320);
         resized.restore_forms(&snapshots, &metrics);
         state.content = vec![resized];
+        assert!(state.child_was_presented(&state.content[0]));
+        state.present(1);
         assert!(state.child_document_is_current(1, &token));
 
         state.navigate_get(1, url.into());
@@ -927,6 +975,7 @@ mod navigation_tests {
         navigated.restore_forms(&state.form_states(), &metrics);
         state.content = vec![navigated];
         state.reset_on_render.clear();
+        assert!(!state.child_was_presented(&state.content[0]));
         assert!(!state.child_document_is_current(1, &token));
 
         let token = state.content[0].document_token.clone();

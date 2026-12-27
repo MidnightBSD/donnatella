@@ -380,7 +380,14 @@ impl JsEngine {
     /// Deliver a user's action to the page's handlers. Returns whether one of
     /// them canceled the default action.
     pub fn dispatch_ui_event(&mut self, node: NodeId, event: UiEvent) -> JsResult<bool> {
-        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event)?;
+        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, None)?;
+        self.ctx.run_jobs()?;
+        Ok(canceled)
+    }
+
+    /// Deliver a native keyboard event with the DOM key value.
+    pub fn dispatch_keyboard_event(&mut self, node: NodeId, event: UiEvent, key: &str) -> JsResult<bool> {
+        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, Some(key))?;
         self.ctx.run_jobs()?;
         Ok(canceled)
     }

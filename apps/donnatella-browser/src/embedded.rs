@@ -22,17 +22,23 @@ pub(crate) struct EmbeddedDocument {
     offset: [f64; 2],
     paint: ChildPaint,
     source: Arc<str>,
+    pub(crate) runtime: Option<crate::child_events::Snapshot>,
 }
 
 impl EmbeddedDocument {
     pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
         let targets = crate::frames::child_focus_targets(&self.document, &self.tree);
+        let scripted = self.runtime.is_some();
+        let (document_token, forms, revision) = self.runtime
+            .map_or_else(Default::default, |snapshot| (snapshot.token, snapshot.forms, snapshot.revision));
         crate::frames::FrameContent {
             slot,
             targets,
             source: self.source,
-            document_token: Arc::new(()),
-            forms: Default::default(),
+            document_token,
+            scripted,
+            forms,
+            revision,
             base_url: self.base_url,
             document: self.document,
             tree: self.tree,
@@ -235,6 +241,7 @@ pub(crate) fn paint_embedded_document(
         paint,
         offset,
         source,
+        runtime: None,
     })
 }
 
@@ -538,8 +545,10 @@ mod tests {
         parent.set_url(Some("https://example.test/container#target".into()));
         let node = parent.get_elements_by_tag_name("iframe")[0];
         let slot = crate::frames::FrameSlot { node, name: None, src: None, bounds: [0.0, 0.0, 300.0, 150.0] };
-        let render_local = |parent: &Document| {
-            load_iframe_fixture(parent, &|_| None, &|_| None, &|_| None, &HashMap::new(), &HashMap::new())
+        let mut children = crate::child_runtime::ChildDocuments::default();
+        let mut render_local = |parent: &Document| {
+            load_iframe_documents(parent, &|_| None, &|_| None, &|_| None, &HashMap::new(),
+                &HashMap::new(), &HashMap::new(), &mut children)
                 .remove(&node).unwrap().into_frame(slot.clone())
         };
         let local = render_local(&parent);

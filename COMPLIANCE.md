@@ -1370,10 +1370,17 @@ scripts. The child receives
 `DOMContentLoaded`, `load`, and viewport resize events. Isolated GTK
 fixtures verified sandboxed `srcdoc`, timers and resize in an HTML4 frame,
 and script execution from a POST receipt without replaying the request.
-Child inputs and links still use native browser handling. Child
-script-driven navigation,
-storage and network APIs, cross-frame window access, nested browsing
-contexts, scrollbars, draggable borders, and frame history remain open.
+Native interaction delivers click, focus and blur, keyboard, input, change,
+submit, and reset events to the retained child runtime. A handler can cancel
+click, keydown, beforeinput, submit, or reset before the native default runs.
+Focus, event targets, and deferred native actions are scoped to the child
+response. Isolated GTK fixtures verified cancellation in an iframe and an
+HTML4 frame, and observed script-edited form data in a permitted submission.
+Keyboard events cover routed child keys. Full key release timing, modifier
+metadata, and richer event objects remain open. Child script-driven
+navigation, storage and network APIs, cross-frame window access, nested
+browsing contexts, scrollbars, draggable borders, and frame history remain
+open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open

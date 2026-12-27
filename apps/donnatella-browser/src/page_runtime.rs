@@ -70,6 +70,14 @@ impl LiveForms {
     /// Write what changed since the last call into the live document and raise
     /// the matching events. Script changes to other fields are left alone.
     pub(crate) fn apply(&mut self, engine: &mut JsEngine, forms: &FormState) {
+        self.apply_changes(engine, forms, true);
+    }
+
+    pub(crate) fn apply_child(&mut self, engine: &mut JsEngine, forms: &FormState) {
+        self.apply_changes(engine, forms, false);
+    }
+
+    fn apply_changes(&mut self, engine: &mut JsEngine, forms: &FormState, text_keyup: bool) {
         let mut events: Vec<(NodeId, UiEvent)> = Vec::new();
         {
             let mut doc = engine.host.doc.borrow_mut();
@@ -106,7 +114,9 @@ impl LiveForms {
                     let before = value_of(&doc, node);
                     self.values.entry(path.clone()).or_insert(before);
                     events.push((node, UiEvent::notification("input")));
-                    events.push((node, UiEvent::notification("keyup")));
+                    if text_keyup {
+                        events.push((node, UiEvent::notification("keyup")));
+                    }
                 }
             }
             for (path, _) in &delta.checked {

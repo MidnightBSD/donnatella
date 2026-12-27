@@ -1,0 +1,431 @@
+//! Native interaction with the runtime for one retained child response.
+
+use std::sync::Arc;
+
+use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
+use donnatella_js::{JsEngine, UiEvent};
+use gtk4::gdk::Key;
+
+use crate::form_state::{FormState, hit_control, input_type, node_path, text_like};
+use crate::forms::{UploadedFile, form_owner, is_disabled, is_submit_button};
+use crate::frames;
+use crate::page_runtime::LiveForms;
+use crate::{ControlAction, activate_control, child_key_default, implicit_submitter};
+
+pub(crate) struct Target {
+    pub source: frames::Focus,
+    pub host: frames::InlineTarget,
+    pub token: Arc<()>,
+}
+
+pub(crate) enum Action {
+    Focus(Option<NodeId>),
+    Click {
+        hit: NodeId,
+        focus: Option<NodeId>,
+        coordinates: (u32, u32),
+    },
+    Key {
+        node: NodeId,
+        key: Key,
+    },
+    Select {
+        node: NodeId,
+        option: NodeId,
+        active: bool,
+    },
+    Files {
+        node: NodeId,
+        files: Arc<[UploadedFile]>,
+    },
+    Value {
+        node: NodeId,
+        value: String,
+    },
+}
+
+pub(crate) enum Effect {
+    None,
+    Control(ControlAction),
+    Link(NodeId),
+    Scroll(crate::frame_scroll::Motion),
+}
+
+pub(crate) struct Snapshot {
+    pub token: Arc<()>,
+    pub forms: FormState,
+    pub revision: u64,
+}
+
+pub(crate) struct Result {
+    pub revision: u64,
+    pub document: Document,
+    pub forms: FormState,
+    pub effect: Effect,
+    pub dirty: bool,
+    pub suggest: bool,
+    pub focus: Option<Option<NodeId>>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub forms: FormState,
+    pub revision: u64,
+    live: LiveForms,
+}
+
+impl State {
+    pub fn interact(&mut self, engine: &mut JsEngine, action: Action) -> Result {
+        self.sync_script_values(engine);
+        let mut suggest = false;
+        let mut focus_update = None;
+        let effect = match action {
+            Action::Focus(node) => {
+                self.focus(engine, node);
+                Effect::None
+            }
+            Action::Click {
+                hit,
+                focus,
+                coordinates,
+            } => {
+                let effect = self.click(engine, hit, coordinates);
+                if effect.is_some() {
+                    self.focus(engine, focus);
+                    focus_update = Some(focus);
+                }
+                effect.unwrap_or(Effect::None)
+            }
+            Action::Key { node, key } if interactive(&engine.host.doc.borrow(), node) => {
+                let name = key_value(key);
+                let canceled = engine
+                    .dispatch_keyboard_event(node, UiEvent::cancelable("keydown"), &name)
+                    .unwrap_or(false);
+                self.sync_script_values(engine);
+                let effect = if canceled {
+                    Effect::None
+                } else {
+                    let (effect, edited) = self.key_default(engine, node, key);
+                    suggest = edited;
+                    effect
+                };
+                self.live.apply_child(engine, &self.forms);
+                if interactive(&engine.host.doc.borrow(), node) {
+                    let _ =
+                        engine.dispatch_keyboard_event(node, UiEvent::cancelable("keyup"), &name);
+                }
+                effect
+            }
+            Action::Select {
+                node,
+                option,
+                active,
+            } => {
+                let doc = engine.host.doc.borrow();
+                if interactive(&doc, node) && doc.is_html_element(node, "select") {
+                    self.forms.select(&doc, node, option, active);
+                }
+                Effect::None
+            }
+            Action::Files { node, files } => {
+                let mut doc = engine.host.doc.borrow_mut();
+                let accepted = interactive(&doc, node)
+                    && doc.is_html_element(node, "input")
+                    && input_type(&doc, node) == "file"
+                    && !is_disabled(&doc, node);
+                if accepted {
+                    if let Some(file) = files.first() {
+                        doc.set_attribute(node, "value", &file.name);
+                    } else {
+                        doc.remove_attribute(node, "value");
+                    }
+                    self.forms.files.insert(node_path(&doc, node), files);
+                }
+                drop(doc);
+                if accepted {
+                    let _ = engine.dispatch_ui_event(node, UiEvent::notification("input"));
+                    let _ = engine.dispatch_ui_event(node, UiEvent::notification("change"));
+                }
+                Effect::None
+            }
+            Action::Value { node, value } => {
+                let doc = engine.host.doc.borrow();
+                if interactive(&doc, node) {
+                    self.forms.set_value(&doc, node, value);
+                }
+                Effect::None
+            }
+            Action::Key { .. } => Effect::None,
+        };
+        self.live.apply_child(engine, &self.forms);
+        self.sync_script_values(engine);
+        let _ = engine.pump_timers();
+        self.sync_script_values(engine);
+        self.revision += 1;
+        Result {
+            revision: self.revision,
+            document: engine.host.doc.borrow().clone(),
+            forms: self.forms.clone(),
+            effect,
+            dirty: engine.take_dirty(),
+            suggest,
+            focus: focus_update,
+        }
+    }
+
+    pub(crate) fn sync_script_values(&mut self, engine: &JsEngine) {
+        for (path, _, value) in self.live.script_values(&engine.host.doc.borrow()) {
+            self.forms.values.insert(path, value);
+        }
+    }
+
+    fn focus(&mut self, engine: &mut JsEngine, node: Option<NodeId>) {
+        self.forms.focus = {
+            let doc = engine.host.doc.borrow();
+            node.filter(|&node| interactive(&doc, node) && !is_disabled(&doc, node))
+                .map(|node| node_path(&doc, node))
+        };
+        self.live.apply_child(engine, &self.forms);
+    }
+
+    /// None denotes a canceled click. Resolve the target a second time after
+    /// its listeners, since they can remove or disable their own control.
+    fn click(
+        &mut self,
+        engine: &mut JsEngine,
+        hit: NodeId,
+        coordinates: (u32, u32),
+    ) -> Option<Effect> {
+        {
+            let doc = engine.host.doc.borrow();
+            if !interactive(&doc, hit)
+                || hit_control(&doc, hit).is_some_and(|node| is_disabled(&doc, node))
+            {
+                return Some(Effect::None);
+            }
+        }
+        if send(engine, hit, "click") {
+            return None;
+        }
+        let node = {
+            let doc = engine.host.doc.borrow();
+            if !interactive(&doc, hit) {
+                return Some(Effect::None);
+            }
+            hit_control(&doc, hit)
+        };
+        let Some(node) = node else {
+            return Some(Effect::Link(hit));
+        };
+        if self.cancel_form_default(engine, node) {
+            return Some(Effect::None);
+        }
+        self.sync_script_values(engine);
+        let mut doc = engine.host.doc.borrow().clone();
+        Some(if interactive(&doc, node) {
+            Effect::Control(activate_control(
+                &mut doc,
+                &mut self.forms,
+                node,
+                coordinates,
+            ))
+        } else {
+            Effect::None
+        })
+    }
+
+    fn cancel_form_default(&self, engine: &mut JsEngine, node: NodeId) -> bool {
+        let event = {
+            let doc = engine.host.doc.borrow();
+            if !interactive(&doc, node) || is_disabled(&doc, node) {
+                return true;
+            }
+            form_owner(&doc, node).and_then(|form| {
+                if is_submit_button(&doc, node) {
+                    Some((form, "submit"))
+                } else if input_type(&doc, node) == "reset" {
+                    Some((form, "reset"))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((form, kind)) = event else {
+            return false;
+        };
+        if send(engine, form, kind) {
+            return true;
+        }
+        let doc = engine.host.doc.borrow();
+        !interactive(&doc, node)
+            || form_owner(&doc, node) != Some(form)
+            || if kind == "submit" {
+                !is_submit_button(&doc, node)
+            } else {
+                input_type(&doc, node) != "reset"
+            }
+    }
+
+    fn key_default(&mut self, engine: &mut JsEngine, node: NodeId, key: Key) -> (Effect, bool) {
+        let doc = engine.host.doc.borrow().clone();
+        if !interactive(&doc, node) || is_disabled(&doc, node) {
+            return (Effect::None, false);
+        }
+        let enter = matches!(key, Key::Return | Key::KP_Enter);
+        let text = text_like(&doc, node);
+        if enter && text && !doc.is_html_element(node, "textarea") {
+            let Some((form, submitter)) = implicit_submitter(&doc, node) else {
+                return (Effect::None, false);
+            };
+            let button = submitter.map(|submitter| submitter.node);
+            if button.is_some_and(|button| send(engine, button, "click")) {
+                return (Effect::None, false);
+            }
+            let doc = engine.host.doc.borrow().clone();
+            let same_submission = |doc| {
+                implicit_submitter(doc, node).is_some_and(|(after, submitter)| {
+                    after == form && submitter.map(|submitter| submitter.node) == button
+                })
+            };
+            if !same_submission(&doc)
+                || send(engine, form, "submit")
+                || !same_submission(&engine.host.doc.borrow())
+            {
+                return (Effect::None, false);
+            }
+        } else if enter && !text || key == Key::space && frames::form_control(&doc, node) && !text {
+            return (
+                self.click(engine, node, (0, 0)).unwrap_or(Effect::None),
+                false,
+            );
+        } else if text
+            && (enter
+                || key == Key::BackSpace
+                || key.to_unicode().is_some_and(|ch| !ch.is_control()))
+        {
+            if send(engine, node, "beforeinput") {
+                return (Effect::None, false);
+            }
+        }
+        self.sync_script_values(engine);
+        let mut doc = engine.host.doc.borrow().clone();
+        if !interactive(&doc, node) {
+            return (Effect::None, false);
+        }
+        let previous = text.then(|| self.forms.current_value(&doc, node));
+        let action = frames::form_control(&doc, node)
+            .then(|| child_key_default(&mut doc, &mut self.forms, node, key))
+            .flatten();
+        let changed = previous.is_some_and(|value| value != self.forms.current_value(&doc, node));
+        let effect = action
+            .map(Effect::Control)
+            .or_else(|| crate::frame_scroll::Motion::from_key(key).map(Effect::Scroll))
+            .unwrap_or(Effect::None);
+        (effect, changed)
+    }
+}
+
+fn interactive(doc: &Document, node: NodeId) -> bool {
+    (node as usize) < doc.node_count()
+        && doc.is_in_subtree(node, DOCUMENT_NODE)
+        && crate::form_state::disclosure_visible(doc, node)
+        && doc.dialog_allows_interaction(node)
+}
+
+fn send(engine: &mut JsEngine, node: NodeId, kind: &'static str) -> bool {
+    engine
+        .dispatch_ui_event(node, UiEvent::cancelable(kind))
+        .unwrap_or(false)
+}
+
+fn key_value(key: Key) -> String {
+    match key {
+        Key::Return | Key::KP_Enter => "Enter".into(),
+        Key::Left => "ArrowLeft".into(),
+        Key::Right => "ArrowRight".into(),
+        Key::Up => "ArrowUp".into(),
+        Key::Down => "ArrowDown".into(),
+        Key::BackSpace => "Backspace".into(),
+        _ => key
+            .to_unicode()
+            .filter(|ch| !ch.is_control())
+            .map(|ch| ch.to_string())
+            .or_else(|| key.name().map(|name| name.to_string()))
+            .unwrap_or_else(|| "Unidentified".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_handlers_cancel_default_actions_and_see_live_form_values() {
+        let doc = donnatella_html::parse(
+            r#"<form id=f><input id=i name=q><button id=reset type=reset>Reset</button>
+               <button id=submit>Submit</button></form>
+               <a id=link href='/link' onclick='return false'>Link</a>
+               <script>
+                 const el = id => document.getElementById(id);
+                 let seen = [];
+                 el('i').addEventListener('keydown', e => {
+                     if (e.key === 'x') e.preventDefault();
+                     else return false;
+                 });
+                 el('i').addEventListener('input', e => seen.push(e.target.value));
+                 el('f').addEventListener('reset', e => { e.preventDefault(); seen.push('reset'); });
+                 el('f').addEventListener('submit', e => { e.preventDefault(); seen.push('submit'); });
+               </script>"#,
+        );
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.run_document_scripts().unwrap();
+        let node = |id| engine.host.doc.borrow().get_element_by_id(id).unwrap();
+        let (field, link, reset) = (node("i"), node("link"), node("reset"));
+        let mut state = State::default();
+        state.interact(&mut engine, Action::Focus(Some(field)));
+        state.interact(
+            &mut engine,
+            Action::Key {
+                node: field,
+                key: Key::x,
+            },
+        );
+        state.interact(
+            &mut engine,
+            Action::Key {
+                node: field,
+                key: Key::a,
+            },
+        );
+        assert!(matches!(
+            state
+                .interact(
+                    &mut engine,
+                    Action::Key {
+                        node: field,
+                        key: Key::Return
+                    }
+                )
+                .effect,
+            Effect::None,
+        ));
+        let click = |hit| Action::Click {
+            hit,
+            focus: Some(hit),
+            coordinates: (0, 0),
+        };
+        assert!(matches!(
+            state.interact(&mut engine, click(link)).effect,
+            Effect::None
+        ));
+        let result = state.interact(&mut engine, click(reset));
+        assert!(matches!(result.effect, Effect::None));
+        assert_eq!(result.document.get_attribute(field, "value"), Some("a"));
+        assert!(
+            engine
+                .eval("seen.join() === 'a,submit,reset'")
+                .unwrap()
+                .to_boolean()
+        );
+    }
+}

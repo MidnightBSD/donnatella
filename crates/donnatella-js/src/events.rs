@@ -35,6 +35,7 @@ pub(crate) fn dispatch(
     host: &Rc<DomHost>,
     node: NodeId,
     event: UiEvent,
+    key: Option<&str>,
 ) -> JsResult<bool> {
     let target = target_object(ctx, host, node)?;
     let object = ObjectInitializer::new(ctx)
@@ -47,6 +48,9 @@ pub(crate) fn dispatch(
         .property(js_string!("cancelBubble"), false, Attribute::all())
         .property(js_string!("button"), 0, Attribute::all())
         .build();
+    if let Some(key) = key {
+        object.create_data_property_or_throw(js_string!("key"), JsString::from(key), ctx)?;
+    }
     for (name, method) in [
         ("preventDefault", NativeFunction::from_fn_ptr(|this, _, ctx| {
             if let Some(event) = this.as_object() {
@@ -72,15 +76,16 @@ pub(crate) fn dispatch(
         let receiver = target_object(ctx, host, id)?;
         object.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
         let mut listeners = host.listeners_for(id, event.kind);
+        let registered = listeners.len();
         if id != DOCUMENT_NODE {
             listeners.push(host.element_handler(id, event.kind));
             listeners.push(attribute_handler(ctx, host, id, event.kind));
         }
-        for listener in listeners {
+        for (index, listener) in listeners.into_iter().enumerate() {
             let Some(callback) = listener.as_callable() else { continue };
             match callback.call(&receiver, &[JsValue::from(object.clone())], ctx) {
                 // `return false` from an attribute or property handler cancels
-                Ok(result) if result.as_boolean() == Some(false) && event.cancelable => {
+                Ok(result) if index >= registered && result.as_boolean() == Some(false) && event.cancelable => {
                     object.set(js_string!("defaultPrevented"), true, true, ctx)?;
                 }
                 Ok(_) => {}
