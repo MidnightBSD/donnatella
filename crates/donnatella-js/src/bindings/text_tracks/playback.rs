@@ -1,8 +1,12 @@
 //! The text-track part of the media element's time-marches-on steps.
 
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use donnatella_dom::{NodeId, TextTrackMode};
+use donnatella_render::webvtt::{Caption, CaptionFrame};
 
 use crate::DomHost;
 
@@ -225,6 +229,63 @@ pub(crate) fn update(
         tracks: snapshots,
     });
     Ok(should_pause)
+}
+
+/// Publish active captions in track and cue order, using the same live objects
+/// as TextTrack.activeCues. The front end never holds JS objects.
+pub(crate) fn caption_frame(
+    host: &Rc<DomHost>,
+    media: NodeId,
+    ctx: &mut Context,
+) -> JsResult2<CaptionFrame> {
+    let mut frame = CaptionFrame::default();
+    if !host.doc.borrow().is_html_element(media, "video") {
+        return Ok(frame);
+    }
+    let list = media_list_for(ElCap::new(host.clone(), media), ctx)?;
+    let target = list_target(&list.into(), ctx)?;
+    let mut regions = HashMap::new();
+    for object in list_members(&target, ctx)? {
+        let track = object.downcast_ref::<TextTrack>().expect("text track");
+        let kind = track.element.as_ref().map_or(track.kind, |element| {
+            let cap = element.resolved();
+            let kind = cap.host.doc.borrow().text_track_kind(cap.node);
+            kind
+        });
+        if !kind.is_caption() || track_mode(&track) != TextTrackMode::Showing {
+            continue;
+        }
+        let known: HashSet<_> = track.active_cues.borrow().iter().cloned().collect();
+        if known.is_empty() {
+            continue;
+        }
+        let mut active: Vec<_> = track
+            .cues
+            .borrow()
+            .iter()
+            .filter(|cue| known.contains(*cue))
+            .cloned()
+            .collect();
+        sort_cues(&mut active);
+        for object in active {
+            let cue = object.downcast_ref::<Cue>().expect("track cue");
+            let region = cue.region.borrow().as_ref().map(|region| {
+                *regions.entry(region.clone()).or_insert_with(|| {
+                    let index = frame.regions.len();
+                    frame
+                        .regions
+                        .push(super::cue_settings::region_snapshot(region));
+                    index
+                })
+            });
+            frame.cues.push(Caption {
+                text: cue.text.borrow().to_std_string_lossy(),
+                settings: *cue.settings.borrow(),
+                region,
+            });
+        }
+    }
+    Ok(frame)
 }
 
 fn clear_active(object: &JsObject) {

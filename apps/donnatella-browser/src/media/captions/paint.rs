@@ -1,7 +1,5 @@
 //! Paint measured WebVTT cue boxes on the native video snapshot.
 
-use std::sync::Arc;
-
 use donnatella_render::webvtt::{CueSettings, Region};
 use gtk4::{gdk, graphene, pango, prelude::*};
 
@@ -142,25 +140,19 @@ fn draw_layout(
     snapshot.restore();
 }
 
-pub(super) fn captions<'a>(
+pub(super) fn captions(
     snapshot: &gtk4::Snapshot,
     widget: &impl IsA<gtk4::Widget>,
     viewport: Rect,
     controls: Rect,
-    visible: impl Iterator<Item = &'a DisplayCue>,
+    visible: &[DisplayCue],
+    region_settings: &[Region],
 ) {
     let mut ordinary = Vec::new();
-    let mut regions: Vec<(&Arc<Region>, Vec<&DisplayCue>)> = Vec::new();
+    let mut regions = vec![Vec::new(); region_settings.len()];
     for cue in visible {
-        if let Some(region) = &cue.cue.region {
-            if let Some((_, group)) = regions
-                .iter_mut()
-                .find(|(existing, _)| Arc::ptr_eq(existing, region))
-            {
-                group.push(cue);
-            } else {
-                regions.push((region, vec![cue]));
-            }
+        if let Some(group) = cue.region.and_then(|index| regions.get_mut(index)) {
+            group.push(cue);
         } else {
             ordinary.push(cue);
         }
@@ -169,7 +161,11 @@ pub(super) fn captions<'a>(
     snapshot.push_clip(&viewport.graphene());
     let font_size = (viewport.height * 0.05).max(1.0);
     let mut occupied = vec![controls];
-    for (region, cues) in regions {
+    for (region, cues) in region_settings
+        .iter()
+        .zip(regions)
+        .filter(|(_, cues)| !cues.is_empty())
+    {
         let bounds = placement::region_box(region, viewport);
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             continue;
@@ -177,7 +173,7 @@ pub(super) fn captions<'a>(
         let layouts: Vec<_> = cues
             .into_iter()
             .map(|cue| {
-                let settings = cue.cue.settings;
+                let settings = cue.settings;
                 let rtl = direction(&cue.text) == pango::Direction::Rtl;
                 let x = bounds.x + placement::region_cue_offset(settings, rtl, bounds.width);
                 let layout = measure(
@@ -218,7 +214,7 @@ pub(super) fn captions<'a>(
     }
 
     for cue in ordinary {
-        let settings = cue.cue.settings;
+        let settings = cue.settings;
         let writing = WritingMode::from_settings(settings);
         let vertical = writing != WritingMode::Horizontal;
         let rtl = direction(&cue.text) == pango::Direction::Rtl;

@@ -290,6 +290,11 @@ impl JsEngine {
         bindings::text_tracks::playback::update(&self.host, sample, &mut self.ctx)
     }
 
+    /// Snapshot the currently visible WebVTT cues for a native video overlay.
+    pub fn media_caption_frame(&mut self, video: NodeId) -> JsResult<donnatella_render::webvtt::CaptionFrame> {
+        bindings::text_tracks::playback::caption_frame(&self.host, video, &mut self.ctx)
+    }
+
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         self.ctx.run_jobs()?;
         self.pump_media_queries()?;

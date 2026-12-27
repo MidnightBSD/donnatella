@@ -1215,11 +1215,14 @@ box has an explicit size. Lazy poster loading and CSS object-fit overrides
 remain open. An isolated video-only GTK fixture showed the poster before
 playback and the decoded frame after activation.
 
-Video displays one WebVTT subtitles or captions track. The player prefers
-an explicitly showing markup track and otherwise selects the first eligible
-default track. It reloads captions when the selected track source changes.
-Native captions and script-driven track loading share the same fetch
-policy. HTTP(S) responses require `text/vtt`. HTTP(S) redirects are checked
+Video displays active cues from showing WebVTT subtitle and caption
+tracks, including multiple markup tracks and tracks created by scripts.
+Without an explicitly showing markup track, the first eligible default
+track is selected. Native painting uses the same cue objects and settings
+as the live DOM lists, so edits to text, position, regions, or mode take
+effect during playback and while paused. Each track is fetched through
+the document's track loader. HTTP(S) responses require `text/vtt` and
+redirects are checked
 at each hop, and the media element's `crossorigin` attribute controls
 whether a cross-origin request can proceed. Anonymous requests omit
 cookies once a cross-origin hop starts. Credentialed CORS requires an
@@ -1231,8 +1234,8 @@ active cue relative to the displayed video, including its letterbox offset.
 It uses the cue's line, position, size, alignment, and writing direction,
 and places region cues using the region's anchors, width, and line count.
 Caption placement accounts for other cue boxes and the native control bar.
-Captions use plain text. Cue styling, animated region scrolling, and display
-of multiple showing tracks remain open.
+Captions use plain text. Cue styling and animated region scrolling
+remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1258,8 +1261,8 @@ reports `readyState` and dispatches `load` or `error`. Changing the source
 clears the existing cue list immediately. An enabled track whose source
 changes during loading cancels the old request, dispatches `error` at
 `ERROR`, then starts the current source. A superseded request cannot
-publish its cues. Native captions also cancel an active HTTP request
-when their selected source changes. The live list dispatches queued `addtrack` and
+publish its cues to either scripts or the video overlay. The live list
+dispatches queued `addtrack` and
 `removetrack` notifications as `TrackEvent` objects for markup and
 programmatic tracks. Mode changes queue a coalesced `change` event.
 The list supports event listeners and the corresponding event-handler
@@ -1295,9 +1298,11 @@ A GTK smoke test with a video-only WebM verified live cue membership,
 notifications from parsed and programmatic tracks, `pauseOnExit`, and
 manual resume. A video-only GTK pixel check verified an absolute
 top-left cue, a percentage-positioned cue, an anchored region, and both
-vertical directions within the displayed picture. Geometry tests cover
-cue collision, control-bar avoidance, line and position alignment,
-and region anchors. The WPT visual reftests requiring scripted playback
+vertical directions within the displayed picture. A separate video-only
+check verified two file-backed tracks and a programmatic cue on screen
+at once, live cue edits while paused, and one fetch per WebVTT file.
+Geometry tests cover cue collision, control-bar avoidance, line and
+position alignment, and region anchors. The WPT visual reftests requiring scripted playback
 or `::cue` styling remain open, along with shared `EventTarget`
 prototype support. Scripted playback, media timing events
 such as `timeupdate`, autoplay, streaming manifests, parallel playback,

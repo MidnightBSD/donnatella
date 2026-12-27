@@ -20,6 +20,28 @@ pub struct Cue {
     pub region: Option<Arc<Region>>,
 }
 
+/// Active cues and their shared regions for one frame of a caption overlay.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CaptionFrame {
+    pub cues: Vec<Caption>,
+    pub regions: Vec<Region>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Caption {
+    pub text: String,
+    pub settings: CueSettings,
+    /// Index into the frame's regions. Equal-valued but distinct regions
+    /// retain separate entries.
+    pub region: Option<usize>,
+}
+
+impl Caption {
+    pub fn display_text(&self) -> String {
+        cue_text(&self.text)
+    }
+}
+
 /// A track URL together with the policy of its document and media element.
 #[derive(Clone, Debug)]
 pub struct Source {
@@ -36,7 +58,9 @@ impl PartialEq for Source {
             && self.opaque_origin == other.opaque_origin
             && match (&self.document_url, &other.document_url) {
                 (Some(a), Some(b)) => {
-                    a.scheme() == b.scheme() && a.host == b.host && a.port_or_default() == b.port_or_default()
+                    a.scheme() == b.scheme()
+                        && a.host == b.host
+                        && a.port_or_default() == b.port_or_default()
                 }
                 (None, None) => true,
                 _ => false,
@@ -130,17 +154,11 @@ pub fn fetch(source: &Source, client: Client) -> Option<Vec<Cue>> {
     parse(&response.body)
 }
 
-impl Cue {
-    pub fn display_text(&self) -> String {
-        cue_text(&self.text)
-    }
-}
-
 pub fn active_text(cues: &[Cue], position_ms: u64) -> String {
     cues.iter()
         .take_while(|cue| cue.start <= position_ms)
         .filter(|cue| position_ms < cue.end)
-        .map(Cue::display_text)
+        .map(|cue| cue_text(&cue.text))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")

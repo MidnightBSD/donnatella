@@ -1,5 +1,5 @@
 //! GStreamer playback for media resources fetched by Donnatella.
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_net::{Client, Url};
@@ -20,7 +20,6 @@ pub(crate) struct Request {
     kind: Kind,
     muted: bool,
     looped: bool,
-    pub(crate) caption_source: Option<captions::Source>,
 }
 
 impl Request {
@@ -119,11 +118,6 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
         kind,
         muted: doc.has_attribute(node, "muted"),
         looped: doc.has_attribute(node, "loop"),
-        caption_source: if !embedded && kind == Kind::Video {
-            captions::default_track(doc, node)
-        } else {
-            None
-        },
     })
 }
 
@@ -233,10 +227,7 @@ pub(crate) struct Player {
     looped: bool,
     ended: bool,
     position: Option<gst::ClockTime>,
-    caption_source: Option<captions::Source>,
-    pending_captions: Option<captions::Fetch>,
-    captions: Vec<captions::DisplayCue>,
-    active_captions: Vec<usize>,
+    captions: Option<captions::Overlay>,
 }
 
 impl Player {
@@ -283,25 +274,14 @@ impl Player {
             looped: request.looped,
             ended: false,
             position: None,
-            caption_source: None,
-            pending_captions: None,
-            captions: Vec::new(),
-            active_captions: Vec::new(),
+            captions: None,
         };
         player.toggle()?;
-        player.set_caption_source(request.caption_source.clone());
         Ok(player)
     }
 
-    pub(crate) fn set_caption_source(&mut self, selected: Option<captions::Source>) {
-        if self.caption_source == selected {
-            return;
-        }
-        self.pending_captions = None;
-        self.active_captions.clear();
-        self.captions.clear();
-        self.caption_source = selected.clone();
-        self.pending_captions = selected.map(captions::Fetch::start);
+    pub(crate) fn set_captions(&mut self, frame: Arc<donnatella_render::webvtt::CaptionFrame>) {
+        self.captions = Some(captions::Overlay::new(frame));
     }
 
     pub(crate) fn toggle(&mut self) -> Result<(), String> {
@@ -356,10 +336,10 @@ impl Player {
             height.min(28.0)
         };
         let top = y + height - bar;
-        if self.kind == Kind::Video {
-            captions::paint(snapshot, widget, viewport,
-                captions::Rect { x, y: top, width, height: bar },
-                &self.captions, &self.active_captions);
+        if self.kind == Kind::Video && !self.ended {
+            if let Some(captions) = &self.captions {
+                captions.paint(snapshot, widget, viewport, captions::Rect { x, y: top, width, height: bar });
+            }
         }
         snapshot.append_color(
             &gdk::RGBA::new(0.12, 0.12, 0.12, 0.82),
@@ -415,26 +395,7 @@ impl Player {
             self.texture = Some(texture);
             redraw = true;
         }
-        if let Some(receiver) = &self.pending_captions {
-            match receiver.try_recv() {
-                Ok(cues) => {
-                    self.captions = cues.unwrap_or_default().into_iter().map(captions::DisplayCue::prepare).collect();
-                    self.pending_captions = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.pending_captions = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
         self.position = self.pipeline.query_position::<gst::ClockTime>().or(self.position);
-        let active = if self.ended {
-            Vec::new()
-        } else {
-            self.position.map_or_else(Vec::new, |time| captions::active(&self.captions, time.mseconds()))
-        };
-        if self.active_captions != active {
-            self.active_captions = active;
-            redraw = true;
-        }
         Ok(redraw)
     }
 }

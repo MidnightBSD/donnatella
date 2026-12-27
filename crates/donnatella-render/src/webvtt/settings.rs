@@ -9,7 +9,7 @@ pub const POSITION_ALIGN: &[&str] = &["auto", "line-left", "center", "line-right
 pub const TEXT_ALIGN: &[&str] = &["start", "center", "end", "left", "right"];
 pub const SCROLL: &[&str] = &["", "up"];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CueSettings {
     pub vertical: &'static str,
     pub line: Option<f64>,
@@ -36,7 +36,7 @@ impl Default for CueSettings {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Region {
     pub id: String,
     pub width: f64,

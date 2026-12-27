@@ -121,6 +121,11 @@ enum InboxMsg {
     },
     #[cfg(feature = "media")]
     PauseForCue { tab_id: usize, navigation: u64, request: Arc<media::Request> },
+    #[cfg(feature = "media")]
+    MediaCaptions {
+        tab_id: usize, navigation: u64, request: Arc<media::Request>,
+        frame: Arc<donnatella_render::webvtt::CaptionFrame>,
+    },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, navigation: u64, url: String },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
@@ -961,6 +966,14 @@ fn build_ui(app: &Application) {
                             tab.webview.pause_for_cue(&request);
                         }
                     }
+                    #[cfg(feature = "media")]
+                    InboxMsg::MediaCaptions { tab_id, navigation, request, frame } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }) {
+                            tab.webview.show_captions(&request, frame);
+                        }
+                    }
                     InboxMsg::FaviconLoaded { tab_id, navigation, icon } => {
                         let tab = tabs.borrow().iter().find(|tab| tab.id == tab_id).cloned();
                         if let Some(tab) = tab.filter(|tab| tab.page.borrow().navigation_seq == navigation) {
@@ -1036,7 +1049,7 @@ fn build_ui(app: &Application) {
                             tab.webview.sync_media_element(|request| {
                                 let current = with_document(&tab.page, |doc| request.current(doc)).flatten()?;
                                 let (x, y, width, height) = control_rect(&tab.page, current.node)?;
-                                Some(([x, y, width, height], current.caption_source))
+                                Some([x, y, width, height])
                             });
                             let label = if title.is_empty() {
                                 tab.page.borrow().url.clone()
@@ -1549,6 +1562,33 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     }
 }
 
+/// Publish caption changes on the page worker, including edits while the
+/// video clock is paused. Each frame belongs to one native player request.
+#[cfg(feature = "media")]
+#[derive(Default)]
+struct LiveCaptions {
+    request: Option<Arc<media::Request>>,
+    last_frame: Option<Arc<donnatella_render::webvtt::CaptionFrame>>,
+}
+
+#[cfg(feature = "media")]
+impl LiveCaptions {
+    fn publish(&mut self, engine: &mut JsEngine, tab_id: usize, navigation: u64) {
+        let Some(request) = &self.request else { return };
+        if request.current(&engine.host.doc.borrow()).is_none() {
+            return;
+        }
+        let Ok(frame) = engine.media_caption_frame(request.node) else { return };
+        if self.last_frame.as_deref() != Some(&frame) {
+            let frame = Arc::new(frame);
+            self.last_frame = Some(frame.clone());
+            inbox().lock().unwrap().push(InboxMsg::MediaCaptions {
+                tab_id, navigation, request: request.clone(), frame,
+            });
+        }
+    }
+}
+
 fn report_scripted_form(engine: &JsEngine, submissions: &ScriptSubmissions, tab_id: usize, navigation: u64) -> Option<NodeId> {
     let picker = engine.take_picker_request();
     let action = submissions.take()
@@ -1845,6 +1885,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut shown = seq;
         // a script changed the page and a repaint has not been asked for yet
         let mut repaint = false;
+        #[cfg(feature = "media")]
+        let mut captions = LiveCaptions::default();
         let mut asked = Instant::now();
         engine.take_dirty();
         'page: loop {
@@ -1867,15 +1909,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     Ok(PageCmd::MediaClock(sample, restart)) => {
                         if restart || sample.is_none() {
                             let _ = engine.update_media_cues(donnatella_dom::DOCUMENT_NODE, None, false, false);
+                            captions = LiveCaptions::default();
                         }
                         if let Some(sample) = sample {
                             if sample.request.current(&engine.host.doc.borrow()).is_some() {
+                                captions.request = Some(sample.request.clone());
                                 if engine.update_media_cues(sample.request.node, Some(sample.seconds), sample.playing, sample.ended).unwrap_or(false) {
                                     inbox().lock().unwrap().push(InboxMsg::PauseForCue { tab_id, navigation, request: sample.request });
                                 }
                             }
                         }
                         let _ = engine.pump_timers();
+                        captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
                         report_scripted_form(&engine, &submissions, tab_id, navigation);
                         repaint |= engine.take_dirty();
@@ -1894,6 +1939,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         live.apply(&mut engine, &forms);
                         let canceled = page_runtime::activate_at(&mut engine, &activation, input_time);
                         let _ = engine.pump_timers();
+                        #[cfg(feature = "media")]
+                        captions.publish(&mut engine, tab_id, navigation);
                         // the default action reads the document the handlers left
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
@@ -1909,6 +1956,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         if reason.allowed(&engine.host.doc.borrow(), dialog) {
                             let _ = engine.request_dialog_close(dialog);
                             let _ = engine.pump_timers();
+                            #[cfg(feature = "media")]
+                            captions.publish(&mut engine, tab_id, navigation);
                             *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                             report(&mut engine, tab_id, navigation);
                             report_scripted_form(&engine, &submissions, tab_id, navigation);
@@ -1923,6 +1972,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         let _ = engine.pump_timers_until_quiet(50);
+                        #[cfg(feature = "media")]
+                        captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
                         report_scripted_form(&engine, &submissions, tab_id, navigation);
                         repaint |= engine.take_dirty() | children.pump_timers();
@@ -2187,6 +2238,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             disclosure_states,
             script_values,
         });
+        #[cfg(feature = "media")]
+        captions.publish(&mut engine, tab_id, navigation);
         report_scripted_form(&engine, &submissions, tab_id, navigation);
         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
             &iframe_state, &mut children, frames::Focus::Inline);

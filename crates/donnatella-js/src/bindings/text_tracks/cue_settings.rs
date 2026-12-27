@@ -189,6 +189,13 @@ pub(super) fn parsed_region(settings: &Region, ctx: &Context) -> JsObject {
     )
 }
 
+pub(super) fn region_snapshot(object: &JsObject) -> Region {
+    let data = object.downcast_ref::<RegionData>().expect("cue region");
+    let mut region = data.settings.borrow().clone();
+    region.id = data.id.borrow().to_std_string_lossy();
+    region
+}
+
 fn construct_region(new_target: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let constructor = new_target
         .as_object()

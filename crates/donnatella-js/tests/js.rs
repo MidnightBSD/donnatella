@@ -3856,3 +3856,66 @@ fn media_clock_updates_live_cues_dispatches_ordered_events_and_requests_pause() 
     assert!(engine.eval("active.length === 0 && log.slice(-3).join(',') === 'exit c,track ,element '")
         .unwrap().to_boolean());
 }
+
+#[test]
+fn media_caption_frame_reflects_showing_tracks_and_live_edits_while_paused() {
+    let mut engine = engine_with("<video id=v><track id=t default></video>");
+    let video = engine.host.doc.borrow().get_element_by_id("v").unwrap();
+    engine.eval(r#"
+        const video = document.getElementById('v'), markup = document.getElementById('t');
+        markup.src = 'data:text/vtt,' + encodeURIComponent('WEBVTT\n\n00:00.000 --> 00:02.000\nFile');
+        const added = video.addTextTrack('captions');
+        const region = new VTTRegion();
+        const sameValues = new VTTRegion();
+        for (const [text, owner] of [['First script cue', region], ['Second script cue', region],
+                                    ['Separate region', sameValues]]) {
+            const cue = new VTTCue(0, 2, text);
+            cue.region = owner;
+            added.addCue(cue);
+        }
+        added.mode = 'showing';
+        const hidden = video.addTextTrack('subtitles');
+        hidden.addCue(new VTTCue(0, 2, 'Hidden'));
+        const metadata = video.addTextTrack('metadata');
+        metadata.mode = 'showing';
+        metadata.addCue(new VTTCue(0, 2, 'Metadata'));
+    "#).unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    engine.update_media_cues(video, Some(0.5), false, false).unwrap();
+    let frame = engine.media_caption_frame(video).unwrap();
+    let texts: Vec<_> = frame.cues.iter().map(|cue| cue.text.as_str()).collect();
+    assert_eq!(texts, ["File", "First script cue", "Second script cue", "Separate region"]);
+    assert_eq!(frame.regions.len(), 2);
+    assert_eq!(frame.cues.iter().map(|cue| cue.region).collect::<Vec<_>>(), [None, Some(0), Some(0), Some(1)]);
+
+    engine.eval(r#"
+        markup.track.mode = 'hidden';
+        region.width = 27;
+        const cue = added.cues[0];
+        cue.text = 'Updated';
+        cue.position = 75;
+        added.removeCue(added.cues[2]);
+    "#).unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    let frame = engine.media_caption_frame(video).unwrap();
+    assert_eq!(frame.cues.len(), 2);
+    assert_eq!(frame.cues[0].text, "Updated");
+    assert_eq!(frame.cues[0].settings.position, Some(75.0));
+    assert_eq!(frame.regions.len(), 1);
+    assert_eq!(frame.regions[0].width, 27.0);
+}
+
+#[test]
+fn media_caption_frame_includes_default_tracks_with_page_scripting_disabled() {
+    let mut document = donnatella_html::parse(
+        "<video id=v><track default src='data:text/vtt,WEBVTT%0A%0A00:00.000%20--%3E%2000:01.000%0ACaption'></video>",
+    );
+    document.scripting_enabled = false;
+    let video = document.get_element_by_id("v").unwrap();
+    let mut engine = JsEngine::new(document).unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    engine.update_media_cues(video, Some(0.5), true, false).unwrap();
+    let frame = engine.media_caption_frame(video).unwrap();
+    assert_eq!(frame.cues.len(), 1);
+    assert_eq!(frame.cues[0].text, "Caption");
+}
