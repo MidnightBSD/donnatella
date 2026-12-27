@@ -2575,3 +2575,48 @@ fn numeric_step_mismatch_uses_markup_base_and_live_value() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn numeric_stepping_keeps_form_defaults_and_does_not_dispatch_edit_events() {
+    let mut engine = engine_with(r#"
+        <form id="form"><input id="number" type="number" value=".1" step=".2" max=".8"></form>
+        <input id="date" type="date" value="2024-02-29">
+        <input id="text">
+    "#);
+    let result = engine.eval(r#"
+        const form = document.getElementById('form');
+        const number = document.getElementById('number');
+        const date = document.getElementById('date');
+        const text = document.getElementById('text');
+        let edits = 0;
+        number.oninput = number.onchange = () => ++edits;
+        number.valueAsNumber = 0.2;
+        number.stepUp();
+        if (number.value !== '0.3') throw Error('realign upward');
+        number.stepUp(10);
+        if (number.valueAsNumber !== 0.7) throw Error('clamp to an aligned maximum');
+        number.stepDown(2);
+        if (number.value !== '0.3' || number.defaultValue !== '.1' || edits !== 0)
+            throw Error('step count, default value, or edit events');
+        form.reset();
+        if (number.value !== '.1') throw Error('reset');
+        number.valueAsNumber = NaN;
+        if (number.value !== '' || !Number.isNaN(number.valueAsNumber))
+            throw Error('clear with NaN');
+
+        function expectException(name, run) {
+            try { run(); } catch (e) { if (e.name === name) return; throw e; }
+            throw Error('Expected ' + name);
+        }
+        number.step = 'any';
+        expectException('InvalidStateError', () => number.stepUp());
+        expectException('InvalidStateError', () => { text.valueAsNumber = 1; });
+        expectException('TypeError', () => { number.valueAsNumber = Infinity; });
+        expectException('TypeError', () => HTMLInputElement.prototype.stepUp.call(form));
+        date.stepUp();
+        if (date.value !== '2024-03-01' || date.valueAsNumber !== Date.UTC(2024, 2, 1))
+            throw Error('UTC date conversion across leap day');
+        Number.isNaN(text.valueAsNumber)
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

@@ -6,7 +6,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::{Document, NodeId};
 
-use super::value::{trim_html_space, NumericType};
+use super::value::{NumericType, trim_html_space};
 
 // A decimal representation of the parsed number, with bounded precision and
 // exponent from the shortest round-trippable f64 spelling. Arithmetic in this
@@ -240,6 +240,107 @@ impl Document {
         let delta = value.at_exponent(exponent) - base.at_exponent(exponent);
         (delta % step.at_exponent(exponent)).sign() != Sign::NoSign
     }
+
+    pub fn numeric_input_as_number(&self, node: NodeId) -> Option<f64> {
+        let kind = self.numeric_input_type(node)?;
+        Some(kind.parse(&self.numeric_input_value(node)?)? * kind.number_scale())
+    }
+
+    pub fn set_numeric_input_as_number(&mut self, node: NodeId, number: f64) -> bool {
+        let Some(kind) = self.numeric_input_type(node) else {
+            return false;
+        };
+        let value = kind.format_number(number).unwrap_or_default();
+        self.set_numeric_input_value(node, &value)
+    }
+
+    /// Returns None if stepping is unavailable, or whether the value was set.
+    pub fn step_numeric_input(&mut self, node: NodeId, down: bool, count: i32) -> Option<bool> {
+        let kind = self.numeric_input_type(node)?;
+        let step = kind.allowed_step(self.get_attribute(node, "step").unwrap_or_default())?;
+        let value = self
+            .numeric_input_value(node)
+            .and_then(|value| kind.step_value(&value));
+        let had_value = value.is_some();
+        let value = value.unwrap_or_else(|| Decimal::integer(0));
+        let base = kind.step_base(self, node);
+        let bound = |attribute| {
+            self.get_attribute(node, attribute)
+                .and_then(|raw| kind.step_value(raw))
+        };
+        let (min, max) = if kind == NumericType::Range {
+            (
+                bound("min").or_else(|| Some(Decimal::integer(0))),
+                bound("max").or_else(|| Some(Decimal::integer(100))),
+            )
+        } else {
+            (bound("min"), bound("max"))
+        };
+        let exponent = [&value, &base, &step]
+            .into_iter()
+            .chain(min.iter())
+            .chain(max.iter())
+            .map(|decimal| decimal.exponent)
+            .min()?;
+        let base = base.at_exponent(exponent);
+        let step = step.at_exponent(exponent);
+        let min = min.map(|bound| {
+            let bound = bound.at_exponent(exponent);
+            let remainder = step_remainder(&bound - &base, &step);
+            if remainder.sign() == Sign::NoSign {
+                bound
+            } else {
+                bound + &step - remainder
+            }
+        });
+        let max = max.map(|bound| {
+            let bound = bound.at_exponent(exponent);
+            let remainder = step_remainder(&bound - &base, &step);
+            bound - remainder
+        });
+        if min
+            .as_ref()
+            .zip(max.as_ref())
+            .is_some_and(|(min, max)| min > max)
+        {
+            return Some(false);
+        }
+        let current = value.at_exponent(exponent);
+        let remainder = step_remainder(&current - base, &step);
+        let mut next = if remainder.sign() == Sign::NoSign {
+            let count = i64::from(count);
+            &current + &step * if down { -count } else { count }
+        } else if down {
+            &current - remainder
+        } else {
+            &current + &step - remainder
+        };
+        if let Some(min) = min {
+            next = next.max(min);
+        }
+        if let Some(max) = max {
+            next = next.min(max);
+        }
+        if had_value && ((down && next > current) || (!down && next < current)) {
+            return Some(false);
+        }
+        let number = format!("{next}e{exponent}").parse::<f64>().ok();
+        let Some(value) =
+            number.and_then(|number| kind.format_number(number * kind.number_scale()))
+        else {
+            return Some(false);
+        };
+        Some(self.set_numeric_input_value(node, &value))
+    }
+}
+
+fn step_remainder(delta: BigInt, step: &BigInt) -> BigInt {
+    let remainder = delta % step;
+    if remainder.sign() == Sign::Minus {
+        remainder + step
+    } else {
+        remainder
+    }
 }
 
 fn range_value(doc: &Document, node: NodeId, raw: &str) -> String {
@@ -279,15 +380,10 @@ fn range_value(doc: &Document, node: NodeId, raw: &str) -> String {
     let max = max.at_exponent(exponent);
     let current = original.at_exponent(exponent);
     let step = step.at_exponent(exponent);
-    let remainder = (&current - base.at_exponent(exponent)) % &step;
+    let remainder = step_remainder(&current - base.at_exponent(exponent), &step);
     if remainder.sign() == Sign::NoSign {
         return value.to_string();
     }
-    let remainder = if remainder.sign() == Sign::Minus {
-        remainder + &step
-    } else {
-        remainder
-    };
     let lower = &current - &remainder;
     let upper = &lower + &step;
     let rounded = if upper <= max && (lower < min || &remainder * 2 >= step) {

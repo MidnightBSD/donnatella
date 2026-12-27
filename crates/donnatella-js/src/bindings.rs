@@ -11,6 +11,7 @@ mod file_list;
 mod indexed_list;
 mod data_transfer;
 mod textarea;
+mod input_numeric;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 

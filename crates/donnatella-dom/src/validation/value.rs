@@ -5,6 +5,9 @@ use std::borrow::Cow;
 use regress::{Flags, Regex};
 use time::{Date, Month, Time, Weekday};
 
+pub(super) const MILLIS_PER_DAY: i64 = 86_400_000;
+const UNIX_EPOCH_JULIAN_DAY: i64 = 2_440_588;
+
 pub(super) fn trim_html_space(value: &str) -> &str {
     value.trim_matches(['\t', '\n', '\x0c', '\r', ' '])
 }
@@ -92,6 +95,50 @@ impl NumericType {
         }
     }
 
+    pub(super) fn number_scale(self) -> f64 {
+        match self {
+            Self::Date | Self::Week => MILLIS_PER_DAY as f64,
+            _ => 1.0,
+        }
+    }
+
+    pub(super) fn format_number(self, number: f64) -> Option<String> {
+        if !number.is_finite() {
+            return None;
+        }
+        Some(match self {
+            Self::Number | Self::Range => (number + 0.0).to_string(),
+            Self::Time => format_time((number.trunc().rem_euclid(MILLIS_PER_DAY as f64) as i64)
+                % MILLIS_PER_DAY),
+            Self::Date => format_date(date_from_day(bounded_integer(
+                (number / self.number_scale()).floor(),
+            )?)?)?,
+            Self::Week => {
+                let date = date_from_day(bounded_integer((number / self.number_scale()).floor())?)?;
+                let (year, week, _) = date.to_iso_week_date();
+                if year < 1 {
+                    return None;
+                }
+                format!("{year:04}-W{week:02}")
+            }
+            Self::Month => {
+                let months = bounded_integer(number.trunc())?;
+                let year = months.div_euclid(12) + 1970;
+                let month = months.rem_euclid(12) + 1;
+                if !(1..=999_999).contains(&year) {
+                    return None;
+                }
+                format!("{year:04}-{month:02}")
+            }
+            Self::DateTime => {
+                let millis = bounded_integer(number.trunc())?;
+                let date = format_date(date_from_day(millis.div_euclid(MILLIS_PER_DAY))?)?;
+                let time = format_time(millis.rem_euclid(MILLIS_PER_DAY));
+                format!("{date}T{time}")
+            }
+        })
+    }
+
     pub(super) fn temporal_value(self, value: &str) -> Option<i64> {
         match self {
             Self::Number | Self::Range => None,
@@ -99,7 +146,7 @@ impl NumericType {
             Self::Time => Some(i64::from(time_millis(parse_time(value)?))),
             Self::DateTime => {
                 let (date, time) = value.split_once(['T', ' '])?;
-                Some(day_number(parse_date(date)?) * 86_400_000 + i64::from(time_millis(parse_time(time)?)))
+                Some(day_number(parse_date(date)?) * MILLIS_PER_DAY + i64::from(time_millis(parse_time(time)?)))
             }
             Self::Month => {
                 let (year, month) = parse_month(value)?;
@@ -161,7 +208,37 @@ fn parse_time(value: &str) -> Option<Time> {
 }
 
 fn day_number(date: Date) -> i64 {
-    i64::from(date.to_julian_day() - 2_440_588)
+    i64::from(date.to_julian_day()) - UNIX_EPOCH_JULIAN_DAY
+}
+
+fn bounded_integer(value: f64) -> Option<i64> {
+    (value.abs() < i64::MAX as f64).then_some(value as i64)
+}
+
+fn date_from_day(day: i64) -> Option<Date> {
+    let julian = i32::try_from(day.checked_add(UNIX_EPOCH_JULIAN_DAY)?).ok()?;
+    Date::from_julian_day(julian).ok()
+}
+
+fn format_date(date: Date) -> Option<String> {
+    let (year, month, day) = date.to_calendar_date();
+    (year > 0).then(|| format!("{year:04}-{:02}-{day:02}", u8::from(month)))
+}
+
+fn format_time(millis: i64) -> String {
+    let hour = millis / 3_600_000;
+    let minute = millis / 60_000 % 60;
+    let second = millis / 1000 % 60;
+    let fraction = millis % 1000;
+    if fraction != 0 {
+        format!("{hour:02}:{minute:02}:{second:02}.{fraction:03}")
+            .trim_end_matches('0')
+            .to_owned()
+    } else if second != 0 {
+        format!("{hour:02}:{minute:02}:{second:02}")
+    } else {
+        format!("{hour:02}:{minute:02}")
+    }
 }
 
 fn time_millis(time: Time) -> u32 {

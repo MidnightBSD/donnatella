@@ -484,6 +484,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         let prototype = &prototypes[interface as usize];
         if interface == Interface::Input {
             super::validation::install_input_prototype(prototype, ctx)?;
+            super::input_numeric::install(prototype, ctx)?;
         } else if interface == Interface::Textarea {
             super::textarea::install(prototype, ctx)?;
         }

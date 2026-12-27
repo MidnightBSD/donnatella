@@ -1501,8 +1501,15 @@ matched 23. Both new matches cover border gaps.
   All 28 pinned step-mismatch WPT assertions passed, and all 145 pinned
   type and range assertions still pass. GTK verified that an off-step
   number blocked a native form submission and that editing it to an
-  allowed value let the form submit. Programmatic stepping and native
-  range and date pickers remain open.
+  allowed value let the form submit. Scripts can also read and set
+  `valueAsNumber` and call `stepUp()` and `stepDown()` on these inputs.
+  Stepping realigns off-step values and honors bounds without modifying
+  the markup default. All 141 assertions across eight pinned WPT fixtures
+  for stepping and numeric conversion passed. The large-step crash
+  fixture also ran successfully. GTK verified that a script call to
+  `stepUp()` realigned an off-step value and that native form submission
+  sent the new value. `valueAsDate` and native range and date pickers
+  remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or
