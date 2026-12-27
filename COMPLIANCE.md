@@ -1252,14 +1252,20 @@ The list supports event listeners and the corresponding event-handler
 properties. `VTTCue.getCueAsHTML()` returns a fresh document fragment
 with WebVTT classes, formatting, ruby, voice and language annotations,
 decoded character references, and timestamp processing instructions.
+Scripts can inspect and change cue writing direction, line position,
+snap-to-lines, line and position alignment, text alignment, size, and
+region. File cues expose parsed settings and share the live `VTTRegion`
+object for each referenced region. Region settings include width, line
+count, both anchors, and scrolling.
 
-At WPT revision `078ddfbdf`, 187 track, cue, and cue-text parsing cases
-across 46 fixtures passed with a headless assertion shim. The five
-cue-text parsing fixtures used data URLs in place of blob URLs. GTK
-verified the three list notifications, same-origin HTTP WebVTT loading,
-cue fragment access, and an error for a response with the wrong MIME
-type. These tests avoid playback. Cross-origin track requests,
-redirects, source-abort event ordering, WebVTT cue settings, shared
+At WPT revision `078ddfbdf`, 235 cases across 82 track, cue, region, and
+parser fixtures passed with a headless assertion shim. Where needed, the
+shim used data URLs containing the original WebVTT bytes in place of
+blob or relative URLs. GTK verified the three list notifications,
+same-origin HTTP WebVTT loading, cue fragments, parsed settings and
+regions, and an error for a response with the wrong MIME type. These
+tests avoid playback. Cross-origin track requests, redirects,
+source-abort event ordering, visual cue and region layout, shared
 `EventTarget` prototype support, and playback-driven active cues remain
 open.
 Scripted playback, runtime media state, autoplay, streaming manifests,

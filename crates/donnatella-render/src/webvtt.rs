@@ -1,6 +1,10 @@
 //! WebVTT resources shared by the video player and the text-track DOM.
 
-use std::time::Duration;
+mod settings;
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+pub use settings::{CueSettings, LINE_ALIGN, POSITION_ALIGN, Region, SCROLL, TEXT_ALIGN, VERTICAL};
 
 use donnatella_dom::Document;
 use donnatella_html::webvtt::timestamp;
@@ -12,6 +16,8 @@ pub struct Cue {
     pub start: u64,
     pub end: u64,
     pub text: String,
+    pub settings: CueSettings,
+    pub region: Option<Arc<Region>>,
 }
 
 /// Resolve a text track source without allowing a remote page or an opaque
@@ -110,6 +116,7 @@ pub fn parse(input: &[u8]) -> Option<Vec<Cue>> {
     }
 
     let mut cues = Vec::new();
+    let mut regions = BTreeMap::new();
     while let Some(first) = lines.next() {
         if first.is_empty() {
             continue;
@@ -117,14 +124,25 @@ pub fn parse(input: &[u8]) -> Option<Vec<Cue>> {
         let block: Vec<_> = std::iter::once(first)
             .chain(lines.by_ref().take_while(|line| !line.is_empty()))
             .collect();
-        if matches!(first, "STYLE" | "REGION" | "NOTE")
+        if first.trim_end_matches([' ', '\t']) == "REGION" {
+            if cues.is_empty() && !block.iter().any(|line| line.contains("-->")) {
+                let region = settings::parse_region(&block[1..].join("\n"));
+                if !region.id.is_empty() {
+                    regions.insert(region.id.clone(), Arc::new(region));
+                }
+            }
+            continue;
+        }
+        if matches!(first, "STYLE" | "NOTE")
             || first.starts_with("NOTE ")
             || first.starts_with("NOTE\t")
         {
             continue;
         }
         let timing_index = usize::from(!first.contains("-->"));
-        let Some((start, end)) = block.get(timing_index).and_then(|line| timing(line)) else {
+        let Some((start, end, settings_text)) =
+            block.get(timing_index).and_then(|line| timing(line))
+        else {
             continue;
         };
         let text = block[timing_index + 1..].join("\n");
@@ -133,11 +151,14 @@ pub fn parse(input: &[u8]) -> Option<Vec<Cue>> {
         } else {
             first.to_owned()
         };
+        let (settings, region) = settings::parse_cue_settings(settings_text, &regions);
         cues.push(Cue {
             id,
             start,
             end,
             text,
+            settings,
+            region,
         });
     }
     // Stable ordering preserves file order among cues with the same start time.
@@ -145,14 +166,19 @@ pub fn parse(input: &[u8]) -> Option<Vec<Cue>> {
     Some(cues)
 }
 
-fn timing(line: &str) -> Option<(u64, u64)> {
+fn timing(line: &str) -> Option<(u64, u64, &str)> {
     let (start, rest) = line.split_once("-->")?;
     if !start.ends_with([' ', '\t']) || !rest.starts_with([' ', '\t']) {
         return None;
     }
     let start = timestamp(start.trim_end_matches([' ', '\t']))?;
-    let end = timestamp(rest.split_ascii_whitespace().next()?)?;
-    (start < end).then_some((start, end))
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let boundary = rest
+        .find(|ch: char| ch.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let (end, settings) = rest.split_at(boundary);
+    let end = timestamp(end)?;
+    (start < end).then_some((start, end, settings))
 }
 
 /// Extract display text without treating cue markup as GTK markup or HTML.

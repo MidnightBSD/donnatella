@@ -1,9 +1,10 @@
 //! Live text track and cue collections for HTML media elements.
 
 pub(crate) mod loading;
+mod cue_settings;
 pub(crate) mod list_events;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use boa_engine::gc::GcRefCell;
 use boa_engine::object::builtins::{JsArray, JsProxy, JsWeakMap};
@@ -53,6 +54,9 @@ struct Cue {
     text: GcRefCell<JsString>,
     id: GcRefCell<JsString>,
     pause_on_exit: Cell<bool>,
+    #[unsafe_ignore_trace]
+    settings: RefCell<donnatella_render::webvtt::CueSettings>,
+    region: GcRefCell<Option<JsObject>>,
     owner: GcRefCell<Option<JsObject>>,
 }
 
@@ -163,6 +167,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap) -> JsResult2<()> {
         PropertyDescriptor::builder().value(fragment).writable(true).enumerable(true).configurable(true).build(),
         ctx,
     )?;
+    cue_settings::install(&cue, ctx)?;
     let media = Interface::Media
         .prototype(ctx)
         .expect("HTMLMediaElement prototype");
@@ -731,6 +736,8 @@ fn construct_cue(new_target: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
             text: GcRefCell::new(text),
             id: GcRefCell::default(),
             pause_on_exit: Cell::new(false),
+            settings: RefCell::default(),
+            region: GcRefCell::default(),
             owner: GcRefCell::default(),
         },
     )

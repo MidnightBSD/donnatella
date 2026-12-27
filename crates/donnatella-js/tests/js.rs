@@ -3766,3 +3766,35 @@ fn webvtt_cue_html_creates_fresh_inert_fragments_with_timestamp_nodes() {
           first.childNodes.length === 4;
     "#).unwrap().to_boolean());
 }
+
+#[test]
+fn webvtt_reads_cue_settings_and_preserves_shared_region_identity() {
+    let mut engine = engine_with("<video><track id=t></video>");
+    engine.eval(r#"
+        const element = document.getElementById('t');
+        const track = element.track;
+        element.src = 'data:text/vtt,' + encodeURIComponent(
+          'WEBVTT\n\nREGION\nid:notes width:45.5% lines:4 regionanchor:20%,80% scroll:up\n\n' +
+          '00:00.000 --> 00:01.000 region:notes position:25%,line-left align:end\nA\n\n' +
+          '00:01.000 --> 00:02.000 region:notes\nB\n\n' +
+          '00:02.000 --> 00:03.000 region:notes line:-0,center size:90% vertical:rl\nC\n'
+        );
+        track.mode = 'hidden';
+    "#).unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval(r#"
+        const [a, b, c] = track.cues;
+        const region = a.region;
+        region.id = 'updated';
+        const original = a.position;
+        let rejected = false;
+        try { a.position = 101; } catch (error) { rejected = error.name === 'IndexSizeError'; }
+        region instanceof VTTRegion && region === b.region && b.region.id === 'updated' &&
+          region.width === 45.5 && region.lines === 4 && region.regionAnchorX === 20 &&
+          region.regionAnchorY === 80 && region.scroll === 'up' &&
+          rejected && a.position === original && a.position === 25 &&
+          a.positionAlign === 'line-left' && a.align === 'end' &&
+          c.region === null && c.vertical === 'rl' && c.lineAlign === 'center' &&
+          c.snapToLines && Object.is(c.line, 0) && c.size === 90;
+    "#).unwrap().to_boolean());
+}
