@@ -1147,6 +1147,7 @@ fn collect_rules(
                     // Split selectors for generated boxes from element selectors.
                     let (pe_sels, el_sels): (Vec<Selector>, Vec<Selector>) = sels
                         .into_iter()
+                        .filter(|s| s.pseudo_element() != Some(&PseudoElement::Cue))
                         .partition(|s| s.pseudo_element().is_some_and(|pe| BOX_PSEUDOS.contains(pe)));
                     let declarations: Vec<_> = q.block.iter().cloned().flat_map(cascade_declarations).collect();
                     if !el_sels.is_empty() {

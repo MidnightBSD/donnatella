@@ -109,6 +109,7 @@ pub enum PseudoElement {
     DetailsContent,
     DetailsContentBefore,
     DetailsContentAfter,
+    Cue,
 }
 
 impl PseudoElement {
@@ -133,6 +134,7 @@ pub struct Compound {
     pub pseudo_classes: Vec<PseudoClass>,
     pub pseudo_element: Option<PseudoElement>,
     pub slotted: Option<Box<Compound>>,
+    pub cue_selector: Option<Box<Selector>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,7 +268,7 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
         return Err(SelectorError("empty compound".into()));
     };
     if ancestors.iter().any(|compound| compound.slotted.is_some() || compound.pseudo_element.as_ref()
-        .is_some_and(|pe| *pe == PseudoElement::Marker || pe.is_details_content()))
+        .is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::Cue) || pe.is_details_content()))
     {
         return Err(SelectorError("pseudo-element must end the selector".into()));
     }
@@ -322,6 +324,24 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                         c.slotted = Some(Box::new(parse_shadow_selector_argument(&consume_function_args(p))?));
                         any = true;
                         continue;
+                    }
+                    let is_cue = match p.peek() {
+                        Some(Token::Ident(name) | Token::Function(name)) => name.eq_ignore_ascii_case("cue"),
+                        _ => false,
+                    };
+                    if is_cue {
+                        if c.pseudo_element.is_some() || c.slotted.is_some() {
+                            return Err(SelectorError("invalid ::cue chain".into()));
+                        }
+                        if matches!(p.bump(), Some(Token::Function(_))) {
+                            c.cue_selector = Some(Box::new(parse_cue_argument(p)?));
+                        }
+                        p.skip_ws();
+                        if !matches!(p.peek(), None | Some(Token::Eof | Token::Delim(','))) {
+                            return Err(SelectorError("::cue must end the selector".into()));
+                        }
+                        c.pseudo_element = Some(PseudoElement::Cue);
+                        return Ok(c);
                     }
                     let pseudo = parse_pseudo_element(p)?;
                     let pseudo = match (&c.pseudo_element, pseudo) {
@@ -493,6 +513,9 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
             },
             "not" | "is" | "where" => {
                 let sels = parse_selector_list(&args)?;
+                if sels.iter().any(|selector| selector.pseudo_element() == Some(&PseudoElement::Cue)) {
+                    return Err(SelectorError("::cue is not allowed in a pseudo-class argument".into()));
+                }
                 Ok(match name.as_str() {
                     "not" => PseudoClass::Not(sels),
                     "is" => PseudoClass::Is(sels),
@@ -543,6 +566,28 @@ fn parse_shadow_selector_argument(tokens: &[Token]) -> Result<Compound, Selector
         return Err(SelectorError("expected a single compound selector".into()));
     }
     Ok(selector.compounds.pop().expect("one compound"))
+}
+
+fn parse_cue_argument(p: &mut SelParser) -> Result<Selector, SelectorError> {
+    let mut depth = 0;
+    let start = p.pos;
+    while let Some(token) = p.bump() {
+        match token {
+            Token::Function(_) | Token::Delim('(') => depth += 1,
+            Token::Delim(')') if depth == 0 => {
+                let mut selectors = parse_selector_list(&p.tokens[start..p.pos - 1])?;
+                if selectors.len() == 1 && selectors[0].compounds.iter().all(|compound| {
+                    compound.pseudo_element.is_none() && compound.slotted.is_none()
+                }) {
+                    return Ok(selectors.remove(0));
+                }
+                break;
+            }
+            Token::Delim(')') => depth -= 1,
+            _ => {}
+        }
+    }
+    Err(SelectorError("expected one selector in ::cue()".into()))
 }
 
 fn consume_function_args(p: &mut SelParser) -> Vec<Token> {
@@ -631,6 +676,9 @@ impl Compound {
             Some(PseudoElement::DetailsContentBefore | PseudoElement::DetailsContentAfter) => 2,
             Some(_) => 1,
         };
+        if let Some(selector) = &c.cue_selector {
+            s.add(&selector.specificity());
+        }
         if let Some(slotted) = &c.slotted {
             s.c += 1;
             s.add(&slotted.specificity());
@@ -798,6 +846,9 @@ fn type_index(doc: &Document, el: NodeId) -> (i32, i32) {
 }
 
 fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState, scope: Option<ShadowScope>) -> bool {
+    if c.pseudo_element == Some(PseudoElement::Cue) {
+        return false;
+    }
     if scope.is_some_and(|scope| el == scope.host)
         && (c.type_selector.is_some() || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty()
             || !c.pseudo_classes.iter().any(|pseudo| matches!(pseudo, PseudoClass::Host(_) | PseudoClass::Is(_) | PseudoClass::Where(_))))

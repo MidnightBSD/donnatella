@@ -27,6 +27,7 @@ pub struct Cue {
 pub struct CaptionFrame {
     pub cues: Vec<Caption>,
     pub regions: Vec<Region>,
+    pub document_styles: Arc<CueStyleSheet>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,8 +52,8 @@ impl PartialEq for Caption {
 }
 
 impl Caption {
-    pub fn styled_text(&self) -> StyledText {
-        style::paint_text(&self.text, &self.id, &self.styles)
+    pub fn styled_text(&self, document_styles: &CueStyleSheet) -> StyledText {
+        style::paint_text(&self.text, &self.id, &[document_styles, &self.styles])
     }
 }
 
@@ -178,7 +179,7 @@ pub fn active_text(cues: &[Cue], position_ms: u64) -> String {
     cues.iter()
         .take_while(|cue| cue.start <= position_ms)
         .filter(|cue| position_ms < cue.end)
-        .map(|cue| style::paint_text(&cue.text, &cue.id, &CueStyleSheet::default()).text)
+        .map(|cue| style::paint_text(&cue.text, &cue.id, &[]).text)
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")

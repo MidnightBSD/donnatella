@@ -1,10 +1,11 @@
-//! Compute caption text runs from WebVTT markup and file-scoped cue styles.
+//! Compute caption text runs from WebVTT markup and cue styles.
 
 use std::ops::Range;
 
 use donnatella_css::{
-    Color, Declaration, PseudoState, Rule, Selector, Specificity, Token, matches_selector,
-    normalize_family_list, parse_color, parse_selector_list, parse_stylesheet, tokens_to_string,
+    matches_screen_media, matches_selector, normalize_family_list, parse_color,
+    parse_selector_list, parse_stylesheet, tokens_to_string, AtRuleBlock, Color, Declaration,
+    PseudoElement, PseudoState, Rule, Selector, Specificity, Token,
 };
 use donnatella_dom::{Document, NodeId, NodeKind};
 
@@ -13,8 +14,15 @@ pub struct CueStyleSheet(Vec<CueRule>);
 
 #[derive(Clone, Debug, PartialEq)]
 struct CueRule {
-    selectors: Vec<Target>,
+    selectors: Vec<CueSelector>,
     declarations: Vec<(bool, Property)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CueSelector {
+    video: Option<Selector>,
+    target: Target,
+    specificity: Specificity,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,13 +91,79 @@ pub struct StyledText {
 
 impl CueStyleSheet {
     pub(super) fn append(&mut self, css: &str) {
-        for rule in parse_stylesheet(css).rules {
-            let Rule::Qualified(rule) = rule else {
+        self.collect(parse_stylesheet(css).rules, None);
+    }
+
+    /// Compile cue rules from the page's already selected author stylesheets.
+    pub fn from_document_css(css: &str, viewport: crate::ImageViewport) -> Self {
+        let mut sheet = Self::default();
+        if css
+            .as_bytes()
+            .windows(3)
+            .any(|bytes| bytes.eq_ignore_ascii_case(b"cue"))
+            || css.contains('\\')
+        {
+            sheet.collect(parse_stylesheet(css).rules, Some(viewport));
+        }
+        sheet
+    }
+
+    /// Resolve the originating element of each pseudo-element against a video.
+    pub fn for_video(&self, doc: &Document, video: NodeId) -> Self {
+        if !doc.is_html_element(video, "video") {
+            return Self::default();
+        }
+        let state = PseudoState::default();
+        let rules =
+            self.0
+                .iter()
+                .filter_map(|rule| {
+                    let selectors: Vec<_> =
+                        rule.selectors
+                            .iter()
+                            .filter_map(|selector| {
+                                if selector.video.as_ref().is_some_and(|outer| {
+                                    !matches_selector(doc, video, outer, &state)
+                                }) {
+                                    return None;
+                                }
+                                Some(CueSelector {
+                                    video: None,
+                                    target: selector.target.clone(),
+                                    specificity: selector.specificity,
+                                })
+                            })
+                            .collect();
+                    (!selectors.is_empty()).then(|| CueRule {
+                        selectors,
+                        declarations: rule.declarations.clone(),
+                    })
+                })
+                .collect();
+        Self(rules)
+    }
+
+    fn collect(&mut self, rules: Vec<Rule>, viewport: Option<crate::ImageViewport>) {
+        for rule in rules {
+            let rule = match rule {
+                Rule::Qualified(rule) => rule,
+                Rule::At(rule) => {
+                    if let (Some(viewport), AtRuleBlock::Rules(rules)) = (viewport, rule.block) {
+                        if rule.name.eq_ignore_ascii_case("media")
+                            && matches_screen_media(&rule.prelude, viewport.width, viewport.height)
+                        {
+                            self.collect(rules, Some(viewport));
+                        }
+                    }
+                    continue;
+                }
+            };
+            let Some(selectors) = cue_selectors(&rule.prelude, viewport.is_some()) else {
                 continue;
             };
-            let Some(selectors) = cue_selectors(&rule.prelude) else {
+            if selectors.is_empty() {
                 continue;
-            };
+            }
             let declarations: Vec<_> = rule
                 .block
                 .iter()
@@ -104,20 +178,18 @@ impl CueStyleSheet {
         }
     }
 
-    fn apply(&self, doc: &Document, root: NodeId, node: NodeId, style: &mut TextStyle) {
+    fn apply(sheets: &[&Self], doc: &Document, root: NodeId, node: NodeId, style: &mut TextStyle) {
         let state = PseudoState::default();
         let mut cascade = Vec::new();
-        for rule in &self.0 {
+        for rule in sheets.iter().flat_map(|sheet| &sheet.0) {
             let specificity = rule
                 .selectors
                 .iter()
-                .filter_map(|selector| match selector {
-                    Target::Root if node == root => Some(Specificity::ZERO),
-                    Target::Node(selector) if matches_selector(doc, node, selector, &state) => {
-                        Some(selector.specificity())
-                    }
-                    _ => None,
+                .filter(|selector| match &selector.target {
+                    Target::Root => node == root,
+                    Target::Node(selector) => matches_selector(doc, node, selector, &state),
                 })
+                .map(|selector| selector.specificity)
                 .max();
             if let Some(specificity) = specificity {
                 cascade.extend(
@@ -150,46 +222,38 @@ impl CueStyleSheet {
     }
 }
 
-fn cue_selectors(mut tokens: &[Token]) -> Option<Vec<Target>> {
-    let mut selectors = Vec::new();
-    loop {
-        let [Token::Delim(':'), Token::Delim(':'), cue, rest @ ..] = trim(tokens) else {
-            return None;
-        };
-        tokens = match cue {
-            Token::Ident(name) if name.eq_ignore_ascii_case("cue") => {
-                selectors.push(Target::Root);
-                rest
+fn cue_selectors(tokens: &[Token], document: bool) -> Option<Vec<CueSelector>> {
+    let selectors = parse_selector_list(tokens).ok()?;
+    let mut cues = Vec::new();
+    for mut selector in selectors {
+        if selector.pseudo_element() != Some(&PseudoElement::Cue) {
+            if !document {
+                return None;
             }
-            Token::Function(name) if name.eq_ignore_ascii_case("cue") => {
-                let mut depth = 0;
-                let end = rest.iter().position(|token| match token {
-                    Token::Function(_) | Token::Delim('(') => {
-                        depth += 1;
-                        false
-                    }
-                    Token::Delim(')') if depth == 0 => true,
-                    Token::Delim(')') => {
-                        depth -= 1;
-                        false
-                    }
-                    _ => false,
-                })?;
-                let mut nodes = parse_selector_list(&rest[..end]).ok()?;
-                if nodes.len() != 1 || nodes[0].pseudo_element().is_some() {
-                    return None;
-                }
-                selectors.push(Target::Node(nodes.remove(0)));
-                &rest[end + 1..]
-            }
-            _ => return None,
-        };
-        match trim(tokens) {
-            [] => return Some(selectors),
-            [Token::Delim(','), rest @ ..] => tokens = rest,
-            _ => return None,
+            continue;
         }
+        let specificity = selector.specificity();
+        let last = selector
+            .compounds
+            .last_mut()
+            .expect("parsed selector has a compound");
+        let target = last
+            .cue_selector
+            .take()
+            .map_or(Target::Root, |arg| Target::Node(*arg));
+        last.pseudo_element = None;
+        if !document
+            && (selector.compounds.len() != 1 || selector.compounds[0] != Default::default())
+        {
+            return None;
+        }
+        cues.push(CueSelector {
+            video: document.then_some(selector),
+            target,
+            specificity,
+        });
     }
+    Some(cues)
 }
 
 fn trim(tokens: &[Token]) -> &[Token] {
@@ -293,7 +357,7 @@ fn builtin_color(name: &str) -> Option<Color> {
     Some(Color { r, g, b, a: 1.0 })
 }
 
-pub(super) fn paint_text(text: &str, id: &str, sheet: &CueStyleSheet) -> StyledText {
+pub(super) fn paint_text(text: &str, id: &str, sheets: &[&CueStyleSheet]) -> StyledText {
     let mut doc = Document::new();
     let root = donnatella_html::webvtt::cue_style_tree(&mut doc, id, text);
     let mut output = StyledText::default();
@@ -319,7 +383,7 @@ pub(super) fn paint_text(text: &str, id: &str, sheet: &CueStyleSheet) -> StyledT
                         }
                     }
                 }
-                sheet.apply(&doc, root, node, &mut style);
+                CueStyleSheet::apply(sheets, &doc, root, node, &mut style);
                 stack.extend(
                     doc.children(node)
                         .iter()
@@ -364,6 +428,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_rules_match_their_video_and_cascade_with_track_styles() {
+        let doc = donnatella_html::parse(
+            "<main><video class=selected></video></main><video id=other></video><audio></audio>",
+        );
+        let videos = doc.get_elements_by_tag_name("video");
+        let main = doc.get_elements_by_tag_name("main")[0];
+        let styles = donnatella_css::compute_styles(&doc, "video::cue, main { color: red }");
+        assert_eq!(styles[&main].get("color"), Some("red"));
+        assert_ne!(styles[&videos[1]].get("color"), Some("red"));
+        let audio = doc.get_elements_by_tag_name("audio")[0];
+        let css = "
+            ::cue { background: blue; }
+            main > video.selected::cue { color: yellow; }
+            #other::cue(b), main ::cue(b), p { color: red; }
+            video.selected::cue(b) { color: fuchsia; }
+            video.selected::cue(.blue) { color: blue !important; }
+            ::cue, :unknown { background: black !important; }
+            @media (min-width: 500px) {
+                @media screen { video.selected::cue(b) { font-style: italic; } }
+            }
+            @media print { ::cue { background: white !important; } }
+        ";
+        let mut track = CueStyleSheet::default();
+        track.append("::cue { background: green; } video::cue { background: black !important; }");
+        let page = |width| {
+            CueStyleSheet::from_document_css(
+                css,
+                crate::ImageViewport {
+                    width,
+                    height: None,
+                    device_pixel_ratio: 1.0,
+                },
+            )
+        };
+        let selected = page(600.0).for_video(&doc, videos[0]);
+        let selected = paint_text(
+            "Root <b>bold</b> <b.blue>blue</b>",
+            "",
+            &[&selected, &track],
+        );
+        let root = &selected.runs[0].style;
+        let bold = &selected.runs[1].style;
+        let blue = &selected.runs[2].style;
+        assert_eq!(root.foreground, builtin_color("yellow").unwrap());
+        assert_eq!(root.background.g, 128);
+        assert_eq!(bold.foreground, builtin_color("magenta").unwrap());
+        assert!(bold.italic);
+        assert_eq!(blue.foreground, builtin_color("blue").unwrap());
+
+        let narrow = page(300.0).for_video(&doc, videos[0]);
+        assert!(
+            !paint_text("<b>bold</b>", "", &[&narrow]).runs[0]
+                .style
+                .italic
+        );
+        let other = page(600.0).for_video(&doc, videos[1]);
+        assert_eq!(
+            paint_text("<b>bold</b>", "", &[&other]).runs[0]
+                .style
+                .foreground,
+            builtin_color("red").unwrap()
+        );
+        assert_eq!(page(600.0).for_video(&doc, audio), CueStyleSheet::default());
+    }
+
+    #[test]
     fn parses_safe_styled_runs_with_entities_voice_classes_and_cue_id() {
         let mut sheet = CueStyleSheet::default();
         sheet.append(
@@ -377,7 +507,7 @@ mod tests {
         let caption = paint_text(
             "Intro &copy; <v Guide><c.accent><b>Guide</b></c></v> <c.red.bg_blue>Alert</c>",
             "intro",
-            &sheet,
+            &[&sheet],
         );
         assert_eq!(caption.text, "Intro © Guide Alert");
         let style_at = |needle: &str| {
@@ -443,7 +573,7 @@ mod tests {
         };
         for cue in &file.cues {
             assert_eq!(
-                paint_text(&cue.text, &cue.id, &file.styles).runs[0]
+                paint_text(&cue.text, &cue.id, &[&file.styles]).runs[0]
                     .style
                     .foreground,
                 expected
@@ -451,7 +581,7 @@ mod tests {
         }
         let cue = &separate.cues[0];
         assert_eq!(
-            paint_text(&cue.text, &cue.id, &separate.styles).runs[0]
+            paint_text(&cue.text, &cue.id, &[&separate.styles]).runs[0]
                 .style
                 .foreground,
             Color::WHITE

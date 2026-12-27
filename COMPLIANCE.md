@@ -1237,11 +1237,16 @@ Caption placement accounts for other cue boxes and the native control bar.
 The overlay renders WebVTT bold, italic, underline, language annotations,
 and built-in foreground and background color classes. File-scoped
 `STYLE` blocks before the first cue can style the cue root and cue
-components with `::cue` selectors. Supported declarations include foreground
+components with `::cue` selectors. Inline and linked document stylesheets
+also support `::cue` and `::cue(selector)`, including selectors scoped to
+the originating video and screen media queries. The cascade considers
+importance and specificity, with each track's file rules following the
+document's rules in source order. Supported declarations include foreground
 and background colors, font family, normal or bold weight, italics, and
-underline, overline, and line-through. The caption style parser does not
-load CSS imports or resources. Page-authored cue styles, ruby positioning,
-animated region scrolling, and other WebVTT CSS properties remain open.
+underline, overline, and line-through. WebVTT file styles do not load CSS
+imports or resources. Cue-region selectors, timestamp-sensitive selectors,
+cascade layers, ruby positioning, animated region scrolling, and other
+WebVTT CSS properties remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1310,9 +1315,11 @@ at once, live cue edits while paused, and one fetch per WebVTT file.
 Geometry tests cover cue collision, control-bar avoidance, line and
 position alignment, and region anchors. A separate video-only GTK pixel
 check verified built-in colors and file-scoped cue selectors on two
-tracks and confirmed that a CSS import issued no request. The WPT visual
-reftests requiring scripted playback or page-authored `::cue` styling
-remain open, along with shared `EventTarget` prototype support. Scripted playback, media timing events
+tracks and confirmed that a CSS import issued no request. A video-only GTK
+check also verified linked document CSS, video selector scoping, screen
+media queries, and an inline style update while paused. WPT visual reftests
+still depend on scripted playback, and shared `EventTarget` prototype
+support remains open. Scripted playback, media timing events
 such as `timeupdate`, autoplay, streaming manifests, parallel playback,
 and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)

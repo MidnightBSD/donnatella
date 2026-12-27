@@ -25,7 +25,7 @@ impl Overlay {
             .cues
             .iter()
             .filter_map(|cue| {
-                let text = cue.styled_text();
+                let text = cue.styled_text(&frame.document_styles);
                 (!text.text.trim().is_empty()).then_some(DisplayCue {
                     settings: cue.settings,
                     region: cue.region,

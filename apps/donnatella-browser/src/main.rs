@@ -1569,16 +1569,41 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
 struct LiveCaptions {
     request: Option<Arc<media::Request>>,
     last_frame: Option<Arc<donnatella_render::webvtt::CaptionFrame>>,
+    document_styles: donnatella_render::webvtt::CueStyleSheet,
+    styled_video: Option<NodeId>,
+    video_styles: Arc<donnatella_render::webvtt::CueStyleSheet>,
+    style_viewport: Option<(f64, Option<f64>)>,
 }
 
 #[cfg(feature = "media")]
 impl LiveCaptions {
+    fn update_styles(&mut self, css: &str, changed: bool, viewport: donnatella_render::ImageViewport) {
+        let size = (viewport.width, viewport.height);
+        if changed || self.style_viewport != Some(size) {
+            self.document_styles =
+                donnatella_render::webvtt::CueStyleSheet::from_document_css(css, viewport);
+            self.style_viewport = Some(size);
+        }
+        // Recheck the originating selector after DOM edits, even when the CSS is unchanged.
+        self.styled_video = None;
+    }
+
     fn publish(&mut self, engine: &mut JsEngine, tab_id: usize, navigation: u64) {
         let Some(request) = &self.request else { return };
         if request.current(&engine.host.doc.borrow()).is_none() {
             return;
         }
-        let Ok(frame) = engine.media_caption_frame(request.node) else { return };
+        let Ok(mut frame) = engine.media_caption_frame(request.node) else { return };
+        if !frame.cues.is_empty() {
+            if self.styled_video != Some(request.node) {
+                let styles = self.document_styles.for_video(&engine.host.doc.borrow(), request.node);
+                if *self.video_styles != styles {
+                    self.video_styles = Arc::new(styles);
+                }
+                self.styled_video = Some(request.node);
+            }
+            frame.document_styles = self.video_styles.clone();
+        }
         if self.last_frame.as_deref() != Some(&frame) {
             let frame = Arc::new(frame);
             self.last_frame = Some(frame.clone());
@@ -1909,7 +1934,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     Ok(PageCmd::MediaClock(sample, restart)) => {
                         if restart || sample.is_none() {
                             let _ = engine.update_media_cues(donnatella_dom::DOCUMENT_NODE, None, false, false);
-                            captions = LiveCaptions::default();
+                            captions.request = None;
+                            captions.last_frame = None;
+                            captions.styled_video = None;
                         }
                         if let Some(sample) = sample {
                             if sample.request.current(&engine.host.doc.borrow()).is_some() {
@@ -2017,6 +2044,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut doc = engine.host.doc.borrow().clone();
         forms.apply_output_resets(&mut doc);
         let css = engine.author_stylesheets(&doc, viewport);
+        #[cfg(feature = "media")]
+        {
+            let changed = *css_cache.lock().unwrap() != css;
+            captions.update_styles(&css, changed, viewport);
+        }
         css_cache.lock().unwrap().clone_from(&css);
         let same_inline_source = |node| inline_sources.get(&node).is_some_and(|source| source.matches(&doc, node));
         iframe_urls.retain(|&node, _| same_inline_source(node));
