@@ -429,6 +429,39 @@ fn label_control_and_form_follow_tree_order_and_live_association() {
 }
 
 #[test]
+fn form_collections_follow_ownership_and_expose_live_radio_lists() {
+    let mut e = engine_with("<!doctype html><input id=outside form=main name=choice type=radio value=outer><form id=main name=primary><fieldset id=group><input id=first name=choice type=radio checked><input id=second name=choice type=radio value=second><input id=graphic type=image><output id=result></output></fieldset></form><form id=elsewhere><input id=independent name=choice type=radio checked></form>");
+    e.eval(r#"
+        function check(ok, message) { if (!ok) throw new Error(message); }
+        var f = document.getElementById('main'), first = document.getElementById('first');
+        var second = document.getElementById('second'), outside = document.getElementById('outside');
+        var group = document.getElementById('group'), independent = document.getElementById('independent');
+        var forms = document.forms, elements = f.elements, groupElements = group.elements;
+        check(forms instanceof HTMLCollection && forms.primary === f && forms === document.forms, 'document forms');
+        check(elements instanceof HTMLFormControlsCollection && elements instanceof HTMLCollection && f.elements === elements, 'collection identity');
+        check([...elements].map(node => node.id).join() === 'outside,group,first,second,result' &&
+              f.length === 5 && outside.form === f && elements.graphic === undefined, 'form ownership and tree order');
+        check(groupElements instanceof HTMLCollection && !(groupElements instanceof HTMLFormControlsCollection) &&
+              groupElements.graphic.id === 'graphic' && group.elements === groupElements, 'fieldset descendants');
+        var list = elements.namedItem('choice');
+        check(list instanceof RadioNodeList && list instanceof NodeList && list.length === 3 &&
+              elements.choice[1] === first && list.value === 'on', 'radio list and default value');
+        list.value = 'second';
+        check(second.checked && !first.checked && independent.checked && list.value === 'second', 'radio grouping');
+        list.value = 'unavailable';
+        check(list.value === 'second', 'unknown radio value');
+        first.checked = true;
+        check(!second.checked && list.value === 'on', 'scripted checked setter keeps radio grouping');
+        outside.setAttribute('form', 'elsewhere');
+        check(list.length === 2 && list[0] === first && f.length === 4, 'ownership mutation');
+        second.remove();
+        check(list.length === 1 && elements.choice === first && list[0] === first, 'retained named group');
+        f.remove();
+        check(forms.length === 1 && elements.length === 3 && first.form === f, 'detached form');
+    "#).unwrap();
+}
+
+#[test]
 fn control_labels_are_live_indexed_node_lists() {
     let mut e = engine_with("<!doctype html><label id=outer for=target>Before</label><label id=inner><input id=target></label><input id=other>");
     e.eval(r#"

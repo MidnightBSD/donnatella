@@ -1283,6 +1283,13 @@ matched 23. Both new matches cover border gaps.
   fixtures use `append()` and `isConnected`. The shadow DOM and iframe
   transfer cases were skipped. Scripted submission and general constraint
   validation remain incomplete.
+- `document.forms`, `form.elements`, and `fieldset.elements` return stable
+  live collections. `form.elements` and `form.length` use form ownership in
+  tree order, including externally associated controls and excluding image
+  inputs. Duplicate named matches produce a live `RadioNodeList`; its value
+  reads and changes the checked radio in the group. Sixteen pinned WPT
+  assertions for form collections and radio values passed under a headless
+  test harness. The shadow-tree filtering case was skipped.
 - `input[list]` can show prefix-matched datalist options in a GTK popup;
   Up/Down moves the highlighted option, Enter accepts it, and Escape closes
   the popup. A pointer click also accepts an option. An isolated GTK test

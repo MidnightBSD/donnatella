@@ -68,6 +68,37 @@ impl Document {
             })
     }
 
+    pub fn is_listed_form_control(&self, node: NodeId) -> bool {
+        self.form_associated_name(node).is_some()
+    }
+
+    pub fn is_input_type(&self, node: NodeId, kind: &str) -> bool {
+        self.is_html_element(node, "input")
+            && self.get_attribute(node, "type").is_some_and(|value| value.eq_ignore_ascii_case(kind))
+    }
+
+    /// Set an input's checked state and clear other radios in its group.
+    pub fn set_input_checked(&mut self, input: NodeId, checked: bool) {
+        if !checked {
+            self.remove_attribute(input, "checked");
+            return;
+        }
+        if self.is_input_type(input, "radio") {
+            if let Some(name) = self.get_attribute(input, "name").filter(|name| !name.is_empty()).map(str::to_owned) {
+                let owner = self.form_owner(input);
+                let mut pending = vec![self.tree_root(input)];
+                while let Some(node) = pending.pop() {
+                    if node != input && self.is_input_type(node, "radio") && self.has_attribute(node, "checked")
+                        && self.get_attribute(node, "name") == Some(&name) && self.form_owner(node) == owner {
+                        self.remove_attribute(node, "checked");
+                    }
+                    pending.extend(self.children(node).iter().copied());
+                }
+            }
+        }
+        self.set_attribute(input, "checked", "checked");
+    }
+
     fn form_by_id(&self, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;

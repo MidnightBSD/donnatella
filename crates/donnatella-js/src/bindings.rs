@@ -416,8 +416,15 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             | metadata::Interface::ListItem | metadata::Interface::Button)) {
             accessor("value", el_get_value, Some(el_set_value))?;
         }
-        if matches!(metadata, Some(metadata::Interface::Object | metadata::Interface::Button | metadata::Interface::Fieldset)) {
+        if is_input || is_select || host.doc.borrow().is_html_element(node, "textarea")
+            || matches!(metadata, Some(metadata::Interface::Object | metadata::Interface::Button | metadata::Interface::Fieldset)) {
             accessor("form", output::form, None)?;
+        }
+        if matches!(metadata, Some(metadata::Interface::Form | metadata::Interface::Fieldset)) {
+            accessor("elements", table::form_elements, None)?;
+        }
+        if is_form {
+            accessor("length", table::form_length, None)?;
         }
         if is_label {
             accessor("control", el_get_labeled_control, None)?;
@@ -1179,9 +1186,8 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
             .unwrap_or_else(|| doc.text_content(cap.node).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
         return Ok(JsValue::from(JsString::from(value)));
     }
-    Ok(JsValue::from(JsString::from(
-        doc.get_attribute(cap.node, "value").unwrap_or(""),
-    )))
+    let default = if doc.is_input_type(cap.node, "radio") || doc.is_input_type(cap.node, "checkbox") { "on" } else { "" };
+    Ok(JsString::from(doc.get_attribute(cap.node, "value").unwrap_or(default)).into())
 }
 
 fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1201,13 +1207,7 @@ fn el_get_checked(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context)
 
 fn el_set_checked(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let v = args.get(0).map(|x| x.to_boolean()).unwrap_or(false);
-    let mut doc = cap.host.doc.borrow_mut();
-    if v {
-        doc.set_attribute(cap.node, "checked", "checked");
-    } else {
-        doc.remove_attribute(cap.node, "checked");
-    }
-    drop(doc);
+    cap.host.doc.borrow_mut().set_input_checked(cap.node, v);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -1772,6 +1772,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("location", doc_get_location, None)?;
         accessor("currentScript", doc_get_current_script, None)?;
         accessor("scripts", doc_get_scripts, None)?;
+        accessor("forms", doc_get_forms, None)?;
 
         // document.implementation.createHTMLDocument(title)
         let implementation = JsObject::with_null_proto();
@@ -2970,6 +2971,10 @@ fn doc_get_current_script(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Con
         Some(n) => node_to_js(&cap.host, n, ctx),
         None => Ok(JsValue::null()),
     }
+}
+
+fn doc_get_forms(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    table::document_forms(&cap.host, ctx)
 }
 
 fn doc_get_scripts(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

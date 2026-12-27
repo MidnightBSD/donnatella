@@ -233,7 +233,16 @@ enum Collection {
     Bodies,
     DatalistOptions,
     Labels,
+    Forms,
+    FormControls,
+    FieldsetControls,
+    NamedFormControls(String),
     Classes(Vec<String>),
+}
+
+enum CollectionProperty {
+    Node(NodeId),
+    RadioList(String),
 }
 
 fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
@@ -250,12 +259,26 @@ fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
 
 impl Collection {
     fn is_node_list(&self) -> bool {
-        matches!(self, Self::Labels)
+        matches!(self, Self::Labels | Self::NamedFormControls(_))
     }
 
     fn members(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
-        if self.is_node_list() {
+        if matches!(self, Self::Labels) {
             return doc.labels_for(root);
+        }
+        if matches!(self, Self::FormControls | Self::NamedFormControls(_)) {
+            return doc.form_controls(root).filter(|&node| {
+                !doc.is_input_type(node, "image") && match self {
+                    Self::NamedFormControls(name) => collection_name_matches(doc, node, name),
+                    _ => true,
+                }
+            }).collect();
+        }
+        if matches!(self, Self::Forms | Self::FieldsetControls) {
+            return descendant_elements(doc, root).into_iter().filter(|&node| match self {
+                Self::Forms => doc.is_html_element(node, "form"),
+                _ => doc.is_listed_form_control(node),
+            }).collect();
         }
         if let Self::Classes(classes) = self {
             if classes.is_empty() {
@@ -308,6 +331,11 @@ impl Collection {
     }
 }
 
+fn collection_name_matches(doc: &Document, node: NodeId, name: &str) -> bool {
+    doc.get_attribute(node, "id") == Some(name)
+        || (doc.element_namespace(node) == Some(&Namespace::Html) && doc.get_attribute(node, "name") == Some(name))
+}
+
 #[derive(Clone, Trace, Finalize, JsData)]
 struct CollectionBinding {
     cap: ElementCapture,
@@ -322,29 +350,30 @@ impl CollectionBinding {
         members
     }
 
-    fn named(&self, name: &str) -> Option<NodeId> {
+    fn named(&self, name: &str, allow_radio_list: bool) -> Option<CollectionProperty> {
         if name.is_empty() || self.kind.is_node_list() {
             return None;
         }
         let cap = self.cap.resolved();
         let doc = cap.host.doc.borrow();
-        self.kind
-            .members(&doc, cap.node)
-            .into_iter()
-            .find(|&node| {
-                doc.get_attribute(node, "id") == Some(name)
-                    || (doc.element_namespace(node) == Some(&Namespace::Html) && doc.get_attribute(node, "name") == Some(name))
-            })
+        let mut matches = self.kind.members(&doc, cap.node).into_iter()
+            .filter(|&node| collection_name_matches(&doc, node, name));
+        let first = matches.next()?;
+        if allow_radio_list && matches!(self.kind, Collection::FormControls) && matches.next().is_some() {
+            return Some(CollectionProperty::RadioList(name.to_owned()));
+        }
+        Some(CollectionProperty::Node(first))
     }
 
     fn value(
         &self,
-        node: Option<NodeId>,
+        property: Option<CollectionProperty>,
         missing: JsValue,
         ctx: &mut Context,
     ) -> JsResult2<JsValue> {
-        match node {
-            Some(node) => node_to_js(&self.cap.resolved().host, node, ctx),
+        match property {
+            Some(CollectionProperty::Node(node)) => node_to_js(&self.cap.resolved().host, node, ctx),
+            Some(CollectionProperty::RadioList(name)) => new_collection(&self.cap.resolved(), Collection::NamedFormControls(name), ctx),
             None => Ok(missing),
         }
     }
@@ -354,16 +383,28 @@ impl CollectionBinding {
 struct CollectionInterface {
     prototype: JsObject,
     node_list_prototype: JsObject,
+    form_collection_prototype: JsObject,
+    radio_list_prototype: JsObject,
     instances: JsWeakMap,
-    label_lists: JsWeakMap,
+    associated_collections: JsWeakMap,
     reflect: JsObject,
 }
 
 pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
     let prototype = install_collection_prototype(ctx, "HTMLCollection", false)?;
     let node_list_prototype = install_collection_prototype(ctx, "NodeList", true)?;
+    let form_collection_prototype = install_collection_subclass(ctx, "HTMLFormControlsCollection", "HTMLCollection", &prototype)?;
+    let radio_list_prototype = install_collection_subclass(ctx, "RadioNodeList", "NodeList", &node_list_prototype)?;
+    let named = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(form_collection_named_item))
+        .name(js_string!("namedItem")).length(1).build();
+    form_collection_prototype.define_property_or_throw(js_string!("namedItem"), PropertyDescriptor::builder().value(named)
+        .writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(radio_list_value)).name(js_string!("get value")).build();
+    let set = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set_radio_list_value)).name(js_string!("set value")).length(1).build();
+    radio_list_prototype.define_property_or_throw(js_string!("value"), PropertyDescriptor::builder().get(get).set(set)
+        .enumerable(true).configurable(true).build(), ctx)?;
     let instances = JsWeakMap::new(ctx);
-    let label_lists = JsWeakMap::new(ctx);
+    let associated_collections = JsWeakMap::new(ctx);
     let reflect = JsObject::with_null_proto();
     let built_in = ctx.global_object().get(js_string!("Reflect"), ctx)?.as_object().expect("Reflect");
     for name in ["get", "getOwnPropertyDescriptor", "set", "deleteProperty", "defineProperty"] {
@@ -371,8 +412,24 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         let function = built_in.get(key.clone(), ctx)?;
         reflect.create_data_property_or_throw(key, function, ctx)?;
     }
-    ctx.insert_data(CollectionInterface { prototype, node_list_prototype, instances, label_lists, reflect });
+    ctx.insert_data(CollectionInterface { prototype, node_list_prototype, form_collection_prototype,
+        radio_list_prototype, instances, associated_collections, reflect });
     Ok(())
+}
+
+fn install_collection_subclass(ctx: &mut Context, name: &str, parent_name: &str, parent: &JsObject) -> JsResult2<JsObject> {
+    let prototype = JsObject::with_object_proto(ctx.intrinsics());
+    prototype.set_prototype(Some(parent.clone()));
+    let constructor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|_, _, _| {
+        Err(JsNativeError::typ().with_message("Illegal constructor").into())
+    })).name(js_string!(name)).constructor(true).build();
+    let base = ctx.global_object().get(js_string!(parent_name), ctx)?.as_object();
+    constructor.set_prototype(base);
+    constructor.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(prototype.clone()).build(), ctx)?;
+    prototype.define_property_or_throw(js_string!("constructor"), PropertyDescriptor::builder().value(constructor.clone()).writable(true).configurable(true).build(), ctx)?;
+    prototype.define_property_or_throw(JsSymbol::to_string_tag(), PropertyDescriptor::builder().value(js_string!(name)).configurable(true).build(), ctx)?;
+    ctx.register_global_property(js_string!(name), constructor, boa_engine::property::Attribute::WRITABLE | boa_engine::property::Attribute::CONFIGURABLE)?;
+    Ok(prototype)
 }
 
 fn install_collection_prototype(ctx: &mut Context, name: &'static str, node_list: bool) -> JsResult2<JsObject> {
@@ -426,7 +483,51 @@ fn collection_proto_named_item(this: &JsValue, args: &[JsValue], ctx: &mut Conte
     let data = collection_receiver(this, false, ctx)?;
     required_argument(args)?;
     let name = arg_string(args, 0, ctx)?;
-    data.value(data.named(&name), JsValue::null(), ctx)
+    data.value(data.named(&name, false), JsValue::null(), ctx)
+}
+
+fn form_collection_named_item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let data = collection_receiver(this, false, ctx)?;
+    if !matches!(data.kind, Collection::FormControls) {
+        return Err(JsNativeError::typ().with_message("Invalid HTMLFormControlsCollection receiver").into());
+    }
+    required_argument(args)?;
+    let name = arg_string(args, 0, ctx)?;
+    data.value(data.named(&name, true), JsValue::null(), ctx)
+}
+
+fn radio_list_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<CollectionBinding> {
+    let data = collection_receiver(this, true, ctx)?;
+    if !matches!(data.kind, Collection::NamedFormControls(_)) {
+        return Err(JsNativeError::typ().with_message("Invalid RadioNodeList receiver").into());
+    }
+    Ok(data)
+}
+
+fn radio_list_value(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let data = radio_list_receiver(this, ctx)?;
+    let cap = data.cap.resolved();
+    let doc = cap.host.doc.borrow();
+    let value = data.kind.members(&doc, cap.node).into_iter()
+        .find(|&node| doc.is_input_type(node, "radio") && doc.has_attribute(node, "checked"))
+        .map(|node| doc.get_attribute(node, "value").unwrap_or("on"))
+        .unwrap_or("");
+    Ok(JsString::from(value).into())
+}
+
+fn set_radio_list_value(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let data = radio_list_receiver(this, ctx)?;
+    let value = arg_string(args, 0, ctx)?;
+    let cap = data.cap.resolved();
+    let mut doc = cap.host.doc.borrow_mut();
+    let matching = data.kind.members(&doc, cap.node).into_iter().find(|&node| {
+        doc.is_input_type(node, "radio") && doc.get_attribute(node, "value").unwrap_or("on") == value
+    });
+    if let Some(node) = matching {
+        doc.set_input_checked(node, true);
+        cap.host.mark_dirty();
+    }
+    Ok(JsValue::undefined())
 }
 
 fn is_html_space(ch: char) -> bool {
@@ -443,13 +544,38 @@ pub(super) fn labels(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context)
         return Ok(JsValue::null());
     }
     let element = element_obj(&cap.host, cap.node, ctx)?;
-    let label_lists = ctx.get_data::<CollectionInterface>().expect("collection interface").label_lists.clone();
-    let cached = label_lists.get(&element, ctx)?;
+    associated_collection(&element, cap, Collection::Labels, ctx)
+}
+
+pub(super) fn document_forms(host: &std::rc::Rc<crate::DomHost>, ctx: &mut Context) -> JsResult2<JsValue> {
+    let Some(document) = host.document_obj.borrow().clone() else { return Ok(JsValue::null()) };
+    let cap = ElCap::new(host.clone(), donnatella_dom::DOCUMENT_NODE);
+    associated_collection(&document, &cap, Collection::Forms, ctx)
+}
+
+pub(super) fn form_elements(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let kind = if cap.host.doc.borrow().is_html_element(cap.node, "form") {
+        Collection::FormControls
+    } else {
+        Collection::FieldsetControls
+    };
+    let element = element_obj(&cap.host, cap.node, ctx)?;
+    associated_collection(&element, cap, kind, ctx)
+}
+
+pub(super) fn form_length(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let length = Collection::FormControls.members(&cap.host.doc.borrow(), cap.node).len();
+    Ok((length as u32).into())
+}
+
+fn associated_collection(element: &JsObject, cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
+    let collections = ctx.get_data::<CollectionInterface>().expect("collection interface").associated_collections.clone();
+    let cached = collections.get(element, ctx)?;
     if !cached.is_undefined() {
         return Ok(cached);
     }
-    let list = new_collection(cap, Collection::Labels, ctx)?;
-    label_lists.set(&element, list.clone(), ctx)?;
+    let list = new_collection(cap, kind, ctx)?;
+    collections.set(element, list.clone(), ctx)?;
     Ok(list)
 }
 
@@ -459,7 +585,12 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
         kind,
     };
     let interface = ctx.get_data::<CollectionInterface>().expect("collection interface");
-    let prototype = if data.kind.is_node_list() { &interface.node_list_prototype } else { &interface.prototype };
+    let prototype = match data.kind {
+        Collection::Labels => &interface.node_list_prototype,
+        Collection::FormControls => &interface.form_collection_prototype,
+        Collection::NamedFormControls(_) => &interface.radio_list_prototype,
+        _ => &interface.prototype,
+    };
     let target = JsObject::from_proto_and_data(prototype.clone(), data);
     let proxy: JsObject = JsProxy::builder(target.clone())
         .get(collection_get)
@@ -486,7 +617,7 @@ fn collection_item(
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
     let index = required_argument(args)?.to_u32(ctx)? as usize;
-    data.value(data.members().get(index).copied(), JsValue::null(), ctx)
+    data.value(data.members().get(index).copied().map(CollectionProperty::Node), JsValue::null(), ctx)
 }
 
 fn collection_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
@@ -495,7 +626,7 @@ fn collection_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     if let PropertyKey::Index(index) = key {
         let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
         if let Some(node) = data.members().get(index.get() as usize).copied() {
-            return data.value(Some(node), JsValue::undefined(), ctx);
+            return data.value(Some(CollectionProperty::Node(node)), JsValue::undefined(), ctx);
         }
     }
     if target.has_property(key.clone(), ctx)? {
@@ -505,8 +636,8 @@ fn collection_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
         .downcast_ref::<CollectionBinding>()
         .expect("collection proxy data");
     let node = match key {
-        PropertyKey::Index(index) => data.members().get(index.get() as usize).copied(),
-        PropertyKey::String(name) => data.named(&name.to_std_string_escaped()),
+        PropertyKey::Index(index) => data.members().get(index.get() as usize).copied().map(CollectionProperty::Node),
+        PropertyKey::String(name) => data.named(&name.to_std_string_escaped(), true),
         PropertyKey::Symbol(_) => None,
     };
     data.value(node, JsValue::undefined(), ctx)
@@ -523,18 +654,18 @@ fn collection_has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
         .expect("collection proxy data");
     let present = match key {
         PropertyKey::Index(index) => (index.get() as usize) < data.members().len(),
-        PropertyKey::String(name) => data.named(&name.to_std_string_escaped()).is_some(),
+        PropertyKey::String(name) => data.named(&name.to_std_string_escaped(), true).is_some(),
         PropertyKey::Symbol(_) => false,
     };
     Ok(present.into())
 }
 
-fn collection_virtual(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsResult2<Option<NodeId>> {
+fn collection_virtual(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsResult2<Option<CollectionProperty>> {
     if !matches!(key, PropertyKey::Index(_)) && target.has_property(key.clone(), ctx)? { return Ok(None); }
     let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
     Ok(match key {
-        PropertyKey::Index(index) => data.members().get(index.get() as usize).copied(),
-        PropertyKey::String(name) => data.named(&name.to_std_string_escaped()),
+        PropertyKey::Index(index) => data.members().get(index.get() as usize).copied().map(CollectionProperty::Node),
+        PropertyKey::String(name) => data.named(&name.to_std_string_escaped(), true),
         PropertyKey::Symbol(_) => None,
     })
 }
@@ -577,9 +708,9 @@ fn reflect_call(name: &str, args: &[JsValue], ctx: &mut Context) -> JsResult2<Js
 fn collection_descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
     let key = args[1].to_property_key(ctx)?;
-    if let Some(node) = collection_virtual(&target, &key, ctx)? {
-        let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
-        let value = node_to_js(&data.cap.resolved().host, node, ctx)?;
+    if let Some(property) = collection_virtual(&target, &key, ctx)? {
+        let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data").clone();
+        let value = data.value(Some(property), JsValue::undefined(), ctx)?;
         let descriptor = JsObject::with_object_proto(ctx.intrinsics());
         descriptor.create_data_property_or_throw(js_string!("value"), value, ctx)?;
         descriptor.create_data_property_or_throw(js_string!("writable"), false, ctx)?;
@@ -594,7 +725,7 @@ fn collection_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     let target = args[0].as_object().expect("collection proxy target");
     let key = args[1].to_property_key(ctx)?;
     if matches!(key, PropertyKey::Index(_)) || collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
-    reflect_call("set", &[args[0].clone(), args[1].clone(), args[2].clone(), args[0].clone()], ctx)
+    reflect_call("set", &args[..4], ctx)
 }
 fn collection_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
