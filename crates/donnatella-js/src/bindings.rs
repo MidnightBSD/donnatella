@@ -890,7 +890,7 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
             accessor("width", el_get_image_width, Some(el_set_image_width))?;
             accessor("height", el_get_image_height, Some(el_set_image_height))?;
         }
-        if matches!(metadata, Some(metadata::Interface::Input | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::IFrame)) {
+        if matches!(metadata, Some(metadata::Interface::Input | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::IFrame | metadata::Interface::Frame)) {
             accessor("onload", el_get_resource_load, Some(el_set_resource_load))?;
             accessor("onerror", el_get_resource_error, Some(el_set_resource_error))?;
         }
@@ -3728,9 +3728,7 @@ fn loc_get_href(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> 
 }
 
 fn loc_set_href(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let url = arg_string(args, 0, ctx)?;
-    *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url, replace: false });
-    Ok(JsValue::undefined())
+    queue_location_load(args, cap, false, ctx)
 }
 
 fn loc_assign(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3738,8 +3736,14 @@ fn loc_assign(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 }
 
 fn loc_replace(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    queue_location_load(args, cap, true, ctx)
+}
+
+fn queue_location_load(args: &[JsValue], cap: &Cap, replace: bool, ctx: &mut Context) -> JsResult2<JsValue> {
     let url = arg_string(args, 0, ctx)?;
-    *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url, replace: true });
+    *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load {
+        url, replace, initiator: crate::NavigationInitiator::capture(ctx),
+    });
     Ok(JsValue::undefined())
 }
 
@@ -4625,6 +4629,7 @@ fn loc_set_hash(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
         }
     }
 
+    let initiator = crate::NavigationInitiator::capture(ctx);
     let mut doc = cap.host.doc.borrow_mut();
     let Some(mut address) = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok()) else {
         return Ok(JsValue::undefined());
@@ -4635,7 +4640,7 @@ fn loc_set_hash(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
         // Script can read the new hash and query :target before returning to
         // the event loop. The browser records history and handles scrolling.
         doc.set_url(Some(url.clone()));
-        *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url, replace: false });
+        *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url, replace: false, initiator });
         cap.host.mark_dirty();
     }
     Ok(JsValue::undefined())

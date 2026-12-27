@@ -61,7 +61,7 @@ struct WindowTarget {
     #[unsafe_ignore_trace]
     owner: Weak<DomHost>,
     #[unsafe_ignore_trace]
-    iframe_connection: Cell<Option<(NodeId, u64)>>,
+    frame_connection: Cell<Option<(NodeId, u64)>>,
 }
 
 #[derive(Clone, Trace, Finalize)]
@@ -73,12 +73,12 @@ struct Window {
 
 impl WindowTarget {
     fn connected(&self) -> bool {
-        self.iframe_connection.get().is_none_or(|(node, epoch)| {
+        self.frame_connection.get().is_none_or(|(node, epoch)| {
             self.owner.upgrade().is_some_and(|owner| {
                 owner
                     .doc
                     .try_borrow()
-                    .is_ok_and(|doc| Container::IFrame(epoch).is_current(&doc, node))
+                    .is_ok_and(|doc| Container::Frame(epoch).is_current(&doc, node))
             })
         })
     }
@@ -144,7 +144,7 @@ impl WindowProxy {
                 reflect,
                 owner_origin,
                 owner: Rc::downgrade(owner),
-                iframe_connection: Cell::new(None),
+                frame_connection: Cell::new(None),
             },
         )
         .downcast::<WindowTarget>()
@@ -176,9 +176,9 @@ impl WindowProxy {
         state.owner.as_ptr() == Rc::as_ptr(host) && state.connected()
     }
 
-    pub(crate) fn bind_iframe(&self, node: NodeId, epoch: u64) -> bool {
+    pub(crate) fn bind_frame(&self, node: NodeId, epoch: u64) -> bool {
         let target = self.target.borrow();
-        let connection = &target.data().iframe_connection;
+        let connection = &target.data().frame_connection;
         match connection.get() {
             Some(existing) => existing == (node, epoch),
             None => {

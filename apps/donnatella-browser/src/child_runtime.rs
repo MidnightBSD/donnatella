@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, JsEngine, Loader, NavigationRequest, UiEvent, WindowProxy};
+use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
@@ -60,7 +60,8 @@ pub(crate) struct ScriptSettings {
 #[derive(PartialEq, Eq)]
 struct ChildKey {
     epoch: u64,
-    iframe_connection: Option<u64>,
+    frame_connection: Option<u64>,
+    blank_initiator: Option<NavigationInitiator>,
     source: SourceKey,
     scripts: ScriptSettings,
     parent_url: String,
@@ -153,11 +154,11 @@ impl Child {
     ) -> Option<Self> {
         let inherited_origin = match source {
             Source::Blank { .. } | Source::Inline { .. } => true,
-            Source::Object(object) => object.document.url.as_deref() == Some("about:blank"),
+            Source::Object(object) => object.document.url.as_deref().is_some_and(embedded::is_about_blank),
             Source::History(entry) => entry.response.inherited_origin,
             Source::Url(_) | Source::Posted(_) => false,
         };
-        let (document, markup, refresh_header) = if let Source::History(entry) = source {
+        let (mut document, markup, refresh_header) = if let Source::History(entry) = source {
             if !embedded::allowed_from(&key.parent_url, &entry.url) {
                 return None;
             }
@@ -225,6 +226,9 @@ impl Child {
             document.character_encoding = encoding;
             (document, markup, response.and_then(|response| response.refresh_header.clone()))
         };
+        if let Some(initiator) = &key.blank_initiator {
+            document.inherited_base_url = Some(initiator.base_url.clone());
+        }
         let history_response = match source {
             Source::History(entry) => entry.response.clone(),
             _ => Arc::new(child_history::Response {
@@ -232,16 +236,20 @@ impl Child {
                 markup: markup.clone(),
                 refresh_header: refresh_header.clone(),
                 inherited_origin,
+                blank_initiator: key.blank_initiator.clone(),
             }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
         let security_url = if key.scripts.opaque_origin {
             "about:blank".to_owned()
+        } else if let Some(initiator) = &key.blank_initiator {
+            if initiator.allow_local_files { "file:///" } else { "about:blank" }.to_owned()
         } else if inherited_origin {
             key.parent_url.clone()
         } else {
             committed_url.clone()
         };
+        let parent_origin = agent.as_ref().map(|engine| engine.origin().clone());
         let runtime = if key.scripts.enabled || agent.is_some() {
             let loader_origin = security_url.clone();
             let loader: Loader = Rc::new(move |url| {
@@ -254,10 +262,17 @@ impl Child {
                     .then_some(response.body)
             });
             if let Some(engine) = agent.as_deref_mut() {
-                let parent_origin = inherited_origin.then(|| engine.origin().clone());
-                engine.create_window_document_realm(
-                    document.clone(), Some(loader), key.scripts.opaque_origin, parent_origin.as_ref(), window,
-                ).ok().map(ScriptRuntime::Shared)
+                let realm = if let Some(initiator) = &key.blank_initiator {
+                    engine.create_window_document_realm_with_initiator(
+                        document.clone(), Some(loader), key.scripts.opaque_origin, initiator, window,
+                    )
+                } else {
+                    let parent_origin = inherited_origin.then(|| engine.origin().clone());
+                    engine.create_window_document_realm(
+                        document.clone(), Some(loader), key.scripts.opaque_origin, parent_origin.as_ref(), window,
+                    )
+                };
+                realm.ok().map(ScriptRuntime::Shared)
             } else {
                 JsEngine::for_embedded_document(document.clone(), Some(loader), key.scripts.opaque_origin)
                     .ok().map(|engine| ScriptRuntime::Independent(Box::new(engine)))
@@ -275,10 +290,14 @@ impl Child {
                 engine.set_stylesheet_loader(Rc::new(move |url| {
                     crate::fetch_for_page(&stylesheet_page, url).and_then(donnatella_render::stylesheet_response_body)
                 }));
-                let same_origin = donnatella_net::Url::parse(&key.parent_url).ok()
-                    .zip(donnatella_net::Url::parse(&committed_url).ok())
-                    .is_some_and(|(parent, child)| parent.same_http_origin(&child));
-                engine.set_picker_same_origin(!key.scripts.opaque_origin && (inherited_origin || same_origin));
+                let same_origin = if let Some(parent_origin) = &parent_origin {
+                    parent_origin.same_origin(engine.origin())
+                } else {
+                    inherited_origin || donnatella_net::Url::parse(&key.parent_url).ok()
+                        .zip(donnatella_net::Url::parse(&committed_url).ok())
+                        .is_some_and(|(parent, child)| parent.same_http_origin(&child))
+                };
+                engine.set_picker_same_origin(!key.scripts.opaque_origin && same_origin);
                 let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
                 engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
                 engine.enable_declarative_refresh_with_meta(refresh_header.as_deref(), key.scripts.meta_refresh_allowed);
@@ -331,14 +350,17 @@ impl Child {
             (
                 engine.take_history_edits(),
                 engine.take_navigation_request().or_else(|| engine.take_due_refresh()
-                    .map(|url| NavigationRequest::Load { url, replace: true })),
+                    .map(|url| NavigationRequest::Load {
+                        initiator: embedded::is_about_blank(&url).then(|| engine.navigation_initiator()),
+                        url, replace: true,
+                    })),
                 engine.take_picker_request().and_then(|node| {
                     crate::script_picker_action(&engine.host.doc.borrow(), node)
                 }),
             )
         }).unwrap_or_else(|| (
             Vec::new(),
-            self.static_refresh.take_due().map(|url| NavigationRequest::Load { url, replace: true }),
+            self.static_refresh.take_due().map(|url| NavigationRequest::Load { url, replace: true, initiator: None }),
             None,
         ));
         if let Some(edit) = edits.last() {
@@ -625,6 +647,7 @@ impl ChildDocuments {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn render(
         &mut self,
         node: NodeId,
@@ -645,7 +668,7 @@ impl ChildDocuments {
         &mut self,
         node: NodeId,
         epoch: u64,
-        iframe_connection: Option<u64>,
+        frame_connection: Option<u64>,
         source: Source<'_>,
         parent_url: &str,
         parent_encoding: Option<&'static str>,
@@ -670,9 +693,18 @@ impl ChildDocuments {
         let viewport = viewport.map(|dimension| dimension.clamp(1, 4096));
         let dpr = self.dpr.unwrap_or(1.0);
         let images = self.image_client.as_ref();
+        let blank_initiator = match source {
+            Source::History(entry) => entry.response.blank_initiator.clone(),
+            Source::Blank { .. } => history.and_then(|history| history.blank_initiator.clone()),
+            Source::Object(source) if source.document.url.as_deref().is_some_and(embedded::is_about_blank) => {
+                history.and_then(|history| history.blank_initiator.clone())
+            }
+            _ => None,
+        };
         let key = ChildKey {
             epoch,
-            iframe_connection,
+            blank_initiator,
+            frame_connection,
             source: SourceKey::from(&source),
             scripts,
             parent_encoding,
@@ -684,7 +716,7 @@ impl ChildDocuments {
         };
         if self.slots.get(&node).is_none_or(|child| child.key != key) {
             let same_connection = self.slots.get(&node)
-                .is_some_and(|child| child.key.iframe_connection == iframe_connection);
+                .is_some_and(|child| child.key.frame_connection == frame_connection);
             let window = same_connection.then(|| self.document_realm(node))
                 .flatten().and_then(DocumentRealm::window_proxy).cloned();
             let child = Child::new(
@@ -703,7 +735,7 @@ impl ChildDocuments {
     pub(crate) fn paint_current(
         &mut self,
         node: NodeId,
-        iframe_connection: u64,
+        frame_connection: u64,
         viewport: [u32; 2],
         margins: (Option<&str>, Option<&str>),
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
@@ -711,7 +743,7 @@ impl ChildDocuments {
         agent: Option<&mut JsEngine>,
     ) -> Option<EmbeddedDocument> {
         let child = self.slots.get_mut(&node)
-            .filter(|child| child.key.iframe_connection == Some(iframe_connection))?;
+            .filter(|child| child.key.frame_connection == Some(frame_connection))?;
         Self::paint_child(
             child, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
             fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
@@ -759,11 +791,13 @@ impl ChildDocuments {
                 }
                 snapshot
             });
-            (css, images, viewport_scroll, elements)
+            (css, images, viewport_scroll, elements, engine.navigation_initiator())
         });
-        let (css, images_from_script, viewport_scroll, elements) = script.map_or_else(
-            || (None, None, None, HashMap::new()),
-            |(css, images, viewport_scroll, elements)| (Some(css), images, viewport_scroll, elements),
+        let (css, images_from_script, viewport_scroll, elements, initiator) = script.map_or_else(
+            || (None, None, None, HashMap::new(), None),
+            |(css, images, viewport_scroll, elements, initiator)| {
+                (Some(css), images, viewport_scroll, elements, Some(initiator))
+            },
         );
         let mut css = css;
         let image_requests = if images_from_script.is_some() {
@@ -836,6 +870,7 @@ impl ChildDocuments {
                 revision: child.events.revision,
             });
         }
+        snapshot.initiator = initiator;
         snapshot.history_entry = Some(child_history::Entry {
             response: child.history_response.clone(),
             url: child.committed_url.clone(),
@@ -944,7 +979,8 @@ mod tests {
             pending[0].output.request,
             Some(NavigationRequest::Load {
                 url: "https://example.test/child#next".into(),
-                replace: false
+                replace: false,
+                initiator: None,
             })
         );
         assert!(children.take_navigations(|_, _| true, None).is_empty());
@@ -1070,7 +1106,7 @@ mod tests {
         assert_eq!(ready.len(), 1);
         assert!(matches!(
             ready[0].output.request.as_ref(),
-            Some(NavigationRequest::Load { url, replace: true }) if url == "https://example.test/redirect"
+            Some(NavigationRequest::Load { url, replace: true, .. }) if url == "https://example.test/redirect"
         ));
         assert!(children.take_navigations(|_, _| true, None).is_empty());
     }

@@ -1,4 +1,4 @@
-//! Frameset fallback while child browsing contexts are not yet available.
+//! Frameset layout, child browsing contexts, and noframes fallback.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use crate::forms::{is_disabled, is_submit_button};
 use crate::form_state::{FormState, hit_control, input_type, text_like};
 use crate::form_state::{node_path, path_to_node, NodePath};
 
-fn frameset(doc: &Document) -> Option<NodeId> {
+pub(crate) fn frameset(doc: &Document) -> Option<NodeId> {
     let root = doc.document_element()?;
     doc.children(root).iter().copied().find(|&child| {
         doc.element_name(child) == Some("frameset")
@@ -537,6 +537,7 @@ pub(crate) struct FrameContent {
     pub scripted: bool,
     pub revision: u64,
     pub history_entry: Option<crate::child_history::Entry>,
+    pub initiator: Option<donnatella_js::NavigationInitiator>,
     pub nested: HashMap<NodeId, crate::embedded::EmbeddedDocument>,
     pub(crate) nested_fragments: BTreeMap<Vec<NodeId>, NestedFragment>,
 }
@@ -616,6 +617,7 @@ struct ChildElementFocus {
 /// Source attributes that identify a child across paints of its parent.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum InlineSource {
+    FrameUrl(Option<String>, u64),
     IframeUrl(Option<String>, u64),
     IframeSrcdoc(String, u64),
     Object {
@@ -633,6 +635,8 @@ impl InlineSource {
                 || Self::IframeUrl(attr("src"), connection),
                 |srcdoc| Self::IframeSrcdoc(srcdoc, connection),
             ))
+        } else if doc.is_html_element(node, "frame") {
+            Some(Self::FrameUrl(attr("src"), doc.frame_connection_epoch(node)))
         } else if doc.is_html_element(node, "object") {
             Some(Self::Object { data: attr("data"), media_type: attr("type") })
         } else {
@@ -648,6 +652,9 @@ impl InlineSource {
         }
         let attr = |name| doc.get_attribute(node, name);
         match self {
+            Self::FrameUrl(src, connection) => doc.is_html_element(node, "frame")
+                && *connection == doc.frame_connection_epoch(node)
+                && src.as_deref() == attr("src"),
             Self::IframeUrl(src, connection) => doc.is_html_element(node, "iframe")
                 && *connection == doc.iframe_connection_epoch(node)
                 && attr("srcdoc").is_none() && src.as_deref() == attr("src"),
@@ -666,7 +673,7 @@ impl InlineSource {
 pub(crate) struct InlineTarget {
     path: NodePath,
     kind: &'static str,
-    iframe_connection: u64,
+    frame_connection: u64,
     attributes: [Option<String>; 7],
 }
 
@@ -679,7 +686,7 @@ impl InlineTarget {
         Some(Self {
             path: node_path(doc, node),
             kind,
-            iframe_connection: doc.iframe_connection_epoch(node),
+            frame_connection: doc.frame_connection_epoch(node),
             attributes,
         })
     }
@@ -933,9 +940,12 @@ impl FrameState {
         }
     }
 
-    pub(crate) fn navigate_get(&mut self, node: NodeId, url: String, update: crate::child_history::Update) {
+    pub(crate) fn navigate_get(
+        &mut self, node: NodeId, url: String, update: crate::child_history::Update,
+        initiator: Option<donnatella_js::NavigationInitiator>,
+    ) {
         self.inline_posts.clear_frame(node);
-        self.history.begin_document(node, update, None);
+        self.history.begin_document(node, update, None, initiator);
         self.reset_scroll(node);
         self.urls.insert(node, url);
     }
@@ -956,7 +966,7 @@ impl FrameState {
 
     pub(crate) fn restore_history(&mut self, node: NodeId, entry: crate::child_history::Entry, position: usize) {
         self.inline_posts.clear_frame(node);
-        self.history.begin_document(node, crate::child_history::Update::Traverse(position), Some(entry));
+        self.history.begin_document(node, crate::child_history::Update::Traverse(position), Some(entry), None);
         self.reset_scroll(node);
         self.urls.remove(&node);
     }
@@ -1527,7 +1537,7 @@ mod navigation_tests {
         state.present(1);
         assert!(state.child_document_is_current(1, &token));
 
-        state.navigate_get(1, url.into(), crate::child_history::Update::Push);
+        state.navigate_get(1, url.into(), crate::child_history::Update::Push, None);
         assert!(!state.child_document_is_current(1, &token));
         let mut navigated = frame(html, 320);
         navigated.restore_child_state(&state.child_snapshots(), &metrics);
@@ -1572,7 +1582,7 @@ mod navigation_tests {
         let mut changed = make_frame("<form><input name='other'></form>");
         changed.restore_child_state(&snapshots, &metrics);
         assert!(changed.forms.is_empty());
-        state.navigate_get(1, "https://example.test/form".into(), crate::child_history::Update::Push);
+        state.navigate_get(1, "https://example.test/form".into(), crate::child_history::Update::Push, None);
         assert!(state.child_snapshots().is_empty());
     }
 
@@ -1665,8 +1675,8 @@ mod inline_post_tests {
         });
         let mut state = FrameState::default();
         state.update_inline_sources(&doc, &slots);
-        state.navigate_get(iframe, "https://example.test/child-target".into(), crate::child_history::Update::Push);
-        state.navigate_get(object, "https://example.test/object-target".into(), crate::child_history::Update::Push);
+        state.navigate_get(iframe, "https://example.test/child-target".into(), crate::child_history::Update::Push, None);
+        state.navigate_get(object, "https://example.test/object-target".into(), crate::child_history::Update::Push, None);
 
         doc.set_attribute(iframe, "src", "second");
         doc.set_attribute(iframe, "name", "renamed");
@@ -1712,7 +1722,7 @@ mod inline_post_tests {
         assert_eq!(stored.url, "https://example.test/thanks");
 
         let (cancelled, _) = state.inline_posts.start(node).unwrap();
-        state.navigate_get(node, "https://example.test/elsewhere".into(), crate::child_history::Update::Push);
+        state.navigate_get(node, "https://example.test/elsewhere".into(), crate::child_history::Update::Push, None);
         assert!(state.inline_posts.snapshot().is_empty());
         assert!(!state.inline_posts.finish(node, cancelled, Some(response())));
         assert_eq!(state.urls[&node], "https://example.test/elsewhere");

@@ -37,7 +37,7 @@ pub struct Document {
     activated_object_declarations: BTreeSet<NodeId>,
     object_nodes: BTreeSet<NodeId>,
     object_resource_revisions: BTreeMap<NodeId, u64>,
-    iframe_connection_epochs: BTreeMap<NodeId, u64>,
+    frame_connection_epochs: BTreeMap<NodeId, u64>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
@@ -119,7 +119,7 @@ impl Document {
             activated_object_declarations: BTreeSet::new(),
             object_nodes: BTreeSet::new(),
             object_resource_revisions: BTreeMap::new(),
-            iframe_connection_epochs: BTreeMap::new(),
+            frame_connection_epochs: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
@@ -273,9 +273,20 @@ impl Document {
         }
     }
 
-    /// Connection generation of an iframe. Navigating it leaves the generation intact.
+    /// Connection generation of an HTML frame or iframe, independent of navigation.
+    pub fn frame_connection_epoch(&self, node: NodeId) -> u64 {
+        self.frame_connection_epochs.get(&node).copied().unwrap_or_default()
+    }
+
+    /// Connection generation of an iframe.
     pub fn iframe_connection_epoch(&self, node: NodeId) -> u64 {
-        self.iframe_connection_epochs.get(&node).copied().unwrap_or_default()
+        self.frame_connection_epoch(node)
+    }
+
+    /// Whether the arena node is an HTML frame or iframe.
+    pub fn is_frame_element(&self, node: NodeId) -> bool {
+        self.is_live_node(node) && self.element_namespace(node) == Some(&Namespace::Html)
+            && matches!(self.element_name(node), Some("frame" | "iframe"))
     }
 
     /// Whether the script has been prepared already or was parsed inert.
@@ -312,8 +323,8 @@ impl Document {
         if self.is_html_element(id, "object") {
             self.object_nodes.insert(id);
         }
-        if self.is_html_element(id, "iframe") {
-            self.iframe_connection_epochs.insert(id, 0);
+        if self.is_frame_element(id) {
+            self.frame_connection_epochs.insert(id, 0);
         }
         if self.is_html_element(id, "selectedcontent") {
             self.selectedcontent_nodes.insert(id);
@@ -418,16 +429,16 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
-            if (!self.object_nodes.is_empty() || !self.iframe_connection_epochs.is_empty())
+            if (!self.object_nodes.is_empty() || !self.frame_connection_epochs.is_empty())
                 && self.is_connected(child)
             {
                 let objects: Vec<_> = self.object_nodes.iter().copied()
                     .filter(|&node| self.is_shadow_including_descendant(node, child)).collect();
                 for object in objects { self.bump_object_resource_revision(object); }
-                let iframes: Vec<_> = self.iframe_connection_epochs.keys().copied()
+                let frames: Vec<_> = self.frame_connection_epochs.keys().copied()
                     .filter(|&node| self.is_shadow_including_descendant(node, child)).collect();
-                for iframe in iframes {
-                    let epoch = self.iframe_connection_epochs.get_mut(&iframe).unwrap();
+                for frame in frames {
+                    let epoch = self.frame_connection_epochs.get_mut(&frame).unwrap();
                     *epoch = epoch.wrapping_add(1);
                 }
             }
@@ -942,8 +953,8 @@ impl Document {
             if let Some(revision) = source.object_resource_revisions.remove(&id) {
                 self.object_resource_revisions.insert(mapped, revision);
             }
-            if source.iframe_connection_epochs.remove(&id).is_some() {
-                self.iframe_connection_epochs.insert(mapped, 0);
+            if source.frame_connection_epochs.remove(&id).is_some() {
+                self.frame_connection_epochs.insert(mapped, 0);
             }
             if let Some(revision) = source.commandfor_revisions.remove(&id) {
                 self.commandfor_revisions.insert(mapped, revision);

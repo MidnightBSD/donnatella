@@ -119,10 +119,12 @@ fn child_history_queues_traversal_and_distinguishes_assign_from_replace() {
         ("location.assign('#a')", Load {
             url: "https://example.test/frame#a".into(),
             replace: false,
+            initiator: None,
         }),
         ("location.replace('#b')", Load {
             url: "https://example.test/frame#b".into(),
             replace: true,
+            initiator: None,
         }),
     ] {
         engine.eval(script).unwrap();

@@ -30,6 +30,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) document_token: Arc<()>,
     pub(crate) runtime: Option<crate::child_events::Snapshot>,
     pub(crate) history_entry: Option<crate::child_history::Entry>,
+    pub(crate) initiator: Option<donnatella_js::NavigationInitiator>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +168,7 @@ impl EmbeddedDocument {
             forms,
             revision,
             history_entry: self.history_entry,
+            initiator: self.initiator,
             base_url: self.base_url,
             security_url: self.security_url,
             document: self.document,
@@ -515,6 +517,7 @@ fn paint_embedded_document_bounded(
         document_token: Arc::default(),
         runtime: None,
         history_entry: None,
+        initiator: None,
     })
 }
 
@@ -745,11 +748,11 @@ pub(crate) fn load_iframe_documents(
     posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     epochs: &HashMap<NodeId, u64>,
     children: &mut crate::child_runtime::ChildDocuments,
-    iframe_loads: &mut crate::iframe_loading::IframeLoads,
+    iframe_loads: &mut crate::frame_loading::FrameLoads,
     mut agent: Option<&mut donnatella_js::JsEngine>,
 ) -> HashMap<NodeId, EmbeddedDocument> {
     use crate::child_runtime::{ScriptSettings, Source};
-    use crate::iframe_loading::Load;
+    use crate::frame_loading::Load;
     let nodes = parent.get_elements_by_tag_name("iframe");
     let parent_url = parent.url.as_deref().unwrap_or("about:blank");
     let parent_base = document_base_url(parent);
@@ -1012,7 +1015,7 @@ pub(crate) fn load_object_resources(
         let posted = posted_responses.get(&node).copied();
         let navigated = navigated_urls.get(&node);
         let url = posted.map(|response| response.url.clone()).or_else(|| navigated.cloned()).or_else(|| {
-            if src == "about:blank" {
+            if is_about_blank(src) {
                 return Some(src.to_owned());
             }
             donnatella_net::Url::parse(&effective_base).and_then(|base| base.join(src)).ok().map(|url| url.to_string())
@@ -1091,7 +1094,7 @@ fn fetch_object(
     let fetched;
     let response = if let Some(response) = posted {
         response
-    } else if url == "about:blank" {
+    } else if is_about_blank(url) {
         fetched = EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None };
         &fetched
     } else {
@@ -1134,7 +1137,7 @@ fn fetch_object(
         } else {
             donnatella_html::parse_document_with_scripting(&decoded.text, request.scripting)
         };
-        let inherited_base = if response.url == "about:blank" { document_base_url(parent) } else { response.url.clone() };
+        let inherited_base = if is_about_blank(&response.url) { document_base_url(parent) } else { response.url.clone() };
         let mut document = finish_embedded_document(
             document, &response.url, &inherited_base, request.scripting, (None, None),
         );
@@ -1949,13 +1952,14 @@ mod object_tests {
         let url = "https://example.test/receipt";
         let document = parse_embedded_document(markup, url, url, "text/html", true, (None, None));
         let entry = child_history::Entry {
-            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false }),
+            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false, blank_initiator: None }),
             url: format!("{url}#receipt"),
             state: None,
         };
         let history = HashMap::from([(node, child_history::RenderHistory {
             host: crate::frames::InlineTarget::from_document(&parent, node).unwrap(),
             restored: Some(entry),
+            blank_initiator: None,
             position: donnatella_js::HistoryPosition {
                 length: 2,
                 ..Default::default()

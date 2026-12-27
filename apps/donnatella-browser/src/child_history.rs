@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use donnatella_dom::{Document, NodeId};
-use donnatella_js::{HistoryEdit, HistoryPosition, HistoryState};
+use donnatella_js::{HistoryEdit, HistoryPosition, HistoryState, NavigationInitiator};
 
 use crate::frames::{FrameContent, InlinePosts, InlineTarget};
 
@@ -22,6 +22,7 @@ pub(crate) struct Response {
     pub markup: Arc<str>,
     pub refresh_header: Option<String>,
     pub inherited_origin: bool,
+    pub blank_initiator: Option<NavigationInitiator>,
 }
 
 #[derive(Clone)]
@@ -35,6 +36,7 @@ pub(crate) struct Entry {
 pub(crate) struct RenderHistory {
     pub host: InlineTarget,
     pub restored: Option<Entry>,
+    pub blank_initiator: Option<NavigationInitiator>,
     pub position: HistoryPosition,
 }
 
@@ -52,6 +54,7 @@ struct Timeline {
     current: usize,
     pending: Option<Update>,
     restored: Option<Entry>,
+    blank_initiator: Option<NavigationInitiator>,
 }
 
 impl Timeline {
@@ -124,6 +127,7 @@ impl Histories {
                         current: 0,
                         pending: None,
                         restored: None,
+                        blank_initiator: None,
                     },
                 );
             }
@@ -131,10 +135,14 @@ impl Histories {
         commits
     }
 
-    pub fn begin_document(&mut self, node: NodeId, update: Update, restored: Option<Entry>) {
+    pub fn begin_document(
+        &mut self, node: NodeId, update: Update, restored: Option<Entry>,
+        blank_initiator: Option<NavigationInitiator>,
+    ) {
         if let Some(timeline) = self.slots.get_mut(&node) {
             timeline.pending = Some(update);
             timeline.restored = restored;
+            timeline.blank_initiator = blank_initiator;
         }
     }
 
@@ -224,6 +232,7 @@ impl Histories {
                     RenderHistory {
                         host: timeline.host.clone(),
                         restored: timeline.restored.clone(),
+                        blank_initiator: timeline.blank_initiator.clone(),
                         position,
                     },
                 )

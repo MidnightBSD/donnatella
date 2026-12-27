@@ -8,7 +8,7 @@ use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::{js_string, Context, JsData, JsObject, JsResult, JsValue, NativeFunction};
 use donnatella_net::Url;
 
-use crate::{DomHost, NavigationRequest, Origin};
+use crate::{DomHost, NavigationInitiator, NavigationRequest, Origin};
 
 use super::{fallback_keys, security_error};
 
@@ -128,19 +128,19 @@ fn navigate(
         .upgrade()
         .filter(|host| host.has_browsing_context.get())
         .ok_or_else(|| security_error(ctx))?;
-    let document = owner.doc.borrow();
-    let fallback = document.url.as_deref().and_then(|url| Url::parse(url).ok());
-    let base = donnatella_render::resolve_document_base(&document, fallback.as_ref());
+    let initiator = NavigationInitiator::capture(ctx)
+        .unwrap_or_else(|| NavigationInitiator::from_host(&owner, navigation.owner_origin.clone()));
+    let base = Url::parse(&initiator.base_url).ok();
     let url = Url::parse_with_base(&value.to_std_string_lossy(), base.as_ref()).map_err(|_| {
         crate::dom_exception::new_error("SyntaxError", "Invalid navigation URL", ctx)
     })?;
-    let url_string = url.to_string();
-    if !matches!(url.scheme(), "http" | "https" | "data") && url_string != "about:blank" {
+    if !matches!(url.scheme(), "http" | "https" | "data") && !crate::is_about_blank(&url) {
         return Err(security_error(ctx));
     }
     *destination.navigated_to.borrow_mut() = Some(NavigationRequest::Load {
-        url: url_string,
+        url: url.to_string(),
         replace,
+        initiator: Some(initiator),
     });
     destination.mark_dirty();
     Ok(JsValue::undefined())

@@ -33,7 +33,7 @@ mod forms;
 mod fragment;
 mod frames;
 mod frame_scroll;
-mod iframe_loading;
+mod frame_loading;
 mod nested_iframes;
 mod image_map;
 mod lazy_images;
@@ -857,7 +857,7 @@ fn build_ui(app: &Application) {
                             let mut state = page.child_frames(scope).lock().unwrap();
                             if !state.inline_posts.finish(node, ticket, response) { continue; }
                             if repaint {
-                                state.history.begin_document(node, child_history::Update::Push, None);
+                                state.history.begin_document(node, child_history::Update::Push, None, None);
                                 state.reset_scroll(node);
                             }
                         }
@@ -2073,65 +2073,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
-        if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
-            doc.set_url(Some(url.clone()));
-            let mut refresh = donnatella_js::DeclarativeRefresh::default();
-            if let Some(header) = refresh_header.as_deref() {
-                refresh.observe_header(&doc, header);
+        let use_frameset = vh > 0.0
+            && frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty());
+        if !use_frameset {
+            if let Some(fallback) = frames::fallback(&doc, is_xml) {
+                doc = fallback;
             }
-            refresh.observe_document(&doc);
-            let mut request = request;
-            loop {
-                children.set_visible_images(request.dpr, std::mem::take(&mut request.visible_child_lazy_images));
-                render_frameset(tab_id, request.seq, &doc, request.width, request.vh, &url,
-                    &frame_state, &dom_slot, &tree_slot, &mut children);
-                report_child_navigations(tab_id, navigation, ChildParent::Static(&doc), &frame_state, &mut children, frames::Focus::Frameset);
-                refresh.document_loaded();
-                let mut repaint = false;
-                loop {
-                    let wait = children.next_timer_delay(None).into_iter().chain(refresh.next_delay())
-                        .min().map(|delay| delay.max(Duration::from_millis(10)));
-                    let command = match wait {
-                        Some(wait) => receiver.recv_timeout(wait),
-                        None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                    };
-                    match command {
-                        Ok(PageCmd::Render(next)) => { request = next; break; }
-                        Ok(PageCmd::FragmentUrl { url, .. }) => doc.set_url(Some(url)),
-                        Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
-                            let dirty = commit_child_fragment(tab_id, navigation, ChildParent::Static(&doc), &frame_state, &mut children,
-                                frames::Focus::Frameset(node), token, change);
-                            if dirty && !repaint {
-                                repaint = true;
-                                inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
-                            }
-                        }
-                        Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..)) => {}
-                        Ok(PageCmd::ViewportScroll(..)) => {}
-                        Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, None),
-                        #[cfg(feature = "media")]
-                        Ok(PageCmd::MediaClock(..) | PageCmd::MediaResult(..) | PageCmd::SeekMediaControl(..)) => {}
-                        Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
-                            dispatch_child_interaction(tab_id, navigation, ChildParent::Static(&doc), &frame_state, &mut children, target, action, input_time);
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            if let Some(url) = refresh.take_due() {
-                                inbox().lock().unwrap().push(InboxMsg::Refresh { tab_id, navigation, url });
-                            }
-                            let dirty = children.pump_timers(None);
-                            report_child_navigations(tab_id, navigation, ChildParent::Static(&doc), &frame_state, &mut children, frames::Focus::Frameset);
-                            if dirty && !repaint {
-                                repaint = true;
-                                inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
-                            }
-                        }
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-            }
-        }
-        if let Some(fallback) = frames::fallback(&doc, is_xml) {
-            doc = fallback;
         }
         doc.set_url(Some(url.clone()));
         fragment::activate_declared_object(&mut doc, &url);
@@ -2221,8 +2168,108 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
-        let mut iframe_loads = iframe_loading::IframeLoads::default();
-        if ["iframe", "object"].iter().all(|tag| engine.host.doc.borrow().get_elements_by_tag_name(tag).is_empty()) {
+        let mut window_loaded = false;
+        if use_frameset {
+            let mut frame_loads = frame_loading::FrameLoads::default();
+            'frameset: loop {
+                let viewport = donnatella_render::ImageViewport {
+                    width: request.width,
+                    height: (request.vh > 0.0).then_some(request.vh),
+                    device_pixel_ratio: request.dpr,
+                };
+                engine.set_viewport(viewport.width, viewport.height);
+                let _ = engine.pump_animation_frame();
+                let _ = engine.pump_image_tasks(viewport, &load_image);
+                children.set_visible_images(request.dpr, request.visible_child_lazy_images.clone());
+                let mut load_repaints = 0;
+                loop {
+                    engine.take_dirty();
+                    let doc = engine.host.doc.borrow().clone();
+                    if frames::frameset(&doc).is_none() {
+                        break 'frameset;
+                    }
+                    frame_loads.begin_pass(&doc, HashMap::new());
+                    if !render_frameset(tab_id, request.seq, &doc, request.width, request.vh,
+                        &frame_state, &dom_slot, &tree_slot, &mut children, &mut engine, &mut frame_loads)
+                    {
+                        break;
+                    }
+                    dispatch_frame_loads(&mut engine, &mut frame_loads);
+                    if !frame_loads.window_loaded {
+                        if engine.host.dirty.get() && load_repaints < 16 {
+                            load_repaints += 1;
+                            continue;
+                        }
+                        finish_page_load(&mut engine, viewport, &load_image);
+                        frame_loads.window_loaded = true;
+                    }
+                    break;
+                }
+                let focus = frames::Focus::Frameset;
+                report_child_navigations(tab_id, navigation, &mut engine, &frame_state, &mut children, focus);
+                report(&mut engine, tab_id, navigation);
+                report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                let mut repaint_requested = engine.take_dirty();
+                if repaint_requested {
+                    inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
+                }
+                loop {
+                    let wait = engine.next_timer_delay().into_iter()
+                        .chain(children.next_timer_delay(Some(&mut engine)))
+                        .chain(engine.has_animation_frames().then_some(Duration::from_millis(16)))
+                        .min().map(|delay| delay.max(Duration::from_millis(10)));
+                    let command = match wait {
+                        Some(wait) => receiver.recv_timeout(wait),
+                        None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    let mut dirty = false;
+                    match command {
+                        Ok(PageCmd::Render(next)) => { request = next; break; }
+                        Ok(PageCmd::FragmentUrl { url, .. }) => {
+                            engine.host.doc.borrow_mut().set_url(Some(url));
+                        }
+                        Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
+                            dirty = commit_child_fragment(tab_id, navigation, &mut engine, &frame_state, &mut children,
+                                focus(node), token, change);
+                        }
+                        Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..)) => {}
+                        Ok(PageCmd::ViewportScroll(..)) => {}
+                        Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
+                        #[cfg(feature = "media")]
+                        Ok(PageCmd::MediaClock(..) | PageCmd::MediaResult(..) | PageCmd::SeekMediaControl(..)) => {}
+                        Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
+                            dispatch_child_interaction(tab_id, navigation, &mut engine, &frame_state, &mut children, target, action, input_time);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            let _ = engine.pump_animation_frame();
+                            let _ = engine.pump_timers();
+                            let _ = engine.pump_image_tasks(viewport, &load_image);
+                            dirty = children.pump_timers(Some(&mut engine));
+                            report_child_navigations(tab_id, navigation, &mut engine, &frame_state, &mut children, focus);
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    report(&mut engine, tab_id, navigation);
+                    report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                    if (engine.take_dirty() || dirty) && !repaint_requested {
+                        repaint_requested = true;
+                        inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
+                    }
+                }
+            }
+            window_loaded = frame_loads.window_loaded;
+            children.retain(|_| false);
+            let mut state = frame_state.lock().unwrap();
+            let generation = state.generation;
+            *state = frames::FrameState::default();
+            state.generation = generation;
+        }
+        let mut iframe_loads = frame_loading::FrameLoads::default();
+        iframe_loads.window_loaded = window_loaded;
+        let has_children = ["iframe", "object"].iter().any(|tag| {
+            !engine.host.doc.borrow().get_elements_by_tag_name(tag).is_empty()
+        });
+        if !iframe_loads.window_loaded && !has_children {
             finish_page_load(&mut engine, viewport, &load_image);
             iframe_loads.window_loaded = true;
         }
@@ -2337,7 +2384,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
-                        repaint |= commit_child_fragment(tab_id, navigation, ChildParent::Live(&mut engine), &iframe_state,
+                        repaint |= commit_child_fragment(tab_id, navigation, &mut engine, &iframe_state,
                             &mut children, frames::Focus::Inline(node), token, change);
                         repaint |= engine.host.dirty.get();
                         continue;
@@ -2430,7 +2477,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
-                        dispatch_child_interaction(tab_id, navigation, ChildParent::Live(&mut engine),
+                        dispatch_child_interaction(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, target, action, input_time);
                         report(&mut engine, tab_id, navigation);
                         report_scripted_action(&engine, &script_actions, tab_id, navigation);
@@ -2453,7 +2500,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         report(&mut engine, tab_id, navigation);
                         report_scripted_action(&engine, &script_actions, tab_id, navigation);
                         repaint |= engine.take_dirty() | children.pump_timers(Some(&mut engine));
-                        report_child_navigations(tab_id, navigation, ChildParent::Live(&mut engine),
+                        report_child_navigations(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, frames::Focus::Inline);
                         if repaint && asked.elapsed() >= Duration::from_millis(250) {
                             repaint = false;
@@ -2637,14 +2684,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 engine.set_iframe_document(node, children.document_realm(node));
             }
         }
-        for (node, navigation) in iframe_loads.take_completed() {
-            if iframe_loads.is_current(&engine.host.doc.borrow(), node, navigation) {
-                let _ = engine.dispatch_ui_event(node, UiEvent {
-                    kind: "load", bubbles: false, cancelable: false,
-                });
-                let _ = engine.pump_jobs();
-            }
-        }
+        dispatch_frame_loads(&mut engine, &mut iframe_loads);
         if load_repaints < 50 && engine.host.dirty.get() {
             if let Some(retry) = retry.as_ref() {
                 load_repaints += 1;
@@ -2821,7 +2861,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             captions.publish(&mut engine, tab_id, navigation);
         }
         report_scripted_action(&engine, &script_actions, tab_id, navigation);
-        report_child_navigations(tab_id, navigation, ChildParent::Live(&mut engine),
+        report_child_navigations(tab_id, navigation, &mut engine,
             &iframe_state, &mut children, frames::Focus::Inline);
         }
     });
@@ -2844,31 +2884,10 @@ fn scrolling_enabled(doc: &Document, node: NodeId) -> bool {
     !doc.get_attribute(node, "scrolling").is_some_and(|value| value.eq_ignore_ascii_case("no"))
 }
 
-enum ChildParent<'a> {
-    Static(&'a Document),
-    Live(&'a mut JsEngine),
-}
-
-impl ChildParent<'_> {
-    fn inspect<T>(&self, action: impl FnOnce(&Document) -> T) -> T {
-        match self {
-            Self::Static(document) => action(document),
-            Self::Live(engine) => action(&engine.host.doc.borrow()),
-        }
-    }
-
-    fn engine(&mut self) -> Option<&mut JsEngine> {
-        match self {
-            Self::Static(_) => None,
-            Self::Live(engine) => Some(engine),
-        }
-    }
-}
-
 fn dispatch_child_interaction(
     tab_id: usize,
     navigation: u64,
-    mut parent: ChildParent<'_>,
+    engine: &mut donnatella_js::JsEngine,
     state: &Mutex<frames::FrameState>,
     children: &mut child_runtime::ChildDocuments,
     target: child_events::Target,
@@ -2876,13 +2895,15 @@ fn dispatch_child_interaction(
     input_time: Instant,
 ) {
     let node = target.source.node();
-    if !parent.inspect(|document| {
-        target.host.resolve(document) == Some(node) && document.dialog_allows_interaction(node)
-            && disclosure_visible(document, node)
-    }) || !state.lock().unwrap().has_child_document(node, &target.token) {
+    let accepts_interaction = {
+        let document = engine.host.doc.borrow();
+        target.host.resolve(&document) == Some(node) && document.dialog_allows_interaction(node)
+            && disclosure_visible(&document, node)
+    };
+    if !accepts_interaction || !state.lock().unwrap().has_child_document(node, &target.token) {
         return;
     }
-    if let Some((result, output)) = children.interact(node, &target.token, action, input_time, parent.engine()) {
+    if let Some((result, output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
         inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
     }
 }
@@ -2890,7 +2911,7 @@ fn dispatch_child_interaction(
 fn commit_child_fragment(
     tab_id: usize,
     navigation: u64,
-    mut parent: ChildParent<'_>,
+    engine: &mut donnatella_js::JsEngine,
     state: &Mutex<frames::FrameState>,
     children: &mut child_runtime::ChildDocuments,
     source: frames::Focus,
@@ -2902,46 +2923,38 @@ fn commit_child_fragment(
         let state = state.lock().unwrap();
         if !state.has_child_document(node, &token)
             || !state.inline_posts.target(node).is_some_and(|host| {
-                parent.inspect(|document| host.resolve(document) == Some(node))
+                host.resolve(&engine.host.doc.borrow()) == Some(node)
             })
         {
             return false;
         }
     }
-    let dirty = children.commit_fragment(node, &token, change, parent.engine());
+    let dirty = children.commit_fragment(node, &token, change, Some(engine));
     let make_source = match source {
         frames::Focus::Frameset(_) => frames::Focus::Frameset as fn(NodeId) -> frames::Focus,
         frames::Focus::Inline(_) => frames::Focus::Inline,
     };
-    report_child_navigations(tab_id, navigation, parent, state, children, make_source);
+    report_child_navigations(tab_id, navigation, engine, state, children, make_source);
     dirty
 }
 
 fn report_child_navigations(
     tab_id: usize,
     navigation: u64,
-    parent: ChildParent<'_>,
+    engine: &mut donnatella_js::JsEngine,
     state: &Mutex<frames::FrameState>,
     children: &mut child_runtime::ChildDocuments,
     source: fn(NodeId) -> frames::Focus,
 ) {
     let state = state.lock().unwrap();
-    let collect = |children: &mut child_runtime::ChildDocuments, parent: &Document, agent: Option<&mut JsEngine>| {
-        children.take_navigations(|node, token| {
-            let source = source(node);
-            source.matches_document(parent) && state.has_child_document(node, token)
-                && state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
-        }, agent)
-    };
     // Collecting committed navigation requests inspects host state without executing scripts.
-    let pending = match parent {
-        ChildParent::Static(document) => collect(children, document, None),
-        ChildParent::Live(engine) => {
-            let parent_doc = engine.host.doc.clone();
-            let parent_doc = parent_doc.borrow();
-            collect(children, &parent_doc, Some(engine))
-        }
-    };
+    let host = engine.host.clone();
+    let parent = host.doc.borrow();
+    let pending = children.take_navigations(|node, token| {
+        let source = source(node);
+        source.matches_document(&parent) && state.has_child_document(node, token)
+            && state.inline_posts.target(node).is_some_and(|host| host.resolve(&parent) == Some(node))
+    }, Some(engine));
     if pending.is_empty() {
         return;
     }
@@ -2957,84 +2970,121 @@ fn scrolling_always(doc: &Document, node: NodeId) -> bool {
     doc.get_attribute(node, "scrolling").is_some_and(|value| value.eq_ignore_ascii_case("yes"))
 }
 
+fn dispatch_frame_loads(engine: &mut donnatella_js::JsEngine, loads: &mut frame_loading::FrameLoads) {
+    for (node, navigation) in loads.take_completed() {
+        if loads.is_current(&engine.host.doc.borrow(), node, navigation) {
+            let _ = engine.dispatch_ui_event(node, UiEvent {
+                kind: "load", bubbles: false, cancelable: false,
+            });
+            let _ = engine.pump_jobs();
+        }
+    }
+}
+
 /// Render each frame into its own viewport and composite the child bitmaps.
 fn render_frameset(
-    tab_id: usize, seq: u64, doc: &Document, width: f64, height: f64, base_url: &str,
+    tab_id: usize, seq: u64, doc: &Document, width: f64, height: f64,
     state: &std::sync::Arc<std::sync::Mutex<frames::FrameState>>,
     dom_slot: &std::sync::Arc<std::sync::Mutex<(u64, Option<Document>)>>,
     tree_slot: &std::sync::Arc<std::sync::Mutex<Option<Arc<donnatella_layout::BoxTree>>>>,
     children: &mut child_runtime::ChildDocuments,
-) {
+    engine: &mut donnatella_js::JsEngine,
+    frame_loads: &mut frame_loading::FrameLoads,
+) -> bool {
+    use child_runtime::{ScriptSettings, Source};
+    use frame_loading::Load;
+
     let w = (width.ceil() as i32).clamp(1, 4096);
     let h = (height.ceil() as i32).clamp(1, 4096);
     let overrides = state.lock().unwrap().track_overrides.clone();
-    let Some((slots, dividers)) = frames::frame_layout(doc, f64::from(w), f64::from(h), &overrides) else { return };
+    let (slots, dividers) = frames::frame_layout(doc, f64::from(w), f64::from(h), &overrides)
+        .unwrap_or_default();
     children.retain(|node| slots.iter().any(|slot| slot.node == node));
     let (urls, offsets, posts, forms, epochs, history) = {
         let state = state.lock().unwrap();
-        (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.child_snapshots(), state.child_epochs.clone(), state.history.render_snapshot())
+        let urls: HashMap<_, _> = state.urls.iter()
+            .filter(|&(&node, _)| state.inline_sources.get(&node).is_some_and(|source| source.matches(doc, node)))
+            .map(|(&node, url)| (node, url.clone()))
+            .collect();
+        (urls, state.scroll_offsets(), state.inline_posts.snapshot(), state.child_snapshots(), state.child_epochs.clone(), state.history.render_snapshot())
     };
     children.set_history(history, doc);
     children.set_viewport_offsets(offsets.clone());
     let responses: HashMap<_, _> = posts.iter()
         .filter_map(|(target, response)| Some((target.resolve(doc)?, response)))
         .collect();
-    let base = donnatella_net::Url::parse(base_url).ok();
+    let parent_url = doc.url.as_deref().unwrap_or("about:blank");
+    let parent_base = embedded::document_base_url(doc);
+    let fetch = |url: &str| {
+        fetch_url(url).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html"))
+    };
+    let load = |url: &str| {
+        let response = fetch_url(url)?;
+        (response.final_url.scheme() != "file" || donnatella_net::Url::parse(url).ok()?.scheme() == "file")
+            .then_some(response.body)
+    };
     let metrics = donnatella_render::PangoMetrics::new();
     let mut content = Vec::new();
     for slot in &slots {
+        let node = slot.node;
         let [_, _, sw, sh] = slot.bounds;
-        if sw <= 0.0 || sh <= 0.0 { continue; }
-        use child_runtime::{ScriptSettings, Source};
-
-        let selected = urls.get(&slot.node).map(String::as_str).or(slot.src.as_deref());
-        let url = selected.and_then(|src| base.as_ref()?.join(src).ok()).map(|url| url.to_string());
-        let source = if let Some(response) = responses.get(&slot.node) {
-            Source::Posted(response)
-        } else if let Some(url) = &url {
-            if embedded::is_about_blank(url) {
-                Source::Blank { url, inherited_base: base_url }
-            } else {
-                Source::Url(url)
-            }
-        } else {
-            Source::Blank { url: "about:blank", inherited_base: base_url }
-        };
-        let fetch = |url: &str| {
-            fetch_url(url).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html"))
-        };
-        let viewport = [sw.ceil() as u32, sh.ceil() as u32];
-        let margins = (doc.get_attribute(slot.node, "marginwidth"), doc.get_attribute(slot.node, "marginheight"));
-        let margins = (margins.0.as_deref(), margins.1.as_deref());
-        let load = |url: &str| {
-            let response = fetch_url(url)?;
-            (response.final_url.scheme() != "file" || donnatella_net::Url::parse(url).ok()?.scheme() == "file")
-                .then_some(response.body)
-        };
-        let epoch = epochs.get(&slot.node).copied().unwrap_or_default();
+        let viewport = [sw.ceil() as u32, sh.ceil() as u32].map(|dimension| dimension.clamp(1, 4096));
+        let margins = (doc.get_attribute(node, "marginwidth"), doc.get_attribute(node, "marginheight"));
+        let epoch = epochs.get(&node).copied().unwrap_or_default();
+        let connection = doc.frame_connection_epoch(node);
         let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
-        let child = children.render(slot.node, epoch, source, base_url, Some(doc.character_encoding), scripts,
-            viewport, margins, &fetch, &load,
-        ).or_else(|| embedded::render_embedded_document_with_frame_margins(
-            "<!doctype html><html><body></body></html>", base_url, "text/html",
-            viewport[0], viewport[1], margins.0, margins.1, &load,
-        ));
+        let child = match frame_loads.select(doc, node, parent_url, &parent_base,
+            urls.get(&node).map(String::as_str), responses.contains_key(&node), epoch)
+        {
+            Load::Start { navigation, parent_url, base, url } => {
+                let source = if let Some(response) = responses.get(&node) {
+                    Source::Posted(response)
+                } else if let Some(url) = &url {
+                    if embedded::is_about_blank(url) {
+                        Source::Blank { url, inherited_base: &base }
+                    } else {
+                        Source::Url(url)
+                    }
+                } else {
+                    Source::Blank { url: "about:blank", inherited_base: &base }
+                };
+                let child = children.render_with_agent(
+                    node, epoch, Some(connection), source, &parent_url, Some(doc.character_encoding),
+                    scripts, viewport, margins, &fetch, &load, Some(engine),
+                );
+                frame_loads.complete(node, navigation, child.is_some());
+                child
+            }
+            Load::Failed | Load::Deferred => None,
+        }.or_else(|| children.paint_current(node, connection, viewport, margins, &fetch, &load, Some(engine)));
+        let child = if child.is_some() {
+            if engine.host.doc.borrow().frame_connection_epoch(node) == connection {
+                engine.set_frame_document(node, children.document_realm(node));
+            }
+            child
+        } else {
+            embedded::render_embedded_document_with_frame_margins(
+                "<!doctype html><html><body></body></html>", &parent_base, "text/html",
+                viewport[0], viewport[1], margins.0, margins.1, &load,
+            )
+        };
         if let Some(child) = child {
             let mut frame = child.into_frame(slot.clone());
-            frame.scrolling = scrolling_enabled(doc, slot.node);
-            frame.scrollbars_always = scrolling_always(doc, slot.node);
+            frame.scrolling = scrolling_enabled(doc, node);
+            frame.scrollbars_always = scrolling_always(doc, node);
             frame.restore_child_state(&forms, &metrics);
             frame_scroll::restore(&mut frame, &offsets, &metrics);
             content.push(frame);
         }
     }
     let scene = frame_scroll::Scene { width: w, height: h, page: None, dividers: dividers.clone() };
-    let Ok((surface, blink)) = scene.render(&content, &metrics) else { return };
+    let Ok((surface, blink)) = scene.render(&content, &metrics) else { return false };
     let title = doc.document_title();
     {
         let mut state = state.lock().unwrap();
-        if state.generation != seq { return; }
+        if state.generation != seq { return false; }
         state.inline_posts.update_targets(doc, &slots);
+        state.update_inline_sources(doc, &slots);
         state.publish_history(&content);
         state.slots = slots;
         state.dividers = dividers;
@@ -3049,6 +3099,7 @@ fn render_frameset(
         tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
         script_values: Vec::new(), deferred_images: Vec::new(), deferred_iframes: Vec::new(), scrollports: HashMap::new(), viewport_scroll: None,
     });
+    true
 }
 
 /// Copy Cairo's premultiplied BGRA rows without any surface stride padding.
@@ -4362,7 +4413,7 @@ fn follow_target(
             load_request(id, page, request, entry, status);
         }
         frames::Target::Frame(node) => {
-            navigate_child_request(page, frames::Focus::Inline(node), request, status);
+            navigate_child_request(page, frames::Focus::Inline(node), request, status, None);
         }
         frames::Target::New(name) => open_target(page, request, name),
     }
@@ -4382,6 +4433,7 @@ fn navigate_child_get(
     url: String,
     token: Option<&Arc<()>>,
     update: child_history::Update,
+    initiator: Option<donnatella_js::NavigationInitiator>,
 ) -> ChildGet {
     {
         let page = page.borrow();
@@ -4396,7 +4448,14 @@ fn navigate_child_get(
             });
             return ChildGet::Fragment;
         }
-        state.navigate_get(node, url, update);
+        let initiator = embedded::is_about_blank(&url).then(|| initiator.unwrap_or_else(|| {
+            donnatella_js::NavigationInitiator {
+                origin: donnatella_js::Origin::opaque(),
+                base_url: "about:blank".into(),
+                allow_local_files: false,
+            }
+        }));
+        state.navigate_get(node, url, update, initiator);
     }
     rerender_page(page);
     ChildGet::Document
@@ -4427,9 +4486,9 @@ fn navigate_scripted_child(
         return ChildGet::Rejected;
     }
     match request {
-        donnatella_js::NavigationRequest::Load { url, replace } => {
+        donnatella_js::NavigationRequest::Load { url, replace, initiator } => {
             let update = if replace { child_history::Update::Replace } else { child_history::Update::Push };
-            navigate_child_get(page, target.source, url, Some(&target.token), update)
+            navigate_child_get(page, target.source, url, Some(&target.token), update, initiator)
         }
         donnatella_js::NavigationRequest::Traverse(delta) => {
             traverse_child(page, target.source, &target.token, delta)
@@ -4471,10 +4530,13 @@ fn traverse_child(
     ChildGet::Document
 }
 
-fn navigate_child_request(page: &Rc<RefCell<PageState>>, target: frames::Focus, request: Submission, status: &Label) {
+fn navigate_child_request(
+    page: &Rc<RefCell<PageState>>, target: frames::Focus, request: Submission, status: &Label,
+    initiator: Option<donnatella_js::NavigationInitiator>,
+) {
     let node = target.node();
     match request {
-        Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push); }
+        Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push, initiator); }
         Submission::Post { url, content_type, body } => {
             let (tab_id, navigation, ticket, is_object) = {
                 let page = page.borrow();
@@ -4988,6 +5050,17 @@ fn follow_child_link(
     navigate_child_link(page, source, link.target, link.url, entry, status)
 }
 
+fn child_navigation_initiator(
+    page: &Rc<RefCell<PageState>>, source: frames::Focus,
+) -> Option<donnatella_js::NavigationInitiator> {
+    let page = page.borrow();
+    let state = page.child_frames(source).lock().unwrap();
+    let child = state.child(source.node())?;
+    let mut initiator = child.initiator.clone()?;
+    initiator.base_url.clone_from(&child.base_url);
+    Some(initiator)
+}
+
 fn navigate_child_link(
     page: &Rc<RefCell<PageState>>,
     source: frames::Focus,
@@ -5002,7 +5075,8 @@ fn navigate_child_link(
                 frames::Focus::Frameset(_) => frames::Focus::Frameset(node),
                 frames::Focus::Inline(_) => frames::Focus::Inline(node),
             };
-            navigate_child_request(page, target, Submission::Get { url }, status);
+            let initiator = child_navigation_initiator(page, source);
+            navigate_child_request(page, target, Submission::Get { url }, status, initiator);
             true
         }
         frames::Target::Top => {
@@ -5492,7 +5566,8 @@ fn perform_child_control_action(
                         frames::Focus::Inline(_) => frames::Focus::Inline(node),
                     };
                     let renders = matches!(request, Submission::Get { .. });
-                    navigate_child_request(page, target, request, status);
+                    let initiator = child_navigation_initiator(page, source);
+                    navigate_child_request(page, target, request, status, initiator);
                     return renders;
                 }
                 frames::Target::Top => {

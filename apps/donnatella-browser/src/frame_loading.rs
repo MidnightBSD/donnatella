@@ -1,4 +1,4 @@
-//! Pending attribute navigations in the parent document's iframe slots.
+//! Pending attribute navigations in the parent document's frame and iframe slots.
 
 use std::collections::HashMap;
 
@@ -7,7 +7,7 @@ use donnatella_dom::{Document, NodeId};
 use crate::frames::InlineSource;
 
 #[derive(Default)]
-pub(crate) struct IframeLoads {
+pub(crate) struct FrameLoads {
     requests: HashMap<NodeId, Navigation>,
     visible: HashMap<NodeId, u64>,
     deferred: HashMap<NodeId, u64>,
@@ -41,12 +41,13 @@ pub(crate) enum Load {
     },
 }
 
-impl IframeLoads {
+impl FrameLoads {
     pub(crate) fn begin_pass(&mut self, parent: &Document, visible: HashMap<NodeId, u64>) {
         self.visible = visible;
         self.deferred.clear();
         self.requests
-            .retain(|&node, _| parent.is_connected(node) && parent.is_html_element(node, "iframe"));
+            .retain(|&node, _| parent.is_connected(node)
+                && (parent.is_html_element(node, "frame") || parent.is_html_element(node, "iframe")));
     }
 
     pub(crate) fn select(
@@ -59,8 +60,9 @@ impl IframeLoads {
         posted: bool,
         epoch: u64,
     ) -> Load {
-        let source = InlineSource::read(parent, node).expect("HTML iframe");
-        let sandbox = parent.get_attribute(node, "sandbox");
+        let source = InlineSource::read(parent, node).expect("HTML frame or iframe");
+        let iframe = parent.is_html_element(node, "iframe");
+        let sandbox = iframe.then(|| parent.get_attribute(node, "sandbox")).flatten();
         let slot = self.requests.entry(node).or_insert_with(|| {
             self.next_request += 1;
             Navigation::new(
@@ -92,7 +94,7 @@ impl IframeLoads {
                 self.next_request,
             );
         }
-        let lazy = parent.scripting_enabled
+        let lazy = iframe && parent.scripting_enabled
             && !posted
             && override_url.is_none()
             && (slot.url.is_some() || matches!(slot.source, InlineSource::IframeSrcdoc(..)))
@@ -137,7 +139,8 @@ impl IframeLoads {
         self.requests.get(&node).is_some_and(|slot| {
             slot.id == id
                 && slot.source.matches(doc, node)
-                && slot.sandbox.as_deref() == doc.get_attribute(node, "sandbox")
+                && (!doc.is_html_element(node, "iframe")
+                    || slot.sandbox.as_deref() == doc.get_attribute(node, "sandbox"))
         })
     }
 
@@ -162,7 +165,8 @@ impl Navigation {
         id: u64,
     ) -> Self {
         let url = override_url.map(str::to_owned).or_else(|| match &source {
-            InlineSource::IframeUrl(Some(src), _) if !src.trim().is_empty() => Some(
+            InlineSource::FrameUrl(Some(src), _) | InlineSource::IframeUrl(Some(src), _)
+                if !src.trim().is_empty() => Some(
                 donnatella_net::Url::parse(base)
                     .and_then(|base| base.join(src))
                     .map(|url| url.to_string())
@@ -197,7 +201,7 @@ mod tests {
         let node = doc.get_element_by_id("target").unwrap();
         let original = "https://example.test/original/";
         let updated = "https://example.test/updated/";
-        let mut loads = IframeLoads {
+        let mut loads = FrameLoads {
             window_loaded: true,
             ..Default::default()
         };

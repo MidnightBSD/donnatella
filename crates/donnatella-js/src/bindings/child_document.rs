@@ -14,7 +14,7 @@ use crate::{origin::caller_origin, DomHost, Origin};
 #[derive(Clone, Copy)]
 pub(crate) enum Container {
     Object(u64),
-    IFrame(u64),
+    Frame(u64),
 }
 
 impl Container {
@@ -27,8 +27,8 @@ impl Container {
                 doc.is_html_element(node, "object")
                     && doc.object_resource_revision(node) == revision
             }
-            Self::IFrame(epoch) => {
-                doc.is_html_element(node, "iframe") && doc.iframe_connection_epoch(node) == epoch
+            Self::Frame(epoch) => {
+                doc.is_frame_element(node) && doc.frame_connection_epoch(node) == epoch
             }
         }
     }
@@ -65,6 +65,9 @@ pub(super) fn install(
         ],
         ctx,
     )?;
+    if interface == metadata::Interface::Frame {
+        return Ok(());
+    }
     let method =
         FunctionObjectBuilder::new(ctx.realm(), metadata::bound_method(interface, svg_document))
             .name(js_string!("getSVGDocument"))

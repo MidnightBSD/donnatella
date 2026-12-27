@@ -2365,8 +2365,7 @@ stable, live token list with indexed access and mutation. Assigning
 `iframe.sandbox` forwards to the list's `value` property. Keyword queries
 through `supports()` use ASCII case-insensitive matching. The eight DOM tests
 in pinned WPT `sandbox_011.htm` passed using the testharness with console
-reporting. Child window and document objects and iframe loading policies
-remain open.
+reporting.
 An isolated GTK test verified that scripted `src` and `srcdoc` assignments
 repainted both child documents. The fetched child received one GET.
 Changing the active source of an iframe or document object supersedes its
@@ -2378,9 +2377,24 @@ test navigated both children by link and then replaced them through
 HTML frameset parsing keeps nested `frameset` and void `frame` siblings in
 place. The browser lays out frame rows and columns using pixel, percentage,
 and relative tracks, including nested framesets, and renders child HTML and
-XHTML documents in their own viewports. Links navigate their own frame by
-default and may target another named frame or the parent document. Framesets
-without frames render `noframes` fallback. Wheel input scrolls the frame
+XHTML documents in their own viewports. A GTK frameset runs parent scripts and
+exposes each loaded frame through `HTMLFrameElement.contentWindow` and
+`contentDocument`. The window proxy retains its identity across navigation,
+and document access follows the child's origin. The browser dispatches
+the frame's load event after committing the child document and before
+the initial frameset window load. GTK smoke tests verified same-origin
+and blank documents, cross-origin denial, sibling isolation, load order,
+and navigation through `frame.src` in HTML 4.01 and XHTML framesets.
+Removing and reinserting an HTML frame closed the old proxy and created
+a new one. An HTML frameset whose script replaced the frameset with a
+regular body switched to page layout. The cross-origin document getter
+WPT assertion from `078ddfbdf5` passed in GTK using a small assertion reporter
+with the original opaque data URL.
+[HTML Standard frames](https://html.spec.whatwg.org/multipage/obsolete.html#frames).
+
+Links navigate their own frame by default and may target another named
+frame or the parent document. Framesets without frames render `noframes`
+fallback. Wheel input scrolls the frame
 under the pointer independently and honors the legacy `scrolling=no`
 attribute on frames and iframes. A resize retains and clamps the offset of
 an unchanged child document, and child navigation starts at the origin.
@@ -2913,9 +2927,9 @@ document, and sandboxed or cross-origin documents follow the iframe's
 origin policy. Blank and `srcdoc` documents inherit the embedding base
 and use their own `about:` URLs. SVG document access requires an
 `image/svg+xml` response. Synchronous access immediately after insertion,
-frame hierarchy APIs, and live realm access for nested iframes and
-frameset `frame` elements remain open. SVG document access through
-`embed` also remains open.
+frame hierarchy APIs, live realm access for nested embedded documents,
+and `javascript:` frame source navigation remain open. SVG document access
+through `embed` also remains open.
 
 Four assertions from two pinned WPT fixtures at `078ddfbdf5` passed in
 GTK, covering SVG MIME types and cross-origin document access. The MIME
@@ -2923,7 +2937,11 @@ fixture used loopback HTTP responses in place of Blob URLs, with the
 original SVG bytes and MIME types. The cross-origin fixture kept its
 opaque data URL. A loopback GTK smoke test also verified inherited
 blank and `srcdoc` documents, sandbox script permissions, and window
-identity across navigations.
+identity across navigations. Child Location navigations to `about:blank`
+retain the initiating document's origin, base URL, and local-file policy. A frameset
+smoke test verified that a blank navigation started by a cross-origin child
+kept its document inaccessible to the parent, while setting `frame.src`
+to blank created a parent-origin document.
 
 Embedded child documents also paint descendant `iframe` documents, including
 iframes inside HTML object documents. Nested rendering is bounded to eight

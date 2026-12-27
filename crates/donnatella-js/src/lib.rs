@@ -54,12 +54,13 @@ pub use origin::{Origin, OriginSource};
 mod browsing_realm_tests;
 
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::JsObject;
-use boa_engine::{js_string, Context, JsError, JsResult, JsValue, Source};
+use boa_engine::gc::{Finalize, Trace};
+use boa_engine::{js_string, Context, JsData, JsError, JsResult, JsValue, Source};
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
@@ -105,8 +106,42 @@ fn is_file_url(url: &str) -> bool {
 /// Navigation requested by a document's location or history interface.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NavigationRequest {
-    Load { url: String, replace: bool },
+    Load { url: String, replace: bool, initiator: Option<NavigationInitiator> },
     Traverse(i32),
+}
+
+/// Document provenance inherited by a navigation to about:blank.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavigationInitiator {
+    pub origin: Origin,
+    pub base_url: String,
+    pub allow_local_files: bool,
+}
+
+#[derive(Trace, Finalize, JsData)]
+struct NavigationHost(#[unsafe_ignore_trace] Weak<DomHost>);
+
+impl NavigationInitiator {
+    fn capture(ctx: &Context) -> Option<Self> {
+        let realm = origin::caller_realm(ctx);
+        let data = realm.host_defined();
+        let host = data.get::<NavigationHost>()?.0.upgrade()?;
+        let origin = data.get::<Origin>()?.clone();
+        Some(Self::from_host(&host, origin))
+    }
+
+    fn from_host(host: &DomHost, origin: Origin) -> Self {
+        let doc = host.doc.borrow();
+        let fallback = doc.inherited_base_url.as_deref().or(doc.url.as_deref()).unwrap_or("about:blank");
+        let parsed = donnatella_net::Url::parse(fallback).ok();
+        let base_url = donnatella_render::resolve_document_base(&doc, parsed.as_ref())
+            .map_or_else(|| fallback.to_owned(), |url| url.to_string());
+        Self { origin, base_url, allow_local_files: host.allow_local_files.get() }
+    }
+}
+
+fn is_about_blank(url: &donnatella_net::Url) -> bool {
+    url.scheme() == "about" && url.path == "blank"
 }
 
 /// A JS engine bound to one DOM document.
@@ -165,7 +200,7 @@ impl JsEngine {
             .build()?;
         let window_reflection = window_proxy::Reflection::new(&mut ctx)?;
         let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);
-        let host = Self::install_document(doc, loader, store, opaque_origin, false, &origin, &mut ctx)?;
+        let host = Self::install_document(doc, loader, store, opaque_origin, None, &origin, &mut ctx)?;
         Ok(JsEngine {
             ctx,
             host,
@@ -184,13 +219,13 @@ impl JsEngine {
         loader: Option<Loader>,
         store: Option<std::sync::Arc<donnatella_storage::Store>>,
         opaque_origin: bool,
-        inherits_local_files: bool,
+        local_file_policy: Option<bool>,
         origin: &Origin,
         ctx: &mut Context,
     ) -> JsResult<Rc<DomHost>> {
         doc.refresh_fragment_target();
         let allow_local_files = !opaque_origin
-            && (inherits_local_files || doc.url.as_deref().is_none_or(is_file_url));
+            && local_file_policy.unwrap_or_else(|| doc.url.as_deref().is_none_or(is_file_url));
         let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
         let host = DomHost::with_storage(doc, loader, store);
         host.ready_state.set(script::ReadyState::Loading);
@@ -206,6 +241,7 @@ impl JsEngine {
         host.opaque_origin.set(opaque_origin);
         host.allow_local_files.set(allow_local_files);
         ctx.realm().host_defined_mut().insert(origin.clone());
+        ctx.realm().host_defined_mut().insert(NavigationHost(Rc::downgrade(&host)));
         bindings::install(&host, opaque_origin, ctx)?;
         xhr::install(&host, ctx)?;
         observers::install(&host, ctx)?;
@@ -1074,16 +1110,21 @@ impl JsEngine {
         }
     }
 
+    /// Capture this document's navigation provenance before leaving its realm.
+    pub fn navigation_initiator(&self) -> NavigationInitiator {
+        NavigationInitiator::from_host(&self.host, self.origin.clone())
+    }
+
     pub fn take_navigation_request(&self) -> Option<NavigationRequest> {
         let request = self.host.navigated_to.borrow_mut().take()?;
-        let NavigationRequest::Load { url, replace } = request else { return Some(request) };
-        let doc = self.host.doc.borrow();
-        let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
-        let base = donnatella_render::resolve_document_base(&doc, fallback.as_ref());
-        let url = donnatella_net::Url::parse_with_base(&url, base.as_ref())
-            .map_or(url, |url| url.to_string());
-        (self.host.allow_local_files.get() || !is_file_url(&url))
-            .then_some(NavigationRequest::Load { url, replace })
+        let NavigationRequest::Load { url, replace, initiator } = request else { return Some(request) };
+        let initiator = initiator.unwrap_or_else(|| self.navigation_initiator());
+        let base = donnatella_net::Url::parse(&initiator.base_url).ok();
+        let parsed = donnatella_net::Url::parse_with_base(&url, base.as_ref());
+        let inherits = parsed.as_ref().is_ok_and(is_about_blank);
+        let url = parsed.map_or(url, |url| url.to_string());
+        ((self.host.allow_local_files.get() && initiator.allow_local_files) || !is_file_url(&url))
+            .then_some(NavigationRequest::Load { url, replace, initiator: inherits.then_some(initiator) })
     }
 
 }
