@@ -480,9 +480,26 @@ impl Store {
             .join("; ")
     }
 
-    /// `document.cookie = ...` setter.
+    /// `document.cookie = ...` setter. Scripts may not create an HttpOnly
+    /// cookie, nor replace or delete one the server set.
     pub fn document_cookie_set(&self, url: &str, value: &str) {
-        self.store_set_cookie(url, value);
+        let Some((_, host, _, path)) = split_url(url) else { return };
+        let Some(c) = parse_set_cookie(value) else { return };
+        if c.http_only {
+            return;
+        }
+        let domain = if c.domain.is_empty() { host } else { c.domain };
+        let path = if c.path.is_empty() { default_path(&path) } else { c.path };
+        let protected = self.conn.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM cookies WHERE name=?1 AND domain=?2 AND path=?3
+             AND http_only != 0 AND (expires IS NULL OR expires > ?4)",
+            rusqlite::params![c.name, domain, path, now_secs()],
+            |row| row.get::<_, i64>(0),
+        );
+        // refuse when the check itself fails
+        if matches!(protected, Ok(0)) {
+            self.store_set_cookie(url, value);
+        }
     }
 
     fn into_info(c: Cookie) -> CookieInfo {
@@ -907,5 +924,23 @@ mod devtools_tests {
             vec![("s1".to_string(), "x".to_string()), ("s2".to_string(), "y".to_string())]
         );
         assert_eq!(s.local_items("https://other.org"), vec![("z".to_string(), "9".to_string())]);
+    }
+
+    #[test]
+    fn scripts_cannot_touch_http_only_cookies() {
+        let s = Store::in_memory().unwrap();
+        let url = "https://example.com/";
+        s.store_set_cookie(url, "SID=abc; Path=/; HttpOnly");
+        for attempt in [
+            "SID=forged; Path=/",
+            "SID=forged; Path=/; Domain=example.com",
+            "SID=; Path=/; Max-Age=0",
+            "other=1; Path=/; HttpOnly",
+        ] {
+            s.document_cookie_set(url, attempt);
+            assert_eq!(s.cookie_header(url).as_deref(), Some("SID=abc"), "{attempt}");
+        }
+        s.document_cookie_set(url, "theme=dark; Path=/");
+        assert_eq!(s.document_cookie_get(url), "theme=dark");
     }
 }

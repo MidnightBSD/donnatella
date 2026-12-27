@@ -558,6 +558,7 @@ fn build_ui(app: &Application) {
             if notebook.n_pages() > 1 {
                 if let (Some(index), Some(tab)) = (notebook.current_page(), current_tab(&tabs, &notebook)) {
                     notebook.remove_page(Some(index));
+                    close_page(&tab.page);
                     tabs.borrow_mut().retain(|candidate| candidate.id != tab.id);
                 }
             }
@@ -721,12 +722,15 @@ fn build_ui(app: &Application) {
                                 p.loading_document = false;
                                 p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
                                 record_history(&mut p, &url, history);
-                                // new page: drop cached CSS/scripts from the previous one
-                                p.css_cache.lock().unwrap().clear();
-                                p.js_cache.lock().unwrap().clear();
-                                p.img_cache.lock().unwrap().clear();
-                                *p.frames.lock().unwrap() = frames::FrameState::default();
-                                *p.iframe_frames.lock().unwrap() = frames::FrameState::default();
+                                // new page: nothing shared with the previous one, so its
+                                // thread cannot write into this one's document or caches
+                                p.css_cache = Default::default();
+                                p.js_cache = Default::default();
+                                p.img_cache = Default::default();
+                                p.dom = Default::default();
+                                p.tree = Default::default();
+                                p.frames = Default::default();
+                                p.iframe_frames = Default::default();
                                 p.frame_focus = None;
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
@@ -1246,6 +1250,9 @@ fn make_tab(
             if notebook.n_pages() > 1 {
                 if let Some(index) = scrolled.upgrade().and_then(|panel| notebook.page_num(&panel)) {
                     notebook.remove_page(Some(index));
+                    for tab in tabs.borrow().iter().filter(|tab| tab.id == id) {
+                        close_page(&tab.page);
+                    }
                     tabs.borrow_mut().retain(|tab| tab.id != id);
                 }
             }
@@ -1513,6 +1520,15 @@ enum PageCmd {
 struct LivePage {
     navigation: u64,
     sender: Sender<PageCmd>,
+}
+
+/// Stop a closed tab's page. Its widgets may keep `PageState` alive, so
+/// dropping the tab alone would leave scripts running.
+fn close_page(page: &Rc<RefCell<PageState>>) {
+    let mut p = page.borrow_mut();
+    p.live = None;
+    p.navigation_seq += 1;
+    p.html.clear();
 }
 
 fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) -> RenderRequest {

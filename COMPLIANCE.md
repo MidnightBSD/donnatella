@@ -218,6 +218,9 @@ keys cannot be canceled; a checkbox toggles after its `click` handlers run;
 are not supported; a script that never returns stops its page responding.
 `donnatella-dump` still runs scripts once and has no `XMLHttpRequest` network.
 
+`HttpOnly` cookies are sent to the server only: scripts cannot read them,
+replace or delete them through `document.cookie`, or see `Set-Cookie` headers.
+
 ## Known deviations (phase 3 scope)
 
 - No table layout (`display: table*` treated as block), no margin
