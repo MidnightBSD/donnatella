@@ -755,6 +755,8 @@ pub struct ResolvedProps {
     pub box_sizing: BoxSizing,
     /// `overflow: hidden`/`clip` clips painting to the border box
     pub overflow_hidden: bool,
+    /// Whether the box separates its own margins from its children.
+    pub separate_margin_context: bool,
     /// `border-radius` per corner: [top-left, top-right, bottom-right, bottom-left]
     pub border_radius: [Length; 4],
     /// `opacity` (0..1)
@@ -849,6 +851,7 @@ impl Default for ResolvedProps {
             list_style_image: None,
             box_sizing: BoxSizing::ContentBox,
             overflow_hidden: false,
+            separate_margin_context: false,
             border_radius: [Length::Px(0.0); 4],
             opacity: 1.0,
             flex_direction: FlexDirection::Row,
@@ -1711,6 +1714,11 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         BoxSizing::ContentBox
     };
     p.overflow_hidden = matches!(get("overflow"), Some("hidden") | Some("clip"));
+    p.separate_margin_context = get("display")
+        .is_some_and(|value| value.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case("flow-root")))
+        || ["overflow", "overflow-x", "overflow-y"].into_iter().filter_map(get)
+            .flat_map(str::split_ascii_whitespace)
+            .any(|value| matches!(value, "hidden" | "auto" | "scroll" | "overlay"));
     // border-radius: values before any `/` (elliptical) expanded per corner
     p.border_radius = get("border-radius")
         .map(|v| {
@@ -2131,6 +2139,9 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                 Some(body),
                 resolve_props(&legacy_basefont_style(style.clone(), legacy_basefonts.get(&body)), &FontSpec::default(), Color::BLACK),
             );
+            // The document's body/root box is laid out directly against the
+            // synthetic viewport. Keep its canvas margins separate.
+            b.props.separate_margin_context = true;
             let author_font_size = has_author_font_size_ancestor(doc, body, styles);
             if !author_font_size {
                 if let Some(defaults) = legacy_basefonts.get(&body) {

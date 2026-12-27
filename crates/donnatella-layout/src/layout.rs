@@ -4,8 +4,8 @@
 //! Phase-3 scope: block layout with width/margin/padding/border, height
 //! auto, simple greedy line breaking for inline content, text-align,
 //! replaced boxes, floats with `clear`, and `position`
-//! static/relative/absolute/fixed, table layout, and partial sibling margin
-//! collapsing (remaining deviations are documented in COMPLIANCE.md).
+//! static/relative/absolute/fixed, table layout, and partial adjoining block
+//! margin collapse (remaining deviations are documented in COMPLIANCE.md).
 
 use crate::box_tree::DialogBox;
 use crate::box_tree::{
@@ -150,6 +150,7 @@ impl<'a> Layout<'a> {
             &mut floats,
             (0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY)),
             Some(viewport_height),
+            None,
         );
         if !top_layer.is_empty() {
             let height = viewport_height.unwrap_or(tree.root.height);
@@ -246,55 +247,39 @@ impl<'a> Layout<'a> {
 /// ancestor, or of the viewport.
 type Cb = (f64, f64, f64, f64);
 
-fn layout_block_f(
-    b: &mut BoxNode,
-    x: f64,
-    y: f64,
-    containing_width: f64,
-    l: &Layout,
-    floats: &mut Vec<FloatRect>,
-    cb: Cb,
-) -> f64 {
-    layout_block_with_child_height(b, x, y, containing_width, l, floats, cb, None)
+struct BlockGeometry {
+    margin: [f64; 4],
+    padding: [f64; 4],
+    border: [f64; 4],
+    width: f64,
+    margin_left: f64,
 }
 
-fn layout_block_with_child_height(
-    b: &mut BoxNode,
-    x: f64,
-    y: f64,
-    containing_width: f64,
-    l: &Layout,
-    floats: &mut Vec<FloatRect>,
-    cb: Cb,
-    child_height: Option<Option<f64>>,
-) -> f64 {
-    let props = b.props.clone();
-    if matches!(props.display, Display::Table | Display::InlineTable) {
-        return layout_table_f(b, x, y, containing_width, l, floats, cb);
+impl BlockGeometry {
+    fn content_width(&self) -> f64 {
+        (self.width - self.padding[1] - self.padding[3] - self.border[1] - self.border[3]).max(0.0)
     }
-    if matches!(props.display, Display::Flex | Display::InlineFlex) {
-        return layout_flex_f(b, x, y, containing_width, l, floats, cb);
-    }
-    if matches!(props.display, Display::Grid | Display::InlineGrid) {
-        return layout_grid_f(b, x, y, containing_width, l, floats, cb);
-    }
+}
+
+fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeometry {
+    let props = &b.props;
     let margin = [
-        l.resolve_len(&props.margin[0], &props, Some(containing_width)),
-        l.resolve_len(&props.margin[1], &props, Some(containing_width)),
-        l.resolve_len(&props.margin[2], &props, Some(containing_width)),
-        l.resolve_len(&props.margin[3], &props, Some(containing_width)),
+        l.resolve_len(&props.margin[0], props, Some(containing_width)),
+        l.resolve_len(&props.margin[1], props, Some(containing_width)),
+        l.resolve_len(&props.margin[2], props, Some(containing_width)),
+        l.resolve_len(&props.margin[3], props, Some(containing_width)),
     ];
     let padding = [
-        l.resolve_len(&props.padding[0], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[1], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[2], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[3], &props, Some(containing_width)),
+        l.resolve_len(&props.padding[0], props, Some(containing_width)),
+        l.resolve_len(&props.padding[1], props, Some(containing_width)),
+        l.resolve_len(&props.padding[2], props, Some(containing_width)),
+        l.resolve_len(&props.padding[3], props, Some(containing_width)),
     ];
     let border = [
-        l.resolve_len(&props.border_width[0], &props, None),
-        l.resolve_len(&props.border_width[1], &props, None),
-        l.resolve_len(&props.border_width[2], &props, None),
-        l.resolve_len(&props.border_width[3], &props, None),
+        l.resolve_len(&props.border_width[0], props, None),
+        l.resolve_len(&props.border_width[1], props, None),
+        l.resolve_len(&props.border_width[2], props, None),
+        l.resolve_len(&props.border_width[3], props, None),
     ];
 
     // width. `b.width` is the border-box width: with `box-sizing: content-box`
@@ -306,7 +291,7 @@ fn layout_block_with_child_height(
     let specified_width = props
         .width
         .filter(|width| b.fieldset.is_none() || *width != Length::Auto)
-        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width))
+        .map(|w| l.clamp_width(l.resolve_len(&w, props, Some(containing_width)), props, containing_width))
         .or_else(|| {
             if props.min_width.is_none() && props.max_width.is_none() {
                 return None;
@@ -317,7 +302,7 @@ fn layout_block_with_child_height(
                 0.0
             };
             let automatic = (containing_width - margin[1] - margin[3] - insets).max(0.0);
-            let clamped = l.clamp_width(automatic, &props, containing_width);
+            let clamped = l.clamp_width(automatic, props, containing_width);
             (clamped != automatic).then_some(clamped)
         });
     let (width, ml, _mr) = match specified_width {
@@ -346,8 +331,132 @@ fn layout_block_with_child_height(
         }
     };
 
-    b.x = x + ml;
-    b.y = y + margin[0];
+    BlockGeometry { margin, padding, border, width, margin_left: ml }
+}
+
+#[derive(Clone, Copy)]
+struct MarginStrut {
+    positive: f64,
+    negative: f64,
+}
+
+impl MarginStrut {
+    fn from_value(value: f64) -> Self {
+        Self { positive: value.max(0.0), negative: value.min(0.0) }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self { positive: self.positive.max(other.positive), negative: self.negative.min(other.negative) }
+    }
+
+    fn value(self) -> f64 {
+        self.positive + self.negative
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CollapsingMargins {
+    top: MarginStrut,
+    bottom: MarginStrut,
+    joins_first: bool,
+    joins_last: bool,
+}
+
+fn is_in_flow_block(child: &BoxNode) -> bool {
+    child.kind == BoxKind::Block && !child.children.is_empty()
+}
+
+fn participates_in_flow(child: &BoxNode) -> bool {
+    child.props.float == FloatSide::None
+        && !matches!(child.props.position, Position::Absolute | Position::Fixed)
+}
+
+fn can_join_child_margins(b: &BoxNode) -> bool {
+    matches!(b.props.display, Display::Block | Display::ListItem)
+        && b.fieldset.is_none()
+        && !b.props.separate_margin_context
+        && participates_in_flow(b)
+}
+
+// Inline boxes, including any generated line, separate the adjoining edge.
+// Out-of-flow boxes do not supply a margin to the chain.
+fn adjoining_block<'a>(children: impl Iterator<Item = &'a BoxNode>) -> Option<&'a BoxNode> {
+    children.filter(|child| participates_in_flow(child)).next()
+        .filter(|child| is_in_flow_block(child) && child.props.clear == ClearSide::None)
+}
+
+fn adjoining_margin(b: &BoxNode, containing_width: f64, l: &Layout, top: bool) -> (MarginStrut, bool) {
+    let edge = if top { 0 } else { 2 };
+    let own = MarginStrut::from_value(l.resolve_len(&b.props.margin[edge], &b.props, Some(containing_width)));
+    if !can_join_child_margins(b)
+        || l.resolve_len(&b.props.padding[edge], &b.props, Some(containing_width)) != 0.0
+        || l.resolve_len(&b.props.border_width[edge], &b.props, None) != 0.0
+    {
+        return (own, false);
+    }
+    let child = if top {
+        adjoining_block(b.children.iter())
+    } else if b.props.height.is_none_or(|height| height == Length::Auto)
+        && b.props.min_height.is_none_or(|height| {
+            l.resolve_height(&height, &b.props, containing_width).unwrap_or(0.0) == 0.0
+        })
+    {
+        adjoining_block(b.children.iter().rev())
+    } else {
+        None
+    };
+    let Some(child) = child else { return (own, false) };
+    let width = block_geometry(b, containing_width, l).content_width();
+    let child_context = l.with_containing_height(None);
+    let (descendant, _) = adjoining_margin(child, width, &child_context, top);
+    (own.merge(descendant), true)
+}
+
+fn collapsing_margins(b: &BoxNode, containing_width: f64, l: &Layout) -> CollapsingMargins {
+    let (top, joins_first) = adjoining_margin(b, containing_width, l, true);
+    let (bottom, joins_last) = adjoining_margin(b, containing_width, l, false);
+    CollapsingMargins { top, bottom, joins_first, joins_last }
+}
+
+fn layout_block_f(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+) -> f64 {
+    layout_block_with_child_height(b, x, y, containing_width, l, floats, cb, None, None)
+}
+
+fn layout_block_with_child_height(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+    child_height: Option<Option<f64>>,
+    collapsing: Option<CollapsingMargins>,
+) -> f64 {
+    let props = b.props.clone();
+    if matches!(props.display, Display::Table | Display::InlineTable) {
+        return layout_table_f(b, x, y, containing_width, l, floats, cb);
+    }
+    if matches!(props.display, Display::Flex | Display::InlineFlex) {
+        return layout_flex_f(b, x, y, containing_width, l, floats, cb);
+    }
+    if matches!(props.display, Display::Grid | Display::InlineGrid) {
+        return layout_grid_f(b, x, y, containing_width, l, floats, cb);
+    }
+    let geometry = block_geometry(b, containing_width, l);
+    let BlockGeometry { margin, padding, border, width, margin_left } = geometry;
+    let margin_top = collapsing.map_or(margin[0], |margins| margins.top.value());
+    let margin_bottom = collapsing.map_or(margin[2], |margins| margins.bottom.value());
+    b.x = x + margin_left;
+    b.y = y + margin_top;
     b.width = width;
 
     // `clear`: push this box's top edge below earlier floats
@@ -380,7 +489,7 @@ fn layout_block_with_child_height(
     }
 
     let content_x = b.x + border[3] + padding[3];
-    let content_width = (width - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
+    let content_width = geometry.content_width();
     let mut legend = None;
     let mut legend_extra = 0.0;
     if let Some(fieldset) = &mut b.fieldset {
@@ -433,11 +542,10 @@ fn layout_block_with_child_height(
 
     // lay out children
     let mut cursor_y = content_y;
-    // The cursor includes the preceding block's bottom margin. For adjacent
-    // nonempty block siblings, replace the sum of the two margins with the
-    // largest positive plus the most negative margin (CSS 2.1 section 8.3.1).
-    // Parent/child and empty-block margin struts need separate handling.
-    let mut previous_block_margin: Option<f64> = None;
+    // The cursor includes the preceding block's bottom margin, which may
+    // itself include the margin of one or more descendants.
+    let mut previous_block_margin: Option<MarginStrut> = None;
+    let mut adjoining_bottom = 0.0;
     let mut first_content = true;
     let mut i = 0;
     while i < b.children.len() {
@@ -457,30 +565,39 @@ fn layout_block_with_child_height(
             BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell
         ) {
             let child = &b.children[i];
-            let can_collapse = child.kind == BoxKind::Block && !child.children.is_empty();
-            if let (Some(previous), true) = (previous_block_margin, can_collapse) {
-                let top = l.resolve_len(&child.props.margin[0], &child.props, Some(content_width));
-                let collapsed = previous.max(top).max(0.0) + previous.min(top).min(0.0);
-                let adjustment = previous + top - collapsed;
-                let border_top = cursor_y - adjustment + top;
-                let clearance = floats.iter().any(|float| {
-                    matches!((child.props.clear, float.side),
-                        (ClearSide::Both, _) | (ClearSide::Left, FloatSide::Left) | (ClearSide::Right, FloatSide::Right))
-                        && float.y + float.h > border_top
-                });
-                if !clearance { cursor_y -= adjustment; }
+            let margins = is_in_flow_block(child).then(|| collapsing_margins(child, content_width, &child_context));
+            let joins_parent_top = first_content && collapsing.is_some_and(|margin| margin.joins_first);
+            let joins_parent_bottom = collapsing.is_some_and(|margin| margin.joins_last)
+                && b.children[i + 1..].iter().all(|child| !participates_in_flow(child));
+            let mut child_y = cursor_y;
+            if let Some(margins) = margins {
+                if joins_parent_top {
+                    // The child's top margin is already outside the parent.
+                    child_y -= margins.top.value();
+                } else if let Some(previous) = previous_block_margin {
+                    let top = margins.top.value();
+                    let adjustment = previous.value() + top - previous.merge(margins.top).value();
+                    let border_top = cursor_y - adjustment + top;
+                    let clearance = floats.iter().any(|float| {
+                        matches!((child.props.clear, float.side),
+                            (ClearSide::Both, _) | (ClearSide::Left, FloatSide::Left) | (ClearSide::Right, FloatSide::Right))
+                            && float.y + float.h > border_top
+                    });
+                    if !clearance { child_y -= adjustment; }
+                }
             }
-            let h = layout_block_f(&mut b.children[i], content_x, cursor_y, content_width, &child_context, floats, cb);
-            previous_block_margin = if can_collapse && b.children[i].height > 0.0 {
-                Some(l.resolve_len(&b.children[i].props.margin[2], &b.children[i].props, Some(content_width)))
-            } else {
-                None
-            };
+            let h = layout_block_with_child_height(
+                &mut b.children[i], content_x, child_y, content_width, &child_context, floats, cb, None, margins,
+            );
+            previous_block_margin = margins.filter(|_| b.children[i].height > 0.0).map(|margins| margins.bottom);
+            if joins_parent_bottom {
+                adjoining_bottom = margins.map_or(0.0, |margins| margins.bottom.value());
+            }
             if b.children[i].props.position == Position::Relative {
                 let (dx, dy) = relative_offset(&b.children[i].props, l, content_width);
                 translate(&mut b.children[i], dx, dy);
             }
-            cursor_y += h;
+            cursor_y = child_y + h;
             first_content = false;
             i += 1;
         } else {
@@ -531,7 +648,9 @@ fn layout_block_with_child_height(
             cursor_y = cursor_y.max(float.y + float.h);
         }
     }
-    let content_height = cursor_y - content_y;
+    // Keep a trailing float's flow position, but exclude the joined margin
+    // from the parent's content height.
+    let content_height = cursor_y - content_y - adjoining_bottom;
     let specified_height = props
         .height
         .filter(|height| b.fieldset.is_none() || *height != Length::Auto)
@@ -562,7 +681,7 @@ fn layout_block_with_child_height(
         b.children.insert(0, legend);
     }
     // height of the margin box relative to y; `clear` may have pushed b.y down
-    (b.y - y) + b.height + margin[2]
+    (b.y - y) + b.height + margin_bottom
 }
 
 fn layout_fieldset_legend(
@@ -1963,7 +2082,7 @@ fn layout_cell_content(
     let min_height = cell.props.min_height.take();
     let max_height = cell.props.max_height.take();
     layout_block_with_child_height(
-        cell, x, y, width, l, &mut Vec::new(), cb, Some(l.containing_height),
+        cell, x, y, width, l, &mut Vec::new(), cb, Some(l.containing_height), None,
     );
     cell.props.width = specified_width;
     cell.props.margin = margin;

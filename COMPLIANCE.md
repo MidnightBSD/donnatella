@@ -193,8 +193,8 @@ are drawn; and a block image inside a link is centred by auto margins.
 
 Not covered: `::placeholder` styling, `line-height` from the `font`
 shorthand, `<select>` width from its options (still 300px), styled child
-elements inside `<button>`, and parent/child margin collapsing, which leaves
-the justjournal.com header stripes misaligned.
+elements inside `<button>`. See [Block margin collapse](#block-margin-collapse)
+for the current layout coverage.
 
 ### Passwords in form addresses
 
@@ -1783,15 +1783,27 @@ match their references pixel for pixel. Unicode break opportunities across
 styled run boundaries and the other whitespace modes remain partial.
 [CSS Text whitespace processing](https://www.w3.org/TR/css-text-3/#white-space-processing).
 
-## Adjacent block margins
+## Block margin collapse
 
 The vertical margins of adjacent nonempty in-flow block siblings collapse to
 the largest positive margin plus the most negative margin. Float clearance
 prevents collapse when clearance is actually needed; relative positioning
 changes painting without changing sibling flow. Independent paragraph tests
 cover equal and unequal positive margins, negative and mixed-sign margins,
-consecutive siblings, and clearance. Parent/child collapse, empty-block
-through-collapse, and full margin-strut propagation remain unimplemented.
+consecutive siblings, and clearance. Ordinary in-flow block wrappers
+can join their top and bottom margins with their first and last in-flow
+block children. The joined margins carry the largest positive and most
+negative values through nested wrappers. Border and padding boundaries,
+separate formatting contexts, and definite heights on the bottom edge
+stop that propagation. The viewport's body/root margins retain their
+separate treatment. Parent-edge collapse involving a child that declares
+`clear`, and collapse through empty blocks, remain open.
+
+The pinned CSS2 `syntax/whitespace-001.xht` and `whitespace-002.xht`
+reftests match after this change. Their test pages had always rendered
+black text. Adjacent sibling collapse moved the reference paragraph
+without moving the test's paragraph inside a wrapper. Joining margins
+through the wrapper restores the same vertical placement.
 
 ## HTML directionality foundation
 

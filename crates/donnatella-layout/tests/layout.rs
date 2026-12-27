@@ -2608,3 +2608,91 @@ fn text_runs_with_different_font_baselines_align_without_overlapping_next_line()
     assert!(a.y + a.height <= c.y + 0.01);
     assert!(b.y + b.height <= c.y + 0.01);
 }
+
+#[test]
+fn nested_block_wrapper_margins_join_the_first_and_last_child() {
+    let doc = donnatella_html::parse(
+        "<body><p id=before>Before</p><div id=outer><section id=inner>\n<p id=child>Child</p>\n</section></div><p id=after>After</p></body>",
+    );
+    // Top strut: max(10, 24) + min(-6, -8) = 16.
+    // Bottom strut: max(20, 14) + min(-7, -12) = 8.
+    let css = "body,p,section,div{margin:0}
+        #before{margin-bottom:10px} #outer{margin-top:-6px;margin-bottom:20px}
+        #inner{width:100px;margin-top:24px;margin-bottom:-7px}
+        #child{margin-top:-8%;margin-bottom:-12%} #after{margin-top:14px}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let item = |id: &str| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).unwrap()
+    };
+    let before = item("before");
+    let outer = item("outer");
+    let inner = item("inner");
+    let child = item("child");
+    let after = item("after");
+    assert_eq!(outer.y, inner.y);
+    assert_eq!(inner.y, child.y);
+    assert!((child.y - before.y - before.height - 16.0).abs() < 0.01);
+    assert!((after.y - child.y - child.height - 8.0).abs() < 0.01);
+    assert_eq!(outer.height, child.height);
+}
+
+#[test]
+fn block_wrapper_edges_respect_padding_border_height_and_new_contexts() {
+    for (style, top, bottom) in [
+        ("padding-top:3px; border-bottom:2px solid", 23.0, 32.0),
+        ("height:100px", 0.0, 0.0),
+        ("min-height:1px", 0.0, 30.0),
+        ("display:flow-root", 20.0, 30.0),
+        ("overflow-x:auto", 20.0, 30.0),
+        ("overflow:clip", 0.0, 0.0),
+    ] {
+        let doc = donnatella_html::parse("<body><div id=wrapper><p id=child>Child</p></div></body>");
+        let css = format!("body,#wrapper,p{{margin:0}} #wrapper{{{style}}} #child{{margin:20px 0 30px}}");
+        let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+        let item = |id: &str| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).unwrap()
+        };
+        let wrapper = item("wrapper");
+        let child = item("child");
+        assert!((child.y - wrapper.y - top).abs() < 0.01, "{style}");
+        if style == "height:100px" {
+            assert_eq!(wrapper.height, 100.0);
+        } else {
+            assert!((wrapper.y + wrapper.height - child.y - child.height - bottom).abs() < 0.01, "{style}");
+        }
+    }
+}
+
+#[test]
+fn first_child_clearance_cannot_collapse_through_its_wrapper() {
+    let doc = donnatella_html::parse("<body><aside id=float></aside><div id=wrapper><p id=child>Child</p></div></body>");
+    let css = "body,#wrapper,p{margin:0} aside{float:left;width:25px;height:60px}
+        #child{clear:left;margin-top:20px}";
+    let tree = build_and_layout(&doc, css, 300.0, &MockMetrics);
+    let item = |id: &str| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).unwrap()
+    };
+    assert_eq!(item("wrapper").y, 0.0);
+    assert!(item("child").y >= item("float").y + item("float").height);
+}
+
+#[test]
+fn flex_and_grid_items_keep_their_children_inside_their_margin_edges() {
+    for display in ["flex", "grid"] {
+        let doc = donnatella_html::parse("<body><main><div id=item><p id=child>Child</p></div></main></body>");
+        let css = format!("body,main,div,p{{margin:0}} main{{display:{display};align-items:start}}
+            #child{{margin:20px 0 30px}}");
+        let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+        let item = |id: &str| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).unwrap()
+        };
+        let wrapper = item("item");
+        let child = item("child");
+        assert!((child.y - wrapper.y - 20.0).abs() < 0.01, "{display}");
+        assert!((wrapper.y + wrapper.height - child.y - child.height - 30.0).abs() < 0.01, "{display}");
+    }
+}
