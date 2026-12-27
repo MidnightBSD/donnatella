@@ -728,6 +728,8 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             install_canvas(prototype, ctx)?;
         } else if interface == Interface::Image {
             super::install_image_prototype(prototype, ctx)?;
+        } else if interface == Interface::Object {
+            super::install_object_prototype(prototype, ctx)?;
         } else if interface == Interface::Dialog {
             super::install_dialog_prototype(prototype, ctx)?;
         } else if interface == Interface::Textarea {

@@ -2391,6 +2391,18 @@ fn install_image_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2
     Ok(())
 }
 
+fn install_object_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    metadata::install_accessors(
+        prototype,
+        metadata::Interface::Object,
+        &[
+            ("onload", |_, _, cap, ctx| Ok(resource_handler(cap, "load", ctx)), Some(el_set_resource_load)),
+            ("onerror", |_, _, cap, ctx| Ok(resource_handler(cap, "error", ctx)), Some(el_set_resource_error)),
+        ],
+        ctx,
+    )
+}
+
 fn invalidate_image_request(cap: &ElCap, attr: &str) {
     if !["src", "srcset", "sizes", "media", "type", "crossorigin", "referrerpolicy"].iter().any(|name| attr.eq_ignore_ascii_case(name)) {
         return;
@@ -2494,6 +2506,11 @@ fn set_formdata_handler(cap: &ElCap, args: &[JsValue]) -> JsResult2<JsValue> {
 
 fn el_get_resource_load(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(cap.host.element_handler(cap.node, "load"))
+}
+
+fn resource_handler(cap: &ElCap, kind: &str, ctx: &mut Context) -> JsValue {
+    cap.host.element_handler_override(cap.node, kind)
+        .unwrap_or_else(|| crate::events::attribute_handler(ctx, &cap.host, cap.node, kind))
 }
 
 fn el_set_resource_load(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -3465,6 +3482,15 @@ fn initialize_event(
     };
     ev.define_property_or_throw(js_string!("isTrusted"), trusted, ctx)?;
     Ok(())
+}
+
+pub(crate) fn object_resource_event(
+    ctx: &mut Context, host: &DomHost, kind: &str, trusted: bool,
+) -> JsResult2<JsObject> {
+    let proto = ctx.get_data::<EventPrototypes>().expect("installed Event prototypes").event.clone();
+    let object = JsObject::from_proto_and_data(proto, boa_engine::builtins::object::OrdinaryObject);
+    initialize_event(&object, ctx, host, kind, (false, false, false), trusted)?;
+    Ok(object)
 }
 
 fn event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

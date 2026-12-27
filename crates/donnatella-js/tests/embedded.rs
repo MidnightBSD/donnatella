@@ -1,6 +1,40 @@
 use donnatella_js::JsEngine;
 
 #[test]
+fn object_resource_events_use_event_and_invoke_idl_and_content_handlers() {
+    let doc = donnatella_html::parse(
+        "<object id='item' onerror=\"received.push(check(this, event, 'error'))\"></object>",
+    );
+    let object = doc.get_element_by_id("item").unwrap();
+    let mut engine = JsEngine::new(doc).unwrap();
+    let registered = engine.eval(r#"
+        var item = document.getElementById('item'), received = [], bubbled = 0;
+        function check(receiver, event, type) {
+            event.preventDefault();
+            return receiver === item && event.target === item && event.currentTarget === item &&
+                event.type === type && Object.getPrototypeOf(event) === Event.prototype &&
+                event.constructor === Event && event.isTrusted && !event.bubbles &&
+                !event.cancelable && !event.defaultPrevented;
+        }
+        const loadHandler = function(event) { received.push(check(this, event, 'load')); };
+        document.body.addEventListener('load', () => ++bubbled);
+        document.body.addEventListener('error', () => ++bubbled);
+        item.onload = loadHandler;
+        item.onload === loadHandler && typeof item.onerror === 'function';
+    "#).unwrap();
+    assert_eq!(registered.as_boolean(), Some(true));
+    for kind in ["load", "error"] {
+        assert!(!engine.dispatch_ui_event(object, donnatella_js::UiEvent {
+            kind, bubbles: false, cancelable: false,
+        }).unwrap());
+    }
+    assert_eq!(
+        engine.eval("received.length === 2 && received.every(Boolean) && bubbled === 0").unwrap().as_boolean(),
+        Some(true),
+    );
+}
+
+#[test]
 fn frame_elements_reflect_attributes_in_html_and_xhtml() {
     let markup = "<html xmlns='http://www.w3.org/1999/xhtml'><head><base href='/frames/' /></head>
         <body><iframe id='inline' src='child.html'></iframe></body></html>";

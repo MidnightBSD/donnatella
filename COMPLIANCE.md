@@ -2571,6 +2571,25 @@ existing optional GStreamer audio/video path remains separate. Relative URLs
 honor the parent base URL, and network pages cannot load local files through
 objects. Missing MIME types can use response type or local HTML/XHTML suffixes.
 
+Rendered objects in the GTK page document fire trusted `load` or `error`
+events for completed resource requests. Successful child documents finish
+loading before their object event, and initial object events precede the
+parent window's `load`. An invalid or blocked URL, failed response, or
+corrupt supported image fires `error`. Unsupported representations can use
+fallback without an event. Hidden objects skip resource loading. Changes
+to `data` or `type` start a new attempt, while repainting reuses the current
+result. HTML5 uses informative response MIME types to select the handler,
+and `about:blank` creates a child document without a network request.
+Script access to an object's child `Window` and `Document` remains open.
+[HTML object resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).
+
+GTK passed three of four pinned `object-events.html` subtests at revision
+`078ddfbdf`. The `about:blank` case reached its `load` handler and failed
+when it accessed `contentWindow`. The pinned display-none fixture passed
+without fetching the image. An isolated smoke test also verified event
+ordering for HTML children and failed images, replacement through `data`,
+repaint deduplication, and events after activating a legacy declaration.
+
 In top-level HTML 4 and XHTML documents, `<object declare>` remains dormant
 until the browser follows a same-document fragment reference to its ID or
 opens the document at that fragment. The browser skips the object's request

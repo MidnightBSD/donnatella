@@ -1,6 +1,6 @@
 //! Tests for donnatella-dom tree operations and serialization.
 
-use donnatella_dom::{serialize_document, Namespace, NodeKind, DOCUMENT_NODE};
+use donnatella_dom::{serialize_document, Document, Namespace, NodeKind, DOCUMENT_NODE};
 
 #[test]
 fn legacy_object_declaration_activation_belongs_to_its_document() {
@@ -368,4 +368,42 @@ fn detached_fragment_can_be_transferred_repeatedly_without_duplicate_nodes() {
     assert!(matches!(second.kind(forward.root), NodeKind::Transferred));
     assert!(matches!(second.kind(moved_element), NodeKind::Transferred));
     assert_ne!(back.root, fragment, "tombstone IDs must never be reused");
+}
+
+#[test]
+fn object_resource_revisions_track_attributes_disconnects_and_adoption() {
+    use donnatella_dom::{Attribute, Namespace};
+    let mut source = Document::new();
+    let root = source.create_element("html", Namespace::Html);
+    let left = source.create_element("div", Namespace::Html);
+    let right = source.create_element("div", Namespace::Html);
+    let object = source.create_element("object", Namespace::Html);
+    source.append_child(DOCUMENT_NODE, root);
+    source.append_child(root, left);
+    source.append_child(root, right);
+    source.append_child(left, object);
+    assert_eq!(source.object_resource_revision(object), 0);
+    source.set_attribute(object, "data", "a.png");
+    source.set_attribute(object, "data", "a.png");
+    assert_eq!(source.object_resource_revision(object), 2);
+    source.set_attribute_ns(object, Attribute {
+        name: "data".into(), prefix: Some("x".into()),
+        namespace: Some(Namespace::Other("urn:other".into())), value: "foreign".into(),
+    });
+    assert_eq!(source.object_resource_revision(object), 2);
+    source.move_before(right, object, None).unwrap();
+    assert_eq!(source.object_resource_revision(object), 2);
+    source.detach(right);
+    assert_eq!(source.object_resource_revision(object), 3);
+    source.append_child(root, right);
+    assert_eq!(source.object_resource_revision(object), 3);
+    assert!(source.remove_attribute(object, "data"));
+    assert_eq!(source.object_resource_revision(object), 4);
+    let mut destination = Document::new();
+    let moved = destination.transfer_subtree_from(&mut source, right).unwrap();
+    let new_object = moved.nodes[&object];
+    assert_eq!(source.object_resource_revision(object), 0);
+    assert_eq!(destination.object_resource_revision(new_object), 5);
+    destination.set_attribute(new_object, "type", "image/png");
+    assert_eq!(destination.object_resource_revision(new_object), 6);
 }

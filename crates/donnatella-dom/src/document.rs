@@ -35,6 +35,8 @@ pub struct Document {
     legacy_isindex_inputs: std::collections::BTreeSet<NodeId>,
     legacy_xhtml_transitional: bool,
     activated_object_declarations: BTreeSet<NodeId>,
+    object_nodes: BTreeSet<NodeId>,
+    object_resource_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
     pub(crate) text_track_modes: BTreeMap<NodeId, crate::TextTrackMode>,
@@ -113,6 +115,8 @@ impl Document {
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
             activated_object_declarations: BTreeSet::new(),
+            object_nodes: BTreeSet::new(),
+            object_resource_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
             text_track_modes: BTreeMap::new(),
@@ -241,6 +245,18 @@ impl Document {
         self.arena.get(id as usize).is_some_and(|node| !matches!(node.kind, NodeKind::Transferred))
     }
 
+    /// Generation of an object resource and its connection to this document.
+    pub fn object_resource_revision(&self, node: NodeId) -> u64 {
+        self.object_resource_revisions.get(&node).copied().unwrap_or_default()
+    }
+
+    fn bump_object_resource_revision(&mut self, node: NodeId) {
+        if self.object_nodes.contains(&node) {
+            let revision = self.object_resource_revisions.entry(node).or_default();
+            *revision = revision.wrapping_add(1);
+        }
+    }
+
     /// Whether the script has been prepared already or was parsed inert.
     pub fn script_already_started(&self, node: NodeId) -> bool {
         self.started_scripts.contains(&node)
@@ -272,6 +288,9 @@ impl Document {
             parent: None,
             children: Vec::new(),
         });
+        if self.is_html_element(id, "object") {
+            self.object_nodes.insert(id);
+        }
         if self.is_html_element(id, "selectedcontent") {
             self.selectedcontent_nodes.insert(id);
         }
@@ -375,6 +394,11 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
+            if !self.object_nodes.is_empty() && self.is_connected(child) {
+                let objects: Vec<_> = self.object_nodes.iter().copied()
+                    .filter(|&node| self.is_shadow_including_descendant(node, child)).collect();
+                for object in objects { self.bump_object_resource_revision(object); }
+            }
             self.record_text_track_change(p, child, false);
             let slots = self.snapshot_slot_tree_change(child, [p]);
             self.reset_split_parser_form_owners(child);
@@ -882,6 +906,10 @@ impl Document {
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
             // Activation belongs to the document that processed the reference.
             source.activated_object_declarations.remove(&id);
+            if source.object_nodes.remove(&id) { self.object_nodes.insert(mapped); }
+            if let Some(revision) = source.object_resource_revisions.remove(&id) {
+                self.object_resource_revisions.insert(mapped, revision);
+            }
             if source.text_track_nodes.remove(&id) {
                 self.text_track_nodes.insert(mapped);
             }
@@ -1032,9 +1060,9 @@ impl Document {
         let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind else {
             return false;
         };
-        let replaced = if let Some(attribute) = attributes.iter_mut().find(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
+        let (replaced, null_namespace) = if let Some(attribute) = attributes.iter_mut().find(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
             attribute.value = value.to_owned();
-            true
+            (true, attribute.namespace.is_none())
         } else {
             attributes.push(Attribute {
                 name: name_lc.clone(),
@@ -1042,8 +1070,11 @@ impl Document {
                 namespace: None,
                 value: value.to_owned(),
             });
-            false
+            (false, true)
         };
+        if null_namespace && matches!(name_lc.as_str(), "data" | "type") {
+            self.bump_object_resource_revision(id);
+        }
         self.update_null_namespace_attribute(id, &name_lc, replaced);
         self.finish_slot_assignment_change(slots);
         replaced
@@ -1066,6 +1097,9 @@ impl Document {
             false
         };
         if let Some(slots) = slots {
+            if matches!(name.as_str(), "data" | "type") {
+                self.bump_object_resource_revision(id);
+            }
             self.update_null_namespace_attribute(id, &name, replaced);
             self.finish_slot_assignment_change(slots);
         }
@@ -1139,6 +1173,9 @@ impl Document {
         if let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind {
             if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
                 let removed = attributes.remove(pos);
+                if removed.namespace.is_none() && matches!(removed.name.as_str(), "data" | "type") {
+                    self.bump_object_resource_revision(id);
+                }
                 if removed.name == "declare" && removed.namespace.is_none() {
                     self.activated_object_declarations.remove(&id);
                 }

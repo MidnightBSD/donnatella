@@ -2222,7 +2222,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         let mut iframe_loads = iframe_loading::IframeLoads::default();
-        if engine.host.doc.borrow().get_elements_by_tag_name("iframe").is_empty() {
+        if ["iframe", "object"].iter().all(|tag| engine.host.doc.borrow().get_elements_by_tag_name(tag).is_empty()) {
             finish_page_load(&mut engine, viewport, &load_image);
             iframe_loads.window_loaded = true;
         }
@@ -2465,7 +2465,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         if shown != request.seq {
             load_repaints = 0;
         }
-        let retry = (!iframe_loads.window_loaded || !engine.host.doc.borrow().get_elements_by_tag_name("iframe").is_empty()).then(|| {
+        let retry = (!iframe_loads.window_loaded || ["iframe", "object"].iter().any(|tag| {
+            !engine.host.doc.borrow().get_elements_by_tag_name(tag).is_empty()
+        })).then(|| {
             let mut retry = request.clone();
             retry.element_scroll.clear();
             retry
@@ -2511,6 +2513,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // paint copy, mirroring what page scripts do on scroll-enter.
         donnatella_render::hydrate_lazy_pictures(&mut doc);
         let css = engine.author_stylesheets(&doc, viewport);
+        let page_styles = donnatella_layout::style_page(&doc, &css, Some(width), viewport.height);
         #[cfg(feature = "media")]
         {
             let changed = *css_cache.lock().unwrap() != css;
@@ -2532,8 +2535,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let embedded::ObjectResources {
             images: object_images,
             documents: mut object_documents,
+            completions: object_completions,
         } = embedded::load_object_resources(
             &doc,
+            Some(&page_styles),
             &|u| {
                 let request = donnatella_net::Url::parse(u).ok()?;
                 let response = match request.scheme() {
@@ -2584,11 +2589,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         element_sizes.extend(deferred.keys().map(|&node| (node, (0, 0))));
         element_sizes.extend(object_documents.iter().map(|(&node, child)| (node, child.natural_size)));
         element_sizes.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
-        let (mut tree, markers) = donnatella_render::layout_with_embedded_objects(
+        let (mut tree, markers) = donnatella_render::layout_styled_page(
             &doc,
-            &css,
+            &page_styles,
             width,
-            if vh > 0.0 { Some(vh) } else { None },
+            viewport.height,
             &metrics,
             &element_sizes,
             &unavailable,
@@ -2637,13 +2642,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 continue 'page;
             }
         }
-        if !iframe_loads.window_loaded {
-            finish_page_load(&mut engine, viewport, &load_image);
-            iframe_loads.window_loaded = true;
-            pending = retry;
-            continue 'page;
-        }
-        repaint |= engine.host.dirty.get();
         children.retain(|node| child_documents.contains_key(&node) || object_documents.contains_key(&node));
         let mut child_slots = Vec::new();
         let mut child_content = Vec::new();
@@ -2680,6 +2678,35 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 child_content.push(frame);
             }
         }
+        if iframe_state.lock().unwrap().generation != seq {
+            continue 'page;
+        }
+        for completion in object_completions {
+            if completion.needs_child && !child_content.iter().any(|frame| frame.slot.node == completion.node) {
+                continue;
+            }
+            let current = object_cache.claim_completion(&completion, &engine.host.doc.borrow());
+            if current {
+                let _ = engine.dispatch_ui_event(completion.node, UiEvent {
+                    kind: completion.kind, bubbles: false, cancelable: false,
+                });
+                // A handler can replace sources or change rendering eligibility.
+                if engine.host.dirty.get() && load_repaints < 50 {
+                    if let Some(retry) = retry.as_ref() {
+                        load_repaints += 1;
+                        pending = Some(retry.clone());
+                        continue 'page;
+                    }
+                }
+            }
+        }
+        if !iframe_loads.window_loaded {
+            finish_page_load(&mut engine, viewport, &load_image);
+            iframe_loads.window_loaded = true;
+            pending = retry;
+            continue 'page;
+        }
+        repaint |= engine.host.dirty.get();
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
         // content may overflow a height:100% root box; size the surface to fit.
         // Horizontal overflow: paint at the full content width so the

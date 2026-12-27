@@ -127,7 +127,8 @@ impl Child {
         images: Option<&donnatella_net::Client>,
         dpr: f64,
     ) -> Option<Self> {
-        let inherited_origin = matches!(source, Source::Blank | Source::Inline { .. });
+        let inherited_origin = matches!(source, Source::Blank | Source::Inline { .. })
+            || matches!(source, Source::Object(object) if object.document.url.as_deref() == Some("about:blank"));
         let (document, markup, refresh_header) = if let Source::History(entry) = source {
             if !embedded::allowed_from(&key.parent_url, &entry.url) {
                 return None;
