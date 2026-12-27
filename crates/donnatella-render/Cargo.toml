@@ -18,6 +18,7 @@ pangocairo = "0.22"
 glib = "0.22"
 # image *codecs* only (PNG/JPEG/GIF/WebP/BMP/ICO decoding) — not a rendering engine
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+tempfile = "3"
 
 [dev-dependencies]
 donnatella-html = { path = "../donnatella-html" }

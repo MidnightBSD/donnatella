@@ -177,24 +177,24 @@ fn recompute_checksum_adjustment(out: &mut [u8], head_at: Option<usize>) {
 /// Returns None when the tool is missing or fails (caller falls back to
 /// registering the woff2 bytes directly).
 fn woff2_decode(bytes: &[u8]) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join("donnatella-woff2");
-    std::fs::create_dir_all(&dir).ok()?;
-    let base = dir.join(format!("font-{}", std::process::id()));
-    let woff2_path = base.with_extension("woff2");
+    woff2_decode_with(std::process::Command::new("woff2_decompress"), bytes)
+}
+
+fn woff2_decode_with(mut tool: std::process::Command, bytes: &[u8]) -> Option<Vec<u8>> {
+    // A new owner-only directory for each call: nobody can plant a link or
+    // swap the font, and concurrent decodes cannot collide. Removed on drop.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("donnatella-woff2-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let dir = builder.tempdir().ok()?;
+    let woff2_path = dir.path().join("font.woff2");
     std::fs::write(&woff2_path, bytes).ok()?;
-    let status = std::process::Command::new("woff2_decompress")
-        .arg(&woff2_path)
-        .status()
-        .ok()?;
-    let ttf_path = woff2_path.with_extension("ttf");
-    let result = if status.success() {
-        std::fs::read(&ttf_path).ok()
-    } else {
-        None
-    };
-    let _ = std::fs::remove_file(&woff2_path);
-    let _ = std::fs::remove_file(&ttf_path);
-    result.filter(|b| sfnt_flavor(b).is_some())
+    if !tool.arg(&woff2_path).status().ok()?.success() {
+        return None;
+    }
+    let result = std::fs::read(woff2_path.with_extension("ttf")).ok()?;
+    Some(result).filter(|b| sfnt_flavor(b).is_some())
 }
 
 #[cfg(test)]
@@ -203,6 +203,43 @@ mod tests {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    #[test]
+    #[cfg(unix)]
+    fn woff2_work_files_are_private_and_removed() {
+        let scripts = tempfile::tempdir().unwrap();
+        let script = scripts.path().join("decompress.sh");
+        let log = scripts.path().join("log");
+        // stands in for woff2_decompress: echoes the input behind an sfnt tag
+        // and records the permissions and name of the directory it was given
+        std::fs::write(
+            &script,
+            format!(
+                r#"out="${{1%.woff2}}.ttf"
+printf '\000\001\000\000' >"$out"
+cat "$1" >>"$out"
+ls -ld "$(dirname "$1")" | cut -c1-10 >>'{log}'
+dirname "$1" >>'{log}'
+"#,
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        let decode = |input: &[u8]| {
+            let mut tool = std::process::Command::new("sh");
+            tool.arg(&script);
+            woff2_decode_with(tool, input).unwrap()
+        };
+        assert_eq!(&decode(b"one")[4..], b"one");
+        assert_eq!(&decode(b"two")[4..], b"two");
+        let log = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 4, "{log}");
+        assert_eq!((lines[0], lines[2]), ("drwx------", "drwx------"));
+        assert_ne!(lines[1], lines[3]);
+        assert!(!std::path::Path::new(lines[1]).exists());
+        assert!(!std::path::Path::new(lines[3]).exists());
+    }
 
     /// Build a synthetic woff1 with two tables (one zlib-compressed, one
     /// stored raw) around a minimal fake sfnt payload.
