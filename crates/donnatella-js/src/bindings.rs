@@ -138,6 +138,9 @@ pub(crate) fn element_native(method: ElementGetter, cap: &ElCap) -> NativeFuncti
 }
 
 pub(crate) fn schedule_dom_updates(host: &Rc<DomHost>, ctx: &mut Context) {
+    if host.retired.get() {
+        return;
+    }
     shadow::schedule_slot_changes(host, ctx);
     schedule_selectedcontent_update(host, ctx);
     text_tracks::list_events::collect(host, None, ctx);
@@ -153,7 +156,7 @@ fn schedule_selectedcontent_update(host: &Rc<DomHost>, ctx: &mut Context) {
     let host = host.clone();
     ctx.enqueue_job(PromiseJob::with_realm(move |ctx| {
         host.selectedcontent_job_pending.set(false);
-        if host.doc.borrow().has_queued_selectedcontent_updates() {
+        if !host.retired.get() && host.doc.borrow().has_queued_selectedcontent_updates() {
             host.doc.borrow_mut().flush_selectedcontent_updates();
             host.mark_dirty();
             shadow::schedule_slot_changes(&host, ctx);

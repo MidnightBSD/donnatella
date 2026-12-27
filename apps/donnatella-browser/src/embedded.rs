@@ -884,7 +884,7 @@ impl ObjectDocument {
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
         children: &mut crate::child_runtime::ChildDocuments,
     ) -> Option<EmbeddedDocument> {
-        self.render_with_fetch(node, parent_url, viewport, &|_| None, load, children)
+        self.render_with_fetch(node, parent_url, viewport, &|_| None, load, children, None)
     }
 
     pub(crate) fn render_with_fetch(
@@ -895,6 +895,7 @@ impl ObjectDocument {
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
         children: &mut crate::child_runtime::ChildDocuments,
+        agent: Option<&mut donnatella_js::JsEngine>,
     ) -> Option<EmbeddedDocument> {
         use crate::child_runtime::{ScriptSettings, Source};
         let (epoch, source, document) = match &self.source {
@@ -906,9 +907,9 @@ impl ObjectDocument {
             }
         };
         let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
-        children.render(
+        children.render_with_agent(
             node, epoch, source, parent_url, None,
-            scripts, viewport, (None, None), fetch, load,
+            scripts, viewport, (None, None), fetch, load, agent,
         )
     }
 }
@@ -1803,6 +1804,49 @@ mod object_tests {
     }
 
     #[test]
+    fn object_history_restores_a_fresh_blank_realm_with_the_inherited_origin() {
+        let url = "https://example.test/parent";
+        let mut parent = donnatella_html::parse(
+            "<base href='https://assets.example.test/resources/'><object id='embedded' data='about:blank'></object>",
+        );
+        parent.set_url(Some(url.to_owned()));
+        let node = parent.get_element_by_id("embedded").unwrap();
+        let revision = parent.object_resource_revision(node);
+        let mut engine = donnatella_js::JsEngine::new(parent.clone()).unwrap();
+        let mut children = crate::child_runtime::ChildDocuments::default();
+        let blank = load_object_fixture(
+            &parent, &|_| panic!("about:blank must not fetch"), &HashMap::new(), &HashMap::new(),
+        ).documents.remove(&node).unwrap();
+        let snapshot = blank.render_with_fetch(
+            node, url, [80, 60], &|_| None, &|_| None, &mut children, Some(&mut engine),
+        ).unwrap();
+        engine.set_object_document(node, revision, children.object_document(node));
+        assert!(engine.eval(r#"
+            const object = document.getElementById('embedded');
+            const first = object.contentDocument;
+            first.body.textContent = 'old content';
+            first.URL === 'about:blank' && first.baseURI === 'https://assets.example.test/resources/';
+        "#).unwrap().to_boolean());
+        let entry = snapshot.history_entry.unwrap();
+        let restored = ObjectDocument {
+            source: ObjectDocumentSource::Restored { entry, epoch: 1 },
+            natural_size: (80, 60),
+        };
+        let snapshot = restored.render_with_fetch(
+            node, url, [80, 60], &|_| panic!("history must reuse the response"), &|_| None,
+            &mut children, Some(&mut engine),
+        ).unwrap();
+        engine.set_object_document(node, revision, children.object_document(node));
+        assert_eq!(snapshot.document.url.as_deref(), Some("about:blank"));
+        assert!(engine.eval(r#"
+            const restored = object.contentDocument;
+            restored !== first && restored.body.textContent === '' &&
+              restored.baseURI === first.baseURI && first.defaultView === null &&
+              first.body.textContent === 'old content';
+        "#).unwrap().to_boolean());
+    }
+
+    #[test]
     fn object_history_restoration_uses_cached_response_for_the_original_host() {
         let mut parent = donnatella_html::parse("<object id='x' data='/start'></object>");
         parent.url = Some("https://example.test/parent".into());
@@ -1811,7 +1855,7 @@ mod object_tests {
         let url = "https://example.test/receipt";
         let document = parse_embedded_document(markup, url, url, "text/html", true, (None, None));
         let entry = child_history::Entry {
-            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None }),
+            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false }),
             url: format!("{url}#receipt"),
             state: None,
         };
@@ -1877,7 +1921,7 @@ mod object_tests {
                 assert_eq!(url, "https://example.test/nested.html");
                 Some(EmbeddedResponse { refresh_header: None, url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
             },
-            &|_| None, &mut Default::default(),
+            &|_| None, &mut Default::default(), None,
         ).expect("object document renders");
         let pixel = (10 * rendered.image.width as usize + 10) * 4;
         assert_eq!(&rendered.image.rgba[pixel..pixel + 4], &[0, 0, 255, 255]);

@@ -357,6 +357,9 @@ pub(super) fn schedule_slot_changes(host: &Rc<DomHost>, ctx: &mut Context) {
     let host = host.clone();
     ctx.enqueue_job(PromiseJob::with_realm(move |ctx| {
         host.slot_change_job_pending.set(false);
+        if host.retired.get() {
+            return Ok(JsValue::undefined());
+        }
         let slots = host.doc.borrow_mut().take_pending_slot_changes();
         let slots: Vec<_> = slots.into_iter().map(|slot| host.node_identity(slot)).collect();
         let proto = ctx.realm().host_defined().get::<super::EventPrototypes>()

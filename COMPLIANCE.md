@@ -2600,7 +2600,14 @@ fallback without an event. Hidden objects skip resource loading. Changes
 to `data` or `type` start a new attempt, while repainting reuses the current
 result. HTML5 uses informative response MIME types to select the handler,
 and `about:blank` creates a child document without a network request.
-Script access to an object's child `Window` and `Document` remains open.
+The `contentDocument` getter returns the live same-origin HTML or XHTML child
+document before the object's load handler runs. An initial `about:blank`
+child inherits the parent's origin and base. Cross-origin children, images,
+and fallback return null. Replacement creates a new child document and
+retires the former window. Retained DOM references still describe the
+former document. GTK verified parent DOM edits and repaint, a child timer
+observing those edits, a native child click, cross-port denial, and
+same-origin and blank-document replacement. `contentWindow` remains open.
 [HTML object resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).
 
 GTK passed three of four pinned `object-events.html` subtests at revision
@@ -2861,15 +2868,13 @@ constraint validation.
 The pinned `object-constraint-validation.html` and
 `object-setcustomvalidity.html` WPT assertions pass under a local assertion
 shim. An isolated GTK test verified that assigning `object.data` loaded a
-child document and that its links still navigated. Child-document DOM and
-window access, `getSVGDocument()`, and obsolete plugin execution remain open.
-DOM wrappers, interface prototypes and event paths respect the owning
-document when multiple JavaScript realms share a context. Events in detached
-documents no longer propagate to the creating window. Engine-level tests
-exercise live object child documents across realms, including same-origin
-access, inherited blank documents, opaque sandboxing and stale resource
-revisions. The browser's embedded-document loader still owns separate
-JavaScript contexts for live children.
+child document and that its links still navigated. Object child documents
+share the parent JavaScript context and use their own realms. DOM wrappers,
+interface prototypes, timers, and event paths follow their owning
+documents. Events in detached documents no longer propagate to the
+creating window. Engine tests cover same-origin access, inherited blank
+documents, opaque sandboxing, and stale resource revisions.
+`contentWindow`, `getSVGDocument()`, and obsolete plugin execution remain open.
 Embedded child documents also paint descendant `iframe` documents, including
 iframes inside HTML object documents. Nested rendering is bounded to eight
 levels, 128 descendant documents, and 16 million descendant pixels per

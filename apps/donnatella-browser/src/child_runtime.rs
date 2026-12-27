@@ -1,5 +1,5 @@
 //! Live documents for the iframe and frame slots owned by one page worker.
-//! Boa contexts stay on that worker alongside the parent context.
+//! Inline object documents can share the parent context on that worker.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{DeclarativeRefresh, HistoryEdit, HistoryPosition, JsEngine, NavigationRequest, UiEvent};
+use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, JsEngine, Loader, NavigationRequest, UiEvent};
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
@@ -85,20 +85,40 @@ struct Child {
 
 enum ChildDocument {
     Static(Document),
-    Scripted(JsEngine),
+    Scripted(ScriptRuntime),
+}
+
+enum ScriptRuntime {
+    Independent(Box<JsEngine>),
+    Shared(DocumentRealm),
+}
+
+impl ScriptRuntime {
+    fn with_engine<T>(
+        &mut self, agent: Option<&mut JsEngine>, action: impl FnOnce(&mut JsEngine) -> T,
+    ) -> T {
+        match self {
+            Self::Independent(engine) => action(engine),
+            Self::Shared(document) => agent.expect("object document uses the parent engine")
+                .with_document(document, action),
+        }
+    }
 }
 
 impl ChildDocument {
-    fn engine(&self) -> Option<&JsEngine> {
+    #[cfg(test)]
+    fn engine_mut(&mut self) -> Option<&mut JsEngine> {
         match self {
-            Self::Scripted(engine) => Some(engine),
-            Self::Static(_) => None,
+            Self::Scripted(ScriptRuntime::Independent(engine)) => Some(engine),
+            _ => None,
         }
     }
 
-    fn engine_mut(&mut self) -> Option<&mut JsEngine> {
+    fn with_engine<T>(
+        &mut self, agent: Option<&mut JsEngine>, action: impl FnOnce(&mut JsEngine) -> T,
+    ) -> Option<T> {
         match self {
-            Self::Scripted(engine) => Some(engine),
+            Self::Scripted(runtime) => Some(runtime.with_engine(agent, action)),
             Self::Static(_) => None,
         }
     }
@@ -126,9 +146,14 @@ impl Child {
         history: HistoryPosition,
         images: Option<&donnatella_net::Client>,
         dpr: f64,
+        mut agent: Option<&mut JsEngine>,
     ) -> Option<Self> {
-        let inherited_origin = matches!(source, Source::Blank | Source::Inline { .. })
-            || matches!(source, Source::Object(object) if object.document.url.as_deref() == Some("about:blank"));
+        let inherited_origin = match source {
+            Source::Blank | Source::Inline { .. } => true,
+            Source::Object(object) => object.document.url.as_deref() == Some("about:blank"),
+            Source::History(entry) => entry.response.inherited_origin,
+            Source::Url(_) | Source::Posted(_) => false,
+        };
         let (document, markup, refresh_header) = if let Source::History(entry) = source {
             if !embedded::allowed_from(&key.parent_url, &entry.url) {
                 return None;
@@ -201,63 +226,67 @@ impl Child {
                 document: document.clone(),
                 markup: markup.clone(),
                 refresh_header: refresh_header.clone(),
+                inherited_origin,
             }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
         let security_url = committed_url.clone();
-        let engine = key
-            .scripts
-            .enabled
-            .then(|| {
-                JsEngine::for_embedded_document(
-                    document.clone(),
-                    Some(Rc::new(move |url| {
-                        if !embedded::allowed_from(&security_url, url) {
-                            return None;
-                        }
-                        let response = crate::fetch_url(url)?;
-                        ((200..300).contains(&response.status)
-                            && embedded::allowed_from(&security_url, &response.final_url.to_string()))
-                            .then_some(response.body)
-                    })),
-                    key.scripts.opaque_origin,
-                )
-                .ok()
-            })
-            .flatten();
+        let runtime = if key.scripts.enabled || agent.is_some() {
+            let loader: Loader = Rc::new(move |url| {
+                if !embedded::allowed_from(&security_url, url) {
+                    return None;
+                }
+                let response = crate::fetch_url(url)?;
+                ((200..300).contains(&response.status)
+                    && embedded::allowed_from(&security_url, &response.final_url.to_string()))
+                    .then_some(response.body)
+            });
+            if let Some(engine) = agent.as_deref_mut() {
+                let parent_origin = inherited_origin.then(|| engine.origin().clone());
+                engine.create_document_realm(document.clone(), Some(loader), key.scripts.opaque_origin, parent_origin.as_ref())
+                    .ok().map(ScriptRuntime::Shared)
+            } else {
+                JsEngine::for_embedded_document(document.clone(), Some(loader), key.scripts.opaque_origin)
+                    .ok().map(|engine| ScriptRuntime::Independent(Box::new(engine)))
+            }
+        } else {
+            None
+        };
         let events = child_events::State::default();
         let mut static_refresh = DeclarativeRefresh::default();
         let mut image_cache = HashMap::new();
-        let document = if let Some(mut engine) = engine {
-            events.script_actions.attach(&engine, key.scripts.forms_allowed, key.scripts.link_policy);
-            let stylesheet_page = if key.scripts.opaque_origin { "about:blank".into() } else { committed_url.clone() };
-            engine.set_stylesheet_loader(Rc::new(move |url| {
-                crate::fetch_for_page(&stylesheet_page, url).and_then(donnatella_render::stylesheet_response_body)
-            }));
-            let same_origin = donnatella_net::Url::parse(&key.parent_url).ok()
-                .zip(donnatella_net::Url::parse(&committed_url).ok())
-                .is_some_and(|(parent, child)| parent.same_http_origin(&child));
-            engine.set_picker_same_origin(!key.scripts.opaque_origin && (inherited_origin || same_origin));
-            let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
-            engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
-            engine.enable_declarative_refresh(refresh_header.as_deref());
-            let image_viewport = image_viewport(viewport, dpr);
-            if images.is_some() {
-                engine.enable_lazy_image_loading(image_viewport);
-            }
-            let _ = engine.run_document_scripts();
-            let _ = engine.pump_jobs();
-            let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
-            let _ = engine.pump_jobs();
-            let security_url = image_security_url(&committed_url, key.scripts);
-            pump_images(&mut engine, image_viewport, images, security_url, &mut image_cache);
-            let _ = engine.pump_stylesheet_tasks();
-            let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
-            engine.finish_initial_image_loading();
-            pump_images(&mut engine, image_viewport, images, security_url, &mut image_cache);
-            let _ = engine.pump_jobs();
-            engine.refresh_document_loaded();
-            ChildDocument::Scripted(engine)
+        let document = if let Some(mut runtime) = runtime {
+            runtime.with_engine(agent, |engine| {
+                events.script_actions.attach(engine, key.scripts.forms_allowed, key.scripts.link_policy);
+                let stylesheet_page = if key.scripts.opaque_origin { "about:blank".into() } else { committed_url.clone() };
+                engine.set_stylesheet_loader(Rc::new(move |url| {
+                    crate::fetch_for_page(&stylesheet_page, url).and_then(donnatella_render::stylesheet_response_body)
+                }));
+                let same_origin = donnatella_net::Url::parse(&key.parent_url).ok()
+                    .zip(donnatella_net::Url::parse(&committed_url).ok())
+                    .is_some_and(|(parent, child)| parent.same_http_origin(&child));
+                engine.set_picker_same_origin(!key.scripts.opaque_origin && (inherited_origin || same_origin));
+                let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
+                engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
+                engine.enable_declarative_refresh(refresh_header.as_deref());
+                let image_viewport = image_viewport(viewport, dpr);
+                if images.is_some() {
+                    engine.enable_lazy_image_loading(image_viewport);
+                }
+                let _ = engine.run_document_scripts();
+                let _ = engine.pump_jobs();
+                let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
+                let _ = engine.pump_jobs();
+                let security_url = image_security_url(&committed_url, key.scripts);
+                pump_images(engine, image_viewport, images, security_url, &mut image_cache);
+                let _ = engine.pump_stylesheet_tasks();
+                let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
+                engine.finish_initial_image_loading();
+                pump_images(engine, image_viewport, images, security_url, &mut image_cache);
+                let _ = engine.pump_jobs();
+                engine.refresh_document_loaded();
+            });
+            ChildDocument::Scripted(runtime)
         } else {
             if let Some(header) = refresh_header.as_deref() {
                 static_refresh.observe_header(&document, header);
@@ -284,40 +313,30 @@ impl Child {
         })
     }
 
-    fn take_navigation(&mut self) -> Option<NavigationRequest> {
-        let request = if let Some(engine) = self.document.engine() {
-            engine.take_navigation_request().or_else(|| engine.take_due_refresh()
-                .map(|url| NavigationRequest::Load { url, replace: true }))
-        } else {
-            self.static_refresh.take_due().map(|url| NavigationRequest::Load { url, replace: true })
-        }?;
-        let NavigationRequest::Load { url, .. } = &request else {
-            return Some(request);
-        };
-        let security_url = if self.key.scripts.opaque_origin {
-            "about:blank"
-        } else {
-            &self.committed_url
-        };
-        embedded::allowed_from(security_url, url).then_some(request)
-    }
-
-    fn take_history_output(&mut self) -> HistoryOutput {
-        let edits = self
-            .document
-            .engine()
-            .map_or_else(Vec::new, JsEngine::take_history_edits);
+    fn take_history_output(&mut self, agent: Option<&mut JsEngine>) -> HistoryOutput {
+        let (edits, request, picker) = self.document.with_engine(agent, |engine| {
+            (
+                engine.take_history_edits(),
+                engine.take_navigation_request().or_else(|| engine.take_due_refresh()
+                    .map(|url| NavigationRequest::Load { url, replace: true })),
+                engine.take_picker_request().and_then(|node| {
+                    crate::script_picker_action(&engine.host.doc.borrow(), node)
+                }),
+            )
+        }).unwrap_or_else(|| (
+            Vec::new(),
+            self.static_refresh.take_due().map(|url| NavigationRequest::Load { url, replace: true }),
+            None,
+        ));
         if let Some(edit) = edits.last() {
             self.committed_url = edit.url.clone();
         }
-        let picker = self.document.engine().and_then(|engine| {
-            crate::script_picker_action(&engine.host.doc.borrow(), engine.take_picker_request()?)
+        let security_url = if self.key.scripts.opaque_origin { "about:blank" } else { &self.committed_url };
+        let request = request.filter(|request| match request {
+            NavigationRequest::Load { url, .. } => embedded::allowed_from(security_url, url),
+            NavigationRequest::Traverse(_) => true,
         });
-        HistoryOutput {
-            edits,
-            request: self.take_navigation(),
-            action: self.events.script_actions.take().or(picker),
-        }
+        HistoryOutput { edits, request, action: self.events.script_actions.take().or(picker) }
     }
 
     fn snapshot(
@@ -327,9 +346,10 @@ impl Child {
         images: Option<&donnatella_net::Client>,
         image_viewport: ImageViewport,
         visible: Option<&crate::lazy_images::ChildRequests>,
+        agent: Option<&mut JsEngine>,
     ) -> Document {
         let mut document = match &mut self.document {
-            ChildDocument::Scripted(engine) => {
+            ChildDocument::Scripted(runtime) => runtime.with_engine(agent, |engine| {
                 if self.viewport != viewport {
                     engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
                     let _ =
@@ -347,7 +367,7 @@ impl Child {
                 engine.take_dirty();
                 self.events.sync_script_values(engine);
                 engine.host.doc.borrow().clone()
-            }
+            }),
             ChildDocument::Static(document) => document.clone(),
         };
         self.viewport = viewport;
@@ -438,12 +458,12 @@ impl ChildDocuments {
         self.viewport_offsets = offsets;
     }
 
-    pub(crate) fn sync_viewport_offsets(&self, offsets: crate::frame_scroll::Offsets) {
+    pub(crate) fn sync_viewport_offsets(
+        &mut self, offsets: crate::frame_scroll::Offsets, mut agent: Option<&mut JsEngine>,
+    ) {
         for (node, (_, token, offset)) in offsets {
-            if let Some(child) = self.slots.get(&node).filter(|child| Arc::ptr_eq(&child.token, &token)) {
-                if let Some(engine) = child.document.engine() {
-                    engine.sync_viewport_scroll(offset, None);
-                }
+            if let Some(child) = self.slots.get_mut(&node).filter(|child| Arc::ptr_eq(&child.token, &token)) {
+                child.document.with_engine(agent.as_deref_mut(), |engine| engine.sync_viewport_scroll(offset, None));
             }
         }
     }
@@ -462,41 +482,46 @@ impl ChildDocuments {
         self.slots.retain(|&node, _| active(node));
     }
 
-    pub(crate) fn next_timer_delay(&self) -> Option<Duration> {
-        self.slots
-            .values()
-            .filter_map(|child| {
-                let Some(engine) = child.document.engine() else {
-                    return child.static_refresh.next_delay();
-                };
+    pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
+        self.slots.values_mut().filter_map(|child| {
+            child.document.with_engine(agent.as_deref_mut(), |engine| {
                 if engine.host.dirty.get() {
                     return Some(Duration::ZERO);
                 }
                 let next_frame = engine.has_animation_frames().then_some(Duration::from_millis(16));
                 engine.next_timer_delay().into_iter().chain(next_frame).min()
-            })
-            .min()
+            }).unwrap_or_else(|| child.static_refresh.next_delay())
+        }).min()
     }
 
-    pub(crate) fn pump_timers(&mut self) -> bool {
+    pub(crate) fn pump_timers(&mut self, mut agent: Option<&mut JsEngine>) -> bool {
         let mut dirty = false;
         let images = self.image_client.as_ref();
+        let dpr = self.dpr.unwrap_or(1.0);
         for child in self.slots.values_mut() {
-            let Some(engine) = child.document.engine_mut() else { continue };
-            let _ = engine.pump_animation_frame();
-            if images.is_none() {
-                let _ = engine.pump_timers_until_quiet(50);
-            } else if !engine.host.dirty.get() {
-                let _ = engine.pump_timers();
-            }
-            if engine.host.dirty.get() {
-                pump_images(engine, image_viewport(child.viewport, self.dpr.unwrap_or(1.0)), images,
-                    image_security_url(&child.committed_url, child.key.scripts), &mut child.image_cache);
-            }
-            report(engine);
-            dirty |= engine.take_dirty();
+            dirty |= child.document.with_engine(agent.as_deref_mut(), |engine| {
+                let _ = engine.pump_animation_frame();
+                if images.is_none() {
+                    let _ = engine.pump_timers_until_quiet(50);
+                } else if !engine.host.dirty.get() {
+                    let _ = engine.pump_timers();
+                }
+                if engine.host.dirty.get() {
+                    pump_images(engine, image_viewport(child.viewport, dpr), images,
+                        image_security_url(&child.committed_url, child.key.scripts), &mut child.image_cache);
+                }
+                report(engine);
+                engine.take_dirty()
+            }).unwrap_or(false);
         }
         dirty
+    }
+
+    pub(crate) fn object_document(&self, node: NodeId) -> Option<&DocumentRealm> {
+        match &self.slots.get(&node)?.document {
+            ChildDocument::Scripted(ScriptRuntime::Shared(document)) => Some(document),
+            _ => None,
+        }
     }
 
     pub(crate) fn interact(
@@ -505,19 +530,22 @@ impl ChildDocuments {
         token: &Arc<()>,
         action: child_events::Action,
         input_time: Instant,
+        mut agent: Option<&mut JsEngine>,
     ) -> Option<(child_events::Result, HistoryOutput)> {
         let child = self.slots.get_mut(&source)?;
         if !Arc::ptr_eq(&child.token, token) {
             return None;
         }
-        let engine = child.document.engine_mut()?;
-        let result = child.events.interact_at(engine, action, input_time);
-        Some((result, child.take_history_output()))
+        let result = child.document.with_engine(agent.as_deref_mut(), |engine| {
+            child.events.interact_at(engine, action, input_time)
+        })?;
+        Some((result, child.take_history_output(agent)))
     }
 
     pub(crate) fn take_navigations(
         &mut self,
         mut accepted: impl FnMut(NodeId, &Arc<()>) -> bool,
+        mut agent: Option<&mut JsEngine>,
     ) -> Vec<Navigation> {
         self.slots
             .iter_mut()
@@ -525,7 +553,7 @@ impl ChildDocuments {
                 if !accepted(node, &child.token) {
                     return None;
                 }
-                let output = child.take_history_output();
+                let output = child.take_history_output(agent.as_deref_mut());
                 (output.request.is_some() || output.action.is_some() || !output.edits.is_empty()).then(|| Navigation {
                     node,
                     token: child.token.clone(),
@@ -540,6 +568,7 @@ impl ChildDocuments {
         node: NodeId,
         token: &Arc<()>,
         change: child_history::Commit,
+        agent: Option<&mut JsEngine>,
     ) -> bool {
         let Some(child) = self.slots.get_mut(&node) else {
             return false;
@@ -551,8 +580,8 @@ impl ChildDocuments {
         }
         let old_url = std::mem::replace(&mut child.committed_url, change.url);
         let new_url = &child.committed_url;
-        let engine = match &mut child.document {
-            ChildDocument::Scripted(engine) => engine,
+        let runtime = match &mut child.document {
+            ChildDocument::Scripted(runtime) => runtime,
             ChildDocument::Static(doc) => {
                 if !change.new_document {
                     if change.update_fragment_target {
@@ -564,26 +593,28 @@ impl ChildDocuments {
                 return false;
             }
         };
-        if !change.new_document {
-            let mut doc = engine.host.doc.borrow_mut();
-            if change.update_fragment_target {
-                doc.set_url(Some(new_url.clone()));
-            } else {
-                doc.url = Some(new_url.clone());
+        runtime.with_engine(agent, |engine| {
+            if !change.new_document {
+                let mut doc = engine.host.doc.borrow_mut();
+                if change.update_fragment_target {
+                    doc.set_url(Some(new_url.clone()));
+                } else {
+                    doc.url = Some(new_url.clone());
+                }
             }
-        }
-        if !change.new_document {
-            let _ = engine
-                .set_child_history_position(&change.position, child.key.scripts.opaque_origin);
-        }
-        if change.traversal {
-            let _ = engine.dispatch_popstate();
-        }
-        if !change.new_document && fragment(&old_url) != fragment(new_url) {
-            let _ = engine.dispatch_hashchange(&old_url, new_url);
-        }
-        report(engine);
-        engine.take_dirty()
+            if !change.new_document {
+                let _ = engine
+                    .set_child_history_position(&change.position, child.key.scripts.opaque_origin);
+            }
+            if change.traversal {
+                let _ = engine.dispatch_popstate();
+            }
+            if !change.new_document && fragment(&old_url) != fragment(new_url) {
+                let _ = engine.dispatch_hashchange(&old_url, new_url);
+            }
+            report(engine);
+            engine.take_dirty()
+        })
     }
 
     pub(crate) fn render(
@@ -598,6 +629,23 @@ impl ChildDocuments {
         margins: (Option<&str>, Option<&str>),
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> Option<EmbeddedDocument> {
+        self.render_with_agent(node, epoch, source, parent_url, parent_encoding, scripts, viewport, margins, fetch, load, None)
+    }
+
+    pub(crate) fn render_with_agent(
+        &mut self,
+        node: NodeId,
+        epoch: u64,
+        source: Source<'_>,
+        parent_url: &str,
+        parent_encoding: Option<&'static str>,
+        scripts: ScriptSettings,
+        viewport: [u32; 2],
+        margins: (Option<&str>, Option<&str>),
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        mut agent: Option<&mut JsEngine>,
     ) -> Option<EmbeddedDocument> {
         let history = self.history.get(&node);
         let history_position = history.map_or_else(
@@ -624,34 +672,18 @@ impl ChildDocuments {
                 .unwrap_or(parent_url)
                 .to_owned(),
         };
+        if self.slots.get(&node).is_some_and(|child| child.key != key) {
+            self.slots.remove(&node);
+        }
         let child = match self.slots.entry(node) {
-            std::collections::hash_map::Entry::Occupied(entry) if entry.get().key == key => {
-                entry.into_mut()
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let Some(child) =
-                    Child::new(key, source, margins, viewport, fetch, history_position, images, dpr)
-                else {
-                    entry.remove();
-                    return None;
-                };
-                entry.insert(child);
-                entry.into_mut()
-            }
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Child::new(
-                key,
-                source,
-                margins,
-                viewport,
-                fetch,
-                history_position,
-                images,
-                dpr,
+                key, source, margins, viewport, fetch, history_position, images, dpr, agent.as_deref_mut(),
             )?),
         };
         Self::paint_child(
             child, viewport, margins, fetch, load, images, dpr,
-            self.viewport_offsets.get(&node), self.visible_images.get(&node),
+            self.viewport_offsets.get(&node), self.visible_images.get(&node), agent,
         )
     }
 
@@ -667,7 +699,7 @@ impl ChildDocuments {
         Self::paint_child(
             self.slots.get_mut(&node)?, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
             fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
-            self.viewport_offsets.get(&node), self.visible_images.get(&node),
+            self.viewport_offsets.get(&node), self.visible_images.get(&node), None,
         )
     }
 
@@ -681,34 +713,45 @@ impl ChildDocuments {
         dpr: f64,
         viewport_offset: Option<&(Option<String>, Arc<()>, [f64; 2])>,
         visible: Option<&crate::lazy_images::ChildRequests>,
+        mut agent: Option<&mut JsEngine>,
     ) -> Option<EmbeddedDocument> {
         let image_viewport = image_viewport(viewport, dpr);
         if let Some((_, token, offset)) = viewport_offset {
             if Arc::ptr_eq(token, &child.token) {
-                if let Some(engine) = child.document.engine() {
-                    engine.sync_viewport_scroll(*offset, None);
-                }
+                child.document.with_engine(agent.as_deref_mut(), |engine| engine.sync_viewport_scroll(*offset, None));
             }
         }
         let visible = visible.filter(|requests| Arc::ptr_eq(&requests.token, &child.token));
-        let document = child.snapshot(viewport, margins, images, image_viewport, visible);
+        let document = child.snapshot(viewport, margins, images, image_viewport, visible, agent.as_deref_mut());
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
-        let engine = child.document.engine();
-        let mut css = engine.map(|engine| engine.author_stylesheets(&document, image_viewport));
-        let image_requests = if let Some(engine) = engine.filter(|_| images.is_some()) {
-            let sources = engine.selected_images(&document, image_viewport);
-            let deferred = engine.deferred_images(&document, &sources);
-            let requests = engine.host.image_requests.borrow();
-            let mut snapshot = embedded::EmbeddedImageRequests { deferred, ..Default::default() };
-            for (node, source) in sources {
-                let Some(request) = requests.get(&node).filter(|request| request.url == source.url) else { continue };
-                if let (Some(bitmap), Some(size)) = (&request.bitmap, request.natural_size) {
-                    snapshot.images.insert(node, bitmap.clone());
-                    snapshot.natural.insert(node, size);
+        let script = child.document.with_engine(agent.as_deref_mut(), |engine| {
+            let css = engine.author_stylesheets(&document, image_viewport);
+            let viewport_scroll = engine.requested_viewport_scroll();
+            let elements = engine.element_scroll_offsets();
+            let images = images.map(|_| {
+                let sources = engine.selected_images(&document, image_viewport);
+                let deferred = engine.deferred_images(&document, &sources);
+                let requests = engine.host.image_requests.borrow();
+                let mut snapshot = embedded::EmbeddedImageRequests { deferred, ..Default::default() };
+                for (node, source) in sources {
+                    let Some(request) = requests.get(&node).filter(|request| request.url == source.url) else { continue };
+                    if let (Some(bitmap), Some(size)) = (&request.bitmap, request.natural_size) {
+                        snapshot.images.insert(node, bitmap.clone());
+                        snapshot.natural.insert(node, size);
+                    }
                 }
-            }
-            Some(snapshot)
+                snapshot
+            });
+            (css, images, viewport_scroll, elements)
+        });
+        let (css, images_from_script, viewport_scroll, elements) = script.map_or_else(
+            || (None, None, None, HashMap::new()),
+            |(css, images, viewport_scroll, elements)| (Some(css), images, viewport_scroll, elements),
+        );
+        let mut css = css;
+        let image_requests = if images_from_script.is_some() {
+            images_from_script
         } else if let Some(client) = images {
             let author_css = css.get_or_insert_with(|| {
                 donnatella_render::collect_author_css(&document, image_viewport, &|url| {
@@ -729,9 +772,8 @@ impl ChildDocuments {
         } else {
             None
         };
-        let viewport_scroll = engine.and_then(JsEngine::requested_viewport_scroll);
         let scroll = embedded::EmbeddedScroll {
-            elements: engine.map_or_else(HashMap::new, JsEngine::element_scroll_offsets),
+            elements,
             viewport: viewport_scroll.map(|request| request.offset),
         };
         child.nested_iframes.begin_paint(visible.map_or_else(Default::default, |requests| requests.iframes.clone()));
@@ -750,11 +792,11 @@ impl ChildDocuments {
             &mut child.nested_iframes,
             child.key.scripts.enabled && images.is_some(),
         )?;
-        if let (Some(engine), Some(request)) = (engine, viewport_scroll) {
-            engine.sync_viewport_scroll(snapshot.viewport_offset(), Some(request.revision));
-        }
         let completions = child.nested_iframes.take_completed();
-        if let Some(engine) = child.document.engine_mut() {
+        child.document.with_engine(agent, |engine| {
+            if let Some(request) = viewport_scroll {
+                engine.sync_viewport_scroll(snapshot.viewport_offset(), Some(request.revision));
+            }
             for (node, id) in completions {
                 let current = {
                     let doc = engine.host.doc.borrow();
@@ -770,9 +812,9 @@ impl ChildDocuments {
                     let _ = engine.pump_jobs();
                 }
             }
-        }
+        });
         snapshot.document_token = child.token.clone();
-        if child.document.engine().is_some() {
+        if matches!(child.document, ChildDocument::Scripted(_)) {
             snapshot.runtime = Some(child_events::Snapshot {
                 forms: child.events.forms.clone(),
                 revision: child.events.revision,
@@ -879,9 +921,9 @@ mod tests {
             update_fragment_target: true,
         };
         let token = render(&mut children, 0);
-        assert!(children.take_navigations(|_, _| false).is_empty());
+        assert!(children.take_navigations(|_, _| false, None).is_empty());
         let pending =
-            children.take_navigations(|node, current| node == 1 && Arc::ptr_eq(current, &token));
+            children.take_navigations(|node, current| node == 1 && Arc::ptr_eq(current, &token), None);
         assert_eq!(
             pending[0].output.request,
             Some(NavigationRequest::Load {
@@ -889,7 +931,7 @@ mod tests {
                 replace: false
             })
         );
-        assert!(children.take_navigations(|_, _| true).is_empty());
+        assert!(children.take_navigations(|_, _| true, None).is_empty());
 
         let engine = children
             .slots
@@ -899,8 +941,8 @@ mod tests {
             .engine_mut()
             .unwrap();
         assert!(engine.eval("seen.length === 0").unwrap().to_boolean());
-        children.commit_fragment(1, &token, fragment_commit());
-        children.commit_fragment(1, &token, fragment_commit());
+        children.commit_fragment(1, &token, fragment_commit(), None);
+        children.commit_fragment(1, &token, fragment_commit(), None);
         let engine = children
             .slots
             .get_mut(&1)
@@ -914,7 +956,7 @@ mod tests {
             .unwrap().to_boolean());
         let replacement = render(&mut children, 1);
         assert!(!Arc::ptr_eq(&replacement, &token));
-        children.commit_fragment(1, &token, fragment_commit());
+        children.commit_fragment(1, &token, fragment_commit(), None);
         let engine = children
             .slots
             .get_mut(&1)
@@ -1008,13 +1050,13 @@ mod tests {
         assert!(snapshot.runtime.is_none());
         let ready = children.take_navigations(|node, token| {
             node == 1 && Arc::ptr_eq(token, &snapshot.document_token)
-        });
+        }, None);
         assert_eq!(ready.len(), 1);
         assert!(matches!(
             ready[0].output.request.as_ref(),
             Some(NavigationRequest::Load { url, replace: true }) if url == "https://example.test/redirect"
         ));
-        assert!(children.take_navigations(|_, _| true).is_empty());
+        assert!(children.take_navigations(|_, _| true, None).is_empty());
     }
 
     #[test]

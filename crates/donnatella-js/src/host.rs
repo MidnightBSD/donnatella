@@ -158,6 +158,7 @@ pub struct DomHost {
     pub(crate) requesting_dialog_close: RefCell<HashSet<NodeId>>,
     #[unsafe_ignore_trace]
     pub(crate) has_browsing_context: Cell<bool>,
+    pub(crate) retired: Cell<bool>,
     pub(crate) opaque_origin: Cell<bool>,
     #[unsafe_ignore_trace]
     pub(crate) track_loads: crate::bindings::text_tracks::loading::TrackLoads,
@@ -358,6 +359,7 @@ impl DomHost {
             resetting_forms: RefCell::new(HashSet::new()),
             requesting_dialog_close: RefCell::new(HashSet::new()),
             has_browsing_context: Cell::new(false),
+            retired: Cell::new(false),
             opaque_origin: Cell::new(false),
             track_loads: Default::default(),
             playback: Default::default(),
@@ -490,6 +492,22 @@ impl DomHost {
         self.element_handlers.borrow_mut().push((node, event.to_owned(), handler));
     }
 
+    /// Stop delivering browser work for a replaced embedded document.
+    pub(crate) fn retire(&self) {
+        self.retired.set(true);
+        self.has_browsing_context.set(false);
+        self.timers.borrow_mut().clear();
+        self.animation_frames.borrow_mut().clear();
+        self.dynamic_script_tasks.borrow_mut().clear();
+        self.form_submitter.borrow_mut().take();
+        self.link_activation.borrow_mut().take();
+        self.declarative_refresh.borrow_mut().take();
+        self.picker_request.set(None);
+        self.navigated_to.borrow_mut().take();
+        self.history_edits.borrow_mut().clear();
+        self.object_documents.borrow_mut().clear();
+    }
+
     pub fn schedule_timer(&self, delay_ms: u64, f: JsValue) -> u64 {
         self.schedule_timer_repeat(delay_ms, f, None)
     }
@@ -497,12 +515,14 @@ impl DomHost {
     pub fn schedule_timer_repeat(&self, delay_ms: u64, f: JsValue, repeat_ms: Option<u64>) -> u64 {
         let id = self.next_timer.get();
         self.next_timer.set(id + 1);
-        self.timers.borrow_mut().push((
-            id,
-            Instant::now() + std::time::Duration::from_millis(delay_ms),
-            f,
-            repeat_ms,
-        ));
+        if !self.retired.get() {
+            self.timers.borrow_mut().push((
+                id,
+                Instant::now() + std::time::Duration::from_millis(delay_ms),
+                f,
+                repeat_ms,
+            ));
+        }
         id
     }
 

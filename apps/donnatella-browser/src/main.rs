@@ -2085,11 +2085,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 children.set_visible_images(request.dpr, std::mem::take(&mut request.visible_child_lazy_images));
                 render_frameset(tab_id, request.seq, &doc, request.width, request.vh, &url,
                     &frame_state, &dom_slot, &tree_slot, &mut children);
-                report_child_navigations(tab_id, navigation, &doc, &frame_state, &mut children, frames::Focus::Frameset);
+                report_child_navigations(tab_id, navigation, ChildParent::Static(&doc), &frame_state, &mut children, frames::Focus::Frameset);
                 refresh.document_loaded();
                 let mut repaint = false;
                 loop {
-                    let wait = children.next_timer_delay().into_iter().chain(refresh.next_delay())
+                    let wait = children.next_timer_delay(None).into_iter().chain(refresh.next_delay())
                         .min().map(|delay| delay.max(Duration::from_millis(10)));
                     let command = match wait {
                         Some(wait) => receiver.recv_timeout(wait),
@@ -2099,7 +2099,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::Render(next)) => { request = next; break; }
                         Ok(PageCmd::FragmentUrl { url, .. }) => doc.set_url(Some(url)),
                         Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
-                            let dirty = commit_child_fragment(tab_id, navigation, &doc, &frame_state, &mut children,
+                            let dirty = commit_child_fragment(tab_id, navigation, ChildParent::Static(&doc), &frame_state, &mut children,
                                 frames::Focus::Frameset(node), token, change);
                             if dirty && !repaint {
                                 repaint = true;
@@ -2108,18 +2108,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         }
                         Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
-                        Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets),
+                        Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, None),
                         #[cfg(feature = "media")]
                         Ok(PageCmd::MediaClock(..) | PageCmd::MediaResult(..) | PageCmd::SeekMediaControl(..)) => {}
                         Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
-                            dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action, input_time);
+                            dispatch_child_interaction(tab_id, navigation, ChildParent::Static(&doc), &frame_state, &mut children, target, action, input_time);
                         }
                         Err(RecvTimeoutError::Timeout) => {
                             if let Some(url) = refresh.take_due() {
                                 inbox().lock().unwrap().push(InboxMsg::Refresh { tab_id, navigation, url });
                             }
-                            let dirty = children.pump_timers();
-                            report_child_navigations(tab_id, navigation, &doc, &frame_state, &mut children, frames::Focus::Frameset);
+                            let dirty = children.pump_timers(None);
+                            report_child_navigations(tab_id, navigation, ChildParent::Static(&doc), &frame_state, &mut children, frames::Focus::Frameset);
                             if dirty && !repaint {
                                 repaint = true;
                                 inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
@@ -2257,7 +2257,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let request = match pending.take() {
             Some(request) => request,
             None => {
-                let mut wait = engine.next_timer_delay().into_iter().chain(children.next_timer_delay())
+                let mut wait = engine.next_timer_delay().into_iter().chain(children.next_timer_delay(Some(&mut engine)))
                     .min().map(|d| d.max(Duration::from_millis(10)));
                 if engine.has_animation_frames() {
                     let due = frame_due.saturating_duration_since(Instant::now());
@@ -2333,12 +2333,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::ChildViewportScroll(offsets)) => {
-                        children.sync_viewport_offsets(offsets);
+                        children.sync_viewport_offsets(offsets, Some(&mut engine));
                         continue;
                     }
                     Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
-                        repaint |= commit_child_fragment(tab_id, navigation, &engine.host.doc.borrow(), &iframe_state,
+                        repaint |= commit_child_fragment(tab_id, navigation, ChildParent::Live(&mut engine), &iframe_state,
                             &mut children, frames::Focus::Inline(node), token, change);
+                        repaint |= engine.host.dirty.get();
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation, input_time)) => {
@@ -2429,8 +2430,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
-                        dispatch_child_interaction(tab_id, navigation, &engine.host.doc.borrow(),
+                        dispatch_child_interaction(tab_id, navigation, ChildParent::Live(&mut engine),
                             &iframe_state, &mut children, target, action, input_time);
+                        report(&mut engine, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        repaint |= engine.host.dirty.get();
                         continue;
                     }
                     Err(RecvTimeoutError::Timeout) => {
@@ -2448,8 +2452,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
                         report_scripted_action(&engine, &script_actions, tab_id, navigation);
-                        repaint |= engine.take_dirty() | children.pump_timers();
-                        report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
+                        repaint |= engine.take_dirty() | children.pump_timers(Some(&mut engine));
+                        report_child_navigations(tab_id, navigation, ChildParent::Live(&mut engine),
                             &iframe_state, &mut children, frames::Focus::Inline);
                         if repaint && asked.elapsed() >= Duration::from_millis(250) {
                             repaint = false;
@@ -2662,13 +2666,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     [bounds[2].ceil() as u32, bounds[3].ceil() as u32],
                     &|u| fetch_url(u).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html")),
                     &|u| donnatella_render::fetch_paint_resource(&image_client, u),
-                    &mut children,
+                    &mut children, Some(&mut engine),
                 )) else {
                     if iframe_loads.is_deferred(node) {
                         child_slots.push(slot);
                     }
                     continue;
                 };
+                if doc.is_html_element(node, "object") {
+                    engine.set_object_document(node, doc.object_resource_revision(node), children.object_document(node));
+                }
                 child_slots.push(slot.clone());
                 let mut frame = child.into_frame(slot);
                 frame.scrolling = scrolling_enabled(&doc, node);
@@ -2808,7 +2815,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             captions.publish(&mut engine, tab_id, navigation);
         }
         report_scripted_action(&engine, &script_actions, tab_id, navigation);
-        report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
+        report_child_navigations(tab_id, navigation, ChildParent::Live(&mut engine),
             &iframe_state, &mut children, frames::Focus::Inline);
         }
     });
@@ -2831,10 +2838,31 @@ fn scrolling_enabled(doc: &Document, node: NodeId) -> bool {
     !doc.get_attribute(node, "scrolling").is_some_and(|value| value.eq_ignore_ascii_case("no"))
 }
 
+enum ChildParent<'a> {
+    Static(&'a Document),
+    Live(&'a mut JsEngine),
+}
+
+impl ChildParent<'_> {
+    fn inspect<T>(&self, action: impl FnOnce(&Document) -> T) -> T {
+        match self {
+            Self::Static(document) => action(document),
+            Self::Live(engine) => action(&engine.host.doc.borrow()),
+        }
+    }
+
+    fn engine(&mut self) -> Option<&mut JsEngine> {
+        match self {
+            Self::Static(_) => None,
+            Self::Live(engine) => Some(engine),
+        }
+    }
+}
+
 fn dispatch_child_interaction(
     tab_id: usize,
     navigation: u64,
-    parent: &Document,
+    mut parent: ChildParent<'_>,
     state: &Mutex<frames::FrameState>,
     children: &mut child_runtime::ChildDocuments,
     target: child_events::Target,
@@ -2842,12 +2870,13 @@ fn dispatch_child_interaction(
     input_time: Instant,
 ) {
     let node = target.source.node();
-    if target.host.resolve(parent) != Some(node) || !parent.dialog_allows_interaction(node)
-        || !disclosure_visible(parent, node) || !state.lock().unwrap().has_child_document(node, &target.token)
-    {
+    if !parent.inspect(|document| {
+        target.host.resolve(document) == Some(node) && document.dialog_allows_interaction(node)
+            && disclosure_visible(document, node)
+    }) || !state.lock().unwrap().has_child_document(node, &target.token) {
         return;
     }
-    if let Some((result, output)) = children.interact(node, &target.token, action, input_time) {
+    if let Some((result, output)) = children.interact(node, &target.token, action, input_time, parent.engine()) {
         inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
     }
 }
@@ -2855,7 +2884,7 @@ fn dispatch_child_interaction(
 fn commit_child_fragment(
     tab_id: usize,
     navigation: u64,
-    parent: &Document,
+    mut parent: ChildParent<'_>,
     state: &Mutex<frames::FrameState>,
     children: &mut child_runtime::ChildDocuments,
     source: frames::Focus,
@@ -2866,12 +2895,14 @@ fn commit_child_fragment(
     {
         let state = state.lock().unwrap();
         if !state.has_child_document(node, &token)
-            || !state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
+            || !state.inline_posts.target(node).is_some_and(|host| {
+                parent.inspect(|document| host.resolve(document) == Some(node))
+            })
         {
             return false;
         }
     }
-    let dirty = children.commit_fragment(node, &token, change);
+    let dirty = children.commit_fragment(node, &token, change, parent.engine());
     let make_source = match source {
         frames::Focus::Frameset(_) => frames::Focus::Frameset as fn(NodeId) -> frames::Focus,
         frames::Focus::Inline(_) => frames::Focus::Inline,
@@ -2883,17 +2914,28 @@ fn commit_child_fragment(
 fn report_child_navigations(
     tab_id: usize,
     navigation: u64,
-    parent: &Document,
+    parent: ChildParent<'_>,
     state: &Mutex<frames::FrameState>,
     children: &mut child_runtime::ChildDocuments,
     source: fn(NodeId) -> frames::Focus,
 ) {
     let state = state.lock().unwrap();
-    let pending = children.take_navigations(|node, token| {
-        let source = source(node);
-        source.matches_document(parent) && state.has_child_document(node, token)
-            && state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
-    });
+    let collect = |children: &mut child_runtime::ChildDocuments, parent: &Document, agent: Option<&mut JsEngine>| {
+        children.take_navigations(|node, token| {
+            let source = source(node);
+            source.matches_document(parent) && state.has_child_document(node, token)
+                && state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
+        }, agent)
+    };
+    // Collecting committed navigation requests inspects host state without executing scripts.
+    let pending = match parent {
+        ChildParent::Static(document) => collect(children, document, None),
+        ChildParent::Live(engine) => {
+            let parent_doc = engine.host.doc.clone();
+            let parent_doc = parent_doc.borrow();
+            collect(children, &parent_doc, Some(engine))
+        }
+    };
     if pending.is_empty() {
         return;
     }

@@ -45,6 +45,12 @@ impl DocumentRealm {
     }
 }
 
+impl Drop for DocumentRealm {
+    fn drop(&mut self) {
+        self.host.retire();
+    }
+}
+
 /// Restore the active document even when a Rust callback unwinds.
 struct ActiveDocument<'a> {
     parked: &'a mut DocumentRealm,
@@ -301,10 +307,13 @@ mod object_tests {
         assert_eq!(retired.as_boolean(), Some(true));
         drop(first);
         let remaining = engine
-            .eval(r#"
+            .eval(
+                r#"
                 object.remove();
-                object.contentDocument === null && retained.body.firstChild.textContent === 'edited';
-            "#)
+                object.contentDocument === null && retained.defaultView === null &&
+                    retained.body.firstChild.textContent === 'edited';
+            "#,
+            )
             .unwrap();
         assert_eq!(remaining.as_boolean(), Some(true));
     }

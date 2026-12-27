@@ -21,6 +21,7 @@ pub(crate) struct Response {
     pub document: Document,
     pub markup: Arc<str>,
     pub refresh_header: Option<String>,
+    pub inherited_origin: bool,
 }
 
 #[derive(Clone)]
