@@ -59,7 +59,8 @@ fn key_code(key: &str) -> u32 {
 
 pub(crate) enum EventDetail<'a> {
     None,
-    Keyboard { key: &'a str, shift: bool },
+    Keyboard { key: &'a str, shift: bool, control: bool },
+    TextInput { input_type: &'static str, data: Option<&'a str> },
     Submit(Option<NodeId>),
 }
 
@@ -97,18 +98,24 @@ pub(crate) fn dispatch_with_trust(
         .build();
     match detail {
         EventDetail::None => {}
-        EventDetail::Keyboard { key, shift } => {
+        EventDetail::Keyboard { key, shift, control } => {
             object.create_data_property_or_throw(js_string!("key"), JsString::from(key), ctx)?;
             // the legacy numeric code, which many handlers still test
             let code = key_code(key);
             for (name, value) in [("keyCode", code), ("which", code)] {
                 object.create_data_property_or_throw(JsString::from(name), value, ctx)?;
             }
-            for (name, value) in [("shiftKey", shift), ("ctrlKey", false), ("altKey", false),
+            for (name, value) in [("shiftKey", shift), ("ctrlKey", control), ("altKey", false),
                 ("metaKey", false), ("isComposing", false), ("repeat", false)]
             {
                 object.create_data_property_or_throw(JsString::from(name), value, ctx)?;
             }
+        }
+        EventDetail::TextInput { input_type, data } => {
+            object.create_data_property_or_throw(js_string!("inputType"), JsString::from(input_type), ctx)?;
+            let data = data.map_or_else(JsValue::null, |text| JsString::from(text).into());
+            object.create_data_property_or_throw(js_string!("data"), data, ctx)?;
+            object.create_data_property_or_throw(js_string!("isComposing"), false, ctx)?;
         }
         EventDetail::Submit(submitter) => {
             let submitter = submitter.map(|node| target_object(ctx, host, node))

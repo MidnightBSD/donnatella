@@ -40,6 +40,7 @@ mod lazy_images;
 mod link_focus;
 mod table_accessibility;
 mod title_tooltip;
+mod text_edit;
 mod webview;
 
 use std::cell::{Cell, RefCell};
@@ -170,6 +171,7 @@ enum InboxMsg {
         navigation: u64,
         activation: Activation,
         canceled: bool,
+        text_key: Option<bool>,
         submission: Option<(Option<NodeId>, ControlAction)>,
     },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
@@ -395,12 +397,12 @@ fn build_ui(app: &Application) {
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         keys.connect_key_pressed(move |_, key, _, mods| {
-            // leave shortcuts (Ctrl/Alt/Meta) to the rest of the app
+            let control = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
             if mods.intersects(
-                gtk4::gdk::ModifierType::CONTROL_MASK
-                    | gtk4::gdk::ModifierType::ALT_MASK
+                gtk4::gdk::ModifierType::ALT_MASK
                     | gtk4::gdk::ModifierType::META_MASK,
-            ) {
+            ) || control && (!matches!(key, gtk4::gdk::Key::a | gtk4::gdk::Key::A) || shift) {
                 return gtk4::glib::Propagation::Proceed;
             }
             let Some(tab) = current_tab(&tabs, &notebook) else {
@@ -455,15 +457,19 @@ fn build_ui(app: &Application) {
                 (path, doc.active_modal_dialog().is_some())
             }).unwrap_or_default();
             if let Some(focus) = focused_frame(&tab.page) {
+                if control && !focused_child_text_control(&tab.page, focus) {
+                    return glib::Propagation::Proceed;
+                }
                 let suggestions = focused_child_datalist(&tab.page, focus);
                 if let Some(target) = suggestions.as_ref().filter(|_| matches!(key, gtk4::gdk::Key::Down | gtk4::gdk::Key::Up)) {
                     let initial = if key == gtk4::gdk::Key::Down { 0 } else { usize::MAX };
                     show_datalist_for_target(&tab.page, &tab.webview, target.clone(), Some(initial));
                     return glib::Propagation::Stop;
                 }
-                if offer_child_key(&tab.page, focus, key) {
+                if offer_child_key(&tab.page, focus, key, shift, control) {
                     return glib::Propagation::Stop;
                 }
+                if control { return glib::Propagation::Proceed; }
                 if let Some(action) = child_control_key(&tab.page, focus, key) {
                     let changed = matches!(action, ControlAction::Refresh);
                     perform_child_control_action(action, &tab.page, &tab.webview, focus, &url_entry, &status);
@@ -492,6 +498,7 @@ fn build_ui(app: &Application) {
                 return scroll_outer(&tab.webview, motion);
             }
             let Some(path) = path else {
+                if control { return glib::Propagation::Proceed; }
                 if modal {
                     return glib::Propagation::Stop;
                 }
@@ -499,12 +506,14 @@ fn build_ui(app: &Application) {
                     scroll_outer(&tab.webview, motion)
                 });
             };
-            let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            let text_key = with_document(&tab.page, |doc| {
+                path_to_node(doc, &path).is_some_and(|node| page_runtime::text_key_action(doc, node, key, shift, control).is_some())
+            }).unwrap_or(false);
+            if control && !text_key { return glib::Propagation::Proceed; }
             // the page sees the key first, and may cancel what it would do
-            let delivered = has_default(key)
-                && listens_for_keys(&tab.page, &path)
-                && offer_to_page(&tab.page, Activation::KeyDown { path: path.clone(), key, shift });
-            if delivered || apply_key(&tab, &path, key, shift, &url_entry, &status) {
+            let delivered = (text_key || has_default(key) && listens_for_keys(&tab.page, &path))
+                && offer_to_page(&tab.page, Activation::KeyDown { path: path.clone(), key, shift, control });
+            if delivered || !control && apply_key(&tab, &path, key, shift, &url_entry, &status) {
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -865,15 +874,15 @@ fn build_ui(app: &Application) {
                             rerender_page(&tab.page);
                         }
                     }
-                    InboxMsg::Activated { tab_id, navigation, activation, canceled, submission } => {
+                    InboxMsg::Activated { tab_id, navigation, activation, canceled, text_key, submission } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
                         let Some(tab) = tab else { continue };
                         if canceled {
                             // a canceled keydown is still followed by keyup
-                            if let Activation::KeyDown { path, key, shift } = activation {
-                                offer_to_page(&tab.page, Activation::KeyUp { path, key, shift });
+                            if let Activation::KeyDown { path, key, shift, control } = activation {
+                                offer_to_page(&tab.page, Activation::KeyUp { path, key, shift, control });
                             }
                             continue;
                         }
@@ -903,9 +912,15 @@ fn build_ui(app: &Application) {
                             Activation::ImplicitSubmit { path } => {
                                 submit_implicitly_default(&tab.page, &path, &url_entry, &status);
                             }
-                            Activation::KeyDown { path, key, shift } => {
-                                apply_key(&tab, &path, key, shift, &url_entry, &status);
-                                offer_to_page(&tab.page, Activation::KeyUp { path, key, shift });
+                            Activation::KeyDown { path, key, shift, control } => {
+                                if let Some(changed) = text_key {
+                                    if changed {
+                                        show_datalist_popup(&tab.page, &tab.webview, &path, None);
+                                    }
+                                } else {
+                                    if !control { apply_key(&tab, &path, key, shift, &url_entry, &status); }
+                                    offer_to_page(&tab.page, Activation::KeyUp { path, key, shift, control });
+                                }
                             }
                             Activation::KeyUp { .. } => {}
                         }
@@ -1935,6 +1950,7 @@ enum PageCmd {
     ChildViewportScroll(frame_scroll::Offsets),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation, Instant),
+    PlaceCaret(FormState, NodeId, u32),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
     ChildInteraction(child_events::Target, child_events::Action, Instant),
 }
@@ -2088,7 +2104,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                                 inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
                             }
                         }
-                        Ok(PageCmd::Activate(..) | PageCmd::RequestDialogClose(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets),
                         #[cfg(feature = "media")]
@@ -2315,7 +2331,29 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     }
                     Ok(PageCmd::Activate(forms, activation, input_time)) => {
                         live.apply(&mut engine, &forms);
+                        let text_target = match &activation {
+                            Activation::KeyDown { path, key, shift, control } => {
+                                let doc = engine.host.doc.borrow();
+                                path_to_node(&doc, path).and_then(|node| {
+                                    page_runtime::text_key_action(&doc, node, *key, *shift, *control).map(|action| (node, action))
+                                })
+                            }
+                            _ => None,
+                        };
                         let canceled = page_runtime::activate_at(&mut engine, &activation, input_time);
+                        let text_key = match &activation {
+                            Activation::KeyDown { path, key, shift, control } if !canceled => {
+                                text_target.map(|(node, action)| {
+                                    let changed = live.edit_text(&mut engine, node, action).unwrap_or(false);
+                                    if path_to_node(&engine.host.doc.borrow(), path) == Some(node) {
+                                        let release = Activation::KeyUp { path: path.clone(), key: *key, shift: *shift, control: *control };
+                                        page_runtime::activate_at(&mut engine, &release, input_time);
+                                    }
+                                    changed
+                                })
+                            }
+                            _ => None,
+                        };
                         let submission = if canceled {
                             None
                         } else {
@@ -2350,8 +2388,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, node)
                         });
                         inbox().lock().unwrap().push(InboxMsg::Activated {
-                            tab_id, navigation, activation, canceled, submission,
+                            tab_id, navigation, activation, canceled, text_key, submission,
                         });
+                        repaint |= engine.take_dirty();
+                        continue;
+                    }
+                    Ok(PageCmd::PlaceCaret(forms, node, offset)) => {
+                        live.apply(&mut engine, &forms);
+                        live.edit_text(&mut engine, node, text_edit::Action::Place(offset));
+                        let _ = engine.pump_timers();
+                        *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                        report(&mut engine, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -3394,9 +3442,15 @@ fn show_datalist_for_target(
                 if !child.require_focus {
                     return;
                 }
-                if offer_child_key(&page, child.focus, key) {
+                if offer_child_key(&page, child.focus, key, false, false) {
                     return;
                 }
+            } else if with_document(&page, |doc| {
+                path_to_node(doc, &target.path).is_some_and(|node| page_runtime::text_key_action(doc, node, key, false, false).is_some())
+            }).unwrap_or(false) && offer_to_page(&page, Activation::KeyDown {
+                path: target.path.clone(), key, shift: false, control: false,
+            }) {
+                return;
             }
             let changed = target.with_control(&page, |doc, forms, _| {
                 forms.edit(doc, &target.path, |value| {
@@ -3582,6 +3636,19 @@ fn with_control_box<T>(
     let slot = page.borrow().tree.clone();
     let guard = slot.lock().unwrap();
     control_box(&guard.as_ref()?.root, node).map(action)
+}
+
+fn text_caret_at(doc: &Document, node: NodeId, control: &donnatella_layout::BoxNode, point: [f64; 2]) -> Option<u32> {
+    let value = doc.text_control_value(node)?;
+    let metrics = donnatella_render::PangoMetrics::new();
+    let offset = donnatella_render::control_text_offset_at(control, &metrics, point)?;
+    if offset == 0 { return Some(0); }
+    if doc.is_input_type(node, "password") {
+        let count = offset / '\u{2022}'.len_utf8();
+        return Some(value.chars().take(count).map(|ch| ch.len_utf16() as u32).sum());
+    }
+    (control.control_label.as_deref() == Some(value.as_str()))
+        .then(|| value[..value.floor_char_boundary(offset.min(value.len()))].encode_utf16().count() as u32)
 }
 
 #[cfg(feature = "media")]
@@ -4892,7 +4959,8 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         };
         let nested_fragment = state.nested_fragment_at(source.node(), x, y)
             .map(|(fragment, _)| fragment);
-        Some(child_events::Action::Click { hit, focus, coordinates, range, nested_fragment })
+        let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
+        Some(child_events::Action::Click { hit, focus, coordinates, range, nested_fragment, caret })
     });
     if offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
@@ -4902,13 +4970,22 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
     true
 }
 
-fn offer_child_key(page: &Rc<RefCell<PageState>>, source: frames::Focus, key: gtk4::gdk::Key) -> bool {
+fn focused_child_text_control(page: &Rc<RefCell<PageState>>, source: frames::Focus) -> bool {
+    let page = page.borrow();
+    let state = page.child_frames(source).lock().unwrap();
+    state.child(source.node()).is_some_and(|frame| {
+        frame.scripted && state.focused_node(source.node())
+            .is_some_and(|node| frame.document.text_selection_applies(node))
+    })
+}
+
+fn offer_child_key(page: &Rc<RefCell<PageState>>, source: frames::Focus, key: gtk4::gdk::Key, shift: bool, control: bool) -> bool {
     offer_child_interaction(page, source, |state, frame| {
         if !state.child_was_presented(frame) { return None; }
         let node = state.focused_node(source.node())
             .filter(|&node| frame.document.dialog_allows_interaction(node))
             .or_else(|| FormState::default().focus_target(&frame.document))?;
-        Some(child_events::Action::Key { node, key, range_start: frame.range_start(node) })
+        Some(child_events::Action::Key { node, key, range_start: frame.range_start(node), shift, control })
     })
 }
 
@@ -5654,8 +5731,17 @@ fn click_default(
             if hit == control {
                 begin_range_pointer(page, doc, control, [x, y], pointer);
             }
+            let caret = (hit == control && doc.text_selection_applies(control)).then(|| {
+                with_control_box(page, control, |b| text_caret_at(doc, control, b, [x, y])).flatten()
+            }).flatten();
             let mut state = page.borrow_mut();
-            return activate_control(doc, &mut state.forms, control, image_coordinates);
+            let action = activate_control(doc, &mut state.forms, control, image_coordinates);
+            if let Some(offset) = caret.filter(|_| state.forms.focus_target(doc) == Some(control)) {
+                if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
+                    let _ = live.sender.send(PageCmd::PlaceCaret(state.forms.clone(), control, offset));
+                }
+            }
+            return action;
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();
         match image_map_hit(page, doc, hit, x, y) {

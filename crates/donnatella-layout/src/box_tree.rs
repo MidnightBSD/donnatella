@@ -1311,6 +1311,8 @@ pub struct BoxNode {
     pub alt_text: Option<String>,
     /// label of a form control (input `value`, button/select/textarea text)
     pub control_label: Option<String>,
+    /// Focused text selection as UTF-8 byte offsets in the painted label.
+    pub control_text_selection: Option<[usize; 2]>,
     pub control_appearance: ControlAppearance,
     pub gauge: Option<GaugeAppearance>,
     /// the element currently has focus (browser sets the `focused`
@@ -1440,6 +1442,7 @@ impl BoxNode {
             attr_size: None,
             alt_text: None,
             control_label: None,
+            control_text_selection: None,
             control_appearance: ControlAppearance::default(),
             gauge: None,
             focused: false,
@@ -3129,6 +3132,25 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
             placeholder = true;
         }
     }
+    b.focused = !disabled && doc.has_attribute(node, "focused");
+    if b.focused {
+        if let Some(selection) = doc.text_selection(node) {
+            let masked = doc.is_input_type(node, "password");
+            let value = if masked { doc.text_control_value(node).unwrap_or_default() } else { String::new() };
+            let value = if masked { &value } else { &label };
+            b.control_text_selection = Some([selection.start, selection.end].map(|offset| {
+                if placeholder { return 0; }
+                let mut units = 0;
+                let mut bytes = 0;
+                for ch in value.chars() {
+                    units += ch.len_utf16() as u32;
+                    if units > offset { break; }
+                    bytes += if masked { '\u{2022}'.len_utf8() } else { ch.len_utf8() };
+                }
+                bytes
+            }));
+        }
+    }
     b.control_label = Some(label);
     b.control_appearance = ControlAppearance {
         kind,
@@ -3139,7 +3161,6 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         image_insets: None,
         color_swatch: if kind == ControlKind::ColorWell { donnatella_css::color_input_color(doc, node) } else { None },
     };
-    b.focused = !disabled && doc.has_attribute(node, "focused");
 }
 
 /// XHTML isindex has a generated prompt and text field, but remains one XML

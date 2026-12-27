@@ -4193,7 +4193,7 @@ struct InlineItem {
     element: Option<NodeId>,
     generated_from: Option<NodeId>,
     alt_text: Option<String>,
-    control: Option<(String, ControlAppearance, bool)>,
+    control: Option<(String, ControlAppearance, bool, Option<[usize; 2]>)>,
     /// Replaced boxes keep their whole style: backgrounds, borders, padding.
     style: Option<Box<ResolvedProps>>,
     font: FontSpec,
@@ -4415,7 +4415,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     element: b.element,
                     generated_from: b.generated_from,
                     alt_text: b.alt_text.clone(),
-                    control: b.control_label.map(|label| (label, b.control_appearance, b.focused)),
+                    control: b.control_label.map(|label| (label, b.control_appearance, b.focused, b.control_text_selection)),
                     style: Some(Box::new(b.props.clone())),
                     font: b.props.font.clone(),
                     color: b.props.color,
@@ -5187,8 +5187,9 @@ impl<'f> LineBuilder<'f> {
                 b.height = h0;
                 b.text = item.text.unwrap_or_default();
                 b.alt_text = item.alt_text;
-                if let Some((label, appearance, focused)) = item.control {
+                if let Some((label, appearance, focused, selection)) = item.control {
                     b.control_label = Some(label);
+                    b.control_text_selection = selection;
                     b.control_appearance = appearance;
                     b.focused = focused;
                 }

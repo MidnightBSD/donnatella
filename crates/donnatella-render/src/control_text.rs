@@ -1,0 +1,293 @@
+//! Pango geometry shared by form control labels, selections, and hit testing.
+
+use cairo::Context;
+use donnatella_layout::{
+    BoxNode,
+    box_tree::{ControlKind, Direction},
+};
+use pango::SCALE;
+
+use crate::{PangoMetrics, border_px, padding_px, set_color};
+
+const SELECTION_RGB: [u16; 3] = [0x1b1b, 0x6363, 0xcece];
+
+struct LabelLayout {
+    layout: pango::Layout,
+    origin: [f64; 2],
+    clip: [f64; 4],
+    selection: Option<[i32; 2]>,
+}
+
+impl LabelLayout {
+    fn new(control: &BoxNode, label: &str, layout: pango::Layout) -> Self {
+        let (x, y, w, h) = (control.x, control.y, control.width, control.height);
+        let kind = control.control_appearance.kind;
+        let dropdown = matches!(kind, ControlKind::Select { dropdown: true, .. });
+        let date = matches!(kind, ControlKind::Temporal(_));
+        let date_icon_left = date && control.props.direction == Direction::Rtl;
+        let textarea = matches!(kind, ControlKind::Textarea { .. });
+        let multiline = textarea
+            || matches!(
+                kind,
+                ControlKind::Select {
+                    dropdown: false,
+                    ..
+                }
+            );
+        let border = border_px(&control.props);
+        let padding = padding_px(&control.props, w);
+        let button = kind.paints_button_face();
+        let start = if date_icon_left {
+            18.0
+        } else if button {
+            0.0
+        } else {
+            (border[3] + padding[3]).max(4.0)
+        };
+        let end = if date && !date_icon_left {
+            18.0
+        } else if dropdown {
+            14.0
+        } else if button {
+            0.0
+        } else {
+            (border[1] + padding[1]).max(4.0)
+        };
+        let width = (w - start - end).max(0.0);
+        if textarea {
+            layout.set_width((width * f64::from(SCALE)) as i32);
+            layout.set_wrap(pango::WrapMode::WordChar);
+        }
+        let (text_width, text_height) = layout.pixel_size();
+        let text_y = if multiline {
+            y + 4.0
+        } else {
+            y + ((h - f64::from(text_height)) / 2.0).max(0.0)
+        };
+        let indent = if button {
+            ((width - f64::from(text_width)) / 2.0).max(0.0)
+        } else {
+            0.0
+        };
+        let clip = [x + start, y, width, h];
+        let mut origin = [x + start + indent, text_y];
+        let selection = text_selection(control, label);
+        if let Some([_, end]) = selection {
+            let (cursor, _) = layout.cursor_pos(end);
+            if textarea {
+                // Keep the last selected line visible for long values.
+                let bottom = origin[1] + pixels(cursor.y() + cursor.height());
+                origin[1] -= (bottom - (y + h - 2.0)).max(0.0);
+            } else {
+                // Leave one pixel for an insertion caret at the field edge.
+                origin[0] -= (pixels(cursor.x()) - (width - 1.0).max(0.0)).max(0.0);
+            }
+        }
+        Self {
+            layout,
+            origin,
+            clip,
+            selection,
+        }
+    }
+}
+
+fn pixels(units: i32) -> f64 {
+    f64::from(units) / f64::from(SCALE)
+}
+
+fn text_selection(control: &BoxNode, label: &str) -> Option<[i32; 2]> {
+    if !control.focused || control.control_appearance.disabled {
+        return None;
+    }
+    let selection = control.control_text_selection?;
+    if control.control_appearance.placeholder {
+        return Some([0, 0]);
+    }
+    let [start, end] = selection.map(|offset| label.floor_char_boundary(offset.min(label.len())));
+    Some([
+        i32::try_from(start.min(end)).ok()?,
+        i32::try_from(end).ok()?,
+    ])
+}
+
+fn highlight_selection(cr: &Context, label: &str, text: &LabelLayout, start: i32, end: i32) {
+    let [r, g, b] = SELECTION_RGB;
+    let attrs = pango::AttrList::new();
+    let mut background = pango::AttrColor::new_background(r, g, b);
+    let mut foreground = pango::AttrColor::new_foreground(u16::MAX, u16::MAX, u16::MAX);
+    for attribute in [&mut background, &mut foreground] {
+        attribute.set_start_index(start as u32);
+        attribute.set_end_index(end as u32);
+    }
+    attrs.insert(background);
+    attrs.insert(foreground);
+    text.layout.set_attributes(Some(&attrs));
+
+    // Pango has no visible glyph to highlight for a selected hard line break.
+    let [x, y] = text.origin;
+    cr.save().unwrap();
+    cr.set_source_rgb(
+        f64::from(r) / 65535.0,
+        f64::from(g) / 65535.0,
+        f64::from(b) / 65535.0,
+    );
+    for (offset, _) in label[start as usize..end as usize].match_indices('\n') {
+        let (cursor, _) = text.layout.cursor_pos(start + offset as i32);
+        let left = x + pixels(cursor.x());
+        let top = y + pixels(cursor.y());
+        cr.rectangle(left, top, 3.0, pixels(cursor.height()));
+    }
+    cr.fill().unwrap();
+    cr.restore().unwrap();
+}
+
+pub(crate) fn paint_label(
+    cr: &Context,
+    control: &BoxNode,
+    label: &str,
+    layout_for: &dyn Fn(&str) -> pango::Layout,
+) {
+    if label.is_empty() && text_selection(control, label).is_none() {
+        return;
+    }
+    let text = LabelLayout::new(control, label, layout_for(label));
+    let [left, top, width, height] = text.clip;
+    let [x, y] = text.origin;
+    cr.save().unwrap();
+    cr.rectangle(left, top, width, height);
+    cr.clip();
+    if let Some([start, end]) = text.selection.filter(|[start, end]| start < end) {
+        highlight_selection(cr, label, &text, start, end);
+    }
+    cr.move_to(x, y);
+    pangocairo::functions::show_layout(cr, &text.layout);
+    if let Some([start, _]) = text.selection.filter(|[start, end]| start == end) {
+        let (cursor, _) = text.layout.cursor_pos(start);
+        let caret_x = (x + pixels(cursor.x()))
+            .floor()
+            .clamp(left, left + (width - 1.0).max(0.0));
+        set_color(cr, control.props.color);
+        cr.rectangle(
+            caret_x,
+            y + pixels(cursor.y()),
+            1.0,
+            pixels(cursor.height()),
+        );
+        cr.fill().unwrap();
+    }
+    cr.restore().unwrap();
+}
+
+/// Map a pointer in page coordinates to a UTF-8 byte offset in a field's
+/// displayed label. Placeholder text maps to the empty value's offset zero.
+pub fn control_text_offset_at(
+    control: &BoxNode,
+    metrics: &PangoMetrics,
+    [x, y]: [f64; 2],
+) -> Option<usize> {
+    let appearance = control.control_appearance;
+    if !matches!(
+        appearance.kind,
+        ControlKind::Field { .. } | ControlKind::Textarea { .. }
+    ) || appearance.disabled
+        || control.width <= 0.0
+        || control.height <= 0.0
+    {
+        return None;
+    }
+    let label = control.control_label.as_deref()?;
+    if appearance.placeholder || label.is_empty() {
+        return Some(0);
+    }
+    let text = LabelLayout::new(
+        control,
+        label,
+        metrics.layout_for(label, &control.props.font),
+    );
+    let [left, top] = text.origin;
+    let units = |px| (px * f64::from(SCALE)) as i32;
+    let (_, index, trailing) = text.layout.xy_to_index(units(x - left), units(y - top));
+    let index = label.floor_char_boundary((index.max(0) as usize).min(label.len()));
+    // Pango returns a byte index followed by a count of Unicode characters.
+    let offset = label[index..].char_indices().nth(trailing.max(0) as usize);
+    Some(offset.map_or(label.len(), |(bytes, _)| index + bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairo::{Format, ImageSurface};
+    use donnatella_layout::{BoxKind, ResolvedProps};
+
+    fn control(kind: ControlKind, label: &str, selection: [usize; 2]) -> BoxNode {
+        let mut control = BoxNode::new(BoxKind::Replaced, None, ResolvedProps::default());
+        control.width = 120.0;
+        control.height = 58.0;
+        control.focused = true;
+        control.control_appearance.kind = kind;
+        control.control_label = Some(label.into());
+        control.control_text_selection = Some(selection);
+        control
+    }
+
+    fn paint_pixels(control: &BoxNode, metrics: &PangoMetrics) -> Vec<u32> {
+        let mut surface = ImageSurface::create(Format::ARgb32, 120, 58).unwrap();
+        {
+            let cr = Context::new(&surface).unwrap();
+            let label = control.control_label.as_deref().unwrap();
+            paint_label(&cr, control, label, &|label| {
+                metrics.paint_layout(&cr, label, &control.props.font)
+            });
+        }
+        let data = surface.data().unwrap();
+        data
+            .chunks_exact(4)
+            .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn textarea_newline_and_pointer_offsets_share_pango_lines() {
+        let metrics = PangoMetrics::new();
+        let label = "é\nx";
+        let control = control(ControlKind::Textarea { cols: 10, rows: 2 }, label, [2, 3]);
+        let text = LabelLayout::new(
+            &control,
+            label,
+            metrics.layout_for(label, &control.props.font),
+        );
+        let (second_line, _) = text.layout.cursor_pos(3);
+        let y = text.origin[1] + pixels(second_line.y() + second_line.height() / 2);
+        assert_eq!(
+            control_text_offset_at(&control, &metrics, [text.origin[0], y]),
+            Some(3)
+        );
+        assert_eq!(
+            control_text_offset_at(&control, &metrics, [100.0, y]),
+            Some(4)
+        );
+        assert!(paint_pixels(&control, &metrics).contains(&0xff1b63ce));
+    }
+
+    #[test]
+    fn focused_empty_field_paints_a_caret() {
+        let metrics = PangoMetrics::new();
+        let mut control = control(ControlKind::Field { size: 10 }, "", [0, 0]);
+        assert_eq!(
+            control_text_offset_at(&control, &metrics, [20.0, 25.0]),
+            Some(0)
+        );
+        assert!(
+            paint_pixels(&control, &metrics)
+                .iter()
+                .any(|pixel| pixel >> 24 != 0)
+        );
+        control.focused = false;
+        assert!(
+            paint_pixels(&control, &metrics)
+                .iter()
+                .all(|&pixel| pixel == 0)
+        );
+    }
+}

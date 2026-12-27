@@ -1162,6 +1162,12 @@ impl FrameContent {
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
     }
 
+    pub(crate) fn caret_at(&self, node: NodeId, point: [f64; 2]) -> Option<u32> {
+        if !self.document.text_selection_applies(node) { return None; }
+        let control = crate::control_box(&self.tree.root, node)?;
+        crate::text_caret_at(&self.document, node, control, self.child_point(point)?)
+    }
+
     pub(crate) fn range_position_at(&self, node: NodeId, point: [f64; 2]) -> Option<(f64, f64)> {
         let control = crate::control_box(&self.tree.root, node)?;
         control.range_track()?.position(self.child_point(point)?)

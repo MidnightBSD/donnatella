@@ -30,6 +30,7 @@ pub(crate) enum Action {
         coordinates: (i32, i32),
         range: Option<RangePress>,
         nested_fragment: Option<frames::NestedFragment>,
+        caret: Option<(NodeId, u32)>,
     },
     RangeMove {
         id: u64,
@@ -40,6 +41,8 @@ pub(crate) enum Action {
         node: NodeId,
         key: Key,
         range_start: PhysicalSide,
+        shift: bool,
+        control: bool,
     },
     Select {
         node: NodeId,
@@ -118,6 +121,7 @@ impl State {
                 coordinates,
                 range,
                 nested_fragment,
+                caret,
             } => {
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), hit) {
@@ -127,32 +131,43 @@ impl State {
                 if effect.is_some() {
                     self.focus(engine, focus);
                     focus_update = Some(focus);
+                    if let Some((node, offset)) = caret.filter(|(node, _)| Some(*node) == focus) {
+                        self.live.edit_text(engine, node, crate::text_edit::Action::Place(offset));
+                    }
                 }
                 effect.unwrap_or(Effect::None)
             }
             Action::RangeMove { id, position, released } => {
                 self.move_range(engine, id, position, released)
             }
-            Action::Key { node, key, range_start } if interactive(&engine.host.doc.borrow(), node) => {
+            Action::Key { node, key, range_start, shift, control } if interactive(&engine.host.doc.borrow(), node) => {
                 if key != Key::Escape {
                     engine.notify_user_activation(input_time);
                 }
                 let name = key_value(key);
                 let canceled = engine
-                    .dispatch_keyboard_event(node, UiEvent::cancelable("keydown"), &name)
+                    .dispatch_modified_keyboard_event(node, UiEvent::cancelable("keydown"), &name, shift, control)
                     .unwrap_or(false);
                 self.sync_script_values(engine);
                 let effect = if canceled {
                     Effect::None
                 } else {
-                    let (effect, edited) = self.key_default(engine, node, key, range_start);
-                    suggest = edited;
-                    effect
+                    let text_action = crate::page_runtime::text_key_action(&engine.host.doc.borrow(), node, key, shift, control);
+                    if let Some(action) = text_action {
+                        suggest = self.live.edit_text(engine, node, action).unwrap_or(false);
+                        Effect::None
+                    } else if control {
+                        Effect::None
+                    } else {
+                        let (effect, edited) = self.key_default(engine, node, key, range_start);
+                        suggest = edited;
+                        effect
+                    }
                 };
                 self.live.apply_child(engine, &self.forms);
                 if interactive(&engine.host.doc.borrow(), node) {
                     let _ =
-                        engine.dispatch_keyboard_event(node, UiEvent::cancelable("keyup"), &name);
+                        engine.dispatch_modified_keyboard_event(node, UiEvent::cancelable("keyup"), &name, shift, control);
                 }
                 effect
             }
@@ -538,6 +553,7 @@ mod tests {
                 coordinates: (0, 0),
                 range: None,
                 nested_fragment: None,
+                caret: None,
             });
             let mut snapshot = result.document;
             result.forms.apply(&mut snapshot);
@@ -576,6 +592,7 @@ mod tests {
                 node: field,
                 key: Key::x,
                 range_start: PhysicalSide::Left,
+                shift: false, control: false,
             },
         );
         state.interact(
@@ -584,6 +601,7 @@ mod tests {
                 node: field,
                 key: Key::a,
                 range_start: PhysicalSide::Left,
+                shift: false, control: false,
             },
         );
         assert!(matches!(
@@ -594,6 +612,7 @@ mod tests {
                         node: field,
                         key: Key::Return,
                         range_start: PhysicalSide::Left,
+                        shift: false, control: false,
                     }
                 )
                 .effect,
@@ -605,6 +624,7 @@ mod tests {
             coordinates: (0, 0),
             range: None,
             nested_fragment: None,
+            caret: None,
         };
         assert!(matches!(
             state.interact(&mut engine, click(link)).effect,
@@ -654,6 +674,7 @@ mod tests {
             coordinates: (0, 0),
             range: None,
             nested_fragment: Some(fragment.clone()),
+            caret: None,
         };
         let result = state.interact(&mut engine, click());
         assert!(matches!(result.effect, Effect::NestedFragment(_)));
@@ -681,6 +702,7 @@ mod tests {
             coordinates: (0, 0),
             range: Some(RangePress { id, position: 0.79, thumb_radius: 0.04 }),
             nested_fragment: None,
+            caret: None,
         };
         let mut state = State::default();
         state.interact(&mut engine, click(1));
@@ -695,7 +717,7 @@ mod tests {
         assert!(engine.eval("seen.join() === 'input8,input10'").unwrap().to_boolean());
         state.interact(&mut engine, Action::RangeMove { id: 2, position: None, released: true });
         for key in [Key::Down, Key::Right] {
-            state.interact(&mut engine, Action::Key { node, key, range_start: PhysicalSide::Right });
+            state.interact(&mut engine, Action::Key { node, key, range_start: PhysicalSide::Right, shift: false, control: false });
         }
         assert!(engine.eval("r.value === '8' && r.defaultValue === '6' && seen.join() === 'input8,input10,change10,input8,change8'")
             .unwrap().to_boolean());

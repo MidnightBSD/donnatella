@@ -1810,10 +1810,16 @@ matched 23. Both new matches cover border gaps.
   `setSelectionRange()`, and `setRangeText()`. Offsets count UTF-16 code
   units. Scripted selection changes queue trusted events. Text input
   values are kept separately from markup defaults, and validation,
-  painting, and submission use the current value. Native caret placement,
-  selection highlighting, and keyboard range editing remain open. A
-  replacement that splits a surrogate pair uses U+FFFD for the isolated
-  code unit because the DOM stores UTF-8 strings.
+  painting, and submission use the current value. GTK uses Pango to draw
+  the caret and selection and place the caret on a click. Left, Right,
+  Home, and End move the caret or extend the selection with Shift. Ctrl+A
+  selects all, and typing, Backspace, and Delete operate at the selection.
+  Read-only controls allow selection. `keydown` and `beforeinput` handlers
+  can cancel edits. This applies to the top-level document and live scripted
+  child documents. Drag selection, vertical and grapheme-cluster navigation,
+  clipboard editing, and selection in static child previews remain open.
+  A scripted replacement that splits a surrogate pair uses U+FFFD for the
+  isolated code unit because the DOM stores UTF-8 strings.
   At WPT revision `078ddfbdf`, 496 assertions passed with the pinned
   testharness, including both input-type applicability variants. All 270
   `select-event.html` assertions passed with timer waits and smaller
@@ -1824,6 +1830,12 @@ matched 23. Both new matches cover border gaps.
   references pixel for pixel when adapted to a single frame. An isolated
   GTK smoke test verified event delivery, painted replacements, GET
   submission of live values, and submission of the defaults after reset.
+  A native GTK smoke test verified click placement, Shift selection and
+  its painted highlight, keyboard replacement, multiline editing,
+  read-only selection, canceled edits, and form submission. A same-origin
+  iframe smoke test verified native selection, editing, and a child form
+  submission. A rerun of five pinned range, value, and input-type fixtures
+  passed 413 assertions.
   [HTML text control selection APIs](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection).
 - Browser form state handles labels, Tab and Shift-Tab, readonly inputs,
   disabled controls including fieldset descendants, radio groups, and

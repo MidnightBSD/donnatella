@@ -28,6 +28,8 @@ use pango::{FontDescription, SCALE};
 use std::collections::HashMap;
 
 pub mod webvtt;
+mod control_text;
+pub use control_text::control_text_offset_at;
 mod gradient;
 pub mod image;
 pub mod svg;
@@ -646,8 +648,6 @@ fn paint_form_control(
     let dropdown = matches!(appearance.kind, ControlKind::Select { dropdown: true, .. });
     let date = matches!(appearance.kind, ControlKind::Temporal(_));
     let date_icon_left = date && control.props.direction == donnatella_layout::box_tree::Direction::Rtl;
-    let textarea = matches!(appearance.kind, ControlKind::Textarea { .. });
-    let multiline = textarea || matches!(appearance.kind, ControlKind::Select { dropdown: false, .. });
     if appearance.placeholder {
         cr.set_source_rgb(0.6, 0.6, 0.6);
     } else if disabled {
@@ -688,39 +688,7 @@ fn paint_form_control(
         cr.stroke().unwrap();
         cr.restore().unwrap();
     }
-    if label.is_empty() {
-        return;
-    }
-    let layout = layout_for(label);
-    // the label sits inside the styled border and padding
-    let border = border_px(&control.props);
-    let padding = padding_px(&control.props, w);
-    let button = appearance.kind.paints_button_face();
-    let start = if date_icon_left { 18.0 } else if button { 0.0 } else { (border[3] + padding[3]).max(4.0) };
-    let end = if date && !date_icon_left { 18.0 } else if dropdown { 14.0 } else if button { 0.0 }
-        else { (border[1] + padding[1]).max(4.0) };
-    let label_width = (w - start - end).max(0.0);
-    if textarea {
-        layout.set_width((label_width * f64::from(SCALE)) as i32);
-        layout.set_wrap(pango::WrapMode::WordChar);
-    }
-    let text_y = if multiline {
-        y + 4.0
-    } else {
-        let (_, text_height) = layout.pixel_size();
-        y + ((h - f64::from(text_height)) / 2.0).max(0.0)
-    };
-    let indent = if button {
-        ((label_width - f64::from(layout.pixel_size().0)) / 2.0).max(0.0)
-    } else {
-        0.0
-    };
-    cr.save().unwrap();
-    cr.rectangle(x + start, y, label_width, h);
-    cr.clip();
-    cr.move_to(x + start + indent, text_y);
-    pangocairo::functions::show_layout(cr, &layout);
-    cr.restore().unwrap();
+    control_text::paint_label(cr, control, label, layout_for);
 }
 
 fn paint_box_background_image(

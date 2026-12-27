@@ -246,7 +246,7 @@ fn set_selection(
     queue_if_changed(cap, Some(previous), true, ctx);
 }
 
-pub(super) fn queue_if_changed(
+pub(crate) fn queue_if_changed(
     cap: &ElCap,
     previous: Option<TextSelection>,
     select: bool,

@@ -112,14 +112,14 @@ pub(crate) enum Activation {
     Keyboard { path: NodePath },
     ImplicitSubmit { path: NodePath },
     /// A key pressed in a focused control; not canceled, the UI applies it.
-    KeyDown { path: NodePath, key: gtk4::gdk::Key, shift: bool },
+    KeyDown { path: NodePath, key: gtk4::gdk::Key, shift: bool, control: bool },
     /// Sent once the key's default action is in the forms.
-    KeyUp { path: NodePath, key: gtk4::gdk::Key, shift: bool },
+    KeyUp { path: NodePath, key: gtk4::gdk::Key, shift: bool, control: bool },
 }
 
 /// Report an activation to the page. Returns whether its default was canceled.
 pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_time: Instant) -> bool {
-    if let Activation::KeyDown { path, key, shift } | Activation::KeyUp { path, key, shift } = activation {
+    if let Activation::KeyDown { path, key, shift, control } | Activation::KeyUp { path, key, shift, control } = activation {
         let node = path_to_node(&engine.host.doc.borrow(), path);
         let Some(node) = node.filter(|&node| {
             let doc = engine.host.doc.borrow();
@@ -129,14 +129,14 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
         };
         let name = crate::child_events::key_value(*key);
         if matches!(activation, Activation::KeyUp { .. }) {
-            let _ = engine.dispatch_shifted_keyboard_event(node, UiEvent::cancelable("keyup"), &name, *shift);
+            let _ = engine.dispatch_modified_keyboard_event(node, UiEvent::cancelable("keyup"), &name, *shift, *control);
             return true;
         }
         if *key != gtk4::gdk::Key::Escape {
             engine.notify_user_activation(input_time);
         }
         return engine
-            .dispatch_shifted_keyboard_event(node, UiEvent::cancelable("keydown"), &name, *shift)
+            .dispatch_modified_keyboard_event(node, UiEvent::cancelable("keydown"), &name, *shift, *control)
             .unwrap_or(false);
     }
     let (target, implicit) = {
@@ -239,6 +239,28 @@ fn visible_target(doc: &Document, node: NodeId) -> bool {
         && disclosure_visible(doc, node)
 }
 
+pub(crate) fn text_key_action(doc: &Document, node: NodeId, key: gtk4::gdk::Key, shift: bool, control: bool) -> Option<crate::text_edit::Action> {
+    use crate::text_edit::Action;
+    use gtk4::gdk::Key;
+    if !doc.text_selection_applies(node) {
+        return None;
+    }
+    if control {
+        return matches!(key, Key::a | Key::A).then_some(Action::SelectAll);
+    }
+    Some(match key {
+        Key::Left | Key::KP_Left => Action::Left { extend: shift },
+        Key::Right | Key::KP_Right => Action::Right { extend: shift },
+        Key::Home | Key::KP_Home => Action::Home { extend: shift },
+        Key::End | Key::KP_End => Action::End { extend: shift },
+        Key::BackSpace => Action::Backspace,
+        Key::Delete | Key::KP_Delete => Action::Delete,
+        Key::Return | Key::KP_Enter if doc.is_html_element(node, "textarea")
+            && (shift || !crate::forms::enter_submits(doc, node)) => Action::Insert("\n".into()),
+        _ => Action::Insert(key.to_unicode().filter(|ch| !ch.is_control())?.to_string()),
+    })
+}
+
 fn implicit_submission(doc: &Document, field: NodeId) -> Option<(NodeId, Option<NodeId>)> {
     if !visible_target(doc, field) {
         return None;
@@ -258,6 +280,48 @@ pub(crate) struct LiveForms {
 }
 
 impl LiveForms {
+    /// Apply a native key to the active document after keydown is accepted.
+    /// Some indicates the key was handled, even if it did not change the value.
+    pub(crate) fn edit_text(&mut self, engine: &mut JsEngine, node: NodeId, action: crate::text_edit::Action) -> Option<bool> {
+        use crate::text_edit::{Action, plan};
+        let event = match &action {
+            Action::Insert(text) if text == "\n" => Some(("insertLineBreak", None)),
+            Action::Insert(text) => Some(("insertText", Some(text.as_str()))),
+            Action::Backspace => Some(("deleteContentBackward", None)),
+            Action::Delete => Some(("deleteContentForward", None)),
+            _ => None,
+        };
+        let edit = {
+            let doc = engine.host.doc.borrow();
+            if !visible_target(&doc, node) || !doc.dialog_allows_interaction(node) { return Some(false); }
+            plan(&doc, node, action.clone())?
+        };
+        if let Some((input_type, data)) = event.filter(|_| edit.value_changed) {
+            if engine.dispatch_text_input_event(node, UiEvent::cancelable("beforeinput"), input_type, data).unwrap_or(true) {
+                return Some(false);
+            }
+        }
+        let (previous, changed) = {
+            let mut doc = engine.host.doc.borrow_mut();
+            if !visible_target(&doc, node) || !doc.dialog_allows_interaction(node) { return Some(false); }
+            let Some(edit) = plan(&doc, node, action.clone()) else { return Some(false); };
+            if !edit.value_changed && !edit.selection_changed { return Some(false); }
+            let previous = doc.text_selection(node)?;
+            let value = doc.text_control_value(node)?;
+            if !edit.apply(&mut doc, node) { return Some(false); }
+            let changed = doc.text_control_value(node).as_deref() != Some(value.as_str());
+            if changed {
+                self.values.entry(node_path(&doc, node)).or_insert(value);
+            }
+            (previous, changed)
+        };
+        engine.native_text_selection_changed(node, previous);
+        if let Some((input_type, data)) = event.filter(|_| changed) {
+            let _ = engine.dispatch_text_input_event(node, UiEvent::notification("input"), input_type, data);
+        }
+        Some(changed)
+    }
+
     /// Write what changed since the last call into the live document and raise
     /// the matching events. Script changes to other fields are left alone.
     pub(crate) fn apply(&mut self, engine: &mut JsEngine, forms: &FormState) {
@@ -385,6 +449,9 @@ impl LiveForms {
                     let path = node_path(&doc, node);
                     if self.values.get(&path).is_some_and(|before| *before != value_of(&doc, node)) {
                         events.push((node, UiEvent::notification("change")));
+                    }
+                    if doc.text_selection_applies(node) {
+                        self.values.remove(&path);
                     }
                 }
             }
@@ -743,6 +810,27 @@ mod tests {
     }
 
     #[test]
+    fn native_text_edit_respects_beforeinput_and_rechecks_the_selection() {
+        let mut page = engine(
+            "<input id=i value=seed>",
+            "var input = document.getElementById('i'), seen = [];
+             input.addEventListener('beforeinput', e => {
+                 seen.push(e.inputType + ':' + e.data);
+                 if (e.data === 'x') e.preventDefault();
+                 else input.setSelectionRange(1, 3);
+             });
+             input.addEventListener('input', e => seen.push(input.value + ':' + e.isTrusted));",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("i").unwrap();
+        let mut forms = LiveForms::default();
+        assert_eq!(forms.edit_text(&mut page, node, crate::text_edit::Action::Insert("x".into())), Some(false));
+        assert_eq!(text(&mut page, "input.value"), "seed");
+        assert_eq!(forms.edit_text(&mut page, node, crate::text_edit::Action::Insert("Q".into())), Some(true));
+        assert_eq!(text(&mut page, "seen.join()"), "insertText:x,insertText:Q,sQd:true");
+        assert_eq!(page.host.doc.borrow().text_selection(node).unwrap().start, 2);
+    }
+
+    #[test]
     fn native_live_value_edits_and_resets_preserve_the_markup_default() {
         let mut page = engine(
             "<form id=f action=/result><textarea id=t name=note>seed</textarea><button id=reset type=reset>Reset</button></form>",
@@ -835,10 +923,10 @@ mod tests {
              });",
         );
         let path = node_path(&page.host.doc.borrow(), page.host.doc.borrow().get_element_by_id("q").unwrap());
-        let down = |key, shift| Activation::KeyDown { path: path.clone(), key, shift };
+        let down = |key, shift| Activation::KeyDown { path: path.clone(), key, shift, control: false };
         assert!(!activate(&mut page, &down(Key::a, false)));
         assert!(activate(&mut page, &down(Key::Return, true)));
-        activate(&mut page, &Activation::KeyUp { path: path.clone(), key: Key::a, shift: false });
+        activate(&mut page, &Activation::KeyUp { path: path.clone(), key: Key::a, shift: false, control: false });
         assert_eq!(text(&mut page, "seen.join()"), "keydown:a:65:false,keydown:Enter:13:true,keyup:a:65:false");
     }
 }

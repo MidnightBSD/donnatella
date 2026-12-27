@@ -957,10 +957,32 @@ impl JsEngine {
         key: &str,
         shift: bool,
     ) -> JsResult<bool> {
-        let detail = events::EventDetail::Keyboard { key, shift };
+        self.dispatch_modified_keyboard_event(node, event, key, shift, false)
+    }
+
+    pub fn dispatch_modified_keyboard_event(
+        &mut self, node: NodeId, event: UiEvent, key: &str, shift: bool, control: bool,
+    ) -> JsResult<bool> {
+        let detail = events::EventDetail::Keyboard { key, shift, control };
         let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, detail)?;
         self.ctx.run_jobs()?;
         Ok(canceled)
+    }
+
+    pub fn dispatch_text_input_event(
+        &mut self, node: NodeId, event: UiEvent, input_type: &'static str, data: Option<&str>,
+    ) -> JsResult<bool> {
+        let detail = events::EventDetail::TextInput { input_type, data };
+        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, detail)?;
+        self.ctx.run_jobs()?;
+        Ok(canceled)
+    }
+
+    /// Notify the page after the browser updates a control's native selection.
+    pub fn native_text_selection_changed(&mut self, node: NodeId, previous: donnatella_dom::TextSelection) {
+        let cap = bindings::ElCap::new(self.host.clone(), node);
+        bindings::text_selection::queue_if_changed(&cap, Some(previous), true, &mut self.ctx);
+        self.host.mark_dirty();
     }
 
     /// Bind this runtime to an active child history entry.
