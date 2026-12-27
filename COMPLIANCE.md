@@ -1493,6 +1493,34 @@ tests cover nested track independence, `noresize`, and preserving the other
 track proportions. Frame children stay in their existing runtime contexts
 through the relayout, so current child offsets and scripts are retained.
 
+For HTML4 `frame` elements, `frameborder` defaults to `1`; `1` requests a
+separator at each adjoining frame edge, while `0` suppresses that frame's
+request and a neighboring frame may still request the shared separator. This
+is implemented per visible nested-frame edge. `frameborder` on `frameset` is
+treated as a browser-compatibility override for descendant separators; the
+outermost frameset setting governs nested framesets and frame-level values.
+When no ancestor frameset supplies it, a nested frameset setting governs its
+subtree. HTML4's Frameset DTD lists the attribute on `frame`, not `frameset`.
+The independent `noresize` behavior continues to control dragging even when
+separators are hidden.
+
+For inline `iframe`, the current HTML rendering hint sets all four border
+widths to zero when `frameborder` parses as zero or an integer error. Author
+CSS overrides that low-priority hint. This matches the [HTML rendering
+algorithm](https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images)
+and preserves the [HTML 4.01 frame separator rule](https://www.w3.org/TR/html401/present/frames.html#adef-frameborder).
+Tests cover inherited and overridden frame borders, one-sided neighboring
+requests, partial nested edges, invalid and zero iframe values, nonzero values,
+and author CSS precedence. Firefox headless fixtures confirmed the one-sided
+HTML4 separator behavior and that a `frameset` setting overrides child frame
+values. A nested Firefox headless fixture confirmed that the outer frameset
+setting also controls nested tracks. Private GTK/Xvfb screenshots confirmed
+both the frameset override and the mixed frame-level case. The pinned WPT
+checkout (`078ddfbdf`) uses `frameborder=0` in
+`css/css-images/image-orientation/image-orientation-from-image-embedded-content.html`,
+but has no dedicated frameborder assertion; this is interoperability evidence
+of legacy usage, not a conformance test for border rendering.
+
 ## Legacy applet fallback
 
 `applet` displays its authored fallback and preserves child links and other

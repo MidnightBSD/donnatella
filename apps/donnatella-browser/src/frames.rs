@@ -84,6 +84,9 @@ pub(crate) struct FrameDivider {
     pub container: [f64; 4],
     pub resizable: bool,
     pub bounds: [f64; 4],
+    /// Border strips requested by at least one adjacent frame, split at
+    /// nested frame boundaries where inherited settings differ.
+    pub border_segments: Vec<[f64; 4]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,6 +169,85 @@ fn subtree_frames_resizable(doc: &Document, node: NodeId) -> bool {
     }).all(|child| subtree_frames_resizable(doc, child))
 }
 
+fn explicit_frameborder(doc: &Document, node: NodeId) -> Option<bool> {
+    match doc.get_attribute(node, "frameborder").map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("0") => Some(false),
+        Some(value) if value.eq_ignore_ascii_case("1") => Some(true),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrameBorderMode { value: bool, frameset_override: bool }
+
+fn frameset_border_mode(doc: &Document, node: NodeId, inherited: FrameBorderMode) -> FrameBorderMode {
+    if inherited.frameset_override { inherited }
+    else { explicit_frameborder(doc, node).map_or(inherited, |value| FrameBorderMode { value, frameset_override: true }) }
+}
+
+fn frame_border_mode(doc: &Document, node: NodeId, inherited: FrameBorderMode) -> FrameBorderMode {
+    if inherited.frameset_override { inherited }
+    else { FrameBorderMode { value: explicit_frameborder(doc, node).unwrap_or(inherited.value), frameset_override: false } }
+}
+
+#[derive(Clone, Copy)]
+enum FrameEdge { Left, Right, Top, Bottom }
+
+fn frame_cell(bounds: [f64; 4], cols: &[f64], rows: &[f64], index: usize) -> [f64; 4] {
+    let column = index % cols.len();
+    let row = index / cols.len();
+    [bounds[0] + cols[..column].iter().sum::<f64>(), bounds[1] + rows[..row].iter().sum::<f64>(), cols[column], rows[row]]
+}
+
+fn border_edge_segments(
+    doc: &Document,
+    node: NodeId,
+    inherited: FrameBorderMode,
+    bounds: [f64; 4],
+    edge: FrameEdge,
+    overrides: &HashMap<NodeId, TrackOverride>,
+) -> Vec<[f64; 4]> {
+    if doc.is_html_element(node, "frame") {
+        if !frame_border_mode(doc, node, inherited).value { return Vec::new(); }
+        return vec![match edge {
+            FrameEdge::Left => [bounds[0] - 2.0, bounds[1], 4.0, bounds[3]],
+            FrameEdge::Right => [bounds[0] + bounds[2] - 2.0, bounds[1], 4.0, bounds[3]],
+            FrameEdge::Top => [bounds[0], bounds[1] - 2.0, bounds[2], 4.0],
+            FrameEdge::Bottom => [bounds[0], bounds[1] + bounds[3] - 2.0, bounds[2], 4.0],
+        }];
+    }
+    if !doc.is_html_element(node, "frameset") { return Vec::new(); }
+    let inherited = frameset_border_mode(doc, node, inherited);
+    let custom = overrides.get(&node);
+    let cols = track_sizes_overridden(&tracks(doc.get_attribute(node, "cols")), bounds[2], custom.and_then(|v| v.columns.as_deref()));
+    let rows = track_sizes_overridden(&tracks(doc.get_attribute(node, "rows")), bounds[3], custom.and_then(|v| v.rows.as_deref()));
+    let children = doc.children(node).iter().copied().filter(|&id| {
+        doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
+    }).take(cols.len().saturating_mul(rows.len())).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    match edge {
+        FrameEdge::Left | FrameEdge::Right => {
+            let column = if matches!(edge, FrameEdge::Left) { 0 } else { cols.len() - 1 };
+            for row in 0..rows.len() {
+                let index = row * cols.len() + column;
+                if let Some(&child) = children.get(index) {
+                    out.extend(border_edge_segments(doc, child, inherited, frame_cell(bounds, &cols, &rows, index), edge, overrides));
+                }
+            }
+        }
+        FrameEdge::Top | FrameEdge::Bottom => {
+            let row = if matches!(edge, FrameEdge::Top) { 0 } else { rows.len() - 1 };
+            for column in 0..cols.len() {
+                let index = row * cols.len() + column;
+                if let Some(&child) = children.get(index) {
+                    out.extend(border_edge_segments(doc, child, inherited, frame_cell(bounds, &cols, &rows, index), edge, overrides));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Lay out nested framesets, exposing track dividers alongside frame slots.
 pub(crate) fn frame_layout(
     doc: &Document,
@@ -174,9 +256,10 @@ pub(crate) fn frame_layout(
     overrides: &HashMap<NodeId, TrackOverride>,
 ) -> Option<(Vec<FrameSlot>, Vec<FrameDivider>)> {
     fn visit(
-        doc: &Document, set: NodeId, bounds: [f64; 4], overrides: &HashMap<NodeId, TrackOverride>,
+        doc: &Document, set: NodeId, bounds: [f64; 4], inherited_border: FrameBorderMode, overrides: &HashMap<NodeId, TrackOverride>,
         out: &mut Vec<FrameSlot>, dividers: &mut Vec<FrameDivider>,
     ) {
+        let inherited_border = frameset_border_mode(doc, set, inherited_border);
         let custom = overrides.get(&set);
         let column_tracks = tracks(doc.get_attribute(set, "cols"));
         let row_tracks = tracks(doc.get_attribute(set, "rows"));
@@ -186,37 +269,53 @@ pub(crate) fn frame_layout(
             doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
         }).take(cols.len().saturating_mul(rows.len())).collect::<Vec<_>>();
         for boundary in 1..cols.len() {
+            let mut border_segments = Vec::new();
             let adjacent = (0..rows.len()).filter_map(|row| {
                 let left_index = row * cols.len() + boundary - 1;
                 let right_index = row * cols.len() + boundary;
                 Some((children.get(left_index)?, children.get(right_index)?))
-            });
-            let resizable = adjacent.into_iter().all(|(a, b)| subtree_frames_resizable(doc, *a) && subtree_frames_resizable(doc, *b));
+            }).collect::<Vec<_>>();
+            for (row, (left, right)) in adjacent.iter().enumerate() {
+                let left_index = row * cols.len() + boundary - 1;
+                let right_index = row * cols.len() + boundary;
+                border_segments.extend(border_edge_segments(doc, **left, inherited_border,
+                    frame_cell(bounds, &cols, &rows, left_index), FrameEdge::Right, overrides));
+                border_segments.extend(border_edge_segments(doc, **right, inherited_border,
+                    frame_cell(bounds, &cols, &rows, right_index), FrameEdge::Left, overrides));
+            }
+            let resizable = adjacent.iter().all(|(a, b)| subtree_frames_resizable(doc, **a) && subtree_frames_resizable(doc, **b));
             let coordinate = bounds[0] + cols[..boundary].iter().sum::<f64>();
             dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Columns, boundary, coordinate,
                 start: bounds[1], end: bounds[1] + bounds[3], resizable,
                 track_count: cols.len(), track_sizes: cols.clone(), container: bounds,
-                bounds: [coordinate - 3.0, bounds[1], 6.0, bounds[3]] });
+                bounds: [coordinate - 3.0, bounds[1], 6.0, bounds[3]], border_segments });
         }
         for boundary in 1..rows.len() {
+            let mut border_segments = Vec::new();
             let adjacent = (0..cols.len()).filter_map(|column| {
                 let above_index = (boundary - 1) * cols.len() + column;
                 let below_index = boundary * cols.len() + column;
                 Some((children.get(above_index)?, children.get(below_index)?))
-            });
-            let resizable = adjacent.into_iter().all(|(a, b)| subtree_frames_resizable(doc, *a) && subtree_frames_resizable(doc, *b));
+            }).collect::<Vec<_>>();
+            for (column, (above, below)) in adjacent.iter().enumerate() {
+                let above_index = (boundary - 1) * cols.len() + column;
+                let below_index = boundary * cols.len() + column;
+                border_segments.extend(border_edge_segments(doc, **above, inherited_border,
+                    frame_cell(bounds, &cols, &rows, above_index), FrameEdge::Bottom, overrides));
+                border_segments.extend(border_edge_segments(doc, **below, inherited_border,
+                    frame_cell(bounds, &cols, &rows, below_index), FrameEdge::Top, overrides));
+            }
+            let resizable = adjacent.iter().all(|(a, b)| subtree_frames_resizable(doc, **a) && subtree_frames_resizable(doc, **b));
             let coordinate = bounds[1] + rows[..boundary].iter().sum::<f64>();
             dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Rows, boundary, coordinate,
                 start: bounds[0], end: bounds[0] + bounds[2], resizable,
                 track_count: rows.len(), track_sizes: rows.clone(), container: bounds,
-                bounds: [bounds[0], coordinate - 3.0, bounds[2], 6.0] });
+                bounds: [bounds[0], coordinate - 3.0, bounds[2], 6.0], border_segments });
         }
         for (index, child) in children.into_iter().enumerate() {
-            let column = index % cols.len();
-            let row = index / cols.len();
-            let cell = [bounds[0] + cols[..column].iter().sum::<f64>(), bounds[1] + rows[..row].iter().sum::<f64>(), cols[column], rows[row]];
+            let cell = frame_cell(bounds, &cols, &rows, index);
             if doc.is_html_element(child, "frameset") {
-                visit(doc, child, cell, overrides, out, dividers);
+                visit(doc, child, cell, inherited_border, overrides, out, dividers);
             } else {
                 out.push(FrameSlot { node: child, name: doc.get_attribute(child, "name").map(str::to_owned), src: doc.get_attribute(child, "src").map(str::to_owned), bounds: cell });
             }
@@ -225,7 +324,8 @@ pub(crate) fn frame_layout(
     let root = frameset(doc)?;
     let mut out = Vec::new();
     let mut dividers = Vec::new();
-    visit(doc, root, [0.0, 0.0, width.max(0.0), height.max(0.0)], overrides, &mut out, &mut dividers);
+    visit(doc, root, [0.0, 0.0, width.max(0.0), height.max(0.0)],
+        FrameBorderMode { value: true, frameset_override: false }, overrides, &mut out, &mut dividers);
     Some((out, dividers))
 }
 
@@ -286,6 +386,40 @@ mod geometry_tests {
         assert_eq!(slots[0].bounds[2], 180.0);
         assert!((slots[1].bounds[0] - 180.0).abs() < 0.001);
         assert!((slots[1].bounds[2] / slots[3].bounds[2] - 200.0 / 500.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn frameborder_requests_are_inherited_and_shared_separators_are_unioned() {
+        let hidden = donnatella_html::parse("<frameset cols='*,*'><frame frameborder='0'><frame frameborder='0'></frameset>");
+        let (_, dividers) = frame_layout(&hidden, 400.0, 300.0, &HashMap::new()).unwrap();
+        assert!(dividers[0].border_segments.is_empty());
+
+        let one_side = donnatella_html::parse("<frameset cols='*,*'><frame frameborder='0'><frame></frameset>");
+        let (_, dividers) = frame_layout(&one_side, 400.0, 300.0, &HashMap::new()).unwrap();
+        assert_eq!(dividers[0].border_segments.len(), 1);
+
+        let nested = donnatella_html::parse("<frameset cols='*,*'><frame frameborder='0'><frameset rows='*,*'><frame frameborder='1'><frame frameborder='0'></frameset></frameset>");
+        let (_, dividers) = frame_layout(&nested, 400.0, 300.0, &HashMap::new()).unwrap();
+        let outer = dividers.iter().find(|divider| divider.axis == DividerAxis::Columns).unwrap();
+        assert_eq!(outer.border_segments.len(), 1);
+        assert_eq!(outer.border_segments[0][1], 0.0);
+        assert!((outer.border_segments[0][3] - 150.0).abs() < 0.001);
+        let inner = dividers.iter().find(|divider| divider.axis == DividerAxis::Rows).unwrap();
+        assert_eq!(inner.border_segments.len(), 1);
+
+        for (set_border, child_border, visible) in [("0", "1", false), ("1", "0", true)] {
+            let source = format!("<frameset cols='*,*' frameborder='{set_border}'><frame frameborder='{child_border}'><frame frameborder='{child_border}'></frameset>");
+            let doc = donnatella_html::parse(&source);
+            let (_, dividers) = frame_layout(&doc, 400.0, 300.0, &HashMap::new()).unwrap();
+            assert_eq!(!dividers[0].border_segments.is_empty(), visible, "{source}");
+        }
+        let nested_override = donnatella_html::parse("<frameset cols='*,*' frameborder='1'><frame><frameset rows='*,*' frameborder='0'><frame><frame></frameset></frameset>");
+        let (_, dividers) = frame_layout(&nested_override, 400.0, 300.0, &HashMap::new()).unwrap();
+        assert!(!dividers.iter().find(|d| d.axis == DividerAxis::Columns).unwrap().border_segments.is_empty());
+        assert!(!dividers.iter().find(|d| d.axis == DividerAxis::Rows).unwrap().border_segments.is_empty());
+        let outer_override = donnatella_html::parse("<frameset cols='*,*' frameborder='0'><frame><frameset rows='*,*' frameborder='1'><frame><frame></frameset></frameset>");
+        let (_, dividers) = frame_layout(&outer_override, 400.0, 300.0, &HashMap::new()).unwrap();
+        assert!(dividers.iter().all(|divider| divider.border_segments.is_empty()));
     }
 }
 

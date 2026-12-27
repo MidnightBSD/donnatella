@@ -10,6 +10,7 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
     }
     let (property, keyword) = match doc.element_name(node) {
         Some("body") => return page_margins(doc, node),
+        Some("iframe") => return iframe_frameborder(doc, node),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
         Some("br") => {
@@ -30,6 +31,22 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+fn iframe_frameborder(doc: &Document, node: NodeId) -> Vec<Declaration> {
+    let Some(value) = doc.get_attribute(node, "frameborder") else { return Vec::new() };
+    let value = value.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let count = digit_count(digits);
+    // The current HTML rendering hint is deliberately permissive: zero and
+    // invalid integer values suppress the iframe's default border.
+    let integer_is_valid = count > 0 && digits[count..].trim_matches(|ch: char| ch.is_ascii_whitespace()).is_empty();
+    if integer_is_valid && digits[..count].bytes().any(|byte| byte != b'0') { return Vec::new(); }
+    ["top", "right", "bottom", "left"].into_iter().map(|side| Declaration {
+        name: format!("border-{side}-width"),
+        value: vec![Token::Dimension(0.0, "px".into())],
+        important: false,
+    }).collect()
 }
 
 fn font_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
@@ -245,4 +262,38 @@ fn legacy_color(input: &str) -> Option<[u8; 3]> {
             .take(2)
             .fold(0, |value, digit| value * 16 + digit)
     }))
+}
+
+#[cfg(test)]
+mod frameborder_tests {
+    use super::*;
+
+    fn hints(input: &str) -> Vec<Declaration> {
+        let doc = donnatella_html::parse(input);
+        let iframe = doc.get_elements_by_tag_name("iframe")[0];
+        for_element(&doc, iframe)
+    }
+
+    #[test]
+    fn iframe_frameborder_zero_or_invalid_disables_all_border_sides() {
+        for attr in ["frameborder='0'", "frameborder='  +00  '", "frameborder='invalid'", "frameborder=''"] {
+            let declarations = hints(&format!("<iframe {attr}></iframe>"));
+            assert_eq!(declarations.len(), 4, "{attr}");
+            assert!(declarations.iter().all(|decl| decl.name.ends_with("-width")
+                && decl.value == vec![Token::Dimension(0.0, "px".into())]));
+        }
+        for attr in ["frameborder='1'", "frameborder='2'", "frameborder='-1'", "frameborder='1 '", "frameborder='999999999999999999999999999'"] {
+            assert!(hints(&format!("<iframe {attr}></iframe>")).is_empty(), "{attr}");
+        }
+        assert!(hints("<iframe></iframe>").is_empty());
+    }
+
+    #[test]
+    fn author_css_overrides_the_frameborder_presentational_hint() {
+        let doc = donnatella_html::parse("<iframe frameborder='0'></iframe>");
+        let iframe = doc.get_elements_by_tag_name("iframe")[0];
+        let styles = crate::compute_styles(&doc, "iframe { border-top-width: 5px }");
+        assert_eq!(styles[&iframe].get("border-top-width"), Some("5px"));
+        assert_eq!(styles[&iframe].get("border-right-width"), Some("0px"));
+    }
 }
