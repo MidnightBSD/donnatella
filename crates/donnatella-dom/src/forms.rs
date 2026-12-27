@@ -7,7 +7,8 @@ use std::sync::Arc;
 pub struct FormFile {
     pub name: String,
     pub content_type: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
+    pub last_modified: i64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -21,8 +22,12 @@ impl Document {
         self.selected_files.get(&input).map_or(&[], |files| files.as_ref())
     }
 
+    pub fn file_selection(&self, input: NodeId) -> Option<Arc<[FormFile]>> {
+        self.selected_files.get(&input).cloned()
+    }
+
     pub fn set_selected_files(&mut self, input: NodeId, files: Arc<[FormFile]>) {
-        if !files.is_empty() && self.is_input_type(input, "file") {
+        if self.is_input_type(input, "file") {
             self.selected_files.insert(input, files);
         } else {
             self.clear_selected_files(input);

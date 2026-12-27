@@ -1,5 +1,8 @@
 //! Immutable Blob data returned by browser APIs.
 
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use boa_engine::class::{Class, ClassBuilder};
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::native_function::NativeFunction;
@@ -13,14 +16,15 @@ use boa_engine::{js_string, Context, JsData, JsNativeError, JsResult, JsString, 
 
 #[derive(Trace, Finalize, JsData)]
 pub(crate) struct Blob {
-    bytes: Vec<u8>,
+    #[unsafe_ignore_trace]
+    bytes: Arc<[u8]>,
     mime: String,
 }
 
 impl Blob {
     pub(crate) fn new(bytes: Vec<u8>, mime: &str) -> Self {
         Self {
-            bytes,
+            bytes: bytes.into(),
             mime: mime.to_owned(),
         }
     }
@@ -68,12 +72,22 @@ impl Class for Blob {
     }
 
     fn data_constructor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Self> {
-        let (mime, native_endings) = match args.get(1).filter(|value| !value.is_null_or_undefined())
+        Self::from_parts(args.first(), dictionary(args.get(1))?.as_ref(), ctx)
+    }
+}
+
+fn dictionary(value: Option<&JsValue>) -> JsResult<Option<JsObject>> {
+    value.filter(|value| !value.is_null_or_undefined())
+        .map(|value| value.as_object()
+            .ok_or_else(|| JsNativeError::typ().with_message("Expected a Blob or File options object").into()))
+        .transpose()
+}
+
+impl Blob {
+    fn from_parts(parts: Option<&JsValue>, options: Option<&JsObject>, ctx: &mut Context) -> JsResult<Self> {
+        let (mime, native_endings) = match options
         {
-            Some(value) => {
-                let opts = value
-                    .as_object()
-                    .ok_or_else(|| JsNativeError::typ().with_message("Expected Blob options"))?;
+            Some(opts) => {
                 let endings = opts.get(js_string!("endings"), ctx)?;
                 let native_endings = if endings.is_undefined() {
                     false
@@ -94,7 +108,7 @@ impl Class for Blob {
             None => (String::new(), false),
         };
         let mut bytes = Vec::new();
-        if let Some(parts) = args.first().filter(|value| !value.is_undefined()) {
+        if let Some(parts) = parts.filter(|value| !value.is_undefined()) {
             let parts_object = parts
                 .as_object()
                 .ok_or_else(|| JsNativeError::typ().with_message("Expected iterable Blob parts"))?;
@@ -131,8 +145,90 @@ impl Class for Blob {
                 }
             }
         }
-        Ok(Self { bytes, mime })
+        Ok(Self { bytes: bytes.into(), mime })
     }
+}
+
+#[derive(Trace, Finalize, JsData)]
+pub(crate) struct File {
+    blob: Blob,
+    name: String,
+    last_modified: i64,
+}
+
+impl File {
+    pub(crate) fn from_selection(file: &donnatella_dom::FormFile, ctx: &mut Context) -> JsResult<JsObject> {
+        Ok(Self::from_data(Self {
+            blob: Blob { bytes: file.bytes.clone(), mime: file.content_type.to_ascii_lowercase() },
+            name: file.name.clone(),
+            last_modified: file.last_modified,
+        }, ctx)?.upcast())
+    }
+}
+
+impl Class for File {
+    const NAME: &'static str = "File";
+    const LENGTH: usize = 2;
+
+    fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
+        let name = FunctionObjectBuilder::new(class.context().realm(), NativeFunction::from_fn_ptr(file_name))
+            .name(js_string!("get name")).build();
+        let last_modified = FunctionObjectBuilder::new(class.context().realm(), NativeFunction::from_fn_ptr(file_last_modified))
+            .name(js_string!("get lastModified")).build();
+        class
+            .accessor(js_string!("name"), Some(name), None, Attribute::ENUMERABLE | Attribute::CONFIGURABLE)
+            .accessor(js_string!("lastModified"), Some(last_modified), None, Attribute::ENUMERABLE | Attribute::CONFIGURABLE)
+            .property(JsSymbol::to_string_tag(), js_string!("File"), Attribute::CONFIGURABLE);
+        Ok(())
+    }
+
+    fn data_constructor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Self> {
+        let [parts, name, ..] = args else {
+            return Err(JsNativeError::typ().with_message("File requires parts and a name").into());
+        };
+        if !parts.is_object() {
+            return Err(JsNativeError::typ().with_message("Expected iterable File parts").into());
+        }
+        let name = name.to_string(ctx)?.to_std_string_lossy();
+        let options = dictionary(args.get(2))?;
+        let blob = Blob::from_parts(Some(parts), options.as_ref(), ctx)?;
+        let last_modified = match options.as_ref().map(|options| options.get(js_string!("lastModified"), ctx)).transpose()? {
+            Some(value) if !value.is_undefined() => {
+                let number = value.to_number(ctx)?;
+                if number.is_finite() {
+                    // Web IDL long long conversion truncates and wraps modulo 2^64.
+                    let number = number.trunc();
+                    let magnitude = (number.abs() % 18_446_744_073_709_551_616.0) as u64;
+                    if number < 0.0 { magnitude.wrapping_neg() as i64 } else { magnitude as i64 }
+                } else { 0 }
+            }
+            _ => SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
+        };
+        Ok(Self { blob, name, last_modified })
+    }
+}
+
+pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
+    ctx.register_global_class::<Blob>()?;
+    ctx.register_global_class::<File>()?;
+    let blob = ctx.get_global_class::<Blob>().expect("registered Blob");
+    let file = ctx.get_global_class::<File>().expect("registered File");
+    file.prototype().set_prototype(Some(blob.prototype()));
+    file.constructor().set_prototype(Some(blob.constructor()));
+    Ok(())
+}
+
+fn file_receiver(value: &JsValue) -> JsResult<JsObject<File>> {
+    value.as_object().and_then(|object| object.downcast::<File>().ok())
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a File receiver").into())
+}
+
+fn file_name(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(JsString::from(file_receiver(this)?.borrow().data().name.as_str()).into())
+}
+
+fn file_last_modified(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok((file_receiver(this)?.borrow().data().last_modified as f64).into())
 }
 
 fn mime_type(value: Option<&JsValue>, ctx: &mut Context) -> JsResult<String> {
@@ -156,6 +252,10 @@ fn append_part(
     if let Some(object) = part.as_object() {
         if let Some(blob) = object.downcast_ref::<Blob>() {
             bytes.extend_from_slice(&blob.bytes);
+            return Ok(());
+        }
+        if let Some(file) = object.downcast_ref::<File>() {
+            bytes.extend_from_slice(&file.blob.bytes);
             return Ok(());
         }
         if let Ok(buffer) = JsArrayBuffer::from_object(object.clone()) {
@@ -199,28 +299,29 @@ fn append_part(
     Ok(())
 }
 
-fn receiver(value: &JsValue) -> JsResult<JsObject<Blob>> {
-    value
-        .as_object()
-        .and_then(|object| object.downcast::<Blob>().ok())
-        .ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("Expected a Blob receiver")
-                .into()
-        })
+fn with_blob<T>(value: &JsValue, read: impl FnOnce(&Blob) -> T) -> JsResult<T> {
+    if let Some(object) = value.as_object() {
+        if let Some(blob) = object.downcast_ref::<Blob>() {
+            return Ok(read(&blob));
+        }
+        if let Some(file) = object.downcast_ref::<File>() {
+            return Ok(read(&file.blob));
+        }
+    }
+    Err(JsNativeError::typ().with_message("Expected a Blob receiver").into())
 }
 
 fn size(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok((receiver(this)?.borrow().data().bytes.len() as f64).into())
+    with_blob(this, |blob| (blob.bytes.len() as f64).into())
 }
 
 fn mime(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(JsString::from(receiver(this)?.borrow().data().mime.as_str()).into())
+    with_blob(this, |blob| JsString::from(blob.mime.as_str()).into())
 }
 
 fn slice(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let object = receiver(this)?;
-    let len = object.borrow().data().bytes.len();
+    let data = with_blob(this, |blob| blob.bytes.clone())?;
+    let len = data.len();
     let position = |value: Option<&JsValue>, default, ctx: &mut Context| -> JsResult<usize> {
         let Some(value) = value.filter(|value| !value.is_undefined()) else {
             return Ok(default);
@@ -237,22 +338,20 @@ fn slice(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     let start = position(args.first(), 0, ctx)?;
     let end = position(args.get(1), len, ctx)?.max(start);
     let mime = mime_type(args.get(2), ctx)?;
-    let bytes = object.borrow().data().bytes[start..end].to_vec();
+    let bytes = Arc::from(&data[start..end]);
     Ok(Blob::from_data(Blob { bytes, mime }, ctx)?.into())
 }
 
 fn text(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let object = receiver(this)?;
-    let object_ref = object.borrow();
-    let bytes = &object_ref.data().bytes;
-    let data = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    let value = JsString::from(String::from_utf8_lossy(data).as_ref());
+    let value = with_blob(this, |blob| {
+        let data = blob.bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&blob.bytes);
+        JsString::from(String::from_utf8_lossy(data).as_ref())
+    })?;
     Ok(JsPromise::resolve(value, ctx)?.into())
 }
 
 fn read_buffer(this: &JsValue, ctx: &mut Context) -> JsResult<JsArrayBuffer> {
-    let object = receiver(this)?;
-    let data = AlignedVec::from_iter(0, object.borrow().data().bytes.iter().copied());
+    let data = with_blob(this, |blob| AlignedVec::from_iter(0, blob.bytes.iter().copied()))?;
     JsArrayBuffer::from_byte_block(data, ctx)
 }
 

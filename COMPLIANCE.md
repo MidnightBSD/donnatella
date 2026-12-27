@@ -1342,7 +1342,15 @@ matched 23. Both new matches cover border gaps.
   in the input's script-visible value. Form reset and assignment of an
   empty value clear the selection. GTK smoke tests verified required-file
   blocking and the subsequent multipart payload in top-level and
-  sandboxed iframe forms. The `FileList` interface and pattern and step
+  sandboxed iframe forms. File inputs expose `files` as an indexed,
+  iterable `FileList` with `item()`. Assigning another list preserves
+  its identity. The contained `File` objects expose basenames, media
+  types, modification times, and Blob reads. A GTK smoke test read the
+  selected file with `File.text()` before submitting it.
+  At WPT `078ddfbdf`, the headless assertion shim passed all seven
+  `filelist.html` cases, 23 of 24 input `files.html` cases, and 49 of
+  51 `File-constructor.any.js` cases. The remaining cases depend on
+  `DataTransfer` and the `HTMLBodyElement` interface. Pattern and step
   checks remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit

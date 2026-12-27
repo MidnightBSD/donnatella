@@ -967,12 +967,14 @@ mod tests {
             UploadedFile {
                 name: "a\"\nb.bin".into(),
                 content_type: "image/png".into(),
-                bytes: vec![0, 255],
+                bytes: [0, 255].into(),
+                last_modified: 0,
             },
             UploadedFile {
                 name: "plain.txt".into(),
                 content_type: "bad\r\ninjection: value".into(),
-                bytes: b"text".to_vec(),
+                bytes: b"text".as_slice().into(),
+                last_modified: 0,
             },
         ];
         let node = doc.get_element_by_id("uploads").unwrap();
@@ -1001,12 +1003,14 @@ mod tests {
             UploadedFile {
                 name: "first file".into(),
                 content_type: "text/plain".into(),
-                bytes: b"private contents".to_vec(),
+                bytes: b"private contents".as_slice().into(),
+                last_modified: 0,
             },
             UploadedFile {
                 name: "second".into(),
                 content_type: "text/plain".into(),
-                bytes: Vec::new(),
+                bytes: [].into(),
+                last_modified: 0,
             },
         ];
         let node = doc.get_element_by_id("upload").unwrap();

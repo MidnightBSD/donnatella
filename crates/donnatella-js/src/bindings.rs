@@ -7,6 +7,7 @@ mod token_list;
 mod table;
 mod geometry;
 mod validation;
+mod file_list;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -597,6 +598,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if is_input {
             accessor("list", el_get_datalist, None)?;
+            accessor("files", file_list::get, Some(file_list::set))?;
         }
         if is_option {
             accessor("label", el_get_option_label, None)?;
@@ -2475,7 +2477,8 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     table::install_query_list_prototype(ctx)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
-    ctx.register_global_class::<crate::blob::Blob>()?;
+    crate::blob::install(ctx)?;
+    file_list::install(ctx)?;
 
     let image_prototype = ctx
         .get_data::<metadata::DomPrototypes>()

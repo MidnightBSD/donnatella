@@ -369,6 +369,8 @@ mod tests {
         state.submissions.attach(&engine, true);
         engine.eval(r#"
             var file = document.getElementById('file'), form = file.form, changes = [];
+            var empty = file.files;
+            if (empty.length !== 0 || empty.item(0) !== null) throw Error('expected empty file list');
             file.addEventListener('input', () => changes.push(file.value));
             file.addEventListener('change', () => changes.push(form.checkValidity()));
             form.requestSubmit();
@@ -382,10 +384,25 @@ mod tests {
                 files: Arc::from([UploadedFile {
                     name: name.to_owned(),
                     content_type: "text/plain".to_owned(),
-                    bytes: b"fixture contents".to_vec(),
+                    bytes: Arc::from(b"fixture contents".as_slice()),
+                    last_modified: 42,
                 }]),
             });
             assert_eq!(result.document.selected_files(file)[0].name, name);
+            engine.eval(r#"
+                var list = file.files, selected = list[0];
+                if (list === empty || list !== file.files || list.length !== 1 ||
+                    list.item(0) !== selected || [...list][0] !== selected ||
+                    !(selected instanceof File) || !(selected instanceof Blob) ||
+                    selected.size !== 16 || selected.type !== 'text/plain' ||
+                    selected.lastModified !== 42 || new File([selected], 'copy').size !== selected.size) {
+                    throw Error('incorrect selected file snapshot');
+                }
+                var target = document.createElement('input');
+                target.type = 'file';
+                target.files = list;
+                if (target.files !== list || target.value !== file.value) throw Error('incorrect assigned file list');
+            "#).unwrap();
             engine.eval("form.requestSubmit()").unwrap();
             let Some(crate::ControlAction::Navigate { request: crate::forms::Submission::Post { body, .. }, .. }) =
                 state.submissions.take() else { panic!("selected file should permit submission"); };
@@ -400,7 +417,8 @@ mod tests {
             try { file.value = 'forged.txt'; throw Error('assignment succeeded'); }
             catch (error) { if (error.name !== 'InvalidStateError') throw error; }
             form.requestSubmit();
-            if (!file.validity.valueMissing || file.value !== '') throw Error('reset did not clear selection');
+            if (!file.validity.valueMissing || file.value !== '' ||
+                file.files.length !== 0 || list.length !== 1) throw Error('reset did not clear selection');
         "#).unwrap();
         state.interact(&mut engine, Action::Focus(None));
         assert!(engine.host.doc.borrow().selected_files(file).is_empty());

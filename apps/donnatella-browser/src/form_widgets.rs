@@ -340,10 +340,20 @@ pub(crate) fn choose_files(
                 || "application/octet-stream".into(),
                 |mime| mime.to_string(),
             );
+            let last_modified = file.query_info_future(
+                "time::modified,time::modified-usec",
+                gio::FileQueryInfoFlags::NONE,
+                glib::Priority::DEFAULT,
+            ).await.ok()
+                .and_then(|info| info.modification_date_time())
+                .map_or_else(|| glib::real_time() / 1000, |date| {
+                    date.to_unix() * 1000 + i64::from(date.microsecond()) / 1000
+                });
             uploads.push(UploadedFile {
                 name,
                 content_type,
-                bytes: bytes.to_vec(),
+                bytes: std::sync::Arc::from(&bytes[..]),
+                last_modified,
             });
         }
         callback(Ok(uploads));
