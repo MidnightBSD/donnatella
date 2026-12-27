@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 donnatella-dom = { path = "../donnatella-dom" }
+donnatella-html = { path = "../donnatella-html" }
 donnatella-css = { path = "../donnatella-css" }
 donnatella-layout = { path = "../donnatella-layout" }
 donnatella-net = { path = "../donnatella-net" }
@@ -19,6 +20,3 @@ glib = "0.22"
 # image *codecs* only (PNG/JPEG/GIF/WebP/BMP/ICO decoding) — not a rendering engine
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 tempfile = "3"
-
-[dev-dependencies]
-donnatella-html = { path = "../donnatella-html" }

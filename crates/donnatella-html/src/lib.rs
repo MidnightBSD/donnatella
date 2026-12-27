@@ -18,6 +18,7 @@ pub mod entities;
 mod encoding;
 pub mod tokenizer;
 pub mod tree;
+pub mod webvtt;
 
 pub use tokenizer::{Token, Tokenizer};
 pub use encoding::{DecodedMarkup, decode_markup, decode_markup_with_scripting};

@@ -1249,15 +1249,19 @@ for the previous source. The live list dispatches queued `addtrack` and
 `removetrack` notifications as `TrackEvent` objects for markup and
 programmatic tracks. Mode changes queue a coalesced `change` event.
 The list supports event listeners and the corresponding event-handler
-properties.
+properties. `VTTCue.getCueAsHTML()` returns a fresh document fragment
+with WebVTT classes, formatting, ruby, voice and language annotations,
+decoded character references, and timestamp processing instructions.
 
-At WPT revision `078ddfbdf`, 94 track and cue cases across 40 fixtures
-passed with a headless assertion shim. GTK verified the three list
-notifications, a same-origin HTTP WebVTT load, cue access, and an error
-for a response with the wrong MIME type. These tests avoid playback.
-Cross-origin track requests, redirects, source-abort event ordering,
-WebVTT cue settings and `getCueAsHTML()`, shared `EventTarget` prototype
-support, and playback-driven active cues remain open.
+At WPT revision `078ddfbdf`, 187 track, cue, and cue-text parsing cases
+across 46 fixtures passed with a headless assertion shim. The five
+cue-text parsing fixtures used data URLs in place of blob URLs. GTK
+verified the three list notifications, same-origin HTTP WebVTT loading,
+cue fragment access, and an error for a response with the wrong MIME
+type. These tests avoid playback. Cross-origin track requests,
+redirects, source-abort event ordering, WebVTT cue settings, shared
+`EventTarget` prototype support, and playback-driven active cues remain
+open.
 Scripted playback, runtime media state, autoplay, streaming manifests,
 parallel playback, and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)

@@ -589,10 +589,12 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
                 // Generic elements root at HTMLElement.prototype, non-element nodes
                 // at Node.prototype, so `instanceof` walks the DOM chain.
                 let protos = ctx.get_data::<metadata::DomPrototypes>()?;
-                Some(if host.doc.borrow().is_element(node) {
-                    protos.html_element.clone()
-                } else {
-                    protos.node.clone()
+                Some(match host.doc.borrow().kind(node) {
+                    NodeKind::Element { .. } => protos.html_element.clone(),
+                    NodeKind::Text { .. } | NodeKind::Cdata { .. } => protos.text.clone(),
+                    NodeKind::ProcessingInstruction { .. } => protos.processing_instruction.clone(),
+                    NodeKind::Comment { .. } => protos.character_data.clone(),
+                    _ => protos.node.clone(),
                 })
             })
     };
@@ -3059,7 +3061,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
 
     // Node / Element / HTMLElement constructors (with the node-type
     // constants) and their prototype chain are installed by metadata::install.
-    metadata::install(ctx, host.doc.borrow().legacy_html_compatibility)?;
+    metadata::install(ctx, &cap, host.doc.borrow().legacy_html_compatibility)?;
     parser::install(&cap, &document, ctx)?;
     crate::dom_exception::install(ctx)?;
     shadow::install(&cap, &document, ctx)?;
@@ -3688,6 +3690,20 @@ fn doc_create_element_ns(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Con
     let node = cap.host.doc.borrow_mut().create_element_with_prefix(local, ns, prefix);
     cap.host.mark_dirty();
     node_to_js(&cap.host, node, ctx)
+}
+
+fn text_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let constructor = new_target.as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("Text requires new"))?;
+    let text = args.first().filter(|value| !value.is_undefined())
+        .map(|value| value.to_string(ctx)).transpose()?
+        .map_or_else(String::new, |value| value.to_std_string_lossy());
+    let node = cap.host.doc.borrow_mut().create_text(&text);
+    let object = element_obj(&cap.host, node, ctx)?;
+    if let Some(prototype) = constructor.get(js_string!("prototype"), ctx)?.as_object() {
+        object.set_prototype(Some(prototype));
+    }
+    Ok(object.into())
 }
 
 fn doc_create_text_node(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -4378,21 +4394,22 @@ fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) ->
 
 /// A snapshot of the element's attributes as an array of name/value objects.
 fn el_get_attributes(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let attributes: Vec<(String, String)> = cap
-        .host
-        .doc
-        .borrow()
-        .attributes(cap.node)
-        .unwrap_or_default()
-        .iter()
-        .map(|a| (a.name.clone(), a.value.clone()))
-        .collect();
+    let attributes = cap.host.doc.borrow().attributes(cap.node).unwrap_or_default().to_vec();
     let mut items = Vec::with_capacity(attributes.len());
-    for (name, value) in attributes {
+    for attribute in attributes {
         let item = JsObject::with_null_proto();
-        for (key, text) in [("name", &name), ("value", &value), ("nodeName", &name), ("nodeValue", &value)] {
+        let name = attribute.prefix.as_ref().map_or_else(
+            || attribute.name.clone(), |prefix| format!("{prefix}:{}", attribute.name),
+        );
+        for (key, text) in [
+            ("name", &name), ("value", &attribute.value),
+            ("nodeName", &name), ("nodeValue", &attribute.value), ("localName", &attribute.name),
+        ] {
             item.create_data_property_or_throw(JsString::from(key), JsString::from(text.as_str()), ctx)?;
         }
+        let namespace = attribute.namespace.as_ref()
+            .map_or_else(JsValue::null, |namespace| JsString::from(namespace.as_str()).into());
+        item.create_data_property_or_throw(js_string!("namespaceURI"), namespace, ctx)?;
         items.push(JsValue::from(item));
     }
     Ok(JsValue::from(JsArray::from_iter(items, ctx)))

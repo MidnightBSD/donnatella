@@ -166,9 +166,12 @@ pub(super) struct DomPrototypes {
     pub node: JsObject,
     pub element: JsObject,
     pub html_element: JsObject,
+    pub character_data: JsObject,
+    pub text: JsObject,
+    pub processing_instruction: JsObject,
 }
 
-pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsResult2<()> {
+pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibility: bool) -> JsResult2<()> {
     use Reflection::*;
     use boa_engine::builtins::object::OrdinaryObject;
     // Node.prototype <- Element.prototype <- HTMLElement.prototype, so
@@ -177,22 +180,26 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     let node_proto = JsObject::from_proto_and_data(object_proto, OrdinaryObject);
     let element_proto = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     let html_element_proto = JsObject::from_proto_and_data(element_proto.clone(), OrdinaryObject);
+    let character_data = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
+    let text = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
+    let processing_instruction = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
     for (name, proto) in [
         ("Node", &node_proto),
+        ("CharacterData", &character_data),
+        ("Text", &text),
+        ("ProcessingInstruction", &processing_instruction),
         ("Element", &element_proto),
         ("HTMLElement", &html_element_proto),
     ] {
-        let constructor = FunctionObjectBuilder::new(
-            ctx.realm(),
+        let native = if name == "Text" {
+            NativeFunction::from_copy_closure_with_captures(super::text_ctor, cap.clone())
+        } else {
             NativeFunction::from_fn_ptr(|_, _, _| {
-                Err(JsNativeError::typ()
-                    .with_message("Illegal constructor")
-                    .into())
-            }),
-        )
-        .name(js_string!(name))
-        .constructor(true)
-        .build();
+                Err(JsNativeError::typ().with_message("Illegal constructor").into())
+            })
+        };
+        let constructor = FunctionObjectBuilder::new(ctx.realm(), native)
+            .name(js_string!(name)).constructor(true).build();
         constructor.define_property_or_throw(
             js_string!("prototype"),
             PropertyDescriptor::builder().value(proto.clone()).build(),
@@ -220,6 +227,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                 ("ELEMENT_NODE", 1),
                 ("TEXT_NODE", 3),
                 ("CDATA_SECTION_NODE", 4),
+                ("PROCESSING_INSTRUCTION_NODE", 7),
                 ("COMMENT_NODE", 8),
                 ("DOCUMENT_NODE", 9),
                 ("DOCUMENT_TYPE_NODE", 10),
@@ -270,10 +278,31 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         PropertyDescriptor::builder().value(remove).writable(true).enumerable(true).configurable(true).build(), ctx)?;
     super::install_move_before(&element_proto, ctx)?;
     super::install_is_connected(&node_proto, ctx)?;
+    let target = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, _, ctx| {
+        let cap = super::element_cap(this, ctx)
+            .ok_or_else(|| JsNativeError::typ().with_message("Expected a ProcessingInstruction"))?;
+        let doc = cap.host.doc.borrow();
+        match doc.kind(cap.node) {
+            donnatella_dom::NodeKind::ProcessingInstruction { target, .. } => Ok(JsString::from(target.as_str()).into()),
+            _ => Err(JsNativeError::typ().with_message("Expected a ProcessingInstruction").into()),
+        }
+    })).name(js_string!("get target")).build();
+    super::define_accessor(&processing_instruction, "target", target.into(), None, ctx)?;
+    let has_children = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, _, ctx| {
+        let node = super::node_location(this, ctx)
+            .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
+        let has_children = !node.host.doc.borrow().children(node.node).is_empty();
+        Ok(has_children.into())
+    })).name(js_string!("hasChildNodes")).build();
+    node_proto.define_property_or_throw(js_string!("hasChildNodes"),
+        PropertyDescriptor::builder().value(has_children).writable(true).enumerable(true).configurable(true).build(), ctx)?;
     ctx.insert_data(DomPrototypes {
         node: node_proto,
         element: element_proto,
         html_element: html_element_proto.clone(),
+        character_data,
+        text,
+        processing_instruction,
     });
     let prototypes: [JsObject; Interface::Textarea as usize + 1] = std::array::from_fn(|_| {
         JsObject::from_proto_and_data(html_element_proto.clone(), OrdinaryObject)

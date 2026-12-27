@@ -154,6 +154,15 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap) -> JsResult2<()> {
             ctx,
         )?;
     }
+    let fragment = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(get_cue_as_html, cap.clone()),
+    ).name(js_string!("getCueAsHTML")).build();
+    cue.define_property_or_throw(
+        js_string!("getCueAsHTML"),
+        PropertyDescriptor::builder().value(fragment).writable(true).enumerable(true).configurable(true).build(),
+        ctx,
+    )?;
     let media = Interface::Media
         .prototype(ctx)
         .expect("HTMLMediaElement prototype");
@@ -737,6 +746,16 @@ fn cue_object(value: &JsValue) -> JsResult2<JsObject> {
                 .with_message("Expected a TextTrackCue")
                 .into()
         })
+}
+
+fn get_cue_as_html(
+    this: &JsValue, _: &[JsValue], cap: &super::Cap, ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let object = cue_object(this)?;
+    let cue = object.downcast_ref::<Cue>().expect("validated cue");
+    let text = cue.text.borrow().to_std_string_lossy();
+    let fragment = donnatella_html::webvtt::cue_fragment(&mut cap.host.doc.borrow_mut(), &text);
+    super::node_to_js(&cap.host, fragment, ctx)
 }
 
 fn cue_get(this: &JsValue, name: &str) -> JsResult2<JsValue> {

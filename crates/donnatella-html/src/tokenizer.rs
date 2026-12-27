@@ -236,6 +236,26 @@ impl Tokenizer {
         }
     }
 
+    /// Expand HTML character references without tokenizing any remaining markup.
+    pub(crate) fn decode_character_references(input: &str) -> String {
+        if !input.contains('&') {
+            return input.to_owned();
+        }
+        let mut tokenizer = Self::new(input);
+        let mut result = String::with_capacity(input.len());
+        while let Some(ch) = tokenizer.peek() {
+            if ch == '&' {
+                if let Some(decoded) = tokenizer.consume_char_ref(false) {
+                    result.push_str(&decoded);
+                    continue;
+                }
+            }
+            result.push(ch);
+            tokenizer.bump();
+        }
+        result
+    }
+
     /// Consume a character reference starting at `&` (already peeked).
     /// Returns the replacement text, or None if this is not a valid reference
     /// (the `&` should then be emitted literally).
@@ -269,7 +289,7 @@ impl Tokenizer {
             if self.peek_at(i) == Some(';') {
                 i += 1;
             }
-            let cp = u32::from_str_radix(&digits, if hex { 16 } else { 10 }).ok()?;
+            let cp = u32::from_str_radix(&digits, if hex { 16 } else { 10 }).unwrap_or(u32::MAX);
             self.pos += i;
             Some(Self::codepoint_to_char(cp).to_string())
         } else if next.is_ascii_alphanumeric() {

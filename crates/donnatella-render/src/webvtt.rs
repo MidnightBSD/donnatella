@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use donnatella_dom::Document;
+use donnatella_html::webvtt::timestamp;
 use donnatella_net::{Client, Url};
 
 #[derive(Debug)]
@@ -152,33 +153,6 @@ fn timing(line: &str) -> Option<(u64, u64)> {
     let start = timestamp(start.trim_end_matches([' ', '\t']))?;
     let end = timestamp(rest.split_ascii_whitespace().next()?)?;
     (start < end).then_some((start, end))
-}
-
-fn timestamp(input: &str) -> Option<u64> {
-    let (time, ms) = input.split_once('.')?;
-    let (prefix, sec) = time.rsplit_once(':')?;
-    let (hrs, min) = match prefix.split_once(':') {
-        Some((hrs, min)) if hrs.len() >= 2 => (decimal(hrs)?, min),
-        Some(_) => return None,
-        None => (0, prefix),
-    };
-    if min.len() != 2 || sec.len() != 2 || ms.len() != 3 {
-        return None;
-    }
-    let (min, sec, ms) = (decimal(min)?, decimal(sec)?, decimal(ms)?);
-    if min >= 60 || sec >= 60 {
-        return None;
-    }
-    hrs.checked_mul(3_600_000)?
-        .checked_add(min * 60_000 + sec * 1_000 + ms)
-}
-
-fn decimal(input: &str) -> Option<u64> {
-    if input.bytes().all(|byte| byte.is_ascii_digit()) {
-        input.parse().ok()
-    } else {
-        None
-    }
 }
 
 /// Extract display text without treating cue markup as GTK markup or HTML.

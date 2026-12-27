@@ -3743,3 +3743,26 @@ fn track_list_events_follow_membership_and_coalesce_modes() {
     "#).unwrap().to_boolean());
     assert!(engine.host.take_console().is_empty());
 }
+
+#[test]
+fn webvtt_cue_html_creates_fresh_inert_fragments_with_timestamp_nodes() {
+    let mut engine = engine_with("<p>page</p>");
+    assert!(engine.eval(r#"
+        const cue = new VTTCue(0, 3,
+          '<v.note  Ada &amp; Bob ><ruby>A<rt>B</ruby></v><0:00:02.125>' +
+          '<lang fr><b>oui</b></lang><img src=x onerror=alert(1)>&#x2713;');
+        const first = cue.getCueAsHTML();
+        const second = cue.getCueAsHTML();
+        const [voice, timestamp, french, text] = first.childNodes;
+        voice.textContent = 'changed';
+        first instanceof DocumentFragment && first !== second &&
+          voice.ownerDocument === document && voice.localName === 'span' &&
+          voice.className === 'note' && voice.title === 'Ada & Bob' &&
+          second.firstChild.firstChild.lastChild.localName === 'rt' &&
+          timestamp instanceof ProcessingInstruction && timestamp.target === 'timestamp' &&
+          timestamp.data === '00:00:02.125' && french.lang === 'fr' &&
+          french.firstChild.localName === 'b' && text instanceof Text &&
+          text.data === '✓' && first.querySelector('img') === null &&
+          first.childNodes.length === 4;
+    "#).unwrap().to_boolean());
+}
