@@ -53,7 +53,7 @@ fn font_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
             hints.push(Declaration { name: "font-family".into(), value, important: false });
         }
     }
-    if !doc.legacy_font_sizing {
+    if !doc.legacy_html_compatibility {
         if let Some(size) = doc.get_attribute(node, "size").and_then(modern_font_size) {
             hints.push(Declaration {
                 name: "font-size".into(), value: vec![Token::Ident(size.into())], important: false,

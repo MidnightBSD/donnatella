@@ -333,7 +333,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("onerror", el_get_image_error, Some(el_set_image_error))?;
         }
 
-        if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame)) {
+        if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame | metadata::Interface::Applet)) {
             accessor("name", el_get_name, Some(el_set_name))?;
         }
         if is_form {
@@ -1821,7 +1821,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     ctx.register_global_property(js_string!("Element"), JsValue::from(el_iface.clone()), Attribute::all())?;
     ctx.register_global_property(js_string!("HTMLElement"), JsValue::from(el_iface), Attribute::all())?;
 
-    metadata::install(ctx, host.doc.borrow().legacy_font_sizing)?;
+    metadata::install(ctx, host.doc.borrow().legacy_html_compatibility)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     ctx.register_global_class::<crate::blob::Blob>()?;

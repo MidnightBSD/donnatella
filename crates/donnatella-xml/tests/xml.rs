@@ -120,8 +120,8 @@ fn transitional_isindex_remains_an_xml_element() {
 fn legacy_basefont_requires_an_xhtml_public_identifier() {
     let content = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body data-note="XHTML 1.0 Transitional"><basefont size="5"/></body></html>"#;
     let ordinary = donnatella_xml::parse(content).unwrap();
-    assert!(!ordinary.legacy_font_sizing);
+    assert!(!ordinary.legacy_html_compatibility);
     let frameset = format!(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Frameset//EN" "x">{content}"#);
     let frameset = donnatella_xml::parse(&frameset).unwrap();
-    assert!(frameset.legacy_font_sizing);
+    assert!(frameset.legacy_html_compatibility);
 }

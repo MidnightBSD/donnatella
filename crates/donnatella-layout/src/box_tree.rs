@@ -2100,7 +2100,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
     counter_styles: &CounterStyles,
 ) -> BoxTree {
     let counters = crate::counters::resolve_counters(doc, styles, pseudo, counter_styles);
-    let legacy_basefonts = if doc.legacy_font_sizing {
+    let legacy_basefonts = if doc.legacy_html_compatibility {
         legacy_basefonts(doc)
     } else {
         BTreeMap::new()
@@ -2498,6 +2498,44 @@ fn legacy_isindex_boxes(doc: &Document, node: NodeId, parent: &ResolvedProps) ->
     vec![label, field]
 }
 
+fn inline_text(node: NodeId, text: &str, parent: &ResolvedProps, font: FontSpec, color: Color) -> BoxNode {
+    let props = ResolvedProps {
+        font,
+        color,
+        text_align: parent.text_align,
+        text_align_last: parent.text_align_last,
+        direction: parent.direction,
+        bidi_overrides: parent.bidi_overrides.clone(),
+        bidi_scopes: parent.bidi_scopes.clone(),
+        word_break: parent.word_break,
+        line_break: parent.line_break,
+        text_decoration: parent.text_decoration,
+        letter_spacing: parent.letter_spacing,
+        word_spacing: parent.word_spacing,
+        white_space_pre: parent.white_space_pre,
+        white_space: parent.white_space,
+        tab_size: parent.tab_size,
+        visibility: parent.visibility,
+        ..Default::default()
+    };
+    let mut run = BoxNode::new(BoxKind::TextRun, Some(node), props);
+    run.text = apply_transform(text, parent.text_transform);
+    run
+}
+
+fn applet_alternate_text(doc: &Document, node: NodeId) -> Option<&str> {
+    if !doc.legacy_html_compatibility || !doc.is_html_element(node, "applet") {
+        return None;
+    }
+    let alt = doc.get_attribute(node, "alt").filter(|alt| !alt.is_empty())?;
+    let has_content = doc.children(node).iter().copied().any(|child| match doc.kind(child) {
+        NodeKind::Text { data } => !data.chars().all(is_collapsible_space),
+        NodeKind::Element { .. } => !doc.is_html_element(child, "param"),
+        _ => false,
+    });
+    (!has_content).then_some(alt)
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
@@ -2523,7 +2561,9 @@ fn build_children_with(
         .filter(|size| *size > 0.0)
         .unwrap_or_else(|| FontSpec::default().size_px);
     let color = parent.color;
-    let align = parent.text_align;
+    if let Some(alt) = applet_alternate_text(doc, node) {
+        return vec![inline_text(node, alt, parent, font.clone(), color)];
+    }
     let mut out = Vec::new();
     let details = doc.is_html_element(node, "details");
     let summary = doc.details_summary(node);
@@ -2569,34 +2609,10 @@ fn build_children_with(
                             }
                         }
                     }
-                    if doc.legacy_font_sizing && !inherited_heading && !inherited_author_font_size && !inherited_legacy_font_size {
+                    if doc.legacy_html_compatibility && !inherited_heading && !inherited_author_font_size && !inherited_legacy_font_size {
                         text_font.size_px *= base_size_px(child) / base_size_px(node);
                     }
-                    let mut b = BoxNode::new(
-                        BoxKind::TextRun,
-                        Some(child),
-                        ResolvedProps {
-                            font: text_font,
-                            color,
-                            text_align: align,
-                            text_align_last: parent.text_align_last,
-                            direction: parent.direction,
-                            bidi_overrides: parent.bidi_overrides.clone(),
-                            bidi_scopes: parent.bidi_scopes.clone(),
-                            word_break: parent.word_break,
-                            line_break: parent.line_break,
-                            text_decoration: parent.text_decoration,
-                            letter_spacing: parent.letter_spacing,
-                            word_spacing: parent.word_spacing,
-                            white_space_pre: parent.white_space_pre,
-                            white_space: parent.white_space,
-                            tab_size: parent.tab_size,
-                            visibility: parent.visibility,
-                            ..Default::default()
-                        },
-                    );
-                    b.text = apply_transform(data, parent.text_transform);
-                    out.push(b);
+                    out.push(inline_text(child, data, parent, text_font, color));
                 }
             }
             NodeKind::Comment { .. } | NodeKind::ProcessingInstruction { .. } => {}
@@ -2616,7 +2632,7 @@ fn build_children_with(
                 let author_font_size = inherited_author_font_size || style.author_font_size;
                 let heading = inherited_heading || ["h1", "h2", "h3", "h4", "h5", "h6"]
                     .iter().any(|heading| doc.is_html_element(child, heading));
-                if doc.legacy_font_sizing && !author_font_size {
+                if doc.legacy_html_compatibility && !author_font_size {
                     let css_size = css_size_px(child).unwrap_or(css_parent_size_px);
                     if inherited_legacy_font_size {
                         props.font.size_px = css_size * parent.font.size_px / css_parent_size_px;
@@ -2628,7 +2644,7 @@ fn build_children_with(
                     }
                 }
                 let base = base_size(child);
-                let legacy_font_hint = (doc.legacy_font_sizing && doc.is_html_element(child, "font") && !author_font_size)
+                let legacy_font_hint = (doc.legacy_html_compatibility && doc.is_html_element(child, "font") && !author_font_size)
                     .then(|| doc.get_attribute(child, "size").and_then(|value| legacy_font_size(value, base)))
                     .flatten();
                 if let Some(size) = legacy_font_hint {

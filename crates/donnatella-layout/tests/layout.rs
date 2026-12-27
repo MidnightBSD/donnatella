@@ -8,6 +8,28 @@ fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
     build_and_layout(&doc, css, width, &MockMetrics)
 }
 
+#[test]
+fn applet_renders_authored_fallback_then_alternate_text_in_legacy_modes() {
+    let html = "<body><applet alt=hidden><param name=p value=v><a href='/help'>help</a></applet>\
+        <applet alt=description> <!-- comment --><param name=p value=v></applet></body>";
+    for (mode, alternate_text) in [
+        (donnatella_html::ParserMode::Html4, true),
+        (donnatella_html::ParserMode::Html5, false),
+    ] {
+        let doc = donnatella_html::parse_with_mode(html, mode);
+        let tree = build_and_layout(&doc, "", 500.0, &MockMetrics);
+        assert!(find(&tree.root, &|node| node.text == "help").is_some());
+        assert!(find(&tree.root, &|node| node.text == "hidden").is_none());
+        assert_eq!(find(&tree.root, &|node| node.text == "description").is_some(), alternate_text);
+    }
+    let xhtml = donnatella_xml::parse(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'>\
+        <html xmlns='http://www.w3.org/1999/xhtml'><body><applet alt='description'><param name='p' value='v'/></applet></body></html>",
+    ).unwrap();
+    let tree = build_and_layout(&xhtml, "", 500.0, &MockMetrics);
+    assert!(find(&tree.root, &|node| node.text == "description").is_some());
+}
+
 fn find<'a>(b: &'a BoxNode, pred: &dyn Fn(&BoxNode) -> bool) -> Option<&'a BoxNode> {
     if pred(b) {
         return Some(b);

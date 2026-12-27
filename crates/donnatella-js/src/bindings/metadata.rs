@@ -31,6 +31,7 @@ pub(super) enum Interface {
     ListItem,
     Font,
     BaseFont,
+    Applet,
 }
 
 impl Interface {
@@ -61,7 +62,8 @@ impl Interface {
             "dir" => Some(Self::Directory),
             "li" => Some(Self::ListItem),
             "font" => Some(Self::Font),
-            "basefont" if doc.legacy_font_sizing => Some(Self::BaseFont),
+            "basefont" if doc.legacy_html_compatibility => Some(Self::BaseFont),
+            "applet" if doc.legacy_html_compatibility => Some(Self::Applet),
             _ => None,
         }
     }
@@ -73,7 +75,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 23]);
+struct Prototypes([JsObject; 24]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -88,7 +90,7 @@ enum Reflection {
     TokenList(token_list::Metadata),
 }
 
-pub(super) fn install(ctx: &mut Context, legacy_font_sizing: bool) -> JsResult2<()> {
+pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsResult2<()> {
     use Reflection::*;
     let prototypes = std::array::from_fn(|_| JsObject::with_object_proto(ctx.intrinsics()));
     let date_time = ("dateTime", "datetime", DomString);
@@ -107,6 +109,12 @@ pub(super) fn install(ctx: &mut Context, legacy_font_sizing: bool) -> JsResult2<
     let margin_width = ("marginWidth", "marginwidth", NullAsEmptyString);
     let compact = ("compact", "compact", Boolean);
     for (interface, name, attributes) in [
+        (Interface::Applet, "HTMLAppletElement", &[
+            align, ("alt", "alt", DomString), ("archive", "archive", DomString),
+            ("code", "code", DomString), ("codeBase", "codebase", DomUrl), height,
+            ("hspace", "hspace", Signed(0)), name, ("object", "object", DomString),
+            ("vspace", "vspace", Signed(0)), width,
+        ][..]),
         (Interface::Font, "HTMLFontElement", &[
             ("color", "color", NullAsEmptyString), ("face", "face", DomString), ("size", "size", DomString),
         ][..]),
@@ -212,7 +220,7 @@ pub(super) fn install(ctx: &mut Context, legacy_font_sizing: bool) -> JsResult2<
         (Interface::Directory, "HTMLDirectoryElement", &[compact][..]),
         (Interface::ListItem, "HTMLLIElement", &[("value", "value", Signed(0)), media_type][..]),
     ] {
-        if interface == Interface::BaseFont && !legacy_font_sizing {
+        if matches!(interface, Interface::BaseFont | Interface::Applet) && !legacy_html_compatibility {
             continue;
         }
         let prototype = &prototypes[interface as usize];

@@ -18,8 +18,8 @@ pub struct Document {
     pub(crate) custom_form_errors: std::collections::BTreeSet<NodeId>,
     pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
-    /// Enable HTML4 base font defaults and the legacy basefont DOM interface.
-    pub legacy_font_sizing: bool,
+    /// Enable legacy behavior for HTML4 and XHTML 1.0 Transitional/Frameset documents.
+    pub legacy_html_compatibility: bool,
     /// Margin attributes on a frame or iframe containing this document.
     /// Used only as fallback page-margin presentational hints.
     pub container_frame_margin_width: Option<String>,
@@ -59,7 +59,7 @@ impl Document {
             custom_form_errors: std::collections::BTreeSet::new(),
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
-            legacy_font_sizing: false,
+            legacy_html_compatibility: false,
             container_frame_margin_width: None,
             container_frame_margin_height: None,
             url: None,

@@ -1385,6 +1385,20 @@ fixture verified child tabindex ordering, scrolling to reveal links, named
 frame targets, parent modal focus, sandboxed popup rejection, and link
 activation from a cached POST receipt after resize.
 
+## Legacy applet fallback
+
+`applet` displays its authored fallback and preserves child links and other
+markup. In HTML4 and XHTML 1.0 Transitional and Frameset, an applet without
+authored fallback displays its `alt` text. `param` supplies metadata and is
+hidden by default. `HTMLAppletElement` exposes the deprecated attributes in
+these legacy modes. Java applet execution remains unsupported.
+
+HTML4, XHTML Transitional and HTML5 headless renders matched their fallback
+references pixel-for-pixel. DOM tests cover the legacy interface and retain
+HTML5 fallback children.
+[HTML 4.01 applets](https://www.w3.org/TR/html401/struct/objects.html#h-13.4).
+[DOM Level 2 HTMLAppletElement](https://www.w3.org/TR/DOM-Level-2-HTML/html.html#ID-31006348).
+
 ## Object and embed media
 
 With the optional `media` feature, a click on an `object` with a supported

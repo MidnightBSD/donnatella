@@ -1,6 +1,32 @@
 use donnatella_js::JsEngine;
 
 #[test]
+fn legacy_applet_exposes_attributes_and_keeps_fallback_children() {
+    let mut doc = donnatella_html::parse_with_mode(
+        "<applet name=demo code=Demo codebase='./java/' hspace=3 alt=example><param name=p value=v><a href='/help'>Fallback</a></applet>",
+        donnatella_html::ParserMode::Html4,
+    );
+    doc.url = Some("https://example.test/docs/page".into());
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert_eq!(engine.eval(r#"
+        (() => {
+            const element = document.querySelector('applet');
+            if (!(element instanceof HTMLAppletElement) || element.name !== 'demo' ||
+                element.hspace !== 3 || element.code !== 'Demo' ||
+                element.codeBase !== 'https://example.test/docs/java/' ||
+                element.querySelector('a').textContent !== 'Fallback') return false;
+            element.vspace = 4;
+            element.alt = 'change';
+            return element.getAttribute('vspace') === '4' && element.getAttribute('alt') === 'change';
+        })()
+    "#).unwrap().as_boolean(), Some(true));
+
+    let mut engine = JsEngine::new(donnatella_html::parse("<applet><b>Fallback</b></applet>")).unwrap();
+    assert_eq!(engine.eval("typeof HTMLAppletElement === 'undefined' && document.querySelector('applet').textContent === 'Fallback'")
+        .unwrap().as_boolean(), Some(true));
+}
+
+#[test]
 fn reflects_font_and_legacy_basefont_attributes() {
     let doc = donnatella_html::parse_with_mode(
         "<basefont size='5' color='red' face='serif'><font size='+1'>text</font>",
