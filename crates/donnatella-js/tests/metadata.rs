@@ -364,3 +364,27 @@ fn stylesheet_events_follow_current_sources_and_share_cached_responses() {
         "https://example.test/missing.css", "https://example.test/a.css", "https://example.test/next.css",
     ]);
 }
+
+#[test]
+fn picture_span_and_details_interfaces_preserve_disclosure_state() {
+    let doc = donnatella_xml::parse(r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:x="urn:foreign"><body>
+            <picture id="p"/><span id="s"/>
+            <details id="a" name="group" open=""/>
+            <details id="b" name="group"/><x:details id="x"/>
+        </body></html>"#).unwrap();
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert_eq!(engine.eval(r#"(() => {
+        const p = document.getElementById("p"), s = document.getElementById("s");
+        const a = document.getElementById("a"), b = document.getElementById("b");
+        if (!(p instanceof HTMLPictureElement && s instanceof HTMLSpanElement && a instanceof HTMLDetailsElement)) return false;
+        if (document.getElementById("x") instanceof HTMLDetailsElement) return false;
+        const desc = Object.getOwnPropertyDescriptor(HTMLDetailsElement.prototype, "open");
+        if (!desc || a.hasOwnProperty("open") || !desc.get.call(a)) return false;
+        try { desc.get.call(p); return false; } catch (e) { if (!(e instanceof TypeError)) return false; }
+        desc.set.call(b, true);
+        if (a.open || !b.open) return false;
+        b.name = "other";
+        a.open = true;
+        return a.open && b.open && b.getAttribute("name") === "other";
+    })()"#).unwrap().as_boolean(), Some(true));
+}

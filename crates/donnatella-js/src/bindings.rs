@@ -856,7 +856,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("oncancel", el_get_dialog_cancel, Some(el_set_dialog_cancel))?;
             accessor("onbeforetoggle", el_get_before_toggle, Some(el_set_before_toggle))?;
         }
-        if has_open {
+        if is_dialog {
             accessor("open", el_get_open, Some(el_set_open))?;
         }
         if has_open {
@@ -897,7 +897,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
 
         if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame | metadata::Interface::Applet
             | metadata::Interface::Form | metadata::Interface::Button | metadata::Interface::Fieldset
-            | metadata::Interface::Output | metadata::Interface::Anchor | metadata::Interface::Map)) {
+            | metadata::Interface::Output | metadata::Interface::Anchor | metadata::Interface::Map | metadata::Interface::Details)) {
             accessor("name", el_get_name, Some(el_set_name))?;
         }
         if is_form {

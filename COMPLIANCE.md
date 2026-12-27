@@ -1143,8 +1143,9 @@ vertical writing, and the full decoration model remain open.
 Closed `details` elements display their first `summary` or a default
 “Details” label. Open elements also display their contents. The disclosure
 marker follows the open state. The GTK browser supports click and keyboard
-activation. Scripts can reflect `open` and activate the first summary with
-`click()`. Named groups keep one disclosure open at a time.
+activation. `HTMLDetailsElement` reflects `open` and `name`; scripts can
+activate the first summary with `click()`. Named groups keep one disclosure
+open at a time.
 
 HTML and XHTML `details` open-state changes queue a non-bubbling `toggle`
 event with `oldState` and `newState`. Mutations before delivery coalesce per
@@ -1160,6 +1161,11 @@ An isolated Xvfb test confirmed that a physical disclosure click invokes an
 browser rebuilds the JS context for each render instead of keeping it live
 through user interaction. General DOM capture-phase dispatch and inline event
 handler attributes also remain incomplete.
+
+At WPT `078ddfbdf5`, 37 of 38 assertions passed across five disclosure
+fixtures with a local testharness shim. The remaining case produced an XHR
+error while loading a separate document and also failed before the interface
+change.
 
 `::details-content` supplies a separate layout box for content after the
 first summary. Its styles apply to the content without restyling the
@@ -1212,7 +1218,8 @@ and an outside click on a modeless dialog.
 ## Responsive HTML images
 
 The browser and dump share image selection for `picture`, `source` and
-`img`. Selection considers preceding picture sources in document order,
+`img`. HTML and XHTML `picture` elements expose `HTMLPictureElement`.
+Selection considers preceding picture sources in document order,
 screen media conditions, supported image MIME types, width and density
 descriptors, and source sizes. It resolves the selected URL against the
 document base. Layout uses density-corrected intrinsic dimensions while
@@ -2604,7 +2611,8 @@ Link download behavior and script-triggered navigation remain open.
 
 Scripts can access the legacy `HTMLDivElement.align` and
 `HTMLPreElement.width` reflections. A `div align` attribute supplies a
-presentational text-alignment hint that author CSS can override.
+presentational text-alignment hint that author CSS can override. HTML and
+XHTML spans expose `HTMLSpanElement`.
 
 Isolated GTK/Xvfb clicks followed an anchor and an image-map area after
 script changed their paths and queries. All 37 assertions in seven focused
