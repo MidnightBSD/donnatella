@@ -608,7 +608,7 @@ fn paint_form_control(
     }
 
     let dropdown = matches!(appearance.kind, ControlKind::Select { dropdown: true, .. });
-    let date = appearance.kind == ControlKind::Date;
+    let date = matches!(appearance.kind, ControlKind::Temporal(_));
     let date_icon_left = date && control.props.direction == donnatella_layout::box_tree::Direction::Rtl;
     let textarea = matches!(appearance.kind, ControlKind::Textarea { .. });
     let multiline = textarea || matches!(appearance.kind, ControlKind::Select { dropdown: false, .. });
@@ -634,12 +634,20 @@ fn paint_form_control(
         cr.save().unwrap();
         cr.set_source_rgb(0.42, 0.42, 0.42);
         cr.set_line_width(1.0);
-        cr.rectangle(icon_x, icon_y + 1.0, 10.0, 9.0);
-        cr.move_to(icon_x, icon_y + 4.0);
-        cr.line_to(icon_x + 10.0, icon_y + 4.0);
-        for inset in [2.5, 7.5] {
-            cr.move_to(icon_x + inset, icon_y);
-            cr.line_to(icon_x + inset, icon_y + 3.0);
+        if appearance.kind == ControlKind::Temporal(donnatella_dom::TemporalInputKind::Time) {
+            let (cx, cy) = (icon_x + 5.0, icon_y + 5.0);
+            cr.arc(cx, cy, 5.0, 0.0, std::f64::consts::TAU);
+            cr.move_to(cx, cy - 3.0);
+            cr.line_to(cx, cy);
+            cr.line_to(cx + 2.5, cy);
+        } else {
+            cr.rectangle(icon_x, icon_y + 1.0, 10.0, 9.0);
+            cr.move_to(icon_x, icon_y + 4.0);
+            cr.line_to(icon_x + 10.0, icon_y + 4.0);
+            for inset in [2.5, 7.5] {
+                cr.move_to(icon_x + inset, icon_y);
+                cr.line_to(icon_x + inset, icon_y + 3.0);
+            }
         }
         cr.stroke().unwrap();
         cr.restore().unwrap();

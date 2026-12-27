@@ -41,4 +41,4 @@ pub use gauge::{Meter, MeterRegion, Progress};
 pub use microsyntax::parse_html_integer;
 pub use node::{Attribute, Namespace, Node, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
 pub use serialize::{debug_tree, is_void, serialize_document, serialize_node};
-pub use validation::{RangeValidity, SelectOption};
+pub use validation::{RangeValidity, SelectOption, TemporalInputKind};

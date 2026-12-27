@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use donnatella_css::logical::PhysicalSide;
-use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
+use donnatella_dom::{DOCUMENT_NODE, Document, NodeId, TemporalInputKind};
 use donnatella_js::{JsEngine, UiEvent};
 use gtk4::gdk::Key;
 
@@ -53,7 +53,7 @@ pub(crate) enum Action {
         node: NodeId,
         value: String,
     },
-    Date { node: NodeId, value: String },
+    Temporal { node: NodeId, kind: TemporalInputKind, value: String },
 }
 
 #[derive(Clone, Copy)]
@@ -169,9 +169,11 @@ impl State {
                 }
                 Effect::None
             }
-            Action::Date { node, value } => {
+            Action::Temporal { node, kind, value } => {
                 let mut doc = engine.host.doc.borrow().clone();
-                if self.forms.choose_date(&mut doc, node, value) == Some(true) {
+                if doc.temporal_input_kind(node) == Some(kind)
+                    && self.forms.choose_temporal_value(&mut doc, node, value) == Some(true)
+                {
                     Effect::Control(ControlAction::Refresh)
                 } else {
                     Effect::None

@@ -6,6 +6,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::{Document, NodeId};
 
+use super::TemporalInputKind;
 use super::value::{NumericType, trim_html_space};
 
 // A decimal representation of the parsed number, with bounded precision and
@@ -259,9 +260,30 @@ impl Document {
             .is_some_and(NumericType::supports_date)
     }
 
-    pub fn accepts_date_input_value(&self, node: NodeId, value: &str) -> bool {
-        self.numeric_input_type(node) == Some(NumericType::Date)
-            && (value.is_empty() || NumericType::Date.temporal_value(value).is_some())
+    pub fn temporal_input_kind(&self, node: NodeId) -> Option<TemporalInputKind> {
+        Some(match self.numeric_input_type(node)? {
+            NumericType::Date => TemporalInputKind::Date,
+            NumericType::Month => TemporalInputKind::Month,
+            NumericType::Week => TemporalInputKind::Week,
+            NumericType::Time => TemporalInputKind::Time,
+            NumericType::DateTime => TemporalInputKind::DateTimeLocal,
+            NumericType::Number | NumericType::Range => return None,
+        })
+    }
+
+    pub fn normalize_temporal_input_value<'a>(&self, node: NodeId, value: &'a str) -> Option<Cow<'a, str>> {
+        let kind = self.numeric_input_type(node)?;
+        if matches!(kind, NumericType::Number | NumericType::Range) {
+            return None;
+        }
+        if value.is_empty() {
+            return Some(Cow::Borrowed(value));
+        }
+        let parsed = kind.temporal_value(value)?;
+        if kind == NumericType::DateTime {
+            return NumericType::format_datetime_millis(parsed).map(Cow::Owned);
+        }
+        Some(Cow::Borrowed(value))
     }
 
     pub fn input_date_millis(&self, node: NodeId) -> Option<i64> {

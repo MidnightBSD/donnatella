@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
 use donnatella_css::logical::PhysicalSide;
-use donnatella_dom::{Document, NodeId};
+use donnatella_dom::{Document, NodeId, TemporalInputKind};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, default_submitter, dialog_submission, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
@@ -2840,7 +2840,7 @@ enum ControlAction {
     Navigate { request: Submission, target: Option<String> },
     Refresh,
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
-    DatePicker { node: NodeId, value: String },
+    TemporalPicker { node: NodeId, kind: TemporalInputKind, value: String },
     Upload { node: NodeId, multiple: bool, accept: Option<String> },
     /// The submission was refused; the text says why.
     Blocked(&'static str),
@@ -2878,8 +2878,8 @@ fn activate_control(
             multiple: doc.has_attribute(node, "multiple"),
             accept: doc.get_attribute(node, "accept").map(str::to_owned),
         };
-    } else if tag == "input" && ty == "date" && form_state::date_picker_allowed(doc, node) {
-        return ControlAction::DatePicker { node, value: state.current_value(doc, node) };
+    } else if let Some(kind) = doc.temporal_input_kind(node).filter(|_| form_state::temporal_picker_allowed(doc, node)) {
+        return ControlAction::TemporalPicker { node, kind, value: state.current_value(doc, node) };
     } else if matches!(tag, "input" | "button") && ty == "reset" {
         if let Some(form) = form_owner(doc, node) {
             state.reset(doc, form);
@@ -2925,20 +2925,20 @@ fn perform_control_action(
                 rerender_page(&page);
             });
         }
-        ControlAction::DatePicker { node, value } => {
+        ControlAction::TemporalPicker { node, kind, value } => {
             let Some((left, top, width, height)) = control_rect(page, node) else { return };
             let navigation = page.borrow().navigation_seq;
             let page = Rc::downgrade(page);
-            form_widgets::show_date_picker(widget, left + width / 2.0, top + height, &value, move |value| {
+            form_widgets::show_temporal_picker(widget, left + width / 2.0, top + height, kind, &value, move |value| {
                 let Some(page) = page.upgrade() else { return true };
                 if page.borrow().navigation_seq != navigation {
                     return true;
                 }
                 let accepted = with_document(&page, |doc| {
-                    if !form_state::date_picker_allowed(doc, node) {
+                    if doc.temporal_input_kind(node) != Some(kind) || !form_state::temporal_picker_allowed(doc, node) {
                         return Some(false);
                     }
-                    page.borrow_mut().forms.choose_date(doc, node, value)
+                    page.borrow_mut().forms.choose_temporal_value(doc, node, value)
                 }).unwrap_or(Some(false));
                 if accepted == Some(true) {
                     rerender_page(&page);
@@ -4243,8 +4243,8 @@ fn perform_child_control_action(
         ControlAction::Upload { node, multiple, accept, .. } => {
             choose_child_files(page, widget, source, node, multiple, accept.as_deref(), status);
         }
-        ControlAction::DatePicker { node, value } => {
-            show_child_date_picker(page, widget, source, node, &value);
+        ControlAction::TemporalPicker { node, kind, value } => {
+            show_child_temporal_picker(page, widget, source, node, kind, &value);
         }
         ControlAction::Navigate { request, target } => {
             let sandbox = match source {
@@ -4340,11 +4340,12 @@ fn perform_child_control_action(
     false
 }
 
-fn show_child_date_picker(
+fn show_child_temporal_picker(
     page: &Rc<RefCell<PageState>>,
     widget: &WebView,
     source: frames::Focus,
     node: NodeId,
+    kind: TemporalInputKind,
     value: &str,
 ) {
     let Some(host) = with_document(page, |doc| {
@@ -4359,7 +4360,7 @@ fn show_child_date_picker(
     };
     let page = Rc::downgrade(page);
     let view = widget.downgrade();
-    form_widgets::show_date_picker(widget, x, y, value, move |value| {
+    form_widgets::show_temporal_picker(widget, x, y, kind, value, move |value| {
         let (Some(page), Some(widget)) = (page.upgrade(), view.upgrade()) else { return true };
         if page.borrow().navigation_seq != navigation
             || !with_document(&page, |doc| {
@@ -4375,10 +4376,10 @@ fn show_child_date_picker(
                 return true;
             }
             let Some(frame) = state.child_mut(source.node()) else { return true };
-            if !form_state::date_picker_allowed(&frame.document, node) {
+            if frame.document.temporal_input_kind(node) != Some(kind) || !form_state::temporal_picker_allowed(&frame.document, node) {
                 return true;
             }
-            if !frame.document.accepts_date_input_value(node, &value) {
+            if frame.document.normalize_temporal_input_value(node, &value).is_none() {
                 return false;
             }
             if frame.scripted {
@@ -4386,13 +4387,13 @@ fn show_child_date_picker(
             } else {
                 let mut doc = frame.document.clone();
                 frame.forms.apply_to_snapshot(&mut doc, false);
-                frame.forms.choose_date(&mut doc, node, value.clone())
+                frame.forms.choose_temporal_value(&mut doc, node, value.clone())
             }
         };
         match changed {
             None => {
                 offer_child_interaction(&page, source, |_, frame| {
-                    Arc::ptr_eq(&token, &frame.document_token).then_some(child_events::Action::Date { node, value })
+                    Arc::ptr_eq(&token, &frame.document_token).then_some(child_events::Action::Temporal { node, kind, value })
                 });
             }
             Some(true) => repaint_child_controls(&page, &widget, source),

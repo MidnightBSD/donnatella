@@ -2,7 +2,8 @@
 
 use crate::forms::{SelectOption, UploadedFile};
 use crate::webview::WebView;
-use donnatella_dom::NodeId;
+use donnatella_dom::{NodeId, TemporalInputKind};
+use donnatella_layout::box_tree::temporal_format_hint;
 use gtk4::{gdk, gio, glib, prelude::*};
 use std::{cell::RefCell, path::Path, rc::Rc};
 
@@ -259,10 +260,11 @@ pub(crate) fn show_select(
     }
 }
 
-pub(crate) fn show_date_picker(
+pub(crate) fn show_temporal_picker(
     widget: &WebView,
     x: f64,
     y: f64,
+    kind: TemporalInputKind,
     value: &str,
     choose: impl Fn(String) -> bool + 'static,
 ) {
@@ -272,39 +274,44 @@ pub(crate) fn show_date_picker(
     let popover = gtk4::Popover::new();
     popover.set_parent(widget);
     popover.set_pointing_to(Some(&gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1)));
-    let calendar = gtk4::Calendar::new();
-    if let Some(date) = calendar_date(value) {
-        calendar.set_date(&date);
-    }
     let field = gtk4::Entry::new();
-    field.set_placeholder_text(Some("YYYY-MM-DD"));
+    let hint = temporal_format_hint(kind);
+    field.set_placeholder_text(Some(hint));
     field.set_activates_default(true);
-    let date_string = |date: glib::DateTime| {
-        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day_of_month())
-    };
-    if value.is_empty() {
-        field.set_text(&date_string(calendar.date()));
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let now = glib::DateTime::now_local().ok();
+    let initial = if value.is_empty() {
+        now.as_ref().map(|now| default_temporal_value(kind, now)).unwrap_or_default()
     } else {
-        field.set_text(value);
-    }
-    let date_field = field.downgrade();
-    calendar.connect_day_selected(move |calendar| {
-        if let Some(field) = date_field.upgrade() {
-            field.set_text(&date_string(calendar.date()));
+        value.to_owned()
+    };
+    field.set_text(&initial);
+    match kind {
+        TemporalInputKind::Month => content.append(&month_controls(&field, &initial)),
+        TemporalInputKind::Time => content.append(&time_controls(&field, &initial, false)),
+        _ => {
+            content.append(&calendar_control(&field, &initial, kind));
+            if kind == TemporalInputKind::DateTimeLocal {
+                content.append(&time_controls(&field, &initial, true));
+            }
         }
-    });
+    }
     let choose = Rc::new(choose);
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     actions.set_halign(gtk4::Align::End);
-    let confirm = gtk4::Button::with_label("Set date");
+    let confirm = gtk4::Button::with_label(match kind {
+        TemporalInputKind::Date => "Set date",
+        TemporalInputKind::Month => "Set month",
+        TemporalInputKind::Week => "Set week",
+        TemporalInputKind::Time => "Set time",
+        TemporalInputKind::DateTimeLocal => "Set date and time",
+    });
     confirm.add_css_class("suggested-action");
     let clear = gtk4::Button::with_label("Clear");
     actions.append(&clear);
     actions.append(&confirm);
-    let error = gtk4::Label::new(Some("Enter a valid date as YYYY-MM-DD."));
+    let error = gtk4::Label::new(Some(&format!("Enter a valid value in {hint} format.")));
     error.set_visible(false);
-    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    content.append(&calendar);
     content.append(&field);
     content.append(&error);
     content.append(&actions);
@@ -342,6 +349,146 @@ fn calendar_date(value: &str) -> Option<glib::DateTime> {
     let (year, rest) = value.split_once('-')?;
     let (month, day) = rest.split_once('-')?;
     glib::DateTime::from_utc(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?, 0, 0, 0.0).ok()
+}
+
+fn day_text(date: &glib::DateTime) -> String {
+    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day_of_month())
+}
+
+fn week_text(date: &glib::DateTime) -> String {
+    format!("{:04}-W{:02}", date.week_numbering_year(), date.week_of_year())
+}
+
+fn datetime_parts(value: &str) -> (&str, &str) {
+    value.split_once(['T', ' ']).unwrap_or((value, ""))
+}
+
+fn default_temporal_value(kind: TemporalInputKind, now: &glib::DateTime) -> String {
+    let time = || format!("{:02}:{:02}", now.hour(), now.minute());
+    match kind {
+        TemporalInputKind::Date => day_text(now),
+        TemporalInputKind::Month => format!("{:04}-{:02}", now.year(), now.month()),
+        TemporalInputKind::Week => week_text(now),
+        TemporalInputKind::Time => time(),
+        TemporalInputKind::DateTimeLocal => format!("{}T{}", day_text(now), time()),
+    }
+}
+
+fn week_monday(value: &str) -> Option<glib::DateTime> {
+    let (year, week) = value.split_once("-W")?;
+    let first_thursday_week = glib::DateTime::from_utc(year.parse().ok()?, 1, 4, 0, 0, 0.0).ok()?;
+    let monday = first_thursday_week.add_days(1 - first_thursday_week.day_of_week()).ok()?;
+    monday.add_weeks(week.parse::<i32>().ok()?.checked_sub(1)?).ok()
+}
+
+fn calendar_control(field: &gtk4::Entry, initial: &str, kind: TemporalInputKind) -> gtk4::Calendar {
+    let calendar = gtk4::Calendar::new();
+    let date = if kind == TemporalInputKind::Week {
+        calendar.set_show_week_numbers(true);
+        week_monday(initial)
+    } else {
+        calendar_date(datetime_parts(initial).0)
+    };
+    if let Some(date) = date {
+        calendar.set_date(&date);
+    }
+    let field = field.downgrade();
+    calendar.connect_day_selected(move |calendar| {
+        let Some(field) = field.upgrade() else { return };
+        let date = calendar.date();
+        let selected = match kind {
+            TemporalInputKind::Week => week_text(&date),
+            TemporalInputKind::DateTimeLocal => {
+                let value = field.text();
+                let time = datetime_parts(&value).1;
+                let time = if time.is_empty() { "00:00" } else { time };
+                format!("{}T{time}", day_text(&date))
+            }
+            _ => day_text(&date),
+        };
+        field.set_text(&selected);
+    });
+    calendar
+}
+
+fn month_controls(field: &gtk4::Entry, initial: &str) -> gtk4::Box {
+    let names = (1..=12).map(|month| {
+        glib::DateTime::from_utc(2000, month, 1, 0, 0, 0.0)
+            .and_then(|date| date.format("%B"))
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| month.to_string())
+    }).collect::<Vec<_>>();
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let months = gtk4::DropDown::from_strings(&names);
+    let year = gtk4::SpinButton::with_range(1.0, 999_999.0, 1.0);
+    if let Some((initial_year, initial_month)) = initial.split_once('-') {
+        year.set_value(initial_year.parse().unwrap_or(1.0));
+        months.set_selected(initial_month.parse::<u32>().unwrap_or(1).clamp(1, 12) - 1);
+    }
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let year_label = gtk4::Label::new(Some("Year"));
+    row.append(&months);
+    row.append(&year_label);
+    row.append(&year);
+    let (field, month_ref, year_ref) = (field.downgrade(), months.downgrade(), year.downgrade());
+    let update = Rc::new(move || {
+        let (Some(field), Some(month), Some(year)) = (field.upgrade(), month_ref.upgrade(), year_ref.upgrade()) else {
+            return;
+        };
+        field.set_text(&format!("{:04}-{:02}", year.value_as_int(), month.selected() + 1));
+    });
+    let update_month = Rc::clone(&update);
+    months.connect_selected_notify(move |_| update_month());
+    year.connect_value_changed(move |_| update());
+    row
+}
+
+fn time_controls(field: &gtk4::Entry, initial: &str, datetime: bool) -> gtk4::Box {
+    let (date, time) = if datetime { datetime_parts(initial) } else { ("", initial) };
+    let date = date.to_owned();
+    let controls = [
+        gtk4::SpinButton::with_range(0.0, 23.0, 1.0),
+        gtk4::SpinButton::with_range(0.0, 59.0, 1.0),
+        gtk4::SpinButton::with_range(0.0, 59.999, 1.0),
+    ];
+    controls[2].set_digits(3);
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    for ((control, label), part) in controls.iter().zip(["Hour", "Minute", "Second"])
+        .zip(time.split(':').chain(std::iter::repeat("0")))
+    {
+        control.set_value(part.parse().unwrap_or(0.0));
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        column.append(&gtk4::Label::new(Some(label)));
+        column.append(control);
+        row.append(&column);
+    }
+    let [hour, minute, second] = controls.each_ref().map(|control| control.downgrade());
+    let field = field.downgrade();
+    let update = Rc::new(move || {
+        let (Some(field), Some(hour), Some(minute), Some(second)) =
+            (field.upgrade(), hour.upgrade(), minute.upgrade(), second.upgrade()) else { return };
+        let mut time = format!("{:02}:{:02}", hour.value_as_int(), minute.value_as_int());
+        let millis = (second.value() * 1000.0).round() as u32;
+        if millis > 0 {
+            time.push_str(&format!(":{:02}", millis / 1000));
+            if millis % 1000 != 0 {
+                time.push_str(format!(".{:03}", millis % 1000).trim_end_matches('0'));
+            }
+        }
+        if datetime {
+            let current = field.text();
+            let (current_date, _) = datetime_parts(&current);
+            let current_date = if current_date.is_empty() { &date } else { current_date };
+            field.set_text(&format!("{current_date}T{time}"));
+        } else {
+            field.set_text(&time);
+        }
+    });
+    for control in controls {
+        let update = Rc::clone(&update);
+        control.connect_value_changed(move |_| update());
+    }
+    row
 }
 
 fn option_label(text: &str) -> gtk4::Label {

@@ -28,6 +28,15 @@ pub struct SelectOption {
     pub disabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemporalInputKind {
+    Date,
+    Month,
+    Week,
+    Time,
+    DateTimeLocal,
+}
+
 impl Document {
     pub fn form_submission_skips_validation(&self, form: NodeId, submitter: Option<NodeId>) -> bool {
         self.has_attribute(form, "novalidate")

@@ -3043,7 +3043,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         }
         ControlKind::Select { rows, .. } => Some((300.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0)),
         ControlKind::Text => None,
-        ControlKind::Button | ControlKind::Field { .. } | ControlKind::Date => {
+        ControlKind::Button | ControlKind::Field { .. } | ControlKind::Temporal(_) => {
             let extra = |a: usize, b_side: usize| {
                 let padding: f64 = [a, b_side]
                     .iter()
@@ -3059,12 +3059,12 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
             let (across, down) = (extra(1, 3), extra(0, 2));
             let text = match b.control_appearance.kind {
                 ControlKind::Field { size } => l.metrics.text_width("0", &b.props.font) * f64::from(size),
-                ControlKind::Date => l.metrics.text_width("yyyy-mm-dd", &b.props.font) + 20.0,
+                ControlKind::Temporal(kind) => l.metrics.text_width(crate::box_tree::temporal_format_hint(kind), &b.props.font) + 20.0,
                 _ => l.metrics.text_width(b.control_label.as_deref().unwrap_or(""), &b.props.font),
             };
             // buttons are sized by their border box; fields by their content
             // unless the author says otherwise
-            let field_content_box = matches!(b.control_appearance.kind, ControlKind::Field { .. } | ControlKind::Date)
+            let field_content_box = matches!(b.control_appearance.kind, ControlKind::Field { .. } | ControlKind::Temporal(_))
                 && b.props.box_sizing != crate::box_tree::BoxSizing::BorderBox;
             let css_w = css_w.map(|w| if field_content_box { w + across } else { w });
             let css_h = css_h.map(|h| if field_content_box { h + down } else { h });

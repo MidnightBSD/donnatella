@@ -157,13 +157,14 @@ impl NumericType {
                 }
                 format!("{year:04}-{month:02}")
             }
-            Self::DateTime => {
-                let millis = bounded_integer(number.trunc())?;
-                let date = format_date(date_from_day(millis.div_euclid(MILLIS_PER_DAY))?)?;
-                let time = format_time(millis.rem_euclid(MILLIS_PER_DAY));
-                format!("{date}T{time}")
-            }
+            Self::DateTime => Self::format_datetime_millis(bounded_integer(number.trunc())?)?,
         })
+    }
+
+    pub(super) fn format_datetime_millis(millis: i64) -> Option<String> {
+        let date = format_date(date_from_day(millis.div_euclid(MILLIS_PER_DAY))?)?;
+        let time = format_time(millis.rem_euclid(MILLIS_PER_DAY));
+        Some(format!("{date}T{time}"))
     }
 
     pub(super) fn temporal_value(self, value: &str) -> Option<i64> {

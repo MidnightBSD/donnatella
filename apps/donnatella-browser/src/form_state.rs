@@ -113,10 +113,10 @@ pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
     doc.is_html_element(node, "textarea") || doc.has_numeric_input_value(node)
 }
 
-pub(crate) fn date_picker_allowed(doc: &Document, node: NodeId) -> bool {
+pub(crate) fn temporal_picker_allowed(doc: &Document, node: NodeId) -> bool {
     (node as usize) < doc.node_count()
         && doc.is_in_subtree(node, DOCUMENT_NODE)
-        && doc.is_input_type(node, "date")
+        && doc.temporal_input_kind(node).is_some()
         && disclosure_visible(doc, node)
         && !is_disabled(doc, node)
         && !doc.has_attribute(node, "readonly")
@@ -290,16 +290,17 @@ impl FormState {
         self.numeric_commits.insert(node_path(doc, node), self.live_value_sequence);
     }
 
-    /// A picker selection is a committed user edit of the live date value.
-    pub(crate) fn choose_date(&mut self, doc: &mut Document, node: NodeId, value: String) -> Option<bool> {
-        if !date_picker_allowed(doc, node) || !doc.accepts_date_input_value(node, &value) {
+    /// A picker selection is a committed user edit of the live value.
+    pub(crate) fn choose_temporal_value(&mut self, doc: &mut Document, node: NodeId, value: String) -> Option<bool> {
+        if !temporal_picker_allowed(doc, node) {
             return None;
         }
-        if doc.numeric_input_value(node).as_deref() == Some(value.as_str()) {
+        let value = doc.normalize_temporal_input_value(node, &value)?;
+        if doc.numeric_input_value(node).as_deref() == Some(value.as_ref()) {
             return Some(false);
         }
         doc.set_numeric_input_value(node, &value);
-        self.record_numeric_edit(doc, node, value);
+        self.record_numeric_edit(doc, node, value.into_owned());
         self.commit_numeric_edit(doc, node);
         Some(true)
     }

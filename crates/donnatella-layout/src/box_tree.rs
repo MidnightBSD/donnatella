@@ -6,7 +6,7 @@ mod ruby;
 use crate::counter_style::CounterStyles;
 use donnatella_css::logical::PhysicalSide;
 use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Tokenizer};
-use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind, DOCUMENT_NODE};
+use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind, TemporalInputKind, DOCUMENT_NODE};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -941,9 +941,19 @@ pub enum ControlKind {
     Checkbox { checked: bool },
     Radio { checked: bool },
     Range,
-    Date,
+    Temporal(TemporalInputKind),
     Textarea { cols: u32, rows: u32 },
     Select { rows: u32, dropdown: bool },
+}
+
+pub fn temporal_format_hint(kind: TemporalInputKind) -> &'static str {
+    match kind {
+        TemporalInputKind::Date => "yyyy-mm-dd",
+        TemporalInputKind::Month => "yyyy-mm",
+        TemporalInputKind::Week => "yyyy-Www",
+        TemporalInputKind::Time => "hh:mm",
+        TemporalInputKind::DateTimeLocal => "yyyy-mm-ddThh:mm",
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2774,10 +2784,6 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
                 "checkbox" => (ControlKind::Checkbox { checked }, String::new()),
                 "radio" => (ControlKind::Radio { checked }, String::new()),
                 "range" => (ControlKind::Range, String::new()),
-                "date" => {
-                    placeholder = value.is_empty();
-                    (ControlKind::Date, if placeholder { "yyyy-mm-dd" } else { value }.to_owned())
-                }
                 "password" => (ControlKind::Field { size: 20 }, "\u{2022}".repeat(value.chars().count())),
                 kind @ ("button" | "submit" | "reset") => {
                     let fallback = match kind {
@@ -2793,7 +2799,15 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
                     (ControlKind::Button, label)
                 }
                 "image" => (ControlKind::Text, value.to_owned()),
-                _ => (ControlKind::Field { size: 20 }, value.to_owned()),
+                _ => {
+                    if let Some(kind) = doc.temporal_input_kind(node) {
+                        placeholder = value.is_empty();
+                        let label = if placeholder { temporal_format_hint(kind) } else { value };
+                        (ControlKind::Temporal(kind), label.to_owned())
+                    } else {
+                        (ControlKind::Field { size: 20 }, value.to_owned())
+                    }
+                }
             }
         }
         "textarea" => {

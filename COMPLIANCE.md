@@ -1533,8 +1533,14 @@ matched 23. Both new matches cover border gaps.
   selection or clear action updates the live value and fires one
   `input` and one `change` when it changes. GTK verified leap-day
   selection and submission in the top-level document and in scripted
-  and sandboxed iframes. Native month, week, time, and datetime-local
-  pickers and the script-facing `showPicker()` API remain open.
+  and sandboxed iframes. Month inputs offer month and year selectors,
+  week inputs select ISO weeks from a calendar, and time inputs offer
+  hour, minute, and second controls. Local date-time inputs combine
+  the calendar and time controls, and selections serialize with a
+  `T` separator and the shortest time component. GTK verified the
+  four native selectors in the top-level document and ISO entry and
+  submission in scripted and sandboxed iframes. The script-facing
+  `showPicker()` API remains open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

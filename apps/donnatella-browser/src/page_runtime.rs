@@ -217,7 +217,7 @@ impl LiveForms {
             }
             for path in delta.values.keys() {
                 if let Some(node) = path_to_node(&doc, path) {
-                    if doc.is_input_type(node, "range") || doc.is_input_type(node, "date") {
+                    if doc.is_input_type(node, "range") || doc.temporal_input_kind(node).is_some() {
                         numeric_events.push((node, UiEvent::notification("input")));
                     } else {
                         let before = value_of(&doc, node);
@@ -232,7 +232,7 @@ impl LiveForms {
             for (path, revision) in &forms.numeric_commits {
                 if self.applied.numeric_commits.get(path) != Some(revision) {
                     if let Some(node) = path_to_node(&doc, path)
-                        .filter(|&node| doc.is_input_type(node, "range") || doc.is_input_type(node, "date"))
+                        .filter(|&node| doc.is_input_type(node, "range") || doc.temporal_input_kind(node).is_some())
                     {
                         numeric_events.push((node, UiEvent::notification("change")));
                     }
@@ -465,10 +465,10 @@ mod tests {
         };
         let mut forms = FormState::default();
         let mut live = LiveForms::default();
-        assert_eq!(forms.choose_date(&mut snapshot, date, "2024-02-30".into()), None);
+        assert_eq!(forms.choose_temporal_value(&mut snapshot, date, "2024-02-30".into()), None);
         assert_eq!(snapshot.numeric_input_value(date).as_deref(), Some("2024-02-28"));
-        assert_eq!(forms.choose_date(&mut snapshot, date, "2024-02-29".into()), Some(true));
-        assert_eq!(forms.choose_date(&mut snapshot, date, "2024-02-29".into()), Some(false));
+        assert_eq!(forms.choose_temporal_value(&mut snapshot, date, "2024-02-29".into()), Some(true));
+        assert_eq!(forms.choose_temporal_value(&mut snapshot, date, "2024-02-29".into()), Some(false));
         live.apply(&mut page, &forms);
         live.apply(&mut page, &forms);
         assert_eq!(text(&mut page, "seen.join()"), "input2024-02-29,change2024-02-29");
@@ -477,7 +477,28 @@ mod tests {
         live.apply(&mut page, &forms);
         assert_eq!(text(&mut page, "d.value"), "2024-02-28");
         snapshot.set_attribute(date, "readonly", "");
-        assert_eq!(forms.choose_date(&mut snapshot, date, String::new()), None);
+        assert_eq!(forms.choose_temporal_value(&mut snapshot, date, String::new()), None);
+    }
+
+    #[test]
+    fn temporal_picker_rejects_invalid_values_and_normalizes_local_datetime() {
+        let mut doc = donnatella_html::parse(
+            "<input id=m type=month><input id=w type=week><input id=t type=time><input id=d type=datetime-local>",
+        );
+        let mut forms = FormState::default();
+        for (id, invalid, value, expected) in [
+            ("m", "2024-13", "2024-02", "2024-02"),
+            ("w", "2021-W53", "2020-W53", "2020-W53"),
+            ("t", "24:00", "08:05:07.25", "08:05:07.25"),
+            ("d", "2024-02-30T08:05", "2024-02-29 08:05:07.250", "2024-02-29T08:05:07.25"),
+        ] {
+            let node = doc.get_element_by_id(id).unwrap();
+            assert_eq!(forms.choose_temporal_value(&mut doc, node, invalid.into()), None, "{id}");
+            assert_eq!(forms.choose_temporal_value(&mut doc, node, value.into()), Some(true), "{id}");
+            assert_eq!(doc.numeric_input_value(node).as_deref(), Some(expected), "{id}");
+            assert_eq!(forms.choose_temporal_value(&mut doc, node, String::new()), Some(true), "{id}");
+            assert_eq!(doc.numeric_input_value(node).as_deref(), Some(""), "{id}");
+        }
     }
 
     #[test]
