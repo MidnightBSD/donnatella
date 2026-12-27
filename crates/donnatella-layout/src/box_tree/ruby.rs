@@ -1,8 +1,8 @@
 //! Associate HTML ruby base runs with their annotation rows.
 
 use super::{
-    BoxKind, BoxNode, Display, ResolvedProps, TextAlign, WhiteSpace, group_inline_runs,
-    only_collapsible_whitespace,
+    group_inline_runs, only_collapsible_whitespace, BoxKind, BoxNode, Display, ResolvedProps,
+    TextAlign, WhiteSpace,
 };
 use donnatella_css::ComputedStyle;
 use donnatella_dom::{Document, NodeId};
@@ -32,8 +32,13 @@ fn role(styles: &BTreeMap<NodeId, ComputedStyle>, item: &BoxNode) -> Role {
 }
 
 struct Annotation {
-    content: BoxNode,
+    row: BoxNode,
     under: bool,
+}
+
+enum Level {
+    Units(Vec<Annotation>),
+    Span(Annotation),
 }
 
 #[derive(Default)]
@@ -46,9 +51,9 @@ struct Column {
 #[derive(Default)]
 struct Segment {
     bases: Vec<Column>,
-    pending_base: Vec<BoxNode>,
     annotations: Vec<Annotation>,
-    levels: Vec<Vec<Annotation>>,
+    levels: Vec<Level>,
+    pending_base: Vec<BoxNode>,
 }
 
 impl Segment {
@@ -70,27 +75,94 @@ impl Segment {
         !self.annotations.is_empty() || !self.levels.is_empty()
     }
 
-    fn flush(&mut self, columns: &mut Vec<Column>) {
+    fn flush(
+        &mut self,
+        out: &mut Vec<BoxNode>,
+        ruby: NodeId,
+        props: &ResolvedProps,
+        align: TextAlign,
+    ) {
         self.split_base(false);
-        let width = self
-            .levels
+        let levels: Vec<_> = std::iter::once(Level::Units(std::mem::take(&mut self.annotations)))
+            .chain(self.levels.drain(..))
+            .collect();
+        let count = levels
             .iter()
-            .map(Vec::len)
-            .chain([self.bases.len(), self.annotations.len()])
-            .max()
-            .unwrap_or(0);
-        let start = columns.len();
-        columns.resize_with(start + width, Column::default);
-        let columns = &mut columns[start..];
-        for (column, base) in columns.iter_mut().zip(self.bases.drain(..)) {
-            *column = base;
+            .filter_map(|level| match level {
+                Level::Units(units) => Some(units.len()),
+                Level::Span(_) => None,
+            })
+            .fold(self.bases.len(), usize::max);
+
+        if levels.iter().any(|level| matches!(level, Level::Span(_))) {
+            self.bases.resize_with(count.max(1), Column::default);
+            let mut columns = std::mem::take(&mut self.bases);
+            let trailing = columns
+                .last_mut()
+                .map(|column| std::mem::take(&mut column.separator))
+                .unwrap_or_default();
+            let annotations = levels
+                .into_iter()
+                .filter_map(|level| match level {
+                    Level::Span(annotation) => Some(annotation),
+                    Level::Units(units) => {
+                        let under = units.first()?.under;
+                        let mut cells = units.into_iter().map(|unit| unit.row);
+                        let row = track_row(columns.len(), props, |_, spacer| {
+                            if spacer {
+                                row(Vec::new(), props, align)
+                            } else {
+                                cells
+                                    .next()
+                                    .unwrap_or_else(|| row(Vec::new(), props, align))
+                            }
+                        });
+                        Some(Annotation { row, under })
+                    }
+                })
+                .collect();
+            let base = track_row(columns.len(), props, |index, spacer| {
+                let column = &mut columns[index];
+                if spacer {
+                    let mut contents = std::mem::take(&mut column.separator);
+                    contents.truncate(1);
+                    if let Some(item) = contents.first_mut() {
+                        item.text = " ".into();
+                        item.props.white_space = WhiteSpace::Pre;
+                        item.props.white_space_pre = true;
+                    }
+                    let mut spacing = row(contents, props, TextAlign::Start);
+                    spacing.props.white_space = WhiteSpace::Pre;
+                    spacing
+                } else {
+                    row(std::mem::take(&mut column.base), props, align)
+                }
+            });
+            out.push(ruby_column(ruby, props, base, annotations));
+            out.extend(trailing);
+            return;
         }
-        for level in
-            std::iter::once(std::mem::take(&mut self.annotations)).chain(self.levels.drain(..))
-        {
-            for (column, annotation) in columns.iter_mut().zip(level) {
-                column.annotations.push(annotation);
+
+        self.bases.resize_with(count, Column::default);
+        for level in levels {
+            if let Level::Units(units) = level {
+                for (column, annotation) in self.bases.iter_mut().zip(units) {
+                    column.annotations.push(annotation);
+                }
             }
+        }
+        for column in self.bases.drain(..) {
+            if column.annotations.is_empty() {
+                out.extend(column.base);
+            } else {
+                out.push(ruby_column(
+                    ruby,
+                    props,
+                    row(column.base, props, align),
+                    column.annotations,
+                ));
+            }
+            out.extend(column.separator);
         }
     }
 }
@@ -123,27 +195,21 @@ pub(super) fn segments(
             children.push(child);
         }
     }
-    let mut columns = Vec::new();
+    let mut out = Vec::new();
     let mut segment = Segment::default();
     for child in children {
         match role(styles, &child) {
-            Role::Text => segment.annotations.push(Annotation {
-                content: child,
-                under,
-            }),
+            Role::Text => segment.annotations.push(annotation(child, under, align)),
             Role::TextContainer => {
                 let under = child
                     .element
                     .and_then(|id| styles.get(&id))
                     .and_then(|style| style.get("ruby-position"))
                     .map_or(under, |position| position == "under");
-                let mut annotations = Vec::new();
-                split_container(child, &mut annotations);
-                let level = annotations
-                    .into_iter()
-                    .filter(|item| !only_collapsible_whitespace(std::slice::from_ref(item)))
-                    .map(|content| Annotation { content, under })
-                    .collect();
+                let props = child.props.clone();
+                let mut children = Vec::new();
+                split_container(child, &mut children);
+                let level = annotation_level(children, &props, styles, under, align);
                 segment.levels.push(level);
             }
             kind => {
@@ -157,7 +223,7 @@ pub(super) fn segments(
                     if only_collapsible_whitespace(std::slice::from_ref(&child)) {
                         continue;
                     }
-                    segment.flush(&mut columns);
+                    segment.flush(&mut out, ruby, props, align);
                 }
                 if kind == Role::Base {
                     segment.split_base(true);
@@ -171,45 +237,109 @@ pub(super) fn segments(
             }
         }
     }
-    segment.flush(&mut columns);
+    segment.flush(&mut out, ruby, props, align);
+    out
+}
 
-    let mut out = Vec::new();
-    for column in columns {
-        if column.annotations.is_empty() {
-            out.extend(column.base);
-            out.extend(column.separator);
+fn annotation_level(
+    children: Vec<BoxNode>,
+    props: &ResolvedProps,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    under: bool,
+    align: TextAlign,
+) -> Level {
+    if !children
+        .iter()
+        .any(|child| role(styles, child) == Role::Text)
+    {
+        return if only_collapsible_whitespace(&children) {
+            Level::Units(Vec::new())
+        } else {
+            Level::Span(Annotation {
+                row: row(children, props, align),
+                under,
+            })
+        };
+    }
+    let mut units = Vec::new();
+    let mut anonymous = Vec::new();
+    for child in children {
+        if role(styles, &child) != Role::Text {
+            anonymous.push(child);
             continue;
         }
-        let mut inline = BoxNode::new(
-            BoxKind::InlineBlock,
-            Some(ruby),
-            ResolvedProps {
-                display: Display::InlineBlock,
-                font: props.font.clone(),
-                direction: props.direction,
-                visibility: props.visibility,
-                ..Default::default()
-            },
-        );
-        let mut below = Vec::new();
-        for annotation in column.annotations {
-            let annotation_props = annotation.content.props.clone();
-            let row = row(vec![annotation.content], &annotation_props, align);
-            if annotation.under {
-                below.push(row);
-            } else {
-                inline.children.push(row);
-            }
+        if !only_collapsible_whitespace(&anonymous) {
+            units.push(Annotation {
+                row: row(std::mem::take(&mut anonymous), props, align),
+                under,
+            });
         }
-        // The closest annotation level is first in the source.
-        inline.children.reverse();
-        inline.ruby_base_row = Some(inline.children.len());
-        inline.children.push(row(column.base, props, align));
-        inline.children.extend(below);
-        out.push(inline);
-        out.extend(column.separator);
+        anonymous.clear();
+        units.push(annotation(child, under, align));
     }
-    out
+    if !only_collapsible_whitespace(&anonymous) {
+        units.push(Annotation {
+            row: row(anonymous, props, align),
+            under,
+        });
+    }
+    Level::Units(units)
+}
+
+fn annotation(child: BoxNode, under: bool, align: TextAlign) -> Annotation {
+    let props = child.props.clone();
+    Annotation {
+        row: row(vec![child], &props, align),
+        under,
+    }
+}
+
+fn ruby_column(
+    ruby: NodeId,
+    props: &ResolvedProps,
+    base: BoxNode,
+    annotations: Vec<Annotation>,
+) -> BoxNode {
+    let mut inline = BoxNode::new(
+        BoxKind::InlineBlock,
+        Some(ruby),
+        ResolvedProps {
+            display: Display::InlineBlock,
+            font: props.font.clone(),
+            direction: props.direction,
+            visibility: props.visibility,
+            ..Default::default()
+        },
+    );
+    let mut below = Vec::new();
+    for annotation in annotations {
+        if annotation.under {
+            below.push(annotation.row);
+        } else {
+            inline.children.push(annotation.row);
+        }
+    }
+    // The closest annotation level is first in the source.
+    inline.children.reverse();
+    inline.ruby_base_row = Some(inline.children.len());
+    inline.children.push(base);
+    inline.children.extend(below);
+    inline
+}
+
+/// Rows with one cell per column share widths. Odd tracks keep inter-base
+/// space separate so spanning annotations expand only the ruby columns.
+fn track_row(
+    columns: usize,
+    props: &ResolvedProps,
+    mut cell: impl FnMut(usize, bool) -> BoxNode,
+) -> BoxNode {
+    let mut result = row(Vec::new(), props, TextAlign::Start);
+    result.ruby_track_row = true;
+    result.children = (0..2 * columns - 1)
+        .map(|track| cell(track / 2, track % 2 != 0))
+        .collect();
+    result
 }
 
 fn split_container(container: BoxNode, out: &mut Vec<BoxNode>) {

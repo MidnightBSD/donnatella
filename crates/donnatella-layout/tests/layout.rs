@@ -2150,6 +2150,40 @@ fn ruby_supports_legacy_annotation_levels_and_under_position() {
 }
 
 #[test]
+fn ruby_anonymous_annotation_spans_all_columns_with_separate_levels() {
+    let tree = layout(
+        "<p><ruby><rb>A</rb><rb>BC</rb><rtc><rt>x</rt><rt>y</rt></rtc>         <rtc>longspan</rtc><rtc class=under>below</rtc></ruby> tail</p>",
+        "p { margin: 0 } .under { ruby-position: under }",
+        52.0,
+    );
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    let center = |word| { let b = text(word); b.x + b.width / 2.0 };
+    assert!((text("A").y - text("BC").y).abs() < 0.01);
+    assert!((center("A") - center("x")).abs() < 0.01);
+    assert!((center("BC") - center("y")).abs() < 0.01);
+    assert!(text("longspan").y < text("x").y && text("x").y < text("A").y);
+    assert!(text("A").y < text("below").y && text("below").y < text("tail").y);
+    let midpoint = (text("A").x + text("BC").x + text("BC").width) / 2.0;
+    assert!((midpoint - center("longspan")).abs() < 0.01);
+    assert!((midpoint - center("below")).abs() < 0.01);
+    assert!(text("BC").x > text("A").x + text("A").width);
+}
+
+#[test]
+fn xhtml_ruby_span_keeps_base_columns_together() {
+    let doc = donnatella_xml::parse(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><body><ruby><rb>one</rb> <rb>two</rb>         <rtc><span>both</span></rtc></ruby></body></html>",
+    ).unwrap();
+    let tree = build_and_layout(&doc, "body { margin: 0 }", 30.0, &MockMetrics);
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    let (first, second, span) = (text("one"), text("two"), text("both"));
+    assert!(span.y < first.y);
+    assert!((first.y - second.y).abs() < 0.01);
+    assert!(second.x >= first.x + first.width + 7.9);
+    assert!((span.x + span.width / 2.0 - (first.x + second.x + second.width) / 2.0).abs() < 0.01);
+}
+
+#[test]
 fn xhtml_ruby_lays_out_and_wraps_paired_columns() {
     let doc = donnatella_xml::parse(
         "<html xmlns='http://www.w3.org/1999/xhtml'><body><p><ruby>AB<rt>one</rt>CD<rt>two</rt></ruby></p></body></html>",

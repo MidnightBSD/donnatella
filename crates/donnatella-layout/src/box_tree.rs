@@ -1114,6 +1114,8 @@ pub struct BoxNode {
     pub fieldset: Option<FieldsetLayout>,
     /// The base row of an inline ruby column, used for baseline alignment.
     pub(crate) ruby_base_row: Option<usize>,
+    /// A ruby segment row with one cell per shared column or separator track.
+    pub(crate) ruby_track_row: bool,
     pub element: Option<NodeId>,
     /// Originating element for generated boxes that have no DOM node of their own.
     pub(crate) generated_from: Option<NodeId>,
@@ -1218,6 +1220,7 @@ impl BoxNode {
             dialog_box: None,
             fieldset: None,
             ruby_base_row: None,
+            ruby_track_row: false,
             element,
             generated_from: None,
             children: Vec::new(),

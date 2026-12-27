@@ -1043,13 +1043,20 @@ columns. Bases align with surrounding text, columns can wrap as a unit, and
 explicit and omitted `rb`, `rt`, `rp`, and `rtc` endings. Parenthetical
 `rp` fallback stays in the DOM and is hidden in the default rendering.
 Explicit base and annotation display roles and separate `rtc` levels are
-supported for simple pairings.
+supported. An anonymous annotation in a text container spans the paired
+base columns. A wide spanning annotation shares its extra width among
+those columns, and the segment stays together when the line wraps.
+Per-column annotations and spanning annotations share the same widths and
+can appear on either side of the base. GTK smoke testing verified pixel
+placement, a trusted click on the spanning annotation, and form submission.
 
-Three selected CSS Ruby reftests at WPT revision `078ddfbdf5` matched
-pixel-for-pixel (`ruby-annotation-pairing-001`, `rb-display-001`, and
-`rt-display-001`). `rbc-rtc-basic-001` still differs. Annotation spans across
-multiple bases, annotation overhang, vertical writing, and the full CSS
-ruby alignment and decoration model remain incomplete.
+At WPT revision `078ddfbdf5`, 44 of 141 CSS Ruby reftest comparisons pass,
+up from 43. `nested-ruby-pairing-001` now matches pixel-for-pixel, and
+`ruby-span-001` still matches. `rbc-rtc-basic-001` improved from 1,772 to
+1,060 differing pixels and still exceeds its 328-pixel tolerance.
+Explicit partial spans, annotation overhang, vertical writing, and the
+full ruby alignment and decoration model remain open.
+[CSS Ruby annotation pairing](https://drafts.csswg.org/css-ruby-1/#ruby-pairing).
 
 ## HTML disclosure elements
 

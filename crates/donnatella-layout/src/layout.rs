@@ -1939,6 +1939,9 @@ fn area_size(sizes: &[f64], offsets: &[f64], start: usize, span: usize, gap: f64
 
 /// Minimum content width: the widest unbreakable word (plus padding/border).
 fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    if let Some((_, width)) = ruby_segment_widths(b, l) {
+        return width;
+    }
     match b.kind {
         BoxKind::Marker => {
             let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
@@ -2143,6 +2146,64 @@ fn last_inline_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
         return first_table_baseline(node, l);
     }
     node.children.iter().rev().find_map(|child| last_inline_baseline(child, l))
+}
+
+/// Shared track widths for a segment with at least one spanning annotation.
+fn ruby_segment_widths(node: &BoxNode, l: &Layout) -> Option<(Vec<f64>, f64)> {
+    let base = node.children.get(node.ruby_base_row?)?;
+    if !base.ruby_track_row { return None; }
+    let mut widths = vec![0.0f64; base.children.len()];
+    let mut span_width = 0.0f64;
+    for row in &node.children {
+        if row.ruby_track_row {
+            for (width, cell) in widths.iter_mut().zip(&row.children) {
+                *width = width.max(max_content_width(cell, l));
+            }
+        } else {
+            span_width = span_width.max(max_content_width(row, l));
+        }
+    }
+    let column_width: f64 = widths.iter().sum();
+    let extra = (span_width - column_width).max(0.0) / widths.len().div_ceil(2) as f64;
+    for width in widths.iter_mut().step_by(2) {
+        *width += extra;
+    }
+    Some((widths, span_width.max(column_width)))
+}
+
+/// Lay out separate annotation rows and base rows with their shared column widths.
+fn layout_ruby_segment(
+    node: &mut BoxNode, x: f64, y: f64, width: f64, tracks: &[f64], l: &Layout, cb: Cb,
+) {
+    let mut top = y;
+    for row in &mut node.children {
+        if !row.ruby_track_row {
+            top += layout_block_f(row, x, top, width, l, &mut Vec::new(), cb);
+            continue;
+        }
+        let mut left = x;
+        for (cell, &width) in row.children.iter_mut().zip(tracks) {
+            layout_block_f(cell, left, top, width, l, &mut Vec::new(), cb);
+            left += width;
+        }
+        let baseline = row.children.iter().filter_map(|cell| last_inline_baseline(cell, l))
+            .reduce(f64::max);
+        if let Some(baseline) = baseline {
+            for cell in &mut row.children {
+                if let Some(current) = last_inline_baseline(cell, l) {
+                    translate(cell, 0.0, baseline - current);
+                }
+            }
+        }
+        row.x = x;
+        row.y = top;
+        row.width = width;
+        row.height = row.children.iter().map(|cell| cell.y + cell.height - top)
+            .fold(0.0, f64::max);
+        top += row.height;
+    }
+    node.width = width;
+    node.height = top - y;
 }
 
 /// Align each ruby column by its base and leave space for both annotation sides.
@@ -3426,6 +3487,9 @@ fn fixed_width(props: &ResolvedProps) -> Option<Length> {
 /// shrink-to-fit sizing of absolutely positioned boxes with `width: auto`.
 /// Inline-level children share one whitespace collapse context.
 fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    if let Some((_, width)) = ruby_segment_widths(b, l) {
+        return width;
+    }
     if let Some(w) = fixed_width(&b.props) {
         return l.resolve_len(&w, &b.props, None);
     }
@@ -4546,16 +4610,20 @@ impl<'f> LineBuilder<'f> {
                     cx += w;
                     continue;
                 }
-                // lay out the inline-block's contents shrink-to-fit at width w
-                let p = ib.props.clone();
-                let hpb = l.resolve_len(&p.padding[3], &p, Some(w))
-                    + l.resolve_len(&p.padding[1], &p, Some(w))
-                    + l.resolve_len(&p.border_width[3], &p, None)
-                    + l.resolve_len(&p.border_width[1], &p, None);
-                ib.props.margin = [Length::Px(0.0); 4];
-                ib.props.width = Some(Length::Px((w - hpb).max(0.0)));
-                let mut tmp_floats = Vec::new();
-                layout_block_f(&mut ib, cx, self.line_y, w, l, &mut tmp_floats, cb);
+                if let Some((tracks, _)) = ruby_segment_widths(&ib, l) {
+                    layout_ruby_segment(&mut ib, cx, self.line_y, w, &tracks, l, cb);
+                } else {
+                    // lay out the inline-block's contents shrink-to-fit at width w
+                    let p = ib.props.clone();
+                    let hpb = l.resolve_len(&p.padding[3], &p, Some(w))
+                        + l.resolve_len(&p.padding[1], &p, Some(w))
+                        + l.resolve_len(&p.border_width[3], &p, None)
+                        + l.resolve_len(&p.border_width[1], &p, None);
+                    ib.props.margin = [Length::Px(0.0); 4];
+                    ib.props.width = Some(Length::Px((w - hpb).max(0.0)));
+                    let mut tmp_floats = Vec::new();
+                    layout_block_f(&mut ib, cx, self.line_y, w, l, &mut tmp_floats, cb);
+                }
                 ib.kind = BoxKind::InlineBlock;
                 ib.x = cx;
                 ib.y = self.line_y;
