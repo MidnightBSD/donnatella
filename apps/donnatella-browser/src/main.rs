@@ -56,7 +56,7 @@ use forms::{build_submission_with_files, default_submitter, dialog_submission, e
 use webview::{PageState, WebView};
 use donnatella_js::{JsEngine, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptActions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "media")]
 use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender};
@@ -2268,7 +2268,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         let mut iframe_loads = frame_loading::FrameLoads::default();
         iframe_loads.window_loaded = window_loaded;
-        let has_children = ["iframe", "object"].iter().any(|tag| {
+        let has_children = ["iframe", "object", "embed"].iter().any(|tag| {
             !engine.host.doc.borrow().get_elements_by_tag_name(tag).is_empty()
         });
         if !iframe_loads.window_loaded && !has_children {
@@ -2518,7 +2518,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         if shown != request.seq {
             load_repaints = 0;
         }
-        let retry = (!iframe_loads.window_loaded || ["iframe", "object"].iter().any(|tag| {
+        let retry = (!iframe_loads.window_loaded || ["iframe", "object", "embed"].iter().any(|tag| {
             !engine.host.doc.borrow().get_elements_by_tag_name(tag).is_empty()
         })).then(|| {
             let mut retry = request.clone();
@@ -2592,13 +2592,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         } = embedded::load_object_resources(
             &doc,
             Some(&page_styles),
-            &|u| {
+            &|kind, u| {
                 let request = donnatella_net::Url::parse(u).ok()?;
                 let response = match request.scheme() {
                     "http" | "https" => donnatella_net::fetch_http_with(&image_client, u),
                     _ => donnatella_net::fetch_with(&image_client, u),
                 }.ok()?;
-                if !(200..300).contains(&response.status) { return None; }
+                if kind == embedded::EmbeddedKind::Object && !(200..300).contains(&response.status) {
+                    return None;
+                }
                 Some(embedded::EmbeddedResponse::from_fetch(response, ""))
             },
             &iframe_urls,
@@ -2608,7 +2610,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &mut object_cache,
         );
         let object_image_nodes = object_images.keys().copied().collect();
-        let loaded_objects = object_images.keys().chain(object_documents.keys()).copied().collect();
+        let loaded_objects: HashSet<_> = object_images.keys().chain(object_documents.keys()).copied().collect();
         images.extend(object_images);
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
             (node, donnatella_render::Image {
@@ -2642,6 +2644,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         element_sizes.extend(deferred.keys().map(|&node| (node, (0, 0))));
         element_sizes.extend(object_documents.iter().map(|(&node, child)| (node, child.natural_size)));
         element_sizes.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
+        engine.set_embed_intrinsic_sizes(element_sizes.iter().filter_map(|(&node, &size)| {
+            (loaded_objects.contains(&node) && doc.is_html_element(node, "embed"))
+                .then(|| (node, (doc.embed_resource_revision(node), size)))
+        }).collect());
         let (mut tree, markers) = donnatella_render::layout_styled_page(
             &doc,
             &page_styles,
@@ -2695,6 +2701,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         }
         children.retain(|node| child_documents.contains_key(&node) || object_documents.contains_key(&node));
+        for node in doc.get_elements_by_tag_name("embed") {
+            if doc.is_html_element(node, "embed") && !object_documents.contains_key(&node) {
+                engine.set_embed_document(node, doc.embed_resource_revision(node), None);
+            }
+        }
         let mut child_slots = Vec::new();
         let mut child_content = Vec::new();
         if !child_documents.is_empty() || !object_documents.is_empty() || !iframe_loads.deferred().is_empty() {
@@ -2723,6 +2734,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 if doc.is_html_element(node, "object") {
                     engine.set_object_document(node, doc.object_resource_revision(node), children.document_realm(node));
+                } else if doc.is_html_element(node, "embed") {
+                    engine.set_embed_document(node, doc.embed_resource_revision(node), children.document_realm(node));
                 }
                 child_slots.push(slot.clone());
                 let mut frame = child.into_frame(slot);

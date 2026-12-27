@@ -2591,9 +2591,9 @@ explicit audio/video MIME type and `data` URL, or an `embed` with such a
 HTML media. Object fallback children remain rendered until playback begins;
 links and controls in fallback retain their own interaction, and fallback
 remains available when the resource fails or media support is disabled.
-Unspecified MIME types, plugin formats, autoplay and embedded-document objects
-are not supported. Video-only WebM playback and pause were checked for both
-object and embed in isolated Xvfb; audio output was not tested.
+Media playback requires an explicit MIME type. Plugin formats and autoplay
+remain open. Video-only WebM playback and pause were checked for both object
+and embed in isolated Xvfb. Audio output was not tested.
 
 ## Object documents and images
 
@@ -2928,8 +2928,28 @@ document, and sandboxed or cross-origin documents follow the iframe's
 origin policy. Blank and `srcdoc` documents inherit the embedding base
 and use their own `about:` URLs. SVG document access requires an
 `image/svg+xml` response. Live navigation for nested embedded documents
-and `javascript:` frame source navigation remain open. SVG document access
-through `embed` also remains open.
+and `javascript:` frame source navigation remain open.
+
+GTK loads HTML, XHTML, XML, SVG, plain text, and supported raster images
+in `embed` elements in the outer document. The response MIME type determines
+the document type. SVG and raster images contribute intrinsic dimensions.
+An embed without source or type attributes or inside media fallback takes
+up no space. An active embed can load inside object fallback.
+`HTMLEmbedElement.getSVGDocument()` returns the live same-origin
+`image/svg+xml` document. A source or type mutation invalidates the old
+association. Cross-origin and opaque responses are inaccessible through
+the getter. An embed's load handler runs after the child document scripts
+at initial load, and a network failure also produces a load event.
+
+Isolated GTK tests checked live SVG updates and source replacement in HTML
+and XHTML, origin filtering, raster pixels in object fallback and in a
+standalone embed, and the load event for an HTTP 404 response. At WPT revision `078ddfbdf5`, the SVG MIME
+checks, parser callback, and source-change sizing checks passed with a
+local assertion shim. The MIME fixture's Blob URLs used loopback HTTP
+responses. The SVG-to-blank sizing fixture passed after explicitly looking
+up the element by ID because named window properties remain open.
+Live nested embeds, Blob URLs, and obsolete plugins remain open.
+[HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
 
 Frame and iframe scripts get the ancestor WindowProxy from `parent` and
 `top`. A same-origin caller also gets the embedding element through

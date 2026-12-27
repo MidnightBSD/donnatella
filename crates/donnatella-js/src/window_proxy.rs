@@ -98,7 +98,7 @@ impl WindowTarget {
         }
         let valid = self.container.get().is_none_or(|(node, container)| {
             host.doc.try_borrow().is_ok_and(|doc| match container {
-                Container::Frame(_) => container.is_current(&doc, node),
+                Container::Frame(_) | Container::Embed(_) => container.is_current(&doc, node),
                 Container::Object(_) => {
                     doc.is_live_node(node)
                         && doc.is_connected(node)
@@ -280,6 +280,9 @@ impl WindowProxy {
         let link = &target.data().container;
         match (link.get(), container) {
             (Some((existing, Container::Frame(a))), Container::Frame(b)) => {
+                existing == node && a == b
+            }
+            (Some((existing, Container::Embed(a))), Container::Embed(b)) => {
                 existing == node && a == b
             }
             (Some((existing, Container::Object(_))), Container::Object(_)) if existing == node => {

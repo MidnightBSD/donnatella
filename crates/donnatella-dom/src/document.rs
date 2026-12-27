@@ -63,8 +63,7 @@ pub struct Document {
     legacy_isindex_inputs: std::collections::BTreeSet<NodeId>,
     legacy_xhtml_transitional: bool,
     activated_object_declarations: BTreeSet<NodeId>,
-    object_nodes: BTreeSet<NodeId>,
-    object_resource_revisions: BTreeMap<NodeId, u64>,
+    embedded_resource_revisions: BTreeMap<NodeId, u64>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
@@ -145,8 +144,7 @@ impl Document {
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
             activated_object_declarations: BTreeSet::new(),
-            object_nodes: BTreeSet::new(),
-            object_resource_revisions: BTreeMap::new(),
+            embedded_resource_revisions: BTreeMap::new(),
             frame_connections: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
@@ -291,13 +289,38 @@ impl Document {
 
     /// Generation of an object resource and its connection to this document.
     pub fn object_resource_revision(&self, node: NodeId) -> u64 {
-        self.object_resource_revisions.get(&node).copied().unwrap_or_default()
+        self.embedded_resource_revision(node, "object")
     }
 
-    fn bump_object_resource_revision(&mut self, node: NodeId) {
-        if self.object_nodes.contains(&node) {
-            let revision = self.object_resource_revisions.entry(node).or_default();
+    /// Generation of an embed resource and its connection to this document.
+    pub fn embed_resource_revision(&self, node: NodeId) -> u64 {
+        self.embedded_resource_revision(node, "embed")
+    }
+
+    /// Whether an HTML embed has no resource attributes or is inside a
+    /// replaced element whose fallback cannot activate it.
+    pub fn embed_represents_nothing(&self, node: NodeId) -> bool {
+        (!self.has_attribute(node, "src") && !self.has_attribute(node, "type"))
+            || std::iter::successors(self.flat_parent(node), |&id| self.flat_parent(id))
+                .any(|id| ["audio", "video", "embed"].iter().any(|tag| self.is_html_element(id, tag)))
+    }
+
+    fn embedded_resource_revision(&self, node: NodeId, tag: &str) -> u64 {
+        self.embedded_resource_revisions.get(&node).copied()
+            .filter(|_| self.is_html_element(node, tag)).unwrap_or_default()
+    }
+
+    fn bump_embedded_resource_revision(&mut self, node: NodeId) {
+        if let Some(revision) = self.embedded_resource_revisions.get_mut(&node) {
             *revision = revision.wrapping_add(1);
+        }
+    }
+
+    fn embedded_resource_attribute_changed(&mut self, node: NodeId, name: &str) {
+        if name == "type" || name == "data" && self.is_html_element(node, "object")
+            || name == "src" && self.is_html_element(node, "embed")
+        {
+            self.bump_embedded_resource_revision(node);
         }
     }
 
@@ -404,8 +427,8 @@ impl Document {
             parent: None,
             children: Vec::new(),
         });
-        if self.is_html_element(id, "object") {
-            self.object_nodes.insert(id);
+        if self.is_html_element(id, "object") || self.is_html_element(id, "embed") {
+            self.embedded_resource_revisions.insert(id, 0);
         }
         if self.is_frame_element(id) {
             self.frame_connections.insert(id, FrameConnection::default());
@@ -513,12 +536,12 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
-            if (!self.object_nodes.is_empty() || !self.frame_connections.is_empty())
+            if (!self.embedded_resource_revisions.is_empty() || !self.frame_connections.is_empty())
                 && self.is_connected(child)
             {
-                let objects: Vec<_> = self.object_nodes.iter().copied()
+                let resources: Vec<_> = self.embedded_resource_revisions.keys().copied()
                     .filter(|&node| self.is_shadow_including_descendant(node, child)).collect();
-                for object in objects { self.bump_object_resource_revision(object); }
+                for node in resources { self.bump_embedded_resource_revision(node); }
                 let frames: Vec<_> = self.frame_connections.keys().copied()
                     .filter(|&node| self.is_shadow_including_descendant(node, child)).collect();
                 for frame in frames {
@@ -1034,9 +1057,8 @@ impl Document {
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
             // Activation belongs to the document that processed the reference.
             source.activated_object_declarations.remove(&id);
-            if source.object_nodes.remove(&id) { self.object_nodes.insert(mapped); }
-            if let Some(revision) = source.object_resource_revisions.remove(&id) {
-                self.object_resource_revisions.insert(mapped, revision);
+            if let Some(revision) = source.embedded_resource_revisions.remove(&id) {
+                self.embedded_resource_revisions.insert(mapped, revision);
             }
             if source.frame_connections.remove(&id).is_some() {
                 self.frame_connections.insert(mapped, FrameConnection::default());
@@ -1207,8 +1229,8 @@ impl Document {
             (false, true)
         };
         if null_namespace && name_lc == "commandfor" { self.bump_commandfor_revision(id); }
-        if null_namespace && matches!(name_lc.as_str(), "data" | "type") {
-            self.bump_object_resource_revision(id);
+        if null_namespace {
+            self.embedded_resource_attribute_changed(id, &name_lc);
         }
         self.update_null_namespace_attribute(id, &name_lc, replaced);
         self.finish_slot_assignment_change(slots);
@@ -1233,9 +1255,7 @@ impl Document {
         };
         if let Some(slots) = slots {
             if name == "commandfor" { self.bump_commandfor_revision(id); }
-            if matches!(name.as_str(), "data" | "type") {
-                self.bump_object_resource_revision(id);
-            }
+            self.embedded_resource_attribute_changed(id, &name);
             self.update_null_namespace_attribute(id, &name, replaced);
             self.finish_slot_assignment_change(slots);
         }
@@ -1310,8 +1330,8 @@ impl Document {
             if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
                 let removed = attributes.remove(pos);
                 if removed.namespace.is_none() && removed.name == "commandfor" { self.bump_commandfor_revision(id); }
-                if removed.namespace.is_none() && matches!(removed.name.as_str(), "data" | "type") {
-                    self.bump_object_resource_revision(id);
+                if removed.namespace.is_none() {
+                    self.embedded_resource_attribute_changed(id, &removed.name);
                 }
                 if removed.name == "declare" && removed.namespace.is_none() {
                     self.activated_object_declarations.remove(&id);

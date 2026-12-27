@@ -86,10 +86,10 @@ pub(crate) fn dispatch_with_trust(
     if matches!(event.kind, "load" | "error") && !event.bubbles && !event.cancelable
         && matches!(&detail, EventDetail::None) && {
             let doc = host.doc.borrow();
-            doc.is_live_node(node) && doc.is_html_element(node, "object")
+            doc.is_live_node(node) && (doc.is_html_element(node, "object") || doc.is_html_element(node, "embed"))
         }
     {
-        let object = crate::bindings::object_resource_event(ctx, host, event.kind, trusted)?;
+        let object = crate::bindings::embedded_resource_event(ctx, host, event.kind, trusted)?;
         return Ok(!dispatch_object(ctx, host, node, &object)?);
     }
     let composed = is_composed_ui_event(event.kind);

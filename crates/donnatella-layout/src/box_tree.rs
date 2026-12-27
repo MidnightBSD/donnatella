@@ -3486,8 +3486,12 @@ fn build_children_with(
                     // Columns are metadata on the surrounding table box.
                     continue;
                 }
-                if style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"))
-                    && !REPLACED.contains(&name.as_str())
+                let embed = doc.is_html_element(child, "embed");
+                let display_contents = style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"));
+                if embed && (display_contents || doc.embed_represents_nothing(child)) {
+                    continue;
+                }
+                if display_contents && !REPLACED.contains(&name.as_str())
                     && !(doc.is_html_element(child, "object") && images.objects.contains(&child))
                 {
                     if is_gauge {
@@ -3522,7 +3526,7 @@ fn build_children_with(
                         _ => BoxKind::Inline,
                     }
                 };
-                let has_children = !is_gauge && !inline_svg && matches!(
+                let has_children = !is_gauge && !inline_svg && !embed && matches!(
                     kind,
                     BoxKind::Block
                         | BoxKind::Inline
@@ -3679,13 +3683,13 @@ fn build_children_with(
                     let (natural, attributes) = inline_svg_size(doc, child);
                     b.natural_size = Some(natural);
                     b.attr_size = Some(attributes);
-                } else if b.kind == BoxKind::Replaced && name != "img" && !loaded_object {
+                } else if b.kind == BoxKind::Replaced && name != "img" && !loaded_object && !embed {
                     apply_control_appearance(doc, child, name, &mut b);
                     if b.control_appearance.kind == ControlKind::Range {
                         b.control_appearance.range_start = Some(style.inline_start());
                     }
                 }
-                if loaded_object {
+                if loaded_object || embed {
                     b.natural_size = images.replaced.get(&child).map(|&(w, h)| (f64::from(w), f64::from(h)));
                     if images.object_images.contains(&child) {
                         b.props.image_insets = Some([0.0; 4]);
@@ -3716,7 +3720,7 @@ fn build_children_with(
                     }
                 }
                 if b.kind == BoxKind::Replaced
-                    && (doc.is_html_element(child, "embed") || doc.is_html_element(child, "iframe"))
+                    && (embed || doc.is_html_element(child, "iframe"))
                 {
                     let dimension = |name| doc.get_attribute(child, name)
                         .and_then(|value| value.trim().parse::<u32>().ok()).map_or(0.0, f64::from);

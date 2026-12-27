@@ -3,6 +3,37 @@
 use donnatella_dom::{serialize_document, Document, Namespace, NodeKind, DOCUMENT_NODE};
 
 #[test]
+fn embed_resource_revision_tracks_its_source_type_and_connection() {
+    let mut doc = Document::new();
+    let root = doc.create_element("html", Namespace::Html);
+    let wrapper = doc.create_element("div", Namespace::Html);
+    let embed = doc.create_element("embed", Namespace::Html);
+    let object = doc.create_element("object", Namespace::Html);
+    doc.append_child(DOCUMENT_NODE, root);
+    doc.append_child(root, wrapper);
+    doc.append_child(wrapper, embed);
+    doc.append_child(wrapper, object);
+
+    let initial = doc.embed_resource_revision(embed);
+    doc.set_attribute(embed, "data", "unused");
+    doc.set_attribute(object, "src", "unused");
+    assert_eq!(doc.embed_resource_revision(embed), initial);
+    assert_eq!(doc.object_resource_revision(object), 0);
+    doc.set_attribute(embed, "src", "child.svg");
+    assert_eq!(doc.embed_resource_revision(embed), initial + 1);
+    doc.set_attribute_ns(embed, donnatella_dom::Attribute {
+        name: "type".to_owned(), prefix: None, namespace: None, value: "image/svg+xml".to_owned(),
+    });
+    assert_eq!(doc.embed_resource_revision(embed), initial + 2);
+    doc.remove_attribute(embed, "src");
+    assert_eq!(doc.embed_resource_revision(embed), initial + 3);
+    doc.detach(wrapper);
+    doc.append_child(root, wrapper);
+    assert_eq!(doc.embed_resource_revision(embed), initial + 4);
+    assert_eq!(doc.object_resource_revision(object), 1);
+}
+
+#[test]
 fn frame_initialization_keeps_connection_settings_through_bootstrap_and_moves() {
     let mut doc = Document::new();
     let root = doc.create_element("html", Namespace::Html);

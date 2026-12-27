@@ -14,6 +14,7 @@ use crate::{DomHost, Origin, origin::caller_origin};
 #[derive(Clone, Copy)]
 pub(crate) enum Container {
     Object(u64),
+    Embed(u64),
     Frame(u64),
 }
 
@@ -26,6 +27,9 @@ impl Container {
             Self::Object(revision) => {
                 doc.is_html_element(node, "object")
                     && doc.object_resource_revision(node) == revision
+            }
+            Self::Embed(revision) => {
+                doc.is_html_element(node, "embed") && doc.embed_resource_revision(node) == revision
             }
             Self::Frame(epoch) => {
                 doc.is_frame_element(node) && doc.frame_connection_epoch(node) == epoch
@@ -56,15 +60,17 @@ pub(super) fn install(
     interface: metadata::Interface,
     ctx: &mut Context,
 ) -> JsResult2<()> {
-    metadata::install_accessors(
-        prototype,
-        interface,
-        &[
-            ("contentDocument", content_document, None),
-            ("contentWindow", content_window, None),
-        ],
-        ctx,
-    )?;
+    if interface != metadata::Interface::Embed {
+        metadata::install_accessors(
+            prototype,
+            interface,
+            &[
+                ("contentDocument", content_document, None),
+                ("contentWindow", content_window, None),
+            ],
+            ctx,
+        )?;
+    }
     if interface == metadata::Interface::Frame {
         return Ok(());
     }

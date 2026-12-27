@@ -61,6 +61,7 @@ pub(crate) struct Geometry {
     /// Original stylesheet responses, reused when viewport or sheet state changes.
     sheets: RefCell<HashMap<String, Option<String>>>,
     cache: Option<Boxes>,
+    embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
     styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     spent: Duration,
     pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
@@ -81,6 +82,7 @@ impl Default for Geometry {
             stylesheet_loader: None,
             sheets: RefCell::default(),
             cache: None,
+            embed_sizes: HashMap::new(),
             styles: BTreeMap::new(),
             spent: Duration::ZERO,
             element_scroll: HashMap::new(),
@@ -112,6 +114,15 @@ impl Geometry {
 }
 
 impl crate::JsEngine {
+    /// Install intrinsic sizes from the browser's current embed responses.
+    pub fn set_embed_intrinsic_sizes(&self, sizes: HashMap<NodeId, (u64, (u32, u32))>) {
+        let mut geometry = self.host.geometry.borrow_mut();
+        if geometry.embed_sizes != sizes {
+            geometry.embed_sizes = sizes;
+            geometry.cache = None;
+        }
+    }
+
     pub fn set_stylesheet_loader(&self, loader: Loader) {
         let allow_files = self.host.allow_local_files.get();
         let mut geometry = self.host.geometry.borrow_mut();
@@ -309,6 +320,10 @@ impl DomHost {
             }
         }
         drop(requests);
+        sizes.extend(geometry.embed_sizes.iter().filter_map(|(&node, &(revision, size))| {
+            (doc.is_live_node(node) && doc.is_html_element(node, "embed")
+                && doc.embed_resource_revision(node) == revision).then_some((node, size))
+        }));
         let width = geometry.width;
         let height = geometry.height;
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);

@@ -620,6 +620,7 @@ pub(crate) enum InlineSource {
     FrameUrl(Option<String>, u64),
     IframeUrl(Option<String>, u64),
     IframeSrcdoc(String, u64),
+    Embed(u64),
     Object {
         data: Option<String>,
         media_type: Option<String>,
@@ -639,6 +640,8 @@ impl InlineSource {
             Some(Self::FrameUrl(attr("src"), doc.frame_connection_epoch(node)))
         } else if doc.is_html_element(node, "object") {
             Some(Self::Object { data: attr("data"), media_type: attr("type") })
+        } else if doc.is_html_element(node, "embed") {
+            Some(Self::Embed(doc.embed_resource_revision(node)))
         } else {
             None
         }
@@ -661,6 +664,8 @@ impl InlineSource {
             Self::IframeSrcdoc(srcdoc, connection) => doc.is_html_element(node, "iframe")
                 && *connection == doc.iframe_connection_epoch(node)
                 && Some(srcdoc.as_str()) == attr("srcdoc"),
+            Self::Embed(revision) => doc.is_html_element(node, "embed")
+                && *revision == doc.embed_resource_revision(node),
             Self::Object { data, media_type } => doc.is_html_element(node, "object")
                 && data.as_deref() == attr("data") && media_type.as_deref() == attr("type"),
         }
@@ -673,20 +678,24 @@ impl InlineSource {
 pub(crate) struct InlineTarget {
     path: NodePath,
     kind: &'static str,
-    frame_connection: u64,
+    connection_revision: u64,
     attributes: [Option<String>; 7],
 }
 
 impl InlineTarget {
     pub(crate) fn from_document(doc: &Document, node: NodeId) -> Option<Self> {
         if doc.in_dormant_object_declaration(node) { return None; }
-        let kind = ["frame", "iframe", "object"].into_iter().find(|name| doc.is_html_element(node, name))?;
+        let kind = ["frame", "iframe", "object", "embed"].into_iter().find(|name| doc.is_html_element(node, name))?;
         let attributes = ["name", "id", "src", "srcdoc", "data", "type", "sandbox"]
             .map(|attr| doc.get_attribute(node, attr).map(str::to_owned));
         Some(Self {
             path: node_path(doc, node),
             kind,
-            frame_connection: doc.frame_connection_epoch(node),
+            connection_revision: if kind == "embed" {
+                doc.embed_resource_revision(node)
+            } else {
+                doc.frame_connection_epoch(node)
+            },
             attributes,
         })
     }
@@ -799,7 +808,7 @@ impl Focus {
         }
         match self {
             Self::Frameset(_) => doc.is_html_element(node, "frame"),
-            Self::Inline(_) => doc.is_html_element(node, "iframe") || doc.is_html_element(node, "object"),
+            Self::Inline(_) => ["iframe", "object", "embed"].iter().any(|tag| doc.is_html_element(node, tag)),
         }
     }
 

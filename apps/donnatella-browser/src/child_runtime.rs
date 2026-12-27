@@ -794,7 +794,8 @@ impl ChildDocuments {
                 .to_owned(),
         };
         if self.slots.get(&node).is_none_or(|child| child.key != key) {
-            let same_connection = self.slots.get(&node)
+            let replaces_embed = matches!(source, Source::Object(source) if source.kind == embedded::EmbeddedKind::Embed);
+            let same_connection = !replaces_embed && self.slots.get(&node)
                 .is_some_and(|child| child.key.frame_connection == frame_connection);
             let window = same_connection.then(|| self.document_realm(node))
                 .flatten().and_then(DocumentRealm::window_proxy).cloned();

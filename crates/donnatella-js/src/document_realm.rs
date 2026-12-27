@@ -201,6 +201,11 @@ impl JsEngine {
         self.set_child_document(node, Container::Object(revision), child);
     }
 
+    /// Register the live document committed by the current embed resource.
+    pub fn set_embed_document(&self, node: NodeId, revision: u64, child: Option<&DocumentRealm>) {
+        self.set_child_document(node, Container::Embed(revision), child);
+    }
+
     /// Commit a child to the iframe's current connection.
     pub fn set_iframe_document(&self, node: NodeId, child: Option<&DocumentRealm>) {
         let is_iframe = {
@@ -1049,6 +1054,121 @@ mod object_tests {
         doc.set_url(Some(url.to_owned()));
         doc.content_type = Some(mime);
         doc
+    }
+
+    #[test]
+    fn embed_get_svg_document_requires_a_live_same_origin_svg_response() {
+        let mut engine = JsEngine::new(page(
+            "<embed id='child' src='/graphic.svg' type='image/svg+xml'>",
+            "https://example.test/",
+        ))
+        .unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("child").unwrap();
+        let revision = engine.host.doc.borrow().embed_resource_revision(node);
+        let generic_xml = engine
+            .create_document_realm(
+                svg_page("https://example.test/graphic.svg", "text/xml"),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        engine.set_embed_document(node, revision, Some(&generic_xml));
+        let interface = engine
+            .eval(
+                r#"
+            const embed = document.getElementById('child');
+            const get = HTMLEmbedElement.prototype.getSVGDocument;
+            let branded = false;
+            try { get.call(document.createElement('object')); }
+            catch (error) { branded = error instanceof TypeError; }
+            branded && !('contentDocument' in embed) && !('contentWindow' in embed) &&
+                get.length === 0 && embed.getSVGDocument() === null;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(interface.as_boolean(), Some(true));
+
+        let opaque = engine
+            .create_document_realm(
+                svg_page("data:image/svg+xml,svg", "image/svg+xml"),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        engine.set_embed_document(node, revision, Some(&opaque));
+        assert_eq!(
+            engine
+                .eval("embed.getSVGDocument() === null")
+                .unwrap()
+                .as_boolean(),
+            Some(true)
+        );
+
+        let svg = engine
+            .create_document_realm(
+                svg_page("https://example.test/graphic.svg", "image/svg+xml"),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        engine.set_embed_document(node, revision, Some(&svg));
+        engine.eval(r#"
+            const retained = get.call(embed);
+            var events = [];
+            embed.onload = embed.onerror = event => {
+                if (event instanceof Event && event.isTrusted && event.target === embed &&
+                    embed.getSVGDocument() === retained && retained.documentElement.localName === 'svg') {
+                    events.push(event.type);
+                }
+            };
+        "#).unwrap();
+        for kind in ["load", "error"] {
+            engine
+                .dispatch_ui_event(
+                    node,
+                    crate::UiEvent {
+                        kind,
+                        bubbles: false,
+                        cancelable: false,
+                    },
+                )
+                .unwrap();
+        }
+        let invalidated = engine
+            .eval(
+                r#"
+            embed.src = '/replacement.svg';
+            events.join(',') === 'load,error' && embed.getSVGDocument() === null &&
+                retained.documentElement.localName === 'svg';
+        "#,
+            )
+            .unwrap();
+        assert_eq!(invalidated.as_boolean(), Some(true));
+        engine.set_embed_document(node, revision, Some(&svg));
+        assert_eq!(
+            engine
+                .eval("embed.getSVGDocument() === null")
+                .unwrap()
+                .as_boolean(),
+            Some(true)
+        );
+
+        let revision = engine.host.doc.borrow().embed_resource_revision(node);
+        engine.set_embed_document(node, revision, Some(&svg));
+        let disconnected = engine
+            .eval(
+                r#"
+            const parent = embed.parentNode;
+            embed.remove();
+            parent.append(embed);
+            embed.isConnected && embed.getSVGDocument() === null;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(disconnected.as_boolean(), Some(true));
     }
 
     #[test]

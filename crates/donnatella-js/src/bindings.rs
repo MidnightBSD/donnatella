@@ -2465,10 +2465,12 @@ fn install_image_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2
     Ok(())
 }
 
-fn install_object_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+fn install_embedded_resource_handlers(
+    prototype: &JsObject, interface: metadata::Interface, ctx: &mut Context,
+) -> JsResult2<()> {
     metadata::install_accessors(
         prototype,
-        metadata::Interface::Object,
+        interface,
         &[
             ("onload", |_, _, cap, ctx| Ok(resource_handler(cap, "load", ctx)), Some(el_set_resource_load)),
             ("onerror", |_, _, cap, ctx| Ok(resource_handler(cap, "error", ctx)), Some(el_set_resource_error)),
@@ -3577,7 +3579,7 @@ fn initialize_event(
     Ok(())
 }
 
-pub(crate) fn object_resource_event(
+pub(crate) fn embedded_resource_event(
     ctx: &mut Context, host: &DomHost, kind: &str, trusted: bool,
 ) -> JsResult2<JsObject> {
     let proto = ctx.realm().host_defined().get::<EventPrototypes>().expect("installed Event prototypes").event.clone();

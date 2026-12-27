@@ -822,10 +822,43 @@ pub(crate) struct ObjectResources {
     pub(crate) completions: Vec<ObjectCompletion>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmbeddedKind {
+    Object,
+    Embed,
+}
+
+impl EmbeddedKind {
+    fn of(doc: &Document, node: NodeId) -> Option<Self> {
+        if doc.is_html_element(node, "object") {
+            Some(Self::Object)
+        } else if doc.is_html_element(node, "embed") {
+            Some(Self::Embed)
+        } else {
+            None
+        }
+    }
+
+    fn revision(self, doc: &Document, node: NodeId) -> u64 {
+        match self {
+            Self::Object => doc.object_resource_revision(node),
+            Self::Embed => doc.embed_resource_revision(node),
+        }
+    }
+
+    fn url_attribute(self) -> &'static str {
+        match self {
+            Self::Object => "data",
+            Self::Embed => "src",
+        }
+    }
+}
+
 pub(crate) struct ObjectCompletion {
     pub(crate) node: NodeId,
     pub(crate) kind: &'static str,
     pub(crate) needs_child: bool,
+    resource: EmbeddedKind,
     revision: u64,
 }
 
@@ -841,6 +874,7 @@ enum ObjectDocumentSource {
 
 #[derive(Clone)]
 pub(crate) struct ObjectSource {
+    pub(crate) kind: EmbeddedKind,
     pub(crate) refresh_header: Option<String>,
     pub(crate) revision: u64,
     pub(crate) document: Document,
@@ -849,6 +883,7 @@ pub(crate) struct ObjectSource {
 
 #[derive(Clone, PartialEq, Eq)]
 struct ObjectRequest {
+    kind: EmbeddedKind,
     url: Option<String>,
     declared_type: String,
     epoch: u64,
@@ -893,12 +928,14 @@ impl ObjectResourceCache {
     pub(crate) fn claim_completion(&mut self, completion: &ObjectCompletion, live: &Document) -> bool {
         let node = completion.node;
         if !live.is_live_node(node) || !live.is_connected(node) || live.in_dormant_object_declaration(node)
-            || live.object_resource_revision(node) != completion.revision
+            || EmbeddedKind::of(live, node) != Some(completion.resource)
+            || completion.resource.revision(live, node) != completion.revision
         {
             return false;
         }
         let Some(attempt) = self.entries.get_mut(&node) else { return false };
-        !std::mem::replace(&mut attempt.notified, true)
+        attempt.request.revision == completion.revision
+            && !std::mem::replace(&mut attempt.notified, true)
     }
 }
 
@@ -941,12 +978,12 @@ impl ObjectDocument {
     }
 }
 
-/// Load renderable object resources. Failed and unsupported objects are not
-/// returned, leaving their fallback children in the parent layout.
+/// Load active object and embed resources. Objects without a usable resource
+/// keep their fallback children in the parent layout.
 pub(crate) fn load_object_resources(
     parent: &Document,
     styles: Option<&donnatella_layout::PageStyles>,
-    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    fetch: &dyn Fn(EmbeddedKind, &str) -> Option<EmbeddedResponse>,
     navigated_urls: &HashMap<NodeId, String>,
     posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     epochs: &HashMap<NodeId, u64>,
@@ -957,25 +994,29 @@ pub(crate) fn load_object_resources(
     let effective_base = document_base_url(parent);
     let mut resources = ObjectResources::default();
     let mut active_requests = HashSet::new();
-    for node in parent.get_elements_by_tag_name("object") {
-        if !parent.is_html_element(node, "object") || parent.in_dormant_object_declaration(node) {
+    for node in parent.get_elements_by_tag_name("*") {
+        let Some(resource) = EmbeddedKind::of(parent, node) else { continue };
+        if parent.in_dormant_object_declaration(node)
+            || resource == EmbeddedKind::Embed && parent.embed_represents_nothing(node)
+        {
             continue;
         }
         let ancestors = std::iter::successors(parent.flat_parent(node), |&id| parent.flat_parent(id));
         if ancestors.clone().any(|id| {
             resources.images.contains_key(&id) || resources.documents.contains_key(&id)
-                || parent.is_html_element(id, "audio") || parent.is_html_element(id, "video")
+                || ["audio", "video", "embed"].iter().any(|tag| parent.is_html_element(id, tag))
         }) || !object_is_rendered(parent, styles, node) {
             continue;
         }
         let declared_type = object_mime(parent.content_attribute(node, "type").unwrap_or(""));
-        if !declared_type.is_empty() && !is_object_document(&declared_type)
-            && !declared_type.starts_with("image/")
-            && !matches!(declared_type.as_str(), "application/octet-stream" | "text/plain")
-        {
-            continue;
-        }
-        let Some(src) = parent.content_attribute(node, "data").map(str::trim).filter(|src| !src.is_empty()) else {
+        let supported_type = match resource {
+            EmbeddedKind::Object => declared_type.is_empty() || is_object_document(&declared_type)
+                || declared_type.starts_with("image/")
+                || matches!(declared_type.as_str(), "application/octet-stream" | "text/plain"),
+            EmbeddedKind::Embed => !declared_type.starts_with("audio/") && !declared_type.starts_with("video/"),
+        };
+        if !supported_type { continue; }
+        let Some(src) = parent.content_attribute(node, resource.url_attribute()).map(str::trim).filter(|src| !src.is_empty()) else {
             continue;
         };
         let epoch = epochs.get(&node).copied().unwrap_or_default();
@@ -1005,7 +1046,7 @@ pub(crate) fn load_object_resources(
             donnatella_net::Url::parse(&effective_base).and_then(|base| base.join(src)).ok().map(|url| url.to_string())
         });
         let request = ObjectRequest {
-            url, declared_type, epoch, revision: parent.object_resource_revision(node),
+            kind: resource, url, declared_type, epoch, revision: resource.revision(parent, node),
             posted: posted.is_some(), scripting: parent.scripting_enabled,
         };
         active_requests.insert(node);
@@ -1027,11 +1068,12 @@ pub(crate) fn load_object_resources(
                 resources.images.insert(node, image.clone());
                 ("load", false)
             }
+            CachedObject::Error if resource == EmbeddedKind::Embed => ("load", false),
             CachedObject::Error => ("error", false),
             _ => continue,
         };
         if !attempt.notified {
-            resources.completions.push(ObjectCompletion { node, kind, needs_child, revision: attempt.request.revision });
+            resources.completions.push(ObjectCompletion { node, kind, needs_child, resource, revision: attempt.request.revision });
         }
     }
     cache.entries.retain(|node, _| active_requests.contains(node));
@@ -1069,7 +1111,7 @@ fn fetch_object(
     request: &ObjectRequest,
     posted: Option<&EmbeddedResponse>,
     navigated: bool,
-    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    fetch: &dyn Fn(EmbeddedKind, &str) -> Option<EmbeddedResponse>,
     next_revision: &mut u64,
 ) -> CachedObject {
     let Some(url) = request.url.as_deref().filter(|url| allowed_from(base_url, url)) else {
@@ -1082,7 +1124,7 @@ fn fetch_object(
         fetched = EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None };
         &fetched
     } else {
-        let Some(response) = fetch(url) else { return CachedObject::Error };
+        let Some(response) = fetch(request.kind, url) else { return CachedObject::Error };
         fetched = response;
         &fetched
     };
@@ -1103,16 +1145,27 @@ fn fetch_object(
             else { None }
         }).unwrap_or("")
     } else { "" };
-    let kind = if !declared.is_empty() && (legacy || response_type.is_empty() || binary) {
+    let is_embed = request.kind == EmbeddedKind::Embed;
+    let kind = if is_embed && !response_type.is_empty() {
+        &response_type
+    } else if !declared.is_empty() && (legacy || response_type.is_empty() || binary) {
         declared
     } else if !response_type.is_empty() && !binary {
         &response_type
     } else {
         inferred
     };
-    if is_object_document(kind) || navigated && kind.is_empty() && !binary {
+    let plain_text = is_embed && kind == "text/plain" && !binary;
+    if plain_text || is_object_document(kind) || navigated && kind.is_empty() && !binary {
         let decoded = response.decode_markup(kind, Some((base_url, parent.character_encoding)), request.scripting);
-        let document = if let Some(mime) = object_xml_type(kind) {
+        let document = if plain_text {
+            let mut document = donnatella_html::parse_document_with_scripting("<!doctype html><pre></pre>", request.scripting);
+            document.content_type = Some("text/plain");
+            let pre = document.get_elements_by_tag_name("pre")[0];
+            let text = document.create_text(&decoded.text);
+            document.append_child(pre, text);
+            document
+        } else if let Some(mime) = object_xml_type(kind) {
             let Ok(mut document) = donnatella_xml::parse(&decoded.text) else {
                 return CachedObject::Error;
             };
@@ -1129,7 +1182,7 @@ fn fetch_object(
         let revision = *next_revision;
         *next_revision += 1;
         CachedObject::Document(Arc::new(ObjectSource {
-            revision, document, markup: Arc::from(decoded.text), refresh_header: response.refresh_header.clone(),
+            kind: request.kind, revision, document, markup: Arc::from(decoded.text), refresh_header: response.refresh_header.clone(),
         }))
     } else if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
         match donnatella_render::decode_image(&response.body) {
@@ -1204,7 +1257,7 @@ fn load_object_fixture(
     navigated_urls: &HashMap<NodeId, String>,
     posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
 ) -> ObjectResources {
-    load_object_resources(parent, None, fetch, navigated_urls, posted_responses, &HashMap::new(), &HashMap::new(), &mut Default::default())
+    load_object_resources(parent, None, &|_, url| fetch(url), navigated_urls, posted_responses, &HashMap::new(), &HashMap::new(), &mut Default::default())
 }
 
 #[cfg(test)]
@@ -1672,7 +1725,7 @@ mod object_tests {
         };
         let load = |doc: &Document, cache: &mut ObjectResourceCache| {
             let styles = donnatella_layout::style_page(doc, "", Some(800.0), None);
-            load_object_resources(doc, Some(&styles), &fetch, &HashMap::new(), &HashMap::new(),
+            load_object_resources(doc, Some(&styles), &|_, url| fetch(url), &HashMap::new(), &HashMap::new(),
                 &HashMap::new(), &HashMap::new(), cache)
         };
         let mut cache = ObjectResourceCache::default();
@@ -1717,7 +1770,7 @@ mod object_tests {
         let mut cache = ObjectResourceCache::default();
         let mut children = crate::child_runtime::ChildDocuments::default();
         let load = |doc: &Document, epoch, cache: &mut ObjectResourceCache| {
-            load_object_resources(doc, None, &fetch, &HashMap::new(), &HashMap::new(),
+            load_object_resources(doc, None, &|_, url| fetch(url), &HashMap::new(), &HashMap::new(),
                 &HashMap::from([(node, epoch)]), &HashMap::new(), cache)
         };
         assert!(load(&doc, 0, &mut cache).documents.is_empty());
@@ -1760,7 +1813,7 @@ mod object_tests {
             })
         };
         for (epoch, width, visits, expected_fetches) in [(0, 100, "1", 1), (0, 120, "2", 1), (1, 120, "1", 2)] {
-            let mut resources = load_object_resources(&doc, None, &fetch, &HashMap::new(), &HashMap::new(), &HashMap::from([(node, epoch)]), &HashMap::new(), &mut cache);
+            let mut resources = load_object_resources(&doc, None, &|_, url| fetch(url), &HashMap::new(), &HashMap::new(), &HashMap::from([(node, epoch)]), &HashMap::new(), &mut cache);
             let child = resources.documents.remove(&node).unwrap()
                 .render(node, "https://example.test/page", [width, 100], &|_| None, &mut children).unwrap();
             let status = child.document.get_element_by_id("status").unwrap();
@@ -1951,7 +2004,7 @@ mod object_tests {
         })]);
         let mut cache = ObjectResourceCache::default();
         let mut resources = load_object_resources(
-            &parent, None, &|_| panic!("cached receipt should not fetch"),
+            &parent, None, &|_, _| panic!("cached receipt should not fetch"),
             &HashMap::new(), &HashMap::new(), &HashMap::new(), &history, &mut cache,
         );
         let rendered = resources.documents.remove(&node).unwrap().render(
@@ -1961,11 +2014,56 @@ mod object_tests {
         assert!(rendered.document.get_element_by_id("receipt").is_some());
 
         parent.set_attribute(node, "data", "/replacement");
-        let resources = load_object_resources(&parent, None, &|url| {
+        let resources = load_object_resources(&parent, None, &|_, url| {
             assert_eq!(url, "https://example.test/replacement");
             None
         }, &HashMap::new(), &HashMap::new(), &HashMap::new(), &history, &mut cache);
         assert!(!resources.documents.contains_key(&node));
+    }
+
+    #[test]
+    fn embed_resources_follow_rendering_eligibility_and_response_type() {
+        let mut parent = donnatella_html::parse(
+            "<!doctype html><embed id=svg src=svg type=text/xml><embed id=xml src=xml type=image/svg+xml>
+             <embed id=failed src=failed><embed id=plain src=plain>
+             <embed id=empty><embed src=hidden hidden><video><embed src=in-video></video>
+             <object data=svg><embed src=in-loaded-object></object>
+             <object data=unsupported><embed id=fallback src=svg></object>",
+        );
+        parent.set_url(Some("https://example.test/parent".into()));
+        let node = |id| parent.get_element_by_id(id).unwrap();
+        let styles = donnatella_layout::style_page(&parent, "", Some(800.0), None);
+        let fetch = |_, url: &str| {
+            let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="45"/>"#;
+            let (mime, body) = match url.rsplit('/').next().unwrap() {
+                "svg" => ("image/svg+xml", svg.as_slice()),
+                "xml" => ("text/xml", svg.as_slice()),
+                "plain" => ("text/plain", b"<script>alert(1)</script>".as_slice()),
+                "failed" => return None,
+                "unsupported" => ("application/x-unsupported", b"plugin".as_slice()),
+                _ => panic!("inactive embed should not fetch: {url}"),
+            };
+            Some(EmbeddedResponse { url: url.into(), content_type: mime.into(), body: body.into(), refresh_header: None })
+        };
+        let mut cache = ObjectResourceCache::default();
+        let resources = load_object_resources(&parent, Some(&styles), &fetch, &HashMap::new(), &HashMap::new(),
+            &HashMap::new(), &HashMap::new(), &mut cache);
+        for (id, expected_type) in [("svg", "image/svg+xml"), ("xml", "text/xml"), ("fallback", "image/svg+xml"), ("plain", "text/plain")] {
+            let document = &resources.documents[&node(id)];
+            let ObjectDocumentSource::Loaded(source) = &document.source else { panic!("expected a loaded response") };
+            assert_eq!(source.document.content_type, Some(expected_type));
+            if id == "svg" {
+                assert_eq!(document.natural_size, (90, 45));
+            }
+            if id == "plain" {
+                assert!(source.document.get_elements_by_tag_name("script").is_empty());
+            }
+        }
+        assert!(!resources.documents.contains_key(&node("empty")));
+        let failed = resources.completions.iter().find(|entry| entry.node == node("failed")).unwrap();
+        assert_eq!((failed.kind, failed.needs_child), ("load", false));
+        assert!(cache.claim_completion(failed, &parent));
+        assert!(!cache.claim_completion(failed, &parent));
     }
 
     #[test]
