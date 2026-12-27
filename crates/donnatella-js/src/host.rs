@@ -103,6 +103,8 @@ pub struct DomHost {
     /// Weak canonical identities for node wrappers and their captured operations.
     #[unsafe_ignore_trace]
     node_identities: RefCell<HashMap<NodeId, Weak<crate::bindings::NodeIdentity>>>,
+    #[unsafe_ignore_trace]
+    pub(crate) object_documents: RefCell<HashMap<NodeId, crate::bindings::object_document::ObjectDocument>>,
     /// Detached documents can queue element tasks in this realm.
     #[unsafe_ignore_trace]
     detached_documents: RefCell<Vec<Weak<DomHost>>>,
@@ -327,6 +329,7 @@ impl DomHost {
         Rc::new(DomHost {
             doc: Rc::new(RefCell::new(doc)),
             node_identities: RefCell::new(HashMap::new()),
+            object_documents: RefCell::new(HashMap::new()),
             detached_documents: RefCell::default(),
             listeners: GcRefCell::new(Vec::new()),
             timers: RefCell::new(Vec::new()),

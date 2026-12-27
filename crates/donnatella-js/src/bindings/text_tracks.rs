@@ -4,6 +4,8 @@ pub(crate) mod loading;
 mod cue_settings;
 pub(crate) mod playback;
 pub(crate) mod list_events;
+#[cfg(test)]
+mod realm_tests;
 
 use std::cell::{Cell, RefCell};
 
@@ -21,11 +23,17 @@ use super::{
 };
 
 #[derive(Trace, Finalize, JsData)]
-struct Interfaces {
+struct Prototypes {
     track: JsObject,
     cue_list: JsObject,
     track_list: JsObject,
     cue: JsObject,
+}
+
+// Keep caches keyed by object identity across realms so adopting a DOM node
+// keeps the TextTrack or TextTrackList already associated with it.
+#[derive(Trace, Finalize, JsData)]
+struct Interfaces {
     element_tracks: JsWeakMap,
     media_lists: JsWeakMap,
     added_owners: JsWeakMap,
@@ -46,6 +54,8 @@ struct TextTrack {
     cue_list: GcRefCell<Option<JsObject>>,
     active_list: GcRefCell<Option<JsObject>>,
     active_cues: GcRefCell<Vec<JsObject>>,
+    #[unsafe_ignore_trace]
+    active_clock: RefCell<std::rc::Weak<()>>,
     #[unsafe_ignore_trace]
     styles: RefCell<std::sync::Arc<donnatella_render::webvtt::CueStyleSheet>>,
     listeners: list_events::Listeners,
@@ -205,21 +215,20 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap) -> JsResult2<()> {
     loading::install(&element, ctx)?;
     list_events::install(&track_list, cap, ctx)?;
 
-    let element_tracks = JsWeakMap::new(ctx);
-    let media_lists = JsWeakMap::new(ctx);
-    let added_owners = JsWeakMap::new(ctx);
-    let proxy_targets = JsWeakMap::new(ctx);
-    ctx.insert_data(Interfaces {
-        track,
-        cue_list,
-        track_list,
-        cue,
-        element_tracks,
-        media_lists,
-        added_owners,
-        proxy_targets,
-        next_display_key: Cell::new(0),
-    });
+    ctx.realm().host_defined_mut().insert(Prototypes { track, cue_list, track_list, cue });
+    if !ctx.has_data::<Interfaces>() {
+        let element_tracks = JsWeakMap::new(ctx);
+        let media_lists = JsWeakMap::new(ctx);
+        let added_owners = JsWeakMap::new(ctx);
+        let proxy_targets = JsWeakMap::new(ctx);
+        ctx.insert_data(Interfaces {
+            element_tracks,
+            media_lists,
+            added_owners,
+            proxy_targets,
+            next_display_key: Cell::new(0),
+        });
+    }
     Ok(())
 }
 
@@ -274,6 +283,10 @@ pub(super) fn add_method(
     Ok(())
 }
 
+fn cue_prototype(ctx: &Context) -> JsObject {
+    ctx.realm().host_defined().get::<Prototypes>().expect("text track prototypes").cue.clone()
+}
+
 fn interfaces(ctx: &Context) -> &Interfaces {
     ctx.get_data::<Interfaces>().expect("text track interfaces")
 }
@@ -284,13 +297,15 @@ fn element_track(cap: ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     if let Some(track) = cache.get(&owner, ctx)?.as_object() {
         return Ok(track);
     }
-    let track = create_track(
-        Some(cap.capture()),
-        TextTrackKind::Subtitles,
-        JsString::default(),
-        JsString::default(),
-        ctx,
-    );
+    let track = super::in_document_realm(&cap.host, ctx, |ctx| {
+        create_track(
+            Some(cap.capture()),
+            TextTrackKind::Subtitles,
+            JsString::default(),
+            JsString::default(),
+            ctx,
+        )
+    });
     cache.set(&owner, track.clone().into(), ctx)?;
     Ok(track)
 }
@@ -308,7 +323,7 @@ fn create_track(
     ctx: &Context,
 ) -> JsObject {
     JsObject::from_proto_and_data(
-        interfaces(ctx).track.clone(),
+        ctx.realm().host_defined().get::<Prototypes>().expect("text track prototypes").track.clone(),
         TextTrack {
             element,
             kind,
@@ -319,6 +334,7 @@ fn create_track(
             cue_list: GcRefCell::default(),
             active_list: GcRefCell::default(),
             active_cues: GcRefCell::default(),
+            active_clock: RefCell::default(),
             styles: RefCell::default(),
             listeners: Default::default(),
         },
@@ -434,7 +450,7 @@ fn set_mode(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<Js
         }
     } else if track.mode.replace(mode) != mode {
         if let Some(list) = interfaces(ctx).added_owners.clone().get(&object, ctx)?.as_object() {
-            list_events::enqueue(list, "change", None, ctx);
+            list_events::enqueue(list, "change", None, ctx)?;
         }
     }
     Ok(JsValue::undefined())
@@ -451,14 +467,16 @@ fn media_list_for(cap: ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     if let Some(list) = cache.get(&owner, ctx)?.as_object() {
         return Ok(list);
     }
-    let list = make_list(
-        List::Tracks {
-            media: cap.capture(),
-            added: GcRefCell::default(),
-            listeners: list_events::Listeners::default(),
-        },
-        ctx,
-    )?;
+    let list = super::in_document_realm(&cap.host, ctx, |ctx| {
+        make_list(
+            List::Tracks {
+                media: cap.capture(),
+                added: GcRefCell::default(),
+                listeners: list_events::Listeners::default(),
+            },
+            ctx,
+        )
+    })?;
     cache.set(&owner, list.clone().into(), ctx)?;
     Ok(list)
 }
@@ -493,7 +511,7 @@ fn add_track(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<J
     };
     added.borrow_mut().push(object.clone());
     interfaces(ctx).added_owners.clone().set(&object, list.clone().into(), ctx)?;
-    list_events::enqueue(list, "addtrack", Some(object.clone()), ctx);
+    list_events::enqueue(list, "addtrack", Some(object.clone()), ctx)?;
     Ok(object.into())
 }
 
@@ -514,15 +532,20 @@ fn remove_track(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
             crate::dom_exception::new_error("NotFoundError", "No such programmatic track", ctx)
         })?;
     added.remove(index);
+    drop(added);
     interfaces(ctx).added_owners.clone().delete(&track, ctx)?;
-    list_events::enqueue(list, "removetrack", Some(track), ctx);
+    list_events::enqueue(list, "removetrack", Some(track), ctx)?;
     Ok(JsValue::undefined())
 }
 
 fn make_list(data: List, ctx: &mut Context) -> JsResult2<JsObject> {
-    let prototype = match data {
-        List::Tracks { .. } => interfaces(ctx).track_list.clone(),
-        List::Cues { .. } => interfaces(ctx).cue_list.clone(),
+    let prototype = {
+        let realm_data = ctx.realm().host_defined();
+        let prototypes = realm_data.get::<Prototypes>().expect("text track prototypes");
+        match data {
+            List::Tracks { .. } => prototypes.track_list.clone(),
+            List::Cues { .. } => prototypes.cue_list.clone(),
+        }
     };
     let target = JsObject::from_proto_and_data(prototype, data);
     let proxy: JsObject = JsProxy::builder(target.clone())
@@ -757,7 +780,7 @@ fn construct_cue(new_target: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
     let prototype = constructor
         .get(js_string!("prototype"), ctx)?
         .as_object()
-        .unwrap_or_else(|| interfaces(ctx).cue.clone());
+        .unwrap_or_else(|| cue_prototype(ctx));
     Ok(JsObject::from_proto_and_data(
         prototype,
         Cue {

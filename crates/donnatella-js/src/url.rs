@@ -68,7 +68,7 @@ pub(crate) fn hyperlink(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let accessor = ctx
-        .get_data::<HyperlinkAccessor>()
+        .realm().host_defined().get::<HyperlinkAccessor>()
         .expect("URL support installed")
         .0
         .clone();
@@ -87,7 +87,7 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
     let define = ctx.eval(Source::from_bytes(include_str!("url.js")))?;
     let define = define.as_callable().expect("URL initializer");
     let accessor = define.call(&JsValue::undefined(), &[parser.into()], ctx)?;
-    ctx.insert_data(HyperlinkAccessor(
+    ctx.realm().host_defined_mut().insert(HyperlinkAccessor(
         accessor.as_callable().expect("hyperlink accessor"),
     ));
     Ok(())

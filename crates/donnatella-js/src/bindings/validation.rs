@@ -12,8 +12,10 @@ use super::{ElCap, ElementGetter, JsResult2, define_accessor, element_native, me
 struct ValidityStates(JsWeakMap);
 
 pub(super) fn install_input_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
-    let states = JsWeakMap::new(ctx);
-    ctx.insert_data(ValidityStates(states));
+    if !ctx.has_data::<ValidityStates>() {
+        let states = JsWeakMap::new(ctx);
+        ctx.insert_data(ValidityStates(states));
+    }
     metadata::install_accessors(prototype, Interface::Input, &[("validity", cached_validity, None)], ctx)
 }
 

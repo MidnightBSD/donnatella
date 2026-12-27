@@ -24,7 +24,7 @@ struct FocusPrototype(JsObject);
 pub(crate) fn fire_focus_event(
     host: &Rc<DomHost>, node: NodeId, related: Option<NodeId>, kind: &str, ctx: &mut Context,
 ) -> JsResult2<()> {
-    let proto = ctx.get_data::<FocusPrototype>().expect("FocusEvent prototype").0.clone();
+    let proto = ctx.realm().host_defined().get::<FocusPrototype>().expect("FocusEvent prototype").0.clone();
     let related = related.filter(|&node| host.doc.borrow().is_live_node(node))
         .map(|node| events::target_object(ctx, host, node)).transpose()?.unwrap_or_else(JsValue::null);
     let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers: 0 });
@@ -108,7 +108,7 @@ pub(super) fn install(ctx: &mut Context, cap: &Cap, parent: &JsObject) -> JsResu
     )).name(js_string!("getModifierState")).length(1).build();
     mouse.define_property_or_throw(js_string!("getModifierState"),
         PropertyDescriptor::builder().value(modifier).writable(true).enumerable(true).configurable(true).build(), ctx)?;
-    ctx.insert_data(FocusPrototype(focus));
+    ctx.realm().host_defined_mut().insert(FocusPrototype(focus));
     Ok(())
 }
 

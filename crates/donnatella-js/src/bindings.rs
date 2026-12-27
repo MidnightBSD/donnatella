@@ -23,6 +23,7 @@ mod selection;
 pub(crate) mod text_selection;
 mod shadow;
 mod parser;
+pub(crate) mod object_document;
 mod ui_events;
 pub(crate) use ui_events::{RelatedEvent, fire_focus_event};
 

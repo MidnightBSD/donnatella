@@ -64,7 +64,7 @@ pub(super) fn install(cue: &JsObject, ctx: &mut Context) -> JsResult2<()> {
         });
         accessor(&region, name, get, Some(set), ctx)?;
     }
-    ctx.insert_data(RegionPrototype(region));
+    ctx.realm().host_defined_mut().insert(RegionPrototype(region));
     Ok(())
 }
 
@@ -176,7 +176,7 @@ fn percent(number: f64, ctx: &mut Context) -> JsResult2<f64> {
 }
 
 fn prototype(ctx: &Context) -> JsObject {
-    ctx.get_data::<RegionPrototype>()
+    ctx.realm().host_defined().get::<RegionPrototype>()
         .expect("VTTRegion interface")
         .0
         .clone()

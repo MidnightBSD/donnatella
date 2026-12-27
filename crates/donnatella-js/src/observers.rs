@@ -95,7 +95,7 @@ fn observer_constructor(
 
 /// Root a new observer instance at its constructor's prototype.
 fn observer_object(ctx: &mut Context, which: &str) -> JsObject {
-    let proto = ctx.get_data::<ObserverPrototypes>().map(|p| {
+    let proto = ctx.realm().host_defined().get::<ObserverPrototypes>().map(|p| {
         if which == "resize" {
             p.resize.clone()
         } else {
@@ -120,7 +120,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
     )?;
     let intersection = observer_constructor(ctx, "IntersectionObserver", 2, intersection_observer_ctor, &cap)?;
     let resize = observer_constructor(ctx, "ResizeObserver", 1, resize_observer_ctor, &cap)?;
-    ctx.insert_data(ObserverPrototypes { intersection, resize });
+    ctx.realm().host_defined_mut().insert(ObserverPrototypes { intersection, resize });
     Ok(())
 }
 

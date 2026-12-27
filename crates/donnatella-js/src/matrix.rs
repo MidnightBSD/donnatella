@@ -55,7 +55,7 @@ pub fn install(ctx: &mut Context) -> JsResult2<()> {
         JsValue::from(ctor),
         Attribute::WRITABLE | Attribute::CONFIGURABLE,
     )?;
-    ctx.insert_data(DomMatrixPrototype(proto));
+    ctx.realm().host_defined_mut().insert(DomMatrixPrototype(proto));
     Ok(())
 }
 
@@ -130,7 +130,7 @@ fn parse_matrix(init: &str) -> (Matrix, bool) {
 }
 
 fn matrix_object(m: Matrix, is_2d: bool, ctx: &mut Context) -> JsResult2<JsValue> {
-    let obj = match ctx.get_data::<DomMatrixPrototype>() {
+    let obj = match ctx.realm().host_defined().get::<DomMatrixPrototype>() {
         Some(proto) => JsObject::from_proto_and_data(proto.0.clone(), boa_engine::builtins::object::OrdinaryObject),
         None => JsObject::with_object_proto(ctx.intrinsics()),
     };

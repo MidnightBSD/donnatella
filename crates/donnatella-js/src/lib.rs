@@ -43,6 +43,10 @@ mod matrix;
 mod observers;
 mod xhr;
 mod script;
+mod document_realm;
+mod origin;
+pub use document_realm::DocumentRealm;
+pub use origin::{Origin, OriginSource};
 
 #[cfg(test)]
 mod browsing_realm_tests;
@@ -107,6 +111,8 @@ pub enum NavigationRequest {
 pub struct JsEngine {
     pub ctx: Context,
     pub host: Rc<DomHost>,
+    agent: Rc<()>,
+    origin: Origin,
     lazy_images: Option<image_loading::LazyImages>,
     auto_image_widths: std::collections::HashMap<NodeId, f64>,
     completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
@@ -143,11 +149,35 @@ impl JsEngine {
     }
 
     fn with_environment(
-        mut doc: Document,
+        doc: Document,
         loader: Option<Loader>,
         store: Option<std::sync::Arc<donnatella_storage::Store>>,
         opaque_origin: bool,
     ) -> JsResult<JsEngine> {
+        let mut ctx = Context::builder()
+            .module_loader(Rc::new(module_loader::NetModuleLoader))
+            .build()?;
+        let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);
+        let host = Self::install_document(doc, loader, store, opaque_origin, &origin, &mut ctx)?;
+        Ok(JsEngine {
+            ctx,
+            host,
+            agent: Rc::new(()),
+            origin,
+            lazy_images: None,
+            auto_image_widths: Default::default(),
+            completed_stylesheets: Default::default(),
+        })
+    }
+
+    fn install_document(
+        mut doc: Document,
+        loader: Option<Loader>,
+        store: Option<std::sync::Arc<donnatella_storage::Store>>,
+        opaque_origin: bool,
+        origin: &Origin,
+        ctx: &mut Context,
+    ) -> JsResult<Rc<DomHost>> {
         doc.refresh_fragment_target();
         let allow_local_files = !opaque_origin && doc.url.as_deref().is_none_or(is_file_url);
         let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
@@ -162,17 +192,15 @@ impl JsEngine {
             }
             host.parser_scripts.borrow_mut().extend(scripts);
         }
-        let mut ctx = Context::builder()
-            .module_loader(Rc::new(module_loader::NetModuleLoader))
-            .build()?;
         host.opaque_origin.set(opaque_origin);
-        bindings::install(&host, opaque_origin, &mut ctx)?;
-        xhr::install(&host, &mut ctx)?;
-        observers::install(&host, &mut ctx)?;
-        matrix::install(&mut ctx)?;
-        web::install(&mut ctx)?;
-        bindings::schedule_dom_updates(&host, &mut ctx);
-        Ok(JsEngine { ctx, host, lazy_images: None, auto_image_widths: Default::default(), completed_stylesheets: Default::default() })
+        ctx.realm().host_defined_mut().insert(origin.clone());
+        bindings::install(&host, opaque_origin, ctx)?;
+        xhr::install(&host, ctx)?;
+        observers::install(&host, ctx)?;
+        matrix::install(ctx)?;
+        web::install(ctx)?;
+        bindings::schedule_dom_updates(&host, ctx);
+        Ok(host)
     }
 
     /// Set the viewport that scripts measure the page against (800x600 by

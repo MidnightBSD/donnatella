@@ -8,7 +8,7 @@ use std::{
 use donnatella_dom::{NodeId, TextTrackMode};
 use donnatella_render::webvtt::{Caption, CaptionFrame, CueTimestampPhase};
 
-use crate::DomHost;
+use crate::{DomHost, bindings::in_document_realm};
 
 use super::{
     list_events, list_members, list_target, media_list_for, sort_cues, track_mode, Context, Cue,
@@ -35,44 +35,42 @@ struct Playback {
     #[unsafe_ignore_trace]
     sample: Sample,
     tracks: Vec<TrackSnapshot>,
+    #[unsafe_ignore_trace]
+    lease: Rc<()>,
 }
 
 #[derive(Default, Trace, Finalize, JsData)]
 struct Clock(GcRefCell<BTreeMap<NodeId, Playback>>);
 
 pub(super) fn install(ctx: &mut Context) {
-    ctx.insert_data(Clock::default());
+    ctx.realm().host_defined_mut().insert(Clock::default());
+}
+
+fn with_clock<T>(ctx: &Context, action: impl FnOnce(&GcRefCell<BTreeMap<NodeId, Playback>>) -> T) -> T {
+    let data = ctx.realm().host_defined();
+    action(&data.get::<Clock>().expect("playback state").0)
 }
 
 pub(crate) fn refresh(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
-    let samples: Vec<_> = ctx
-        .get_data::<Clock>()
-        .expect("playback state")
-        .0
-        .borrow()
-        .values()
-        .map(|playback| playback.sample)
-        .collect();
-    for sample in samples {
-        update(host, Some(sample), ctx)?;
-    }
-    Ok(())
+    in_document_realm(host, ctx, |ctx| {
+        let samples: Vec<_> = with_clock(ctx, |clock| {
+            clock.borrow().values().map(|playback| playback.sample).collect()
+        });
+        for sample in samples {
+            update_in_realm(host, Some(sample), ctx)?;
+        }
+        Ok(())
+    })
 }
 
 fn clear_tracks(playback: Playback) {
     for track in &playback.tracks {
-        clear_active(&track.object);
+        clear_active(&track.object, &playback.lease);
     }
 }
 
 pub(crate) fn clear(ctx: &Context, node: NodeId) {
-    if let Some(playback) = ctx
-        .get_data::<Clock>()
-        .expect("playback state")
-        .0
-        .borrow_mut()
-        .remove(&node)
-    {
+    if let Some(playback) = with_clock(ctx, |clock| clock.borrow_mut().remove(&node)) {
         clear_tracks(playback);
     }
 }
@@ -90,27 +88,28 @@ pub(crate) fn update(
     sample: Option<Sample>,
     ctx: &mut Context,
 ) -> JsResult2<bool> {
+    in_document_realm(host, ctx, |ctx| update_in_realm(host, sample, ctx))
+}
+
+fn update_in_realm(host: &Rc<DomHost>, sample: Option<Sample>, ctx: &mut Context) -> JsResult2<bool> {
     let Some(sample) = sample else {
-        let clock = ctx.get_data::<Clock>().expect("playback state");
-        for playback in std::mem::take(&mut *clock.0.borrow_mut()).into_values() {
+        let previous = with_clock(ctx, |clock| std::mem::take(&mut *clock.borrow_mut()));
+        for playback in previous.into_values() {
             clear_tracks(playback);
         }
         return Ok(false);
     };
     let valid = sample.seconds.is_finite() && sample.seconds >= 0.0 && {
         let doc = host.doc.borrow();
-        doc.is_html_element(sample.node, "video") || doc.is_html_element(sample.node, "audio")
+        doc.is_live_node(sample.node)
+            && (doc.is_html_element(sample.node, "video") || doc.is_html_element(sample.node, "audio"))
     };
     if !valid {
         clear(ctx, sample.node);
         return Ok(false);
     }
-    let previous = ctx
-        .get_data::<Clock>()
-        .expect("playback state")
-        .0
-        .borrow_mut()
-        .remove(&sample.node);
+    let previous = with_clock(ctx, |clock| clock.borrow_mut().remove(&sample.node));
+    let lease = previous.as_ref().map_or_else(|| Rc::new(()), |playback| playback.lease.clone());
     let last_time = previous.as_ref().and_then(|previous| {
         (!sample.discontinuity
             && previous.sample.playing
@@ -118,13 +117,14 @@ pub(crate) fn update(
             && sample.seconds > previous.sample.seconds)
             .then_some(previous.sample.seconds)
     });
-    let list = media_list_for(ElCap::new(host.clone(), sample.node), ctx)?;
+    let media = ElCap::new(host.clone(), sample.node);
+    let list = media_list_for(media.clone(), ctx)?;
     let target = list_target(&list.into(), ctx)?;
     let members = list_members(&target, ctx)?;
     if let Some(previous) = &previous {
         for track in &previous.tracks {
             if !members.contains(&track.object) {
-                clear_active(&track.object);
+                clear_active(&track.object, &previous.lease);
             }
         }
     }
@@ -136,9 +136,18 @@ pub(crate) fn update(
     for (track_order, object) in members.into_iter().enumerate() {
         let track = object.downcast_ref::<TextTrack>().expect("text track");
         if track_mode(&track) == TextTrackMode::Disabled {
-            track.active_cues.borrow_mut().clear();
+            clear_active(&object, &lease);
             continue;
         }
+        // A preserved track can move to another media element or realm. Its
+        // new clock owns the active cues even if the prior clock ticks later.
+        let current = Rc::downgrade(&lease);
+        let mut owner = track.active_clock.borrow_mut();
+        if !owner.ptr_eq(&current) {
+            track.active_cues.borrow_mut().clear();
+            *owner = current;
+        }
+        drop(owner);
 
         let known: HashSet<_> = previous
             .as_ref()
@@ -223,6 +232,7 @@ pub(crate) fn update(
     });
     for event in events {
         list_events::enqueue_cue_event(
+            &media,
             event.target,
             None,
             if event.enter { "enter" } else { "exit" },
@@ -230,19 +240,11 @@ pub(crate) fn update(
         );
     }
     for (track, element) in affected {
-        list_events::enqueue_cue_event(track, element, "cuechange", ctx);
+        list_events::enqueue_cue_event(&media, track, element, "cuechange", ctx);
     }
-    ctx.get_data::<Clock>()
-        .expect("playback state")
-        .0
-        .borrow_mut()
-        .insert(
-            sample.node,
-            Playback {
-                sample,
-                tracks: snapshots,
-            },
-        );
+    with_clock(ctx, |clock| {
+        clock.borrow_mut().insert(sample.node, Playback { sample, tracks: snapshots, lease });
+    });
     Ok(should_pause)
 }
 
@@ -253,17 +255,21 @@ pub(crate) fn caption_frame(
     media: NodeId,
     ctx: &mut Context,
 ) -> JsResult2<CaptionFrame> {
+    in_document_realm(host, ctx, |ctx| caption_frame_in_realm(host, media, ctx))
+}
+
+fn caption_frame_in_realm(
+    host: &Rc<DomHost>, media: NodeId, ctx: &mut Context,
+) -> JsResult2<CaptionFrame> {
     let mut frame = CaptionFrame::default();
     if !host.doc.borrow().is_html_element(media, "video") {
         return Ok(frame);
     }
-    let seconds = ctx
-        .get_data::<Clock>()
-        .expect("playback state")
-        .0
-        .borrow()
-        .get(&media)
-        .map(|playback| playback.sample.seconds);
+    let Some((seconds, lease)) = with_clock(ctx, |clock| {
+        clock.borrow().get(&media).map(|playback| (playback.sample.seconds, Rc::downgrade(&playback.lease)))
+    }) else {
+        return Ok(frame);
+    };
     let list = media_list_for(ElCap::new(host.clone(), media), ctx)?;
     let target = list_target(&list.into(), ctx)?;
     let mut regions = HashMap::new();
@@ -274,7 +280,9 @@ pub(crate) fn caption_frame(
             let kind = cap.host.doc.borrow().text_track_kind(cap.node);
             kind
         });
-        if !kind.is_caption() || track_mode(&track) != TextTrackMode::Showing {
+        if !kind.is_caption() || track_mode(&track) != TextTrackMode::Showing
+            || !track.active_clock.borrow().ptr_eq(&lease)
+        {
             continue;
         }
         let known: HashSet<_> = track.active_cues.borrow().iter().cloned().collect();
@@ -301,9 +309,7 @@ pub(crate) fn caption_frame(
                 })
             });
             let text = cue.text.borrow().to_std_string_lossy();
-            let phase = seconds.map_or_else(CueTimestampPhase::default, |seconds| {
-                CueTimestampPhase::at(&text, seconds)
-            });
+            let phase = CueTimestampPhase::at(&text, seconds);
             frame.cues.push(Caption {
                 display_key: cue.display_key,
                 id: cue.id.borrow().to_std_string_lossy(),
@@ -318,11 +324,9 @@ pub(crate) fn caption_frame(
     Ok(frame)
 }
 
-fn clear_active(object: &JsObject) {
-    object
-        .downcast_ref::<TextTrack>()
-        .expect("text track")
-        .active_cues
-        .borrow_mut()
-        .clear();
+fn clear_active(object: &JsObject, lease: &Rc<()>) {
+    let track = object.downcast_ref::<TextTrack>().expect("text track");
+    if track.active_clock.borrow().ptr_eq(&Rc::downgrade(lease)) {
+        track.active_cues.borrow_mut().clear();
+    }
 }

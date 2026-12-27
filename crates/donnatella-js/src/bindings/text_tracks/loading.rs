@@ -19,7 +19,7 @@ use crate::events::{self, EventDetail, UiEvent};
 
 use super::{
     Cell, Context, Cue, ElCap, GcRefCell, Interface, JsObject, JsResult2, JsString, JsValue,
-    NativeFunction, PropertyDescriptor, TextTrack, accessor, element_track, interfaces, js_string,
+    NativeFunction, PropertyDescriptor, TextTrack, accessor, cue_prototype, element_track, js_string,
     receiver,
 };
 
@@ -411,7 +411,7 @@ fn clear_cues(cap: ElCap, ctx: &mut Context) -> JsResult2<()> {
 fn append_file_cues(cap: ElCap, parsed: webvtt::ParsedTrack, ctx: &mut Context) -> JsResult2<()> {
     let track = element_track(cap, ctx)?;
     let data = track.downcast_ref::<TextTrack>().expect("markup track");
-    let prototype = interfaces(ctx).cue.clone();
+    let prototype = cue_prototype(ctx);
     let mut regions = BTreeMap::new();
     let styles = Arc::new(parsed.styles);
     *data.styles.borrow_mut() = styles.clone();

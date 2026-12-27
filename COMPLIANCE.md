@@ -2865,7 +2865,11 @@ child document and that its links still navigated. Child-document DOM and
 window access, `getSVGDocument()`, and obsolete plugin execution remain open.
 DOM wrappers, interface prototypes and event paths respect the owning
 document when multiple JavaScript realms share a context. Events in detached
-documents no longer propagate to the creating window.
+documents no longer propagate to the creating window. Engine-level tests
+exercise live object child documents across realms, including same-origin
+access, inherited blank documents, opaque sandboxing and stale resource
+revisions. The browser's embedded-document loader still owns separate
+JavaScript contexts for live children.
 Embedded child documents also paint descendant `iframe` documents, including
 iframes inside HTML object documents. Nested rendering is bounded to eight
 levels, 128 descendant documents, and 16 million descendant pixels per

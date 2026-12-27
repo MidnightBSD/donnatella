@@ -193,7 +193,7 @@ pub(super) fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
     ctx.register_global_class::<DataTransferItem>()?;
     ctx.register_global_class::<DataTransferItemList>()?;
     ctx.register_global_class::<DataTransfer>()?;
-    ctx.insert_data(TaskHost(Rc::downgrade(host)));
+    ctx.realm().host_defined_mut().insert(TaskHost(Rc::downgrade(host)));
     Ok(())
 }
 
@@ -598,18 +598,20 @@ fn get_as_string(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let callback = callback
         .as_callable()
         .ok_or_else(|| JsNativeError::typ().with_message("Expected a callback"))?;
-    let item = item.borrow();
-    if let Some(Item::Text { value, .. }) = item.data().0.borrow().as_ref() {
+    let text = match item.borrow().data().0.borrow().as_ref() {
+        Some(Item::Text { value, .. }) => value.clone(),
+        _ => return Ok(JsValue::undefined()),
+    };
+    let host = ctx.realm().host_defined().get::<TaskHost>().and_then(|host| host.0.upgrade());
+    if let Some(host) = host {
         let task = NativeFunction::from_copy_closure_with_captures(
             |_, _, (callback, value), ctx| {
                 callback.call(&JsValue::undefined(), &[value.clone().into()], ctx)
             },
-            (callback, value.clone()),
+            (callback, text),
         );
         let task = FunctionObjectBuilder::new(ctx.realm(), task).build();
-        if let Some(host) = ctx.get_data::<TaskHost>().and_then(|host| host.0.upgrade()) {
-            host.schedule_timer(0, task.into());
-        }
+        host.schedule_timer(0, task.into());
     }
     Ok(JsValue::undefined())
 }

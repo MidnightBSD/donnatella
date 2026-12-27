@@ -11,7 +11,7 @@ use donnatella_dom::NodeId;
 use crate::{DomHost, events};
 
 use super::super::{
-    Cap, EventPrototypes, event_options, initialize_event, listener_capture, listener_once,
+    Cap, EventPrototypes, event_options, in_document_realm, initialize_event, listener_capture, listener_once,
 };
 use super::{
     Context, Cue, ElCap, ElementCapture, Finalize, FunctionObjectBuilder, GcRefCell, JsData,
@@ -57,6 +57,7 @@ impl Listeners {
 
 #[derive(Trace, Finalize)]
 struct Task {
+    media: ElementCapture,
     target: JsObject,
     element: Option<ElementCapture>,
     #[unsafe_ignore_trace]
@@ -100,7 +101,7 @@ pub(super) fn install(prototype: &JsObject, cap: &Cap, ctx: &mut Context) -> JsR
         None,
         ctx,
     )?;
-    ctx.insert_data(MediaTasks {
+    ctx.realm().host_defined_mut().insert(MediaTasks {
         track_event,
         queue: GcRefCell::default(),
     });
@@ -208,7 +209,7 @@ fn construct_track_event(
     let prototype = target
         .get(js_string!("prototype"), ctx)?
         .as_object()
-        .unwrap_or_else(|| tasks(ctx).track_event.clone());
+        .unwrap_or_else(|| with_tasks(ctx, |tasks| tasks.track_event.clone()));
     let event = JsObject::from_proto_and_data(prototype, TrackEvent { track });
     initialize_event(&event, ctx, &cap.host, &kind, flags, false)?;
     Ok(event.into())
@@ -344,44 +345,72 @@ fn dispatch(
     })
 }
 
-fn tasks(ctx: &Context) -> &MediaTasks {
-    ctx.get_data::<MediaTasks>()
-        .expect("text track list events installed")
+fn with_tasks<T>(ctx: &Context, action: impl FnOnce(&MediaTasks) -> T) -> T {
+    let data = ctx.realm().host_defined();
+    action(data.get::<MediaTasks>().expect("text track list events installed"))
 }
 
-pub(super) fn enqueue(list: JsObject, kind: &'static str, track: Option<JsObject>, ctx: &Context) {
-    let mut queue = tasks(ctx).queue.borrow_mut();
-    if kind != "change"
-        || !queue
-            .iter()
-            .any(|task| task.kind == kind && task.target == list)
-    {
-        queue.push_back(Task {
-            target: list,
-            element: None,
-            kind,
-            track,
+fn enqueue_task(task: Task, ctx: &mut Context) {
+    let media = task.media.resolved();
+    in_document_realm(&media.host, ctx, |ctx| {
+        with_tasks(ctx, |tasks| {
+            let mut queue = tasks.queue.borrow_mut();
+            if task.kind != "change" || !queue.iter().any(|queued| {
+                queued.kind == "change" && queued.target == task.target
+            }) {
+                queue.push_back(task);
+            }
         });
-    }
-}
-
-pub(super) fn enqueue_cue_event(
-    target: JsObject,
-    element: Option<ElementCapture>,
-    kind: &'static str,
-    ctx: &Context,
-) {
-    tasks(ctx).queue.borrow_mut().push_back(Task {
-        target,
-        element,
-        kind,
-        track: None,
     });
 }
 
-pub(super) fn mode_changed(media: ElCap, ctx: &mut Context) -> JsResult2<()> {
-    enqueue(media_list_for(media, ctx)?, "change", None, ctx);
+pub(super) fn enqueue(
+    list: JsObject, kind: &'static str, track: Option<JsObject>, ctx: &mut Context,
+) -> JsResult2<()> {
+    let target = list_target(&list.clone().into(), ctx)?;
+    let media = {
+        let data = target.downcast_ref::<List>().expect("text track list");
+        let List::Tracks { media, .. } = &*data else { unreachable!("media track list") };
+        media.clone()
+    };
+    enqueue_task(Task { media, target: list, element: None, kind, track }, ctx);
     Ok(())
+}
+
+pub(super) fn enqueue_cue_event(
+    media: &ElCap,
+    target: JsObject,
+    element: Option<ElementCapture>,
+    kind: &'static str,
+    ctx: &mut Context,
+) {
+    enqueue_task(Task { media: media.capture(), target, element, kind, track: None }, ctx);
+}
+
+pub(super) fn mode_changed(media: ElCap, ctx: &mut Context) -> JsResult2<()> {
+    enqueue(media_list_for(media, ctx)?, "change", None, ctx)
+}
+
+fn transfer_tasks(source: &Rc<DomHost>, destination: &Rc<DomHost>, ctx: &mut Context) {
+    let realm = in_document_realm(destination, ctx, |ctx| ctx.realm().clone());
+    let moved = in_document_realm(source, ctx, |ctx| {
+        if ctx.realm() == &realm {
+            return VecDeque::new();
+        }
+        with_tasks(ctx, |tasks| {
+            let mut queue = tasks.queue.borrow_mut();
+            let (moved, remaining) = std::mem::take(&mut *queue).into_iter().partition(|task| {
+                Rc::ptr_eq(&task.media.resolved().host, destination)
+            });
+            *queue = remaining;
+            moved
+        })
+    });
+    if !moved.is_empty() {
+        in_document_realm(destination, ctx, |ctx| {
+            with_tasks(ctx, |tasks| tasks.queue.borrow_mut().extend(moved));
+        });
+    }
 }
 
 pub(crate) fn collect(
@@ -389,8 +418,11 @@ pub(crate) fn collect(
     transfer: Option<(&Rc<DomHost>, &BTreeMap<NodeId, NodeId>)>,
     ctx: &mut Context,
 ) {
-    if ctx.get_data::<MediaTasks>().is_none() {
+    if !ctx.realm().host_defined().has::<MediaTasks>() {
         return;
+    }
+    if let Some((destination, _)) = transfer {
+        transfer_tasks(host, destination, ctx);
     }
     let Ok(mut doc) = host.doc.try_borrow_mut() else {
         return;
@@ -407,8 +439,7 @@ pub(crate) fn collect(
         let kind = if added { "addtrack" } else { "removetrack" };
         let result = media_list_for(cap(media), ctx).and_then(|list| {
             let track = element_track(cap(track), ctx)?;
-            enqueue(list, kind, Some(track), ctx);
-            Ok(())
+            enqueue(list, kind, Some(track), ctx)
         });
         if let Err(error) = result {
             crate::report_error(host, ctx, &error);
@@ -417,49 +448,42 @@ pub(crate) fn collect(
 }
 
 pub(crate) fn pending(ctx: &Context) -> bool {
-    !tasks(ctx).queue.borrow().is_empty()
+    with_tasks(ctx, |tasks| !tasks.queue.borrow().is_empty())
 }
 
 pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<usize> {
-    let count = tasks(ctx).queue.borrow().len();
-    for _ in 0..count {
-        let task = tasks(ctx)
-            .queue
-            .borrow_mut()
-            .pop_front()
-            .expect("queued list event");
-        let event = if let Some(track) = &task.track {
-            JsObject::from_proto_and_data(
-                tasks(ctx).track_event.clone(),
-                TrackEvent {
-                    track: track.clone().into(),
-                },
-            )
-        } else {
-            let prototype = ctx
-                .realm().host_defined().get::<EventPrototypes>()
-                .expect("Event interface")
-                .event
-                .clone();
-            JsObject::from_proto_and_data(prototype, boa_engine::builtins::object::OrdinaryObject)
-        };
-        initialize_event(&event, ctx, host, task.kind, (false, false, false), true)?;
-        dispatch(host, &task.target, &event, ctx)?;
-        if let Some(element) = &task.element {
-            let cap = element.resolved();
-            events::dispatch(
-                ctx,
-                &cap.host,
-                cap.node,
-                events::UiEvent {
-                    kind: task.kind,
-                    bubbles: false,
-                    cancelable: false,
-                },
-                events::EventDetail::None,
-            )?;
+    in_document_realm(host, ctx, |ctx| {
+        let count = with_tasks(ctx, |tasks| tasks.queue.borrow().len());
+        for _ in 0..count {
+            let task = with_tasks(ctx, |tasks| tasks.queue.borrow_mut().pop_front());
+            let Some(task) = task else { break };
+            let media = task.media.resolved();
+            if media.host.doc.borrow().is_live_node(media.node) {
+                in_document_realm(&media.host, ctx, |ctx| fire_task(&task, &media.host, ctx))?;
+            }
+            ctx.run_jobs()?;
         }
-        ctx.run_jobs()?;
+        Ok(count)
+    })
+}
+
+fn fire_task(task: &Task, host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
+    let event = if let Some(track) = &task.track {
+        let prototype = with_tasks(ctx, |tasks| tasks.track_event.clone());
+        JsObject::from_proto_and_data(prototype, TrackEvent { track: track.clone().into() })
+    } else {
+        let prototype = ctx.realm().host_defined().get::<EventPrototypes>()
+            .expect("Event interface").event.clone();
+        JsObject::from_proto_and_data(prototype, boa_engine::builtins::object::OrdinaryObject)
+    };
+    initialize_event(&event, ctx, host, task.kind, (false, false, false), true)?;
+    dispatch(host, &task.target, &event, ctx)?;
+    if let Some(element) = &task.element {
+        let cap = element.resolved();
+        let event = events::UiEvent { kind: task.kind, bubbles: false, cancelable: false };
+        in_document_realm(&cap.host, ctx, |ctx| {
+            events::dispatch(ctx, &cap.host, cap.node, event, events::EventDetail::None)
+        })?;
     }
-    Ok(count)
+    Ok(())
 }

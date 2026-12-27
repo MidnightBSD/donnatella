@@ -114,8 +114,10 @@ fn item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
 
 pub(super) fn install(ctx: &mut Context) -> JsResult<()> {
     ctx.register_global_class::<FileList>()?;
-    let cache = JsWeakMap::new(ctx);
-    ctx.insert_data(InputFileLists(cache));
+    if !ctx.has_data::<InputFileLists>() {
+        let cache = JsWeakMap::new(ctx);
+        ctx.insert_data(InputFileLists(cache));
+    }
     Ok(())
 }
 

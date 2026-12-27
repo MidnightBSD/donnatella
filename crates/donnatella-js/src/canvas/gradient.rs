@@ -86,7 +86,7 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
             ctx,
         )?;
     }
-    ctx.insert_data(Prototype(prototype));
+    ctx.realm().host_defined_mut().insert(Prototype(prototype));
     ctx.register_global_property(
         js_string!("CanvasGradient"),
         constructor,
@@ -138,7 +138,7 @@ fn create(args: &[JsValue], kind: Kind, ctx: &mut Context) -> JsResult<JsValue> 
         },
     };
     let prototype = ctx
-        .get_data::<Prototype>()
+        .realm().host_defined().get::<Prototype>()
         .map(|prototype| prototype.0.clone());
     Ok(JsObject::from_proto_and_data(
         prototype,

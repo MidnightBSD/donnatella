@@ -1,0 +1,388 @@
+//! Document state parked outside the JavaScript engine while another realm runs.
+
+use std::collections::HashMap;
+use std::mem;
+use std::rc::{Rc, Weak};
+
+use boa_engine::realm::Realm;
+use boa_engine::JsResult;
+use donnatella_dom::{Document, NodeId};
+use donnatella_render::AuthorSheet;
+
+use crate::{image_loading::LazyImages, DomHost, JsEngine, Loader, Origin, OriginSource};
+
+/// An embedded document that shares an engine's JavaScript context.
+pub struct DocumentRealm {
+    agent: Weak<()>,
+    lifetime: Rc<()>,
+    realm: Realm,
+    host: Rc<DomHost>,
+    origin: Origin,
+    lazy_images: Option<LazyImages>,
+    auto_image_widths: HashMap<NodeId, f64>,
+    completed_stylesheets: HashMap<NodeId, AuthorSheet>,
+}
+
+impl DocumentRealm {
+    pub fn host(&self) -> &Rc<DomHost> {
+        &self.host
+    }
+
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    fn exchange(&mut self, engine: &mut JsEngine) {
+        self.realm = engine.ctx.enter_realm(self.realm.clone());
+        mem::swap(&mut self.host, &mut engine.host);
+        mem::swap(&mut self.origin, &mut engine.origin);
+        mem::swap(&mut self.lazy_images, &mut engine.lazy_images);
+        mem::swap(&mut self.auto_image_widths, &mut engine.auto_image_widths);
+        mem::swap(
+            &mut self.completed_stylesheets,
+            &mut engine.completed_stylesheets,
+        );
+    }
+}
+
+/// Restore the active document even when a Rust callback unwinds.
+struct ActiveDocument<'a> {
+    parked: &'a mut DocumentRealm,
+    engine: &'a mut JsEngine,
+}
+
+impl Drop for ActiveDocument<'_> {
+    fn drop(&mut self) {
+        self.parked.exchange(self.engine);
+    }
+}
+
+impl JsEngine {
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// Initialize an embedded document in a new realm of this engine.
+    pub fn create_document_realm(
+        &mut self,
+        doc: Document,
+        loader: Option<Loader>,
+        opaque_origin: bool,
+        inherited_origin: Option<&Origin>,
+    ) -> JsResult<DocumentRealm> {
+        let origin = inherited_origin.map_or_else(
+            || Origin::for_url(doc.url.as_deref(), opaque_origin),
+            |origin| Origin::for_document(OriginSource::Inherited(origin), opaque_origin),
+        );
+        let realm = self.ctx.create_realm()?;
+        let previous = self.ctx.enter_realm(realm.clone());
+        let installed =
+            Self::install_document(doc, loader, None, opaque_origin, &origin, &mut self.ctx);
+        self.ctx.enter_realm(previous);
+        Ok(DocumentRealm {
+            agent: Rc::downgrade(&self.agent),
+            lifetime: Rc::new(()),
+            realm,
+            host: installed?,
+            origin,
+            lazy_images: None,
+            auto_image_widths: HashMap::new(),
+            completed_stylesheets: HashMap::new(),
+        })
+    }
+
+    /// Register the live document committed by an object resource.
+    /// The caller must clear the association when the resource is replaced
+    /// by a non-document representation.
+    pub fn set_object_document(&self, node: NodeId, revision: u64, child: Option<&DocumentRealm>) {
+        use crate::bindings::object_document::ObjectDocument;
+
+        if !ObjectDocument::is_current(&self.host, node, revision) {
+            return;
+        }
+        let mut documents = self.host.object_documents.borrow_mut();
+        match child {
+            Some(child) if child.agent.as_ptr() == Rc::as_ptr(&self.agent) => {
+                documents.insert(
+                    node,
+                    ObjectDocument {
+                        revision,
+                        lifetime: Rc::downgrade(&child.lifetime),
+                        owner_origin: self.origin.clone(),
+                        origin: child.origin.clone(),
+                        host: Rc::downgrade(&child.host),
+                    },
+                );
+            }
+            None => {
+                documents.remove(&node);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Operate on an embedded document using its realm and the shared context.
+    pub fn with_document<R>(
+        &mut self,
+        document: &mut DocumentRealm,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        assert!(
+            document.agent.as_ptr() == Rc::as_ptr(&self.agent),
+            "the document realm belongs to a different JavaScript engine"
+        );
+        document.exchange(self);
+        let active = ActiveDocument {
+            parked: document,
+            engine: self,
+        };
+        action(active.engine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(markup: &str, url: &str) -> Document {
+        let mut document = donnatella_html::parse(markup);
+        document.set_url(Some(url.to_owned()));
+        document
+    }
+
+    #[test]
+    fn shared_context_restores_the_page_and_retains_child_timers() {
+        let mut engine = JsEngine::new(page(
+            "<input id='upload' type='file' required>",
+            "https://example.test/parent",
+        ))
+        .unwrap();
+        engine
+            .eval(
+                r#"
+            const upload = document.getElementById('upload');
+            const previousFiles = upload.files, previousValidity = upload.validity;
+            const parentObserver = ResizeObserver;
+            var place = 'parent';
+        "#,
+            )
+            .unwrap();
+        let child_origin = engine.origin().clone();
+        let mut child = engine
+            .create_document_realm(
+                page("<div id='local'></div>", "about:blank"),
+                None,
+                false,
+                Some(&child_origin),
+            )
+            .unwrap();
+        engine.with_document(&mut child, |current| {
+            assert!(current.origin().same_origin(&child_origin));
+            current
+                .eval("var place = 'child'; setTimeout(() => place += ' timer', 0);")
+                .unwrap();
+        });
+        assert_eq!(engine.eval(r#"
+            place === 'parent' && previousFiles === upload.files &&
+            previousValidity === upload.validity && new ResizeObserver(() => {}) instanceof parentObserver;
+        "#).unwrap().as_boolean(), Some(true));
+        engine.with_document(&mut child, |current| {
+            current.pump_timers().unwrap();
+            assert_eq!(
+                current
+                    .eval("place === 'child timer'")
+                    .unwrap()
+                    .as_boolean(),
+                Some(true)
+            );
+        });
+        assert_eq!(
+            engine.eval("place === 'parent'").unwrap().as_boolean(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn document_guard_restores_the_parent_on_unwind() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut engine = JsEngine::new(page("<p></p>", "https://parent.test/")).unwrap();
+        let host = engine.host.clone();
+        let realm = engine.ctx.realm().clone();
+        let mut child = engine
+            .create_document_realm(page("<p></p>", "https://child.test/"), None, false, None)
+            .unwrap();
+        let child_host = child.host().clone();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            engine.with_document(&mut child, |_| {
+                panic!("restore after an interrupted operation")
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(engine.ctx.realm(), &realm);
+        assert!(Rc::ptr_eq(&engine.host, &host));
+        assert!(Rc::ptr_eq(child.host(), &child_host));
+    }
+}
+
+#[cfg(test)]
+mod object_tests {
+    use crate::JsEngine;
+    use boa_engine::{js_string, property::Attribute};
+
+    fn page(markup: &str, url: &str) -> donnatella_dom::Document {
+        let mut doc = donnatella_html::parse(markup);
+        doc.set_url(Some(url.to_owned()));
+        doc
+    }
+
+    #[test]
+    fn object_returns_the_live_document_until_its_resource_changes() {
+        let mut engine = JsEngine::new(page(
+            "<object id='child' data='/first'></object>",
+            "https://example.test/",
+        ))
+        .unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("child").unwrap();
+        let revision = engine.host.doc.borrow().object_resource_revision(node);
+        let mut first = engine
+            .create_document_realm(
+                page("<p>first</p>", "https://example.test/first"),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&first));
+        let before = engine
+            .eval(
+                r#"
+            const object = document.getElementById('child');
+            const retained = object.contentDocument;
+            retained.body.firstChild.textContent = 'edited';
+            retained === object.contentDocument;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(before.as_boolean(), Some(true));
+        engine.with_document(&mut first, |child| {
+            let observation = child
+                .eval("document.body.firstChild.textContent === 'edited'")
+                .unwrap();
+            assert_eq!(observation.as_boolean(), Some(true));
+        });
+        let changed = engine
+            .eval(
+                r#"
+            object.data = '/second';
+            object.contentDocument === null;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(changed.as_boolean(), Some(true));
+        let previous_revision = revision;
+        let revision = engine.host.doc.borrow().object_resource_revision(node);
+        let second = engine
+            .create_document_realm(
+                page("<p>second</p>", "https://example.test/second"),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&second));
+        engine.set_object_document(node, previous_revision, None);
+        let replaced = engine
+            .eval(r#"object.contentDocument.body.firstChild.textContent === 'second'"#)
+            .unwrap();
+        assert_eq!(replaced.as_boolean(), Some(true));
+        drop(second);
+        let retired = engine.eval("object.contentDocument === null").unwrap();
+        assert_eq!(retired.as_boolean(), Some(true));
+        drop(first);
+        let remaining = engine
+            .eval(r#"
+                object.remove();
+                object.contentDocument === null && retained.body.firstChild.textContent === 'edited';
+            "#)
+            .unwrap();
+        assert_eq!(remaining.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn object_document_checks_the_callers_origin_and_inheritance() {
+        let mut engine = JsEngine::new(page(
+            "<object id='child' data='about:blank'></object>",
+            "https://example.test/",
+        ))
+        .unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("child").unwrap();
+        let revision = engine.host.doc.borrow().object_resource_revision(node);
+        let parent_origin = engine.origin().clone();
+        let inherited = engine
+            .create_document_realm(
+                page("<p>blank</p>", "about:blank"),
+                None,
+                false,
+                Some(&parent_origin),
+            )
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&inherited));
+        let object = engine.eval(r#"document.getElementById('child')"#).unwrap();
+        assert_eq!(
+            engine
+                .eval(r#"document.getElementById('child').contentDocument !== null"#)
+                .unwrap()
+                .as_boolean(),
+            Some(true),
+        );
+
+        let mut cross_port = engine
+            .create_document_realm(
+                page("<p>foreign port</p>", "https://example.test:8443/"),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        engine.with_document(&mut cross_port, |child| {
+            // Rust supplies the test receiver so the accessor's origin check
+            // is exercised even though the native method enters the parent's realm.
+            child
+                .ctx
+                .register_global_property(js_string!("testObject"), object, Attribute::READONLY)
+                .unwrap();
+            let observation = child.eval("testObject.contentDocument === null").unwrap();
+            assert_eq!(observation.as_boolean(), Some(true));
+        });
+        engine.set_object_document(node, revision, Some(&cross_port));
+        engine.with_document(&mut cross_port, |child| {
+            let observation = child.eval("testObject.contentDocument === null").unwrap();
+            assert_eq!(observation.as_boolean(), Some(true));
+        });
+        assert_eq!(
+            engine
+                .eval(r#"document.getElementById('child').contentDocument === null"#)
+                .unwrap()
+                .as_boolean(),
+            Some(true),
+        );
+
+        let sandbox = engine
+            .create_document_realm(
+                page("<p>sandboxed</p>", "about:blank"),
+                None,
+                true,
+                Some(&parent_origin),
+            )
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&sandbox));
+        assert_eq!(
+            engine
+                .eval(r#"document.getElementById('child').contentDocument === null"#)
+                .unwrap()
+                .as_boolean(),
+            Some(true),
+        );
+    }
+}

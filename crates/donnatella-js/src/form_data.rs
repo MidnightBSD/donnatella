@@ -162,7 +162,7 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
         Attribute::CONFIGURABLE,
     )
     .build();
-    ctx.insert_data(IteratorPrototype(iterator_prototype));
+    ctx.realm().host_defined_mut().insert(IteratorPrototype(iterator_prototype));
     Ok(())
 }
 
@@ -472,7 +472,7 @@ struct FormDataIterator {
 fn iterator(this: &JsValue, kind: IterationKind, ctx: &mut Context) -> JsResult<JsValue> {
     let data = form_data(this)?;
     let prototype = ctx
-        .get_data::<IteratorPrototype>()
+        .realm().host_defined().get::<IteratorPrototype>()
         .expect("installed FormData iterator")
         .0
         .clone();
