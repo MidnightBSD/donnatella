@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
@@ -49,7 +50,7 @@ pub(crate) enum Activation {
 }
 
 /// Report an activation to the page. Returns whether its default was canceled.
-pub(crate) fn activate(engine: &mut JsEngine, activation: &Activation) -> bool {
+pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_time: Instant) -> bool {
     let (target, implicit) = {
         let doc = engine.host.doc.borrow();
         match activation {
@@ -76,6 +77,7 @@ pub(crate) fn activate(engine: &mut JsEngine, activation: &Activation) -> bool {
             }
         }
     };
+    engine.notify_user_activation(input_time);
     if target.is_some_and(|node| engine.dispatch_ui_event(node, UiEvent::cancelable("click")).unwrap_or(false)) {
         return true;
     }
@@ -111,6 +113,15 @@ pub(crate) fn activate(engine: &mut JsEngine, activation: &Activation) -> bool {
         engine.dispatch_submit_event(form, button).unwrap_or(true)
             || submission(&engine.host.doc.borrow()) != before
     })
+}
+
+pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, node: NodeId) -> bool {
+    let target = match activation {
+        Activation::Click { hit, .. } => hit_control(doc, *hit),
+        Activation::Keyboard { path } => path_to_node(doc, path),
+        Activation::ImplicitSubmit { .. } => None,
+    };
+    target == Some(node)
 }
 
 fn visible_target(doc: &Document, node: NodeId) -> bool {
@@ -324,6 +335,10 @@ fn set_flag(doc: &mut Document, node: NodeId, name: &str, on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn activate(engine: &mut JsEngine, activation: &Activation) -> bool {
+        activate_at(engine, activation, Instant::now())
+    }
 
     fn engine(html: &str, script: &str) -> JsEngine {
         let mut doc = donnatella_html::parse(html);

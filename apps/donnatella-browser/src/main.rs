@@ -48,7 +48,7 @@ use donnatella_dom::{Document, NodeId, TemporalInputKind};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, default_submitter, dialog_submission, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
-use donnatella_js::UiEvent;
+use donnatella_js::{JsEngine, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptSubmissions};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender};
@@ -1511,10 +1511,14 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     }
 }
 
-fn report_scripted_form(submissions: &ScriptSubmissions, tab_id: usize, navigation: u64) {
-    if let Some(action) = submissions.take() {
+fn report_scripted_form(engine: &JsEngine, submissions: &ScriptSubmissions, tab_id: usize, navigation: u64) -> Option<NodeId> {
+    let picker = engine.take_picker_request();
+    let action = submissions.take()
+        .or_else(|| script_picker_action(&engine.host.doc.borrow(), picker?));
+    if let Some(action) = action {
         inbox().lock().unwrap().push(InboxMsg::FormSubmitted { tab_id, navigation, action });
     }
+    picker
 }
 
 /// One paint of a page at the size and form state the UI has now.
@@ -1539,9 +1543,9 @@ enum PageCmd {
     FragmentUrl(String),
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     /// Run the page's handlers, then let the UI do what was not canceled.
-    Activate(FormState, Activation),
+    Activate(FormState, Activation, Instant),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
-    ChildInteraction(child_events::Target, child_events::Action),
+    ChildInteraction(child_events::Target, child_events::Action, Instant),
 }
 
 /// Handle to the thread that owns a page's scripts and live document.
@@ -1670,8 +1674,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                         }
                         Ok(PageCmd::Activate(..) | PageCmd::RequestDialogClose(..)) => {}
-                        Ok(PageCmd::ChildInteraction(target, action)) => {
-                            dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action);
+                        Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
+                            dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action, input_time);
                         }
                         Err(RecvTimeoutError::Timeout) => {
                             let dirty = children.pump_timers();
@@ -1826,14 +1830,17 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             &mut children, frames::Focus::Inline(node), token, change);
                         continue;
                     }
-                    Ok(PageCmd::Activate(forms, activation)) => {
+                    Ok(PageCmd::Activate(forms, activation, input_time)) => {
                         live.apply(&mut engine, &forms);
-                        let canceled = page_runtime::activate(&mut engine, &activation);
+                        let canceled = page_runtime::activate_at(&mut engine, &activation, input_time);
                         let _ = engine.pump_timers();
                         // the default action reads the document the handlers left
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_form(&submissions, tab_id, navigation);
+                        let picker = report_scripted_form(&engine, &submissions, tab_id, navigation);
+                        let canceled = canceled || picker.is_some_and(|node| {
+                            page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, node)
+                        });
                         inbox().lock().unwrap().push(InboxMsg::Activated { tab_id, navigation, activation, canceled });
                         repaint |= engine.take_dirty();
                         continue;
@@ -1844,20 +1851,20 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             let _ = engine.pump_timers();
                             *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                             report(&mut engine, tab_id, navigation);
-                            report_scripted_form(&submissions, tab_id, navigation);
+                            report_scripted_form(&engine, &submissions, tab_id, navigation);
                             repaint |= engine.take_dirty();
                         }
                         continue;
                     }
-                    Ok(PageCmd::ChildInteraction(target, action)) => {
+                    Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
                         dispatch_child_interaction(tab_id, navigation, &engine.host.doc.borrow(),
-                            &iframe_state, &mut children, target, action);
+                            &iframe_state, &mut children, target, action, input_time);
                         continue;
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         let _ = engine.pump_timers_until_quiet(50);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_form(&submissions, tab_id, navigation);
+                        report_scripted_form(&engine, &submissions, tab_id, navigation);
                         repaint |= engine.take_dirty() | children.pump_timers();
                         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
                             &iframe_state, &mut children, frames::Focus::Inline);
@@ -2120,7 +2127,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             disclosure_states,
             script_values,
         });
-        report_scripted_form(&submissions, tab_id, navigation);
+        report_scripted_form(&engine, &submissions, tab_id, navigation);
         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
             &iframe_state, &mut children, frames::Focus::Inline);
         }
@@ -2152,6 +2159,7 @@ fn dispatch_child_interaction(
     children: &mut child_runtime::ChildDocuments,
     target: child_events::Target,
     action: child_events::Action,
+    input_time: Instant,
 ) {
     let node = target.source.node();
     if target.host.resolve(parent) != Some(node) || !parent.dialog_allows_interaction(node)
@@ -2159,7 +2167,7 @@ fn dispatch_child_interaction(
     {
         return;
     }
-    if let Some((result, output)) = children.interact(node, &target.token, action) {
+    if let Some((result, output)) = children.interact(node, &target.token, action, input_time) {
         inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
     }
 }
@@ -2433,7 +2441,7 @@ fn offer_to_page(page: &Rc<RefCell<PageState>>, activation: Activation) -> bool 
     let p = page.borrow();
     p.live.as_ref().is_some_and(|live| {
         live.navigation == p.navigation_seq
-            && live.sender.send(PageCmd::Activate(p.forms.clone(), activation)).is_ok()
+            && live.sender.send(PageCmd::Activate(p.forms.clone(), activation, Instant::now())).is_ok()
     })
 }
 
@@ -2510,6 +2518,7 @@ struct ChildDatalist {
     focus: frames::Focus,
     host: frames::InlineTarget,
     token: Arc<()>,
+    require_focus: bool,
 }
 
 impl DatalistTarget {
@@ -2532,17 +2541,17 @@ impl DatalistTarget {
             return None;
         }
         let page = page.borrow();
-        if page.frame_focus != Some(child.focus) {
+        if child.require_focus && page.frame_focus != Some(child.focus) {
             return None;
         }
         let mut state = page.child_frames(child.focus).lock().unwrap();
         if !state.child_document_is_current(host, &child.token) {
             return None;
         }
-        let selected = state.focused_control(host)?;
+        let selected = state.focused_control(host);
         let frame = state.child_mut(host)?;
         let node = path_to_node(&frame.document, &self.path)?;
-        (node == selected && datalist::is_suggestible_input(&frame.document, node))
+        ((!child.require_focus || selected == Some(node)) && datalist::is_suggestible_input(&frame.document, node))
             .then(|| action(&frame.document, &mut frame.forms, node))
     }
 
@@ -2563,7 +2572,7 @@ fn focused_child_datalist(page: &Rc<RefCell<PageState>>, focus: frames::Focus) -
     let frame = state.child(focus.node())?;
     datalist::is_suggestible_input(&frame.document, node).then(|| DatalistTarget {
         path: node_path(&frame.document, node),
-        child: Some(ChildDatalist { focus, host, token: frame.document_token.clone() }),
+        child: Some(ChildDatalist { focus, host, token: frame.document_token.clone(), require_focus: true }),
     })
 }
 
@@ -2590,11 +2599,16 @@ fn show_datalist_for_target(
     let anchor = if let Some(child) = &target.child {
         let page = page.borrow();
         let state = page.child_frames(child.focus).lock().unwrap();
-        state.focus_rects(child.focus.node()).and_then(|([left, top, width, height], rects)| {
-            let [x, y, w, h] = *rects.first()?;
-            (x < left + width && y < top + height && x + w > left && y + h > top)
-                .then_some((x.max(left), (y + h).min(top + height)))
-        })
+        if child.require_focus {
+            state.focus_rects(child.focus.node()).and_then(|([left, top, width, height], rects)| {
+                let [x, y, w, h] = *rects.first()?;
+                (x < left + width && y < top + height && x + w > left && y + h > top)
+                    .then_some((x.max(left), (y + h).min(top + height)))
+            })
+        } else {
+            state.child(child.focus.node()).and_then(|frame| frame.control_anchor(node))
+                .map(|[x, y, _, h]| (x, y + h))
+        }
     } else {
         control_rect(page, node).map(|(x, y, _, height)| (x, y + height))
     };
@@ -2643,6 +2657,9 @@ fn show_datalist_for_target(
                 return;
             }
             if let Some(child) = &target.child {
+                if !child.require_focus {
+                    return;
+                }
                 if offer_child_key(&page, child.focus, key) {
                     return;
                 }
@@ -2840,10 +2857,35 @@ enum ControlAction {
     Navigate { request: Submission, target: Option<String> },
     Refresh,
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
+    Suggestions { node: NodeId },
     TemporalPicker { node: NodeId, kind: TemporalInputKind, value: String },
     Upload { node: NodeId, multiple: bool, accept: Option<String> },
     /// The submission was refused; the text says why.
     Blocked(&'static str),
+}
+
+fn script_picker_action(doc: &Document, node: NodeId) -> Option<ControlAction> {
+    if node as usize >= doc.node_count() || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+        || !disclosure_visible(doc, node) || is_disabled(doc, node)
+    {
+        return None;
+    }
+    let multiple = doc.has_attribute(node, "multiple");
+    if doc.is_html_element(node, "select") {
+        return Some(ControlAction::Select {
+            node, path: node_path(doc, node), choices: options(doc, node), multiple,
+        });
+    }
+    if doc.is_input_type(node, "file") {
+        return Some(ControlAction::Upload {
+            node, multiple, accept: doc.get_attribute(node, "accept").map(str::to_owned),
+        });
+    }
+    if let Some(kind) = doc.temporal_input_kind(node).filter(|_| form_state::temporal_picker_allowed(doc, node)) {
+        let value = doc.numeric_input_value(node)?.into_owned();
+        return Some(ControlAction::TemporalPicker { node, kind, value });
+    }
+    datalist::is_suggestible_input(doc, node).then_some(ControlAction::Suggestions { node })
 }
 
 fn activate_control(
@@ -2909,7 +2951,9 @@ fn perform_control_action(
         ControlAction::Blocked(reason) => status.set_label(reason),
         ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status),
         ControlAction::Refresh => rerender_page(page),
-        ControlAction::Select { path, choices, multiple, .. } => {
+        ControlAction::Select { node, path, choices, multiple } => {
+            let (x, y) = control_rect(page, node)
+                .map_or((x, y), |(left, top, width, height)| (left + width / 2.0, top + height));
             let seq = page.borrow().navigation_seq;
             let page = Rc::downgrade(page);
             form_widgets::show_select(widget, x, y, choices, multiple, move |option, active| {
@@ -2924,6 +2968,11 @@ fn perform_control_action(
                 });
                 rerender_page(&page);
             });
+        }
+        ControlAction::Suggestions { node } => {
+            if let Some(path) = with_document(page, |doc| node_path(doc, node)) {
+                show_datalist_popup(page, widget, &path, None);
+            }
         }
         ControlAction::TemporalPicker { node, kind, value } => {
             let Some((left, top, width, height)) = control_rect(page, node) else { return };
@@ -3862,7 +3911,7 @@ fn offer_child_interaction(
     let Some(frame) = state.child(source.node()).filter(|frame| frame.scripted) else { return false; };
     let Some(action) = action(&state, frame) else { return false; };
     let target = child_events::Target { source, host, token: frame.document_token.clone() };
-    live.sender.send(PageCmd::ChildInteraction(target, action)).is_ok()
+    live.sender.send(PageCmd::ChildInteraction(target, action, Instant::now())).is_ok()
 }
 
 fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64) -> bool {
@@ -4245,6 +4294,21 @@ fn perform_child_control_action(
         }
         ControlAction::TemporalPicker { node, kind, value } => {
             show_child_temporal_picker(page, widget, source, node, kind, &value);
+        }
+        ControlAction::Suggestions { node } => {
+            let Some(host) = with_document(page, |doc| {
+                frames::InlineTarget::from_document(doc, source.node())
+            }).flatten() else { return false };
+            let target = {
+                let outer = page.borrow();
+                let state = outer.child_frames(source).lock().unwrap();
+                let Some(frame) = state.child(source.node()) else { return false };
+                DatalistTarget {
+                    path: node_path(&frame.document, node),
+                    child: Some(ChildDatalist { focus: source, host, token: frame.document_token.clone(), require_focus: false }),
+                }
+            };
+            show_datalist_for_target(page, widget, target, None);
         }
         ControlAction::Navigate { request, target } => {
             let sandbox = match source {

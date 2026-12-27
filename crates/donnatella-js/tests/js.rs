@@ -2654,3 +2654,53 @@ fn input_date_value_uses_utc_and_the_date_internal_slot() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn show_picker_checks_origin_rendering_and_consumes_native_activation() {
+    use std::time::{Duration, Instant};
+
+    let mut engine = engine_with(r#"
+        <input id=d type=date><input id=f type=file>
+        <input id=r type=date readonly><input id=x type=range readonly>
+        <select id=s style="display:none"><option>one</option></select>
+    "#);
+    engine.eval(r#"
+        const [d, f, r, x, s] = ['d', 'f', 'r', 'x', 's'].map(id => document.getElementById(id));
+        function expect(name, run) {
+            try { run(); } catch (e) { if (e.name === name) return; throw e; }
+            throw Error('Expected ' + name);
+        }
+        expect('NotAllowedError', () => d.showPicker());
+        expect('InvalidStateError', () => r.showPicker());
+        expect('TypeError', () => d.showPicker.call(s));
+        d.addEventListener('click', () => expect('NotAllowedError', () => d.showPicker()));
+        d.dispatchEvent(new Event('click'));
+    "#).unwrap();
+    assert_eq!(engine.take_picker_request(), None);
+
+    engine.notify_user_activation(Instant::now() - Duration::from_secs(6));
+    engine.eval("expect('NotAllowedError', () => d.showPicker())").unwrap();
+    engine.notify_user_activation(Instant::now());
+    engine.eval(r#"
+        expect('NotSupportedError', () => s.showPicker());
+        if (!navigator.userActivation.isActive) throw Error('hidden select consumed activation');
+        d.showPicker();
+        if (navigator.userActivation.isActive || !navigator.userActivation.hasBeenActive)
+            throw Error('incorrect activation state');
+        expect('NotAllowedError', () => d.showPicker());
+    "#).unwrap();
+    assert_eq!(engine.take_picker_request(), engine.host.doc.borrow().get_element_by_id("d"));
+
+    engine.set_picker_same_origin(false);
+    engine.notify_user_activation(Instant::now());
+    engine.eval(r#"
+        expect('SecurityError', () => d.showPicker());
+        expect('SecurityError', () => s.showPicker());
+        f.showPicker();
+    "#).unwrap();
+    assert_eq!(engine.take_picker_request(), engine.host.doc.borrow().get_element_by_id("f"));
+    engine.set_picker_same_origin(true);
+    engine.notify_user_activation(Instant::now());
+    engine.eval("x.showPicker(); expect('NotAllowedError', () => d.showPicker())").unwrap();
+    assert_eq!(engine.take_picker_request(), None);
+}

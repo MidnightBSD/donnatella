@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId, TemporalInputKind};
@@ -97,7 +98,12 @@ pub(crate) struct State {
 }
 
 impl State {
+    #[cfg(test)]
     pub fn interact(&mut self, engine: &mut JsEngine, action: Action) -> Result {
+        self.interact_at(engine, action, Instant::now())
+    }
+
+    pub fn interact_at(&mut self, engine: &mut JsEngine, action: Action, input_time: Instant) -> Result {
         self.sync_script_values(engine);
         let mut suggest = false;
         let mut focus_update = None;
@@ -114,6 +120,9 @@ impl State {
                 nested_fragment,
             } => {
                 self.range_drag = None;
+                if interactive(&engine.host.doc.borrow(), hit) {
+                    engine.notify_user_activation(input_time);
+                }
                 let effect = self.click(engine, hit, coordinates, range, nested_fragment);
                 if effect.is_some() {
                     self.focus(engine, focus);
@@ -125,6 +134,9 @@ impl State {
                 self.move_range(engine, id, position, released)
             }
             Action::Key { node, key, range_start } if interactive(&engine.host.doc.borrow(), node) => {
+                if key != Key::Escape {
+                    engine.notify_user_activation(input_time);
+                }
                 let name = key_value(key);
                 let canceled = engine
                     .dispatch_keyboard_event(node, UiEvent::cancelable("keydown"), &name)

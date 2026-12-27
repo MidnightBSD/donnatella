@@ -754,6 +754,20 @@ impl JsEngine {
         *self.host.form_submitter.borrow_mut() = Some(submit);
     }
 
+    /// Record activation from a native input event.
+    pub fn notify_user_activation(&self, input_time: Instant) {
+        self.host.activation_time.set(Some(input_time));
+        self.host.sticky_activation.set(true);
+    }
+
+    pub fn set_picker_same_origin(&self, same_origin: bool) {
+        self.host.picker_same_origin.set(same_origin);
+    }
+
+    pub fn take_picker_request(&self) -> Option<NodeId> {
+        self.host.picker_request.take()
+    }
+
     /// How long until the next timer is due, if any is pending.
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
         let now = Instant::now();

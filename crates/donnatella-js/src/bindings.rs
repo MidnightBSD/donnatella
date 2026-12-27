@@ -12,6 +12,7 @@ mod indexed_list;
 mod data_transfer;
 mod textarea;
 mod input_numeric;
+mod picker;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -1414,6 +1415,11 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
             .unwrap_or_else(|| doc.text_content(cap.node).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
         return Ok(JsValue::from(JsString::from(value)));
     }
+    if doc.is_html_element(cap.node, "select") {
+        let value = doc.select_options(cap.node).into_iter()
+            .find(|option| option.selected).map_or_else(String::new, |option| option.value);
+        return Ok(JsString::from(value).into());
+    }
     if doc.is_input_type(cap.node, "file") {
         let value = doc.selected_files(cap.node).first()
             .map_or_else(String::new, |file| format!("C:\\fakepath\\{}", file.name));
@@ -2365,6 +2371,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         navigator.create_data_property_or_throw(js_string!(k), JsValue::from(JsString::from(v)), ctx)?;
     }
     navigator.create_data_property_or_throw(js_string!("cookieEnabled"), JsValue::from(true), ctx)?;
+    picker::install_user_activation(&navigator, &host, ctx)?;
     let langs = JsArray::from_iter([JsValue::from(JsString::from("en-US"))], ctx);
     navigator.create_data_property_or_throw(js_string!("languages"), JsValue::from(langs), ctx)?;
     // no plugins: empty, but present, since older libraries index into them

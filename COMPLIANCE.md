@@ -1539,8 +1539,16 @@ matched 23. Both new matches cover border gaps.
   the calendar and time controls, and selections serialize with a
   `T` separator and the shortest time component. GTK verified the
   four native selectors in the top-level document and ISO entry and
-  submission in scripted and sandboxed iframes. The script-facing
-  `showPicker()` API remains open.
+  submission in scripted and sandboxed iframes. `HTMLInputElement.showPicker()`
+  and `HTMLSelectElement.showPicker()` consume transient activation and
+  open the existing temporal, file, datalist, and select controls.
+  The API checks mutability and frame origin, with the file and color
+  origin exceptions. GTK verified date, select, and datalist selection
+  from trusted clicks, date-picker rejection in cross-origin and
+  opaque sandboxed iframes, and the GTK fallback file chooser in an
+  opaque sandboxed iframe. All 23 tested WPT disabled-control
+  assertions passed. Native color selection and activation propagation
+  between browsing contexts remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

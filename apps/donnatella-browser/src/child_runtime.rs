@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_js::{HistoryEdit, HistoryPosition, JsEngine, NavigationRequest, UiEvent};
@@ -119,6 +119,7 @@ impl Child {
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         history: HistoryPosition,
     ) -> Option<Self> {
+        let inherited_origin = matches!(source, Source::Blank | Source::Inline { .. });
         let (document, markup) = if let Source::History(entry) = source {
             if !embedded::allowed_from(&key.parent_url, &entry.url) {
                 return None;
@@ -216,6 +217,10 @@ impl Child {
         let events = child_events::State::default();
         let document = if let Some(mut engine) = engine {
             events.submissions.attach(&engine, key.scripts.forms_allowed);
+            let same_origin = donnatella_net::Url::parse(&key.parent_url).ok()
+                .zip(donnatella_net::Url::parse(&committed_url).ok())
+                .is_some_and(|(parent, child)| parent.same_http_origin(&child));
+            engine.set_picker_same_origin(!key.scripts.opaque_origin && (inherited_origin || same_origin));
             let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
             engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
             let _ = engine.run_document_scripts();
@@ -264,10 +269,13 @@ impl Child {
         if let Some(edit) = edits.last() {
             self.committed_url = edit.url.clone();
         }
+        let picker = self.document.engine().and_then(|engine| {
+            crate::script_picker_action(&engine.host.doc.borrow(), engine.take_picker_request()?)
+        });
         HistoryOutput {
             edits,
             request: self.take_navigation(),
-            submission: self.events.submissions.take(),
+            submission: self.events.submissions.take().or(picker),
         }
     }
 
@@ -370,13 +378,14 @@ impl ChildDocuments {
         source: NodeId,
         token: &Arc<()>,
         action: child_events::Action,
+        input_time: Instant,
     ) -> Option<(child_events::Result, HistoryOutput)> {
         let child = self.slots.get_mut(&source)?;
         if !Arc::ptr_eq(&child.token, token) {
             return None;
         }
         let engine = child.document.engine_mut()?;
-        let result = child.events.interact(engine, action);
+        let result = child.events.interact_at(engine, action, input_time);
         Some((result, child.take_history_output()))
     }
 

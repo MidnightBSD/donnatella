@@ -122,6 +122,14 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) form_submitter: RefCell<Option<FormSubmitHandler>>,
     #[unsafe_ignore_trace]
+    pub(crate) activation_time: Cell<Option<Instant>>,
+    #[unsafe_ignore_trace]
+    pub(crate) sticky_activation: Cell<bool>,
+    #[unsafe_ignore_trace]
+    pub(crate) picker_same_origin: Cell<bool>,
+    #[unsafe_ignore_trace]
+    pub(crate) picker_request: Cell<Option<NodeId>>,
+    #[unsafe_ignore_trace]
     pub(crate) firing_submission_events: RefCell<HashSet<NodeId>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
@@ -202,6 +210,10 @@ impl DomHost {
             has_browsing_context: Cell::new(false),
             forms_allowed: Cell::new(true),
             form_submitter: RefCell::new(None),
+            activation_time: Cell::new(None),
+            sticky_activation: Cell::new(false),
+            picker_same_origin: Cell::new(true),
+            picker_request: Cell::new(None),
             firing_submission_events: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
@@ -219,6 +231,10 @@ impl DomHost {
             intersection_observers: GcRefCell::new(Vec::new()),
             resize_observers: GcRefCell::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn has_transient_activation(&self) -> bool {
+        self.activation_time.get().is_some_and(|time| time.elapsed() < std::time::Duration::from_secs(5))
     }
 
     /// Record a console message (level like "log"/"warn"/"error").
