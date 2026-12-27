@@ -1234,8 +1234,14 @@ active cue relative to the displayed video, including its letterbox offset.
 It uses the cue's line, position, size, alignment, and writing direction,
 and places region cues using the region's anchors, width, and line count.
 Caption placement accounts for other cue boxes and the native control bar.
-Captions use plain text. Cue styling and animated region scrolling
-remain open.
+The overlay renders WebVTT bold, italic, underline, language annotations,
+and built-in foreground and background color classes. File-scoped
+`STYLE` blocks before the first cue can style the cue root and cue
+components with `::cue` selectors. Supported declarations include foreground
+and background colors, font family, normal or bold weight, italics, and
+underline, overline, and line-through. The caption style parser does not
+load CSS imports or resources. Page-authored cue styles, ruby positioning,
+animated region scrolling, and other WebVTT CSS properties remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1302,9 +1308,11 @@ vertical directions within the displayed picture. A separate video-only
 check verified two file-backed tracks and a programmatic cue on screen
 at once, live cue edits while paused, and one fetch per WebVTT file.
 Geometry tests cover cue collision, control-bar avoidance, line and
-position alignment, and region anchors. The WPT visual reftests requiring scripted playback
-or `::cue` styling remain open, along with shared `EventTarget`
-prototype support. Scripted playback, media timing events
+position alignment, and region anchors. A separate video-only GTK pixel
+check verified built-in colors and file-scoped cue selectors on two
+tracks and confirmed that a CSS import issued no request. The WPT visual
+reftests requiring scripted playback or page-authored `::cue` styling
+remain open, along with shared `EventTarget` prototype support. Scripted playback, media timing events
 such as `timeupdate`, autoplay, streaming manifests, parallel playback,
 and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)

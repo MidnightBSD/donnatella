@@ -50,8 +50,25 @@ fn annotation_space(ch: char) -> bool {
 
 /// Construct an inert HTML fragment using the WebVTT cue grammar. The source
 /// never goes through the HTML parser and cannot create arbitrary elements.
-pub fn cue_fragment(doc: &mut Document, mut input: &str) -> NodeId {
+pub fn cue_fragment(doc: &mut Document, input: &str) -> NodeId {
     let fragment = doc.create_document_fragment();
+    parse_cue_text(doc, fragment, input, false);
+    fragment
+}
+
+/// Populate a detached cue styling tree. Its element and annotation names
+/// follow the WebVTT selector model instead of the getCueAsHTML mapping.
+pub fn cue_style_tree(doc: &mut Document, id: &str, input: &str) -> NodeId {
+    let root = doc.create_element("", Namespace::Html);
+    if !id.is_empty() {
+        doc.set_attribute(root, "id", id);
+    }
+    doc.append_child(donnatella_dom::DOCUMENT_NODE, root);
+    parse_cue_text(doc, root, input, true);
+    root
+}
+
+fn parse_cue_text(doc: &mut Document, fragment: NodeId, mut input: &str, styling: bool) {
     let mut stack = vec![("", fragment)];
     while !input.is_empty() {
         let (tag, remaining) = if let Some(rest) = input.strip_prefix('<') {
@@ -89,7 +106,13 @@ pub fn cue_fragment(doc: &mut Document, mut input: &str) -> NodeId {
                 "u" => "u",
                 "ruby" => "ruby",
                 "rt" if open == "ruby" => "rt",
-                "c" | "v" | "lang" => "span",
+                "c" | "v" | "lang" => {
+                    if styling {
+                        name
+                    } else {
+                        "span"
+                    }
+                }
                 _ => continue,
             };
             let node = doc.create_element(tag, Namespace::Html);
@@ -101,7 +124,11 @@ pub fn cue_fragment(doc: &mut Document, mut input: &str) -> NodeId {
                 doc.set_attribute(node, "class", &classes);
             }
             if matches!(name, "v" | "lang") {
-                let attribute = if name == "v" { "title" } else { "lang" };
+                let attribute = match (name, styling) {
+                    ("v", true) => "voice",
+                    ("v", false) => "title",
+                    _ => "lang",
+                };
                 let annotation = Tokenizer::decode_character_references(annotation);
                 let annotation = annotation
                     .split(annotation_space)
@@ -114,5 +141,4 @@ pub fn cue_fragment(doc: &mut Document, mut input: &str) -> NodeId {
             stack.push((name, node));
         }
     }
-    fragment
 }

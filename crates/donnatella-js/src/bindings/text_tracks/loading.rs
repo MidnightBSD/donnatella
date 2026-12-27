@@ -111,7 +111,7 @@ impl Load {
     }
 }
 
-type ParsedTrack = Option<Vec<webvtt::Cue>>;
+type ParsedTrack = Option<webvtt::ParsedTrack>;
 
 struct Fetch {
     receiver: Receiver<ParsedTrack>,
@@ -400,6 +400,7 @@ fn start_fetch(host: &DomHost, source: &Source) -> Option<Phase> {
 fn clear_cues(cap: ElCap, ctx: &mut Context) -> JsResult2<()> {
     let track = element_track(cap, ctx)?;
     let data = track.downcast_ref::<TextTrack>().expect("markup track");
+    *data.styles.borrow_mut() = Arc::default();
     for object in data.cues.borrow_mut().drain(..) {
         let cue = object.downcast_ref::<Cue>().expect("track cue");
         *cue.owner.borrow_mut() = None;
@@ -407,12 +408,13 @@ fn clear_cues(cap: ElCap, ctx: &mut Context) -> JsResult2<()> {
     Ok(())
 }
 
-fn append_file_cues(cap: ElCap, parsed: Vec<webvtt::Cue>, ctx: &mut Context) -> JsResult2<()> {
+fn append_file_cues(cap: ElCap, parsed: webvtt::ParsedTrack, ctx: &mut Context) -> JsResult2<()> {
     let track = element_track(cap, ctx)?;
     let data = track.downcast_ref::<TextTrack>().expect("markup track");
     let prototype = interfaces(ctx).cue.clone();
     let mut regions = BTreeMap::new();
-    data.cues.borrow_mut().extend(parsed.into_iter().map(|cue| {
+    *data.styles.borrow_mut() = Arc::new(parsed.styles);
+    data.cues.borrow_mut().extend(parsed.cues.into_iter().map(|cue| {
         JsObject::from_proto_and_data(
             prototype.clone(),
             Cue {

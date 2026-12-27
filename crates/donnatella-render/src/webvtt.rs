@@ -1,6 +1,8 @@
 //! WebVTT resources shared by the video player and the text-track DOM.
 
 mod settings;
+mod style;
+pub use style::{CueStyleSheet, StyledText};
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -27,19 +29,37 @@ pub struct CaptionFrame {
     pub regions: Vec<Region>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Caption {
+    pub id: String,
     pub text: String,
     pub settings: CueSettings,
+    pub styles: Arc<CueStyleSheet>,
     /// Index into the frame's regions. Equal-valued but distinct regions
     /// retain separate entries.
     pub region: Option<usize>,
 }
 
-impl Caption {
-    pub fn display_text(&self) -> String {
-        cue_text(&self.text)
+impl PartialEq for Caption {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.text == other.text
+            && self.settings == other.settings
+            && self.region == other.region
+            && (Arc::ptr_eq(&self.styles, &other.styles) || self.styles == other.styles)
     }
+}
+
+impl Caption {
+    pub fn styled_text(&self) -> StyledText {
+        style::paint_text(&self.text, &self.id, &self.styles)
+    }
+}
+
+#[derive(Debug)]
+pub struct ParsedTrack {
+    pub cues: Vec<Cue>,
+    pub styles: CueStyleSheet,
 }
 
 /// A track URL together with the policy of its document and media element.
@@ -113,7 +133,7 @@ pub fn resolve_source(doc: &Document, track: NodeId, opaque_origin: bool) -> Opt
     })
 }
 
-pub fn fetch(source: &Source, client: Client) -> Option<Vec<Cue>> {
+pub fn fetch(source: &Source, client: Client) -> Option<ParsedTrack> {
     let url = &source.url;
     // A data URL is decoded in memory by the network crate. Limit its encoded
     // size before decoding as well as the decoded size checked by parse().
@@ -158,13 +178,13 @@ pub fn active_text(cues: &[Cue], position_ms: u64) -> String {
     cues.iter()
         .take_while(|cue| cue.start <= position_ms)
         .filter(|cue| position_ms < cue.end)
-        .map(|cue| cue_text(&cue.text))
+        .map(|cue| style::paint_text(&cue.text, &cue.id, &CueStyleSheet::default()).text)
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-pub fn parse(input: &[u8]) -> Option<Vec<Cue>> {
+pub fn parse(input: &[u8]) -> Option<ParsedTrack> {
     if input.len() > 2 * 1024 * 1024 {
         return None;
     }
@@ -191,6 +211,7 @@ pub fn parse(input: &[u8]) -> Option<Vec<Cue>> {
     }
 
     let mut cues = Vec::new();
+    let mut styles = CueStyleSheet::default();
     let mut regions = BTreeMap::new();
     while let Some(first) = lines.next() {
         if first.is_empty() {
@@ -208,10 +229,13 @@ pub fn parse(input: &[u8]) -> Option<Vec<Cue>> {
             }
             continue;
         }
-        if matches!(first, "STYLE" | "NOTE")
-            || first.starts_with("NOTE ")
-            || first.starts_with("NOTE\t")
-        {
+        if first.trim_end_matches([' ', '\t']) == "STYLE" {
+            if cues.is_empty() && !block.iter().any(|line| line.contains("-->")) {
+                styles.append(&block[1..].join("\n"));
+            }
+            continue;
+        }
+        if first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t") {
             continue;
         }
         let timing_index = usize::from(!first.contains("-->"));
@@ -238,7 +262,7 @@ pub fn parse(input: &[u8]) -> Option<Vec<Cue>> {
     }
     // Stable ordering preserves file order among cues with the same start time.
     cues.sort_by_key(|cue| cue.start);
-    Some(cues)
+    Some(ParsedTrack { cues, styles })
 }
 
 fn timing(line: &str) -> Option<(u64, u64, &str)> {
@@ -254,40 +278,4 @@ fn timing(line: &str) -> Option<(u64, u64, &str)> {
     let (end, settings) = rest.split_at(boundary);
     let end = timestamp(end)?;
     (start < end).then_some((start, end, settings))
-}
-
-/// Extract display text without treating cue markup as GTK markup or HTML.
-fn cue_text(input: &str) -> String {
-    let mut out = String::new();
-    let mut chars = input.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '<' {
-            for tag in chars.by_ref() {
-                if tag == '>' {
-                    break;
-                }
-            }
-        } else if ch == '&' {
-            let entities = [
-                ("amp;", '&'),
-                ("lt;", '<'),
-                ("gt;", '>'),
-                ("nbsp;", '\u{a0}'),
-                ("lrm;", '\u{200e}'),
-                ("rlm;", '\u{200f}'),
-            ];
-            if let Some((entity, decoded)) = entities
-                .iter()
-                .find(|(entity, _)| chars.as_str().starts_with(entity))
-            {
-                out.push(*decoded);
-                chars = chars.as_str()[entity.len()..].chars();
-            } else {
-                out.push('&');
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }

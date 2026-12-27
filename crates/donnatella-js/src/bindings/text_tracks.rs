@@ -45,6 +45,8 @@ struct TextTrack {
     cue_list: GcRefCell<Option<JsObject>>,
     active_list: GcRefCell<Option<JsObject>>,
     active_cues: GcRefCell<Vec<JsObject>>,
+    #[unsafe_ignore_trace]
+    styles: RefCell<std::sync::Arc<donnatella_render::webvtt::CueStyleSheet>>,
     listeners: list_events::Listeners,
 }
 
@@ -307,6 +309,7 @@ fn create_track(
             cue_list: GcRefCell::default(),
             active_list: GcRefCell::default(),
             active_cues: GcRefCell::default(),
+            styles: RefCell::default(),
             listeners: Default::default(),
         },
     )

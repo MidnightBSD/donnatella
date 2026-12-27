@@ -6,7 +6,7 @@ mod placement;
 use gtk4::prelude::*;
 pub(super) use placement::Rect;
 
-use donnatella_render::webvtt::{CaptionFrame, CueSettings};
+use donnatella_render::webvtt::{CaptionFrame, CueSettings, StyledText};
 
 pub(super) struct Overlay {
     frame: std::sync::Arc<CaptionFrame>,
@@ -16,7 +16,7 @@ pub(super) struct Overlay {
 pub(super) struct DisplayCue {
     settings: CueSettings,
     region: Option<usize>,
-    text: String,
+    text: StyledText,
 }
 
 impl Overlay {
@@ -25,13 +25,8 @@ impl Overlay {
             .cues
             .iter()
             .filter_map(|cue| {
-                let text = cue
-                    .display_text()
-                    .split('\n')
-                    .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (!text.trim().is_empty()).then_some(DisplayCue {
+                let text = cue.styled_text();
+                (!text.text.trim().is_empty()).then_some(DisplayCue {
                     settings: cue.settings,
                     region: cue.region,
                     text,
@@ -77,7 +72,7 @@ mod tests {
             00:00:01.000 --> 00:00:02.000\r\nNext line\r\nline two\r\n\r\n\
             00:02.000 --> 00:01.000\r\nbackwards\r\n\r\n\
             00:60.000 --> 01:01.000\r\nbad seconds\r\n";
-        let cues = parse(input.as_bytes()).unwrap();
+        let cues = parse(input.as_bytes()).unwrap().cues;
         assert_eq!(cues.len(), 2);
         assert_eq!(active_text(&cues, 499), "");
         assert_eq!(active_text(&cues, 500), "One & two");

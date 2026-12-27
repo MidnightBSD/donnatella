@@ -1,6 +1,6 @@
 //! Paint measured WebVTT cue boxes on the native video snapshot.
 
-use donnatella_render::webvtt::{CueSettings, Region};
+use donnatella_render::webvtt::{CueSettings, Region, StyledText};
 use gtk4::{gdk, graphene, pango, prelude::*};
 
 use super::DisplayCue;
@@ -23,9 +23,80 @@ fn direction(text: &str) -> pango::Direction {
     pango::find_base_dir(text)
 }
 
+fn attributes(text: &StyledText) -> pango::AttrList {
+    let list = pango::AttrList::new();
+    for run in &text.runs {
+        let (Ok(start), Ok(end)) = (u32::try_from(run.bytes.start), u32::try_from(run.bytes.end))
+        else {
+            continue;
+        };
+        let style = &run.style;
+        let insert = |mut attribute: pango::Attribute| {
+            attribute.set_start_index(start);
+            attribute.set_end_index(end);
+            list.insert(attribute);
+        };
+        let rgb = |component| u16::from(component) * 257;
+        let alpha = |value: f64| (value * f64::from(u16::MAX)).round() as u16;
+        let foreground = style.foreground;
+        insert(
+            pango::AttrColor::new_foreground(
+                rgb(foreground.r),
+                rgb(foreground.g),
+                rgb(foreground.b),
+            )
+            .into(),
+        );
+        if foreground.a != 1.0 {
+            insert(pango::AttrInt::new_foreground_alpha(alpha(foreground.a)).into());
+        }
+        let background = style.background;
+        if background.a > 0.0 {
+            insert(
+                pango::AttrColor::new_background(
+                    rgb(background.r),
+                    rgb(background.g),
+                    rgb(background.b),
+                )
+                .into(),
+            );
+            if background.a != 1.0 {
+                insert(pango::AttrInt::new_background_alpha(alpha(background.a)).into());
+            }
+        }
+        if style.bold {
+            insert(pango::AttrInt::new_weight(pango::Weight::Bold).into());
+        }
+        if style.italic {
+            insert(pango::AttrInt::new_style(pango::Style::Italic).into());
+        }
+        if style.underline {
+            insert(pango::AttrInt::new_underline(pango::Underline::Single).into());
+        }
+        if style.strike {
+            insert(pango::AttrInt::new_strikethrough(true).into());
+        }
+        if style.overline {
+            insert(pango::AttrInt::new_overline(pango::Overline::Single).into());
+        }
+        if let Some(family) = &style.family {
+            insert(pango::AttrString::new_family(family).into());
+        }
+        if let Some(language) = style.language.as_ref().filter(|tag| {
+            !tag.is_empty()
+                && tag
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
+        }) {
+            insert(pango::AttrLanguage::new(&pango::Language::from_string(language)).into());
+        }
+    }
+    list
+}
+
 fn measure(
     widget: &impl IsA<gtk4::Widget>,
-    text: &str,
+    text: &StyledText,
     settings: CueSettings,
     width: f32,
     font_size: f32,
@@ -46,7 +117,8 @@ fn measure(
     let mut font = pango::FontDescription::from_string("Sans");
     font.set_absolute_size(f64::from(font_size) * f64::from(pango::SCALE));
     layout.set_font_description(Some(&font));
-    layout.set_text(text);
+    layout.set_text(&text.text);
+    layout.set_attributes(Some(&attributes(text)));
     layout.set_width((width * pango::SCALE as f32) as i32);
     layout.set_wrap(pango::WrapMode::WordChar);
     layout.set_auto_dir(false);
@@ -91,22 +163,14 @@ fn draw(snapshot: &gtk4::Snapshot, cue: &MeasuredCue, bounds: Rect, writing: Wri
                 height: bounds.height,
             };
             snapshot.push_clip(&column.graphene());
-            draw_layout(
-                snapshot,
-                cue,
-                column.right(),
-                column.y,
-                line.y,
-                true,
-                &[line],
-            );
+            draw_layout(snapshot, cue, column.right(), column.y, line.y, true);
             snapshot.pop();
         }
         return;
     }
     let vertical = writing == WritingMode::VerticalRl;
     let origin = if vertical { bounds.right() } else { bounds.x };
-    draw_layout(snapshot, cue, origin, bounds.y, 0.0, vertical, &cue.lines);
+    draw_layout(snapshot, cue, origin, bounds.y, 0.0, vertical);
 }
 
 fn draw_layout(
@@ -116,25 +180,12 @@ fn draw_layout(
     y: f32,
     column_offset: f32,
     vertical: bool,
-    lines: &[Rect],
 ) {
     snapshot.save();
     snapshot.translate(&graphene::Point::new(x, y));
     if vertical {
         snapshot.rotate(90.0);
         snapshot.translate(&graphene::Point::new(0.0, -column_offset));
-    }
-    let color = gdk::RGBA::new(0.0, 0.0, 0.0, 0.8);
-    for &line in lines {
-        if line.width > 0.0 {
-            let padding = line.height * 0.12;
-            let background = Rect {
-                x: line.x - padding,
-                width: line.width + 2.0 * padding,
-                ..line
-            };
-            snapshot.append_color(&color, &background.graphene());
-        }
     }
     snapshot.append_layout(&cue.layout, &gdk::RGBA::WHITE);
     snapshot.restore();
@@ -174,7 +225,7 @@ pub(super) fn captions(
             .into_iter()
             .map(|cue| {
                 let settings = cue.settings;
-                let rtl = direction(&cue.text) == pango::Direction::Rtl;
+                let rtl = direction(&cue.text.text) == pango::Direction::Rtl;
                 let x = bounds.x + placement::region_cue_offset(settings, rtl, bounds.width);
                 let layout = measure(
                     widget,
@@ -217,7 +268,7 @@ pub(super) fn captions(
         let settings = cue.settings;
         let writing = WritingMode::from_settings(settings);
         let vertical = writing != WritingMode::Horizontal;
-        let rtl = direction(&cue.text) == pango::Direction::Rtl;
+        let rtl = direction(&cue.text.text) == pango::Direction::Rtl;
         let extent = if vertical {
             viewport.height
         } else {

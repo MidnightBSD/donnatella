@@ -279,6 +279,8 @@ pub(crate) fn caption_frame(
                 })
             });
             frame.cues.push(Caption {
+                id: cue.id.borrow().to_std_string_lossy(),
+                styles: track.styles.borrow().clone(),
                 text: cue.text.borrow().to_std_string_lossy(),
                 settings: *cue.settings.borrow(),
                 region,
