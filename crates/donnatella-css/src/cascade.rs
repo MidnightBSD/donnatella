@@ -654,6 +654,12 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     if matches!(declaration.name.as_str(), "margin" | "padding") {
         return box_declarations(declaration);
     }
+    if declaration.name == "flex-flow" {
+        return flex_flow_declarations(declaration);
+    }
+    if matches!(declaration.name.as_str(), "gap" | "row-gap" | "column-gap") {
+        return gap_declarations(declaration);
+    }
     if declaration.name == "font" {
         return font_declarations(declaration);
     }
@@ -662,6 +668,65 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     } else {
         lists::cascade_declarations(declaration)
     }
+}
+
+fn flex_flow_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let mut direction = None;
+    let mut wrap = None;
+    let mut words = declaration.value.iter().filter(|token| **token != Token::WhiteSpace).peekable();
+    while let Some(token) = words.next() {
+        let Token::Ident(value) = token else { return Vec::new() };
+        let value = value.to_ascii_lowercase();
+        match value.as_str() {
+            "row" | "row-reverse" | "column" | "column-reverse" if direction.is_none() => direction = Some(value),
+            "nowrap" | "wrap" | "wrap-reverse" if wrap.is_none() => wrap = Some(value),
+            _ if direction.is_none() && wrap.is_none() && words.peek().is_none() && crate::values::css_wide(&value) => {
+                direction = Some(value.clone());
+                wrap = Some(value);
+            }
+            _ => return Vec::new(),
+        }
+    }
+    if direction.is_none() && wrap.is_none() {
+        return Vec::new();
+    }
+    let important = declaration.important;
+    let mut result = vec![declaration];
+    result.extend([
+        ("flex-direction", direction.unwrap_or_else(|| "row".into())),
+        ("flex-wrap", wrap.unwrap_or_else(|| "nowrap".into())),
+    ].into_iter().map(|(name, value)| Declaration {
+        name: name.into(), value: vec![Token::Ident(value)], important,
+    }));
+    result
+}
+
+fn gap_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let mut parts = split_shorthand(&declaration.value);
+    if let [part] = parts.as_slice() {
+        if matches!(part.as_slice(), [Token::Ident(keyword)] if crate::values::css_wide(&keyword.to_ascii_lowercase())) {
+            if declaration.name != "gap" {
+                return vec![declaration];
+            }
+        } else if crate::parse::parse_gap_component(part).is_none() {
+            return Vec::new();
+        }
+    } else if declaration.name != "gap" || parts.len() != 2
+        || parts.iter().any(|part| crate::parse::parse_gap_component(part).is_none())
+    {
+        return Vec::new();
+    }
+    if declaration.name != "gap" {
+        return vec![declaration];
+    }
+    let important = declaration.important;
+    if parts.len() == 1 {
+        parts.push(parts[0].clone());
+    }
+    let mut result = vec![declaration];
+    result.extend(["row-gap", "column-gap"].into_iter().zip(parts)
+        .map(|(name, value)| Declaration { name: name.into(), value, important }));
+    result
 }
 
 /// Add the per-side longhands of `margin` or `padding`, so that a shorthand
@@ -763,9 +828,11 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
     for (name, initial) in LONGHANDS.into_iter().chain([
         ("quotes", "auto"), ("direction", "ltr"), ("empty-cells", "show"), ("visibility", "visible"),
+        ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {
         let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {
             Some("initial") => initial,
+            Some("unset") if matches!(name, "flex-direction" | "flex-wrap" | "row-gap" | "column-gap") => initial,
             Some("inherit" | "unset") => {
                 parent.and_then(|parent| parent.get(name)).unwrap_or(initial)
             }

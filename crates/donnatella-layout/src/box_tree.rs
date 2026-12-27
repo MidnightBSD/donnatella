@@ -2144,19 +2144,16 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.gap = [Length::Px(0.0); 2];
     if let Some(v) = get("gap") {
         let parts = donnatella_css::split_shorthand(&Tokenizer::tokenize(v));
-        let parsed: Vec<Length> = parts.iter().filter_map(|q| parse_length_raw(q)).collect();
-        if !parsed.is_empty() {
-            p.gap = [parsed[0], parsed.get(1).copied().unwrap_or(parsed[0])];
+        let mut gaps = parts.iter().map(|part| donnatella_css::parse::parse_gap_component(part));
+        match (gaps.next(), gaps.next(), gaps.next()) {
+            (Some(Some(row)), None, None) => p.gap = [row; 2],
+            (Some(Some(row)), Some(Some(column)), None) => p.gap = [row, column],
+            _ => {}
         }
     }
-    if let Some(v) = get("row-gap") {
-        if let Some(l) = parse_length_raw(&Tokenizer::tokenize(v)) {
-            p.gap[0] = l;
-        }
-    }
-    if let Some(v) = get("column-gap") {
-        if let Some(l) = parse_length_raw(&Tokenizer::tokenize(v)) {
-            p.gap[1] = l;
+    for (side, name) in ["row-gap", "column-gap"].into_iter().enumerate() {
+        if let Some(gap) = get(name).and_then(|value| donnatella_css::parse::parse_gap_component(&Tokenizer::tokenize(value))) {
+            p.gap[side] = gap;
         }
     }
     p.justify_items = match get("justify-items").unwrap_or("stretch") {

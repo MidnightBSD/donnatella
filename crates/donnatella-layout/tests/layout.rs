@@ -2736,3 +2736,53 @@ fn details_content_box_styles_only_the_disclosure_content() {
     doc.remove_attribute(details, "open");
     assert_content(&build_and_layout(&doc, css, 320.0, &MockMetrics), false);
 }
+
+#[test]
+fn flex_gaps_are_reserved_before_flexing_and_justifying() {
+    let tree = layout(
+        "<div class=row><div></div><div></div><div></div></div>
+         <div class=column><div></div><div></div><div></div></div>",
+        ".row, .column { display:flex; width:220px }
+         .row { column-gap:99px; gap:normal 10%; justify-content:space-between }
+         .row div { flex:1 0 40px; height:10px }
+         .column { flex-direction:column-reverse; row-gap:10px }
+         .column div { height:20px }",
+        400.0,
+    );
+    let row = flex_container(&tree);
+    assert!((row.children[0].width - (220.0 - 44.0) / 3.0).abs() < 0.01);
+    for pair in row.children.windows(2) {
+        assert!((pair[1].x - pair[0].x - pair[0].width - 22.0).abs() < 0.01);
+    }
+    let column = find(&tree.root, &|b| b.props.flex_direction == donnatella_layout::box_tree::FlexDirection::ColumnReverse)
+        .unwrap();
+    assert_eq!(column.height, 80.0);
+    assert_eq!(column.children.iter().map(|item| item.y - column.y).collect::<Vec<_>>(), vec![60.0, 30.0, 0.0]);
+}
+
+#[test]
+fn flex_wrapping_uses_item_and_line_gaps_on_both_axes() {
+    let tree = layout(
+        "<div class=f><div></div><div></div><div></div></div>",
+        ".f { display:flex; flex-flow:wrap-reverse row; width:200px; gap:7px 1px }
+         .f div { flex:0 0 100px; height:10px }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert_eq!(f.height, 44.0);
+    assert_eq!(f.children.iter().map(|item| item.x - f.x).collect::<Vec<_>>(), vec![0.0, 0.0, 0.0]);
+    assert_eq!(f.children.iter().map(|item| item.y - f.y).collect::<Vec<_>>(), vec![34.0, 17.0, 0.0]);
+}
+
+#[test]
+fn oversized_flex_gap_overflows_without_negative_item_widths() {
+    let tree = layout(
+        "<div class=f><div></div><div></div></div>",
+        ".f { display:flex; width:40px; column-gap:80px } .f div { width:20px; height:10px }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert_eq!(f.children[0].width, 0.0);
+    assert_eq!(f.children[1].width, 0.0);
+    assert_eq!(f.children[1].x - f.children[0].x, 80.0);
+}

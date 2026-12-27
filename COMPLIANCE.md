@@ -535,9 +535,13 @@ pinned list WPT files passed in the dump CLI with a local assertion shim.
   <shrink>? <basis>?`). 11 unit tests. WPT `css/css-flexbox`: 147/629 (23%)
   — the rest mostly need Ahem font metrics, `flex-basis: content`,
   percentage margins, or nested-flex corner cases. Known deviations:
-  `inline-flex` is laid out block-level; `gap` is not supported; floats
-  on flex items are ignored (per spec); flex containers' own
-  min/max-content width uses the block estimate.
+  `inline-flex` is laid out at block level. Flex containers use a block
+  estimate for their own min/max-content widths. Flex layout now uses
+  `row-gap` and `column-gap` when wrapping, flexing, and aligning items
+  and lines. It accepts the `gap` and `flex-flow` shorthands. In 48
+  selected pinned gap reftests, three new pairs matched exactly. Another
+  22 prior exact matches now differ. Those references use logical margins
+  that the engine still omits, so the prior matches did not verify gaps.
 - **Block-in-inline fix**: inline elements with block-level children
   (e.g. `<center><div>…`, google.com) previously had the block children
   dropped by `flatten_inline`, rendering the page nearly empty. Such
@@ -1074,9 +1078,9 @@ first summary. Its styles apply to the content without restyling the
 summary. A closed disclosure retains the box while skipping its contents
 by default. Chained `::before` and `::after` can read attributes from the
 disclosure, including string fallbacks. At WPT `078ddfbdf`, the generated
-attribute and table-display reftests matched exactly. The flex-column
-gap reftest still differs by 1,102 pixels, matching the earlier result.
-An isolated GTK smoke test checked styled open and closed states.
+attribute, table-display, and flex-column gap reftests matched exactly.
+Isolated GTK smoke tests checked styled open and closed states and the
+48-pixel flex gap between the summary and the content.
 Pseudo-element computed-style queries remain open.
 [HTML disclosure elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element).
 

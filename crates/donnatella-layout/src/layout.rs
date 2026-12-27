@@ -942,6 +942,12 @@ fn layout_flex_f(
     } else {
         specified_content_height
     };
+    // Gaps use the content size in their own dimension. An indefinite
+    // height leaves percentage row gaps at zero in flex layout.
+    let row_gap = l.resolve_len(&props.gap[0], &props, specified_content_height).max(0.0);
+    let column_gap = l.resolve_len(&props.gap[1], &props, Some(content_width)).max(0.0);
+    let (main_gap, cross_gap) = if row { (column_gap, row_gap) } else { (row_gap, column_gap) };
+    let main_gaps = |count: usize| main_gap * count.saturating_sub(1) as f64;
 
     // per-item measurements
     let mut info: Vec<FlexItemInfo> = Vec::with_capacity(items.len());
@@ -999,9 +1005,12 @@ fn layout_flex_f(
         let mut cur_sum = 0.0;
         for i in 0..items.len() {
             let outer = info[i].border_base_main + info[i].m_margin;
-            if !cur.is_empty() && cur_sum + outer > am {
+            if !cur.is_empty() && cur_sum + main_gap + outer > am {
                 lines.push(std::mem::take(&mut cur));
                 cur_sum = 0.0;
+            }
+            if !cur.is_empty() {
+                cur_sum += main_gap;
             }
             cur.push(i);
             cur_sum += outer;
@@ -1023,7 +1032,7 @@ fn layout_flex_f(
             .map(|&i| info[i].border_base_main + info[i].m_margin)
             .sum();
         if let Some(am) = avail_main {
-            let free = am - sum_outer;
+            let free = am - sum_outer - main_gaps(line.len());
             if free > 0.0 {
                 let sg: f64 = line.iter().map(|&i| items[i].props.flex_grow).sum();
                 if sg > 0.0 {
@@ -1062,7 +1071,7 @@ fn layout_flex_f(
                     v = v.min(l.resolve_len(&mx, p, Some(containing_width)));
                 }
             }
-            info[i].target_main = v + info[i].m_pb;
+            info[i].target_main = v.max(0.0) + info[i].m_pb;
         }
     }
 
@@ -1108,7 +1117,8 @@ fn layout_flex_f(
 
     // container cross size: definite for row when height specified, else sum of
     // lines; for column the cross is the (already fixed) content width
-    let sum_lines: f64 = line_cross.iter().sum();
+    let n = lines.len();
+    let sum_lines = line_cross.iter().sum::<f64>() + cross_gap * n.saturating_sub(1) as f64;
     let container_cross = if row {
         specified_content_height.unwrap_or(sum_lines)
     } else {
@@ -1116,7 +1126,6 @@ fn layout_flex_f(
     };
     // align-content: distribute leftover cross space between lines
     let extra = (container_cross - sum_lines).max(0.0);
-    let n = lines.len();
     let (line_gap, line_start0) = match props.align_content {
         AlignContent::FlexStart => (0.0, 0.0),
         AlignContent::FlexEnd => (0.0, extra),
@@ -1144,7 +1153,7 @@ fn layout_flex_f(
                 acc
             };
             line_cross_pos.push(p);
-            acc += eff_line_cross[li] + line_gap;
+            acc += eff_line_cross[li] + cross_gap + line_gap;
         }
     }
 
@@ -1153,20 +1162,18 @@ fn layout_flex_f(
     // of the items' outer main sizes
     let line_main_extent: Vec<f64> = lines
         .iter()
-        .map(|line| line.iter().map(|&i| info[i].target_main + info[i].m_margin).sum())
+        .map(|line| line.iter().map(|&i| info[i].target_main + info[i].m_margin).sum::<f64>()
+            + main_gaps(line.len()))
         .collect();
     let content_main_total = if row {
         content_width
     } else {
-        specified_content_height.unwrap_or(line_main_extent.iter().sum())
+        specified_content_height.unwrap_or_else(|| line_main_extent.iter().copied().fold(0.0, f64::max))
     };
 
     // position and lay out each item
     for (li, line) in lines.iter().enumerate() {
-        let sum_outer: f64 = line
-            .iter()
-            .map(|&i| info[i].target_main + info[i].m_margin)
-            .sum();
+        let sum_outer = line_main_extent[li];
         let free = avail_main.map(|am| (am - sum_outer).max(0.0)).unwrap_or(0.0);
         let (gap, start0) = match props.justify_content {
             JustifyContent::FlexStart => (0.0, 0.0),
@@ -1197,7 +1204,7 @@ fn layout_flex_f(
             } else {
                 main_pos
             };
-            main_pos += outer_main + gap;
+            main_pos += outer_main + main_gap + gap;
 
             let p = items[i].props.clone();
             let align = match p.align_self {

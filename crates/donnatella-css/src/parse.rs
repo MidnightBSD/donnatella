@@ -24,6 +24,14 @@ pub enum Length {
     Auto,
 }
 
+pub fn parse_gap_component(tokens: &[Token]) -> Option<Length> {
+    if matches!(tokens, [Token::Ident(keyword)] if keyword.eq_ignore_ascii_case("normal")) {
+        return Some(Length::Px(0.0));
+    }
+    let length = parse_length_raw(tokens)?;
+    (length != Length::Auto && length.to_px(1.0, 1.0, Some(100.0)) >= 0.0).then_some(length)
+}
+
 impl Length {
     /// Resolve to pixels. `em_base` is the element font size, `rem_base` the
     /// root font size, `percent_base` the base for percentages (None →
