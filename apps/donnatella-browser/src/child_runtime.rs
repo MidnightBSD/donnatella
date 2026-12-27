@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_js::{DeclarativeRefresh, HistoryEdit, HistoryPosition, JsEngine, NavigationRequest, UiEvent};
+use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
 use crate::{child_events, child_history};
@@ -77,6 +78,7 @@ struct Child {
     token: Arc<()>,
     events: child_events::State,
     nested_responses: embedded::NestedResponseCache,
+    image_cache: HashMap<String, Option<DecodedImageResource>>,
 }
 
 enum ChildDocument {
@@ -120,6 +122,8 @@ impl Child {
         viewport: [u32; 2],
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         history: HistoryPosition,
+        images: Option<&donnatella_net::Client>,
+        dpr: f64,
     ) -> Option<Self> {
         let inherited_origin = matches!(source, Source::Blank | Source::Inline { .. });
         let (document, markup, refresh_header) = if let Source::History(entry) = source {
@@ -219,6 +223,7 @@ impl Child {
             .flatten();
         let events = child_events::State::default();
         let mut static_refresh = DeclarativeRefresh::default();
+        let mut image_cache = HashMap::new();
         let document = if let Some(mut engine) = engine {
             events.submissions.attach(&engine, key.scripts.forms_allowed);
             let stylesheet_page = if key.scripts.opaque_origin { "about:blank".into() } else { committed_url.clone() };
@@ -232,12 +237,20 @@ impl Child {
             let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
             engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
             engine.enable_declarative_refresh(refresh_header.as_deref());
+            let image_viewport = image_viewport(viewport, dpr);
+            if images.is_some() {
+                engine.enable_lazy_image_loading(image_viewport);
+            }
             let _ = engine.run_document_scripts();
             let _ = engine.pump_jobs();
             let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
             let _ = engine.pump_jobs();
+            let security_url = image_security_url(&committed_url, key.scripts);
+            pump_images(&mut engine, image_viewport, images, security_url, &mut image_cache);
             let _ = engine.pump_stylesheet_tasks();
             let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
+            engine.finish_initial_image_loading();
+            pump_images(&mut engine, image_viewport, images, security_url, &mut image_cache);
             let _ = engine.pump_jobs();
             engine.refresh_document_loaded();
             ChildDocument::Scripted(engine)
@@ -262,6 +275,7 @@ impl Child {
             token: Arc::default(),
             events,
             nested_responses: embedded::NestedResponseCache::default(),
+            image_cache,
         })
     }
 
@@ -301,7 +315,14 @@ impl Child {
         }
     }
 
-    fn snapshot(&mut self, viewport: [u32; 2], margins: (Option<&str>, Option<&str>)) -> Document {
+    fn snapshot(
+        &mut self,
+        viewport: [u32; 2],
+        margins: (Option<&str>, Option<&str>),
+        images: Option<&donnatella_net::Client>,
+        image_viewport: ImageViewport,
+        visible: Option<&(Arc<()>, HashMap<NodeId, String>)>,
+    ) -> Document {
         let mut document = match &mut self.document {
             ChildDocument::Scripted(engine) => {
                 if self.viewport != viewport {
@@ -309,9 +330,18 @@ impl Child {
                     let _ =
                         engine.dispatch_ui_event(DOCUMENT_NODE, UiEvent::notification("resize"));
                 }
-                let _ = engine.pump_timers_until_quiet(50);
+                if let Some((_, urls)) = visible.filter(|(token, _)| Arc::ptr_eq(token, &self.token)) {
+                    engine.set_visible_lazy_images(urls.clone());
+                } else {
+                    engine.set_visible_lazy_images(HashMap::new());
+                }
+                if images.is_none() {
+                    let _ = engine.pump_timers_until_quiet(50);
+                }
                 let _ = engine.pump_animation_frame();
                 let _ = engine.pump_stylesheet_tasks();
+                pump_images(engine, image_viewport, images, image_security_url(&self.committed_url, self.key.scripts),
+                    &mut self.image_cache);
                 report(engine);
                 engine.take_dirty();
                 self.events.sync_script_values(engine);
@@ -324,6 +354,47 @@ impl Child {
         document.container_frame_margin_height = margins.1.map(str::to_owned);
         document
     }
+}
+
+fn image_viewport([width, height]: [u32; 2], dpr: f64) -> ImageViewport {
+    ImageViewport {
+        width: f64::from(width),
+        height: Some(f64::from(height)),
+        device_pixel_ratio: dpr,
+    }
+}
+
+fn image_security_url(url: &str, settings: ScriptSettings) -> &str {
+    if settings.opaque_origin { "about:blank" } else { url }
+}
+
+fn pump_images(
+    engine: &mut JsEngine,
+    viewport: ImageViewport,
+    client: Option<&donnatella_net::Client>,
+    security_url: &str,
+    cache: &mut HashMap<String, Option<DecodedImageResource>>,
+) {
+    let Some(client) = client else { return };
+    let cache = std::cell::RefCell::new(cache);
+    let _ = engine.pump_image_tasks(viewport, &|url| {
+        cached_image(&mut cache.borrow_mut(), client, security_url, url)
+    });
+}
+
+fn cached_image(
+    cache: &mut HashMap<String, Option<DecodedImageResource>>,
+    client: &donnatella_net::Client,
+    security_url: &str,
+    url: &str,
+) -> Option<DecodedImageResource> {
+    if !embedded::allowed_from(security_url, url) {
+        return None;
+    }
+    cache.entry(url.to_owned()).or_insert_with(|| {
+        let allow_file = donnatella_net::Url::parse(security_url).is_ok_and(|url| url.scheme() == "file");
+        donnatella_render::fetch_decoded_image(client, url, allow_file)
+    }).clone()
 }
 
 fn fragment(url: &str) -> Option<&str> {
@@ -346,9 +417,20 @@ fn report(engine: &JsEngine) {
 pub(crate) struct ChildDocuments {
     slots: HashMap<NodeId, Child>,
     history: HashMap<NodeId, child_history::RenderHistory>,
+    image_client: Option<donnatella_net::Client>,
+    dpr: Option<f64>,
+    visible_images: crate::lazy_images::ChildVisibility,
 }
 
 impl ChildDocuments {
+    pub(crate) fn with_image_client(image_client: donnatella_net::Client) -> Self {
+        Self { image_client: Some(image_client), ..Self::default() }
+    }
+
+    pub(crate) fn set_visible_images(&mut self, dpr: f64, visible: crate::lazy_images::ChildVisibility) {
+        self.dpr = Some(dpr);
+        self.visible_images = visible;
+    }
     pub(crate) fn set_history(
         &mut self,
         history: HashMap<NodeId, child_history::RenderHistory>,
@@ -379,13 +461,19 @@ impl ChildDocuments {
 
     pub(crate) fn pump_timers(&mut self) -> bool {
         let mut dirty = false;
-        for engine in self
-            .slots
-            .values_mut()
-            .filter_map(|child| child.document.engine_mut())
-        {
-            let _ = engine.pump_timers_until_quiet(50);
+        let images = self.image_client.as_ref();
+        for child in self.slots.values_mut() {
+            let Some(engine) = child.document.engine_mut() else { continue };
             let _ = engine.pump_animation_frame();
+            if images.is_none() {
+                let _ = engine.pump_timers_until_quiet(50);
+            } else if !engine.host.dirty.get() {
+                let _ = engine.pump_timers();
+            }
+            if engine.host.dirty.get() {
+                pump_images(engine, image_viewport(child.viewport, self.dpr.unwrap_or(1.0)), images,
+                    image_security_url(&child.committed_url, child.key.scripts), &mut child.image_cache);
+            }
             report(engine);
             dirty |= engine.take_dirty();
         }
@@ -504,6 +592,8 @@ impl ChildDocuments {
             .and_then(|history| history.restored.as_ref())
             .map_or(source, Source::History);
         let viewport = viewport.map(|dimension| dimension.clamp(1, 4096));
+        let dpr = self.dpr.unwrap_or(1.0);
+        let images = self.image_client.as_ref();
         let key = ChildKey {
             epoch,
             source: SourceKey::from(&source),
@@ -521,7 +611,7 @@ impl ChildDocuments {
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let Some(child) =
-                    Child::new(key, source, margins, viewport, fetch, history_position)
+                    Child::new(key, source, margins, viewport, fetch, history_position, images, dpr)
                 else {
                     entry.remove();
                     return None;
@@ -536,19 +626,49 @@ impl ChildDocuments {
                 viewport,
                 fetch,
                 history_position,
+                images,
+                dpr,
             )?),
         };
-        let document = child.snapshot(viewport, margins);
+        let image_viewport = image_viewport(viewport, dpr);
+        let document = child.snapshot(viewport, margins, images, image_viewport, self.visible_images.get(&node));
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
-        let css = child.document.engine().map(|engine| {
-            let viewport = donnatella_render::ImageViewport {
-                width: f64::from(viewport[0]),
-                height: Some(f64::from(viewport[1])),
-                device_pixel_ratio: 1.0,
-            };
-            engine.author_stylesheets(&document, viewport)
-        });
+        let engine = child.document.engine();
+        let mut css = engine.map(|engine| engine.author_stylesheets(&document, image_viewport));
+        let image_requests = if let Some(engine) = engine.filter(|_| images.is_some()) {
+            let sources = engine.selected_images(&document, image_viewport);
+            let deferred = engine.deferred_images(&document, &sources);
+            let requests = engine.host.image_requests.borrow();
+            let mut snapshot = embedded::EmbeddedImageRequests { deferred, ..Default::default() };
+            for (node, source) in sources {
+                let Some(request) = requests.get(&node).filter(|request| request.url == source.url) else { continue };
+                if let (Some(bitmap), Some(size)) = (&request.bitmap, request.natural_size) {
+                    snapshot.images.insert(node, bitmap.clone());
+                    snapshot.natural.insert(node, size);
+                }
+            }
+            Some(snapshot)
+        } else if let Some(client) = images {
+            let author_css = css.get_or_insert_with(|| {
+                donnatella_render::collect_author_css(&document, image_viewport, &|url| {
+                    embedded::allowed_from(&security_url, url).then(|| load(url)).flatten()
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                })
+            });
+            let sources = donnatella_render::select_images_for_layout(
+                &document, author_css, image_viewport, &donnatella_render::PangoMetrics::new(),
+            );
+            let cache = std::cell::RefCell::new(&mut child.image_cache);
+            let decoded = donnatella_render::load_selected_images(&sources, &|url| {
+                cached_image(&mut cache.borrow_mut(), client, &security_url, url)
+                    .map(|resource| resource.image)
+            });
+            let natural = donnatella_render::image_intrinsic_sizes(&decoded, &sources);
+            Some(embedded::EmbeddedImageRequests { images: decoded, natural, ..Default::default() })
+        } else {
+            None
+        };
         let mut snapshot = embedded::paint_embedded_document(
             document,
             body,
@@ -556,6 +676,7 @@ impl ChildDocuments {
             &security_url,
             &child.committed_url,
             css,
+            image_requests,
             fetch,
             load,
             &mut child.nested_responses,
@@ -581,6 +702,37 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn lazy_visibility_belongs_to_the_child_document_that_was_painted() {
+        let mut children = ChildDocuments::with_image_client(donnatella_net::Client::default());
+        let parent = "https://example.test/";
+        let image = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let markup = format!(
+            "<img id=target loading=lazy src='{image}' width=24 height=24>
+             <script>
+             const img = document.getElementById('target');
+             img.onload = () => img.setAttribute('loaded', String(img.naturalWidth));
+             </script>"
+        );
+        let render = |children: &mut ChildDocuments, epoch| {
+            children.render(1, epoch, Source::Inline { markup: &markup, inherited_base: parent },
+                parent, None, ScriptSettings {
+                    enabled: true, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true,
+                }, [200, 100], (None, None), &|_| None, &|_| None).unwrap()
+        };
+        let first = render(&mut children, 0);
+        let id = first.document.get_element_by_id("target").unwrap();
+        assert_eq!(first.document.get_attribute(id, "loaded"), None);
+        let old_visibility = HashMap::from([(1, (first.document_token, HashMap::from([(id, image.into())])))]);
+        children.set_visible_images(1.0, old_visibility);
+        let second = render(&mut children, 1);
+        assert_eq!(second.document.get_attribute(id, "loaded"), None);
+
+        children.set_visible_images(1.0, HashMap::from([(1, (second.document_token, HashMap::from([(id, image.into())])))]));
+        let loaded = render(&mut children, 1);
+        assert_eq!(loaded.document.get_attribute(id, "loaded"), Some("1"));
+    }
 
     #[test]
     fn navigation_waits_for_its_child_and_fragment_commits_use_the_runtime_token() {

@@ -1259,10 +1259,20 @@ not resume an existing request.
 Seventeen checks from eight pinned WPT fixtures at `078ddfbdf` passed in GTK
 with a loopback HTTP server and a local testharness shim. A GTK smoke test
 also scrolled to a pending picture, verified the new source and painted
-pixels, and observed no request for the superseded source. Lazy loading
-inside child documents and nested scrolling elements and the full
-asynchronous request lifecycle remain open. The headless renderer loads
-images eagerly for static output.
+pixels, and observed no request for the superseded source. The headless
+renderer loads images eagerly for static output.
+
+Images in live first-level iframe and frameset documents use their child
+viewport and the outer viewport to defer lazy requests. Child script
+state and painting use the same decoded image and intrinsic dimensions.
+Eager image events run before the child window load event, and visible
+lazy images resume after it. A visibility update is tied to the child
+document that produced it. With child scripting disabled, images load
+eagerly. GTK smoke tests covered same-origin and cross-origin iframes,
+an HTML 4 frameset, outer and inner scrolling, and pixels from a picture
+source changed before the request started. Deeper embedded documents,
+CSS scroll containers, and the full asynchronous request lifecycle
+remain open.
 
 Lazy images that allow `sizes="auto"` use their laid-out content width
 for width-descriptor candidates. The image keeps size containment with

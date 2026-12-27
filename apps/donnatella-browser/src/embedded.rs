@@ -290,7 +290,7 @@ fn render_embedded_document_with_base(
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
     let mut nested_responses = NestedResponseCache::default();
-    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, None, fetch, load, &mut nested_responses)
+    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, None, None, fetch, load, &mut nested_responses)
 }
 
 pub(crate) fn parse_embedded_document(
@@ -328,12 +328,20 @@ pub(crate) fn paint_embedded_document(
     security_url: &str,
     scroll_url: &str,
     css: Option<String>,
+    image_requests: Option<EmbeddedImageRequests>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     nested_responses: &mut NestedResponseCache,
 ) -> Option<EmbeddedDocument> {
     let mut budget = NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS };
-    paint_embedded_document_bounded(doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, scroll_url, css, fetch, load, MAX_NESTED_EMBED_DEPTH, &mut budget, nested_responses)
+    paint_embedded_document_bounded(doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, scroll_url, css, image_requests, fetch, load, MAX_NESTED_EMBED_DEPTH, &mut budget, nested_responses)
+}
+
+#[derive(Default)]
+pub(crate) struct EmbeddedImageRequests {
+    pub(crate) images: HashMap<NodeId, Image>,
+    pub(crate) natural: HashMap<NodeId, (u32, u32)>,
+    pub(crate) deferred: HashMap<NodeId, String>,
 }
 
 fn paint_embedded_document_bounded(
@@ -343,6 +351,7 @@ fn paint_embedded_document_bounded(
     security_url: &str,
     scroll_url: &str,
     css: Option<String>,
+    image_requests: Option<EmbeddedImageRequests>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     depth: usize,
@@ -363,12 +372,17 @@ fn paint_embedded_document_bounded(
         safe_load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     }));
     let metrics = PangoMetrics::new();
-    let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
-    let images = donnatella_render::load_selected_images(&sources, &|url| {
-        safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes))
+    let EmbeddedImageRequests { mut images, mut natural, mut deferred } = image_requests.unwrap_or_else(|| {
+        let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
+        let images = donnatella_render::load_selected_images(&sources, &|url| {
+            safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes))
+        });
+        let natural = donnatella_render::image_intrinsic_sizes(&images, &sources);
+        EmbeddedImageRequests { images, natural, deferred: HashMap::new() }
     });
-    let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
-    let mut images = images;
+    let mut unavailable = donnatella_render::image::unavailable_images(&doc, &images);
+    unavailable.retain(|node| !deferred.contains_key(node));
+    natural.extend(deferred.keys().map(|&node| (node, (0, 0))));
     for (node, image) in donnatella_render::collect_background_images(
         &doc,
         &css,
@@ -382,7 +396,6 @@ fn paint_embedded_document_bounded(
         &donnatella_render::select_video_posters(&doc),
         &|url| safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes)),
     );
-    let mut natural = donnatella_render::image_intrinsic_sizes(&images, &sources);
     natural.retain(|&node, _| !doc.is_html_element(node, "video"));
     natural.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
     let (tree, markers) = donnatella_render::layout_with_responsive_images(
@@ -404,6 +417,10 @@ fn paint_embedded_document_bounded(
         css,
         natural,
         unavailable,
+        lazy_images: crate::lazy_images::LazyImages {
+            deferred: crate::lazy_images::laid_out_images(&tree.root, &mut deferred),
+            ..Default::default()
+        },
     };
     let y = scroll_url.split_once('#')
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
@@ -478,7 +495,7 @@ fn load_nested_iframes(
         budget.remaining -= 1;
         budget.pixels -= pixels;
         let child_scroll_url = child.url.clone().unwrap_or_default();
-        let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, &child_security_url, &child_scroll_url, None, fetch, load, depth - 1, budget, nested_responses) else { continue };
+        let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, &child_security_url, &child_scroll_url, None, None, fetch, load, depth - 1, budget, nested_responses) else { continue };
         let mut child = child;
         child.embedding_source = Some(source_identity);
         images.insert(node, child.image.clone());
@@ -503,6 +520,7 @@ pub(crate) struct ChildPaint {
     css: String,
     natural: HashMap<NodeId, (u32, u32)>,
     unavailable: HashSet<NodeId>,
+    pub(crate) lazy_images: crate::lazy_images::LazyImages,
 }
 
 impl ChildPaint {

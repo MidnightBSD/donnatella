@@ -780,7 +780,11 @@ impl JsEngine {
                     lazy.preserve_auto_selections(&doc, viewport, &mut selected, &requests);
                     lazy.filter_requests(&doc, &mut selected, &requests);
                 }
-                let url = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+                let url = if self.host.opaque_origin.get() {
+                    None
+                } else {
+                    doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok())
+                };
                 (selected, url)
             };
             let mut selected: Vec<_> = selected.into_iter().collect();

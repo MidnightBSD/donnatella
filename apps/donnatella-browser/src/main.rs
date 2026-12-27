@@ -1821,6 +1821,7 @@ struct RenderRequest {
     dpr: f64,
     icon_navigation: Option<u64>,
     visible_lazy_images: HashMap<NodeId, String>,
+    visible_child_lazy_images: lazy_images::ChildVisibility,
     iframe_urls: HashMap<NodeId, String>,
     inline_sources: HashMap<NodeId, frames::InlineSource>,
     child_epochs: HashMap<NodeId, u64>,
@@ -1868,10 +1869,15 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     let seq = p.render_seq.get() + 1;
     p.render_seq.set(seq);
     if let Some(drag) = p.divider_drag.as_mut() { drag.generation = seq; }
-    p.frames.lock().unwrap().generation = seq;
+    let mut visible_child_lazy_images = {
+        let mut state = p.frames.lock().unwrap();
+        state.generation = seq;
+        lazy_images::child_visibility(&state)
+    };
     let (iframe_urls, inline_sources, inline_posts, child_epochs, child_history, child_offsets, child_snapshots) = {
         let mut state = p.iframe_frames.lock().unwrap();
         state.generation = seq;
+        visible_child_lazy_images.extend(lazy_images::child_visibility(&state));
         (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.child_epochs.clone(), state.history.render_snapshot(), state.scroll_offsets(), state.child_snapshots())
     };
     RenderRequest {
@@ -1881,6 +1887,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         dpr: p.device_pixel_ratio.get(),
         icon_navigation,
         visible_lazy_images: p.lazy_images.visible_requests.clone(),
+        visible_child_lazy_images,
         iframe_urls,
         inline_sources,
         inline_posts,
@@ -1947,7 +1954,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         doc.character_encoding = character_encoding;
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
-        let mut children = child_runtime::ChildDocuments::default();
+        let image_client = donnatella_net::Client {
+            cookies: Some(store()),
+            // Browsers send an image-specific Accept; some CDNs negotiate on it.
+            accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
+            ..Default::default()
+        };
+        let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
         let mut object_cache = embedded::ObjectDocumentCache::default();
         if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
             doc.set_url(Some(url.clone()));
@@ -1958,6 +1971,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             refresh.observe_document(&doc);
             let mut request = request;
             loop {
+                children.set_visible_images(request.dpr, std::mem::take(&mut request.visible_child_lazy_images));
                 render_frameset(tab_id, request.seq, &doc, request.width, request.vh, &url,
                     &frame_state, &dom_slot, &tree_slot, &mut children);
                 report_child_navigations(tab_id, navigation, &doc, &frame_state, &mut children, frames::Focus::Frameset);
@@ -2079,12 +2093,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         // run chained zero-delay timers too (e.g. jQuery's ready callback)
         let _ = engine.pump_timers_until_quiet(50);
-        let image_client = donnatella_net::Client {
-        cookies: Some(store()),
-        // Browsers send an image-specific Accept; some CDNs negotiate on it.
-        accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
-        ..Default::default()
-    };
         let allow_file_images = donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file");
         let load_image = |url: &str| {
             if !allow_file_images && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {
@@ -2268,12 +2276,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         };
         let RenderRequest {
-            seq, width, vh, dpr, icon_navigation, visible_lazy_images, mut iframe_urls, inline_sources, inline_posts,
+            seq, width, vh, dpr, icon_navigation, visible_lazy_images, visible_child_lazy_images, mut iframe_urls, inline_sources, inline_posts,
             child_epochs, child_history, mut child_offsets, mut child_snapshots, forms,
         } = request;
         shown = seq;
         repaint = false;
         engine.set_visible_lazy_images(visible_lazy_images);
+        children.set_visible_images(dpr, visible_child_lazy_images);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
         live.apply(&mut engine, &forms);
         if size != (width, vh) {
@@ -2772,8 +2781,14 @@ fn resume_lazy_images(page: &Rc<RefCell<PageState>>, scrolled: &ScrolledWindow) 
     let viewport = (horizontal.value(), vertical.value(), horizontal.page_size(), vertical.page_size());
     let changed = {
         let mut state = page.borrow_mut();
-        !state.loading_document && state.live.as_ref().is_some_and(|live| live.navigation == state.navigation_seq)
-            && state.lazy_images.resume_near_viewport(viewport)
+        if state.loading_document || !state.live.as_ref().is_some_and(|live| live.navigation == state.navigation_seq) {
+            return;
+        }
+        let mut changed = state.lazy_images.resume_near_viewport(viewport);
+        for frames in [&state.frames, &state.iframe_frames] {
+            changed |= lazy_images::resume_child_images(&mut frames.lock().unwrap(), viewport);
+        }
+        changed
     };
     if changed {
         rerender_page(page);
@@ -4312,6 +4327,15 @@ fn show_frame_repaint(
     let Some((surface, blink)) = surfaces else { return false };
     let (width, height) = (surface.width(), surface.height());
     widget.show_pixels(packed_pixels(surface), width, height, blink.map(packed_pixels));
+    let widget = widget.downgrade();
+    glib::idle_add_local_once(move || {
+        let Some(widget) = widget.upgrade() else { return };
+        if let (Some(page), Some(scrolled)) = (widget.page(), widget.ancestor(ScrolledWindow::static_type())
+            .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok()))
+        {
+            resume_lazy_images(&page, &scrolled);
+        }
+    });
     true
 }
 
