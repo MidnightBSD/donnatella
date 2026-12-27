@@ -853,7 +853,12 @@ pointer rests over rendered content, including `abbr` and `acronym`.
 Descendants inherit the nearest title unless an element supplies its own,
 and an empty title suppresses the inherited tooltip. Isolated GTK tests
 verified both expansions and the empty override on HTML 4.01, HTML5, and
-XHTML pages. Keyboard and embedded-document tooltips remain open.
+XHTML pages. Inline frame and embedded object documents use their own visible
+child hit and title-ancestor chain; scrolling offsets and viewport clipping
+are applied, and a parent element title does not leak into the embedded
+document. Isolated GTK/Xvfb hovers verified inline iframe, HTML4 frameset,
+and embedded object titles, plus empty child-title suppression and the parent
+tooltip outside the frame. Keyboard tooltips remain open.
 [HTML title attribute](https://html.spec.whatwg.org/multipage/dom.html#the-title-attribute).
 
 ## Noscript fallback

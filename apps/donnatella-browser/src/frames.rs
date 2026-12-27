@@ -725,6 +725,11 @@ impl FrameContent {
         Some((node, ((cx - left).max(0.0) as u32, (cy - top).max(0.0) as u32)))
     }
 
+    pub(crate) fn hit_at(&self, x: f64, y: f64) -> Option<NodeId> {
+        let [cx, cy] = self.child_position(x, y)?;
+        donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
+    }
+
     pub(crate) fn control_anchor(&self, node: NodeId) -> Option<[f64; 4]> {
         let (x, y, width, height) = self.targets.iter().find(|target| target.node == node)?
             .rects.first().copied()?;
