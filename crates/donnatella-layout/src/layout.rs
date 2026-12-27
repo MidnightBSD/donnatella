@@ -12,13 +12,14 @@ use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
     ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Position,
-    ResolvedProps, TableCellBackground, TableLayout, TableRowGroupKind, TableRules,
+    ResolvedProps, RubySpacing, TableCellBackground, TableLayout, TableRowGroupKind, TableRules,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
 };
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
 use donnatella_css::{FontSpec, Length};
 use donnatella_dom::NodeId;
 use std::cell::Cell;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A placed float rectangle (absolute coords).
 #[derive(Clone, Copy, Debug)]
@@ -4181,9 +4182,10 @@ fn resolve_bidi_paragraph(
     original: &mut Vec<InlineItem>,
     l: &Layout,
     base: crate::box_tree::Direction,
+    force: bool,
 ) -> bool {
     use crate::box_tree::{BidiScope, BidiScopeKind};
-    if !original.iter().any(|item| {
+    if !force && !original.iter().any(|item| {
         item.bidi_scopes
             .iter()
             .any(|scope| scope.kind == BidiScopeKind::Isolate)
@@ -4421,6 +4423,88 @@ fn reorder_resolved_line(items: &mut Vec<(InlineItem, f64)>, base: crate::box_tr
     items.retain(|entry| !entry.0.bidi_ghost);
 }
 
+fn ruby_gap(left: Option<&str>, right: Option<&str>, spacing: RubySpacing) -> bool {
+    let east_asian = |grapheme: &str| {
+        use unicode_linebreak::BreakClass::*;
+        let Some(first) = grapheme.chars().next() else { return false };
+        if spacing == RubySpacing::Annotation && matches!(first, '\u{3100}'..='\u{312f}' | '\u{31a0}'..='\u{31bf}') {
+            return false;
+        }
+        matches!(unicode_linebreak::break_property(first as u32),
+            Ideographic | ConditionalJapaneseStarter | HangulLvSyllable | HangulLvtSyllable | HangulLJamo
+        )
+    };
+    let word_separator = |grapheme: &str| {
+        matches!(grapheme, " " | "\t" | "\u{00a0}" | "\u{1361}" | "\u{2000}" | "\u{2001}" |
+            "\u{2002}" | "\u{2003}" | "\u{2004}" | "\u{2005}" | "\u{2006}" | "\u{2008}" |
+            "\u{2009}" | "\u{200a}" | "\u{202f}" | "\u{205f}" | "\u{3000}")
+    };
+    let word_gap = || left.is_some_and(word_separator) && !right.is_some_and(word_separator);
+    let cjk_gap = || left.is_some_and(east_asian) && right.is_some_and(east_asian);
+    match spacing {
+        RubySpacing::None => false,
+        RubySpacing::InterWord => word_gap(),
+        RubySpacing::InterCharacter => true,
+        RubySpacing::Annotation => cjk_gap(),
+        RubySpacing::Auto => word_gap() || cjk_gap(),
+    }
+}
+
+/// Insert alignment opportunities into a ruby row without changing its line breaks.
+fn distribute_ruby_line(
+    items: &mut Vec<(InlineItem, f64)>, line_width: f64, around: bool, spacing: RubySpacing, l: &Layout,
+) -> (f64, f64, Vec<bool>) {
+    let used: f64 = items.iter().map(|(_, width)| width).sum();
+    let available = line_width - used;
+    if available <= 0.0 || spacing == RubySpacing::None {
+        return (available.max(0.0) / 2.0, 0.0, Vec::new());
+    }
+    let mut pieces = Vec::with_capacity(items.len());
+    for (item, width) in std::mem::take(items) {
+        let Some(text) = item.text.as_deref() else {
+            pieces.push((item, width));
+            continue;
+        };
+        let splits: Vec<_> = text.graphemes(true).zip(text.grapheme_indices(true).skip(1))
+            .filter_map(|(left, (offset, right))| ruby_gap(Some(left), Some(right), spacing).then_some(offset))
+            .collect();
+        if splits.is_empty() {
+            pieces.push((item, width));
+            continue;
+        }
+        let first_piece = pieces.len();
+        let mut start = 0;
+        for end in splits.into_iter().chain(std::iter::once(text.len())) {
+            let piece = item.text_piece(text[start..end].into());
+            let advance = piece.width(l) + if end < text.len() { item.letter_spacing } else { 0.0 };
+            pieces.push((piece, advance));
+            start = end;
+        }
+        let rtl = item.bidi_overrides.last().map_or_else(
+            || item.resolved_bidi_level.is_some_and(|level| level % 2 == 1),
+            |scope| scope.1 == crate::box_tree::Direction::Rtl,
+        );
+        if rtl {
+            pieces[first_piece..].reverse();
+        }
+    }
+
+    let gaps: Vec<_> = pieces.windows(2).map(|pair| {
+        let left = pair[0].0.text.as_deref().and_then(|text| text.graphemes(true).next_back());
+        let right = pair[1].0.text.as_deref().and_then(|text| text.graphemes(true).next());
+        ruby_gap(left, right, spacing)
+    }).collect();
+    let count = gaps.iter().filter(|&&gap| gap).count();
+    let used: f64 = pieces.iter().map(|(_, width)| width).sum();
+    *items = pieces;
+    let available = (line_width - used).max(0.0);
+    if count == 0 {
+        return (available / 2.0, 0.0, gaps);
+    }
+    let extra = available / (count + usize::from(around)) as f64;
+    (if around { extra / 2.0 } else { 0.0 }, extra, gaps)
+}
+
 struct LineBuilder<'f> {
     lines: Vec<BoxNode>,
     cur: Vec<(InlineItem, f64)>,
@@ -4502,6 +4586,7 @@ impl<'f> LineBuilder<'f> {
             return self.physical(self.align);
         }
         match self.align_last {
+            Some(TextAlign::Justify) => TextAlign::JustifyAll,
             Some(a) => self.physical(a),
             None => {
                 if self.align == TextAlign::Justify {
@@ -4582,18 +4667,21 @@ impl<'f> LineBuilder<'f> {
         } else {
             0.0
         };
-        let offset = match align {
-            TextAlign::Center => (line_w - self.cur_width) / 2.0,
-            TextAlign::Right => line_w - self.cur_width,
-            _ => 0.0,
-        };
-        // The current line builder positions ordinary runs left-to-right;
-        // override scopes are reordered relative to that physical order.
+        // Ruby distributes the available space in the already reordered line.
         if !isolated { reorder_overrides(&mut self.cur, 0, crate::box_tree::Direction::Ltr); }
+        let (offset, ruby_extra, ruby_gaps) = match align {
+            TextAlign::RubyJustify { around, spacing } => {
+                distribute_ruby_line(&mut self.cur, line_w, around, spacing, l)
+            }
+            TextAlign::Center => ((line_w - self.cur_width) / 2.0, 0.0, Vec::new()),
+            TextAlign::Right => (line_w - self.cur_width, 0.0, Vec::new()),
+            _ => (0.0, 0.0, Vec::new()),
+        };
         let mut cx = line_x + offset.max(0.0);
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
-        for (item, mut w) in self.cur.drain(..) {
+        for (index, (item, mut w)) in self.cur.drain(..).enumerate() {
+            let ruby_gap = if ruby_gaps.get(index) == Some(&true) { ruby_extra } else { 0.0 };
             let is_space = item.text.as_deref().map_or(false, |t| !t.is_empty() && t.trim().is_empty());
             if is_space && extra > 0.0 {
                 w += extra;
@@ -4607,7 +4695,7 @@ impl<'f> LineBuilder<'f> {
                     };
                     translate(&mut ib, cx + dx, self.line_y + dy);
                     placed.push(ib);
-                    cx += w;
+                    cx += w + ruby_gap;
                     continue;
                 }
                 if let Some((tracks, _)) = ruby_segment_widths(&ib, l) {
@@ -4673,7 +4761,7 @@ impl<'f> LineBuilder<'f> {
                 }
                 placed.push(b);
             }
-            cx += w;
+            cx += w + ruby_gap;
         }
         let ruby = placed.iter().any(|item| item.ruby_base_row.is_some());
         let text_only = placed.iter().all(|item| {
@@ -4862,7 +4950,8 @@ fn layout_inline_run_f(
 ) -> (Vec<BoxNode>, f64) {
     let mut items = Vec::new();
     flatten_inline(run, l, width, cb, &mut items);
-    let paragraph_bidi = resolve_bidi_paragraph(&mut items, l, direction);
+    let distribute_characters = matches!(align, TextAlign::RubyJustify { spacing: RubySpacing::InterCharacter, .. });
+    let paragraph_bidi = resolve_bidi_paragraph(&mut items, l, direction, distribute_characters);
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, floats, first_indent);
     lb.paragraph_bidi = paragraph_bidi;

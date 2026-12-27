@@ -2155,6 +2155,82 @@ fn ruby_inlinifies_a_block_descendant_without_losing_its_dimensions() {
 }
 
 #[test]
+fn orphan_ruby_bases_and_annotations_form_an_anonymous_ruby_container() {
+    let tree = layout(
+        "<div> <rb>A</rb><rb>B</rb> <rt>a</rt><rt>b</rt> <!-- --> </div>",
+        "body { margin:0 } div { width:200px; text-align-last:justify; ruby-position:under }",
+        300.0,
+    );
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    assert!(text("A").y < text("a").y && text("B").y < text("b").y);
+    assert!(text("B").x < 24.0);
+    for (base, annotation) in [("A", "a"), ("B", "b")] {
+        let base = text(base);
+        let annotation = text(annotation);
+        assert!((base.x + base.width / 2.0 - annotation.x - annotation.width / 2.0).abs() < 0.01);
+    }
+}
+
+#[test]
+fn ruby_align_distributes_base_and_annotation_space_in_their_own_rows() {
+    let tree = layout(
+        "<p><ruby><rb style='ruby-align:space-between'>A B C</rb><rt><span class=wide></span></rt></ruby></p>
+         <p><ruby><rb style='ruby-align:space-around'>D E F</rb><rt><span class=wide></span></rt></ruby></p>
+         <p><ruby><rb style='ruby-align:center'>G H I</rb><rt><span class=wide></span></rt></ruby></p>
+         <p><ruby><rb style='ruby-align:start;direction:rtl'>J</rb><rt><span class=wide></span></rt></ruby></p>
+         <p><ruby><rb><span class=wide></span></rb>
+            <rt style='ruby-align:space-between;text-justify:inter-word'>K L M</rt></ruby></p>
+         <p><ruby><rb><span class=wide></span></rb>
+            <rt style='ruby-align:space-between'>N O P</rt></ruby></p>",
+        "body,p { margin:0 } .wide { width:160px; display:inline-block }",
+        300.0,
+    );
+    let x = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap().x;
+    assert_eq!([x("A"), x("B"), x("C")], [0.0, 76.0, 152.0]);
+    assert_eq!([x("D"), x("E"), x("F")], [20.0, 76.0, 132.0]);
+    assert_eq!([x("G"), x("H"), x("I")], [60.0, 76.0, 92.0]);
+    assert_eq!(x("J"), 152.0);
+    assert_eq!([x("K"), x("L"), x("M")], [0.0, 78.0, 156.0]);
+    assert_eq!([x("N"), x("O"), x("P")], [70.0, 78.0, 86.0]);
+}
+
+#[test]
+fn ruby_align_distributes_around_atomic_inline_boxes_without_resizing_them() {
+    let doc = donnatella_html::parse(
+        "<ruby><rb><i id=a></i><i id=b></i><i id=c></i></rb><rt><span></span></rt></ruby>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        "body{margin:0} i,rt span{display:inline-block;height:10px} i{width:10px} rt span{width:90px}
+         rb{ruby-align:space-around;text-justify:inter-character}",
+        200.0,
+        &MockMetrics,
+    );
+    for (id, x) in [("a", 10.0), ("b", 40.0), ("c", 70.0)] {
+        let node = doc.get_element_by_id(id).unwrap();
+        let item = find(&tree.root, &|item| item.kind == BoxKind::InlineBlock && item.element == Some(node)).unwrap();
+        assert_eq!((item.x, item.width), (x, 10.0));
+    }
+}
+
+#[test]
+fn ruby_auto_and_inter_character_alignment_preserve_graphemes() {
+    let tree = layout(
+        "<p><ruby><rb>漢字</rb><rt><span class=wide></span></rt></ruby></p>
+         <p><ruby><rb><span class=wide></span></rb>
+           <rt style='ruby-align:space-between;text-justify:inter-character'>a\u{301}👩\u{200d}💻</rt>
+         </ruby></p>",
+        "body,p { margin:0 } .wide { width:112px; display:inline-block }",
+        300.0,
+    );
+    let text = |value| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap();
+    assert_eq!([text("漢").x, text("字").x], [24.0, 80.0]);
+    assert_eq!(text("a\u{301}").x, 0.0);
+    let last = text("👩\u{200d}💻");
+    assert_eq!(last.x + last.width, 112.0);
+}
+
+#[test]
 fn ruby_pairs_annotations_and_aligns_bases_with_neighboring_text() {
     let tree = layout(
         "<p>Lead <ruby>AB<rp>(<rt>read<rp>) <rb>CD<rt>say</ruby> tail</p>",

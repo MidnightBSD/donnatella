@@ -102,8 +102,11 @@ fn value_of(cap: &ElCap, name: &str) -> String {
         .into_iter()
         .rev()
         .filter_map(split)
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.to_string())
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .find_map(|(_, value)| {
+            if name == "ruby-align" { donnatella_css::parse_ruby_align(value) }
+            else { Some(value.to_owned()) }
+        })
         .unwrap_or_default()
 }
 
@@ -115,6 +118,14 @@ fn write(cap: &ElCap, name: &str, value: &str) {
     if !valid_name || declarations(value).len() > 1 || value.ends_with(';') {
         return;
     }
+    let validated;
+    let value = if name == "ruby-align" && !value.is_empty() {
+        let Some(parsed) = donnatella_css::parse_ruby_align(value) else { return };
+        validated = parsed;
+        validated.as_str()
+    } else {
+        value
+    };
     let style = attribute(cap);
     let mut kept: Vec<String> = declarations(&style)
         .into_iter()
@@ -228,6 +239,10 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, initial) {
             return value;
         }
+    }
+    if name == "ruby-align" {
+        return cap.host.computed_cascaded_value(cap.node, name, "space-around")
+            .unwrap_or_else(|| "space-around".into());
     }
     let Some(rect) = cap.host.element_boxes().get(&cap.node).copied() else {
         if name == "display" {

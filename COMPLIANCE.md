@@ -1057,15 +1057,31 @@ ruby boxes. In-flow block content inside ruby bases and annotations is
 inlinified. GTK verified the block's painted edges, computed display,
 centered annotations, a trusted click, and form submission.
 
-At WPT revision `078ddfbdf5`, 48 of 141 CSS Ruby reftest comparisons pass,
-up from 44, with no regressions. `nested-ruby-pairing-001` and
-`ruby-span-001` still match. With scripts enabled, the first four
-`block-ruby` fixtures and both XHTML root fixtures match pixel-for-pixel.
-`block-ruby-005` still differs in its inline overflow examples, and
-`rbc-rtc-basic-001` remains above its pixel tolerance. Explicit partial
-spans, annotation overhang, vertical writing, and the full alignment and
-decoration model remain open.
-[CSS Ruby layout](https://drafts.csswg.org/css-ruby-1/#ruby-layout).
+`ruby-align` supports start, center, space-between and space-around on
+individual bases and annotations. Alignment distributes space at ordinary
+text justification opportunities and preserves Unicode grapheme clusters.
+Explicit `text-justify` can select inter-word or inter-character spacing.
+Unwrapped ruby roles also get an anonymous ruby container for pairing.
+GTK verified even gaps, equal outside spacing, and native input on ruby
+content. [CSS Ruby text distribution](https://drafts.csswg.org/css-ruby-1/#ruby-align-property).
+
+At WPT revision `078ddfbdf5`, the regular CSS Ruby reftest run passed 51 of
+141 comparisons, up from 48. With the pinned WPT fonts it passed 50 of 141,
+up from 47. Both `ruby-align-001` cases and `rbc-rtc-basic-001` now match
+pixel-for-pixel. All eight CSSOM cases for valid and invalid `ruby-align`
+values passed. The two dynamic insertion fixtures match pixel-for-pixel
+when their scripts run. One of those fixtures falls below the comparison
+threshold only when the script runs. Explicit `text-align-last: justify`
+also improved the CSS Text alignment suite from 58 to 61 of 75 with no
+regressions.
+
+The earliest four `block-ruby` fixtures and both XHTML root fixtures
+matched with scripts enabled. `block-ruby-005` still differs in its inline
+overflow examples. The older `ruby-align-002` references expect Latin
+word separators in annotations to expand by default. Both pass when
+`text-justify: inter-word` is requested explicitly. The `space-around`
+reference still differs. Explicit partial spans, annotation overhang,
+vertical writing, and the full decoration model remain open.
 
 ## HTML disclosure elements
 

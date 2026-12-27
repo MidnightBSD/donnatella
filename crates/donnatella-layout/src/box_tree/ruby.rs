@@ -2,7 +2,7 @@
 
 use super::{
     group_inline_runs, only_collapsible_whitespace, BoxKind, BoxNode, Display, ResolvedProps,
-    TextAlign, WhiteSpace,
+    RubySpacing, TextAlign, WhiteSpace,
 };
 use donnatella_css::ComputedStyle;
 use donnatella_dom::{Document, NodeId};
@@ -10,9 +10,11 @@ use std::collections::BTreeMap;
 
 pub(super) fn is_container(style: &ComputedStyle) -> bool {
     let mut words = style.get("display").unwrap_or("").split_ascii_whitespace();
-    matches!((words.next(), words.next(), words.next()),
+    matches!(
+        (words.next(), words.next(), words.next()),
         (Some("ruby"), None | Some("block" | "inline"), None)
-        | (Some("block" | "inline"), Some("ruby"), None))
+            | (Some("block" | "inline"), Some("ruby"), None)
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,17 +27,46 @@ enum Role {
 }
 
 fn role(styles: &BTreeMap<NodeId, ComputedStyle>, item: &BoxNode) -> Role {
-    let display = item
-        .element
-        .and_then(|node| styles.get(&node))
-        .and_then(|style| style.get("display"));
-    match display {
+    style_role(box_style(item, styles))
+}
+
+fn style_role(style: Option<&ComputedStyle>) -> Role {
+    match style.and_then(|style| style.get("display")) {
         Some("ruby-base") => Role::Base,
         Some("ruby-base-container") => Role::BaseContainer,
         Some("ruby-text") => Role::Text,
         Some("ruby-text-container") => Role::TextContainer,
         _ => Role::Normal,
     }
+}
+
+fn alignment(style: Option<&ComputedStyle>, annotation: bool) -> TextAlign {
+    let value = |name| style.and_then(|style| style.get(name));
+    match value("ruby-align") {
+        Some("start") => TextAlign::Start,
+        Some("center") => TextAlign::Center,
+        mode => {
+            let spacing = match value("text-justify") {
+                Some("none") => RubySpacing::None,
+                Some("inter-word") => RubySpacing::InterWord,
+                Some("inter-character" | "distribute") => RubySpacing::InterCharacter,
+                Some("ruby") => RubySpacing::Annotation,
+                None if annotation => RubySpacing::Annotation,
+                _ => RubySpacing::Auto,
+            };
+            TextAlign::RubyJustify {
+                around: mode != Some("space-between"),
+                spacing,
+            }
+        }
+    }
+}
+
+fn box_style<'a>(
+    box_node: &BoxNode,
+    styles: &'a BTreeMap<NodeId, ComputedStyle>,
+) -> Option<&'a ComputedStyle> {
+    box_node.element.and_then(|node| styles.get(&node))
 }
 
 struct Annotation {
@@ -53,6 +84,18 @@ struct Column {
     base: Vec<BoxNode>,
     separator: Vec<BoxNode>,
     annotations: Vec<Annotation>,
+    align: Option<TextAlign>,
+    explicit: bool,
+}
+
+impl Column {
+    fn base_row(&mut self, props: &ResolvedProps, align: TextAlign) -> BoxNode {
+        let base = std::mem::take(&mut self.base);
+        let props = if self.explicit { &base[0].props } else { props };
+        let mut result = row(Vec::new(), props, self.align.unwrap_or(align));
+        result.children = group_inline_runs(base, &result.props);
+        result
+    }
 }
 
 #[derive(Default)]
@@ -61,14 +104,17 @@ struct Segment {
     annotations: Vec<Annotation>,
     levels: Vec<Level>,
     pending_base: Vec<BoxNode>,
+    pending_align: Option<TextAlign>,
 }
 
 impl Segment {
     fn split_base(&mut self, keep_separator: bool) {
         let content = std::mem::take(&mut self.pending_base);
+        let align = self.pending_align.take();
         if !only_collapsible_whitespace(&content) {
             self.bases.push(Column {
                 base: content,
+                align,
                 ..Column::default()
             });
         } else if keep_separator {
@@ -142,7 +188,7 @@ impl Segment {
                     spacing.props.white_space = WhiteSpace::Pre;
                     spacing
                 } else {
-                    row(std::mem::take(&mut column.base), props, align)
+                    column.base_row(props, align)
                 }
             });
             out.push(ruby_column(ruby, props, base, annotations));
@@ -158,14 +204,14 @@ impl Segment {
                 }
             }
         }
-        for column in self.bases.drain(..) {
+        for mut column in self.bases.drain(..) {
             if column.annotations.is_empty() {
                 out.extend(column.base);
             } else {
                 out.push(ruby_column(
                     ruby,
                     props,
-                    row(column.base, props, align),
+                    column.base_row(props, align),
                     column.annotations,
                 ));
             }
@@ -174,7 +220,60 @@ impl Segment {
     }
 }
 
-pub(super) fn segments(
+/// Group improperly contained ruby boxes into anonymous ruby segments, and
+/// pair the bases and annotations of explicit ruby containers.
+pub(super) fn fixup(
+    doc: &Document,
+    element: NodeId,
+    mut boxes: Vec<BoxNode>,
+    props: &ResolvedProps,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+) -> Vec<BoxNode> {
+    let style = styles.get(&element);
+    if style.is_some_and(is_container) {
+        return segments(doc, element, boxes, props, styles);
+    }
+    let parent = style_role(style);
+    let orphan = |item: &BoxNode| match role(styles, item) {
+        Role::Normal => false,
+        Role::Base if parent == Role::BaseContainer => false,
+        Role::Text if parent == Role::TextContainer => false,
+        _ => true,
+    };
+    let Some(first) = boxes.iter().position(orphan) else {
+        return boxes;
+    };
+    let mut out: Vec<_> = boxes.drain(..first).collect();
+    let mut run = Vec::new();
+    let mut spacing = Vec::new();
+    for child in boxes {
+        if orphan(&child) {
+            run.append(&mut spacing);
+            run.push(child);
+        } else if !run.is_empty() && only_collapsible_whitespace(std::slice::from_ref(&child)) {
+            spacing.push(child);
+        } else {
+            if !run.is_empty() {
+                out.extend(segments(
+                    doc,
+                    element,
+                    std::mem::take(&mut run),
+                    props,
+                    styles,
+                ));
+                out.append(&mut spacing);
+            }
+            out.push(child);
+        }
+    }
+    if !run.is_empty() {
+        out.extend(segments(doc, element, run, props, styles));
+        out.append(&mut spacing);
+    }
+    out
+}
+
+fn segments(
     doc: &Document,
     ruby: NodeId,
     boxes: Vec<BoxNode>,
@@ -183,11 +282,7 @@ pub(super) fn segments(
 ) -> Vec<BoxNode> {
     let style = styles.get(&ruby);
     let under = style.and_then(|style| style.get("ruby-position")) == Some("under");
-    let align = if style.and_then(|style| style.get("ruby-align")) == Some("start") {
-        TextAlign::Start
-    } else {
-        TextAlign::Center
-    };
+    let align = alignment(style, false);
     if !boxes
         .iter()
         .any(|b| matches!(role(styles, b), Role::Text | Role::TextContainer))
@@ -197,22 +292,28 @@ pub(super) fn segments(
     let mut children = Vec::new();
     for child in boxes {
         if role(styles, &child) == Role::BaseContainer {
-            split_container(child, &mut children);
+            let align = alignment(box_style(&child, styles), false);
+            let mut bases = Vec::new();
+            split_container(child, &mut bases);
+            children.extend(bases.into_iter().map(|item| (item, align)));
         } else {
-            children.push(child);
+            children.push((child, align));
         }
     }
     let mut out = Vec::new();
     let mut segment = Segment::default();
-    for child in children {
+    for (child, base_align) in children {
         match role(styles, &child) {
-            Role::Text => segment.annotations.push(annotation(child, under, align)),
+            Role::Text => {
+                let align = alignment(box_style(&child, styles), true);
+                segment.annotations.push(annotation(child, under, align));
+            }
             Role::TextContainer => {
-                let under = child
-                    .element
-                    .and_then(|id| styles.get(&id))
+                let style = box_style(&child, styles);
+                let under = style
                     .and_then(|style| style.get("ruby-position"))
                     .map_or(under, |position| position == "under");
+                let align = alignment(style, true);
                 let props = child.props.clone();
                 let mut children = Vec::new();
                 split_container(child, &mut children);
@@ -235,10 +336,13 @@ pub(super) fn segments(
                 if kind == Role::Base {
                     segment.split_base(true);
                     segment.bases.push(Column {
+                        align: Some(alignment(box_style(&child, styles), false)),
+                        explicit: true,
                         base: vec![child],
                         ..Column::default()
                     });
                 } else {
+                    segment.pending_align.get_or_insert(base_align);
                     segment.pending_base.push(child);
                 }
             }
@@ -282,6 +386,7 @@ fn annotation_level(
             });
         }
         anonymous.clear();
+        let align = alignment(box_style(&child, styles), true);
         units.push(annotation(child, under, align));
     }
     if !only_collapsible_whitespace(&anonymous) {

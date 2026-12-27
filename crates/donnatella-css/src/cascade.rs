@@ -18,6 +18,25 @@ use donnatella_dom::{Document, Namespace, NodeId};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+const RUBY_ALIGN_KEYWORDS: &[&str] = &["start", "center", "space-between", "space-around"];
+
+/// Validate and canonicalize a ruby-align declaration for the inline CSSOM.
+pub fn parse_ruby_align(value: &str) -> Option<String> {
+    let tokens: Vec<_> = Tokenizer::tokenize(value).into_iter()
+        .filter(|token| !matches!(token, Token::WhiteSpace | Token::Eof)).collect();
+    match tokens.as_slice() {
+        [Token::Ident(keyword)] => {
+            let keyword = keyword.to_ascii_lowercase();
+            (RUBY_ALIGN_KEYWORDS.contains(&keyword.as_str()) || crate::values::css_wide(&keyword))
+                .then_some(keyword)
+        }
+        tokens if tokens.iter().any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var"))) => {
+            Some(value.trim().into())
+        }
+        _ => None,
+    }
+}
+
 fn ruby_display(display: &str) -> Option<&'static str> {
     let mut words = display.split_ascii_whitespace();
     match (words.next(), words.next(), words.next()) {
@@ -187,6 +206,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "writing-mode"
             | "ruby-position"
             | "ruby-align"
+            | "text-justify"
             | "list-style-type"
             | "list-style-position"
             | "list-style-image"
@@ -872,6 +892,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     }
     let keywords: &[_] = match declaration.name.as_str() {
         "empty-cells" => &["hide", "show"],
+        "ruby-align" => RUBY_ALIGN_KEYWORDS,
         "visibility" => &["visible", "hidden", "collapse"],
         "direction" => &["ltr", "rtl"],
         "writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
@@ -1084,6 +1105,7 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
     for (name, initial) in LONGHANDS.into_iter().chain([
         ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
+        ("ruby-align", "space-around"), ("text-justify", "auto"),
         ("empty-cells", "show"), ("visibility", "visible"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {
@@ -1096,6 +1118,13 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
             _ => continue,
         };
         style.props.insert(name.into(), resolved.into());
+    }
+    // Invalid values substituted by var() unset this inherited property.
+    if let Some(value) = style.get("ruby-align") {
+        let resolved = parse_ruby_align(value)
+            .filter(|value| RUBY_ALIGN_KEYWORDS.contains(&value.as_str()))
+            .unwrap_or_else(|| parent.and_then(|parent| parent.get("ruby-align")).unwrap_or("space-around").into());
+        style.props.insert("ruby-align".into(), resolved);
     }
     for (name, value) in &mut style.props {
         let Some(initial) = borders::initial(name) else { continue };

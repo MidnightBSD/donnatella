@@ -356,6 +356,16 @@ pub enum TextAlign {
     MatchParent,
     /// justify all lines including the last
     JustifyAll,
+    RubyJustify { around: bool, spacing: RubySpacing },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RubySpacing {
+    Auto,
+    Annotation,
+    InterWord,
+    InterCharacter,
+    None,
 }
 
 /// CSS `direction` (ltr/rtl) — resolves logical text-align values.
@@ -2487,9 +2497,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                 }
             }
             children.extend(build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles, &legacy_basefonts, author_font_size, false, false));
-            if ruby::is_container(style) {
-                children = ruby::segments(doc, body, children, &b.props, styles);
-            }
+            let children = ruby::fixup(doc, body, children, &b.props, styles);
             b.children = fixup_children(children, b.props.display, &b.props);
             root.children = vec![b];
         }
@@ -3332,8 +3340,8 @@ fn build_children_with(
                 if let Some(marker) = inside_marker {
                     b.children.insert(0, marker);
                 }
-                if has_children && ruby::is_container(&style) {
-                    b.children = ruby::segments(doc, child, b.children, &b.props, styles);
+                if has_children {
+                    b.children = ruby::fixup(doc, child, b.children, &b.props, styles);
                 }
                 if fieldset && matches!(b.props.display, Display::Block | Display::InlineBlock | Display::ListItem) {
                     let legend = take_rendered_legend(doc, child, &mut b.children);

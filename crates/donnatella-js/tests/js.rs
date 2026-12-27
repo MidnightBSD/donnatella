@@ -3554,3 +3554,22 @@ fn computed_display_reports_ruby_box_type_transformations() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn ruby_align_cssom_rejects_invalid_values_and_resolves_inheritance() {
+    let mut e = engine_with(r#"<ruby id=r style="ruby-align: CENTER; ruby-align: left"><rb id=b>A</rb><rt>B</rt></ruby>"#);
+    let result = e.eval(r#"
+      const r = document.getElementById('r'), b = document.getElementById('b');
+      if (r.style.rubyAlign !== 'center' || getComputedStyle(b).rubyAlign !== 'center') throw Error('cascade');
+      r.style.rubyAlign = 'left';
+      if (r.style.rubyAlign !== 'center') throw Error('invalid assignment');
+      r.style.rubyAlign = 'START';
+      if (getComputedStyle(b).rubyAlign !== 'start') throw Error('inheritance');
+      b.style.rubyAlign = 'initial';
+      if (getComputedStyle(b).rubyAlign !== 'space-around') throw Error('initial');
+      b.style.rubyAlign = 'var(--align)';
+      r.style.setProperty('--align', 'space-between');
+      getComputedStyle(b).rubyAlign === 'space-between';
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

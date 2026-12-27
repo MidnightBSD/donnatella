@@ -9,6 +9,7 @@ license.workspace = true
 donnatella-dom = { path = "../donnatella-dom" }
 donnatella-css = { path = "../donnatella-css" }
 unicode-linebreak = "0.1.5"
+unicode-segmentation = "1.12"
 
 [dev-dependencies]
 donnatella-html = { path = "../donnatella-html" }
