@@ -25,6 +25,7 @@ pub(crate) enum Interface {
     Picture,
     Span,
     Details,
+    Dialog,
     Embed,
     Object,
     Param,
@@ -101,6 +102,7 @@ impl Interface {
             "picture" => Some(Self::Picture),
             "span" => Some(Self::Span),
             "details" => Some(Self::Details),
+            "dialog" => Some(Self::Dialog),
             "embed" => Some(Self::Embed),
             "object" => Some(Self::Object),
             "param" => Some(Self::Param),
@@ -440,6 +442,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Picture, "HTMLPictureElement", &[][..]),
         (Interface::Span, "HTMLSpanElement", &[][..]),
         (Interface::Details, "HTMLDetailsElement", &[name, ("open", "open", Boolean)][..]),
+        (Interface::Dialog, "HTMLDialogElement", &[("open", "open", Boolean)][..]),
         (Interface::Style, "HTMLStyleElement", &[media, media_type][..]),
         (Interface::Script, "HTMLScriptElement", &[
             src, media_type, ("charset", "charset", DomString), ("language", "language", DomString),
@@ -697,6 +700,8 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             super::hyperlink::install(prototype, interface, ctx)?;
         } else if interface == Interface::Map {
             install_accessors(prototype, interface, &[("areas", super::table::map_areas, None)], ctx)?;
+        } else if interface == Interface::Dialog {
+            super::install_dialog_prototype(prototype, ctx)?;
         } else if interface == Interface::Textarea {
             super::textarea::install(prototype, ctx)?;
         }

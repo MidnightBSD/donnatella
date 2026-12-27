@@ -1180,9 +1180,9 @@ Pseudo-element computed-style queries remain open.
 
 ## HTML dialog elements
 
-Closed dialogs are hidden by default. JavaScript can reflect `open` and
-`closedBy`, call `show()`, `showModal()`, `close()`, and `requestClose()`,
-and read or write `returnValue`. A close request dispatches a cancelable
+Closed dialogs are hidden by default. The `HTMLDialogElement` prototype
+provides `open`, `closedBy`, `returnValue`, `show()`, `showModal()`,
+`close()`, and `requestClose()`. A close request dispatches a cancelable
 `cancel` event before closing and queues a `close` event after success.
 Dialog methods fire `beforetoggle` before changing the open state. Opening
 can be canceled. A successful transition queues a non-bubbling `toggle`
@@ -1212,7 +1212,10 @@ toggle cases passed, covering modeless and modal timing, cancellation,
 coalescing, and reentrant transitions. Isolated GTK checks verified the
 event order for Escape and a dialog submit button. Additional checks covered
 cancellation, pointer drag across a dialog boundary, `closedby="none"`,
-and an outside click on a modeless dialog.
+and an outside click on a modeless dialog. The prototype change passed 11
+of 12 assertions across six pinned WPT fixtures with a local assertion
+shim. The remaining fixture depends on exposing an element ID as a global
+variable and failed before the change as well.
 [HTML dialog elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element).
 
 ## Responsive HTML images

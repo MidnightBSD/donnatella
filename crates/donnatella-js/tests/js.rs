@@ -1705,8 +1705,18 @@ fn dialog_bindings_reflect_state_and_deliver_queued_close() {
     let value = engine.eval(r#"
         var d = document.getElementById("dialog");
         var events = [];
+        var proto = HTMLDialogElement.prototype;
+        if (!(d instanceof HTMLDialogElement) || d.show !== proto.show || d.hasOwnProperty("open")) {
+            throw new Error("Dialog interface is not on the prototype");
+        }
+        try {
+            proto.show.call(document.createElement("div"));
+            throw new Error("Accepted a non-dialog receiver");
+        } catch (error) {
+            if (!(error instanceof TypeError)) throw error;
+        }
         d.addEventListener("close", event => events.push(event.target.returnValue));
-        d.show();
+        proto.show.call(d);
         var mismatch = "";
         try { d.showModal(); } catch (error) { mismatch = error.name; }
         var firstOpen = d.open;
