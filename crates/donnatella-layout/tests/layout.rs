@@ -2696,3 +2696,43 @@ fn flex_and_grid_items_keep_their_children_inside_their_margin_edges() {
         assert!((wrapper.y + wrapper.height - child.y - child.height - 30.0).abs() < 0.01, "{display}");
     }
 }
+
+#[test]
+fn details_content_box_styles_only_the_disclosure_content() {
+    let mut doc = donnatella_html::parse(
+        r#"<details id="details" open data-label="prefix">
+             <div id="content">Body</div><summary id="summary">Summary</summary>
+           </details>"#,
+    );
+    let css = r#"
+        details::details-content { padding: 10px; background: lime; color: blue }
+        details::details-content::before { content: attr(data-label, "fallback") }
+        details::details-content::after { content: attr(data-missing, "suffix") }
+    "#;
+    let details = doc.get_element_by_id("details").unwrap();
+    let summary = doc.get_element_by_id("summary").unwrap();
+    let content = doc.get_element_by_id("content").unwrap();
+    let assert_content = |tree: &donnatella_layout::BoxTree, open: bool| {
+        let wrapper = find(&tree.root, &|b| b.element.is_none() && b.paint_origin() == Some(details)
+            && b.props.background == Some(donnatella_css::parse_color(
+                &donnatella_css::Tokenizer::tokenize("lime")
+            ).unwrap())).unwrap();
+        let summary_box = find(&tree.root, &|b| b.element == Some(summary)).unwrap();
+        assert!(find(wrapper, &|b| b.element == Some(summary)).is_none());
+        assert!(summary_box.y < wrapper.y);
+        assert!(wrapper.height >= 20.0);
+        for text in ["prefix", "suffix", "Body"] {
+            assert_eq!(find(wrapper, &|b| b.text == text).is_some(), open, "{text}");
+        }
+        if open {
+            let body = find(wrapper, &|b| b.element == Some(content)).unwrap();
+            assert_eq!(body.x, wrapper.x + 10.0);
+            assert_eq!(body.props.color, donnatella_css::parse_color(
+                &donnatella_css::Tokenizer::tokenize("blue")
+            ).unwrap());
+        }
+    };
+    assert_content(&build_and_layout(&doc, css, 320.0, &MockMetrics), true);
+    doc.remove_attribute(details, "open");
+    assert_content(&build_and_layout(&doc, css, 320.0, &MockMetrics), false);
+}

@@ -2487,14 +2487,7 @@ fn pseudo_box(
     if matches!(props.display, Display::None | Display::TableColumn | Display::TableColumnGroup) {
         return None;
     }
-    let kind = match props.display {
-        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => BoxKind::Block,
-        Display::InlineBlock | Display::InlineTable => BoxKind::InlineBlock,
-        Display::Table => BoxKind::Table,
-        Display::TableRow => BoxKind::TableRow,
-        Display::TableCell => BoxKind::TableCell,
-        _ => BoxKind::Inline,
-    };
+    let kind = generated_box_kind(props.display);
     let mut b = BoxNode::new(kind, None, props);
     b.generated_from = Some(owner);
     b.table_row_group_kind = TableRowGroupKind::from_style(pcs);
@@ -2527,6 +2520,17 @@ fn pseudo_box(
         b.children.push(t);
     }
     Some(b)
+}
+
+fn generated_box_kind(display: Display) -> BoxKind {
+    match display {
+        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => BoxKind::Block,
+        Display::InlineBlock | Display::InlineTable => BoxKind::InlineBlock,
+        Display::Table => BoxKind::Table,
+        Display::TableRow => BoxKind::TableRow,
+        Display::TableCell => BoxKind::TableCell,
+        _ => BoxKind::Inline,
+    }
 }
 
 fn generated_box(
@@ -2825,6 +2829,12 @@ fn applet_alternate_text(doc: &Document, node: NodeId) -> Option<&str> {
     (!has_content).then_some(alt)
 }
 
+pub(crate) fn details_content_skipped(doc: &Document, node: NodeId, style: Option<&ComputedStyle>) -> bool {
+    style.and_then(|style| style.get("display")) == Some("none")
+        || style.and_then(|style| style.get("content-visibility"))
+            .map_or(!doc.has_attribute(node, "open"), |value| value.eq_ignore_ascii_case("hidden"))
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
@@ -2857,6 +2867,21 @@ fn build_children_with(
     let details = doc.is_html_element(node, "details");
     let summary = doc.details_summary(node);
     let open = doc.has_attribute(node, "open");
+    static DEFAULT_DETAILS_STYLE: std::sync::OnceLock<ComputedStyle> = std::sync::OnceLock::new();
+    let details_style = details.then(|| pseudo.get(&(node, PseudoElement::DetailsContent)).unwrap_or_else(|| {
+        DEFAULT_DETAILS_STYLE.get_or_init(|| ComputedStyle {
+            props: BTreeMap::from([("display".into(), "block".into())]),
+            ..Default::default()
+        })
+    }));
+    let mut content = details_style.map(|style| resolve_props_inherited(style, parent))
+        .filter(|props| props.display != Display::None)
+        .map(|props| {
+            let mut box_node = BoxNode::new(generated_box_kind(props.display), None, props);
+            box_node.generated_from = Some(node);
+            box_node
+        });
+    let skip_details_content = details && details_content_skipped(doc, node, details_style);
     if details && summary.is_none() {
         let props = ResolvedProps {
             display: Display::Block,
@@ -2879,8 +2904,16 @@ fn build_children_with(
         out.push(fallback);
     }
     let children = summary.into_iter().chain(doc.children(node).iter().copied()
-        .filter(|&child| Some(child) != summary && (!details || open)));
+        .filter(|&child| Some(child) != summary));
     for child in children {
+        let (parent, out) = if details && Some(child) != summary {
+            let Some(content) = content.as_mut().filter(|_| !skip_details_content) else { continue };
+            (&content.props, &mut content.children)
+        } else {
+            (parent, &mut out)
+        };
+        let font = &parent.font;
+        let color = parent.color;
         match doc.kind(child) {
             NodeKind::Text { data } => {
                 if !data.is_empty() {
@@ -3448,6 +3481,22 @@ fn build_children_with(
                 out.push(b);
             }
             _ => {}
+        }
+    }
+    if let Some(mut content) = content {
+        if !skip_details_content {
+            if let Some(before) = generated_box(node, PseudoElement::DetailsContentBefore, &content.props, pseudo, counters) {
+                content.children.insert(0, before);
+            }
+            if let Some(after) = generated_box(node, PseudoElement::DetailsContentAfter, &content.props, pseudo, counters) {
+                content.children.push(after);
+            }
+        }
+        if details_style.and_then(|style| style.get("display")) == Some("contents") {
+            out.extend(content.children);
+        } else {
+            content.children = fixup_children(content.children, content.props.display, &content.props);
+            out.push(content);
         }
     }
     out

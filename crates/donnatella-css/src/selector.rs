@@ -105,6 +105,15 @@ pub enum PseudoElement {
     FirstLine,
     FirstLetter,
     Backdrop,
+    DetailsContent,
+    DetailsContentBefore,
+    DetailsContentAfter,
+}
+
+impl PseudoElement {
+    pub fn is_details_content(&self) -> bool {
+        matches!(self, Self::DetailsContent | Self::DetailsContentBefore | Self::DetailsContentAfter)
+    }
 }
 
 impl Selector {
@@ -254,8 +263,10 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
     let Some((_, ancestors)) = compounds.split_last() else {
         return Err(SelectorError("empty compound".into()));
     };
-    if ancestors.iter().any(|compound| compound.pseudo_element == Some(PseudoElement::Marker)) {
-        return Err(SelectorError("::marker must end the selector".into()));
+    if ancestors.iter().any(|compound| compound.pseudo_element.as_ref()
+        .is_some_and(|pe| *pe == PseudoElement::Marker || pe.is_details_content()))
+    {
+        return Err(SelectorError("pseudo-element must end the selector".into()));
     }
     Ok(Selector {
         compounds,
@@ -302,6 +313,15 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                 if matches!(p.peek(), Some(Token::Delim(':'))) {
                     p.bump();
                     let pseudo = parse_pseudo_element(p)?;
+                    let pseudo = match (&c.pseudo_element, pseudo) {
+                        (Some(PseudoElement::DetailsContent), PseudoElement::Before) => PseudoElement::DetailsContentBefore,
+                        (Some(PseudoElement::DetailsContent), PseudoElement::After) => PseudoElement::DetailsContentAfter,
+                        (Some(existing), _) if existing.is_details_content() =>
+                            return Err(SelectorError("invalid ::details-content pseudo-element chain".into())),
+                        (Some(_), next) if next.is_details_content() =>
+                            return Err(SelectorError("invalid ::details-content pseudo-element chain".into())),
+                        (_, next) => next,
+                    };
                     if c.pseudo_element == Some(PseudoElement::Marker)
                         || (c.pseudo_element.is_some() && pseudo == PseudoElement::Marker)
                     {
@@ -313,8 +333,8 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                     if let Some(Token::Ident(name)) = p.peek() {
                         match name.to_ascii_lowercase().as_str() {
                             "before" | "after" | "first-line" | "first-letter" => {
-                                if c.pseudo_element == Some(PseudoElement::Marker) {
-                                    return Err(SelectorError("chained marker pseudo-element unsupported".into()));
+                                if c.pseudo_element.as_ref().is_some_and(|pe| *pe == PseudoElement::Marker || pe.is_details_content()) {
+                                    return Err(SelectorError("invalid pseudo-element chain".into()));
                                 }
                                 c.pseudo_element = Some(parse_pseudo_element(p)?);
                                 any = true;
@@ -426,6 +446,7 @@ fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorErro
             "first-line" => Ok(PseudoElement::FirstLine),
             "first-letter" => Ok(PseudoElement::FirstLetter),
             "backdrop" => Ok(PseudoElement::Backdrop),
+            "details-content" => Ok(PseudoElement::DetailsContent),
             other => Err(SelectorError(format!("unknown pseudo-element ::{}", other))),
         },
         t => Err(SelectorError(format!("expected pseudo-element, got {:?}", t))),
@@ -571,9 +592,11 @@ impl Selector {
             if c.type_selector.is_some() {
                 s.c += 1;
             }
-            if c.pseudo_element.is_some() {
-                s.c += 1;
-            }
+            s.c += match c.pseudo_element {
+                None => 0,
+                Some(PseudoElement::DetailsContentBefore | PseudoElement::DetailsContentAfter) => 2,
+                Some(_) => 1,
+            };
             // :not()/:is() take the specificity of their most specific argument
             for pc in &c.pseudo_classes {
                 match pc {

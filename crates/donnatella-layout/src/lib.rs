@@ -66,6 +66,8 @@ details > summary:first-of-type {
     list-style: disclosure-closed inside;
 }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
+details::details-content { display: block; }
+details:not([open])::details-content { content-visibility: hidden; }
 table { display: table }
 caption { display: table-caption; text-align: center }
 thead { display: table-header-group }

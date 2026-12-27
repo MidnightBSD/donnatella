@@ -268,7 +268,7 @@ fn quote_pairs(input: &CounterInput<'_>, mut node: NodeId, pseudo: &ComputedStyl
 enum ContentPart {
     Text(String),
     Quote(Quote),
-    Attribute(String),
+    Attribute { name: String, fallback: String },
     Counter {
         name: String,
         separator: Option<String>,
@@ -294,10 +294,18 @@ fn generated_content_parts(value: &str) -> Option<Vec<ContentPart>> {
                 let Token::Ident(name) = tokens.next()? else {
                     return None;
                 };
-                if tokens.next()? != Token::Delim(')') {
-                    return None;
-                }
-                parts.push(ContentPart::Attribute(name));
+                let fallback = match tokens.next()? {
+                    Token::Delim(')') => String::new(),
+                    Token::Delim(',') => {
+                        let Token::Str(fallback) = tokens.next()? else { return None };
+                        if tokens.next()? != Token::Delim(')') {
+                            return None;
+                        }
+                        fallback
+                    }
+                    _ => return None,
+                };
+                parts.push(ContentPart::Attribute { name, fallback });
                 requires_resolution = true;
             }
             Token::Function(function)
@@ -565,11 +573,11 @@ impl CounterTree {
                 .map(|part| match part {
                     ContentPart::Text(text) => ContentRead::Text(text),
                     ContentPart::Quote(quote) => ContentRead::Quote(quote),
-                    ContentPart::Attribute(name) => ContentRead::Text(
+                    ContentPart::Attribute { name, fallback } => ContentRead::Text(
                         input
                             .doc
                             .get_attribute(key.0, &name)
-                            .unwrap_or("")
+                            .unwrap_or(&fallback)
                             .to_owned(),
                     ),
                     ContentPart::Counter {
@@ -610,6 +618,36 @@ impl CounterTree {
         *sibling_scope = Some(scope);
     }
 
+    fn collect_children(
+        &mut self,
+        input: &CounterInput<'_>,
+        node: NodeId,
+        scope_parent: Option<NodeId>,
+        parent_scope: &[usize],
+        sibling_scope: &mut Option<Vec<usize>>,
+    ) {
+        let details = input.doc.is_html_element(node, "details");
+        let summary = input.doc.details_summary(node);
+        if let Some(summary) = summary {
+            self.collect(input, summary, scope_parent, parent_scope, sibling_scope);
+        }
+        if details {
+            let style = input.pseudo.get(&(node, PseudoElement::DetailsContent));
+            if crate::box_tree::details_content_skipped(input.doc, node, style) {
+                return;
+            }
+            self.collect_generated(input, (node, PseudoElement::DetailsContentBefore),
+                scope_parent, parent_scope, sibling_scope);
+        }
+        for &child in input.doc.children(node).iter().filter(|&&child| Some(child) != summary) {
+            self.collect(input, child, scope_parent, parent_scope, sibling_scope);
+        }
+        if details {
+            self.collect_generated(input, (node, PseudoElement::DetailsContentAfter),
+                scope_parent, parent_scope, sibling_scope);
+        }
+    }
+
     fn collect(
         &mut self,
         input: &CounterInput<'_>,
@@ -639,9 +677,7 @@ impl CounterTree {
                 parent_scope,
                 sibling_scope,
             );
-            for &child in input.doc.children(node) {
-                self.collect(input, child, scope_parent, parent_scope, sibling_scope);
-            }
+            self.collect_children(input, node, scope_parent, parent_scope, sibling_scope);
             self.collect_generated(
                 input,
                 (node, PseudoElement::After),
@@ -688,9 +724,7 @@ impl CounterTree {
             &scope,
             &mut child_sibling_scope,
         );
-        for &child in input.doc.children(node) {
-            self.collect(input, child, Some(node), &scope, &mut child_sibling_scope);
-        }
+        self.collect_children(input, node, Some(node), &scope, &mut child_sibling_scope);
         self.collect_generated(
             input,
             (node, PseudoElement::After),

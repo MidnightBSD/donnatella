@@ -32,11 +32,14 @@ impl ComputedStyle {
     }
 }
 
-const BOX_PSEUDOS: [PseudoElement; 4] = [
+const BOX_PSEUDOS: [PseudoElement; 7] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
     PseudoElement::Backdrop,
+    PseudoElement::DetailsContent,
+    PseudoElement::DetailsContentBefore,
+    PseudoElement::DetailsContentAfter,
 ];
 
 struct OwnedRule {
@@ -289,7 +292,11 @@ impl StyleEngine {
                     cs.props.insert("direction".into(), direction.as_str().into());
                 }
             }
-            let parent_style = doc.parent(el).and_then(|parent| out.get(&parent));
+            let parent_style = doc.parent(el).and_then(|parent| {
+                pseudo_out.get(&(parent, PseudoElement::DetailsContent))
+                    .filter(|_| doc.details_summary(parent) != Some(el))
+                    .or_else(|| out.get(&parent))
+            });
             // custom properties inherit by default; the parent's values are
             // already resolved (elements are processed in tree order)
             if let Some(parent_cs) = parent_style {
@@ -320,6 +327,9 @@ impl StyleEngine {
             // pseudo-element styles (no inheritance from the element itself,
             // but they do inherit in CSS — approximate with the element style)
             for pe in BOX_PSEUDOS {
+                if pe.is_details_content() && !doc.is_html_element(el, "details") {
+                    continue;
+                }
                 let ms: Vec<MatchedDeclaration> = pseudo_matched
                     .iter()
                     .filter(|(p, _)| *p == pe)
@@ -363,7 +373,11 @@ impl StyleEngine {
                     continue;
                 }
                 // pseudo-elements inherit from their originating element
-                let element_style = out.get(&el);
+                let element_style = match pe {
+                    PseudoElement::DetailsContentBefore | PseudoElement::DetailsContentAfter =>
+                        pseudo_out.get(&(el, PseudoElement::DetailsContent)).or_else(|| out.get(&el)),
+                    _ => out.get(&el),
+                };
                 if let Some(el_cs) = element_style {
                     for (k, v) in &el_cs.props {
                         if k.starts_with("--") {

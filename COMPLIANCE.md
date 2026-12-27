@@ -1067,7 +1067,17 @@ An isolated Xvfb test confirmed that a physical disclosure click invokes an
 `ontoggle` handler. Physical click handlers cannot yet cancel activation: the
 browser rebuilds the JS context for each render instead of keeping it live
 through user interaction. General DOM capture-phase dispatch and inline event
-handler attributes also remain incomplete. The `::details-content` pseudo-element remains open.
+handler attributes also remain incomplete.
+
+`::details-content` supplies a separate layout box for content after the
+first summary. Its styles apply to the content without restyling the
+summary. A closed disclosure retains the box while skipping its contents
+by default. Chained `::before` and `::after` can read attributes from the
+disclosure, including string fallbacks. At WPT `078ddfbdf`, the generated
+attribute and table-display reftests matched exactly. The flex-column
+gap reftest still differs by 1,102 pixels, matching the earlier result.
+An isolated GTK smoke test checked styled open and closed states.
+Pseudo-element computed-style queries remain open.
 [HTML disclosure elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element).
 
 ## HTML dialog elements
