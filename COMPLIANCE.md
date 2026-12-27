@@ -1281,8 +1281,7 @@ matched 23. Both new matches cover border gaps.
   Twenty WPT label cases at `078ddfbdf` passed under a headless harness.
   The runner used `appendChild()` and a direct parent assertion where the
   fixtures use `append()` and `isConnected`. The shadow DOM and iframe
-  transfer cases were skipped. Scripted submission and general constraint
-  validation remain incomplete.
+  transfer cases were skipped.
 - `document.forms`, `form.elements`, and `fieldset.elements` return stable
   live collections. `form.elements` and `form.length` use form ownership in
   tree order, including externally associated controls and excluding image
@@ -1312,6 +1311,14 @@ matched 23. Both new matches cover border gaps.
   event with `submitter` set to the activating button or `null` when a single
   field submits implicitly without a button. The GTK fixture verified both
   paths and cancellation before a dialog closes.
+- `form.submit()` captures successful controls and the destination when
+  called, without a submitter or a `submit` event. It uses the native GET and
+  POST routing, including named frame targets and iframe sandbox checks.
+  A `method=dialog` form closes its ancestor dialog without navigation.
+  Isolated GTK checks confirmed top-level and iframe POST bodies before
+  subsequent script edits and blocked submission without `allow-forms`.
+  `requestSubmit()`, `formdata` events, and general constraint validation
+  remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

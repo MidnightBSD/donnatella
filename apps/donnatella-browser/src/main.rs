@@ -48,7 +48,7 @@ use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, la
 use forms::{build_submission_with_files, default_submitter, dialog_submission, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
 use donnatella_js::UiEvent;
-use page_runtime::{Activation, LiveForms};
+use page_runtime::{Activation, LiveForms, ScriptSubmissions};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender};
 use std::time::{Duration, Instant};
@@ -138,6 +138,7 @@ enum InboxMsg {
     Activated { tab_id: usize, navigation: u64, activation: Activation, canceled: bool },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
+    FormSubmitted { tab_id: usize, navigation: u64, action: ControlAction },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
@@ -852,9 +853,20 @@ fn build_ui(app: &Application) {
                         }).cloned();
                         if let Some(tab) = tab {
                             apply_scripted_child_edits(&tab.page, &target, output.edits);
-                            if let Some(request) = output.request {
-                                navigate_scripted_child(&tab.page, &target, request);
+                            let moved = output.request.is_some_and(|request| {
+                                !matches!(navigate_scripted_child(&tab.page, &target, request), ChildGet::Rejected)
+                            });
+                            if let Some(action) = output.submission.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
+                                perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status);
                             }
+                        }
+                    }
+                    InboxMsg::FormSubmitted { tab_id, navigation, action } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        if let Some(tab) = tab {
+                            perform_control_action(action, &tab.page, &tab.webview, 0.0, 0.0, &url_entry, &status);
                         }
                     }
                     InboxMsg::ChildInteraction { tab_id, navigation, target, result, output } => {
@@ -1459,6 +1471,12 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     }
 }
 
+fn report_scripted_form(submissions: &ScriptSubmissions, tab_id: usize, navigation: u64) {
+    if let Some(action) = submissions.take() {
+        inbox().lock().unwrap().push(InboxMsg::FormSubmitted { tab_id, navigation, action });
+    }
+}
+
 /// One paint of a page at the size and form state the UI has now.
 struct RenderRequest {
     seq: u64,
@@ -1703,6 +1721,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         };
         eprintln!("[donnatella] render tab={} phase=js css_bytes={}", tab_id, css.len());
+        let submissions = Rc::new(ScriptSubmissions::default());
+        submissions.set_files(&request.forms);
+        submissions.attach(&engine, true);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
         engine.set_requester(donnatella_js::network_requester(store()));
         if let Err(e) = engine.run_document_scripts() {
@@ -1783,12 +1804,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation)) => {
+                        submissions.set_files(&forms);
                         live.apply(&mut engine, &forms);
                         let canceled = page_runtime::activate(&mut engine, &activation);
                         let _ = engine.pump_timers();
                         // the default action reads the document the handlers left
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
+                        report_scripted_form(&submissions, tab_id, navigation);
                         inbox().lock().unwrap().push(InboxMsg::Activated { tab_id, navigation, activation, canceled });
                         repaint |= engine.take_dirty();
                         continue;
@@ -1799,6 +1822,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             let _ = engine.pump_timers();
                             *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                             report(&mut engine, tab_id, navigation);
+                            report_scripted_form(&submissions, tab_id, navigation);
                             repaint |= engine.take_dirty();
                         }
                         continue;
@@ -1811,6 +1835,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     Err(RecvTimeoutError::Timeout) => {
                         let _ = engine.pump_timers_until_quiet(50);
                         report(&mut engine, tab_id, navigation);
+                        report_scripted_form(&submissions, tab_id, navigation);
                         repaint |= engine.take_dirty() | children.pump_timers();
                         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
                             &iframe_state, &mut children, frames::Focus::Inline);
@@ -1832,6 +1857,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         shown = seq;
         repaint = false;
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
+        submissions.set_files(&forms);
         live.apply(&mut engine, &forms);
         if size != (width, vh) {
             size = (width, vh);
@@ -2073,6 +2099,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             disclosure_states,
             script_values,
         });
+        report_scripted_form(&submissions, tab_id, navigation);
         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
             &iframe_state, &mut children, frames::Focus::Inline);
         }
@@ -2227,7 +2254,7 @@ fn render_frameset(
                 .then_some(response.body)
         };
         let epoch = epochs.get(&slot.node).copied().unwrap_or_default();
-        let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false };
+        let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true };
         let child = children.render(slot.node, epoch, source, base_url, scripts,
             viewport, margins, &fetch, &load,
         ).or_else(|| embedded::render_embedded_document_with_frame_margins(
@@ -2349,11 +2376,20 @@ fn submit_form(
         };
     }
     state.apply(doc);
+    submission_navigation(doc, form, submitter, &state.files)
+}
+
+fn submission_navigation(
+    doc: &Document,
+    form: NodeId,
+    submitter: Option<Submitter>,
+    files: &HashMap<NodePath, Arc<[forms::UploadedFile]>>,
+) -> ControlAction {
     if forms::exposes_password(doc, form, submitter) {
         return ControlAction::Blocked(PASSWORD_BLOCKED);
     }
     build_submission_with_files(doc, form, submitter, |node| {
-        state.files.get(&node_path(doc, node)).map(|files| files.as_ref())
+        files.get(&node_path(doc, node)).map(|files| files.as_ref())
     }).map_or(ControlAction::None, |request| {
         let target = forms::submission_target(doc, form, submitter);
         navigation_action(doc, request, target)
@@ -3049,6 +3085,12 @@ fn navigate_scripted_child(
     }
 }
 
+fn scripted_child_is_current(page: &Rc<RefCell<PageState>>, target: &child_events::Target) -> bool {
+    let node = target.source.node();
+    with_document(page, |doc| target.host.resolve(doc) == Some(node)).unwrap_or(false)
+        && page.borrow().child_frames(target.source).lock().unwrap().has_child_document(node, &target.token)
+}
+
 fn traverse_child(
     page: &Rc<RefCell<PageState>>,
     target: frames::Focus,
@@ -3594,7 +3636,8 @@ fn finish_child_interaction(
             ChildGet::Rejected => {}
         }
     }
-    let navigating = match result.effect {
+    let effect = output.submission.map_or(result.effect, Effect::Control);
+    let navigating = match effect {
         Effect::Control(action) => perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status),
         Effect::Link(_) => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),
         Effect::Scroll(motion) => {

@@ -501,6 +501,7 @@ pub(crate) fn load_iframe_documents(
             let scripts = ScriptSettings {
                 enabled: parent.scripting_enabled && permits("allow-scripts"),
                 opaque_origin: !permits("allow-same-origin"),
+                forms_allowed: permits("allow-forms"),
             };
             let resolved;
             let source = if let Some(response) = posted_responses.get(&node) {
@@ -597,7 +598,7 @@ impl ObjectDocument {
                 (*epoch, Source::History(entry), &entry.response.document)
             }
         };
-        let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false };
+        let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true };
         children.render(
             node, epoch, source, parent_url,
             scripts, viewport, (None, None), fetch, load,

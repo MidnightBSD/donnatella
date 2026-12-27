@@ -17,6 +17,9 @@ use donnatella_dom::{Document, NodeId};
 /// fetch function.
 pub type Loader = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 
+/// The front end captures a form's data and destination from the live DOM.
+pub type FormSubmitHandler = Rc<dyn Fn(&Document, NodeId)>;
+
 /// One registered `MediaQueryList` (see `observers.rs`). Listeners are
 /// traced so the GC keeps them alive.
 #[derive(Clone, Trace, Finalize)]
@@ -98,6 +101,10 @@ pub struct DomHost {
     pub(crate) requesting_dialog_close: RefCell<HashSet<NodeId>>,
     #[unsafe_ignore_trace]
     pub(crate) has_browsing_context: Cell<bool>,
+    #[unsafe_ignore_trace]
+    pub(crate) forms_allowed: Cell<bool>,
+    #[unsafe_ignore_trace]
+    pub(crate) form_submitter: RefCell<Option<FormSubmitHandler>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
     #[unsafe_ignore_trace]
@@ -173,6 +180,8 @@ impl DomHost {
             resetting_forms: RefCell::new(HashSet::new()),
             requesting_dialog_close: RefCell::new(HashSet::new()),
             has_browsing_context: Cell::new(false),
+            forms_allowed: Cell::new(true),
+            form_submitter: RefCell::new(None),
             element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
             child_history_length: Cell::new(None),

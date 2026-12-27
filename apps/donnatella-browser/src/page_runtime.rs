@@ -1,13 +1,46 @@
 //! The long-lived side of a page. A thread per page owns its script engine and
 //! live document; the UI sends it renders and the user's actions.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 
 use crate::form_state::{disclosure_visible, hit_control, node_path, path_to_node, FormState, NodePath};
-use crate::forms::{form_owner, is_disabled, is_submit_button, options};
+use crate::forms::{UploadedFile, form_owner, is_disabled, is_submit_button, options};
+use crate::{ControlAction, submission_navigation};
+
+/// Browser glue for capturing a scripted submission before the script can
+/// change the form again. Only the pending navigation leaves the worker.
+#[derive(Default)]
+pub(crate) struct ScriptSubmissions {
+    files: RefCell<HashMap<NodePath, Arc<[UploadedFile]>>>,
+    pending: RefCell<Option<ControlAction>>,
+}
+
+impl ScriptSubmissions {
+    pub(crate) fn attach(self: &Rc<Self>, engine: &JsEngine, allowed: bool) {
+        let state = self.clone();
+        engine.set_form_submitter(allowed, Rc::new(move |doc, form| {
+            let files = state.files.borrow();
+            let action = submission_navigation(doc, form, None, &files);
+            if !matches!(action, ControlAction::None) {
+                *state.pending.borrow_mut() = Some(action);
+            }
+        }));
+    }
+
+    pub(crate) fn set_files(&self, forms: &FormState) {
+        self.files.borrow_mut().clone_from(&forms.files);
+    }
+
+    pub(crate) fn take(&self) -> Option<ControlAction> {
+        self.pending.borrow_mut().take()
+    }
+}
 
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]

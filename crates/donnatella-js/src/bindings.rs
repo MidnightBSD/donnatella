@@ -342,6 +342,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("click", el_click)?;
         if is_form {
             add("reset", output::reset)?;
+            add("submit", el_form_submit)?;
         }
         if is_canvas {
             add("getContext", crate::canvas::get_context)?;
@@ -1372,6 +1373,27 @@ fn el_get_attr(_t: &JsValue, _a: &[JsValue], cap: &ElCap, attr: &str) -> JsResul
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, attr).unwrap_or(""),
     )))
+}
+
+fn el_form_submit(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if !cap.host.has_browsing_context.get() || !cap.host.forms_allowed.get() {
+        return Ok(JsValue::undefined());
+    }
+    let doc = cap.host.doc.borrow();
+    if !doc.is_in_subtree(cap.node, DOCUMENT_NODE) {
+        return Ok(JsValue::undefined());
+    }
+    if doc.get_attribute(cap.node, "method").is_some_and(|method| method.eq_ignore_ascii_case("dialog")) {
+        let dialogue = std::iter::successors(doc.parent(cap.node), |&node| doc.parent(node))
+            .find(|&node| doc.is_html_element(node, "dialog"));
+        drop(doc);
+        if let Some(node) = dialogue {
+            close_dialog(&ElCap::new(cap.host.clone(), node), None, ctx);
+        }
+    } else if let Some(submit) = cap.host.form_submitter.borrow().as_ref() {
+        submit(&doc, cap.node);
+    }
+    Ok(JsValue::undefined())
 }
 
 fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue> {

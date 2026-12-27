@@ -630,6 +630,11 @@ impl JsEngine {
         *self.host.requester.borrow_mut() = Some(requester);
     }
 
+    pub fn set_form_submitter(&self, allowed: bool, submit: host::FormSubmitHandler) {
+        self.host.forms_allowed.set(allowed);
+        *self.host.form_submitter.borrow_mut() = Some(submit);
+    }
+
     /// How long until the next timer is due, if any is pending.
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
         let now = Instant::now();

@@ -429,6 +429,31 @@ fn label_control_and_form_follow_tree_order_and_live_association() {
 }
 
 #[test]
+fn form_submit_snapshots_values_and_bypasses_submit_event() {
+    let mut e = engine_with("<!doctype html><form id=f action='/original'><input id=q name=q value=first required></form><dialog id=d open><form id=inside method=dialog></form></dialog>");
+    let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = submitted.clone();
+    e.set_form_submitter(true, Rc::new(move |doc, form| {
+        let field = doc.get_element_by_id("q").unwrap();
+        received.borrow_mut().push((doc.get_attribute(form, "action").unwrap().to_owned(),
+            doc.get_attribute(field, "value").unwrap().to_owned()));
+    }));
+    e.eval(r#"
+        var f = document.getElementById('f'), d = document.getElementById('d');
+        var submitEvents = 0;
+        document.addEventListener('submit', function(event) { submitEvents++; event.preventDefault(); });
+        f.submit();
+        f.action = '/changed';
+        document.getElementById('q').value = 'second';
+        f.remove();
+        f.submit();
+        document.getElementById('inside').submit();
+        if (d.open || submitEvents !== 0) throw new Error('submit() should bypass submit listeners');
+    "#).unwrap();
+    assert_eq!(*submitted.borrow(), [("/original".to_owned(), "first".to_owned())]);
+}
+
+#[test]
 fn form_collections_follow_ownership_and_expose_live_radio_lists() {
     let mut e = engine_with("<!doctype html><input id=outside form=main name=choice type=radio value=outer><form id=main name=primary><fieldset id=group><input id=first name=choice type=radio checked><input id=second name=choice type=radio value=second><input id=graphic type=image><output id=result></output></fieldset></form><form id=elsewhere><input id=independent name=choice type=radio checked></form>");
     e.eval(r#"

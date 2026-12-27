@@ -1,5 +1,6 @@
 //! Native interaction with the runtime for one retained child response.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
@@ -9,7 +10,7 @@ use gtk4::gdk::Key;
 use crate::form_state::{FormState, hit_control, input_type, node_path, text_like};
 use crate::forms::{UploadedFile, form_owner, is_disabled, is_submit_button};
 use crate::frames;
-use crate::page_runtime::LiveForms;
+use crate::page_runtime::{LiveForms, ScriptSubmissions};
 use crate::{ControlAction, activate_control, child_key_default, implicit_submitter};
 
 pub(crate) struct Target {
@@ -72,6 +73,7 @@ pub(crate) struct State {
     pub forms: FormState,
     pub revision: u64,
     live: LiveForms,
+    pub(crate) submissions: Rc<ScriptSubmissions>,
 }
 
 impl State {
@@ -109,6 +111,7 @@ impl State {
                     suggest = edited;
                     effect
                 };
+                self.submissions.set_files(&self.forms);
                 self.live.apply_child(engine, &self.forms);
                 if interactive(&engine.host.doc.borrow(), node) {
                     let _ =
@@ -140,6 +143,7 @@ impl State {
                         doc.remove_attribute(node, "value");
                     }
                     self.forms.files.insert(node_path(&doc, node), files);
+                    self.submissions.set_files(&self.forms);
                 }
                 drop(doc);
                 if accepted {
@@ -157,6 +161,7 @@ impl State {
             }
             Action::Key { .. } => Effect::None,
         };
+        self.submissions.set_files(&self.forms);
         self.live.apply_child(engine, &self.forms);
         // A scripted child paints the live DOM after the close event. Applying
         // the close request again to that snapshot would hide a dialog that an

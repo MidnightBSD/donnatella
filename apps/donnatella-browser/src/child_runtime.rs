@@ -51,6 +51,7 @@ impl From<&Source<'_>> for SourceKey {
 pub(crate) struct ScriptSettings {
     pub(crate) enabled: bool,
     pub(crate) opaque_origin: bool,
+    pub(crate) forms_allowed: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -105,6 +106,7 @@ pub(crate) struct Navigation {
 pub(crate) struct HistoryOutput {
     pub(crate) edits: Vec<HistoryEdit>,
     pub(crate) request: Option<NavigationRequest>,
+    pub(crate) submission: Option<crate::ControlAction>,
 }
 
 impl Child {
@@ -203,7 +205,9 @@ impl Child {
                 .ok()
             })
             .flatten();
+        let events = child_events::State::default();
         let document = if let Some(mut engine) = engine {
+            events.submissions.attach(&engine, key.scripts.forms_allowed);
             let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
             engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
             let _ = engine.run_document_scripts();
@@ -224,7 +228,7 @@ impl Child {
             viewport,
             committed_url,
             token: Arc::default(),
-            events: child_events::State::default(),
+            events,
             nested_responses: embedded::NestedResponseCache::default(),
         })
     }
@@ -255,6 +259,7 @@ impl Child {
         HistoryOutput {
             edits,
             request: self.take_navigation(),
+            submission: self.events.submissions.take(),
         }
     }
 
@@ -378,7 +383,7 @@ impl ChildDocuments {
                     return None;
                 }
                 let output = child.take_history_output();
-                (output.request.is_some() || !output.edits.is_empty()).then(|| Navigation {
+                (output.request.is_some() || output.submission.is_some() || !output.edits.is_empty()).then(|| Navigation {
                     node,
                     token: child.token.clone(),
                     output,
@@ -526,6 +531,7 @@ mod tests {
         let scripting = ScriptSettings {
             enabled: true,
             opaque_origin: false,
+            forms_allowed: true,
         };
         let fetch = |url: &str| {
             Some(EmbeddedResponse {
@@ -643,6 +649,7 @@ mod tests {
                     ScriptSettings {
                         enabled: scripting,
                         opaque_origin: false,
+                        forms_allowed: true,
                     },
                     [width, 150],
                     (None, None),
@@ -683,7 +690,7 @@ mod tests {
                 epoch,
                 Source::Inline { markup, inherited_base: "https://example.test/" },
                 "https://example.test/parent",
-                ScriptSettings { enabled: false, opaque_origin: false },
+                ScriptSettings { enabled: false, opaque_origin: false, forms_allowed: true },
                 [120, 80],
                 (None, None),
                 &fetch,
