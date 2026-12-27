@@ -183,10 +183,16 @@ pub fn parse_with_scripting(input: &str, parser_mode: ParserMode, scripting: boo
     // A decoded document can still carry its UTF-8 signature. It is not a
     // character of the HTML input stream.
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let mut builder = document_builder(input, parser_mode, scripting);
+    builder.run();
+    builder.doc
+}
+
+fn document_builder(input: &str, parser_mode: ParserMode, scripting: bool) -> TreeBuilder {
     let mut doc = Document::new();
     doc.scripting_enabled = scripting;
     doc.legacy_html_compatibility = parser_mode == ParserMode::Html4;
-    let mut b = TreeBuilder {
+    TreeBuilder {
         doc,
         tok: Tokenizer::new(input),
         stack: Vec::new(),
@@ -202,9 +208,44 @@ pub fn parse_with_scripting(input: &str, parser_mode: ParserMode, scripting: boo
         template_modes: Vec::new(),
         parser_mode,
         seen_doctype: bool::default(),
-    };
-    b.run();
-    b.doc
+    }
+}
+
+/// Examine actual HTML head children before a tentative byte decoding is
+/// committed. Stop at the first declaration or when the head closes.
+pub(crate) fn head_encoding(input: &str, scripting: bool) -> Option<&'static encoding_rs::Encoding> {
+    let mut builder = document_builder(input, ParserMode::Html5, scripting);
+    loop {
+        builder.tok.foreign_content = builder.current_foreign();
+        let token = builder.tok.next_token();
+        if matches!(token, Token::Eof) {
+            return None;
+        }
+        let before = builder.doc.node_count();
+        builder.process(token);
+        if let Some(head) = builder.head {
+            for node in (before..builder.doc.node_count()).map(|index| index as NodeId) {
+                if !builder.doc.is_html_element(node, "meta") {
+                    continue;
+                }
+                let direct_or_noscript = builder.doc.parent(node).is_some_and(|parent| {
+                    parent == head || (builder.doc.is_html_element(parent, "noscript")
+                        && builder.doc.parent(parent) == Some(head))
+                });
+                if !direct_or_noscript {
+                    continue;
+                }
+                let attribute = |name| builder.doc.get_attribute(node, name).map(str::as_bytes);
+                let pragma = attribute("http-equiv").is_some_and(|value| value.eq_ignore_ascii_case(b"content-type"));
+                if let Some(encoding) = crate::encoding::encoding_from_meta(attribute("charset"), attribute("content"), pragma) {
+                    return Some(encoding);
+                }
+            }
+            if !builder.stack.contains(&head) {
+                return None;
+            }
+        }
+    }
 }
 
 /// Parse `input` as an HTML fragment in the context of a `context_name`

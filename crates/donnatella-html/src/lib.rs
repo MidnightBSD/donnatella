@@ -20,7 +20,7 @@ pub mod tokenizer;
 pub mod tree;
 
 pub use tokenizer::{Token, Tokenizer};
-pub use encoding::{DecodedMarkup, decode_markup};
+pub use encoding::{DecodedMarkup, decode_markup, decode_markup_with_scripting};
 pub use tree::{
     parse, parse_document, parse_document_with_scripting, parse_fragment_into, parse_with_mode,
     parse_with_scripting, ParserMode,

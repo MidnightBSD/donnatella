@@ -901,19 +901,22 @@ in tree order.
 Desktop navigations, embedded documents, and the headless CLI decode markup
 before parsing. A byte-order mark takes precedence over the HTTP charset.
 HTML also recognizes a `meta charset` or legacy `http-equiv=Content-Type`
-declaration starting in the first 1024 bytes. Same-origin first-level frames
+declaration starting in the first 1024 bytes. With a tentative decoding,
+the first valid declaration parsed in the head can change the encoding
+before scripts run. This covers declarations beyond the initial scan and
+labels containing character references. Same-origin first-level frames
 and HTML objects can inherit an ASCII-compatible encoding from their parent.
 Unlabelled input uses UTF-8 when valid and otherwise falls back to Windows-1252
 for HTML. XML accepts an encoding declaration or a UTF-16 byte signature and
 defaults to UTF-8. `document.characterSet`, `charset`, and `inputEncoding`
 report the selected encoding.
 
-All eight pinned WPT meta charset assertions and nine of eleven selected
+All eight pinned WPT meta charset assertions and all eleven selected
 charset reftests passed. GTK smoke tests covered
 HTTP charset precedence, a UTF-16 BOM, iframe inheritance, and an object's
-legacy meta declaration. Local HTML4 and XHTML fixtures verified decoded
-text and the reported charset. Parser-time encoding changes, including some
-late declarations and declarations with character references, remain open.
+legacy meta declaration. A late head declaration changed a tentative
+decoding and preserved a certain HTTP encoding. Local HTML4 and XHTML
+fixtures verified decoded text and the reported charset.
 
 ## Stylesheet elements
 

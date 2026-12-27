@@ -127,14 +127,16 @@ pub(crate) struct EmbeddedResponse {
 }
 
 impl EmbeddedResponse {
-    pub(crate) fn decode_markup(&self, media_type: &str, parent: Option<(&str, &str)>) -> donnatella_html::DecodedMarkup {
+    pub(crate) fn decode_markup(
+        &self, media_type: &str, parent: Option<(&str, &str)>, scripting: bool,
+    ) -> donnatella_html::DecodedMarkup {
         let xml = media_type.to_ascii_lowercase().contains("xml") || self.url.ends_with(".xhtml");
         let inherited = parent.and_then(|(parent_url, encoding)| {
             let parent = donnatella_net::Url::parse(parent_url).ok()?;
             let child = donnatella_net::Url::parse(&self.url).ok()?;
             parent.same_http_origin(&child).then_some(encoding)
         });
-        donnatella_html::decode_markup(&self.body, &self.content_type, xml, inherited)
+        donnatella_html::decode_markup_with_scripting(&self.body, &self.content_type, xml, inherited, scripting)
     }
 }
 
@@ -399,7 +401,7 @@ fn load_nested_iframes(
             if fetched {
                 nested_responses.insert(resolved, response.clone());
             }
-            let decoded = response.decode_markup(&response.content_type, None);
+            let decoded = response.decode_markup(&response.content_type, None, false);
             let mut document = parse_embedded_document(
                 &decoded.text, &response.url, &response.url, &response.content_type, false, (None, None),
             );
@@ -753,7 +755,7 @@ pub(crate) fn load_object_resources(
         let kind = if !declared.is_empty() { declared }
             else if !response_type.is_empty() { response_type.as_str() } else { inferred };
         if is_object_document(kind) || (navigated && kind.is_empty()) {
-            let decoded = response.decode_markup(kind, Some((base_url, parent.character_encoding)));
+            let decoded = response.decode_markup(kind, Some((base_url, parent.character_encoding)), request.scripting);
             if kind == "application/xhtml+xml" && donnatella_xml::parse(&decoded.text).is_err() {
                 continue;
             }

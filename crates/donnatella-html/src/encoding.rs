@@ -10,25 +10,37 @@ pub struct DecodedMarkup {
 /// Decode the bytes of a fetched or local markup document. XML input accepts
 /// its declaration in place of an HTML meta declaration.
 pub fn decode_markup(bytes: &[u8], content_type: &str, xml: bool, inherited: Option<&str>) -> DecodedMarkup {
-    let (encoding, bytes) = if let Some((encoding, skip)) = Encoding::for_bom(bytes) {
-        (encoding, &bytes[skip..])
-    } else {
-        let xml = xml || bytes.starts_with(b"<?xml ") || bytes.starts_with(b"<?xml\t")
-            || bytes.starts_with(b"<?xml\n") || bytes.starts_with(b"<?xml\r");
-        let transport = transport_charset(content_type.as_bytes());
-        let encoding = transport.or_else(|| {
-            if xml {
-                xml_encoding(bytes)
-            } else {
-                scan_meta_encoding(bytes)
-                    .or_else(|| inherited.and_then(|label| Encoding::for_label_no_replacement(label.as_bytes()))
-                        .filter(|encoding| encoding.is_ascii_compatible()))
-            }
-        }).unwrap_or_else(|| {
-            if xml || std::str::from_utf8(bytes).is_ok() { UTF_8 } else { WINDOWS_1252 }
-        });
-        (encoding, bytes)
-    };
+    decode_markup_with_scripting(bytes, content_type, xml, inherited, true)
+}
+
+pub fn decode_markup_with_scripting(
+    bytes: &[u8], content_type: &str, xml: bool, inherited: Option<&str>, scripting: bool,
+) -> DecodedMarkup {
+    if let Some((encoding, skip)) = Encoding::for_bom(bytes) {
+        return decoded(&bytes[skip..], encoding);
+    }
+    if let Some(encoding) = transport_charset(content_type.as_bytes()) {
+        return decoded(bytes, encoding);
+    }
+    let xml = xml || bytes.strip_prefix(b"<?xml").and_then(|rest| rest.first()).is_some_and(|&byte| space(byte));
+    if xml {
+        return decoded(bytes, xml_encoding(bytes).unwrap_or(UTF_8));
+    }
+    let encoding = scan_meta_encoding(bytes, scripting)
+        .or_else(|| inherited.and_then(|label| Encoding::for_label_no_replacement(label.as_bytes()))
+            .filter(|encoding| encoding.is_ascii_compatible()))
+        .unwrap_or_else(|| if std::str::from_utf8(bytes).is_ok() { UTF_8 } else { WINDOWS_1252 });
+    let mut document = decoded(bytes, encoding);
+    if bytes.windows(5).any(|name| name.eq_ignore_ascii_case(b"<meta")) {
+        if let Some(head_encoding) = crate::tree::head_encoding(&document.text, scripting).filter(|&head_encoding| head_encoding != encoding) {
+            // Only the final decoding reaches the caller's parser and scripts.
+            document = decoded(bytes, head_encoding);
+        }
+    }
+    document
+}
+
+fn decoded(bytes: &[u8], encoding: &'static Encoding) -> DecodedMarkup {
     DecodedMarkup {
         text: encoding.decode_without_bom_handling(bytes).0.into_owned(),
         encoding: encoding.name(),
@@ -98,7 +110,7 @@ fn xml_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
     None
 }
 
-fn scan_meta_encoding(mut bytes: &[u8]) -> Option<&'static Encoding> {
+fn scan_meta_encoding(mut bytes: &[u8], scripting: bool) -> Option<&'static Encoding> {
     let document_len = bytes.len();
     while let Some(start) = bytes.iter().position(|&byte| byte == b'<') {
         if document_len - bytes.len() + start >= 1024 {
@@ -146,30 +158,39 @@ fn scan_meta_encoding(mut bytes: &[u8]) -> Option<&'static Encoding> {
         if start_tag && tag.eq_ignore_ascii_case(b"plaintext") {
             return None;
         }
-        if start_tag && [b"script".as_slice(), b"style", b"title", b"textarea", b"xmp", b"iframe", b"noembed", b"noframes"]
-            .iter().any(|raw| tag.eq_ignore_ascii_case(raw))
+        if start_tag && (
+            scripting && tag.eq_ignore_ascii_case(b"noscript")
+                || [b"script".as_slice(), b"style", b"title", b"textarea", b"xmp", b"iframe", b"noembed", b"noframes"]
+                    .iter().any(|raw| tag.eq_ignore_ascii_case(raw))
+        )
         {
             bytes = after_text_element(bytes, tag)?;
             continue;
         }
-        let encoding = if let Some(charset) = charset {
-            Encoding::for_label_no_replacement(charset)
-        } else if pragma == Some(true) {
-            content.and_then(content_charset)
-        } else {
-            None
-        };
-        if let Some(encoding) = encoding {
-            return Some(if encoding == UTF_16BE || encoding == UTF_16LE {
-                UTF_8
-            } else if encoding == X_USER_DEFINED {
-                WINDOWS_1252
-            } else {
-                encoding
-            });
+        if let Some(encoding) = encoding_from_meta(charset, content, pragma == Some(true)) {
+            return Some(encoding);
         }
     }
     None
+}
+
+pub(crate) fn encoding_from_meta(
+    charset: Option<&[u8]>, content: Option<&[u8]>, pragma: bool,
+) -> Option<&'static Encoding> {
+    let encoding = if let Some(charset) = charset {
+        Encoding::for_label_no_replacement(charset)
+    } else if pragma {
+        content.and_then(content_charset)
+    } else {
+        None
+    }?;
+    Some(if encoding == UTF_16BE || encoding == UTF_16LE {
+        UTF_8
+    } else if encoding == X_USER_DEFINED {
+        WINDOWS_1252
+    } else {
+        encoding
+    })
 }
 
 fn after_text_element<'a>(input: &'a [u8], tag: &[u8]) -> Option<&'a [u8]> {
@@ -278,7 +299,8 @@ mod tests {
         assert_eq!(decoded.encoding, "windows-1251");
         assert!(decoded.text.ends_with('а'));
 
-        let mut bytes = vec![b' '; 1024];
+        let mut bytes = b"<head></head>".to_vec();
+        bytes.resize(1024, b' ');
         bytes.extend_from_slice(b"<meta charset=windows-1251>\xe0");
         let decoded = decode_markup(&bytes, "", false, None);
         assert_eq!(decoded.encoding, "windows-1252");
@@ -286,6 +308,31 @@ mod tests {
         let decoded = decode_markup(&bytes[1..], "", false, None);
         assert_eq!(decoded.encoding, "windows-1251");
         assert!(decoded.text.ends_with('а'));
+    }
+
+    #[test]
+    fn the_html_head_can_change_a_tentative_decoding_once() {
+        let mut bytes = b"<head>".to_vec();
+        bytes.resize(1200, b' ');
+        bytes.extend_from_slice(b"<meta charset='&#119;indows-1251'>\
+            <meta charset=windows-1252></head><p>\xe0");
+        let decoded = decode_markup(&bytes, "", false, None);
+        assert_eq!(decoded.encoding, "windows-1251");
+        assert!(decoded.text.ends_with('а'));
+
+        let certain = decode_markup(&bytes, "text/html; charset=windows-1252", false, None);
+        assert_eq!(certain.encoding, "windows-1252");
+        assert!(certain.text.ends_with('à'));
+    }
+
+    #[test]
+    fn the_head_probe_observes_the_noscript_parsing_mode() {
+        let bytes = b"<head><noscript><meta charset='&#119;indows-1251'></noscript></head><p>\xe0";
+        let enabled = decode_markup_with_scripting(bytes, "", false, None, true);
+        assert_eq!(enabled.encoding, "windows-1252");
+        let disabled = decode_markup_with_scripting(bytes, "", false, None, false);
+        assert_eq!(disabled.encoding, "windows-1251");
+        assert!(disabled.text.ends_with('а'));
     }
 
     #[test]

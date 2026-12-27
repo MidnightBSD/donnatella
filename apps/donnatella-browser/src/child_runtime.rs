@@ -150,7 +150,7 @@ impl Child {
                     let parent_encoding = key.parent_encoding
                         .filter(|_| !key.scripts.opaque_origin)
                         .map(|encoding| (parent, encoding));
-                    let decoded = response.decode_markup(&response.content_type, parent_encoding);
+                    let decoded = response.decode_markup(&response.content_type, parent_encoding, key.scripts.enabled);
                     (
                         Arc::from(decoded.text),
                         response.url.as_str(),

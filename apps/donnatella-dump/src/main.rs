@@ -140,7 +140,9 @@ fn main() -> ExitCode {
             }
         }
     };
-    let decoded = donnatella_html::decode_markup(&input, "", matches!(mode.as_str(), "xhtml" | "xml"), None);
+    let decoded = donnatella_html::decode_markup_with_scripting(
+        &input, "", matches!(mode.as_str(), "xhtml" | "xml"), None, scripting,
+    );
     let input = decoded.text;
 
     let mut doc: Document = match mode.as_str() {
