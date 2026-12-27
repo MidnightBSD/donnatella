@@ -94,11 +94,13 @@ pub struct WebViewImp {
     #[cfg(feature = "media")]
     media: RefCell<Option<crate::media::Player>>,
     #[cfg(feature = "media")]
-    media_request: RefCell<Option<Arc<crate::media::Request>>>,
+    media_request: RefCell<Option<crate::media::PendingLoad>>,
     #[cfg(feature = "media")]
     pending_play: RefCell<Option<(Arc<crate::media::Request>, u64)>>,
     #[cfg(feature = "media")]
-    play_results: RefCell<Vec<crate::media::PlayResult>>,
+    pending_seek: RefCell<Option<(Arc<crate::media::Request>, donnatella_js::MediaSeek)>>,
+    #[cfg(feature = "media")]
+    media_results: RefCell<Vec<crate::media::MediaResult>>,
     table_models: RefCell<Vec<Table>>,
     table_widgets: RefCell<Vec<TableWidget>>,
     pub content_height: Cell<i32>,
@@ -128,7 +130,9 @@ impl Default for WebViewImp {
             #[cfg(feature = "media")]
             pending_play: RefCell::new(None),
             #[cfg(feature = "media")]
-            play_results: RefCell::new(Vec::new()),
+            pending_seek: RefCell::new(None),
+            #[cfg(feature = "media")]
+            media_results: RefCell::new(Vec::new()),
             table_models: RefCell::default(),
             table_widgets: RefCell::default(),
             content_height: Cell::new(0),
@@ -403,7 +407,8 @@ impl WebView {
         self.imp().media.take();
         self.imp().media_request.take();
         self.imp().pending_play.take();
-        self.imp().play_results.take();
+        self.imp().pending_seek.take();
+        self.imp().media_results.take();
         self.queue_draw();
     }
 
@@ -412,22 +417,38 @@ impl WebView {
         self.imp().pending_play.replace(Some((request.clone(), id)));
         let mut media = self.imp().media.borrow_mut();
         if let Some(player) = media.as_mut().filter(|player| player.request.same_resource(request)) {
-            self.imp().media_request.take();
+            self.cancel_load();
             if let Err(error) = player.set_playing(true) {
                 self.fail_play(request, "NotSupportedError", error);
             }
             return false;
         }
         drop(media);
-        self.begin_media_request(request)
+        self.begin_request(request, true)
+    }
+
+    pub(crate) fn begin_script_seek(&self, request: &Arc<crate::media::Request>, seek: donnatella_js::MediaSeek) -> bool {
+        self.cancel_seek_if(|pending| !pending.same_resource(request));
+        self.imp().pending_seek.replace(Some((request.clone(), seek)));
+        let mut media = self.imp().media.borrow_mut();
+        if let Some(player) = media.as_mut().filter(|player| player.request.same_resource(request)) {
+            player.queue_seek(seek);
+            return false;
+        }
+        drop(media);
+        self.begin_request(request, false)
     }
 
     pub(crate) fn script_pause(&self, node: donnatella_dom::NodeId) {
         self.complete_play_if(|request| request.node == node,
             Err(("AbortError", "Playback was interrupted by pause()".into())));
         let mut pending = self.imp().media_request.borrow_mut();
-        if pending.as_ref().is_some_and(|request| request.node == node) {
-            pending.take();
+        if let Some(load) = pending.as_mut().filter(|load| load.request.node == node) {
+            if self.imp().pending_seek.borrow().as_ref().is_some_and(|(request, _)| request.node == node) {
+                load.playing = false;
+            } else {
+                pending.take();
+            }
         }
         if let Some(player) = self.imp().media.borrow_mut().as_mut().filter(|player| player.request.node == node) {
             if player.set_playing(false).is_ok() {
@@ -447,20 +468,41 @@ impl WebView {
         let mut pending = self.imp().pending_play.borrow_mut();
         if pending.as_ref().is_some_and(|(request, _)| matches(request)) {
             let (request, id) = pending.take().expect("matched pending play");
-            self.imp().play_results.borrow_mut().push(crate::media::PlayResult {
+            self.imp().media_results.borrow_mut().push(crate::media::MediaResult::Play(crate::media::PlayResult {
                 node: request.node, id, result,
+            }));
+        }
+    }
+
+    fn cancel_seek_if(&self, matches: impl FnOnce(&crate::media::Request) -> bool) {
+        let mut pending = self.imp().pending_seek.borrow_mut();
+        if pending.as_ref().is_some_and(|(request, _)| matches(request)) {
+            let (request, seek) = pending.take().expect("matched pending seek");
+            self.imp().media_results.borrow_mut().push(crate::media::MediaResult::SeekFailed {
+                node: request.node, id: seek.id,
             });
         }
     }
 
-    pub(crate) fn take_play_results(&self) -> Vec<crate::media::PlayResult> {
-        self.imp().play_results.take()
+    pub(crate) fn fail_media(&self, request: &crate::media::Request, name: &'static str, message: String) {
+        self.fail_play(request, name, message);
+        self.cancel_seek_if(|pending| pending.same_resource(request));
+    }
+
+    pub(crate) fn take_media_results(&self) -> Vec<crate::media::MediaResult> {
+        self.imp().media_results.take()
+    }
+
+    fn cancel_load(&self) {
+        if let Some(load) = self.imp().media_request.take() {
+            self.cancel_seek_if(|pending| pending.same_resource(&load.request));
+        }
     }
 
     pub(crate) fn toggle_media(&self, request: &crate::media::Request) -> Result<Option<bool>, String> {
         let mut media = self.imp().media.borrow_mut();
         if let Some(player) = media.as_mut().filter(|player| player.request.same_resource(request)) {
-            self.imp().media_request.take();
+            self.cancel_load();
             self.complete_play_if(|current| !current.same_resource(request),
                 Err(("AbortError", "Playback was superseded".into())));
             player.toggle()?;
@@ -475,23 +517,29 @@ impl WebView {
     }
 
     pub(crate) fn begin_media_request(&self, request: &Arc<crate::media::Request>) -> bool {
+        self.begin_request(request, true)
+    }
+
+    fn begin_request(&self, request: &Arc<crate::media::Request>, playing: bool) -> bool {
         let mut pending = self.imp().media_request.borrow_mut();
-        if pending.as_ref().is_some_and(|current| current.same_resource(request)) {
+        if let Some(load) = pending.as_mut().filter(|current| current.request.same_resource(request)) {
+            load.playing |= playing;
             return false;
         }
         self.complete_play_if(|current| !current.same_resource(request),
             Err(("AbortError", "Playback was superseded".into())));
-        *pending = Some(request.clone());
+        self.cancel_seek_if(|current| !current.same_resource(request));
+        *pending = Some(crate::media::PendingLoad { request: request.clone(), playing });
         true
     }
 
-    pub(crate) fn take_media_request(&self, request: &Arc<crate::media::Request>) -> bool {
+    pub(crate) fn take_media_request(&self, request: &Arc<crate::media::Request>) -> Option<crate::media::PendingLoad> {
         let mut pending = self.imp().media_request.borrow_mut();
-        if !pending.as_ref().is_some_and(|current| Arc::ptr_eq(current, request)) {
-            return false;
+        if pending.as_ref().is_some_and(|current| Arc::ptr_eq(&current.request, request)) {
+            pending.take()
+        } else {
+            None
         }
-        pending.take();
-        true
     }
 
     pub(crate) fn start_media(
@@ -499,9 +547,12 @@ impl WebView {
         request: Arc<crate::media::Request>,
         bytes: Vec<u8>,
         bounds: [f64; 4],
+        playing: bool,
     ) -> Result<(), String> {
+        let seek = self.imp().pending_seek.borrow().as_ref()
+            .filter(|(pending, _)| pending.same_resource(&request)).map(|(_, seek)| *seek);
         self.imp().media.take();
-        self.imp().media.replace(Some(crate::media::Player::start(request, bytes, bounds)?));
+        self.imp().media.replace(Some(crate::media::Player::start(request, bytes, bounds, playing, seek)?));
         self.queue_draw();
         Ok(())
     }
@@ -510,8 +561,8 @@ impl WebView {
         &self, current: impl Fn(&crate::media::Request) -> Option<([f64; 4], bool)>,
     ) {
         let mut pending = self.imp().media_request.borrow_mut();
-        if let Some(request) = pending.as_ref().filter(|request| current(request).is_none()) {
-            self.fail_play(request, "AbortError", "The media source changed".into());
+        if let Some(load) = pending.as_ref().filter(|load| current(&load.request).is_none()) {
+            self.fail_media(&load.request, "AbortError", "The media source changed".into());
             pending.take();
         }
         let mut media = self.imp().media.borrow_mut();
@@ -520,7 +571,7 @@ impl WebView {
                 player.bounds = bounds;
                 player.controls = controls;
             } else {
-                self.fail_play(&player.request, "AbortError", "The media source changed".into());
+                self.fail_media(&player.request, "AbortError", "The media source changed".into());
                 media.take();
             }
             self.queue_draw();
@@ -534,13 +585,28 @@ impl WebView {
             Ok(true) => self.queue_draw(),
             Ok(false) => (),
             Err(error) => {
-                self.fail_play(&player.request, "NotSupportedError", error.clone());
+                self.fail_media(&player.request, "NotSupportedError", error.clone());
                 media.take();
                 self.queue_draw();
                 return Err(error);
             }
         }
+        if let Some(id) = player.take_failed_seek() {
+            let mut pending = self.imp().pending_seek.borrow_mut();
+            if pending.as_ref().is_some_and(|(request, seek)| seek.id == id && request.same_resource(&player.request)) {
+                pending.take();
+                self.imp().media_results.borrow_mut().push(crate::media::MediaResult::SeekFailed {
+                    node: player.request.node, id,
+                });
+            }
+        }
         let clock = player.clock();
+        if let Some(id) = clock.as_ref().and_then(|sample| sample.completed_seek) {
+            let mut pending = self.imp().pending_seek.borrow_mut();
+            if pending.as_ref().is_some_and(|(request, seek)| seek.id == id && request.same_resource(&player.request)) {
+                pending.take();
+            }
+        }
         if clock.as_ref().is_some_and(|sample| sample.playing || sample.ended) {
             self.complete_play_if(|request| request.same_resource(&player.request), Ok(()));
         }

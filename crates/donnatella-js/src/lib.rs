@@ -45,7 +45,7 @@ use boa_engine::{js_string, Context, JsError, JsResult, JsValue, Module, Source}
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
-pub use bindings::media_playback::{MediaCommand, MediaPosition};
+pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
 pub use host::{DomHost, ImageRequest, Loader};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryState};
 pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
@@ -287,7 +287,7 @@ impl JsEngine {
     pub fn update_media_cues(
         &mut self, node: NodeId, position: Option<f64>, playing: bool, ended: bool,
     ) -> JsResult<bool> {
-        let sample = position.map(|seconds| bindings::text_tracks::playback::Sample { node, seconds, playing, ended });
+        let sample = position.map(|seconds| bindings::text_tracks::playback::Sample { node, seconds, playing, ended, discontinuity: false });
         bindings::text_tracks::playback::update(&self.host, sample, &mut self.ctx)
     }
 
@@ -310,6 +310,17 @@ impl JsEngine {
         bindings::media_playback::update(&self.host, node, position, &mut self.ctx)
     }
 
+    pub fn fail_media_seek(&self, node: NodeId, id: u64) {
+        bindings::media_playback::fail_seek(&self.host, node, id);
+    }
+
+    pub fn seek_media_cues(&mut self, node: NodeId, seconds: f64, playing: bool, ended: bool) -> JsResult<bool> {
+        let sample = bindings::text_tracks::playback::Sample {
+            node, seconds, playing, ended, discontinuity: true,
+        };
+        bindings::text_tracks::playback::update(&self.host, Some(sample), &mut self.ctx)
+    }
+
     /// Snapshot the currently visible WebVTT cues for a native video overlay.
     pub fn media_caption_frame(&mut self, video: NodeId) -> JsResult<donnatella_render::webvtt::CaptionFrame> {
         bindings::text_tracks::playback::caption_frame(&self.host, video, &mut self.ctx)
@@ -317,6 +328,7 @@ impl JsEngine {
 
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         self.ctx.run_jobs()?;
+        bindings::media_playback::announce_seeks(&self.host, &mut self.ctx)?;
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
         self.pump_resize_observers()?;

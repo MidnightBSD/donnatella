@@ -1217,6 +1217,15 @@ playback dispatches `durationchange`, `loadedmetadata`, `play`, `playing`,
 covered a failed fetch, a play canceled before fetching, multiple play
 promises for the same request, pause, resume, and end of playback.
 
+Assigning `currentTime` seeks the self-contained resource while playing or
+paused. An initial assignment can load and preroll a connected element
+without starting playback. After metadata is known, pending times clamp
+to the native seekable range, which is exposed as a `TimeRanges` snapshot.
+The DOM exposes `seeking` and reports `seeking`, `timeupdate`, and
+`seeked`. A seek updates active WebVTT cues without treating intervening
+cues as ordinary playback. The video-only GTK check covered same-time
+seeks, bounds clamping, closely spaced assignments, and cue membership.
+
 The browser and headless renderer show a decoded `poster` before the first
 video frame. Poster URLs resolve through the document base, including script
 updates via `video.poster`. The poster provides intrinsic size until video
@@ -1329,8 +1338,8 @@ tracks and confirmed that a CSS import issued no request. A video-only GTK
 check also verified linked document CSS, video selector scoping, screen
 media queries, and an inline style update while paused. Full WPT visual
 reftests still need autoplay and other media and cue behavior. Shared
-`EventTarget` prototype support, `currentTime` assignment and seeking
-controls, streaming manifests, and parallel playback remain open.
+`EventTarget` prototype support, a seek control in the native toolbar,
+streaming manifests, and parallel playback remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).

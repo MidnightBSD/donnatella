@@ -2,6 +2,7 @@
 use std::sync::{Arc, Mutex};
 
 use donnatella_dom::{Document, NodeId};
+use donnatella_js::MediaSeek;
 use donnatella_net::{Client, Url};
 use gst::prelude::*;
 use gstreamer as gst;
@@ -215,6 +216,16 @@ fn attach_source(source: &AppSrc, bytes: Arc<[u8]>) {
     );
 }
 
+pub(crate) struct PendingLoad {
+    pub(crate) request: Arc<Request>,
+    pub(crate) playing: bool,
+}
+
+pub(crate) enum MediaResult {
+    Play(PlayResult),
+    SeekFailed { node: NodeId, id: u64 },
+}
+
 pub(crate) struct PlayResult {
     pub(crate) node: NodeId,
     pub(crate) id: u64,
@@ -226,14 +237,17 @@ pub(crate) struct ClockSample {
     pub(crate) request: Arc<Request>,
     pub(crate) seconds: f64,
     pub(crate) duration: Option<f64>,
+    pub(crate) seekable: Option<(f64, f64)>,
     pub(crate) playing: bool,
     pub(crate) ended: bool,
+    pub(crate) completed_seek: Option<u64>,
 }
 
 impl ClockSample {
     pub(crate) fn same_state(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.request, &other.request) && self.seconds == other.seconds
-            && self.duration == other.duration && self.playing == other.playing && self.ended == other.ended
+            && self.completed_seek == other.completed_seek && self.duration == other.duration
+            && self.seekable == other.seekable && self.playing == other.playing && self.ended == other.ended
     }
 }
 
@@ -249,6 +263,13 @@ pub(crate) struct Player {
     looped: bool,
     ended: bool,
     position: Option<gst::ClockTime>,
+    queued_seek: Option<MediaSeek>,
+    seeking: Option<(u64, gst::ClockTime)>,
+    completed_seek: Option<u64>,
+    seekable: Option<(f64, f64)>,
+    failed_seek: Option<u64>,
+    initial_seek: bool,
+    reached_playing: bool,
     captions: Option<captions::Overlay>,
 }
 
@@ -257,6 +278,8 @@ impl Player {
         request: Arc<Request>,
         bytes: Vec<u8>,
         bounds: [f64; 4],
+        playing: bool,
+        seek: Option<MediaSeek>,
     ) -> Result<Self, String> {
         gst::init().map_err(|error| error.to_string())?;
         let sink = AppSink::builder()
@@ -285,21 +308,29 @@ impl Player {
             }
             None
         });
-        let mut player = Self {
+        let initial_state = if playing && seek.is_none() { gst::State::Playing } else { gst::State::Paused };
+        let player = Self {
             pipeline,
             sink,
             request: request.clone(),
             bounds,
             texture: None,
-            playing: false,
+            playing,
             controls: request.controls,
             kind: request.kind,
             looped: request.looped,
             ended: false,
             position: None,
+            queued_seek: seek,
+            seeking: None,
+            completed_seek: None,
+            seekable: None,
+            failed_seek: None,
+            initial_seek: seek.is_some(),
+            reached_playing: false,
             captions: None,
         };
-        player.toggle()?;
+        player.pipeline.set_state(initial_state).map_err(|error| error.to_string())?;
         Ok(player)
     }
 
@@ -313,6 +344,10 @@ impl Player {
 
     pub(crate) fn set_playing(&mut self, playing: bool) -> Result<(), String> {
         if playing == self.playing {
+            return Ok(());
+        }
+        if self.initial_seek {
+            self.playing = playing;
             return Ok(());
         }
         if playing && self.ended {
@@ -330,6 +365,34 @@ impl Player {
             .set_state(next)
             .map_err(|error| error.to_string())?;
         self.playing = playing;
+        self.reached_playing = false;
+        Ok(())
+    }
+
+    pub(crate) fn queue_seek(&mut self, seek: MediaSeek) {
+        self.queued_seek = Some(seek);
+    }
+
+    fn send_seek(&mut self, seek: MediaSeek) -> Result<(), String> {
+        let (start, end) = self.seekable.unwrap_or_else(|| (0.0,
+            self.pipeline.query_duration::<gst::ClockTime>().map_or(f64::INFINITY, |duration| duration.seconds_f64())));
+        let target = gst::ClockTime::try_from_seconds_f64(seek.seconds.clamp(start, end))
+            .unwrap_or(gst::ClockTime::MAX);
+        self.pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, target)
+            .map_err(|error| error.to_string())?;
+        self.ended = false;
+        self.seeking = Some((seek.id, target));
+        Ok(())
+    }
+
+    pub(crate) fn take_failed_seek(&mut self) -> Option<u64> {
+        self.failed_seek.take()
+    }
+
+    fn resume_after_initial_seek(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.initial_seek) && self.playing {
+            self.pipeline.set_state(gst::State::Playing).map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
 
@@ -393,22 +456,48 @@ impl Player {
         snapshot.pop();
     }
 
+    fn query_seekable(&self) -> Option<(f64, f64)> {
+        use gst::GenericFormattedValue::Time;
+
+        let mut query = gst::query::Seeking::new(gst::Format::Time);
+        if !self.pipeline.query(&mut query) {
+            return None;
+        }
+        let (true, Time(Some(start)), Time(end)) = query.result() else {
+            return None;
+        };
+        let end = end.or_else(|| self.pipeline.query_duration::<gst::ClockTime>())?;
+        (start <= end).then(|| (start.seconds_f64(), end.seconds_f64()))
+    }
+
     pub(crate) fn clock(&self) -> Option<ClockSample> {
         self.position.map(|position| ClockSample {
             request: self.request.clone(),
             seconds: position.seconds_f64(),
             duration: self.pipeline.query_duration::<gst::ClockTime>().map(|time| time.seconds_f64()),
-            playing: self.playing && self.pipeline.current_state() == gst::State::Playing,
+            seekable: self.seekable,
+            playing: self.playing && self.reached_playing,
             ended: self.ended,
+            completed_seek: self.completed_seek,
         })
     }
 
     pub(crate) fn update(&mut self) -> Result<bool, String> {
         let mut redraw = false;
+        let mut seek_done = false;
         if let Some(bus) = self.pipeline.bus() {
             while let Some(message) = bus.pop() {
                 match message.view() {
                     gst::MessageView::Error(error) => return Err(error.error().to_string()),
+                    gst::MessageView::AsyncDone(_) if message.src() == Some(self.pipeline.upcast_ref::<gst::Object>()) => {
+                        seek_done = self.seeking.is_some();
+                    }
+                    gst::MessageView::Eos(_) if self.seeking.is_some() => {
+                        seek_done = true;
+                        self.ended = self.playing;
+                        self.playing = false;
+                        redraw = true;
+                    }
                     gst::MessageView::Eos(_) if self.looped => {
                         self.pipeline
                             .seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::ZERO)
@@ -423,16 +512,41 @@ impl Player {
                 }
             }
         }
-        if let Some(texture) = self
-            .sink
-            .try_pull_sample(gst::ClockTime::ZERO)
-            .as_ref()
-            .and_then(video_texture)
-        {
+        let state = self.pipeline.current_state();
+        if state == gst::State::Playing && self.playing {
+            self.reached_playing = true;
+        }
+        let frame = if state == gst::State::Paused {
+            self.sink.try_pull_preroll(gst::ClockTime::ZERO)
+        } else {
+            self.sink.try_pull_sample(gst::ClockTime::ZERO)
+        };
+        if let Some(texture) = frame.as_ref().and_then(video_texture) {
             self.texture = Some(texture);
             redraw = true;
         }
-        self.position = self.pipeline.query_position::<gst::ClockTime>().or(self.position);
+
+        let completed = if seek_done { self.seeking.take() } else { None };
+        if let Some((id, target)) = completed {
+            self.position = Some(target);
+            if self.queued_seek.is_none() {
+                self.completed_seek = Some(id);
+                self.resume_after_initial_seek()?;
+            }
+        } else if self.seeking.is_none() {
+            self.position = self.pipeline.query_position::<gst::ClockTime>().or(self.position);
+        }
+        if self.seeking.is_none() && self.position.is_some() {
+            if self.seekable.is_none() {
+                self.seekable = self.query_seekable();
+            }
+            if let Some(seek) = self.queued_seek.take() {
+                if self.send_seek(seek).is_err() {
+                    self.failed_seek = Some(seek.id);
+                    self.resume_after_initial_seek()?;
+                }
+            }
+        }
         Ok(redraw)
     }
 }

@@ -3919,3 +3919,48 @@ fn media_caption_frame_includes_default_tracks_with_page_scripting_disabled() {
     assert_eq!(frame.cues.len(), 1);
     assert_eq!(frame.cues[0].text, "Caption");
 }
+
+#[test]
+fn media_seek_updates_active_cues_and_reports_only_the_destination() {
+    let mut engine = engine_with("<video id=v></video>");
+    let video = engine.host.doc.borrow().get_element_by_id("v").unwrap();
+    engine.enable_native_media();
+    engine.eval(r#"
+        const video = document.getElementById("v"), track = video.addTextTrack("subtitles");
+        const events = [];
+        track.mode = "hidden";
+        for (const [id, start, end] of [["old", 0, 1], ["skipped", 1, 2], ["new", 2, 4]]) {
+            const cue = new VTTCue(start, end, id);
+            cue.id = id;
+            cue.pauseOnExit = true;
+            cue.onenter = () => events.push("enter " + id);
+            cue.onexit = () => events.push("exit " + id);
+            track.addCue(cue);
+        }
+        video.onseeked = () => events.push("seeked " + track.activeCues[0].id);
+    "#).unwrap();
+    let mut position = donnatella_js::MediaPosition {
+        seconds: 0.5, duration: Some(8.0), seekable: Some((0.0, 8.0)), playing: true,
+        ..Default::default()
+    };
+    engine.update_media_cues(video, Some(position.seconds), true, false).unwrap();
+    engine.update_media_position(video, Some(position)).unwrap();
+    engine.pump_timers().unwrap();
+    assert!(engine.eval(r#"
+        video.currentTime = 2.5;
+        video.seeking && video.currentTime === 2.5 && video.seekable instanceof TimeRanges &&
+        video.seekable.start(0) === 0 && video.seekable.end(0) === 8
+    "#).unwrap().to_boolean());
+    let [donnatella_js::MediaCommand::Seek { seek, .. }] = engine.take_media_commands()[..] else {
+        panic!("expected a native seek");
+    };
+    assert!(!engine.seek_media_cues(video, seek.seconds, true, false).unwrap());
+    position.seconds = seek.seconds;
+    position.completed_seek = Some(seek.id);
+    engine.update_media_position(video, Some(position)).unwrap();
+    engine.pump_timers().unwrap();
+    assert!(engine.eval(r#"
+        !video.seeking && video.currentTime === 2.5 &&
+        events.sort().join() === "enter new,enter old,exit old,seeked new"
+    "#).unwrap().to_boolean());
+}

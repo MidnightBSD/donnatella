@@ -27,6 +27,7 @@ pub(crate) struct Sample {
     pub seconds: f64,
     pub playing: bool,
     pub ended: bool,
+    pub discontinuity: bool,
 }
 
 #[derive(Trace, Finalize)]
@@ -102,7 +103,7 @@ pub(crate) fn update(
         }
     });
     let last_time = previous.as_ref().and_then(|previous| {
-        (previous.sample.playing
+        (!sample.discontinuity && previous.sample.playing
             && (sample.playing || sample.ended)
             && sample.seconds > previous.sample.seconds)
             .then_some(previous.sample.seconds)
