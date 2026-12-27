@@ -8,18 +8,118 @@ use crate::webview::{PageState, WebView};
 
 pub(crate) fn connect(view: &WebView, page: &Rc<RefCell<PageState>>) {
     view.set_has_tooltip(true);
+    let unrealize_page = Rc::downgrade(page);
+    view.connect_unrealize(move |_| {
+        if let Some(page) = unrealize_page.upgrade() {
+            dismiss_keyboard(&page);
+        }
+    });
+    let focus_page = Rc::downgrade(page);
+    view.connect_has_focus_notify(move |view| {
+        if !view.has_focus() {
+            if let Some(page) = focus_page.upgrade() {
+                dismiss_keyboard(&page);
+            }
+        }
+    });
     let page = Rc::downgrade(page);
     view.connect_query_tooltip(move |_, x, y, keyboard, tooltip| {
-        if keyboard {
-            return false;
-        }
         let Some(page) = page.upgrade() else { return false };
-        let Some(title) = title_at(&page.borrow(), x.into(), y.into()) else {
+        let title = if keyboard {
+            focused_title(&page).map(|(title, bounds)| {
+                tooltip.set_tip_area(&tip_area(bounds));
+                title
+            })
+        } else {
+            title_at(&page.borrow(), x.into(), y.into())
+        };
+        let Some(title) = title else {
             return false;
         };
         tooltip.set_text(Some(&title));
         true
     });
+}
+
+/// Toggle a keyboard tooltip without transferring focus out of the document.
+pub(crate) fn toggle_keyboard(view: &WebView, page: &Rc<RefCell<PageState>>) {
+    if dismiss_keyboard(page) {
+        return;
+    }
+    let Some((title, bounds)) = focused_title(page) else { return };
+    let popover = gtk4::Popover::new();
+    popover.set_autohide(false);
+    popover.set_can_focus(false);
+    popover.set_can_target(false);
+    let label = gtk4::Label::new(Some(&title));
+    label.set_wrap(true);
+    label.set_max_width_chars(60);
+    popover.set_child(Some(&label));
+    popover.set_parent(view);
+    popover.set_pointing_to(Some(&tip_area(bounds)));
+    popover.popup();
+    popover.present();
+    page.borrow_mut().keyboard_tip = Some(popover);
+}
+
+fn tip_area([x, y, width, height]: [f64; 4]) -> gtk4::gdk::Rectangle {
+    gtk4::gdk::Rectangle::new(x.round() as i32, y.round() as i32, width.ceil() as i32, height.ceil() as i32)
+}
+
+pub(crate) fn dismiss_keyboard(page: &Rc<RefCell<PageState>>) -> bool {
+    let Some(popover) = page.borrow_mut().keyboard_tip.take() else { return false };
+    popover.popdown();
+    if popover.parent().is_some() {
+        popover.unparent();
+    }
+    true
+}
+
+fn focused_title(page: &Rc<RefCell<PageState>>) -> Option<(String, [f64; 4])> {
+    {
+        let page = page.borrow();
+        if page.loading_document {
+            return None;
+        }
+    }
+    if page.borrow().frame_focus.is_some() {
+        let focus = crate::focused_frame(page)?;
+        let page = page.borrow();
+        let state = page.child_frames(focus).lock().unwrap();
+        if state.presented != state.generation {
+            return None;
+        }
+        let node = state.focused_node(focus.node())?;
+        let frame = state.child(focus.node())?;
+        let title = interactive_title(&frame.document, node)?;
+        let ([left, top, width, height], rects) = state.focus_rects(focus.node())?;
+        let rect = rects.into_iter().find_map(|[x, y, w, h]| {
+            let right = (x + w).min(left + width);
+            let bottom = (y + h).min(top + height);
+            let x = x.max(left);
+            let y = y.max(top);
+            (right > x && bottom > y).then_some([x, y, right - x, bottom - y])
+        })?;
+        return Some((title, rect));
+    }
+    let page_ref = page.borrow();
+    let snapshot = page_ref.dom.lock().unwrap();
+    let doc = snapshot.1.as_ref()?;
+    let node = page_ref.forms.focus_target(doc)?;
+    let title = interactive_title(doc, node)?;
+    let bounds = {
+        let tree = page_ref.tree.lock().unwrap();
+        crate::focus_rects(&page_ref.forms, doc, tree.as_ref()?).into_iter().next()
+    };
+    let (x, y, width, height) = bounds.or_else(|| crate::control_rect(page, node))?;
+    (width > 0.0 && height > 0.0).then_some((title, [x, y, width, height]))
+}
+
+fn interactive_title(doc: &Document, node: NodeId) -> Option<String> {
+    if !doc.dialog_allows_interaction(node) {
+        return None;
+    }
+    advisory_title(doc, node).map(normalize_title)
 }
 
 fn title_at(page: &PageState, x: f64, y: f64) -> Option<String> {
@@ -76,10 +176,7 @@ fn inline_child_title_at(page: &PageState, hit: NodeId, x: f64, y: f64) -> Optio
 
 fn child_title_at(frame: &crate::frames::FrameContent, x: f64, y: f64) -> Option<String> {
     let hit = frame.hit_at(x, y)?;
-    if !frame.document.dialog_allows_interaction(hit) {
-        return None;
-    }
-    advisory_title(&frame.document, hit).map(normalize_title)
+    interactive_title(&frame.document, hit)
 }
 
 fn normalize_title(title: &str) -> String {

@@ -878,7 +878,10 @@ child hit and title-ancestor chain; scrolling offsets and viewport clipping
 are applied, and a parent element title does not leak into the embedded
 document. Isolated GTK/Xvfb hovers verified inline iframe, HTML4 frameset,
 and embedded object titles, plus empty child-title suppression and the parent
-tooltip outside the frame. Keyboard tooltips remain open.
+tooltip outside the frame. Shift+F1 shows the advisory title of the focused
+link or control without moving focus. Escape dismisses it. Isolated GTK
+checks verified focused titles in the parent page, inline frames, embedded
+objects, and HTML4 framesets, including empty-title suppression.
 [HTML title attribute](https://html.spec.whatwg.org/multipage/dom.html#the-title-attribute).
 
 ## Noscript fallback

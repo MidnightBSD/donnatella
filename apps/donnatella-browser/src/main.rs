@@ -361,6 +361,17 @@ fn build_ui(app: &Application) {
             if !tab.webview.has_focus() && tab.page.borrow().datalist.is_none() {
                 return glib::Propagation::Proceed;
             }
+            if key == gtk4::gdk::Key::F1 && mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+                && tab.webview.has_focus()
+            {
+                title_tooltip::toggle_keyboard(&tab.webview, &tab.page);
+                return glib::Propagation::Stop;
+            }
+            if !matches!(key, gtk4::gdk::Key::Shift_L | gtk4::gdk::Key::Shift_R)
+                && title_tooltip::dismiss_keyboard(&tab.page) && key == gtk4::gdk::Key::Escape
+            {
+                return glib::Propagation::Stop;
+            }
             if key == gtk4::gdk::Key::Escape && close_datalist(&tab.page) {
                 tab.webview.grab_focus();
                 return glib::Propagation::Stop;
@@ -1098,6 +1109,7 @@ fn make_tab(
         iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         scrollbar_drag: None,
         forms: FormState::default(),
+        keyboard_tip: None,
         datalist: None,
         navigation_seq: 0,
     }));
@@ -3744,6 +3756,8 @@ fn handle_click(
     url_entry: &Entry,
     status: &Label,
 ) {
+    title_tooltip::dismiss_keyboard(page);
+    title_tooltip::dismiss_keyboard(page);
     close_datalist(page);
     page.borrow_mut().scrollbar_drag = None;
     if begin_child_scrollbar_action(page, widget, x, y) {
