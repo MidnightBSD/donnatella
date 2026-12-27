@@ -1968,12 +1968,17 @@ own resources and frames; `srcdoc` retains its containing context's boundary.
 Successful nested responses are cached only for the retained top-level child
 document, with at most 128 responses and 16 MiB of cached bodies, and discarded
 when that child changes source.
-Pointer activation of same-document fragment links in nested frames now
-scrolls and repaints that nested context, including nested contexts hosted by
-HTML objects. The current outer child must have scripts disabled. The link
-must use the default, empty, or `_self` target. Nested controls, scripts,
+Pointer activation of same-document fragment links in nested frames scrolls
+and repaints that nested context, including contexts hosted by HTML objects.
+The engine dispatches its existing cancelable click on the embedding node
+in a scripted outer child before applying the fragment default. Activation
+checks the outer document token and nested source chain after listeners run.
+Repaints and resizes restore an activated fragment when the document and
+embedding sources still match. The link must use the default, empty, or
+`_self` target. Nested controls, independent scripting and event dispatch,
 history, and parent, named-target, and cross-document navigation remain open.
-Rebuilding the outer frame can reset the nested fragment position.
+GTK smoke tests covered cancellation, the outer handler's repaint, resize
+restoration, and replacement of the nested source during the click.
 [HTML embedded elements](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).
 
 ### Top-level fragment navigation

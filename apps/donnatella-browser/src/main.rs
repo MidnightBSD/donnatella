@@ -1520,7 +1520,7 @@ struct RenderRequest {
     child_epochs: HashMap<NodeId, u64>,
     child_history: HashMap<NodeId, child_history::RenderHistory>,
     child_offsets: frame_scroll::Offsets,
-    child_forms: frames::FormSnapshots,
+    child_snapshots: frames::ChildSnapshots,
     inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
     forms: FormState,
 }
@@ -1556,10 +1556,10 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     p.render_seq.set(seq);
     if let Some(drag) = p.divider_drag.as_mut() { drag.generation = seq; }
     p.frames.lock().unwrap().generation = seq;
-    let (iframe_urls, inline_sources, inline_posts, child_epochs, child_history, child_offsets, child_forms) = {
+    let (iframe_urls, inline_sources, inline_posts, child_epochs, child_history, child_offsets, child_snapshots) = {
         let mut state = p.iframe_frames.lock().unwrap();
         state.generation = seq;
-        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.child_epochs.clone(), state.history.render_snapshot(), state.scroll_offsets(), state.form_states())
+        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.child_epochs.clone(), state.history.render_snapshot(), state.scroll_offsets(), state.child_snapshots())
     };
     RenderRequest {
         seq,
@@ -1573,7 +1573,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         child_epochs,
         child_history,
         child_offsets,
-        child_forms,
+        child_snapshots,
         forms: p.forms.clone(),
     }
 }
@@ -1865,7 +1865,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let RenderRequest {
             seq, width, vh, dpr, icon_navigation, mut iframe_urls, inline_sources, inline_posts,
-            child_epochs, child_history, mut child_offsets, mut child_forms, forms,
+            child_epochs, child_history, mut child_offsets, mut child_snapshots, forms,
         } = request;
         shown = seq;
         repaint = false;
@@ -1894,7 +1894,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let same_inline_source = |node| inline_sources.get(&node).is_some_and(|source| source.matches(&doc, node));
         iframe_urls.retain(|&node, _| same_inline_source(node));
         child_offsets.retain(|&node, _| same_inline_source(node));
-        child_forms.retain(|&node, _| same_inline_source(node));
+        child_snapshots.retain(|&node, _| same_inline_source(node));
         // Reapply live form state. Load listeners may have changed the image
         // markup, so use the final selection for layout and paint.
         if let Some(navigation) = icon_navigation {
@@ -2033,7 +2033,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 let mut frame = child.into_frame(slot);
                 frame.scrolling = scrolling_enabled(&doc, node);
                 frame.scrollbars_always = scrolling_always(&doc, node);
-                frame.restore_forms(&child_forms, &metrics);
+                frame.restore_child_state(&child_snapshots, &metrics);
                 frame_scroll::restore(&mut frame, &child_offsets, &metrics);
                 child_content.push(frame);
             }
@@ -2227,7 +2227,7 @@ fn render_frameset(
     children.retain(|node| slots.iter().any(|slot| slot.node == node));
     let (urls, offsets, posts, forms, epochs, history) = {
         let state = state.lock().unwrap();
-        (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.form_states(), state.child_epochs.clone(), state.history.render_snapshot())
+        (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.child_snapshots(), state.child_epochs.clone(), state.history.render_snapshot())
     };
     children.set_history(history, doc);
     let responses: HashMap<_, _> = posts.iter()
@@ -2277,7 +2277,7 @@ fn render_frameset(
             let mut frame = child.into_frame(slot.clone());
             frame.scrolling = scrolling_enabled(doc, slot.node);
             frame.scrollbars_always = scrolling_always(doc, slot.node);
-            frame.restore_forms(&forms, &metrics);
+            frame.restore_child_state(&forms, &metrics);
             frame_scroll::restore(&mut frame, &offsets, &metrics);
             content.push(frame);
         }
@@ -3203,31 +3203,43 @@ fn inline_child_link(
 fn activate_nested_fragment(
     page: &Rc<RefCell<PageState>>,
     widget: &WebView,
-    hit: NodeId,
+    source: frames::Focus,
     x: f64,
     y: f64,
 ) -> bool {
-    let states = {
+    let target = {
         let page = page.borrow();
-        [page.frames.clone(), page.iframe_frames.clone()]
+        let state = page.child_frames(source).lock().unwrap();
+        state.nested_fragment_at(source.node(), x, y)
     };
-    for state in states {
-        let mut state = state.lock().unwrap();
-        let Some((path, url, token)) = state.nested_fragment_at(hit, x, y) else { continue };
+    let Some((fragment, token)) = target else { return false };
+    activate_nested_fragment_target(page, widget, source, &token, &fragment)
+}
+
+fn activate_nested_fragment_target(
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    source: frames::Focus,
+    token: &Arc<()>,
+    fragment: &frames::NestedFragment,
+) -> bool {
+    let surfaces = {
+        let page = page.borrow();
+        let mut state = page.child_frames(source).lock().unwrap();
         let metrics = donnatella_render::PangoMetrics::new();
-        if !state.activate_nested_fragment(hit, &token, &path, &url, &metrics) { return false; }
+        if !state.activate_nested_fragment(source.node(), token, fragment, &metrics) {
+            return false;
+        }
         let Some(scene) = state.scene.as_ref() else { return false };
-        let surfaces = match scene.render(&state.content, &metrics) {
+        match scene.render(&state.content, &metrics) {
             Ok(surfaces) => surfaces,
             Err(error) => {
                 eprintln!("[donnatella] nested fragment paint error: {error}");
                 return false;
             }
-        };
-        drop(state);
-        return show_frame_repaint(widget, Some(surfaces));
-    }
-    false
+        }
+    };
+    show_frame_repaint(widget, Some(surfaces))
 }
 
 fn scroll_position(controller: &gtk4::EventControllerScroll, widget: &WebView) -> Option<(f64, f64)> {
@@ -3622,7 +3634,9 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let control = frame.control_at(x, y);
         let focus = control.map(|(node, _)| node).or_else(|| frame.link_node(hit));
         let coordinates = control.map_or((0, 0), |(_, coordinates)| coordinates);
-        Some(child_events::Action::Click { hit, focus, coordinates })
+        let nested_fragment = state.nested_fragment_at(source.node(), x, y)
+            .map(|(fragment, _)| fragment);
+        Some(child_events::Action::Click { hit, focus, coordinates, nested_fragment })
     });
     true
 }
@@ -3659,6 +3673,9 @@ fn finish_child_interaction(
             return;
         }
         let Some(frame) = state.child_mut(node) else { return; };
+        if result.revision < frame.revision && matches!(&result.effect, Effect::NestedFragment(_)) {
+            return;
+        }
         if result.revision >= frame.revision {
             let mut document = result.document;
             if !edited_history && frame.document.url.as_deref().zip(document.url.as_deref())
@@ -3699,6 +3716,10 @@ fn finish_child_interaction(
     let navigating = match effect {
         Effect::Control(action) => perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status),
         Effect::Link(_) => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),
+        Effect::NestedFragment(fragment) => {
+            activate_nested_fragment_target(&tab.page, &tab.webview, source, &target.token, &fragment);
+            false
+        }
         Effect::Scroll(motion) => {
             if focused_frame(&tab.page) == Some(source) && !scroll_focused_frame(tab, source, motion)
                 && !with_document(&tab.page, |doc| doc.active_modal_dialog().is_some()).unwrap_or(false)
@@ -4019,7 +4040,7 @@ fn handle_click(
             }
             if let Some(control) = child_control_at(page, source, x, y) {
                 perform_child_control_action(control, page, widget, source, url_entry, status);
-            } else if activate_nested_fragment(page, widget, source.node(), x, y) {
+            } else if activate_nested_fragment(page, widget, source, x, y) {
                 return;
             } else if let Some(action) = action {
                 follow_child_link(page, source, action, url_entry, status);
@@ -4045,7 +4066,7 @@ fn handle_click(
             perform_child_control_action(control, page, widget, source, url_entry, status)
         } else if with_document(page, |doc| {
             doc.dialog_allows_interaction(hit) && form_state::disclosure_visible(doc, hit)
-        }).unwrap_or(false) && activate_nested_fragment(page, widget, hit, x, y) {
+        }).unwrap_or(false) && activate_nested_fragment(page, widget, source, x, y) {
             true
         } else {
             action.is_some_and(|action| follow_child_link(page, source, action, url_entry, status))

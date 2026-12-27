@@ -25,6 +25,7 @@ pub(crate) enum Action {
         hit: NodeId,
         focus: Option<NodeId>,
         coordinates: (u32, u32),
+        nested_fragment: Option<frames::NestedFragment>,
     },
     Key {
         node: NodeId,
@@ -49,6 +50,7 @@ pub(crate) enum Effect {
     None,
     Control(ControlAction),
     Link(NodeId),
+    NestedFragment(frames::NestedFragment),
     Scroll(crate::frame_scroll::Motion),
 }
 
@@ -90,8 +92,9 @@ impl State {
                 hit,
                 focus,
                 coordinates,
+                nested_fragment,
             } => {
-                let effect = self.click(engine, hit, coordinates);
+                let effect = self.click(engine, hit, coordinates, nested_fragment);
                 if effect.is_some() {
                     self.focus(engine, focus);
                     focus_update = Some(focus);
@@ -187,6 +190,7 @@ impl State {
         engine: &mut JsEngine,
         hit: NodeId,
         coordinates: (u32, u32),
+        nested_fragment: Option<frames::NestedFragment>,
     ) -> Option<Effect> {
         {
             let doc = engine.host.doc.borrow();
@@ -207,7 +211,7 @@ impl State {
             hit_control(&doc, hit)
         };
         let Some(node) = node else {
-            return Some(Effect::Link(hit));
+            return Some(nested_fragment.map_or(Effect::Link(hit), Effect::NestedFragment));
         };
         if self.cancel_form_default(engine, node) {
             return Some(Effect::None);
@@ -292,7 +296,7 @@ impl State {
             }
         } else if enter && !text || key == Key::space && frames::form_control(&doc, node) && !text {
             return (
-                self.click(engine, node, (0, 0)).unwrap_or(Effect::None),
+                self.click(engine, node, (0, 0), None).unwrap_or(Effect::None),
                 false,
             );
         } else if text
@@ -444,6 +448,7 @@ mod tests {
                 hit: button,
                 focus: Some(button),
                 coordinates: (0, 0),
+                nested_fragment: None,
             });
             let mut snapshot = result.document;
             result.forms.apply(&mut snapshot);
@@ -506,6 +511,7 @@ mod tests {
             hit,
             focus: Some(hit),
             coordinates: (0, 0),
+            nested_fragment: None,
         };
         assert!(matches!(
             state.interact(&mut engine, click(link)).effect,
@@ -520,5 +526,44 @@ mod tests {
                 .unwrap()
                 .to_boolean()
         );
+    }
+
+    #[test]
+    fn scripted_child_click_can_cancel_a_nested_fragment_default() {
+        let doc = donnatella_html::parse(
+            r#"<iframe id=inner srcdoc="<a href='#target'>jump</a>"></iframe>
+               <script>
+                 let cancel = false, clicks = 0;
+                 document.getElementById('inner').addEventListener('click', event => {
+                   clicks++;
+                   if (cancel) event.preventDefault();
+                 });
+               </script>"#,
+        );
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.run_document_scripts().unwrap();
+        let iframe = engine.host.doc.borrow().get_element_by_id("inner").unwrap();
+        let fragment = frames::NestedFragment {
+            path: vec![iframe],
+            url: "https://example.test/child#target".into(),
+            sources: vec![crate::embedded::NestedSource {
+                src: None,
+                srcdoc: Some("<a href='#target'>jump</a>".into()),
+                base_url: "https://example.test/".into(),
+            }],
+        };
+        let mut state = State::default();
+        let click = || Action::Click {
+            hit: iframe,
+            focus: None,
+            coordinates: (0, 0),
+            nested_fragment: Some(fragment.clone()),
+        };
+        let result = state.interact(&mut engine, click());
+        assert!(matches!(result.effect, Effect::NestedFragment(_)));
+        engine.eval("cancel = true").unwrap();
+        let result = state.interact(&mut engine, click());
+        assert!(matches!(result.effect, Effect::None));
+        assert!(engine.eval("clicks === 2").unwrap().to_boolean());
     }
 }

@@ -1,5 +1,5 @@
 //! Frameset fallback while child browsing contexts are not yet available.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -536,6 +536,14 @@ pub(crate) struct FrameContent {
     pub revision: u64,
     pub history_entry: Option<crate::child_history::Entry>,
     pub nested: HashMap<NodeId, crate::embedded::EmbeddedDocument>,
+    pub(crate) nested_fragments: BTreeMap<Vec<NodeId>, NestedFragment>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NestedFragment {
+    pub(crate) path: Vec<NodeId>,
+    pub(crate) url: String,
+    pub(crate) sources: Vec<crate::embedded::NestedSource>,
 }
 
 /// Visible fragments of a sequentially focusable child element.
@@ -1011,17 +1019,18 @@ impl FrameState {
         !self.reset_on_render.contains(&node) && self.child(node).is_some_and(|frame| Arc::ptr_eq(&frame.document_token, token))
     }
 
-    pub(crate) fn form_states(&self) -> FormSnapshots {
+    pub(crate) fn child_snapshots(&self) -> ChildSnapshots {
         self.content.iter().filter_map(|frame| {
             if self.reset_on_render.contains(&frame.slot.node) {
                 return None;
             }
-            Some((frame.slot.node, FormSnapshot {
+            Some((frame.slot.node, ChildSnapshot {
                 url: frame.document.url.clone(),
                 base_url: frame.base_url.clone(),
                 source: frame.source.clone(),
                 document_token: frame.document_token.clone(),
                 forms: frame.forms.clone(),
+                nested_fragments: frame.nested_fragments.clone(),
             }))
         }).collect()
     }
@@ -1062,37 +1071,36 @@ impl FrameState {
         Some(content.link_at(&self.slots, x, y))
     }
 
-    pub(crate) fn nested_fragment_at(&self, hit: NodeId, x: f64, y: f64) -> Option<(Vec<NodeId>, String, Arc<()>)> {
+    pub(crate) fn nested_fragment_at(&self, hit: NodeId, x: f64, y: f64) -> Option<(NestedFragment, Arc<()>)> {
         if self.presented != self.generation { return None; }
         let frame = self.child(hit)?;
-        if frame.scripted { return None; }
-        let (path, url) = frame.nested_fragment_at(x, y)?;
-        Some((path, url, frame.document_token.clone()))
+        let (path, url, sources) = frame.nested_fragment_at(x, y)?;
+        Some((NestedFragment { path, url, sources }, frame.document_token.clone()))
     }
 
     pub(crate) fn activate_nested_fragment(
         &mut self,
         node: NodeId,
         token: &Arc<()>,
-        path: &[NodeId],
-        url: &str,
+        fragment: &NestedFragment,
         metrics: &donnatella_render::PangoMetrics,
     ) -> bool {
         if self.presented != self.generation || !self.child_document_is_current(node, token) {
             return false;
         }
-        self.child_mut(node).is_some_and(|frame| frame.activate_nested_fragment(path, url, metrics))
+        self.child_mut(node).is_some_and(|frame| frame.activate_nested_fragment(fragment, metrics))
     }
 }
 
-pub(crate) type FormSnapshots = HashMap<NodeId, FormSnapshot>;
+pub(crate) type ChildSnapshots = HashMap<NodeId, ChildSnapshot>;
 
-pub(crate) struct FormSnapshot {
+pub(crate) struct ChildSnapshot {
     url: Option<String>,
     base_url: String,
     source: Arc<str>,
     document_token: Arc<()>,
     forms: FormState,
+    nested_fragments: BTreeMap<Vec<NodeId>, NestedFragment>,
 }
 
 pub(crate) struct FormPaint {
@@ -1135,7 +1143,7 @@ impl FrameContent {
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
     }
 
-    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String)> {
+    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String, Vec<crate::embedded::NestedSource>)> {
         let [cx, cy] = self.child_position(x, y)?;
         let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
         if !self.document.dialog_allows_interaction(hit)
@@ -1150,21 +1158,27 @@ impl FrameContent {
         let nested_y = (cy - top) * f64::from(child.image.height) / height;
         let (mut path, url) = child.nested_fragment_at(nested_x, nested_y)?;
         path.insert(0, hit);
-        Some((path, url))
+        let sources = crate::embedded::EmbeddedDocument::nested_source_chain_from(&self.document, &self.nested, &path)?;
+        Some((path, url, sources))
     }
 
     pub(crate) fn activate_nested_fragment(
         &mut self,
-        path: &[NodeId],
-        url: &str,
+        fragment: &NestedFragment,
         metrics: &donnatella_render::PangoMetrics,
     ) -> bool {
-        let Some((&node, rest)) = path.split_first() else { return false };
+        if crate::embedded::EmbeddedDocument::nested_source_chain_from(&self.document, &self.nested, &fragment.path)
+            .as_deref() != Some(fragment.sources.as_slice())
+        {
+            return false;
+        }
+        let Some((&node, rest)) = fragment.path.split_first() else { return false };
         let Some(child) = self.nested.get_mut(&node) else { return false };
-        if !child.activate_nested_fragment(rest, url, metrics) { return false; }
+        if !child.activate_nested_fragment(rest, &fragment.url, metrics) { return false; }
         self.paint.set_image(node, child.image.clone());
         let Some(image) = self.paint.render(&self.tree, self.offset, metrics) else { return false };
         self.image = image;
+        self.nested_fragments.insert(fragment.path.clone(), fragment.clone());
         true
     }
 
@@ -1241,7 +1255,7 @@ impl FrameContent {
         self.paint.set_extent(paint.extent);
     }
 
-    pub(crate) fn restore_forms(&mut self, snapshots: &FormSnapshots, metrics: &donnatella_render::PangoMetrics) {
+    pub(crate) fn restore_child_state(&mut self, snapshots: &ChildSnapshots, metrics: &donnatella_render::PangoMetrics) {
         let Some(snapshot) = snapshots.get(&self.slot.node) else { return };
         let same_document = self.document.url == snapshot.url
             || self.document.url.as_deref().zip(snapshot.url.as_deref())
@@ -1265,6 +1279,9 @@ impl FrameContent {
                 if let Some(paint) = self.paint_controls(metrics) {
                     self.install_form_paint(paint);
                 }
+            }
+            for fragment in snapshot.nested_fragments.values() {
+                self.activate_nested_fragment(fragment, metrics);
             }
         }
     }
@@ -1311,16 +1328,44 @@ mod navigation_tests {
     fn nested_fragment_activation_is_bound_to_the_presented_child_token() {
         let slot = FrameSlot { node: 9, name: None, src: None, bounds: [0.0, 0.0, 80.0, 30.0] };
         let source = "<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe width='80' height='30' srcdoc=\"<style>html,body{margin:0}a{display:block;height:20px}#spacer{height:100px}</style><a href='#target'>jump</a><div id='spacer'></div><div id='target'>end</div>\"></iframe>";
+        let mut child = crate::embedded::render_embedded_document(
+            source, "https://example.test/outer", "text/html", 80, 30, &|_| None,
+        ).unwrap().into_frame(slot.clone());
+        child.scripted = true;
+        let mut state = FrameState { slots: vec![slot], content: vec![child], generation: 1, presented: 1, ..Default::default() };
+        let (fragment, token) = state.nested_fragment_at(9, 5.0, 5.0).expect("nested fragment target");
+        let metrics = donnatella_render::PangoMetrics::new();
+        assert!(state.activate_nested_fragment(9, &token, &fragment, &metrics));
+        assert_eq!(state.child(9).unwrap().nested.values().next().unwrap().url, fragment.url);
+        let resized_slot = FrameSlot {
+            bounds: [0.0, 0.0, 95.0, 40.0],
+            ..state.slots[0].clone()
+        };
+        let mut resized = crate::embedded::render_embedded_document(
+            source, "https://example.test/outer", "text/html", 95, 40, &|_| None,
+        ).unwrap().into_frame(resized_slot);
+        resized.document_token = token.clone();
+        resized.scripted = true;
+        resized.restore_child_state(&state.child_snapshots(), &metrics);
+        let restored = resized.nested.values().next().unwrap();
+        assert_eq!(restored.url, fragment.url);
+        assert_eq!(resized.nested_fragments.len(), 1);
+        state.reset_scroll(9);
+        assert!(!state.activate_nested_fragment(9, &token, &fragment, &metrics));
+    }
+
+    #[test]
+    fn nested_fragment_activation_rejects_a_replaced_nested_source() {
+        let slot = FrameSlot { node: 9, name: None, src: None, bounds: [0.0, 0.0, 80.0, 30.0] };
+        let source = "<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe width='80' height='30' srcdoc=\"<style>html,body{margin:0}a{display:block;height:20px}#gap{height:100px}</style><a href='#target'>jump</a><div id='gap'></div><div id='target'>end</div>\"></iframe>";
         let child = crate::embedded::render_embedded_document(
             source, "https://example.test/outer", "text/html", 80, 30, &|_| None,
         ).unwrap().into_frame(slot.clone());
         let mut state = FrameState { slots: vec![slot], content: vec![child], generation: 1, presented: 1, ..Default::default() };
-        let (path, url, token) = state.nested_fragment_at(9, 5.0, 5.0).expect("nested fragment target");
-        let metrics = donnatella_render::PangoMetrics::new();
-        assert!(state.activate_nested_fragment(9, &token, &path, &url, &metrics));
-        assert_eq!(state.child(9).unwrap().nested.values().next().unwrap().url, url);
-        state.reset_scroll(9);
-        assert!(!state.activate_nested_fragment(9, &token, &path, &url, &metrics));
+        let (fragment, token) = state.nested_fragment_at(9, 5.0, 5.0).expect("nested fragment target");
+        let node = fragment.path[0];
+        state.child_mut(9).unwrap().document.set_attribute(node, "srcdoc", "<p>replacement</p>");
+        assert!(!state.activate_nested_fragment(9, &token, &fragment, &donnatella_render::PangoMetrics::new()));
     }
 
     #[test]
@@ -1369,7 +1414,7 @@ mod navigation_tests {
 
         let metrics = donnatella_render::PangoMetrics::new();
         let mut recreated = make_child(url);
-        recreated.restore_forms(&state.form_states(), &metrics);
+        recreated.restore_child_state(&state.child_snapshots(), &metrics);
         crate::frame_scroll::restore(&mut recreated, &state.scroll_offsets(), &metrics);
         assert_eq!(recreated.document.url.as_deref(), Some(target_url));
         assert_eq!(recreated.document.fragment_target(), Some(indicated));
@@ -1404,10 +1449,10 @@ mod navigation_tests {
 
         state.generation = 1;
         assert!(state.child_was_presented(&state.content[0]));
-        let snapshots = state.form_states();
+        let snapshots = state.child_snapshots();
         let metrics = donnatella_render::PangoMetrics::new();
         let mut resized = frame(html, 320);
-        resized.restore_forms(&snapshots, &metrics);
+        resized.restore_child_state(&snapshots, &metrics);
         state.content = vec![resized];
         assert!(state.child_was_presented(&state.content[0]));
         state.present(1);
@@ -1416,7 +1461,7 @@ mod navigation_tests {
         state.navigate_get(1, url.into(), crate::child_history::Update::Push);
         assert!(!state.child_document_is_current(1, &token));
         let mut navigated = frame(html, 320);
-        navigated.restore_forms(&state.form_states(), &metrics);
+        navigated.restore_child_state(&state.child_snapshots(), &metrics);
         state.content = vec![navigated];
         state.reset_on_render.clear();
         assert!(!state.child_was_presented(&state.content[0]));
@@ -1424,7 +1469,7 @@ mod navigation_tests {
 
         let token = state.content[0].document_token.clone();
         let mut replaced = frame("<input type=file name=other>", 320);
-        replaced.restore_forms(&state.form_states(), &metrics);
+        replaced.restore_child_state(&state.child_snapshots(), &metrics);
         state.content = vec![replaced];
         assert!(!state.child_document_is_current(1, &token));
     }
@@ -1444,10 +1489,10 @@ mod navigation_tests {
         let mut state = FrameState { content: vec![frame], ..Default::default() };
         assert!(state.advance_element_focus(1, false).is_some());
         assert_eq!(state.focused_control(1), Some(field));
-        let snapshots = state.form_states();
+        let snapshots = state.child_snapshots();
         let metrics = donnatella_render::PangoMetrics::new();
         let mut same = make_frame(html);
-        same.restore_forms(&snapshots, &metrics);
+        same.restore_child_state(&snapshots, &metrics);
         let mut filled = same.document.clone();
         same.forms.apply(&mut filled);
         let form = filled.get_elements_by_tag_name("form")[0];
@@ -1456,10 +1501,10 @@ mod navigation_tests {
             Some(crate::forms::Submission::Get { url: "https://example.test/submit?query=a+b".into() }),
         );
         let mut changed = make_frame("<form><input name='other'></form>");
-        changed.restore_forms(&snapshots, &metrics);
+        changed.restore_child_state(&snapshots, &metrics);
         assert!(changed.forms.is_empty());
         state.navigate_get(1, "https://example.test/form".into(), crate::child_history::Update::Push);
-        assert!(state.form_states().is_empty());
+        assert!(state.child_snapshots().is_empty());
     }
 
     #[test]

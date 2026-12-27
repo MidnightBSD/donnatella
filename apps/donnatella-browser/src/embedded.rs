@@ -22,11 +22,30 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) tree: BoxTree,
     pub(crate) image: Image,
     pub(crate) nested: HashMap<NodeId, EmbeddedDocument>,
+    embedding_source: Option<NestedSource>,
     offset: [f64; 2],
     paint: ChildPaint,
     source: Arc<str>,
     pub(crate) runtime: Option<crate::child_events::Snapshot>,
     pub(crate) history_entry: Option<crate::child_history::Entry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NestedSource {
+    pub(crate) src: Option<String>,
+    pub(crate) srcdoc: Option<String>,
+    pub(crate) base_url: String,
+}
+
+impl NestedSource {
+    fn for_element(doc: &Document, node: NodeId, base_url: &str) -> Self {
+        let srcdoc = doc.get_attribute(node, "srcdoc").map(str::to_owned);
+        Self {
+            src: srcdoc.is_none().then(|| doc.get_attribute(node, "src")).flatten().map(str::to_owned),
+            srcdoc,
+            base_url: base_url.split_once('#').map_or(base_url, |(base, _)| base).to_owned(),
+        }
+    }
 }
 
 impl EmbeddedDocument {
@@ -90,6 +109,32 @@ impl EmbeddedDocument {
         true
     }
 
+    pub(crate) fn nested_source_chain_from(
+        document: &Document,
+        nested: &HashMap<NodeId, EmbeddedDocument>,
+        path: &[NodeId],
+    ) -> Option<Vec<NestedSource>> {
+        let mut chain = Vec::with_capacity(path.len());
+        let mut children = nested;
+        let mut parent = document;
+        for &node in path {
+            if (node as usize) >= parent.node_count() || !parent.is_html_element(node, "iframe")
+                || !parent.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+            {
+                return None;
+            }
+            let source = NestedSource::for_element(parent, node, &document_base_url(parent));
+            let child = children.get(&node)?;
+            if child.embedding_source.as_ref() != Some(&source) {
+                return None;
+            }
+            chain.push(source);
+            parent = &child.document;
+            children = &child.nested;
+        }
+        Some(chain)
+    }
+
     pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
         let targets = crate::frames::child_focus_targets(&self.document, &self.tree);
         let scripted = self.runtime.is_some();
@@ -109,6 +154,7 @@ impl EmbeddedDocument {
             tree: self.tree,
             image: self.image,
             nested: self.nested,
+            nested_fragments: Default::default(),
             paint: self.paint,
             offset: self.offset,
             scrolling: true,
@@ -357,6 +403,7 @@ fn paint_embedded_document_bounded(
         tree,
         image,
         nested,
+        embedding_source: None,
         paint,
         offset,
         source,
@@ -385,6 +432,7 @@ fn load_nested_iframes(
         let pixels = viewport[0] as usize * viewport[1] as usize;
         if pixels > budget.pixels { continue; }
 
+        let source_identity = NestedSource::for_element(parent, node, parent_base);
         let (child, child_source, child_security_url) = if let Some(markup) = parent.get_attribute(node, "srcdoc") {
             (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), parent_base, "text/html", false, (None, None)), Arc::<str>::from(markup), security_url.to_owned())
         } else {
@@ -413,6 +461,8 @@ fn load_nested_iframes(
         budget.pixels -= pixels;
         let child_scroll_url = child.url.clone().unwrap_or_default();
         let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, &child_security_url, &child_scroll_url, fetch, load, depth - 1, budget, nested_responses) else { continue };
+        let mut child = child;
+        child.embedding_source = Some(source_identity);
         images.insert(node, child.image.clone());
         nested.insert(node, child);
     }
@@ -892,7 +942,7 @@ mod tests {
 
         parent.set_url(Some("https://example.test/container#different".into()));
         let mut resized = render_local(&parent);
-        resized.restore_forms(&state.form_states(), &metrics);
+        resized.restore_child_state(&state.child_snapshots(), &metrics);
         crate::frame_scroll::restore(&mut resized, &state.scroll_offsets(), &metrics);
         assert!(Arc::ptr_eq(&token, &resized.document_token));
         assert_eq!(resized.document.url.as_deref(), Some("https://example.test/container#target"));
