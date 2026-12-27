@@ -444,13 +444,19 @@ fn invoke_path(
             }
             let current = location();
             let (host, id) = current.as_ref().map_or((host, WINDOW_TARGET), |location| (&location.host, location.node));
-            if capture || id == DOCUMENT_NODE || id == WINDOW_TARGET
+            if capture || (kind != "formdata" && (id == DOCUMENT_NODE || id == WINDOW_TARGET))
                 || active_events(ctx).0.borrow().last().is_some_and(|entry| entry.stop_immediately)
             {
                 continue;
             }
             let handler = host.element_handler_override(id, kind)
-                .unwrap_or_else(|| attribute_handler(ctx, host, id, kind));
+                .unwrap_or_else(|| {
+                    if id == DOCUMENT_NODE || id == WINDOW_TARGET {
+                        JsValue::null()
+                    } else {
+                        attribute_handler(ctx, host, id, kind)
+                    }
+                });
             let Some(handler) = handler.as_callable() else { continue };
             match handler.call(&receiver, &[event.clone().into()], ctx) {
                 Ok(value) if value.as_boolean() == Some(false)

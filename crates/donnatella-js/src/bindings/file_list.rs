@@ -153,6 +153,11 @@ pub(super) fn get(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) ->
     Ok(list)
 }
 
+pub(crate) fn selected_file(cap: &ElCap, index: u32, ctx: &mut Context) -> JsResult<JsValue> {
+    let list = get(&JsValue::undefined(), &[], cap, ctx)?;
+    receiver(&list, ctx)?.upcast().get(index, ctx)
+}
+
 pub(super) fn set(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
     let Some(value) = args.first().filter(|value| !value.is_null_or_undefined()) else {
         return Ok(JsValue::undefined());

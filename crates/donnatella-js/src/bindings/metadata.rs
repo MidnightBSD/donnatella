@@ -268,6 +268,23 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         )).name(js_string!(format!("set {attribute}"))).length(1).build();
         super::define_accessor(&html_element_proto, attribute, getter.into(), Some(setter.into()), ctx)?;
     }
+    let get_formdata_handler = FunctionObjectBuilder::new(
+        ctx.realm(), NativeFunction::from_fn_ptr(|this, _, ctx| {
+            let cap = super::element_cap(this, ctx)
+                .ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLElement receiver"))?;
+            super::get_formdata_handler(&cap, ctx)
+        }),
+    ).name(js_string!("get onformdata")).build();
+    let set_formdata_handler = FunctionObjectBuilder::new(
+        ctx.realm(), NativeFunction::from_fn_ptr(|this, args, ctx| {
+            let cap = super::element_cap(this, ctx)
+                .ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLElement receiver"))?;
+            super::set_formdata_handler(&cap, args)
+        }),
+    ).name(js_string!("set onformdata")).length(1).build();
+    super::define_accessor(
+        &html_element_proto, "onformdata", get_formdata_handler.into(), Some(set_formdata_handler.into()), ctx,
+    )?;
     let remove = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, args, ctx| {
         let cap = super::element_cap(this, ctx)
             .filter(|cap| cap.host.doc.borrow().is_element(cap.node))

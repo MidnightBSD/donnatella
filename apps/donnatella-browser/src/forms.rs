@@ -2,8 +2,6 @@
 
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind};
 use donnatella_net::Url;
-use gtk4::pango::{self, Direction};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,11 +25,8 @@ impl Submission {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Submitter {
-    pub(crate) node: NodeId,
-    pub(crate) image_coordinates: (i32, i32),
-}
+pub(crate) use donnatella_js::form_entries::{Submitter, form_controls};
+use donnatella_js::form_entries::{FormEntry as Entry, EntryValue, collect_entries};
 
 pub(crate) use donnatella_dom::{FormFile as UploadedFile, SelectOption};
 
@@ -53,11 +48,6 @@ fn ancestor(doc: &Document, node: NodeId, name: &str) -> Option<NodeId> {
 
 pub(crate) fn form_owner(doc: &Document, control: NodeId) -> Option<NodeId> {
     if doc.is_legacy_xhtml_isindex(control) { Some(control) } else { doc.form_owner(control) }
-}
-
-pub(crate) fn form_controls(doc: &Document, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    std::iter::once(form).filter(move |&node| doc.is_legacy_xhtml_isindex(node))
-        .chain(doc.form_controls(form).filter(move |_| !doc.is_legacy_xhtml_isindex(form)))
 }
 
 pub(crate) fn is_disabled(doc: &Document, control: NodeId) -> bool {
@@ -91,270 +81,6 @@ pub(crate) fn enter_submits(doc: &Document, control: NodeId) -> bool {
 
 pub(crate) fn options(doc: &Document, select: NodeId) -> Vec<SelectOption> {
     doc.select_options(select)
-}
-
-enum EntryValue<'a> {
-    Text(String),
-    File(Option<&'a UploadedFile>),
-}
-
-struct Entry<'a> {
-    name: String,
-    value: EntryValue<'a>,
-    legacy_isindex: bool,
-}
-
-impl Entry<'_> {
-    fn pair_value(&self) -> &str {
-        match &self.value {
-            EntryValue::Text(value) => value,
-            EntryValue::File(file) => file.map_or("", |file| file.name.as_str()),
-        }
-    }
-
-    fn text(name: &str, value: impl Into<String>) -> Self {
-        Self {
-            name: name.to_owned(),
-            value: EntryValue::Text(value.into()),
-            legacy_isindex: false,
-        }
-    }
-}
-
-fn normalized_input_value(kind: &str, value: &str, multiple: bool) -> String {
-    match kind {
-        "hidden" | "submit" | "image" => value.to_owned(),
-        "url" | "email" => {
-            let value = value.replace(['\r', '\n'], "");
-            let trim = |text: &str| {
-                text.trim_matches(|c: char| c.is_ascii_whitespace())
-                    .to_owned()
-            };
-            if kind == "email" && multiple {
-                value.split(',').map(trim).collect::<Vec<_>>().join(",")
-            } else {
-                trim(&value)
-            }
-        }
-        // Do not introduce newline characters into single-line controls.
-        _ => value.replace(['\r', '\n'], ""),
-    }
-}
-
-fn direction_state(doc: &Document, node: NodeId) -> Option<&'static str> {
-    match doc
-        .get_attribute(node, "dir")?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "ltr" => Some("ltr"),
-        "rtl" => Some("rtl"),
-        "auto" => Some("auto"),
-        _ => None,
-    }
-}
-
-fn direction_from_text(value: &str) -> Option<&'static str> {
-    match pango::find_base_dir(value) {
-        Direction::Rtl => Some("rtl"),
-        Direction::Ltr => Some("ltr"),
-        _ => None,
-    }
-}
-
-fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
-    match html_name(doc, node) {
-        Some("input") => {
-            return direction_from_text(doc.get_attribute(node, "value").unwrap_or(""))
-        }
-        Some("textarea") => return direction_from_text(&doc.textarea_value(node)),
-        _ => {}
-    }
-    let mut pending: Vec<_> = doc.children(node).iter().rev().copied().collect();
-    while let Some(descendant) = pending.pop() {
-        if matches!(
-            html_name(doc, descendant),
-            Some("bdi" | "script" | "style" | "textarea")
-        ) || direction_state(doc, descendant).is_some()
-        {
-            continue;
-        }
-        if let NodeKind::Text { data } | NodeKind::Cdata { data } = doc.kind(descendant) {
-            if let Some(direction) = direction_from_text(data) {
-                return Some(direction);
-            }
-        }
-        pending.extend(doc.children(descendant).iter().rev().copied());
-    }
-    None
-}
-
-fn append_direction<'a>(doc: &Document, node: NodeId, entries: &mut Vec<Entry<'a>>) {
-    let Some(name) = doc
-        .get_attribute(node, "dirname")
-        .filter(|name| !name.is_empty())
-    else {
-        return;
-    };
-    let direction = std::iter::successors(Some(node), |&node| doc.parent(node))
-        .find_map(|node| match direction_state(doc, node) {
-            Some("auto") => Some(auto_direction(doc, node).unwrap_or("ltr")),
-            Some(direction) => Some(direction),
-            None if html_name(doc, node) == Some("bdi") => {
-                Some(auto_direction(doc, node).unwrap_or("ltr"))
-            }
-            None if html_name(doc, node) == Some("input") && field_type(doc, node) == "tel" => {
-                Some("ltr")
-            }
-            None => None,
-        })
-        .unwrap_or("ltr");
-    entries.push(Entry::text(name, direction));
-}
-
-fn collect_entries<'a>(
-    doc: &Document,
-    form: NodeId,
-    submitter: Option<Submitter>,
-    files: impl Fn(NodeId) -> Option<&'a [UploadedFile]>,
-) -> Vec<Entry<'a>> {
-    if doc.is_legacy_xhtml_isindex(form) {
-        let mut entry = Entry::text("isindex", doc.get_attribute(form, "value").unwrap_or_default());
-        entry.legacy_isindex = true;
-        return vec![entry];
-    }
-    let controls: Vec<_> = form_controls(doc, form).collect();
-    // Attribute-backed control state has no separate checkedness store. The
-    // final checked radio in a named group supplies its initial value.
-    let mut checked_radios = HashMap::new();
-    for &node in &controls {
-        if html_name(doc, node) == Some("input")
-            && field_type(doc, node) == "radio"
-            && doc.has_attribute(node, "checked")
-        {
-            if let Some(name) = doc.get_attribute(node, "name") {
-                checked_radios.insert(name, node);
-            }
-        }
-    }
-
-    let mut entries = Vec::new();
-    for node in controls {
-        if is_disabled(doc, node) || ancestor(doc, node, "datalist").is_some() {
-            continue;
-        }
-        let name = doc.get_attribute(node, "name").unwrap_or_default();
-        let activated = submitter.filter(|submitter| submitter.node == node);
-        match html_name(doc, node) {
-            Some("input") => {
-                let kind = field_type(doc, node);
-                if kind == "image" {
-                    if let Some(Submitter {
-                        image_coordinates: (x, y),
-                        ..
-                    }) = activated
-                    {
-                        let prefix = if name.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{name}.")
-                        };
-                        entries.extend([
-                            Entry::text(&format!("{prefix}x"), x.to_string()),
-                            Entry::text(&format!("{prefix}y"), y.to_string()),
-                        ]);
-                    }
-                    continue;
-                }
-                if name.is_empty() {
-                    continue;
-                }
-                let value = doc.get_attribute(node, "value");
-                match kind.as_str() {
-                    "button" | "reset" => {}
-                    "submit" if activated.is_none() => {}
-                    "checkbox" if !doc.has_attribute(node, "checked") => {}
-                    "radio" if checked_radios.get(name) != Some(&node) => {}
-                    "radio" | "checkbox" => entries.push(Entry::text(name, value.unwrap_or("on"))),
-                    "hidden" if name.eq_ignore_ascii_case("_charset_") => {
-                        entries.push(Entry::text(name, "UTF-8"))
-                    }
-                    "color" => {
-                        if let Some(value) = donnatella_css::color_input_value(doc, node) {
-                            entries.push(Entry::text(name, value));
-                        }
-                    }
-                    "file" => {
-                        let files = files(node).unwrap_or_default();
-                        if files.is_empty() {
-                            entries.push(Entry {
-                                name: name.to_owned(),
-                                value: EntryValue::File(None),
-                                legacy_isindex: false,
-                            });
-                        } else {
-                            let take = if doc.has_attribute(node, "multiple") {
-                                files.len()
-                            } else {
-                                1
-                            };
-                            entries.extend(files.iter().take(take).map(|file| Entry {
-                                name: name.to_owned(),
-                                value: EntryValue::File(Some(file)),
-                                legacy_isindex: false,
-                            }));
-                        }
-                    }
-                    _ => {
-                        let current = doc.numeric_input_value(node);
-                        let mut entry = Entry::text(
-                            name,
-                            normalized_input_value(
-                                &kind,
-                                current.as_deref().or(value).unwrap_or_default(),
-                                doc.has_attribute(node, "multiple"),
-                            ),
-                        );
-                        entry.legacy_isindex = doc.is_legacy_isindex(node)
-                            && name == "isindex" && matches!(kind.as_str(), "" | "text");
-                        entries.push(entry);
-                        if matches!(
-                            kind.as_str(),
-                            "" | "text"
-                                | "search"
-                                | "tel"
-                                | "url"
-                                | "email"
-                                | "hidden"
-                                | "password"
-                        ) {
-                            append_direction(doc, node, &mut entries);
-                        }
-                    }
-                }
-            }
-            Some("button") if activated.is_some() && !name.is_empty() => {
-                entries.push(Entry::text(
-                    name,
-                    doc.get_attribute(node, "value").unwrap_or_default(),
-                ));
-            }
-            Some("textarea") if !name.is_empty() => {
-                entries.push(Entry::text(name, doc.textarea_value(node)));
-                append_direction(doc, node, &mut entries);
-            }
-            Some("select") if !name.is_empty() => {
-                entries.extend(
-                    options(doc, node)
-                        .into_iter()
-                        .filter(|option| option.selected && !option.disabled)
-                        .map(|option| Entry::text(name, option.value)),
-                );
-            }
-            _ => {}
-        }
-    }
-    entries
 }
 
 fn normalize_newlines(value: &str) -> String {
@@ -391,7 +117,7 @@ fn encode_component(value: &str, output: &mut String) {
     }
 }
 
-fn urlencoded(entries: &[Entry<'_>]) -> String {
+fn urlencoded(entries: &[Entry]) -> String {
     let mut output = String::new();
     for (index, entry) in entries.iter().enumerate() {
         if index != 0 {
@@ -406,7 +132,7 @@ fn urlencoded(entries: &[Entry<'_>]) -> String {
     output
 }
 
-fn plain_text(entries: &[Entry<'_>]) -> String {
+fn plain_text(entries: &[Entry]) -> String {
     let mut result = String::new();
     for entry in entries {
         result.push_str(&normalize_newlines(&entry.name));
@@ -424,7 +150,7 @@ fn escape_part_parameter(value: &str) -> String {
         .replace('"', "%22")
 }
 
-fn multipart_boundary(entries: &[Entry<'_>]) -> String {
+fn multipart_boundary(entries: &[Entry]) -> String {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -462,7 +188,7 @@ fn upload_content_type(file: Option<&UploadedFile>) -> &str {
         .unwrap_or("application/octet-stream")
 }
 
-fn multipart_bytes(entries: &[Entry<'_>], boundary: &str) -> Vec<u8> {
+fn multipart_bytes(entries: &[Entry], boundary: &str) -> Vec<u8> {
     let mut body = Vec::new();
     for entry in entries {
         let name = escape_part_parameter(&normalize_newlines(&entry.name));
@@ -474,8 +200,8 @@ fn multipart_bytes(entries: &[Entry<'_>], boundary: &str) -> Vec<u8> {
                 body.extend_from_slice(normalize_newlines(text).as_bytes());
             }
             EntryValue::File(file) => {
-                let filename = escape_part_parameter(file.map_or("", |file| file.name.as_str()));
-                let content_type = upload_content_type(*file);
+                let filename = escape_part_parameter(file.as_ref().map_or("", |file| file.name.as_str()));
+                let content_type = upload_content_type(file.as_ref());
                 head.push_str(&format!(
                     "; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
                 ));
@@ -571,6 +297,18 @@ pub(crate) fn build_submission_with_files<'a>(
     allow_disabled_submitter: bool,
     files: impl Fn(NodeId) -> Option<&'a [UploadedFile]>,
 ) -> Option<Submission> {
+    build_submission_from_entries(doc, form, submitter, allow_disabled_submitter, || {
+        collect_entries(doc, form, submitter, files)
+    })
+}
+
+pub(crate) fn build_submission_from_entries(
+    doc: &Document,
+    form: NodeId,
+    submitter: Option<Submitter>,
+    allow_disabled_submitter: bool,
+    entries: impl FnOnce() -> Vec<Entry>,
+) -> Option<Submission> {
     if html_name(doc, form) != Some("form") && !doc.is_legacy_xhtml_isindex(form) {
         return None;
     }
@@ -608,8 +346,11 @@ pub(crate) fn build_submission_with_files<'a>(
     if !post && http && has_filled_password(doc, form) {
         return None;
     }
-    let entries = collect_entries(doc, form, submitter, files);
+    let entries = entries();
     if !post {
+        if http && entries.iter().any(|entry| entry.contains_password) {
+            return None;
+        }
         url.query = Some(urlencoded(&entries));
         return Some(Submission::Get {
             url: url.to_string(),
@@ -646,6 +387,19 @@ mod tests {
         doc.url = Some("https://example.test/start?existing=1#document".into());
         let form = doc.get_elements_by_tag_name("form")[0];
         (doc, form)
+    }
+
+    #[test]
+    fn get_blocks_captured_password_after_the_control_is_removed() {
+        let (mut doc, form) = document("<form action=/login><input id=p type=password name=p value=secret></form>");
+        let input = doc.get_element_by_id("p").unwrap();
+        let entries = collect_entries(&doc, form, None, |_| None);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains_password);
+
+        doc.detach(input);
+        assert!(!exposes_password(&doc, form, None));
+        assert!(build_submission_from_entries(&doc, form, None, false, || entries).is_none());
     }
 
     fn submitter(doc: &Document, id: &str) -> Submitter {

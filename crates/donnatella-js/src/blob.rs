@@ -28,6 +28,15 @@ impl Blob {
             mime: mime.to_owned(),
         }
     }
+
+    pub(crate) fn file_data(&self, name: String) -> donnatella_dom::FormFile {
+        donnatella_dom::FormFile {
+            name,
+            bytes: self.bytes.clone(),
+            content_type: self.mime.clone(),
+            last_modified: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
+        }
+    }
 }
 
 impl Class for Blob {

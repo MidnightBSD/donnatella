@@ -498,7 +498,7 @@ fn input_type_and_range_constraints_share_submit_and_selector_state() {
     let mut e = engine_with("<!doctype html><form id=f><input id=email type=email><input id=url type=url><input id=number type=number min=-1 max=3><input id=overnight type=time min=21:00 max=06:00 step=any><input id=date type=date required max=9999-12-31><input id=week type=week min=2000-W03></form>");
     let submitted = Rc::new(std::cell::Cell::new(0));
     let received = submitted.clone();
-    e.set_form_submitter(true, Rc::new(move |_, _, _| received.set(received.get() + 1)));
+    e.set_form_submitter(true, Rc::new(move |_, _, _, _| received.set(received.get() + 1)));
     e.eval(r#"
         function byId(id) { return document.getElementById(id); }
         function check(ok, message) { if (!ok) throw new Error(message); }
@@ -539,9 +539,9 @@ fn request_submit_validates_and_uses_its_optional_submitter() {
     let mut e = engine_with("<!doctype html><form id=f><fieldset><input id=q required></fieldset><input id=send type=submit><button id=disabled disabled>Send</button></form><form id=other><button id=foreign>Other form</button></form><dialog id=d open><form id=fd method=dialog><button id=ok value=done>Close</button></form></dialog>");
     let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
     let received = submitted.clone();
-    e.set_form_submitter(true, Rc::new(move |doc, form, submitter| {
+    e.set_form_submitter(true, Rc::new(move |doc, form, submitter, _| {
         received.borrow_mut().push((doc.get_attribute(form, "id").unwrap().to_owned(),
-            submitter.and_then(|node| doc.get_attribute(node, "id")).map(str::to_owned)));
+            submitter.and_then(|button| doc.get_attribute(button.node, "id")).map(str::to_owned)));
     }));
     e.eval(r#"
         var f = document.getElementById('f'), q = document.getElementById('q');
@@ -582,7 +582,7 @@ fn form_submit_snapshots_values_and_bypasses_submit_event() {
     let mut e = engine_with("<!doctype html><form id=f action='/original'><input id=q name=q value=first required></form><dialog id=d open><form id=inside method=dialog></form></dialog>");
     let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
     let received = submitted.clone();
-    e.set_form_submitter(true, Rc::new(move |doc, form, _| {
+    e.set_form_submitter(true, Rc::new(move |doc, form, _, _| {
         let field = doc.get_element_by_id("q").unwrap();
         received.borrow_mut().push((doc.get_attribute(form, "action").unwrap().to_owned(),
             doc.get_attribute(field, "value").unwrap().to_owned()));
@@ -4066,4 +4066,131 @@ fn concurrent_media_timelines_keep_independent_active_cues() {
     assert_eq!(engine.media_caption_frame(b).unwrap().cues[0].text, "B");
     engine.update_media_cues(a, None, false, false).unwrap();
     assert!(engine.media_caption_frame(b).unwrap().cues.is_empty());
+}
+
+#[test]
+fn form_data_constructor_dispatches_a_shared_event_then_copies_entries() {
+    let mut e = engine_with(
+        "<!doctype html><form id=f><input name=field value=original><input name=upload type=file><input name=empty type=file><button id=send name=send value=ok></button></form>",
+    );
+    e.eval(r#"
+        const form = document.getElementById('f');
+        const button = document.getElementById('send');
+        const file = new File(['sample'], 'note.txt', {type:'text/plain'});
+        const transfer = new DataTransfer();
+        transfer.items.add(file);
+        form.querySelector('[name=upload]').files = transfer.files;
+
+        let seen, dispatched, bubbles = 0, recursiveError;
+        const orphan = document.createElement('section');
+        orphan.appendChild(form);
+        form.addEventListener('formdata', e => {
+            try { new FormData(form); } catch (err) { recursiveError = err; }
+            e.formData.set('field', 'updated');
+            e.formData.append('field', 'duplicate');
+        });
+        orphan.onformdata = e => {
+            if (!(e instanceof FormDataEvent && e instanceof Event && e.bubbles &&
+                  !e.cancelable && e.isTrusted && e.target === form)) return;
+            seen = e.formData;
+            dispatched = e;
+            bubbles++;
+        };
+        const data = new FormData(form, button);
+        if (bubbles !== 1 || data === seen || recursiveError?.name !== 'InvalidStateError')
+            throw new Error('formdata event and recursive construction');
+        if (data.get('upload') !== file || data.get('empty').name !== '' ||
+            data.get('empty').type !== 'application/octet-stream' || data.get('send') !== 'ok')
+            throw new Error('file identity and submitter entries');
+        if (data.getAll('field').join() !== 'updated,duplicate') throw new Error('listener mutation');
+        seen.delete('field');
+        if (data.get('field') !== 'updated') throw new Error('the constructor must copy the entry list');
+
+        const iterator = data.keys();
+        if (iterator.next().value !== 'field') throw new Error('form data insertion order');
+        data.delete('field');
+        data.append('new', 'value');
+        if ([...iterator].join() !== 'empty,send,new') throw new Error('iterator must remain live');
+        data.append('unpaired', '\uDC01');
+        if (data.get('unpaired') !== '\uFFFD') throw new Error('USVString conversion');
+
+        orphan.dispatchEvent(dispatched);
+        if (dispatched.isTrusted) throw new Error('a redispatched event is untrusted');
+        const event = new FormDataEvent('example', {formData:data, cancelable:true});
+        if (event.formData !== data || event.isTrusted || !event.cancelable)
+            throw new Error('FormDataEvent constructor');
+    "#).unwrap();
+}
+
+#[test]
+fn form_data_mutations_feed_the_submission_handler() {
+    let mut e = engine_with(
+        "<!doctype html><form id=f><input name=field value=original><button id=send name=send value=ok></button></form><dialog id=d open><form id=close method=dialog></form></dialog>",
+    );
+    let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = submitted.clone();
+    e.set_form_submitter(
+        true,
+        Rc::new(move |doc, form, _, entries| {
+            let values: Vec<_> = entries
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.pair_value().to_owned()))
+                .collect();
+            received.borrow_mut().push((
+                doc.get_attribute(form, "action").unwrap_or("").to_owned(),
+                values,
+            ));
+        }),
+    );
+    e.eval(
+        r#"
+        const form = document.getElementById('f');
+        const button = document.getElementById('send');
+        let canceled = true, order = [], bubbled = 0;
+        document.onformdata = () => bubbled++;
+        window.onformdata = () => bubbled++;
+        form.addEventListener('submit', e => {
+            order.push('submit');
+            if (canceled) e.preventDefault();
+        });
+        form.addEventListener('formdata', e => {
+            order.push('formdata');
+            form.submit();
+            form.action = '/updated';
+            e.formData.set('field', 'updated');
+            e.formData.append('added', new Blob(['payload']), 'note.txt');
+        });
+        form.requestSubmit(button);
+        canceled = false;
+        form.requestSubmit(button);
+        form.submit();
+        document.getElementById('close').submit();
+        if (document.getElementById('d').open) throw new Error('dialog did not close');
+        if (order.join() !== 'submit,submit,formdata,formdata' || bubbled !== 4)
+            throw new Error('event ordering, cancellation, or recursion');
+        form.addEventListener('formdata', () => form.remove(), {once:true});
+        form.submit();
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        *submitted.borrow(),
+        [
+            (
+                "/updated".to_owned(),
+                vec![
+                    ("field".to_owned(), "updated".to_owned()),
+                    ("send".to_owned(), "ok".to_owned()),
+                    ("added".to_owned(), "note.txt".to_owned())
+                ]
+            ),
+            (
+                "/updated".to_owned(),
+                vec![
+                    ("field".to_owned(), "updated".to_owned()),
+                    ("added".to_owned(), "note.txt".to_owned())
+                ]
+            ),
+        ]
+    );
 }

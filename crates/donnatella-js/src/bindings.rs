@@ -9,7 +9,7 @@ pub(crate) mod text_tracks;
 pub(crate) mod media_playback;
 mod geometry;
 mod validation;
-mod file_list;
+pub(crate) mod file_list;
 mod indexed_list;
 mod data_transfer;
 mod textarea;
@@ -23,7 +23,7 @@ pub(crate) use ui_events::{RelatedEvent, fire_focus_event};
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -62,6 +62,7 @@ pub struct ElCap {
 /// Arena transfers reindex the same identity in the destination host.
 pub(crate) struct NodeIdentity {
     location: RefCell<NodeLocation>,
+    pub(crate) constructing_entry_list: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -72,7 +73,7 @@ pub(crate) struct NodeLocation {
 
 impl NodeIdentity {
     pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
-        Self { location: RefCell::new(NodeLocation { host, node }) }
+        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default() }
     }
     pub(crate) fn relocate(&self, host: Rc<DomHost>, node: NodeId) {
         *self.location.borrow_mut() = NodeLocation { host, node };
@@ -2105,7 +2106,10 @@ fn can_submit_form(cap: &ElCap) -> bool {
 }
 
 pub(crate) fn submission_canceled(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context) -> JsResult2<bool> {
-    if !can_submit_form(cap) || !cap.host.firing_submission_events.borrow_mut().insert(cap.node) {
+    if cap.identity.constructing_entry_list.get()
+        || !can_submit_form(cap)
+        || !cap.host.firing_submission_events.borrow_mut().insert(cap.node)
+    {
         return Ok(true);
     }
     let result = (|| {
@@ -2141,8 +2145,17 @@ fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context
         if let Some(node) = dialog {
             close_dialog(&ElCap::new(cap.host.clone(), node), value, ctx)?;
         }
-    } else if let Some(submit) = cap.host.form_submitter.borrow().as_ref() {
-        submit(&doc, cap.node, submitter);
+    } else {
+        drop(doc);
+        let entry_submitter = submitter.map(|node| crate::form_entries::Submitter {
+            node,
+            image_coordinates: (0, 0),
+        });
+        if let Some(entries) = crate::form_data::submission_entries(cap, entry_submitter, ctx)? {
+            if let Some(submit) = cap.host.form_submitter.borrow().clone() {
+                submit(&cap.host.doc.borrow(), cap.node, entry_submitter, entries);
+            }
+        }
     }
     Ok(())
 }
@@ -2448,6 +2461,16 @@ fn el_get_natural_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Contex
     Ok(JsValue::from(natural_image_size(cap).1))
 }
 
+fn get_formdata_handler(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.element_handler_override(cap.node, "formdata")
+        .unwrap_or_else(|| crate::events::attribute_handler(ctx, &cap.host, cap.node, "formdata")))
+}
+
+fn set_formdata_handler(cap: &ElCap, args: &[JsValue]) -> JsResult2<JsValue> {
+    cap.host.set_element_handler(cap.node, "formdata", args.first().cloned().unwrap_or_else(JsValue::null));
+    Ok(JsValue::undefined())
+}
+
 fn el_get_resource_load(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(cap.host.element_handler(cap.node, "load"))
 }
@@ -2583,6 +2606,10 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         let get = nf(element_native(get, &root), ctx);
         define_accessor(&document, name, get, None, ctx)?;
     }
+
+    let get = nf(element_native(|_, _, cap, _| Ok(cap.host.element_handler(cap.node, "formdata")), &root), ctx);
+    let set = nf(element_native(|_, args, cap, _| set_formdata_handler(cap, args), &root), ctx);
+    define_accessor(&document, "onformdata", get, Some(set), ctx)?;
 
     {
         let document = &document;
@@ -3028,7 +3055,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         NativeFunction::from_copy_closure_with_captures(window_dispatch_event, cap.clone()),
     )?;
 
-    for (name, kind) in [("onhashchange", "hashchange"), ("onpopstate", "popstate")] {
+    for (name, kind) in [("onhashchange", "hashchange"), ("onpopstate", "popstate"), ("onformdata", "formdata")] {
         let capture = (cap.clone(), kind);
         global.define_property_or_throw(
             js_string!(name),
@@ -3175,6 +3202,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     crate::blob::install(ctx)?;
+    crate::form_data::install(ctx)?;
     file_list::install(ctx)?;
     data_transfer::install(host, ctx)?;
 
@@ -3249,6 +3277,7 @@ fn image_ctor(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> Js
 struct EventPrototypes {
     event: JsObject,
     custom: JsObject,
+    form_data: JsObject,
 }
 
 /// Install the `Event` and `CustomEvent` constructors. boa's
@@ -3264,9 +3293,11 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
         event_proto.clone(),
         boa_engine::builtins::object::OrdinaryObject,
     );
+    let form_data_proto = JsObject::from_proto_and_data(event_proto.clone(), boa_engine::builtins::object::OrdinaryObject);
     for (name, proto, ctor, length) in [
         ("Event", &event_proto, event_ctor as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>, 1usize),
         ("CustomEvent", &custom_proto, custom_event_ctor, 1usize),
+        ("FormDataEvent", &form_data_proto, formdata_event_ctor, 2usize),
     ] {
         let function = FunctionObjectBuilder::new(
             ctx.realm(),
@@ -3286,10 +3317,18 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
             }
         }
     }
+    let get_form_data = FunctionObjectBuilder::new(
+        ctx.realm(), NativeFunction::from_fn_ptr(formdata_event_data),
+    ).name(js_string!("get formData")).build();
+    form_data_proto.define_property_or_throw(
+        js_string!("formData"),
+        PropertyDescriptor::builder().get(get_form_data).enumerable(true).configurable(true).build(),
+        ctx,
+    )?;
     crate::events::install_methods(&event_proto, ctx)?;
     crate::events::install_window_event(ctx)?;
     ui_events::install(ctx, cap, &event_proto)?;
-    ctx.insert_data(EventPrototypes { event: event_proto, custom: custom_proto });
+    ctx.insert_data(EventPrototypes { event: event_proto, custom: custom_proto, form_data: form_data_proto });
     Ok(())
 }
 
@@ -3405,8 +3444,13 @@ fn initialize_event(
         nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
         ctx,
     )?;
-    ev.define_property_or_throw(js_string!("isTrusted"),
-        PropertyDescriptor::builder().value(trusted).enumerable(true).build(), ctx)?;
+    let trusted = if ev.is::<FormDataEventData>() {
+        let get = nf(NativeFunction::from_fn_ptr(formdata_event_is_trusted), ctx);
+        PropertyDescriptor::builder().get(get).enumerable(true).build()
+    } else {
+        PropertyDescriptor::builder().value(trusted).enumerable(true).build()
+    };
+    ev.define_property_or_throw(js_string!("isTrusted"), trusted, ctx)?;
     Ok(())
 }
 
@@ -3414,6 +3458,48 @@ fn event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
     let ty = arg_string(args, 0, ctx)?;
     let (bubbles, cancelable, composed) = event_options(args.get(1), ctx)?;
     build_event_object(ctx, cap, false, &ty, bubbles, cancelable, composed, JsValue::undefined())
+}
+
+fn formdata_event_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if !new_target.is_object() || args.len() < 2 {
+        return Err(JsNativeError::typ().with_message("FormDataEvent requires a type and FormDataEventInit").into());
+    }
+    let ty = args[0].to_string(ctx)?.to_std_string_lossy();
+    let init = args[1].as_object().ok_or_else(|| JsNativeError::typ().with_message("Expected FormDataEventInit"))?;
+    let options = event_options(args.get(1), ctx)?;
+    let data = init.get(js_string!("formData"), ctx)?;
+    let data = data.as_object().filter(crate::form_data::is_form_data)
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected FormData"))?;
+    Ok(formdata_event(&cap.host, &ty, data, options, false, ctx)?.into())
+}
+
+#[derive(Trace, Finalize, JsData)]
+pub(crate) struct FormDataEventData {
+    data: JsObject,
+    #[unsafe_ignore_trace]
+    pub(crate) trusted: Cell<bool>,
+}
+
+fn formdata_event_is_trusted(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
+    this.as_object()
+        .and_then(|object| object.downcast_ref::<FormDataEventData>().map(|event| event.trusted.get().into()))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected FormDataEvent").into())
+}
+
+fn formdata_event_data(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
+    this.as_object()
+        .and_then(|object| object.downcast_ref::<FormDataEventData>().map(|event| event.data.clone().into()))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected FormDataEvent").into())
+}
+
+pub(crate) fn formdata_event(
+    host: &DomHost, ty: &str, data: JsObject, options: (bool, bool, bool), trusted: bool,
+    ctx: &mut Context,
+) -> JsResult2<JsObject> {
+    let prototype = ctx.get_data::<EventPrototypes>().expect("installed Event prototypes").form_data.clone();
+    let event = JsObject::from_proto_and_data(prototype, FormDataEventData { data, trusted: Cell::new(trusted) }).upcast();
+    initialize_event(&event, ctx, host, ty, options, trusted)?;
+    Ok(event)
 }
 
 fn custom_event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

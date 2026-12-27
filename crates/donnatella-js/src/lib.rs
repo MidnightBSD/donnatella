@@ -26,6 +26,8 @@ pub use canvas::CanvasBitmap;
 pub mod host;
 mod style;
 mod geometry;
+mod form_data;
+pub mod form_entries;
 mod scroll;
 pub use scroll::ViewportScroll;
 mod events;
@@ -974,6 +976,16 @@ impl JsEngine {
         }
     }
 
+    /// Construct and dispatch the mutable entry list for an accepted native submission.
+    pub fn collect_submission_entries(
+        &mut self,
+        form: NodeId,
+        submitter: Option<form_entries::Submitter>,
+    ) -> JsResult<Option<Vec<form_entries::FormEntry>>> {
+        let cap = bindings::ElCap::new(self.host.clone(), form);
+        form_data::submission_entries(&cap, submitter, &mut self.ctx)
+    }
+
     /// Validate a native submission and report whether its default is prevented.
     pub fn dispatch_submit_event(&mut self, form: NodeId, submitter: Option<NodeId>) -> JsResult<bool> {
         let cap = bindings::ElCap::new(self.host.clone(), form);
@@ -1082,11 +1094,14 @@ pub fn dispatch_event_object(
     event: &JsObject,
     window: bool,
 ) -> JsResult<bool> {
+    if events::is_dispatching(ctx, event) {
+        return Err(dom_exception::new_error("InvalidStateError", "Event is already being dispatched", ctx));
+    }
     if let Some(toggle) = event.downcast_ref::<toggle_event::ToggleEvent>() {
-        if events::is_dispatching(ctx, event) {
-            return Err(dom_exception::new_error("InvalidStateError", "Event is already being dispatched", ctx));
-        }
         toggle.mark_untrusted();
+    }
+    if let Some(formdata) = event.downcast_ref::<bindings::FormDataEventData>() {
+        formdata.trusted.set(false);
     }
     let target = if window { hashchange::WINDOW_TARGET } else { node };
     events::dispatch_object(ctx, host, target, event)

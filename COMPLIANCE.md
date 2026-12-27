@@ -1822,7 +1822,24 @@ matched 23. Both new matches cover border gaps.
   collection when successful. The form and submitter validation opt-outs
   apply to both scripted and native activations. Seven synchronous WPT
   `form-requestsubmit.html` cases passed using a headless harness and a
-  fixture markup insertion shim. `formdata` events remain open.
+  fixture markup insertion shim.
+- `FormData` exposes an ordered, mutable entry list with duplicate names,
+  iteration, and Blob and File values. `FormData(form, submitter)` and
+  accepted native and scripted submissions share the same successful-controls
+  collector. The bubbling, noncancelable `formdata` event fires synchronously
+  with a `FormDataEvent` payload. Its mutations feed submission serialization,
+  while the constructor returns a separate copy of the final entry list.
+  Canceled submissions and `method=dialog` skip entry-list construction.
+  WPT `078ddfbdf` passed 89 of 92 synchronous cases in a headless
+  assertion harness, including all ten synchronous entry-list cases in
+  `constructing-form-data-set.html`. Two cases require `URLSearchParams`
+  and one needs DOM attributes to preserve unpaired UTF-16 surrogates.
+  An isolated GTK and HTTP fixture verified listener edits, image button
+  coordinates, Enter submission from inputs and search textareas, and
+  multipart Blob bytes. It exercised top-level and iframe native
+  submission, `requestSubmit()`, and direct `submit()`. Legacy form
+  encodings, synthetic mouse coordinates, and submitter reassociation
+  during submission remain open.
 - Form controls expose live required-field and custom-error validity state.
   `checkValidity()` and `reportValidity()` check controls in tree order and
   send cancelable, non-bubbling `invalid` events. The latter currently has
@@ -2986,7 +3003,7 @@ global header's `ResizeObserver` font-size observer, and the homepage's
 gaps are layout/paint issues (flexbox/grid coverage, lazy-loaded images,
 SF Pro webfonts blocked by Akamai for non-browser UAs, woff2 unsupported),
 not script errors. Still missing bindings include MutationObserver, fetch,
-URL/URLSearchParams, CSS.supports, FormData, FileReader,
+URL/URLSearchParams, CSS.supports, FileReader,
 customElements and MouseEvent/KeyboardEvent constructors.
 
 ## Update: CSS transforms (2D, paint-time)

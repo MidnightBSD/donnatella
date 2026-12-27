@@ -162,7 +162,13 @@ enum InboxMsg {
     /// Timers or requests changed a page.
     Rerender { tab_id: usize, navigation: u64 },
     /// A page's handlers have run for the user's action.
-    Activated { tab_id: usize, navigation: u64, activation: Activation, canceled: bool },
+    Activated {
+        tab_id: usize,
+        navigation: u64,
+        activation: Activation,
+        canceled: bool,
+        submission: Option<(Option<NodeId>, ControlAction)>,
+    },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
     FormSubmitted { tab_id: usize, navigation: u64, action: ControlAction },
@@ -904,12 +910,28 @@ fn build_ui(app: &Application) {
                             rerender_page(&tab.page);
                         }
                     }
-                    InboxMsg::Activated { tab_id, navigation, activation, canceled } => {
+                    InboxMsg::Activated { tab_id, navigation, activation, canceled, submission } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
                         let Some(tab) = tab else { continue };
                         if canceled {
+                            continue;
+                        }
+                        if let Some((focus, action)) = submission {
+                            if let Some(node) = focus {
+                                with_document(&tab.page, |doc| {
+                                    if doc.is_connected(node) && is_submit_button(doc, node) && !is_disabled(doc, node) {
+                                        tab.page.borrow_mut().forms.focus_control(doc, node);
+                                    }
+                                });
+                            }
+                            let action = if focus.is_some() && matches!(action, ControlAction::None) {
+                                ControlAction::Refresh
+                            } else {
+                                action
+                            };
+                            perform_control_action(action, &tab.page, &tab.webview, 0.0, 0.0, &url_entry, &status);
                             continue;
                         }
                         match activation {
@@ -2308,6 +2330,29 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     Ok(PageCmd::Activate(forms, activation, input_time)) => {
                         live.apply(&mut engine, &forms);
                         let canceled = page_runtime::activate_at(&mut engine, &activation, input_time);
+                        let submission = if canceled {
+                            None
+                        } else {
+                            let accepted = page_runtime::native_submission(&engine.host.doc.borrow(), &activation);
+                            accepted.and_then(|(form, button)| {
+                                let submitter = button.map(|node| {
+                                    let image_coordinates = if let Activation::Click { x, y, .. } = &activation {
+                                        tree_slot.lock().unwrap().as_ref()
+                                            .and_then(|tree| control_box(&tree.root, node))
+                                            .map_or((0, 0), |control| image_submit_coordinates(control, [*x, *y]))
+                                    } else {
+                                        (0, 0)
+                                    };
+                                    Submitter { node, image_coordinates }
+                                });
+                                let focus = if matches!(activation, Activation::ImplicitSubmit { .. }) {
+                                    None
+                                } else {
+                                    button
+                                };
+                                native_submission_action(&mut engine, form, submitter).map(|action| (focus, action))
+                            })
+                        };
                         let _ = engine.pump_timers();
                         #[cfg(feature = "media")]
                         captions.publish(&mut engine, tab_id, navigation);
@@ -2318,7 +2363,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let canceled = canceled || picker.is_some_and(|node| {
                             page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, node)
                         });
-                        inbox().lock().unwrap().push(InboxMsg::Activated { tab_id, navigation, activation, canceled });
+                        inbox().lock().unwrap().push(InboxMsg::Activated {
+                            tab_id, navigation, activation, canceled, submission,
+                        });
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -3003,6 +3050,42 @@ fn submission_navigation(
         let target = forms::submission_target(doc, form, submitter);
         navigation_action(doc, request, target)
     })
+}
+
+fn submission_navigation_from_entries(
+    doc: &Document,
+    form: NodeId,
+    submitter: Option<Submitter>,
+    allow_disabled_submitter: bool,
+    entries: Vec<donnatella_js::form_entries::FormEntry>,
+) -> ControlAction {
+    if forms::exposes_password(doc, form, submitter) {
+        return ControlAction::Blocked(PASSWORD_BLOCKED);
+    }
+    forms::build_submission_from_entries(doc, form, submitter, allow_disabled_submitter, || entries)
+        .map_or(ControlAction::None, |request| {
+            navigation_action(doc, request, forms::submission_target(doc, form, submitter))
+        })
+}
+
+/// Construct and dispatch the form data on the script-owning thread.
+fn native_submission_action(
+    engine: &mut JsEngine,
+    form: NodeId,
+    submitter: Option<Submitter>,
+) -> Option<ControlAction> {
+    {
+        let doc = engine.host.doc.borrow();
+        let method = submitter.and_then(|button| doc.get_attribute(button.node, "formmethod"))
+            .or_else(|| doc.get_attribute(form, "method"));
+        if !doc.scripting_enabled || method.is_some_and(|method| method.eq_ignore_ascii_case("dialog")) {
+            return None;
+        }
+    }
+    let entries = engine.collect_submission_entries(form, submitter).ok().flatten();
+    Some(entries.map_or(ControlAction::None, |entries| {
+        submission_navigation_from_entries(&engine.host.doc.borrow(), form, submitter, false, entries)
+    }))
 }
 
 /// Give the page's handlers the action first. False if the page has no thread,

@@ -15,7 +15,7 @@ use crate::form_state::{
     node_path, path_to_node, FormState, NodePath,
 };
 use crate::forms::{form_owner, is_disabled, is_submit_button};
-use crate::{ControlAction, submission_navigation};
+use crate::{ControlAction, submission_navigation_from_entries};
 
 /// Browser glue for capturing a scripted submission before the script can
 /// change the form again. Only the pending navigation leaves the worker.
@@ -27,9 +27,8 @@ pub(crate) struct ScriptSubmissions {
 impl ScriptSubmissions {
     pub(crate) fn attach(self: &Rc<Self>, engine: &JsEngine, allowed: bool) {
         let state = self.clone();
-        engine.set_form_submitter(allowed, Rc::new(move |doc, form, button| {
-            let submitter = button.map(|node| crate::forms::Submitter { node, image_coordinates: (0, 0) });
-            let action = submission_navigation(doc, form, submitter, true);
+        engine.set_form_submitter(allowed, Rc::new(move |doc, form, submitter, entries| {
+            let action = submission_navigation_from_entries(doc, form, submitter, true, entries);
             if !matches!(action, ControlAction::None) {
                 *state.pending.borrow_mut() = Some(action);
             }
@@ -122,6 +121,25 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
         Activation::ImplicitSubmit { .. } => None,
     };
     target == Some(node)
+}
+
+/// Resolve an accepted native activation against the live document.
+pub(crate) fn native_submission(doc: &Document, activation: &Activation) -> Option<(NodeId, Option<NodeId>)> {
+    match activation {
+        Activation::ImplicitSubmit { path } => implicit_submission(doc, path_to_node(doc, path)?),
+        Activation::Click { hit, .. } => {
+            let node = hit_control(doc, *hit)?;
+            (visible_target(doc, node) && !is_disabled(doc, node) && is_submit_button(doc, node))
+                .then(|| form_owner(doc, node).map(|form| (form, Some(node))))
+                .flatten()
+        }
+        Activation::Keyboard { path } => {
+            let node = path_to_node(doc, path)?;
+            (visible_target(doc, node) && !is_disabled(doc, node) && is_submit_button(doc, node))
+                .then(|| form_owner(doc, node).map(|form| (form, Some(node))))
+                .flatten()
+        }
+    }
 }
 
 fn visible_target(doc: &Document, node: NodeId) -> bool {

@@ -271,6 +271,23 @@ impl State {
             return Some(Effect::None);
         }
         self.sync_script_values(engine);
+        let form = {
+            let doc = engine.host.doc.borrow();
+            (interactive(&doc, node) && is_submit_button(&doc, node))
+                .then(|| form_owner(&doc, node)).flatten()
+        };
+        if let Some(form) = form {
+            let submitter = crate::forms::Submitter { node, image_coordinates: coordinates };
+            if let Some(action) = crate::native_submission_action(engine, form, Some(submitter)) {
+                self.sync_script_values(engine);
+                let doc = engine.host.doc.borrow();
+                if interactive(&doc, node) && is_submit_button(&doc, node) && !is_disabled(&doc, node) {
+                    self.forms.focus_control(&doc, node);
+                }
+                let action = if matches!(action, ControlAction::None) { ControlAction::Refresh } else { action };
+                return Some(Effect::Control(action));
+            }
+        }
         let mut doc = engine.host.doc.borrow().clone();
         if !interactive(&doc, node) {
             return Some(Effect::None);
@@ -340,7 +357,7 @@ impl State {
         }
         let enter = matches!(key, Key::Return | Key::KP_Enter);
         let text = text_like(&doc, node);
-        if enter && text && !doc.is_html_element(node, "textarea") {
+        if enter && text && (!doc.is_html_element(node, "textarea") || crate::forms::enter_submits(&doc, node)) {
             let Some((form, submitter)) = implicit_submitter(&doc, node) else {
                 return (Effect::None, false);
             };
@@ -359,6 +376,10 @@ impl State {
                 || !same_submission(&engine.host.doc.borrow())
             {
                 return (Effect::None, false);
+            }
+            if let Some(action) = crate::native_submission_action(engine, form, submitter) {
+                self.sync_script_values(engine);
+                return (Effect::Control(action), false);
             }
         } else if enter && !text || key == Key::space && frames::form_control(&doc, node) && !text {
             return (

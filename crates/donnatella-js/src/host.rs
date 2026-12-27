@@ -17,8 +17,14 @@ use donnatella_dom::{Document, NodeId};
 /// fetch function.
 pub type Loader = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 
-/// The front end captures a form's data and destination from the live DOM.
-pub type FormSubmitHandler = Rc<dyn Fn(&Document, NodeId, Option<NodeId>)>;
+/// The front end captures a form's destination from the DOM and serializes
+/// the entry-list snapshot produced by the JS submission algorithm.
+pub type FormSubmitHandler = Rc<dyn Fn(
+    &Document,
+    NodeId,
+    Option<crate::form_entries::Submitter>,
+    Vec<crate::form_entries::FormEntry>,
+)>;
 
 #[derive(Trace, Finalize)]
 struct EventListener {
