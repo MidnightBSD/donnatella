@@ -30,6 +30,7 @@ mod interactive;
 mod microsyntax;
 pub mod node;
 pub mod serialize;
+mod validation;
 
 pub use document::{Document, SubtreeTransfer, TransferError};
 pub use dialog::DialogCloseMode;
@@ -39,3 +40,4 @@ pub use gauge::{Meter, MeterRegion, Progress};
 pub use microsyntax::parse_html_integer;
 pub use node::{Attribute, Namespace, Node, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
 pub use serialize::{debug_tree, is_void, serialize_document, serialize_node};
+pub use validation::SelectOption;

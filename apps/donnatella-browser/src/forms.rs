@@ -40,14 +40,7 @@ pub(crate) struct UploadedFile {
     pub(crate) bytes: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SelectOption {
-    pub(crate) node: NodeId,
-    pub(crate) label: String,
-    pub(crate) value: String,
-    pub(crate) selected: bool,
-    pub(crate) disabled: bool,
-}
+pub(crate) use donnatella_dom::SelectOption;
 
 fn html_name(doc: &Document, node: NodeId) -> Option<&str> {
     match doc.kind(node) {
@@ -75,47 +68,7 @@ pub(crate) fn form_controls(doc: &Document, form: NodeId) -> impl Iterator<Item 
 }
 
 pub(crate) fn is_disabled(doc: &Document, control: NodeId) -> bool {
-    let Some(tag) = html_name(doc, control) else {
-        return false;
-    };
-    if !matches!(
-        tag,
-        "button" | "fieldset" | "input" | "optgroup" | "option" | "select" | "textarea"
-    ) {
-        return false;
-    }
-    if doc.has_attribute(control, "disabled") {
-        return true;
-    }
-    if tag == "optgroup" {
-        return false;
-    }
-    if tag == "option" {
-        for parent in std::iter::successors(doc.parent(control), |&node| doc.parent(node)) {
-            match html_name(doc, parent) {
-                Some("select" | "hr" | "datalist" | "option") => break,
-                Some("optgroup") => return doc.has_attribute(parent, "disabled"),
-                _ => {}
-            }
-        }
-        return false;
-    }
-    let mut branch = control;
-    while let Some(parent) = doc.parent(branch) {
-        if html_name(doc, parent) == Some("fieldset")
-            && doc.has_attribute(parent, "disabled")
-            && doc
-                .children(parent)
-                .iter()
-                .copied()
-                .find(|&node| html_name(doc, node) == Some("legend"))
-                != Some(branch)
-        {
-            return true;
-        }
-        branch = parent;
-    }
-    false
+    doc.form_control_disabled(control)
 }
 
 fn field_type(doc: &Document, control: NodeId) -> String {
@@ -134,94 +87,8 @@ pub(crate) fn default_submitter(doc: &Document, form: NodeId) -> Option<NodeId> 
     form_controls(doc, form).find(|&node| is_submit_button(doc, node))
 }
 
-fn option_text(doc: &Document, option: NodeId) -> String {
-    let mut text = String::new();
-    let mut pending: Vec<_> = doc.children(option).iter().rev().copied().collect();
-    while let Some(node) = pending.pop() {
-        match doc.kind(node) {
-            NodeKind::Text { data } => text.push_str(data),
-            NodeKind::Element {
-                name,
-                namespace: Namespace::Html | Namespace::Svg,
-                ..
-            } if name == "script" => {}
-            _ => pending.extend(doc.children(node).iter().rev().copied()),
-        }
-    }
-    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn select_display_size(doc: &Document, select: NodeId) -> usize {
-    if let Some(size) = doc.get_attribute(select, "size") {
-        let size = size.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let size = size.strip_prefix('+').unwrap_or(size);
-        let digits = size.bytes().take_while(u8::is_ascii_digit).count();
-        if digits != 0 {
-            return size[..digits].parse().unwrap_or(usize::MAX);
-        }
-    }
-    if doc.has_attribute(select, "multiple") {
-        4
-    } else {
-        1
-    }
-}
-
 pub(crate) fn options(doc: &Document, select: NodeId) -> Vec<SelectOption> {
-    if html_name(doc, select) != Some("select") {
-        return Vec::new();
-    }
-    let mut result = Vec::new();
-    let mut pending: Vec<_> = doc
-        .children(select)
-        .iter()
-        .rev()
-        .map(|&node| (node, false))
-        .collect();
-    while let Some((node, in_optgroup)) = pending.pop() {
-        let tag = html_name(doc, node);
-        match tag {
-            Some("option") => {
-                let text = option_text(doc, node);
-                let label = doc
-                    .get_attribute(node, "label")
-                    .filter(|label| !label.is_empty());
-                let value = doc.get_attribute(node, "value");
-                result.push(SelectOption {
-                    node,
-                    label: label.unwrap_or(&text).to_owned(),
-                    value: value.unwrap_or(&text).to_owned(),
-                    selected: doc.has_attribute(node, "selected"),
-                    disabled: is_disabled(doc, node),
-                });
-            }
-            Some("select" | "hr" | "datalist" | "selectedcontent") => {}
-            Some("optgroup") if in_optgroup => {}
-            _ => {
-                let in_optgroup = in_optgroup || tag == Some("optgroup");
-                pending.extend(
-                    doc.children(node)
-                        .iter()
-                        .rev()
-                        .map(|&child| (child, in_optgroup)),
-                );
-            }
-        }
-    }
-    if !doc.has_attribute(select, "multiple") {
-        let selected = result
-            .iter()
-            .rposition(|option| option.selected)
-            .or_else(|| {
-                (select_display_size(doc, select) == 1)
-                    .then(|| result.iter().position(|option| !option.disabled))
-                    .flatten()
-            });
-        for (index, option) in result.iter_mut().enumerate() {
-            option.selected = selected == Some(index);
-        }
-    }
-    result
+    doc.select_options(select)
 }
 
 enum EntryValue<'a> {

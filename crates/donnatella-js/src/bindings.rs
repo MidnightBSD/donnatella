@@ -6,6 +6,7 @@ mod output;
 mod token_list;
 mod table;
 mod geometry;
+mod validation;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -248,6 +249,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     }
     let part = table::part(&host.doc.borrow(), node);
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
+    let is_textarea = host.doc.borrow().is_html_element(node, "textarea");
     let (
         is_dialog, has_open, is_image, is_canvas, is_progress, is_meter,
         is_output, is_form, is_label, is_input, is_datalist, is_option, is_select, has_labels,
@@ -343,6 +345,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if is_form {
             add("reset", output::reset)?;
             add("submit", el_form_submit)?;
+            add("checkValidity", validation::check_form)?;
+            add("reportValidity", validation::check_form)?;
         }
         if is_canvas {
             add("getContext", crate::canvas::get_context)?;
@@ -417,7 +421,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             | metadata::Interface::ListItem | metadata::Interface::Button)) {
             accessor("value", el_get_value, Some(el_set_value))?;
         }
-        if is_input || is_select || host.doc.borrow().is_html_element(node, "textarea")
+        if is_input || is_select || is_textarea
             || matches!(metadata, Some(metadata::Interface::Object | metadata::Interface::Button | metadata::Interface::Fieldset)) {
             accessor("form", output::form, None)?;
         }
@@ -443,8 +447,11 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if is_option {
             accessor("label", el_get_option_label, None)?;
         }
-        if is_select {
-            accessor("willValidate", el_get_will_validate, None)?;
+        if is_input || is_select || is_textarea {
+            accessor("required", el_get_required, Some(el_set_required))?;
+        }
+        if is_input || is_textarea {
+            accessor("readOnly", el_get_read_only, Some(el_set_read_only))?;
         }
         if is_progress || is_meter {
             use crate::gauge;
@@ -533,8 +540,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     if is_output {
         output::install(&obj, &cap, ctx)?;
     }
-    if metadata == Some(metadata::Interface::Object) {
-        output::install_barred_validation(&obj, &cap, ctx)?;
+    if is_input || is_select || is_output || is_textarea
+        || matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset | metadata::Interface::Object)) {
+        validation::install(&obj, &cap, ctx)?;
     }
     if let Some(part) = part {
         table::install(&obj, &cap, part, ctx)?;
@@ -1181,6 +1189,9 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
     if let Some(value) = crate::gauge::value(&doc, cap.node) {
         return Ok(value.into());
     }
+    if doc.is_html_element(cap.node, "textarea") {
+        return Ok(JsString::from(doc.text_content(cap.node)).into());
+    }
     if doc.is_html_element(cap.node, "option") {
         let value = doc.get_attribute(cap.node, "value")
             .map(str::to_owned)
@@ -1196,7 +1207,12 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
         return crate::gauge::set_number(args, cap, ctx, "value");
     }
     let v = arg_string(args, 0, ctx)?;
-    cap.host.doc.borrow_mut().set_attribute(cap.node, "value", &v);
+    let mut doc = cap.host.doc.borrow_mut();
+    if doc.is_html_element(cap.node, "textarea") {
+        doc.set_text_content(cap.node, &v);
+    } else {
+        doc.set_attribute(cap.node, "value", &v);
+    }
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -1298,11 +1314,31 @@ fn el_get_option_label(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Con
     Ok(JsValue::from(JsString::from(label)))
 }
 
-fn el_get_will_validate(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    let barred_by_datalist = std::iter::successors(doc.parent(cap.node), |&node| doc.parent(node))
-        .any(|node| doc.is_html_element(node, "datalist"));
-    Ok((!barred_by_datalist && !doc.has_attribute(cap.node, "disabled")).into())
+fn el_get_required(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().has_attribute(cap.node, "required").into())
+}
+
+fn el_get_read_only(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().has_attribute(cap.node, "readonly").into())
+}
+
+fn el_set_required(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    reflect_validation_flag(cap, args, "required")
+}
+
+fn el_set_read_only(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    reflect_validation_flag(cap, args, "readonly")
+}
+
+fn reflect_validation_flag(cap: &ElCap, args: &[JsValue], attribute: &str) -> JsResult2<JsValue> {
+    let mut doc = cap.host.doc.borrow_mut();
+    if args.first().is_some_and(JsValue::to_boolean) {
+        doc.set_attribute(cap.node, attribute, "");
+    } else {
+        doc.remove_attribute(cap.node, attribute);
+    }
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
 }
 
 fn base_uri(doc: &Document) -> JsValue {

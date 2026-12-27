@@ -77,6 +77,22 @@ impl Document {
             && self.get_attribute(node, "type").is_some_and(|value| value.eq_ignore_ascii_case(kind))
     }
 
+    pub(crate) fn radio_group(&self, input: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let name = self.get_attribute(input, "name").filter(|name| !name.is_empty());
+        let owner = self.form_owner(input);
+        let mut pending = if name.is_some() { vec![self.tree_root(input)] } else { Vec::new() };
+        std::iter::from_fn(move || {
+            while let Some(node) = pending.pop() {
+                pending.extend(self.children(node).iter().rev().copied());
+                if self.is_input_type(node, "radio") && self.get_attribute(node, "name") == name
+                    && self.form_owner(node) == owner {
+                    return Some(node);
+                }
+            }
+            None
+        })
+    }
+
     /// Set an input's checked state and clear other radios in its group.
     pub fn set_input_checked(&mut self, input: NodeId, checked: bool) {
         if !checked {
@@ -84,16 +100,10 @@ impl Document {
             return;
         }
         if self.is_input_type(input, "radio") {
-            if let Some(name) = self.get_attribute(input, "name").filter(|name| !name.is_empty()).map(str::to_owned) {
-                let owner = self.form_owner(input);
-                let mut pending = vec![self.tree_root(input)];
-                while let Some(node) = pending.pop() {
-                    if node != input && self.is_input_type(node, "radio") && self.has_attribute(node, "checked")
-                        && self.get_attribute(node, "name") == Some(&name) && self.form_owner(node) == owner {
-                        self.remove_attribute(node, "checked");
-                    }
-                    pending.extend(self.children(node).iter().copied());
-                }
+            let checked_siblings: Vec<_> = self.radio_group(input)
+                .filter(|&node| node != input && self.has_attribute(node, "checked")).collect();
+            for node in checked_siblings {
+                self.remove_attribute(node, "checked");
             }
         }
         self.set_attribute(input, "checked", "checked");
@@ -198,15 +208,15 @@ impl Document {
         }
     }
 
-    pub fn custom_form_error(&self, node: NodeId) -> bool {
-        self.custom_form_errors.contains(&node)
+    pub fn custom_form_error(&self, node: NodeId) -> Option<&str> {
+        self.custom_form_errors.get(&node).map(String::as_str)
     }
 
-    pub fn set_custom_form_error(&mut self, node: NodeId, error: bool) {
-        if error {
-            self.custom_form_errors.insert(node);
-        } else {
+    pub fn set_custom_form_error(&mut self, node: NodeId, message: String) {
+        if message.is_empty() {
             self.custom_form_errors.remove(&node);
+        } else {
+            self.custom_form_errors.insert(node, message);
         }
     }
 }

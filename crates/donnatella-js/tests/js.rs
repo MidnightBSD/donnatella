@@ -429,6 +429,42 @@ fn label_control_and_form_follow_tree_order_and_live_association() {
 }
 
 #[test]
+fn form_validation_checks_required_controls_and_live_custom_errors() {
+    let mut e = engine_with("<!doctype html><form id=f><fieldset disabled><legend><input id=legend required value=ok></legend><input id=disabled required></fieldset><input id=text required><textarea id=area required></textarea><select id=select required><option value=''>Choose</option><option id=chosen value=y>Yes</option></select><input id=radio type=radio name=group required><input id=peer type=radio name=group><input id=toggle type=checkbox required><output id=out></output></form><input id=external form=f required value=ok>");
+    e.eval(r#"
+        function check(ok, message) { if (!ok) throw new Error(message); }
+        function node(id) { return document.getElementById(id); }
+        var f = node('f'), text = node('text'), area = node('area'), select = node('select');
+        var radio = node('radio'), peer = node('peer'), toggle = node('toggle'), out = node('out');
+        var validity = text.validity, seen = [], bubbled = 0;
+        check(node('legend').willValidate && !node('disabled').willValidate, 'fieldset legend exception');
+        check(validity === text.validity && validity.valueMissing && !validity.valid && text.validationMessage, 'live validity state');
+        check(peer.validity.valueMissing && radio.validity.valueMissing, 'required radio group');
+        f.addEventListener('invalid', () => { bubbled++; });
+        for (const control of [text, area, select, radio, peer, toggle]) {
+            control.addEventListener('invalid', event => {
+                seen.push(event.cancelable && !event.bubbles ? control.id : 'wrong-event');
+                event.preventDefault();
+            });
+        }
+        check(!f.checkValidity() && bubbled === 0 && seen.join() === 'text,area,select,radio,peer,toggle', 'invalid controls in tree order');
+        text.value = 'ready'; area.value = 'text'; node('chosen').setAttribute('selected', '');
+        peer.checked = true; toggle.checked = true;
+        check(!validity.valueMissing && f.reportValidity(), 'valid form after updating controls');
+        node('external').setCustomValidity('External data is unavailable');
+        check(!f.checkValidity() && node('external').validationMessage === 'External data is unavailable', 'external custom error');
+        node('external').setCustomValidity('');
+        text.setCustomValidity('Try again');
+        check(!text.checkValidity() && validity.customError && text.validationMessage === 'Try again', 'custom error message');
+        text.readOnly = true;
+        check(!text.willValidate && text.checkValidity() && text.validationMessage === '', 'readonly control is barred');
+        text.readOnly = false; text.setCustomValidity('');
+        out.setCustomValidity('Output error');
+        check(!out.willValidate && out.validity.customError && out.validationMessage === '' && f.checkValidity(), 'barred output error');
+    "#).unwrap();
+}
+
+#[test]
 fn form_submit_snapshots_values_and_bypasses_submit_event() {
     let mut e = engine_with("<!doctype html><form id=f action='/original'><input id=q name=q value=first required></form><dialog id=d open><form id=inside method=dialog></form></dialog>");
     let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));

@@ -1,0 +1,174 @@
+//! HTML form constraint state shared by the DOM and browser.
+
+use crate::{Document, Namespace, NodeId, NodeKind};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SelectOption {
+    pub node: NodeId,
+    pub label: String,
+    pub value: String,
+    pub selected: bool,
+    pub disabled: bool,
+}
+
+impl Document {
+    fn html_form_tag(&self, node: NodeId) -> Option<&str> {
+        match self.kind(node) {
+            NodeKind::Element { name, namespace: Namespace::Html, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    pub fn form_control_disabled(&self, control: NodeId) -> bool {
+        let tag = self.html_form_tag(control);
+        if !matches!(tag, Some("button" | "fieldset" | "input" | "optgroup" | "option" | "select" | "textarea")) {
+            return false;
+        }
+        if self.has_attribute(control, "disabled") {
+            return true;
+        }
+        if tag == Some("optgroup") {
+            return false;
+        }
+        if tag == Some("option") {
+            for parent in std::iter::successors(self.parent(control), |&node| self.parent(node)) {
+                match self.html_form_tag(parent) {
+                    Some("select" | "hr" | "datalist" | "option") => break,
+                    Some("optgroup") => return self.has_attribute(parent, "disabled"),
+                    _ => {}
+                }
+            }
+            return false;
+        }
+        let mut branch = control;
+        while let Some(parent) = self.parent(branch) {
+            if self.is_html_element(parent, "fieldset") && self.has_attribute(parent, "disabled")
+                && self.children(parent).iter().copied().find(|&node| self.is_html_element(node, "legend")) != Some(branch) {
+                return true;
+            }
+            branch = parent;
+        }
+        false
+    }
+
+    pub fn will_validate(&self, control: NodeId) -> bool {
+        let candidate = match self.html_form_tag(control) {
+            Some("input") => !["hidden", "button", "reset"].iter().any(|kind| self.is_input_type(control, kind))
+                && !self.has_attribute(control, "readonly"),
+            Some("textarea") => !self.has_attribute(control, "readonly"),
+            Some("select") => true,
+            Some("button") => self.is_submit_button(control),
+            _ => false,
+        };
+        candidate && !self.form_control_disabled(control)
+            && !std::iter::successors(self.parent(control), |&node| self.parent(node))
+                .any(|node| self.is_html_element(node, "datalist"))
+    }
+
+    pub fn required_value_missing(&self, control: NodeId) -> bool {
+        if self.is_input_type(control, "radio") {
+            let mut required = false;
+            for radio in self.radio_group(control) {
+                if self.has_attribute(radio, "checked") {
+                    return false;
+                }
+                required |= self.has_attribute(radio, "required");
+            }
+            return required;
+        }
+        if !self.has_attribute(control, "required") {
+            return false;
+        }
+        match self.html_form_tag(control) {
+            Some("select") => {
+                let options = self.select_options(control);
+                let placeholder = options.first().filter(|option| !self.has_attribute(control, "multiple")
+                    && self.select_display_size(control) == 1 && self.parent(option.node) == Some(control)
+                    && option.value.is_empty()).map(|option| option.node);
+                !options.iter().any(|option| option.selected && Some(option.node) != placeholder)
+            }
+            Some("textarea") => !self.has_attribute(control, "readonly") && !self.form_control_disabled(control)
+                && self.text_content(control).is_empty(),
+            Some("input") if self.is_input_type(control, "checkbox") => !self.has_attribute(control, "checked"),
+            Some("input") => {
+                let kind = self.get_attribute(control, "type").unwrap_or_default().to_ascii_lowercase();
+                if self.has_attribute(control, "readonly") || self.form_control_disabled(control) || matches!(kind.as_str(),
+                    "hidden" | "button" | "reset" | "submit" | "image" | "color" | "range" | "file") {
+                    return false;
+                }
+                let value = self.get_attribute(control, "value").unwrap_or_default();
+                match kind.as_str() {
+                    "number" => value.starts_with('+') || !value.parse::<f64>().is_ok_and(f64::is_finite),
+                    "email" | "url" => value.trim_matches(['\t', '\n', '\x0C', '\r', ' ']).is_empty(),
+                    _ => value.is_empty(),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn option_text(&self, option: NodeId) -> String {
+        let mut text = String::new();
+        let mut pending: Vec<_> = self.children(option).iter().rev().copied().collect();
+        while let Some(node) = pending.pop() {
+            match self.kind(node) {
+                NodeKind::Text { data } => text.push_str(data),
+                NodeKind::Element { name, namespace: Namespace::Html | Namespace::Svg, .. } if name == "script" => {}
+                _ => pending.extend(self.children(node).iter().rev().copied()),
+            }
+        }
+        text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn select_display_size(&self, select: NodeId) -> usize {
+        if let Some(size) = self.get_attribute(select, "size") {
+            let size = size.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let size = size.strip_prefix('+').unwrap_or(size);
+            let digits = size.bytes().take_while(u8::is_ascii_digit).count();
+            if digits != 0 {
+                return size[..digits].parse().unwrap_or(usize::MAX);
+            }
+        }
+        if self.has_attribute(select, "multiple") { 4 } else { 1 }
+    }
+
+    pub fn select_options(&self, select: NodeId) -> Vec<SelectOption> {
+        if !self.is_html_element(select, "select") {
+            return Vec::new();
+        }
+        let mut result = Vec::new();
+        let mut pending: Vec<_> = self.children(select).iter().rev().map(|&node| (node, false)).collect();
+        while let Some((node, in_optgroup)) = pending.pop() {
+            let tag = self.html_form_tag(node);
+            match tag {
+                Some("option") => {
+                    let text = self.option_text(node);
+                    let label = self.get_attribute(node, "label").filter(|label| !label.is_empty());
+                    result.push(SelectOption {
+                        node,
+                        label: label.unwrap_or(&text).to_owned(),
+                        value: self.get_attribute(node, "value").unwrap_or(&text).to_owned(),
+                        selected: self.has_attribute(node, "selected"),
+                        disabled: self.form_control_disabled(node),
+                    });
+                }
+                Some("select" | "hr" | "datalist" | "selectedcontent") => {}
+                Some("optgroup") if in_optgroup => {}
+                _ => {
+                    let in_optgroup = in_optgroup || tag == Some("optgroup");
+                    pending.extend(self.children(node).iter().rev().map(|&child| (child, in_optgroup)));
+                }
+            }
+        }
+        if !self.has_attribute(select, "multiple") {
+            let mut selected = result.iter().rposition(|option| option.selected);
+            if selected.is_none() && self.select_display_size(select) == 1 {
+                selected = result.iter().position(|option| !option.disabled);
+            }
+            for (index, option) in result.iter_mut().enumerate() {
+                option.selected = selected == Some(index);
+            }
+        }
+        result
+    }
+}

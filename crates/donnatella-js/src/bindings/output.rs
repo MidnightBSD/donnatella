@@ -4,7 +4,6 @@ use super::{ElCap, JsResult2, define_accessor as accessor, element_obj, nf, requ
 use boa_engine::native_function::NativeFunction;
 use boa_engine::object::JsObject;
 use boa_engine::property::PropertyDescriptor;
-use boa_engine::symbol::JsSymbol;
 use boa_engine::{Context, JsString, JsValue, js_string};
 
 type Method = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
@@ -50,7 +49,6 @@ pub(super) fn install(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
         accessor(object, name, get, set, ctx)?;
     }
     readonly(object, "type", js_string!("output"), ctx)?;
-    install_barred_validation(object, cap, ctx)?;
 
     let tokens = token_list::object(cap, token_list::OUTPUT_FOR, ctx)?;
     let getter = nf(
@@ -68,56 +66,6 @@ pub(super) fn install(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
         ctx,
     );
     accessor(object, "htmlFor", getter, Some(setter), ctx)
-}
-
-/// Validation state for elements that never block form submission.
-pub(super) fn install_barred_validation(
-    object: &JsObject,
-    cap: &ElCap,
-    ctx: &mut Context,
-) -> JsResult2<()> {
-    readonly(object, "willValidate", false, ctx)?;
-    readonly(object, "validationMessage", js_string!(""), ctx)?;
-    for name in ["checkValidity", "reportValidity"] {
-        let check = nf(
-            NativeFunction::from_copy_closure(|_, _, _| Ok(true.into())),
-            ctx,
-        );
-        object.create_data_property_or_throw(js_string!(name), check, ctx)?;
-    }
-    let setter = function(cap, set_custom_validity, ctx);
-    object.create_data_property_or_throw(js_string!("setCustomValidity"), setter, ctx)?;
-
-    let state = JsObject::with_object_proto(ctx.intrinsics());
-    state.define_property_or_throw(
-        JsSymbol::to_string_tag(),
-        PropertyDescriptor::builder()
-            .value(js_string!("ValidityState"))
-            .configurable(true)
-            .build(),
-        ctx,
-    )?;
-    for flag in [
-        "valueMissing",
-        "typeMismatch",
-        "patternMismatch",
-        "tooLong",
-        "tooShort",
-        "rangeUnderflow",
-        "rangeOverflow",
-        "stepMismatch",
-        "badInput",
-    ] {
-        readonly(&state, flag, false, ctx)?;
-    }
-    for (name, get) in [
-        ("customError", custom_error as Method),
-        ("valid", valid as Method),
-    ] {
-        let get = function(cap, get, ctx);
-        accessor(&state, name, get, None, ctx)?;
-    }
-    readonly(object, "validity", state, ctx)
 }
 
 fn value(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -160,28 +108,6 @@ pub(super) fn form(
     owner.map_or(Ok(JsValue::null()), |node| {
         element_obj(&cap.host, node, ctx).map(Into::into)
     })
-}
-
-fn set_custom_validity(
-    _: &JsValue,
-    args: &[JsValue],
-    cap: &ElCap,
-    ctx: &mut Context,
-) -> JsResult2<JsValue> {
-    let message = required_string(args, ctx)?;
-    cap.host
-        .doc
-        .borrow_mut()
-        .set_custom_form_error(cap.node, !message.is_empty());
-    Ok(JsValue::undefined())
-}
-
-fn custom_error(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(cap.host.doc.borrow().custom_form_error(cap.node).into())
-}
-
-fn valid(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok((!cap.host.doc.borrow().custom_form_error(cap.node)).into())
 }
 
 pub(super) fn reset(

@@ -193,7 +193,7 @@ fn transfer_subtree_moves_nodes_template_content_and_dom_state_without_reusing_i
     source.append_child(subtree, output);
     source.set_text_content(output, "default");
     source.set_output_value(output, "changed");
-    source.set_custom_form_error(output, true);
+    source.set_custom_form_error(output, "Keep this validation message".to_owned());
     source.mark_legacy_isindex(output);
     let template = source.create_element("template", Namespace::Html);
     source.append_child(subtree, template);
@@ -227,7 +227,7 @@ fn transfer_subtree_moves_nodes_template_content_and_dom_state_without_reusing_i
     assert_eq!(source.active_modal_dialog(), None);
     assert_eq!(source.top_open_dialog(), None);
     assert_eq!(source.take_details_toggles(), Vec::new());
-    assert!(!source.custom_form_error(output));
+    assert_eq!(source.custom_form_error(output), None);
     assert!(!source.is_legacy_isindex(output));
     assert!(matches!(destination.transfer_subtree_from(&mut source, subtree), Err(donnatella_dom::TransferError::InvalidRoot)));
     assert!(!source.is_live_node(subtree));
@@ -243,7 +243,7 @@ fn transfer_subtree_moves_nodes_template_content_and_dom_state_without_reusing_i
     assert_eq!(destination.parent(id(foreign)), Some(id(content)));
     assert_eq!(destination.parent(id(text)), Some(id(foreign)));
     assert_eq!(destination.output_default_value(id(output)), "default");
-    assert!(destination.custom_form_error(id(output)));
+    assert_eq!(destination.custom_form_error(id(output)), Some("Keep this validation message"));
     assert!(destination.is_legacy_isindex(id(output)));
     assert_eq!(destination.dialog_return_value(id(dialog)), "accepted");
     assert_eq!(destination.take_details_toggles(), vec![(id(details), false, true)]);
