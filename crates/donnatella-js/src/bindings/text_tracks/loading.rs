@@ -11,7 +11,7 @@ use std::sync::{
 use std::time::Duration;
 
 use donnatella_dom::{Document, NodeId, TextTrackMode};
-use donnatella_net::{Client, Url};
+use donnatella_net::Client;
 use donnatella_render::webvtt;
 
 use crate::DomHost;
@@ -38,14 +38,14 @@ pub(crate) struct TrackLoads {
 
 #[derive(PartialEq, Eq)]
 pub(in crate::bindings) enum Source {
-    Resolved(Url),
+    Resolved(webvtt::Source),
     Unavailable(Option<String>),
 }
 
 impl Source {
     fn new(doc: &Document, node: NodeId, opaque_origin: bool) -> Self {
         let attribute = doc.get_attribute(node, "src");
-        match attribute.and_then(|src| webvtt::resolve_source(doc, src, opaque_origin)) {
+        match webvtt::resolve_source(doc, node, opaque_origin) {
             Some(url) => Self::Resolved(url),
             None => Self::Unavailable(attribute.map(str::to_owned)),
         }
@@ -285,17 +285,17 @@ pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<usize> {
 }
 
 fn start_fetch(host: &DomHost, source: &Source) -> Option<Phase> {
-    let Source::Resolved(url) = source else {
+    let Source::Resolved(source) = source else {
         return Some(Phase::Ready(None));
     };
-    if url.scheme() == "data" {
-        return Some(Phase::Ready(webvtt::fetch(url, Client::default())));
+    if source.url.scheme() == "data" {
+        return Some(Phase::Ready(webvtt::fetch(source, Client::default())));
     }
     let workers = Arc::clone(&host.track_loads.workers);
     if workers.load(Ordering::Relaxed) >= FETCH_LIMIT {
         return None;
     }
-    let url = url.clone();
+    let source = source.clone();
     let client = Client {
         cookies: host.store.clone(),
         ..Client::default()
@@ -306,7 +306,7 @@ fn start_fetch(host: &DomHost, source: &Source) -> Option<Phase> {
     match std::thread::Builder::new()
         .name("webvtt-track".into())
         .spawn(move || {
-            let result = webvtt::fetch(&url, client);
+            let result = webvtt::fetch(&source, client);
             let _ = send.send(result);
             worker_count.fetch_sub(1, Ordering::Relaxed);
         }) {

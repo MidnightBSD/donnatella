@@ -6,9 +6,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub use settings::{CueSettings, LINE_ALIGN, POSITION_ALIGN, Region, SCROLL, TEXT_ALIGN, VERTICAL};
 
-use donnatella_dom::Document;
+use donnatella_dom::{Document, NodeId};
 use donnatella_html::webvtt::timestamp;
-use donnatella_net::{Client, Url};
+use donnatella_net::{Client, CorsMode, Url};
 
 #[derive(Debug)]
 pub struct Cue {
@@ -20,49 +20,100 @@ pub struct Cue {
     pub region: Option<Arc<Region>>,
 }
 
-/// Resolve a text track source without allowing a remote page or an opaque
-/// iframe to use a base URL to read a local file or a different origin.
-pub fn resolve_source(doc: &Document, src: &str, opaque_origin: bool) -> Option<Url> {
-    if src.trim().is_empty() {
+/// A track URL together with the policy of its document and media element.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub url: Url,
+    document_url: Option<Url>,
+    mode: CorsMode,
+    opaque_origin: bool,
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url
+            && self.mode == other.mode
+            && self.opaque_origin == other.opaque_origin
+            && match (&self.document_url, &other.document_url) {
+                (Some(a), Some(b)) => {
+                    a.scheme() == b.scheme() && a.host == b.host && a.port_or_default() == b.port_or_default()
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Source {}
+
+pub fn resolve_source(doc: &Document, track: NodeId, opaque_origin: bool) -> Option<Source> {
+    let src = doc.get_attribute(track, "src")?.trim();
+    if src.is_empty() {
         return None;
     }
-    let origin = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-    let base = crate::resolve_document_base(doc, origin.as_ref());
-    let url = Url::parse_with_base(src.trim(), base.as_ref()).ok()?;
+    let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+    let base = crate::resolve_document_base(doc, document_url.as_ref());
+    let url = Url::parse_with_base(src, base.as_ref()).ok()?;
+    let mode = match doc
+        .text_track_parent(track)
+        .and_then(|node| doc.get_attribute(node, "crossorigin"))
+    {
+        Some(value) if value.eq_ignore_ascii_case("use-credentials") => CorsMode::UseCredentials,
+        Some(_) => CorsMode::Anonymous,
+        None => CorsMode::SameOrigin,
+    };
     let allowed = match url.scheme() {
         "data" => true,
         "http" | "https" => {
-            !opaque_origin
-                && origin.as_ref().is_some_and(|origin| {
-                    origin.same_http_origin(&url)
-                        && url.username.is_empty()
-                        && url.password.is_none()
-                })
+            url.username.is_empty()
+                && url.password.is_none()
+                && (mode != CorsMode::SameOrigin
+                    || (!opaque_origin
+                        && document_url
+                            .as_ref()
+                            .is_some_and(|page| page.same_http_origin(&url))))
         }
         "file" => {
             !opaque_origin
-                && origin
+                && document_url
                     .as_ref()
-                    .is_some_and(|origin| origin.scheme() == "file" && origin.host == url.host)
+                    .is_some_and(|page| page.scheme() == "file" && page.host == url.host)
         }
         _ => false,
     };
-    allowed.then_some(url)
+    allowed.then_some(Source {
+        url,
+        document_url,
+        mode,
+        opaque_origin,
+    })
 }
 
-pub fn fetch(url: &Url, client: Client) -> Option<Vec<Cue>> {
+pub fn fetch(source: &Source, client: Client) -> Option<Vec<Cue>> {
+    let url = &source.url;
     // A data URL is decoded in memory by the network crate. Limit its encoded
     // size before decoding as well as the decoded size checked by parse().
     if url.scheme() == "data" && url.path.len() > 8 * 1024 * 1024 {
         return None;
     }
     let client = Client {
-        max_redirects: 0,
         timeout: Some(Duration::from_secs(10)),
         accept: Some("text/vtt,*/*;q=0.1".into()),
+        referer: source.document_url.as_ref().map(ToString::to_string),
         ..client
     };
-    let response = donnatella_net::fetch_with(&client, &url.to_string()).ok()?;
+    let response = if matches!(url.scheme(), "http" | "https") {
+        donnatella_net::fetch_cors_with(
+            &client,
+            url,
+            source.document_url.as_ref(),
+            source.mode,
+            source.opaque_origin,
+        )
+    } else {
+        donnatella_net::fetch_with(&client, &url.to_string())
+    }
+    .ok()?;
     if !(200..300).contains(&response.status) {
         return None;
     }

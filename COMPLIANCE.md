@@ -1217,11 +1217,18 @@ playback and the decoded frame after activation.
 
 Video displays one WebVTT subtitles or captions track. The player prefers
 an explicitly showing markup track and otherwise selects the first eligible
-default track. It reloads captions when the selected track's URL changes.
-A worker resolves the document base URL and accepts same-origin HTTP(S)
-with `text/vtt` or local files on local pages. Captions follow the playback
-clock and use plain text with wrapping and overlap handling. Redirects,
-cross-origin tracks, multiple caption overlays and cue styling remain open.
+default track. It reloads captions when the selected track source changes.
+Native captions and script-driven track loading share the same fetch
+policy. HTTP(S) responses require `text/vtt`. HTTP(S) redirects are checked
+at each hop, and the media element's `crossorigin` attribute controls
+whether a cross-origin request can proceed. Anonymous requests omit
+cookies once a cross-origin hop starts. Credentialed CORS requires an
+explicit allowed origin and `Access-Control-Allow-Credentials: true`.
+The track loader currently limits cookies to the initiator's same-site
+requests while the cookie jar lacks `SameSite=None` handling. Local
+track files are available to local documents. Captions follow the playback
+clock and use plain text with wrapping and overlap handling. Multiple
+caption overlays and cue styling remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1264,8 +1271,11 @@ shim used data URLs containing the original WebVTT bytes in place of
 blob or relative URLs. GTK verified the three list notifications,
 same-origin HTTP WebVTT loading, cue fragments, parsed settings and
 regions, and an error for a response with the wrong MIME type. These
-tests avoid playback. Cross-origin track requests, redirects,
-source-abort event ordering, visual cue and region layout, shared
+tests avoid playback. An additional GTK loopback matrix passed 50 media
+track CORS cases, including 44 adapted WPT scenarios. The loopback server
+used two ports for separate origins, served `text/vtt`, and returned the
+matching `null` origin on allowed redirects with a tainted origin.
+Source-abort event ordering, visual cue and region layout, shared
 `EventTarget` prototype support, and playback-driven active cues remain
 open.
 Scripted playback, runtime media state, autoplay, streaming manifests,

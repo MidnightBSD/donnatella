@@ -1,19 +1,19 @@
 //! Default subtitle and caption tracks for HTML video.
 
 use donnatella_dom::{Document, NodeId};
-use donnatella_net::{Client, Url};
+use donnatella_net::Client;
 use donnatella_render::webvtt;
 
-pub(super) use webvtt::{Cue, active_text};
+pub(super) use webvtt::{Cue, Source, active_text};
 
-pub(super) fn default_track(doc: &Document, video: NodeId) -> Option<Url> {
+pub(super) fn default_track(doc: &Document, video: NodeId) -> Option<Source> {
     let track = doc.showing_caption_track(video)?;
-    webvtt::resolve_source(doc, doc.get_attribute(track, "src")?, false)
+    webvtt::resolve_source(doc, track, false)
 }
 
-pub(super) fn fetch(url: &Url) -> Option<Vec<Cue>> {
+pub(super) fn fetch(source: &Source) -> Option<Vec<Cue>> {
     webvtt::fetch(
-        url,
+        source,
         Client {
             cookies: Some(crate::store()),
             ..Client::default()
@@ -55,7 +55,7 @@ mod tests {
         doc.url = Some("https://example.test/media/page.html".into());
         let select = |id| default_track(&doc, doc.get_element_by_id(id).unwrap());
         assert_eq!(
-            select("v").unwrap().to_string(),
+            select("v").unwrap().url.to_string(),
             "https://example.test/assets/en.vtt"
         );
         assert!(select("cross").is_none());
@@ -73,12 +73,12 @@ mod tests {
         let video = doc.get_element_by_id("v").unwrap();
         let tracks: Vec<_> = doc.media_tracks(video).collect();
         assert_eq!(
-            default_track(&doc, video).unwrap().to_string(),
+            default_track(&doc, video).unwrap().url.to_string(),
             "https://example.test/media/en.vtt"
         );
         doc.set_text_track_mode(tracks[1], TextTrackMode::Showing);
         assert_eq!(
-            default_track(&doc, video).unwrap().to_string(),
+            default_track(&doc, video).unwrap().url.to_string(),
             "https://example.test/media/fr.vtt"
         );
         doc.set_text_track_mode(tracks[0], TextTrackMode::Disabled);

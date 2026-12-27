@@ -440,13 +440,13 @@ impl WebView {
     }
 
     pub(crate) fn sync_media_element(
-        &self, current: impl FnOnce(&crate::media::Request) -> Option<([f64; 4], Option<donnatella_net::Url>)>,
+        &self, current: impl FnOnce(&crate::media::Request) -> Option<([f64; 4], Option<donnatella_render::webvtt::Source>)>,
     ) {
         let mut media = self.imp().media.borrow_mut();
         if let Some(player) = media.as_mut() {
             if let Some((bounds, captions)) = current(&player.request) {
                 player.bounds = bounds;
-                player.set_caption_url(captions);
+                player.set_caption_source(captions);
             } else {
                 media.take();
             }

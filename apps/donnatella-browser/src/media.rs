@@ -20,7 +20,7 @@ pub(crate) struct Request {
     kind: Kind,
     muted: bool,
     looped: bool,
-    pub(crate) caption_url: Option<Url>,
+    pub(crate) caption_source: Option<captions::Source>,
 }
 
 impl Request {
@@ -119,7 +119,7 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
         kind,
         muted: doc.has_attribute(node, "muted"),
         looped: doc.has_attribute(node, "loop"),
-        caption_url: if !embedded && kind == Kind::Video {
+        caption_source: if !embedded && kind == Kind::Video {
             captions::default_track(doc, node)
         } else {
             None
@@ -217,7 +217,7 @@ pub(crate) struct Player {
     kind: Kind,
     looped: bool,
     ended: bool,
-    caption_url: Option<Url>,
+    caption_source: Option<captions::Source>,
     pending_captions: Option<mpsc::Receiver<Option<Vec<captions::Cue>>>>,
     captions: Vec<captions::Cue>,
     caption_text: String,
@@ -266,24 +266,24 @@ impl Player {
             kind: request.kind,
             looped: request.looped,
             ended: false,
-            caption_url: None,
+            caption_source: None,
             pending_captions: None,
             captions: Vec::new(),
             caption_text: String::new(),
         };
         player.toggle()?;
-        player.set_caption_url(request.caption_url.clone());
+        player.set_caption_source(request.caption_source.clone());
         Ok(player)
     }
 
-    pub(crate) fn set_caption_url(&mut self, selected: Option<Url>) {
-        if self.caption_url == selected {
+    pub(crate) fn set_caption_source(&mut self, selected: Option<captions::Source>) {
+        if self.caption_source == selected {
             return;
         }
         // Dropping the old receiver discards responses from a previous selection.
         self.caption_text.clear();
         self.captions.clear();
-        self.caption_url = selected.clone();
+        self.caption_source = selected.clone();
         self.pending_captions = selected.map(|url| {
             let (sender, receiver) = mpsc::channel();
             crate::spawn_worker(move || {

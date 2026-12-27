@@ -23,7 +23,7 @@ pub mod sync_io;
 pub mod url;
 
 pub use client::{
-    fetch, fetch_http_with, fetch_with, fetch_with_version, post_with, request_same_origin,
+    fetch, fetch_cors_with, CorsMode, fetch_http_with, fetch_with, fetch_with_version, post_with, request_same_origin,
     set_thread_referer, Client, FetchResponse,
 };
 pub use error::{Error, Result};

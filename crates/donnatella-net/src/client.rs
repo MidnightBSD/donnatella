@@ -7,6 +7,9 @@
 //! - [`post_with`] submits a request body over HTTP/1.x
 //! - redirects (301/302/303/307/308) are followed up to `max_redirects`
 
+mod cors;
+pub use cors::{CorsMode, fetch_cors_with};
+
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -33,6 +36,8 @@ pub struct Client {
     /// Explicit `Referer` for requests made with this client. When None,
     /// the thread referer set with [`set_thread_referer`] is used.
     pub referer: Option<String>,
+    /// Serialized request origin for CORS requests.
+    pub origin: Option<String>,
     /// `Accept` header value; None sends `*/*`. Front ends set the
     /// resource-appropriate value (e.g. `text/css,*/*;q=0.1` for
     /// stylesheets, an image list for images) like browsers do.
@@ -52,6 +57,7 @@ impl Default for Client {
             forced_version: None,
             cookies: None,
             referer: None,
+            origin: None,
             accept: None,
             accept_language: "en-US,en;q=0.9".to_string(),
         }
@@ -564,6 +570,9 @@ fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &C
             client.accept.as_deref().unwrap_or("*/*"),
         );
         req.header("Accept-Language", &client.accept_language);
+        if let Some(origin) = &client.origin {
+            req.header("Origin", origin);
+        }
         if let Some(referer) = referer_for(client, url) {
             req.header("Referer", &referer);
         }

@@ -1026,7 +1026,7 @@ fn build_ui(app: &Application) {
                             tab.webview.sync_media_element(|request| {
                                 let current = with_document(&tab.page, |doc| request.current(doc)).flatten()?;
                                 let (x, y, width, height) = control_rect(&tab.page, current.node)?;
-                                Some(([x, y, width, height], current.caption_url))
+                                Some(([x, y, width, height], current.caption_source))
                             });
                             let label = if title.is_empty() {
                                 tab.page.borrow().url.clone()

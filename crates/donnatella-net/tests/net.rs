@@ -883,3 +883,67 @@ fn decodes_gzip_and_deflate_responses() {
     let resp = fetch_with(&Client::default(), &format!("http://127.0.0.1:{}/", port)).unwrap();
     assert_eq!(resp.body, b"hello deflate");
 }
+
+#[test]
+fn anonymous_cors_redirect_checks_each_origin_and_drops_credentials_after_crossing() {
+    use donnatella_net::{CorsMode, fetch_cors_with};
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_address = first.local_addr().unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second_address = second.local_addr().unwrap();
+
+    let origin = format!("http://{first_address}");
+    let first_server = thread::spawn(move || {
+        let (mut start, _) = first.accept().unwrap();
+        let request = capture_request(&mut start);
+        assert_eq!(request.header("Origin"), None);
+        assert_eq!(request.header("Cookie"), Some("seed=yes"));
+        write!(start, "HTTP/1.1 302 Found\r\nLocation: http://{second_address}/hop\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let (mut end, _) = first.accept().unwrap();
+        let request = capture_request(&mut end);
+        assert_eq!(request.header("Origin"), Some("null"));
+        assert_eq!(request.header("Cookie"), None);
+        end.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: null\r\nSet-Cookie: final=ignored; Path=/\r\nContent-Length: 2\r\n\r\nok").unwrap();
+    });
+
+    let expected_origin = origin.clone();
+    let second_server = thread::spawn(move || {
+        let (mut hop, _) = second.accept().unwrap();
+        let request = capture_request(&mut hop);
+        assert_eq!(request.header("Origin"), Some(expected_origin.as_str()));
+        assert_eq!(request.header("Cookie"), None);
+        write!(hop, "HTTP/1.1 302 Found\r\nAccess-Control-Allow-Origin: *\r\nSet-Cookie: hop=ignored; Path=/\r\nLocation: http://{first_address}/end\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+
+    let cookies = Arc::new(donnatella_storage::Store::in_memory().unwrap());
+    let start = Url::parse(&format!("{origin}/start")).unwrap();
+    cookies.store_set_cookie(&start.to_string(), "seed=yes; Path=/");
+    let client = Client { cookies: Some(cookies.clone()), ..post_test_client() };
+    let result = fetch_cors_with(&client, &start, Some(&start), CorsMode::Anonymous, false).unwrap();
+    assert!(result.crossed_origin);
+    assert_eq!(result.body, b"ok");
+    assert_eq!(cookies.cookie_header(&start.to_string()).as_deref(), Some("seed=yes"));
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
+#[test]
+fn same_origin_subresource_refuses_cross_origin_redirect_before_network_io() {
+    use donnatella_net::{CorsMode, fetch_cors_with};
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_address = first.local_addr().unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second_address = second.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut start, _) = first.accept().unwrap();
+        capture_request(&mut start);
+        write!(start, "HTTP/1.1 302 Found\r\nLocation: http://{second_address}/blocked\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+
+    let start = Url::parse(&format!("http://{first_address}/start")).unwrap();
+    let result = fetch_cors_with(&post_test_client(), &start, Some(&start), CorsMode::SameOrigin, false);
+    assert!(matches!(result, Err(Error::Http(message)) if message == "cross-origin subresource refused"));
+    second.set_nonblocking(true).unwrap();
+    assert!(matches!(second.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    server.join().unwrap();
+}
