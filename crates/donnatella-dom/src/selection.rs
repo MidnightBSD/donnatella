@@ -18,6 +18,33 @@ impl Document {
         options_in_children(self, select)
     }
 
+    /// The first matching datalist in the input's own tree.
+    pub fn input_datalist(&self, input: NodeId) -> Option<NodeId> {
+        if !self.is_html_element(input, "input") {
+            return None;
+        }
+        self.get_attribute(input, "list")
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.get_element_by_id_in_tree(self.tree_root(input), id))
+            .filter(|&node| self.is_html_element(node, "datalist"))
+    }
+
+    /// HTML option descendants in tree order, including disabled options.
+    pub fn datalist_options(&self, list: NodeId) -> Vec<NodeId> {
+        if !self.is_html_element(list, "datalist") {
+            return Vec::new();
+        }
+        let mut options = Vec::new();
+        let mut pending: Vec<_> = self.children(list).iter().rev().copied().collect();
+        while let Some(node) = pending.pop() {
+            if self.is_html_element(node, "option") {
+                options.push(node);
+            }
+            pending.extend(self.children(node).iter().rev().copied());
+        }
+        options
+    }
+
     pub(crate) fn selectedness(&self, option: NodeId) -> bool {
         self.option_states.get(&option).map_or_else(
             || self.has_attribute(option, "selected"),
@@ -47,6 +74,12 @@ impl Document {
             node = parent;
         }
         None
+    }
+
+    /// An option is associated through its owning select, never through a datalist.
+    pub fn option_form(&self, option: NodeId) -> Option<NodeId> {
+        let select = self.option_select(option)?;
+        self.form_owner(select)
     }
 
     pub(crate) fn select_affected_by_option_subtree(&self, node: NodeId) -> Option<NodeId> {

@@ -7,7 +7,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Interface {
+pub(crate) enum Interface {
     Html,
     Head,
     Body,
@@ -59,6 +59,11 @@ pub(super) enum Interface {
     Input,
     Select,
     Option,
+    OptGroup,
+    Datalist,
+    Output,
+    Progress,
+    Meter,
     SelectedContent,
     Template,
     Slot,
@@ -121,6 +126,11 @@ impl Interface {
             "input" => Some(Self::Input),
             "select" => Some(Self::Select),
             "option" => Some(Self::Option),
+            "optgroup" => Some(Self::OptGroup),
+            "datalist" => Some(Self::Datalist),
+            "output" => Some(Self::Output),
+            "progress" => Some(Self::Progress),
+            "meter" => Some(Self::Meter),
             "selectedcontent" => Some(Self::SelectedContent),
             "template" => Some(Self::Template),
             "slot" => Some(Self::Slot),
@@ -436,6 +446,13 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Option, "HTMLOptionElement", &[
             disabled, ("defaultSelected", "selected", Boolean),
         ][..]),
+        (Interface::OptGroup, "HTMLOptGroupElement", &[disabled, ("label", "label", DomString)][..]),
+        (Interface::Datalist, "HTMLDataListElement", &[][..]),
+        (Interface::Progress, "HTMLProgressElement", &[][..]),
+        (Interface::Meter, "HTMLMeterElement", &[][..]),
+        (Interface::Output, "HTMLOutputElement", &[
+            name, ("htmlFor", "for", TokenList(token_list::OUTPUT_FOR)),
+        ][..]),
         (Interface::SelectedContent, "HTMLSelectedContentElement", &[][..]),
         (Interface::Template, "HTMLTemplateElement", &[
             ("shadowRootMode", "shadowrootmode", Enumerated(&["open", "closed"], "")),
@@ -625,6 +642,13 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             super::selection::install(prototype, interface, ctx)?;
         } else if interface == Interface::Option {
             super::selection::install(prototype, interface, ctx)?;
+        } else if interface == Interface::Output {
+            super::output::install(prototype, ctx)?;
+            super::validation::install_output_prototype(prototype, ctx)?;
+        } else if interface == Interface::Datalist {
+            install_accessors(prototype, interface, &[("options", super::table::datalist_options, None)], ctx)?;
+        } else if matches!(interface, Interface::Progress | Interface::Meter) {
+            crate::gauge::install(prototype, interface, ctx)?;
         } else if interface == Interface::Textarea {
             super::textarea::install(prototype, ctx)?;
         }
@@ -868,6 +892,34 @@ fn parse_unsigned(value: &str) -> Option<i32> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(value.len());
     value[..end].parse().ok()
+}
+
+pub(super) fn bound_method(interface: Interface, method: super::ElementGetter) -> NativeFunction {
+    NativeFunction::from_copy_closure(move |this, args, ctx| {
+        let (host, node) = receiver(this, interface, ctx)?;
+        let cap = ElCap::new(host, node);
+        let result = method(this, args, &cap, ctx);
+        super::schedule_dom_updates(&cap.current().host, ctx);
+        result
+    })
+}
+
+pub(crate) fn install_accessors(
+    prototype: &JsObject,
+    interface: Interface,
+    attributes: &[(&str, super::ElementGetter, Option<super::ElementGetter>)],
+    ctx: &mut Context,
+) -> JsResult2<()> {
+    for &(name, get, set) in attributes {
+        let get = FunctionObjectBuilder::new(ctx.realm(), bound_method(interface, get))
+            .name(js_string!(format!("get {name}"))).build();
+        let set = set.map(|method| {
+            FunctionObjectBuilder::new(ctx.realm(), bound_method(interface, method))
+                .name(js_string!(format!("set {name}"))).length(1).build().into()
+        });
+        super::define_accessor(prototype, name, get.into(), set, ctx)?;
+    }
+    Ok(())
 }
 
 pub(super) fn receiver(

@@ -213,19 +213,9 @@ fn create_body(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> Js
     create_table_child(cap, ctx, "tbody")
 }
 
-/// Install the stable live option collection exposed by HTMLDataListElement.
-pub(super) fn install_datalist_options(
-    object: &JsObject,
-    cap: &ElCap,
-    ctx: &mut Context,
-) -> JsResult2<()> {
-    let descriptor = PropertyDescriptor::builder()
-        .value(new_collection(cap, Collection::DatalistOptions, ctx)?)
-        .configurable(true)
-        .build();
-    object
-        .define_property_or_throw(js_string!("options"), descriptor, ctx)
-        .map(|_| ())
+pub(super) fn datalist_options(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let element = element_obj(&cap.host, cap.node, ctx)?;
+    associated_collection(&element, cap, Collection::DatalistOptions, ctx)
 }
 
 pub(super) fn install_select_collections(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
@@ -327,10 +317,7 @@ impl Collection {
                 .collect();
         }
         if matches!(self, Self::DatalistOptions) {
-            return descendant_elements(doc, root)
-                .into_iter()
-                .filter(|&node| html_name(doc, node) == Some("option"))
-                .collect();
+            return doc.datalist_options(root);
         }
         if self.writable_indices() {
             return doc.select_option_nodes(root);
@@ -716,7 +703,7 @@ pub(super) fn class_collection(cap: &ElCap, name: &str, ctx: &mut Context) -> Js
     new_collection(cap, Collection::Classes(classes), ctx)
 }
 
-pub(super) fn labels(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+pub(crate) fn labels(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     if !cap.host.doc.borrow().is_labelable(cap.node) {
         return Ok(JsValue::null());
     }

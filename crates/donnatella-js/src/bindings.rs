@@ -1,10 +1,10 @@
 //! JS bindings: builds the `document`, element, `console`, `location` and
 //! timer objects on top of a [`DomHost`].
 
-mod metadata;
+pub(crate) mod metadata;
 mod output;
 mod token_list;
-mod table;
+pub(crate) mod table;
 pub(crate) mod text_tracks;
 pub(crate) mod media_playback;
 mod geometry;
@@ -603,8 +603,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let is_textarea = host.doc.borrow().is_html_element(node, "textarea");
     let (
-        is_dialog, has_open, is_image, is_canvas, is_progress, is_meter,
-        is_output, is_form, is_label, is_input, is_datalist, is_option, is_select, has_labels,
+        is_dialog, has_open, is_image, is_canvas,
+        is_form, is_label, is_input, is_select, has_labels,
     ) = {
         let doc = host.doc.borrow();
         let is_dialog = doc.is_html_element(node, "dialog");
@@ -613,14 +613,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             is_dialog || doc.is_html_element(node, "details"),
             doc.is_html_element(node, "img"),
             doc.is_html_element(node, "canvas"),
-            doc.is_html_element(node, "progress"),
-            doc.is_html_element(node, "meter"),
-            doc.is_html_element(node, "output"),
             doc.is_html_element(node, "form"),
             doc.is_html_element(node, "label"),
             doc.is_html_element(node, "input"),
-            doc.is_html_element(node, "datalist"),
-            doc.is_html_element(node, "option"),
             doc.is_html_element(node, "select"),
             doc.is_labelable(node) || doc.is_html_element(node, "input"),
         )
@@ -814,7 +809,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("classList", el_get_class_list, None)?;
         accessor("style", el_get_style, None)?;
         if !is_textarea && !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param
-            | metadata::Interface::ListItem | metadata::Interface::Button)) {
+            | metadata::Interface::ListItem | metadata::Interface::Button | metadata::Interface::Output
+            | metadata::Interface::Progress | metadata::Interface::Meter | metadata::Interface::Option)) {
             accessor("value", el_get_value, Some(el_set_value))?;
         }
         if is_input || is_select || is_textarea
@@ -828,7 +824,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("control", el_get_labeled_control, None)?;
             accessor("form", el_get_label_form, None)?;
         }
-        if has_labels {
+        if has_labels && !matches!(metadata, Some(metadata::Interface::Output | metadata::Interface::Progress | metadata::Interface::Meter)) {
             accessor("labels", table::labels, None)?;
         }
         if metadata == Some(metadata::Interface::Legend) {
@@ -838,9 +834,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("list", el_get_datalist, None)?;
             accessor("files", file_list::get, Some(file_list::set))?;
         }
-        if is_option {
-            accessor("label", el_get_option_label, None)?;
-        }
         if is_input || is_select || is_textarea {
             accessor("required", el_get_required, Some(el_set_required))?;
         }
@@ -849,18 +842,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if is_input || is_textarea {
             accessor("readOnly", el_get_read_only, Some(el_set_read_only))?;
-        }
-        if is_progress || is_meter {
-            use crate::gauge;
-            accessor("max", gauge::max, Some(gauge::set_max))?;
-            if is_progress {
-                accessor("position", gauge::position, None)?;
-            } else {
-                accessor("min", gauge::min, Some(gauge::set_min))?;
-                accessor("low", gauge::low, Some(gauge::set_low))?;
-                accessor("high", gauge::high, Some(gauge::set_high))?;
-                accessor("optimum", gauge::optimum, Some(gauge::set_optimum))?;
-            }
         }
         accessor("checked", el_get_checked, Some(el_set_checked))?;
         if is_canvas {
@@ -881,7 +862,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("ontoggle", el_get_toggle, Some(el_set_toggle))?;
         }
         if !matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset
-            | metadata::Interface::Link | metadata::Interface::Style)) {
+            | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::OptGroup | metadata::Interface::Option)) {
             accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
         }
         if !matches!(metadata, Some(metadata::Interface::Base | metadata::Interface::Link)) {
@@ -913,7 +894,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
 
         if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame | metadata::Interface::Applet
-            | metadata::Interface::Form | metadata::Interface::Button | metadata::Interface::Fieldset)) {
+            | metadata::Interface::Form | metadata::Interface::Button | metadata::Interface::Fieldset | metadata::Interface::Output)) {
             accessor("name", el_get_name, Some(el_set_name))?;
         }
         if is_form {
@@ -923,7 +904,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("type", el_get_fieldset_type, None)?;
         } else if !is_textarea && !is_select && !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
             | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button
-            | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::Script)) {
+            | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::Script | metadata::Interface::Output)) {
             accessor("type", el_get_type, Some(el_set_type))?;
         }
         if host.doc.borrow().template_content(node).is_some() {
@@ -950,18 +931,12 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     if matches!(host.doc.borrow().kind(node), NodeKind::Doctype { .. }) {
         install_doctype_properties(&obj, &cap, ctx)?;
     }
-    if is_output {
-        output::install(&obj, &cap, ctx)?;
-    }
-    if is_input || is_select || is_output || is_textarea
+    if is_input || is_select || is_textarea
         || matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset | metadata::Interface::Object)) {
         validation::install(&obj, &cap, is_input, ctx)?;
     }
     if let Some(part) = part {
         table::install(&obj, &cap, part, ctx)?;
-    }
-    if is_datalist {
-        table::install_datalist_options(&obj, &cap, ctx)?;
     }
     if is_select {
         table::install_select_collections(&obj, &cap, ctx)?;
@@ -1887,15 +1862,6 @@ fn el_set_open(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) 
 
 fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    if let Some(value) = crate::gauge::value(&doc, cap.node) {
-        return Ok(value.into());
-    }
-    if doc.is_html_element(cap.node, "option") {
-        let value = doc.get_attribute(cap.node, "value")
-            .map(str::to_owned)
-            .unwrap_or_else(|| doc.text_content(cap.node).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
-        return Ok(JsValue::from(JsString::from(value)));
-    }
     if doc.is_html_element(cap.node, "select") {
         let value = doc.select_options(cap.node).into_iter()
             .find(|option| option.selected).map_or_else(String::new, |option| option.value);
@@ -1917,9 +1883,6 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
 }
 
 fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if crate::gauge::value(&cap.host.doc.borrow(), cap.node).is_some() {
-        return crate::gauge::set_number(args, cap, ctx, "value");
-    }
     let v = arg_string(args, 0, ctx)?;
     let mut doc = cap.host.doc.borrow_mut();
     if doc.is_input_type(cap.node, "file") {
@@ -1993,13 +1956,7 @@ fn el_get_src(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> 
 }
 
 fn el_get_datalist(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let list = {
-        let doc = cap.host.doc.borrow();
-        doc.get_attribute(cap.node, "list")
-            .filter(|id| !id.is_empty())
-            .and_then(|id| doc.get_element_by_id_in_tree(doc.tree_root(cap.node), id))
-            .filter(|&node| doc.is_html_element(node, "datalist"))
-    };
+    let list = cap.host.doc.borrow().input_datalist(cap.node);
     match list {
         Some(node) => node_to_js(&cap.host, node, ctx),
         None => Ok(JsValue::null()),
@@ -2029,14 +1986,6 @@ fn el_get_legend_form(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context
 
 fn el_get_fieldset_type(_: &JsValue, _: &[JsValue], _: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(js_string!("fieldset").into())
-}
-
-fn el_get_option_label(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    let label = doc.get_attribute(cap.node, "label")
-        .map(str::to_owned)
-        .unwrap_or_else(|| doc.text_content(cap.node).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
-    Ok(JsValue::from(JsString::from(label)))
 }
 
 fn el_get_required(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {

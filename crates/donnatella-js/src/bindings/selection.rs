@@ -3,7 +3,7 @@
 use super::metadata::{Interface, receiver};
 use super::{
     Attribute, Cap, Context, ElCap, FunctionObjectBuilder, JsObject, JsResult2, JsValue,
-    NativeFunction, PropertyDescriptor, element_cap, is_descendant, js_string, node_to_js,
+    NativeFunction, PropertyDescriptor, element_cap, element_obj, is_descendant, js_string, node_to_js,
 };
 use boa_engine::JsNativeError;
 use donnatella_dom::NodeId;
@@ -94,6 +94,14 @@ pub(super) fn install(prototype: &JsObject, interface: Interface, ctx: &mut Cont
         }
         prototype.define_property_or_throw(js_string!(name), descriptor.build(), ctx)?;
     }
+    if interface == Interface::Option {
+        super::metadata::install_accessors(prototype, interface, &[
+            ("text", option_text, Some(set_option_text)),
+            ("value", option_value, Some(set_option_value)),
+            ("label", option_label, Some(set_option_label)),
+            ("form", option_form, None),
+        ], ctx)?;
+    }
     if interface == Interface::Select {
         install_collection_mutators(prototype, false, ctx)?;
         let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, _, ctx| {
@@ -115,6 +123,55 @@ pub(super) fn install(prototype: &JsObject, interface: Interface, ctx: &mut Cont
         }
     }
     Ok(())
+}
+
+fn option_text(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(js_string!(cap.host.doc.borrow().option_text(cap.node)).into())
+}
+
+fn option_attribute(cap: &ElCap, name: &str) -> JsValue {
+    let doc = cap.host.doc.borrow();
+    js_string!(doc.content_attribute(cap.node, name).map(str::to_owned)
+        .unwrap_or_else(|| doc.option_text(cap.node))).into()
+}
+
+fn option_value(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(option_attribute(cap, "value"))
+}
+
+fn option_label(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(option_attribute(cap, "label"))
+}
+
+fn set_option_text(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let text = super::required_string(args, ctx)?;
+    let cap = cap.current();
+    cap.host.doc.borrow_mut().set_text_content(cap.node, &text);
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn set_option_attribute(args: &[JsValue], cap: &ElCap, ctx: &mut Context, name: &str) -> JsResult2<JsValue> {
+    let value = super::required_string(args, ctx)?;
+    let cap = cap.current();
+    cap.host.doc.borrow_mut().set_attribute_ns(cap.node, donnatella_dom::Attribute {
+        name: name.to_owned(), value, prefix: None, namespace: None,
+    });
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn set_option_value(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    set_option_attribute(args, cap, ctx, "value")
+}
+
+fn set_option_label(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    set_option_attribute(args, cap, ctx, "label")
+}
+
+fn option_form(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let form = cap.host.doc.borrow().option_form(cap.node);
+    form.map_or(Ok(JsValue::null()), |node| element_obj(&cap.host, node, ctx).map(Into::into))
 }
 
 pub(super) fn install_collection_mutators(prototype: &JsObject, collection: bool, ctx: &mut Context) -> JsResult2<()> {

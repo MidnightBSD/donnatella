@@ -1561,8 +1561,9 @@ state. Outputs are excluded from submitted entries and from constraint
 validation. Custom validity is reflected in `validity` without affecting
 validation or displaying an error message.
 
-`htmlFor` is a stable token list with live value and indexed access. The
-`labels` getter returns a snapshot. All 11 assertions across the four
+`HTMLOutputElement` exposes the value, form owner, and validation API on
+its prototype. `htmlFor` is a stable token list with live value and
+indexed access. `labels` returns a live NodeList. All 11 assertions across the four
 output WPT fixtures at revision `078ddfbdf5` passed with the headless script
 adapter. This includes a live `getElementsByClassName()` regression after
 removing a descendant. An isolated GTK check verified that clicking
@@ -1575,9 +1576,9 @@ supports determinate and indeterminate states, a normalized `position`,
 `:indeterminate`, and CSS `accent-color`. Meter renders its clamped value
 over the configured range and uses distinct colors for the three quality
 regions. Both honor CSS dimensions and direction, and `appearance: none`
-suppresses their widget painting. Scripts can read or set their numeric
-attributes. The `labels` getter returns an array snapshot of the associated
-explicit and implicit labels.
+suppresses their widget painting. `HTMLProgressElement` and
+`HTMLMeterElement` expose their numeric properties and live NodeLists of
+associated labels on their respective prototypes.
 
 At WPT revision `078ddfbdf5`, three static gauge reftest pairs matched
 pixel-for-pixel and four appearance mismatch pairs were distinct. The six
@@ -1587,6 +1588,29 @@ A headless color check covered RTL fill, indeterminate fill, the three meter
 regions, and suppression with `appearance: none`. Indeterminate progress
 uses a static indicator, and the GTK accessibility tree has no gauge
 widgets yet.
+
+## Datalists, option groups, and options
+
+`HTMLDataListElement.options` provides a stable live HTMLCollection.
+The `input.list` property and native suggestions use the first matching
+ID in the input's own tree. Suggestions skip disabled or empty values
+and use the same option text as the DOM.
+
+`HTMLOptGroupElement` reflects `disabled` and `label`. The native select
+popup groups its options under the caption from a leading `legend` or
+the group's label. Disabled groups disable their options, including
+for CSS `:disabled` and keyboard selection. `HTMLOptionElement` reflects
+label and value when present and uses normalized option text otherwise.
+The text getter excludes script and HTML image descendants. The form
+getter follows the option's owning select.
+
+All 217 selected WPT assertions for datalists, option groups, options,
+outputs, progress, and meters at `078ddfbdf5` passed in the headless
+assertion harness. Prototype branding and live associations were also
+checked in HTML4, HTML5, and XHTML. An isolated GTK fixture verified
+visible group headings, a legend overriding its group's label, keyboard
+navigation past a disabled group in a tab and an iframe, and a submitted
+datalist suggestion.
 
 ## HTML canvas
 

@@ -22,6 +22,8 @@ impl RangeValidity {
 #[derive(Debug, PartialEq, Eq)]
 pub struct SelectOption {
     pub node: NodeId,
+    /// The containing optgroup and its displayed caption, when grouped.
+    pub group: Option<(NodeId, String)>,
     pub label: String,
     pub value: String,
     pub selected: bool,
@@ -135,11 +137,15 @@ impl Document {
         }
     }
 
+    pub fn supports_disabled_state(&self, node: NodeId) -> bool {
+        matches!(self.html_form_tag(node), Some("button" | "fieldset" | "input" | "optgroup" | "option" | "select" | "textarea"))
+    }
+
     pub fn form_control_disabled(&self, control: NodeId) -> bool {
-        let tag = self.html_form_tag(control);
-        if !matches!(tag, Some("button" | "fieldset" | "input" | "optgroup" | "option" | "select" | "textarea")) {
+        if !self.supports_disabled_state(control) {
             return false;
         }
+        let tag = self.html_form_tag(control);
         if self.has_attribute(control, "disabled") {
             return true;
         }
@@ -226,13 +232,14 @@ impl Document {
         }
     }
 
-    fn option_text(&self, option: NodeId) -> String {
+    pub fn option_text(&self, option: NodeId) -> String {
         let mut text = String::new();
         let mut pending: Vec<_> = self.children(option).iter().rev().copied().collect();
         while let Some(node) = pending.pop() {
             match self.kind(node) {
                 NodeKind::Text { data } | NodeKind::Cdata { data } => text.push_str(data),
                 NodeKind::Element { name, namespace: Namespace::Html | Namespace::Svg, .. } if name == "script" => {}
+                NodeKind::Element { name, namespace: Namespace::Html, .. } if name == "img" => {}
                 _ => pending.extend(self.children(node).iter().rev().copied()),
             }
         }
@@ -255,13 +262,28 @@ impl Document {
         let options = self.select_option_nodes(select);
         let multiple = self.has_attribute(select, "multiple");
         let selected = if multiple { None } else { self.single_selected_option(select, &options) };
+        let mut groups = std::collections::HashMap::new();
         options.into_iter().map(|node| {
+            let group = std::iter::successors(self.parent(node), |&parent| self.parent(parent))
+                .take_while(|&parent| parent != select)
+                .find(|&parent| self.is_html_element(parent, "optgroup"))
+                .map(|group| {
+                    let label = groups.entry(group).or_insert_with(|| {
+                        self.children(group).iter().copied()
+                            .find(|&child| self.is_element(child))
+                            .filter(|&child| self.is_html_element(child, "legend"))
+                            .map(|legend| self.text_content(legend))
+                            .unwrap_or_else(|| self.content_attribute(group, "label").unwrap_or_default().to_owned())
+                    });
+                    (group, label.clone())
+                });
             let text = self.option_text(node);
-            let label = self.get_attribute(node, "label").filter(|label| !label.is_empty());
+            let label = self.content_attribute(node, "label").filter(|label| !label.is_empty());
             SelectOption {
                 node,
+                group,
                 label: label.unwrap_or(&text).to_owned(),
-                value: self.get_attribute(node, "value").unwrap_or(&text).to_owned(),
+                value: self.content_attribute(node, "value").unwrap_or(&text).to_owned(),
                 selected: if multiple { self.selectedness(node) } else { selected == Some(node) },
                 disabled: self.form_control_disabled(node),
             }

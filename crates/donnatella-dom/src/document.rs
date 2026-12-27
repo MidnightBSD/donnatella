@@ -964,6 +964,13 @@ impl Document {
             .map(|a| a.value.as_str())
     }
 
+    /// Read an unnamespaced content attribute by its local name.
+    pub fn content_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+        self.attributes(id)?.iter()
+            .find(|attribute| attribute.namespace.is_none() && attribute.name == name)
+            .map(|attribute| attribute.value.as_str())
+    }
+
     pub fn has_attribute(&self, id: NodeId, name: &str) -> bool {
         self.get_attribute(id, name).is_some()
     }

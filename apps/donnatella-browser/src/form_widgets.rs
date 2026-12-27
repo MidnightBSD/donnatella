@@ -161,11 +161,15 @@ pub(crate) fn show_select(
     popover.set_child(Some(&scroller));
 
     let focus_row = if multiple {
+        let mut group = None;
         let callback = Rc::new(callback);
         let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         for choice in choices {
+            if let Some(heading) = new_option_group_heading(&choice, &mut group) {
+                list.append(&heading);
+            }
             let item = gtk4::CheckButton::new();
-            item.set_child(Some(&option_label(&choice.label)));
+            item.set_child(Some(&select_option_label(&choice)));
             item.set_active(choice.selected);
             item.set_sensitive(!choice.disabled);
             let callback = Rc::clone(&callback);
@@ -177,9 +181,10 @@ pub(crate) fn show_select(
     } else {
         let list = gtk4::ListBox::new();
         list.set_activate_on_single_click(true);
-        for choice in &choices {
+        let choices = Rc::new(choices);
+        for choice in choices.iter() {
             let row = gtk4::ListBoxRow::new();
-            row.set_child(Some(&option_label(&choice.label)));
+            row.set_child(Some(&select_option_label(choice)));
             row.set_activatable(!choice.disabled);
             row.set_sensitive(!choice.disabled);
             list.append(&row);
@@ -187,6 +192,14 @@ pub(crate) fn show_select(
                 list.select_row(Some(&row));
             }
         }
+        let grouped_choices = choices.clone();
+        list.set_header_func(move |row: &gtk4::ListBoxRow, before: Option<&gtk4::ListBoxRow>| {
+            let mut group = before.and_then(|row| grouped_choices.get(row.index() as usize))
+                .and_then(|choice| choice.group.as_ref().map(|(node, _)| *node));
+            let heading = grouped_choices.get(row.index() as usize)
+                .and_then(|choice| new_option_group_heading(choice, &mut group));
+            row.set_header(heading.as_ref());
+        });
         let enabled: Vec<_> = choices.iter().enumerate()
             .filter_map(|(index, choice)| (!choice.disabled).then_some(index as i32))
             .collect();
@@ -489,6 +502,26 @@ fn time_controls(field: &gtk4::Entry, initial: &str, datetime: bool) -> gtk4::Bo
         control.connect_value_changed(move |_| update());
     }
     row
+}
+
+fn select_option_label(choice: &SelectOption) -> gtk4::Label {
+    let label = option_label(&choice.label);
+    if choice.group.is_some() {
+        label.set_margin_start(label.margin_start() + 12);
+    }
+    label
+}
+
+fn new_option_group_heading(choice: &SelectOption, previous: &mut Option<NodeId>) -> Option<gtk4::Label> {
+    let current = choice.group.as_ref().map(|(node, _)| *node);
+    let old = std::mem::replace(previous, current);
+    let (_, label) = choice.group.as_ref()?;
+    if current == old || label.is_empty() {
+        return None;
+    }
+    let heading = option_label(label);
+    heading.add_css_class("heading");
+    Some(heading)
 }
 
 fn option_label(text: &str) -> gtk4::Label {

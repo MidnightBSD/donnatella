@@ -1,36 +1,52 @@
 //! The live constraint validation properties on form controls.
 
 use boa_engine::gc::{Finalize, Trace};
-use boa_engine::native_function::NativeFunction;
 use boa_engine::object::{JsObject, builtins::JsWeakMap};
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::symbol::JsSymbol;
-use boa_engine::{Context, JsData, JsNativeError, JsString, JsValue, js_string};
+use boa_engine::{Context, JsData, JsString, JsValue, js_string};
 
-use super::{ElCap, ElementData, ElementGetter, JsResult2, define_accessor, element_native, nf, required_string};
+use super::{ElCap, ElementGetter, JsResult2, define_accessor, element_native, metadata::{self, Interface}, nf, required_string, FunctionObjectBuilder};
 
 #[derive(Trace, Finalize, JsData)]
-struct InputValidityStates(JsWeakMap);
+struct ValidityStates(JsWeakMap);
 
 pub(super) fn install_input_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
     let states = JsWeakMap::new(ctx);
-    ctx.insert_data(InputValidityStates(states));
-    let getter = nf(NativeFunction::from_fn_ptr(input_validity), ctx);
-    define_accessor(prototype, "validity", getter, None, ctx)
+    ctx.insert_data(ValidityStates(states));
+    metadata::install_accessors(prototype, Interface::Input, &[("validity", cached_validity, None)], ctx)
 }
 
-fn input_validity(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let input = this.as_object().ok_or_else(|| JsNativeError::typ().with_message("Expected an HTMLInputElement"))?;
-    let cap = input.downcast_ref::<ElementData>().map(|data| ElCap::from_data(&data))
-        .filter(|cap| cap.host.doc.borrow().is_html_element(cap.node, "input"))
-        .ok_or_else(|| JsNativeError::typ().with_message("Expected an HTMLInputElement"))?;
-    let states = ctx.get_data::<InputValidityStates>().expect("installed input validity state").0.clone();
-    let cached = states.get(&input, ctx)?;
+pub(super) fn install_output_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    metadata::install_accessors(prototype, Interface::Output, &[
+        ("validity", cached_validity, None),
+        ("willValidate", will_validate, None),
+        ("validationMessage", validation_message, None),
+    ], ctx)?;
+    for (name, length, method) in [
+        ("checkValidity", 0, check_control as ElementGetter),
+        ("reportValidity", 0, check_control),
+        ("setCustomValidity", 1, set_custom_validity),
+    ] {
+        let method = FunctionObjectBuilder::new(ctx.realm(), metadata::bound_method(Interface::Output, method))
+            .name(js_string!(name)).length(length).build();
+        prototype.define_property_or_throw(
+            js_string!(name), PropertyDescriptor::builder().value(method)
+                .writable(true).enumerable(true).configurable(true).build(), ctx,
+        )?;
+    }
+    Ok(())
+}
+
+fn cached_validity(this: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let element = this.as_object().expect("validated form control");
+    let states = ctx.get_data::<ValidityStates>().expect("installed validity state cache").0.clone();
+    let cached = states.get(&element, ctx)?;
     if !cached.is_undefined() {
         return Ok(cached);
     }
-    let state: JsValue = state_for(&cap, ctx)?.into();
-    states.set(&input, state.clone(), ctx)?;
+    let state: JsValue = state_for(cap, ctx)?.into();
+    states.set(&element, state.clone(), ctx)?;
     Ok(state)
 }
 

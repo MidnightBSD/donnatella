@@ -1,11 +1,14 @@
 //! DOM properties of the HTML progress and meter elements.
 
-use boa_engine::{Context, JsNativeError, JsResult, JsValue};
-use donnatella_dom::{Document, NodeId};
+use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsValue};
 
-use crate::bindings::ElCap;
+use crate::bindings::{
+    ElCap,
+    metadata::{self, Interface},
+    table,
+};
 
-pub(crate) fn set_number(
+fn set_number(
     args: &[JsValue],
     cap: &ElCap,
     ctx: &mut Context,
@@ -20,6 +23,7 @@ pub(crate) fn set_number(
             .with_message("Expected a finite number")
             .into());
     }
+    let cap = cap.current();
     let mut doc = cap.host.doc.borrow_mut();
     if attribute == "max" && value <= 0.0 && doc.is_html_element(cap.node, "progress") {
         return Ok(JsValue::undefined());
@@ -30,12 +34,49 @@ pub(crate) fn set_number(
     Ok(JsValue::undefined())
 }
 
-pub(crate) fn value(doc: &Document, node: NodeId) -> Option<f64> {
-    if let Some(progress) = doc.progress(node) {
-        Some(progress.value.unwrap_or(0.0))
+pub(crate) fn install(
+    prototype: &JsObject,
+    interface: Interface,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    metadata::install_accessors(
+        prototype,
+        interface,
+        &[
+            ("value", value, Some(set_value)),
+            ("max", max, Some(set_max)),
+            ("labels", table::labels, None),
+        ],
+        ctx,
+    )?;
+    if interface == Interface::Progress {
+        metadata::install_accessors(prototype, interface, &[("position", position, None)], ctx)
     } else {
-        doc.meter(node).map(|meter| meter.value)
+        metadata::install_accessors(
+            prototype,
+            interface,
+            &[
+                ("min", min, Some(set_min)),
+                ("low", low, Some(set_low)),
+                ("high", high, Some(set_high)),
+                ("optimum", optimum, Some(set_optimum)),
+            ],
+            ctx,
+        )
     }
+}
+
+fn value(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let value = doc
+        .progress(cap.node)
+        .map(|progress| progress.value.unwrap_or(0.0))
+        .or_else(|| doc.meter(cap.node).map(|meter| meter.value));
+    Ok(value.map_or_else(JsValue::undefined, JsValue::from))
+}
+
+fn set_value(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
+    set_number(args, cap, ctx, "value")
 }
 
 pub(crate) fn max(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult<JsValue> {

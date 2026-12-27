@@ -1012,18 +1012,8 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                 && doc.has_attribute(el, "checked"))
                 || doc.is_html_element(el, "option") && doc.option_selected(el)
         }
-        PseudoClass::Disabled => {
-            matches!(
-                doc.element_name(el),
-                Some("input") | Some("button") | Some("select") | Some("textarea") | Some("option")
-            ) && doc.has_attribute(el, "disabled")
-        }
-        PseudoClass::Enabled => {
-            matches!(
-                doc.element_name(el),
-                Some("input") | Some("button") | Some("select") | Some("textarea") | Some("option")
-            ) && !doc.has_attribute(el, "disabled")
-        }
+        PseudoClass::Disabled => doc.form_control_disabled(el),
+        PseudoClass::Enabled => doc.supports_disabled_state(el) && !doc.form_control_disabled(el),
     }
 }
 
