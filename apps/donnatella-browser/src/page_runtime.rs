@@ -46,10 +46,34 @@ pub(crate) enum Activation {
     Click { hit: NodeId, x: f64, y: f64, pointer: u64 },
     Keyboard { path: NodePath },
     ImplicitSubmit { path: NodePath },
+    /// A key pressed in a focused control; not canceled, the UI applies it.
+    KeyDown { path: NodePath, key: gtk4::gdk::Key, shift: bool },
+    /// Sent once the key's default action is in the forms.
+    KeyUp { path: NodePath, key: gtk4::gdk::Key, shift: bool },
 }
 
 /// Report an activation to the page. Returns whether its default was canceled.
 pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_time: Instant) -> bool {
+    if let Activation::KeyDown { path, key, shift } | Activation::KeyUp { path, key, shift } = activation {
+        let node = path_to_node(&engine.host.doc.borrow(), path);
+        let Some(node) = node.filter(|&node| {
+            let doc = engine.host.doc.borrow();
+            visible_target(&doc, node) && !is_disabled(&doc, node)
+        }) else {
+            return false;
+        };
+        let name = crate::child_events::key_value(*key);
+        if matches!(activation, Activation::KeyUp { .. }) {
+            let _ = engine.dispatch_shifted_keyboard_event(node, UiEvent::cancelable("keyup"), &name, *shift);
+            return true;
+        }
+        if *key != gtk4::gdk::Key::Escape {
+            engine.notify_user_activation(input_time);
+        }
+        return engine
+            .dispatch_shifted_keyboard_event(node, UiEvent::cancelable("keydown"), &name, *shift)
+            .unwrap_or(false);
+    }
     let (target, implicit) = {
         let doc = engine.host.doc.borrow();
         match activation {
@@ -67,6 +91,7 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
                 let Some(node) = node else { return true };
                 (Some(node), None)
             }
+            Activation::KeyDown { .. } | Activation::KeyUp { .. } => return false,
             Activation::ImplicitSubmit { path } => {
                 let Some(field) = path_to_node(&doc, path).filter(|&node| visible_target(&doc, node)) else {
                     return true;
@@ -118,7 +143,7 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
     let target = match activation {
         Activation::Click { hit, .. } => hit_control(doc, *hit),
         Activation::Keyboard { path } => path_to_node(doc, path),
-        Activation::ImplicitSubmit { .. } => None,
+        Activation::ImplicitSubmit { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
     };
     target == Some(node)
 }
@@ -126,6 +151,8 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
 /// Resolve an accepted native activation against the live document.
 pub(crate) fn native_submission(doc: &Document, activation: &Activation) -> Option<(NodeId, Option<NodeId>)> {
     match activation {
+        // key events submit nothing themselves; their default action does
+        Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
         Activation::ImplicitSubmit { path } => implicit_submission(doc, path_to_node(doc, path)?),
         Activation::Click { hit, .. } => {
             let node = hit_control(doc, *hit)?;
@@ -609,5 +636,24 @@ mod tests {
         page.pump_timers_until_quiet(10).unwrap();
         assert_eq!(text(&mut page, "out.join()"), "200,yes,refused");
         assert_eq!(page.take_navigation().as_deref(), Some("https://example.test/home"));
+    }
+
+    #[test]
+    fn a_page_hears_keys_and_may_cancel_them() {
+        use gtk4::gdk::Key;
+        let mut page = engine(
+            "<textarea id=q></textarea>",
+            "var seen = [];
+             for (const type of ['keydown', 'keyup']) document.addEventListener(type, e => {
+                 seen.push([type, e.key, e.keyCode, e.shiftKey].join(':'));
+                 if (e.keyCode === 13) e.preventDefault();
+             });",
+        );
+        let path = node_path(&page.host.doc.borrow(), page.host.doc.borrow().get_element_by_id("q").unwrap());
+        let down = |key, shift| Activation::KeyDown { path: path.clone(), key, shift };
+        assert!(!activate(&mut page, &down(Key::a, false)));
+        assert!(activate(&mut page, &down(Key::Return, true)));
+        activate(&mut page, &Activation::KeyUp { path: path.clone(), key: Key::a, shift: false });
+        assert_eq!(text(&mut page, "seen.join()"), "keydown:a:65:false,keydown:Enter:13:true,keyup:a:65:false");
     }
 }

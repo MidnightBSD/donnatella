@@ -169,6 +169,7 @@ pub(super) struct DomPrototypes {
     pub character_data: JsObject,
     pub text: JsObject,
     pub processing_instruction: JsObject,
+    pub document_type: JsObject,
 }
 
 pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibility: bool) -> JsResult2<()> {
@@ -183,8 +184,10 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
     let character_data = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     let text = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
     let processing_instruction = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
+    let document_type = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     for (name, proto) in [
         ("Node", &node_proto),
+        ("DocumentType", &document_type),
         ("CharacterData", &character_data),
         ("Text", &text),
         ("ProcessingInstruction", &processing_instruction),
@@ -320,6 +323,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         character_data,
         text,
         processing_instruction,
+        document_type,
     });
     let prototypes: [JsObject; Interface::Textarea as usize + 1] = std::array::from_fn(|_| {
         JsObject::from_proto_and_data(html_element_proto.clone(), OrdinaryObject)

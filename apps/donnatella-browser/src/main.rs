@@ -496,64 +496,16 @@ fn build_ui(app: &Application) {
                     scroll_outer(&tab.webview, motion)
                 });
             };
-            let control = with_document(&tab.page, |doc| {
-                let node = path_to_node(doc, &path)?;
-                Some((doc.element_name(node).unwrap_or("").to_owned(), text_like(doc, node)))
-            }).flatten();
-            let Some((tag, is_text)) = control else {
-                return glib::Propagation::Proceed;
-            };
-            if adjust_focused_range(&tab.page, &path, key) {
-                return glib::Propagation::Stop;
+            let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            // the page sees the key first, and may cancel what it would do
+            let delivered = has_default(key)
+                && listens_for_keys(&tab.page, &path)
+                && offer_to_page(&tab.page, Activation::KeyDown { path: path.clone(), key, shift });
+            if delivered || apply_key(&tab, &path, key, shift, &url_entry, &status) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
             }
-            let is_datalist_input = with_document(&tab.page, |doc| {
-                path_to_node(doc, &path).is_some_and(|node| datalist::is_suggestible_input(doc, node))
-            }).unwrap_or(false);
-            if is_datalist_input && matches!(key, gtk4::gdk::Key::Down | gtk4::gdk::Key::Up) {
-                let forward = key == gtk4::gdk::Key::Down;
-                show_datalist_popup(&tab.page, &tab.webview, &path, Some(if forward { 0 } else { usize::MAX }));
-                return glib::Propagation::Stop;
-            }
-            match key {
-                gtk4::gdk::Key::BackSpace if is_text => {
-                    edit_focused_value(&tab.page, &path, |value| { value.pop(); });
-                    if is_datalist_input { show_datalist_popup(&tab.page, &tab.webview, &path, None); }
-                }
-                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
-                    let search = !mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
-                        && with_document(&tab.page, |doc| {
-                            path_to_node(doc, &path).is_some_and(|node| enter_submits(doc, node))
-                        }).unwrap_or(false);
-                    if search {
-                        submit_implicitly(&tab.page, &path, &url_entry, &status);
-                    } else if tag == "textarea" {
-                        edit_focused_value(&tab.page, &path, |value| value.push('\n'));
-                    } else if is_text {
-                        submit_implicitly(&tab.page, &path, &url_entry, &status);
-                    } else {
-                        activate_focused_control(&tab, &path, &url_entry, &status);
-                    }
-                }
-                gtk4::gdk::Key::space if !is_text && !matches!(tag.as_str(), "a" | "area") => {
-                    activate_focused_control(&tab, &path, &url_entry, &status);
-                }
-                gtk4::gdk::Key::Down | gtk4::gdk::Key::Up if tag == "select" => {
-                    move_select(&tab, &path, key == gtk4::gdk::Key::Down);
-                }
-                gtk4::gdk::Key::Escape => {
-                    tab.page.borrow_mut().forms.focus = None;
-                    rerender_page(&tab.page);
-                }
-                _ => {
-                    if let Some(ch) = key.to_unicode().filter(|ch| is_text && !ch.is_control()) {
-                        edit_focused_value(&tab.page, &path, |value| value.push(ch));
-                        if is_datalist_input { show_datalist_popup(&tab.page, &tab.webview, &path, None); }
-                    } else {
-                        return glib::Propagation::Proceed;
-                    }
-                }
-            }
-            glib::Propagation::Stop
         });
         window.add_controller(keys);
     }
@@ -916,6 +868,10 @@ fn build_ui(app: &Application) {
                             .cloned();
                         let Some(tab) = tab else { continue };
                         if canceled {
+                            // a canceled keydown is still followed by keyup
+                            if let Activation::KeyDown { path, key, shift } = activation {
+                                offer_to_page(&tab.page, Activation::KeyUp { path, key, shift });
+                            }
                             continue;
                         }
                         if let Some((focus, action)) = submission {
@@ -944,6 +900,11 @@ fn build_ui(app: &Application) {
                             Activation::ImplicitSubmit { path } => {
                                 submit_implicitly_default(&tab.page, &path, &url_entry, &status);
                             }
+                            Activation::KeyDown { path, key, shift } => {
+                                apply_key(&tab, &path, key, shift, &url_entry, &status);
+                                offer_to_page(&tab.page, Activation::KeyUp { path, key, shift });
+                            }
+                            Activation::KeyUp { .. } => {}
                         }
                     }
                     InboxMsg::ChildNavigate { tab_id, navigation, target, output } => {
@@ -3096,6 +3057,99 @@ fn offer_to_page(page: &Rc<RefCell<PageState>>, activation: Activation) -> bool 
         live.navigation == p.navigation_seq
             && live.sender.send(PageCmd::Activate(p.forms.clone(), activation, Instant::now())).is_ok()
     })
+}
+
+/// Whether [`apply_key`] may act on `key`.
+fn has_default(key: gtk4::gdk::Key) -> bool {
+    use gtk4::gdk::Key;
+    matches!(key, Key::Return | Key::KP_Enter | Key::BackSpace | Key::Escape | Key::Up | Key::Down
+        | Key::Left | Key::Right | Key::Page_Up | Key::Page_Down | Key::Home | Key::End)
+        || key.to_unicode().is_some_and(|ch| !ch.is_control())
+}
+
+/// Whether a script could hear a key pressed in the control at `path`. Pages
+/// without any skip the round trip through the page thread.
+fn listens_for_keys(page: &Rc<RefCell<PageState>>, path: &[usize]) -> bool {
+    with_document(page, |doc| {
+        let mut node = path_to_node(doc, path);
+        while let Some(current) = node {
+            if ["onkeydown", "onkeyup"].iter().any(|name| doc.has_attribute(current, name)) {
+                return true;
+            }
+            node = doc.parent(current);
+        }
+        !doc.get_elements_by_tag_name("script").is_empty()
+    }).unwrap_or(false)
+}
+
+/// The default action of a key pressed in the focused control at `path`.
+/// False if the key means nothing there.
+fn apply_key(
+    tab: &Tab,
+    path: &[usize],
+    key: gtk4::gdk::Key,
+    shift: bool,
+    url_entry: &Entry,
+    status: &Label,
+) -> bool {
+    let control = with_document(&tab.page, |doc| {
+        let node = path_to_node(doc, path)?;
+        Some((doc.element_name(node).unwrap_or("").to_owned(), text_like(doc, node)))
+    }).flatten();
+    let Some((tag, is_text)) = control else {
+        return false;
+    };
+    if adjust_focused_range(&tab.page, path, key) {
+        return true;
+    }
+    let is_datalist_input = with_document(&tab.page, |doc| {
+        path_to_node(doc, path).is_some_and(|node| datalist::is_suggestible_input(doc, node))
+    }).unwrap_or(false);
+    if is_datalist_input && matches!(key, gtk4::gdk::Key::Down | gtk4::gdk::Key::Up) {
+        let forward = key == gtk4::gdk::Key::Down;
+        show_datalist_popup(&tab.page, &tab.webview, path, Some(if forward { 0 } else { usize::MAX }));
+        return true;
+    }
+    match key {
+        gtk4::gdk::Key::BackSpace if is_text => {
+            edit_focused_value(&tab.page, path, |value| { value.pop(); });
+            if is_datalist_input { show_datalist_popup(&tab.page, &tab.webview, path, None); }
+        }
+        gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
+            let search = !shift
+                && with_document(&tab.page, |doc| {
+                    path_to_node(doc, path).is_some_and(|node| enter_submits(doc, node))
+                }).unwrap_or(false);
+            if search {
+                submit_implicitly(&tab.page, path, url_entry, status);
+            } else if tag == "textarea" {
+                edit_focused_value(&tab.page, path, |value| value.push('\n'));
+            } else if is_text {
+                submit_implicitly(&tab.page, path, url_entry, status);
+            } else {
+                activate_focused_control(tab, path, url_entry, status);
+            }
+        }
+        gtk4::gdk::Key::space if !is_text && !matches!(tag.as_str(), "a" | "area") => {
+            activate_focused_control(tab, path, url_entry, status);
+        }
+        gtk4::gdk::Key::Down | gtk4::gdk::Key::Up if tag == "select" => {
+            move_select(tab, path, key == gtk4::gdk::Key::Down);
+        }
+        gtk4::gdk::Key::Escape => {
+            tab.page.borrow_mut().forms.focus = None;
+            rerender_page(&tab.page);
+        }
+        _ => {
+            if let Some(ch) = key.to_unicode().filter(|ch| is_text && !ch.is_control()) {
+                edit_focused_value(&tab.page, path, |value| value.push(ch));
+                if is_datalist_input { show_datalist_popup(&tab.page, &tab.webview, path, None); }
+            } else {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {

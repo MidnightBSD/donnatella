@@ -3145,3 +3145,17 @@ from a `keydown` handler. Main-page key events are not delivered to scripts
 yet, so as a stand-in (deviation from HTML) Enter submits the form of a
 textarea with `enterkeyhint="search"` or `type="search"`. Shift+Enter adds a
 line; in iframes it submits too.
+
+## Update: key events, `URL` and `DocumentType`
+
+Keys pressed in a focused control of a page with scripts are delivered to it as
+`keydown` and `keyup` with `key`, `keyCode`, `which` and the modifier flags;
+`preventDefault` on `keydown` cancels the default action. Keys pressed with no
+control focused, and Ctrl/Alt/Meta combinations, are still not delivered, and
+there is no `code` or `keypress`. In iframes `shiftKey` is always false.
+
+`URL` and `URLSearchParams` are provided over the network stack's parser.
+Deviations: no IDNA or IPv4 normalization, percent-encoding is one common set
+for path, query and fragment, and there is no `URL.createObjectURL`.
+`DocumentType` is exposed and the doctype node inherits from it. The search
+textarea stand-in above remains as the default action of Enter.

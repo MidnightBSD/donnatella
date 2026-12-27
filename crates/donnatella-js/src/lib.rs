@@ -20,6 +20,7 @@ mod canvas;
 mod declarative_refresh;
 pub use declarative_refresh::DeclarativeRefresh;
 mod dom_exception;
+mod url;
 mod gauge;
 mod toggle_event;
 pub use canvas::CanvasBitmap;
@@ -996,7 +997,19 @@ impl JsEngine {
 
     /// Deliver a native keyboard event with the DOM key value.
     pub fn dispatch_keyboard_event(&mut self, node: NodeId, event: UiEvent, key: &str) -> JsResult<bool> {
-        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, events::EventDetail::Keyboard(key))?;
+        self.dispatch_shifted_keyboard_event(node, event, key, false)
+    }
+
+    /// As [`Self::dispatch_keyboard_event`], saying whether Shift is held.
+    pub fn dispatch_shifted_keyboard_event(
+        &mut self,
+        node: NodeId,
+        event: UiEvent,
+        key: &str,
+        shift: bool,
+    ) -> JsResult<bool> {
+        let detail = events::EventDetail::Keyboard { key, shift };
+        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, detail)?;
         self.ctx.run_jobs()?;
         Ok(canceled)
     }

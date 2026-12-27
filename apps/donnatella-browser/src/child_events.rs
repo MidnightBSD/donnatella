@@ -425,7 +425,7 @@ fn send(engine: &mut JsEngine, node: NodeId, kind: &'static str) -> bool {
         .unwrap_or(false)
 }
 
-fn key_value(key: Key) -> String {
+pub(crate) fn key_value(key: Key) -> String {
     match key {
         Key::Return | Key::KP_Enter => "Enter".into(),
         Key::Left => "ArrowLeft".into(),

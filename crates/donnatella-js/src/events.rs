@@ -34,9 +34,32 @@ impl UiEvent {
     }
 }
 
+fn key_code(key: &str) -> u32 {
+    match key {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Escape" => 27,
+        " " => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Delete" => 46,
+        _ => match key.as_bytes() {
+            [c] if c.is_ascii_alphanumeric() => u32::from(c.to_ascii_uppercase()),
+            _ => 0,
+        },
+    }
+}
+
 pub(crate) enum EventDetail<'a> {
     None,
-    Keyboard(&'a str),
+    Keyboard { key: &'a str, shift: bool },
     Submit(Option<NodeId>),
 }
 
@@ -74,8 +97,18 @@ pub(crate) fn dispatch_with_trust(
         .build();
     match detail {
         EventDetail::None => {}
-        EventDetail::Keyboard(key) => {
+        EventDetail::Keyboard { key, shift } => {
             object.create_data_property_or_throw(js_string!("key"), JsString::from(key), ctx)?;
+            // the legacy numeric code, which many handlers still test
+            let code = key_code(key);
+            for (name, value) in [("keyCode", code), ("which", code)] {
+                object.create_data_property_or_throw(JsString::from(name), value, ctx)?;
+            }
+            for (name, value) in [("shiftKey", shift), ("ctrlKey", false), ("altKey", false),
+                ("metaKey", false), ("isComposing", false), ("repeat", false)]
+            {
+                object.create_data_property_or_throw(JsString::from(name), value, ctx)?;
+            }
         }
         EventDetail::Submit(submitter) => {
             let submitter = submitter.map(|node| target_object(ctx, host, node))

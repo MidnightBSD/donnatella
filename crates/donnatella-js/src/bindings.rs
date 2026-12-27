@@ -596,6 +596,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
                     NodeKind::Text { .. } | NodeKind::Cdata { .. } => protos.text.clone(),
                     NodeKind::ProcessingInstruction { .. } => protos.processing_instruction.clone(),
                     NodeKind::Comment { .. } => protos.character_data.clone(),
+                    NodeKind::Doctype { .. } => protos.document_type.clone(),
                     _ => protos.node.clone(),
                 })
             })
@@ -3196,6 +3197,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     metadata::install(ctx, &cap, host.doc.borrow().legacy_html_compatibility)?;
     parser::install(&cap, &document, ctx)?;
     crate::dom_exception::install(ctx)?;
+    crate::url::install(ctx)?;
     shadow::install(&cap, &document, ctx)?;
     table::install_collection_interface(ctx)?;
     table::install_query_list_prototype(ctx)?;
