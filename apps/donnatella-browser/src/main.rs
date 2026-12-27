@@ -2919,9 +2919,9 @@ fn navigate_scripted_child(
     target: &child_events::Target,
     url: String,
 ) -> ChildGet {
-    // Location belongs to the isolated frame's own browsing context, even
+    // Location belongs to the isolated child's own browsing context, even
     // when an authored link or form has a parent or sibling target.
-    if target.host.is_object() || !with_document(page, |doc| {
+    if !with_document(page, |doc| {
         target.host.resolve(doc) == Some(target.source.node())
     }).unwrap_or(false) {
         return ChildGet::Rejected;

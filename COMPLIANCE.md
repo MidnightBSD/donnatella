@@ -1488,6 +1488,10 @@ verified one external script fetch, a timer and resize callback, and a fresh
 script after replacing `object.data`. Iframes in inactive object fallback
 do not load until the fallback is used.
 
+Object script location changes use the same child-only routing as frames.
+Fragment changes retain the response and scroll to the target. Navigation
+to another URL replaces the document without changing the parent page.
+
 Links in embedded documents navigate within the object by default and can target
 the parent or another named inline child. Parent links and controls remain
 interactive alongside inline objects and iframes. An isolated GTK/Xvfb test
