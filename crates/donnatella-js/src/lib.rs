@@ -28,6 +28,7 @@ mod style;
 mod geometry;
 mod events;
 mod focus;
+mod image_loading;
 mod hashchange;
 mod history_state;
 mod popstate;
@@ -97,6 +98,7 @@ pub enum NavigationRequest {
 pub struct JsEngine {
     pub ctx: Context,
     pub host: Rc<DomHost>,
+    lazy_images: Option<image_loading::LazyImages>,
     completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
 }
 
@@ -150,7 +152,7 @@ impl JsEngine {
         observers::install(&host, &mut ctx)?;
         matrix::install(&mut ctx)?;
         bindings::schedule_dom_updates(&host, &mut ctx);
-        Ok(JsEngine { ctx, host, completed_stylesheets: Default::default() })
+        Ok(JsEngine { ctx, host, lazy_images: None, completed_stylesheets: Default::default() })
     }
 
     /// Set the viewport that scripts measure the page against (800x600 by
@@ -754,7 +756,11 @@ impl JsEngine {
             let (selected, document_url) = {
                 let doc = self.host.doc.borrow();
                 let nodes: Vec<_> = self.host.script_images.borrow().iter().copied().collect();
-                let selected = donnatella_render::select_image_requests(&doc, viewport, &nodes);
+                let mut selected = donnatella_render::select_image_requests(&doc, viewport, &nodes);
+                let requests = self.host.image_requests.borrow();
+                if let Some(lazy) = &mut self.lazy_images {
+                    lazy.filter_requests(&doc, &mut selected, &requests);
+                }
                 let url = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
                 (selected, url)
             };

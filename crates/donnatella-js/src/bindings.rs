@@ -833,6 +833,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("src", el_get_src, Some(el_set_src))?;
         }
         if is_image {
+            accessor("loading", el_get_image_loading, Some(el_set_image_loading))?;
+            accessor("crossOrigin", el_get_image_cross_origin, Some(el_set_image_cross_origin))?;
+            accessor("referrerPolicy", el_get_image_referrer_policy, Some(el_set_image_referrer_policy))?;
             accessor("srcset", el_get_srcset, Some(el_set_srcset))?;
             accessor("sizes", el_get_sizes, Some(el_set_sizes))?;
             accessor("currentSrc", el_get_current_src, None)?;
@@ -2298,8 +2301,54 @@ fn el_set_sizes(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> J
     el_set_attr_string("sizes", a, cap, ctx)
 }
 
+fn el_get_image_loading(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let value = if doc.get_attribute(cap.node, "loading").is_some_and(|attr| attr.eq_ignore_ascii_case("lazy")) {
+        "lazy"
+    } else {
+        "eager"
+    };
+    Ok(JsString::from(value).into())
+}
+
+fn el_set_image_loading(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_set_attr_string("loading", args, cap, ctx)
+}
+
+fn el_get_image_cross_origin(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    Ok(doc.get_attribute(cap.node, "crossorigin").map_or_else(JsValue::null, |value| {
+        let keyword = if value.eq_ignore_ascii_case("use-credentials") { "use-credentials" } else { "anonymous" };
+        JsString::from(keyword).into()
+    }))
+}
+
+fn el_set_image_cross_origin(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if args.first().is_none_or(JsValue::is_null_or_undefined) {
+        cap.host.doc.borrow_mut().remove_attribute(cap.node, "crossorigin");
+        invalidate_image_request(cap, "crossorigin");
+        cap.host.mark_dirty();
+        return Ok(JsValue::undefined());
+    }
+    el_set_attr_string("crossorigin", args, cap, ctx)
+}
+
+fn el_get_image_referrer_policy(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let raw = doc.get_attribute(cap.node, "referrerpolicy").unwrap_or_default();
+    let policy = [
+        "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin",
+        "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url",
+    ].into_iter().find(|value| raw.eq_ignore_ascii_case(value)).unwrap_or("");
+    Ok(JsString::from(policy).into())
+}
+
+fn el_set_image_referrer_policy(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_set_attr_string("referrerpolicy", args, cap, ctx)
+}
+
 fn invalidate_image_request(cap: &ElCap, attr: &str) {
-    if !["src", "srcset", "sizes", "media", "type", "crossorigin"].iter().any(|name| attr.eq_ignore_ascii_case(name)) {
+    if !["src", "srcset", "sizes", "media", "type", "crossorigin", "referrerpolicy"].iter().any(|name| attr.eq_ignore_ascii_case(name)) {
         return;
     }
     let doc = cap.host.doc.borrow();

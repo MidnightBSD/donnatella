@@ -1245,8 +1245,24 @@ An image without a known intrinsic ratio can have a zero automatic dimension
 while its source is pending. In standards mode, a failed image with nonempty
 `alt` contributes text to the surrounding inline layout. An empty `alt`
 supplies zero intrinsic size. The companion `img-aspect-ratio.html` fixture
-passed all 41 checks with the same headless harness. Lazy-loading deferral,
-`sizes="auto"`, and the asynchronous request lifecycle remain open.
+passed all 41 checks with the same headless harness.
+
+Top-level desktop documents defer `<img loading="lazy">` requests until
+layout places the image within 256 CSS pixels of the visible viewport.
+This includes images selected by `picture` or `srcset`. Deferred requests
+keep `complete` false and natural dimensions zero. They do not block the
+window load event. An eager setting or removal of the attribute can resume
+a deferred request while offscreen. A new lazy request can reuse an
+already decoded image. Loading the same URL elsewhere after deferral does
+not resume an existing request.
+
+Seventeen checks from eight pinned WPT fixtures at `078ddfbdf` passed in GTK
+with a loopback HTTP server and a local testharness shim. A GTK smoke test
+also scrolled to a pending picture, verified the new source and painted
+pixels, and observed no request for the superseded source. Lazy loading
+inside child documents and nested scrolling elements, `sizes="auto"`,
+and the full asynchronous request lifecycle remain open. The headless
+renderer loads images eagerly for static output.
 
 A direct selection check used all 236 cases from the pinned WPT
 [srcset parsing fixture](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/semantics/embedded-content/the-img-element/srcset/parse-a-srcset-attribute.html).

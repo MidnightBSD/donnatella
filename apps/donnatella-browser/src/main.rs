@@ -32,6 +32,7 @@ mod fragment;
 mod frames;
 mod frame_scroll;
 mod image_map;
+mod lazy_images;
 mod link_focus;
 mod table_accessibility;
 mod title_tooltip;
@@ -111,6 +112,7 @@ enum InboxMsg {
         width: i32,
         height: i32,
         title: String,
+        deferred_images: Vec<lazy_images::DeferredImage>,
         disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
         disclosure_states: Vec<(NodePath, bool)>,
         /// Fields a script rewrote: (path, what was typed, what it is now).
@@ -771,6 +773,7 @@ fn build_ui(app: &Application) {
                                 p.css_cache = Default::default();
                                 p.js_cache = Default::default();
                                 p.img_cache = Default::default();
+                                p.lazy_images = Default::default();
                                 p.dom = Default::default();
                                 p.tree = Default::default();
                                 p.frames = Default::default();
@@ -1098,6 +1101,7 @@ fn build_ui(app: &Application) {
                         width,
                         height,
                         title,
+                        deferred_images,
                         disclosure_toggles,
                         disclosure_states,
                         script_values,
@@ -1143,8 +1147,13 @@ fn build_ui(app: &Application) {
                                 let mut page = tab.page.borrow_mut();
                                 std::mem::take(&mut page.pending_fragment_scroll)
                             };
+                            tab.page.borrow_mut().lazy_images.deferred = deferred_images;
                             if let Some(scroll) = pending_scroll {
                                 scroll_to_fragment(&tab, height, scroll);
+                            } else if let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
+                                .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok())
+                            {
+                                resume_lazy_images(&tab.page, &scrolled);
                             }
                             #[cfg(feature = "media")]
                             tab.webview.sync_media_element(|request| {
@@ -1277,6 +1286,7 @@ fn make_tab(
         js_cache: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         img_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         resize_scheduled: Cell::new(false),
+        lazy_images: Default::default(),
         render_seq: Cell::new(0),
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
         tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1383,6 +1393,28 @@ fn make_tab(
     };
     scrolled.hadjustment().connect_page_size_notify(viewport_changed.clone());
     scrolled.vadjustment().connect_page_size_notify(viewport_changed);
+
+    let scroll_changed = {
+        let page = Rc::downgrade(&page);
+        let scrolled = scrolled.downgrade();
+        let scheduled = Rc::new(Cell::new(false));
+        move |_: &gtk4::Adjustment| {
+            if scheduled.replace(true) {
+                return;
+            }
+            let (page, scrolled, scheduled) = (page.clone(), scrolled.clone(), scheduled.clone());
+            // Adjustment signals can fire while the caller still holds a page
+            // borrow. Process both axes after GTK finishes the scroll update.
+            glib::idle_add_local_once(move || {
+                scheduled.set(false);
+                if let (Some(page), Some(scrolled)) = (page.upgrade(), scrolled.upgrade()) {
+                    resume_lazy_images(&page, &scrolled);
+                }
+            });
+        }
+    };
+    scrolled.hadjustment().connect_value_changed(scroll_changed.clone());
+    scrolled.vadjustment().connect_value_changed(scroll_changed);
 
     let tab_label = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     let icon = gtk4::Image::new();
@@ -1614,17 +1646,23 @@ fn scroll_to_fragment(tab: &Tab, height: i32, scroll: FragmentScroll) {
     };
     let page = Rc::downgrade(&tab.page);
     let adjustment = scrolled.vadjustment();
+    let viewport = scrolled.downgrade();
     let mut remaining = 8;
     // The GtkViewport updates its adjustment after the new texture is laid out.
     glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
         let Some(page) = page.upgrade() else { return glib::ControlFlow::Break };
-        let page = page.borrow();
-        if page.navigation_seq != seq || page.url != url {
-            return glib::ControlFlow::Break;
+        {
+            let state = page.borrow();
+            if state.navigation_seq != seq || state.url != url {
+                return glib::ControlFlow::Break;
+            }
         }
         remaining -= 1;
         if adjustment.upper() >= f64::from(height) || remaining == 0 {
             set_position();
+            if let Some(viewport) = viewport.upgrade() {
+                resume_lazy_images(&page, &viewport);
+            }
             glib::ControlFlow::Break
         } else {
             glib::ControlFlow::Continue
@@ -1782,6 +1820,7 @@ struct RenderRequest {
     vh: f64,
     dpr: f64,
     icon_navigation: Option<u64>,
+    visible_lazy_images: HashMap<NodeId, String>,
     iframe_urls: HashMap<NodeId, String>,
     inline_sources: HashMap<NodeId, frames::InlineSource>,
     child_epochs: HashMap<NodeId, u64>,
@@ -1841,6 +1880,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         vh: p.viewport_height.get(),
         dpr: p.device_pixel_ratio.get(),
         icon_navigation,
+        visible_lazy_images: p.lazy_images.visible_requests.clone(),
         iframe_urls,
         inline_sources,
         inline_posts,
@@ -2024,6 +2064,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         #[cfg(feature = "media")]
         engine.enable_native_media();
         engine.enable_declarative_refresh(refresh_header.as_deref());
+        let viewport = donnatella_render::ImageViewport {
+            width,
+            height: (vh > 0.0).then_some(vh),
+            device_pixel_ratio: dpr,
+        };
+        engine.enable_lazy_image_loading(viewport);
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[donnatella] script error: {}", e);
         }
@@ -2033,11 +2079,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         // run chained zero-delay timers too (e.g. jQuery's ready callback)
         let _ = engine.pump_timers_until_quiet(50);
-        let viewport = donnatella_render::ImageViewport {
-            width,
-            height: (vh > 0.0).then_some(vh),
-            device_pixel_ratio: dpr,
-        };
         let image_client = donnatella_net::Client {
         cookies: Some(store()),
         // Browsers send an image-specific Accept; some CDNs negotiate on it.
@@ -2059,6 +2100,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
+        engine.finish_initial_image_loading();
         let _ = engine.pump_image_tasks(viewport, &load_image);
         engine.refresh_document_loaded();
         let _ = engine.pump_timers_until_quiet(50);
@@ -2210,11 +2252,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         };
         let RenderRequest {
-            seq, width, vh, dpr, icon_navigation, mut iframe_urls, inline_sources, inline_posts,
+            seq, width, vh, dpr, icon_navigation, visible_lazy_images, mut iframe_urls, inline_sources, inline_posts,
             child_epochs, child_history, mut child_offsets, mut child_snapshots, forms,
         } = request;
         shown = seq;
         repaint = false;
+        engine.set_visible_lazy_images(visible_lazy_images);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
         live.apply(&mut engine, &forms);
         if size != (width, vh) {
@@ -2228,8 +2271,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.pump_animation_frame();
-        let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
+        let _ = engine.pump_image_tasks(viewport, &load_image);
         report(&mut engine, tab_id, navigation);
         engine.take_dirty();
         // paint a copy; the live document stays with the scripts
@@ -2262,9 +2305,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         }
 
-        let sources = donnatella_render::select_image_sources(&doc, viewport);
+        let mut sources = donnatella_render::select_image_sources(&doc, viewport);
+        let mut deferred = engine.deferred_images(&doc, &sources);
+        sources.retain(|node, _| !deferred.contains_key(node));
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
-        let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
+        let mut unavailable = donnatella_render::image::unavailable_images(&doc, &images);
+        unavailable.retain(|node| !deferred.contains_key(node));
         let posted_responses = inline_posts.iter().filter_map(|(target, response)| {
             Some((target.resolve(&doc)?, response.as_ref()))
         }).collect();
@@ -2319,6 +2365,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         );
         let mut element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
         element_sizes.retain(|&node, _| !doc.is_html_element(node, "video"));
+        element_sizes.extend(deferred.keys().map(|&node| (node, (0, 0))));
         element_sizes.extend(object_documents.iter().map(|(&node, child)| (node, child.natural_size)));
         element_sizes.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
         let (tree, markers) = donnatella_render::layout_with_embedded_objects(
@@ -2394,6 +2441,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let paint_width = (donnatella_render::content_width(&tree).ceil() as i32)
             .max(width as i32)
             .min(16384);
+        let deferred_images = lazy_images::laid_out_images(&tree.root, &mut deferred);
         let tree = Arc::new(tree);
         let blink = blink::hidden_phase(&doc, &tree);
         let focus = focus_rects(&forms, &doc, &tree);
@@ -2449,6 +2497,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             width: w,
             height,
             title,
+            deferred_images,
             disclosure_toggles: forms.pending_disclosure_toggles.clone(),
             disclosure_states,
             script_values,
@@ -2648,7 +2697,7 @@ fn render_frameset(
     inbox().lock().unwrap().push(InboxMsg::Rendered {
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels),
         tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
-        script_values: Vec::new(),
+        script_values: Vec::new(), deferred_images: Vec::new(),
     });
 }
 
@@ -2698,6 +2747,20 @@ fn ancestor_element(doc: &Document, mut node: NodeId, name: &str) -> Option<Node
             return Some(node);
         }
         node = doc.parent(node)?;
+    }
+}
+
+fn resume_lazy_images(page: &Rc<RefCell<PageState>>, scrolled: &ScrolledWindow) {
+    let horizontal = scrolled.hadjustment();
+    let vertical = scrolled.vadjustment();
+    let viewport = (horizontal.value(), vertical.value(), horizontal.page_size(), vertical.page_size());
+    let changed = {
+        let mut state = page.borrow_mut();
+        !state.loading_document && state.live.as_ref().is_some_and(|live| live.navigation == state.navigation_seq)
+            && state.lazy_images.resume_near_viewport(viewport)
+    };
+    if changed {
+        rerender_page(page);
     }
 }
 
