@@ -318,15 +318,7 @@ fn set_current_time(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
             .into());
     }
     let playback = &cap.host.playback;
-    let id = playback.next_seek.get();
-    playback.next_seek.set(id + 1);
-    let seek = MediaSeek { id, seconds };
-    playback
-        .states
-        .borrow_mut()
-        .entry(cap.node)
-        .or_default()
-        .seek = Some(seek);
+    let seek = begin_seek(&cap.host, cap.node, seconds);
     if playback.enabled.get() {
         playback.queue(MediaCommand::Seek {
             node: cap.node,
@@ -339,6 +331,15 @@ fn set_current_time(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
 
 fn ready_state(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     Ok(state(this, ctx)?.position.ready_state.into())
+}
+
+pub(crate) fn begin_seek(host: &DomHost, node: NodeId, seconds: f64) -> MediaSeek {
+    let playback = &host.playback;
+    let id = playback.next_seek.get();
+    playback.next_seek.set(id + 1);
+    let seek = MediaSeek { id, seconds };
+    playback.states.borrow_mut().entry(node).or_default().seek = Some(seek);
+    seek
 }
 
 fn duration(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use donnatella_dom::NodeId;
 use donnatella_js::MediaSeek;
 use donnatella_render::webvtt::CaptionFrame;
-use gtk4::{prelude::*, subclass::prelude::*};
+use gtk4::{gdk, prelude::*, subclass::prelude::*};
 
 use super::{Autoload, ClockSample, MediaResult, PendingLoad, PlayResult, Player, Request};
 use crate::webview::WebView;
@@ -15,6 +15,23 @@ use crate::webview::WebView;
 pub(crate) struct MediaView {
     slots: BTreeMap<NodeId, Slot>,
     results: Vec<MediaResult>,
+    timeline_focus: Option<TimelineFocus>,
+}
+
+pub(crate) struct ControlSeek {
+    pub(crate) request: Arc<Request>,
+    pub(crate) seconds: f64,
+}
+
+pub(crate) enum Scrub {
+    Preview,
+    Commit(ControlSeek),
+}
+
+struct TimelineFocus {
+    request: Arc<Request>,
+    dragging: bool,
+    preview: Option<f64>,
 }
 
 struct Slot {
@@ -107,9 +124,26 @@ impl MediaView {
             .filter(|slot| slot.request.same_resource(request))
     }
 
+    fn player(&self, request: &Arc<Request>) -> Option<&Player> {
+        self.slots
+            .get(&request.node)?
+            .player
+            .as_ref()
+            .filter(|player| Arc::ptr_eq(&player.request, request))
+    }
+
     pub(crate) fn snapshot(&self, snapshot: &gtk4::Snapshot, widget: &impl IsA<gtk4::Widget>) {
         for player in self.slots.values().filter_map(|slot| slot.player.as_ref()) {
-            player.snapshot(snapshot, widget);
+            let focus = self
+                .timeline_focus
+                .as_ref()
+                .filter(|focus| Arc::ptr_eq(&focus.request, &player.request));
+            player.snapshot(
+                snapshot,
+                widget,
+                focus.and_then(|focus| focus.preview),
+                focus.is_some() && widget.has_focus(),
+            );
         }
     }
 }
@@ -118,6 +152,143 @@ impl WebView {
     pub(crate) fn clear_media(&self) {
         self.imp().media.take();
         self.queue_draw();
+    }
+
+    pub(crate) fn clear_media_control(&self) {
+        if self
+            .imp()
+            .media
+            .borrow_mut()
+            .timeline_focus
+            .take()
+            .is_some()
+        {
+            self.queue_draw();
+        }
+    }
+
+    pub(crate) fn seek_controls(&self) -> Vec<NodeId> {
+        self.imp()
+            .media
+            .borrow()
+            .slots
+            .iter()
+            .filter_map(|(&node, slot)| slot.player.as_ref()?.timeline().map(|_| node))
+            .collect()
+    }
+
+    pub(crate) fn focus_seek_control(&self, node: NodeId) {
+        let mut media = self.imp().media.borrow_mut();
+        if let Some(player) = media
+            .slots
+            .get(&node)
+            .and_then(|slot| slot.player.as_ref())
+            .filter(|player| player.timeline().is_some())
+        {
+            let request = player.request.clone();
+            media.timeline_focus = Some(TimelineFocus {
+                request,
+                dragging: false,
+                preview: None,
+            });
+            self.queue_draw();
+        }
+    }
+
+    pub(crate) fn start_scrub(
+        &self,
+        request: &Request,
+        press: [f64; 2],
+        latest: [f64; 2],
+        dragging: bool,
+    ) -> Option<Scrub> {
+        let mut media = self.imp().media.borrow_mut();
+        let player = media.matching(request)?.player.as_ref()?;
+        let timeline = player.timeline().filter(|track| track.contains(press))?;
+        let seconds = timeline.time_at(latest[0]);
+        let request = player.request.clone();
+        media.timeline_focus = Some(TimelineFocus {
+            request: request.clone(),
+            dragging,
+            preview: Some(seconds),
+        });
+        self.queue_draw();
+        Some(if dragging {
+            Scrub::Preview
+        } else {
+            Scrub::Commit(ControlSeek { request, seconds })
+        })
+    }
+
+    pub(crate) fn move_scrub(&self, x: f64, released: bool) -> Option<Scrub> {
+        let mut media = self.imp().media.borrow_mut();
+        let focus = media
+            .timeline_focus
+            .as_ref()
+            .filter(|focus| focus.dragging)?;
+        let request = focus.request.clone();
+        let Some(timeline) = media.player(&request).and_then(Player::timeline) else {
+            media.timeline_focus = None;
+            self.queue_draw();
+            return None;
+        };
+        let seconds = timeline.time_at(x);
+        if let Some(focus) = &mut media.timeline_focus {
+            focus.preview = Some(seconds);
+            focus.dragging = !released;
+        }
+        self.queue_draw();
+        Some(if released {
+            Scrub::Commit(ControlSeek { request, seconds })
+        } else {
+            Scrub::Preview
+        })
+    }
+
+    pub(crate) fn media_control_key(&self, key: gdk::Key) -> Option<ControlSeek> {
+        let mut media = self.imp().media.borrow_mut();
+        let focus = media
+            .timeline_focus
+            .as_ref()
+            .filter(|focus| !focus.dragging)?;
+        let request = focus.request.clone();
+        let player = media.player(&request)?;
+        let current = focus.preview.unwrap_or_else(|| player.displayed_seconds());
+        let seconds = player.timeline()?.key_time(key, current)?;
+        if let Some(focus) = &mut media.timeline_focus {
+            focus.preview = Some(seconds);
+        }
+        self.queue_draw();
+        Some(ControlSeek { request, seconds })
+    }
+
+    pub(crate) fn seek_from_control(&self, request: &Arc<Request>, seek: MediaSeek) -> bool {
+        let mut media = self.imp().media.borrow_mut();
+        if let Some(focus) = &mut media.timeline_focus {
+            if Arc::ptr_eq(&focus.request, request)
+                && !focus.dragging
+                && focus.preview == Some(seek.seconds)
+            {
+                focus.preview = None;
+            }
+        }
+        let Some(slot) = media.matching(request) else {
+            return false;
+        };
+        let Some(player) = slot
+            .player
+            .as_mut()
+            .filter(|player| Arc::ptr_eq(&player.request, request))
+        else {
+            return false;
+        };
+        if player.timeline().is_none() {
+            return false;
+        }
+        player.queue_seek(seek);
+        slot.seek = Some(seek);
+        self.queue_draw();
+        true
     }
 
     pub(crate) fn begin_script_play(&self, request: &Arc<Request>, id: u64) -> bool {
@@ -153,7 +324,7 @@ impl WebView {
         if let Some(request) = request {
             media.slot(request);
         }
-        let MediaView { slots, results } = &mut *media;
+        let MediaView { slots, results, .. } = &mut *media;
         let Some(slot) = slots.get_mut(&node) else {
             return;
         };
@@ -178,7 +349,7 @@ impl WebView {
 
     pub(crate) fn fail_media(&self, request: &Request, name: &'static str, message: String) {
         let mut media = self.imp().media.borrow_mut();
-        let MediaView { slots, results } = &mut *media;
+        let MediaView { slots, results, .. } = &mut *media;
         if let Some(slot) = slots
             .get_mut(&request.node)
             .filter(|slot| slot.request.same_resource(request))
@@ -193,7 +364,7 @@ impl WebView {
 
     pub(crate) fn toggle_media(&self, request: &Request) -> Result<Option<bool>, String> {
         let mut media = self.imp().media.borrow_mut();
-        let MediaView { slots, results } = &mut *media;
+        let MediaView { slots, results, .. } = &mut *media;
         let Some(slot) = slots
             .get_mut(&request.node)
             .filter(|slot| slot.request.same_resource(request))
@@ -289,7 +460,7 @@ impl WebView {
         current: impl Fn(&Request) -> Option<([f64; 4], bool)>,
     ) {
         let mut media = self.imp().media.borrow_mut();
-        let MediaView { slots, results } = &mut *media;
+        let MediaView { slots, results, .. } = &mut *media;
         let mut redraw = false;
         slots.retain(|_, slot| {
             let Some((bounds, controls)) = current(&slot.request) else {
@@ -304,6 +475,15 @@ impl WebView {
             }
             true
         });
+        if media.timeline_focus.as_ref().is_some_and(|focus| {
+            media
+                .player(&focus.request)
+                .and_then(Player::timeline)
+                .is_none()
+        }) {
+            media.timeline_focus = None;
+            redraw = true;
+        }
         if redraw {
             self.queue_draw();
         }
@@ -311,7 +491,7 @@ impl WebView {
 
     pub(crate) fn update_media(&self) -> (BTreeMap<NodeId, ClockSample>, Vec<String>) {
         let mut media = self.imp().media.borrow_mut();
-        let MediaView { slots, results } = &mut *media;
+        let MediaView { slots, results, .. } = &mut *media;
         let mut clocks = BTreeMap::new();
         let mut errors = Vec::new();
         let mut redraw = false;

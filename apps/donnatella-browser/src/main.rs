@@ -124,6 +124,8 @@ enum InboxMsg {
     #[cfg(feature = "media")]
     ScriptMedia { tab_id: usize, navigation: u64, command: donnatella_js::MediaCommand },
     #[cfg(feature = "media")]
+    NativeSeek { tab_id: usize, navigation: u64, request: Arc<media::Request>, seek: donnatella_js::MediaSeek },
+    #[cfg(feature = "media")]
     AutoloadMedia { tab_id: usize, navigation: u64 },
     #[cfg(feature = "media")]
     PauseForCue { tab_id: usize, navigation: u64, request: Arc<media::Request> },
@@ -406,6 +408,8 @@ fn build_ui(app: &Application) {
                 return glib::Propagation::Stop;
             }
             if key == gtk4::gdk::Key::Tab || key == gtk4::gdk::Key::ISO_Left_Tab {
+                #[cfg(feature = "media")]
+                tab.webview.clear_media_control();
                 close_datalist(&tab.page);
                 let backward = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
                     || key == gtk4::gdk::Key::ISO_Left_Tab;
@@ -417,6 +421,13 @@ fn build_ui(app: &Application) {
             }
             if tab.page.borrow().datalist.is_some() {
                 return glib::Propagation::Proceed;
+            }
+            #[cfg(feature = "media")]
+            if let Some(action) = tab.webview.media_control_key(key) {
+                if seek_media_control(&tab.page, action) {
+                    return glib::Propagation::Stop;
+                }
+                tab.webview.clear_media_control();
             }
             let (path, modal) = with_document(&tab.page, |doc| {
                 let state = tab.page.borrow();
@@ -986,6 +997,20 @@ fn build_ui(app: &Application) {
                         }
                     }
                     #[cfg(feature = "media")]
+                    InboxMsg::NativeSeek { tab_id, navigation, request, seek } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }) {
+                            if !tab.webview.seek_from_control(&request, seek) {
+                                if let Some(live) = tab.page.borrow().live.as_ref() {
+                                    let _ = live.sender.send(PageCmd::MediaResult(media::MediaResult::SeekFailed {
+                                        node: request.node, id: seek.id,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(feature = "media")]
                     InboxMsg::AutoloadMedia { tab_id, navigation } => {
                         if let Some(tab) = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
@@ -1297,6 +1322,12 @@ fn make_tab(
             dialog_input::release(&page, x, y);
             if let Some(widget) = widget.upgrade() {
                 move_range_pointer(&page, &widget, [x, y], true);
+                #[cfg(feature = "media")]
+                if let Some(media::Scrub::Commit(action)) = widget.move_scrub(x, true) {
+                    if !seek_media_control(&page, action) {
+                        widget.clear_media_control();
+                    }
+                }
                 widget.set_cursor_from_name(None);
             }
         }
@@ -1758,6 +1789,8 @@ enum PageCmd {
     MediaClock(Vec<(NodeId, Option<media::ClockSample>)>, Vec<media::MediaResult>),
     #[cfg(feature = "media")]
     MediaResult(media::MediaResult),
+    #[cfg(feature = "media")]
+    SeekMediaControl(media::ControlSeek),
     FragmentUrl(String),
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     /// Run the page's handlers, then let the UI do what was not canceled.
@@ -1893,7 +1926,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         }
                         Ok(PageCmd::Activate(..) | PageCmd::RequestDialogClose(..)) => {}
                         #[cfg(feature = "media")]
-                        Ok(PageCmd::MediaClock(..) | PageCmd::MediaResult(..)) => {}
+                        Ok(PageCmd::MediaClock(..) | PageCmd::MediaResult(..) | PageCmd::SeekMediaControl(..)) => {}
                         Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
                             dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action, input_time);
                         }
@@ -2045,6 +2078,25 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 match command {
                     Ok(PageCmd::Render(request)) => request,
+                    #[cfg(feature = "media")]
+                    Ok(PageCmd::SeekMediaControl(action)) => {
+                        let request = action.request;
+                        let valid = {
+                            let doc = engine.host.doc.borrow();
+                            doc.dialog_allows_interaction(request.node)
+                                && form_state::disclosure_visible(&doc, request.node)
+                                && request.current(&doc).is_some_and(|request| request.controls)
+                        };
+                        if valid {
+                            let seek = engine.begin_native_media_seek(request.node, action.seconds);
+                            inbox().lock().unwrap().push(InboxMsg::NativeSeek { tab_id, navigation, request, seek });
+                            let _ = engine.pump_timers();
+                            report(&mut engine, tab_id, navigation);
+                            report_scripted_form(&engine, &submissions, tab_id, navigation);
+                            repaint |= engine.take_dirty();
+                        }
+                        continue;
+                    }
                     #[cfg(feature = "media")]
                     Ok(PageCmd::MediaResult(result)) => {
                         finish_media_command(&mut engine, result);
@@ -2986,6 +3038,10 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
         }
         targets
     };
+    #[cfg(feature = "media")]
+    let seek_controls = tab.webview.seek_controls();
+    #[cfg(not(feature = "media"))]
+    let seek_controls: Vec<NodeId> = Vec::new();
     let (target, frame, modal, rect, repaint) = with_document(page, |doc| {
         let modal = doc.active_modal_dialog().is_some();
         let (target, frame, rect, previous_control) = {
@@ -3009,7 +3065,8 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
                 }) {
                     continue;
                 }
-                if frame_at(node).is_some() || links.contains_key(&node) || labelable(doc, node) && !is_disabled(doc, node)
+                if frame_at(node).is_some() || links.contains_key(&node) || seek_controls.contains(&node)
+                    || labelable(doc, node) && !is_disabled(doc, node)
                     || doc.summary_details(node).is_some()
                     || doc.is_html_element(node, "details") && doc.details_summary(node).is_none()
                 {
@@ -3064,6 +3121,10 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     }
     tab.webview.queue_draw();
     if let Some(node) = target {
+        #[cfg(feature = "media")]
+        if seek_controls.contains(&node) {
+            tab.webview.focus_seek_control(node);
+        }
         if let (Some((_, y, _, height)), Some(scrolled)) = (
             rect.or_else(|| control_rect(page, node)),
             tab.webview.ancestor(ScrolledWindow::static_type()).and_then(|w| w.downcast::<ScrolledWindow>().ok()),
@@ -3097,6 +3158,21 @@ fn with_control_box<T>(
     let slot = page.borrow().tree.clone();
     let guard = slot.lock().unwrap();
     control_box(&guard.as_ref()?.root, node).map(action)
+}
+
+#[cfg(feature = "media")]
+fn seek_media_control(page: &Rc<RefCell<PageState>>, action: media::ControlSeek) -> bool {
+    let valid = with_document(page, |doc| {
+        doc.dialog_allows_interaction(action.request.node)
+            && form_state::disclosure_visible(doc, action.request.node)
+            && action.request.current(doc).is_some_and(|request| request.controls)
+    }).unwrap_or(false);
+    if !valid {
+        return false;
+    }
+    let page = page.borrow();
+    page.live.as_ref().filter(|live| live.navigation == page.navigation_seq)
+        .is_some_and(|live| live.sender.send(PageCmd::SeekMediaControl(action)).is_ok())
 }
 
 #[cfg(feature = "media")]
@@ -4856,6 +4932,8 @@ fn handle_click(
     url_entry: &Entry,
     status: &Label,
 ) {
+    #[cfg(feature = "media")]
+    widget.clear_media_control();
     let pointer = {
         let mut state = page.borrow_mut();
         state.pointer_sequence += 1;
@@ -4958,6 +5036,29 @@ fn click_default(
             None
         }
     }).flatten() {
+        let Some((point, pressed)) = page.borrow().range_pointer.as_ref().filter(|current| current.id == pointer)
+            .map(|current| (current.point, current.pressed)) else { return };
+        if let Some(scrub) = widget.start_scrub(&request, [x, y], point, pressed) {
+            let focus_changed = with_document(page, |doc| {
+                let mut state = page.borrow_mut();
+                if state.forms.focus_target(doc) == Some(request.node) {
+                    return false;
+                }
+                state.forms.focus_control(doc, request.node);
+                true
+            }).unwrap_or(false);
+            if focus_changed {
+                rerender_page(page);
+            }
+            if let media::Scrub::Commit(action) = scrub {
+                if !seek_media_control(page, action) {
+                    widget.clear_media_control();
+                }
+            } else {
+                widget.set_cursor_from_name(Some("ew-resize"));
+            }
+            return;
+        }
         let request = Arc::new(request);
         match widget.toggle_media(&request) {
             Ok(Some(playing)) => status.set_label(if playing { "Playing media" } else { "Media paused" }),
@@ -5018,6 +5119,11 @@ fn click_default(
 /// Hover: show the link target in the status bar.
 fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, status: &Label) {
     if move_range_pointer(page, widget, [x, y], false) {
+        return;
+    }
+    #[cfg(feature = "media")]
+    if widget.move_scrub(x, false).is_some() {
+        widget.set_cursor_from_name(Some("ew-resize"));
         return;
     }
     if drag_frame_divider(page, widget, x, y) {

@@ -264,7 +264,27 @@ impl WebView {
                     }
                 }
             });
+            #[cfg(feature = "media")]
+            {
+                let weak = obj.downgrade();
+                click.connect_cancel(move |_, _| {
+                    if let Some(w) = weak.upgrade() {
+                        w.clear_media_control();
+                    }
+                });
+            }
             obj.add_controller(click);
+        }
+        #[cfg(feature = "media")]
+        {
+            let weak = obj.downgrade();
+            let focus = gtk4::EventControllerFocus::new();
+            focus.connect_leave(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    w.clear_media_control();
+                }
+            });
+            obj.add_controller(focus);
         }
         {
             let weak = obj.downgrade();

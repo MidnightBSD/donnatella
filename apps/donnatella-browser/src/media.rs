@@ -13,8 +13,9 @@ use gtk4::{gdk, glib, graphene, prelude::*};
 use crate::form_state::disclosure_visible;
 
 mod captions;
+mod controls;
 mod view;
-pub(crate) use view::MediaView;
+pub(crate) use view::{ControlSeek, MediaView, Scrub};
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Request {
@@ -435,7 +436,28 @@ impl Player {
         Ok(())
     }
 
-    pub(crate) fn snapshot(&self, snapshot: &gtk4::Snapshot, widget: &impl IsA<gtk4::Widget>) {
+    fn toolbar(&self) -> Option<controls::Toolbar> {
+        let bounds = self.bounds.map(|coordinate| coordinate as f32);
+        (self.controls && bounds[2] > 0.0 && bounds[3] > 0.0)
+            .then(|| controls::Toolbar::new(bounds, self.kind == Kind::Audio, self.seekable))
+    }
+
+    fn timeline(&self) -> Option<controls::Timeline> {
+        self.toolbar()?.timeline
+    }
+
+    fn displayed_seconds(&self) -> f64 {
+        if let Some(seek) = self.queued_seek {
+            seek.seconds
+        } else {
+            self.seeking.map(|(_, target)| target).or(self.position)
+                .map_or(0.0, |position| position.seconds_f64())
+        }
+    }
+
+    pub(crate) fn snapshot(&self, snapshot: &gtk4::Snapshot, widget: &impl IsA<gtk4::Widget>,
+        preview: Option<f64>, timeline_focused: bool)
+    {
         let [x, y, width, height] = self.bounds.map(|value| value as f32);
         if width <= 0.0 || height <= 0.0 {
             return;
@@ -463,36 +485,19 @@ impl Player {
                 viewport.x, viewport.y, viewport.width, viewport.height,
             ));
         }
-        let bar = if !self.controls {
-            0.0
-        } else if self.kind == Kind::Audio {
-            height
-        } else {
-            height.min(28.0)
-        };
-        let top = y + height - bar;
+        let toolbar = self.toolbar();
         if self.kind == Kind::Video && !self.ended {
             if let Some(captions) = &self.captions {
-                captions.paint(snapshot, widget, viewport, captions::Rect { x, y: top, width, height: bar });
+                let controls = toolbar.as_ref().map_or(
+                    captions::Rect { x, y: y + height, width, height: 0.0 }, |bar| bar.bounds,
+                );
+                captions.paint(snapshot, widget, viewport, controls);
             }
         }
-        if !self.controls {
-            snapshot.pop();
-            return;
+        if let Some(toolbar) = toolbar {
+            toolbar.paint(snapshot, widget, self.playing,
+                preview.unwrap_or_else(|| self.displayed_seconds()), timeline_focused);
         }
-        snapshot.append_color(
-            &gdk::RGBA::new(0.12, 0.12, 0.12, 0.82),
-            &graphene::Rect::new(x, top, width, bar),
-        );
-        let label = widget.create_pango_layout(Some(if self.playing { "Ⅱ" } else { "▶" }));
-        let (_, label_height) = label.pixel_size();
-        snapshot.save();
-        snapshot.translate(&graphene::Point::new(
-            x + 8.0,
-            top + (bar - label_height as f32) / 2.0,
-        ));
-        snapshot.append_layout(&label, &gdk::RGBA::WHITE);
-        snapshot.restore();
         snapshot.pop();
     }
 
@@ -533,6 +538,7 @@ impl Player {
     }
 
     pub(crate) fn update(&mut self) -> Result<bool, String> {
+        let prior_position = self.position;
         let mut redraw = false;
         let mut seek_done = false;
         if let Some(bus) = self.pipeline.bus() {
@@ -579,6 +585,7 @@ impl Player {
         let completed = if seek_done { self.seeking.take() } else { None };
         if let Some((id, target)) = completed {
             self.position = Some(target);
+            redraw = true;
             if self.queued_seek.is_none() {
                 self.completed_seek = Some(id);
                 self.resume_after_initial_seek()?;
@@ -589,6 +596,7 @@ impl Player {
         if self.seeking.is_none() && self.position.is_some() {
             if self.seekable.is_none() {
                 self.seekable = self.query_seekable();
+                redraw |= self.seekable.is_some();
             }
             if let Some(seek) = self.queued_seek.take() {
                 if self.send_seek(seek).is_err() {
@@ -597,7 +605,7 @@ impl Player {
                 }
             }
         }
-        Ok(redraw)
+        Ok(redraw || self.controls && self.seekable.is_some() && self.position != prior_position)
     }
 }
 

@@ -1237,6 +1237,13 @@ The DOM exposes `seeking` and reports `seeking`, `timeupdate`, and
 `seeked`. A seek updates active WebVTT cues without treating intervening
 cues as ordinary playback. The video-only GTK check covered same-time
 seeks, bounds clamping, closely spaced assignments, and cue membership.
+The native media toolbar displays the play position when the resource has
+a seekable range. Clicking seeks directly, and dragging previews a time
+and seeks on release. The seek bar participates in Tab order once the
+range is available. Left and Right seek by five seconds, and Home and End
+select the range endpoints. Video-only GTK checks covered pointer and
+keyboard seeking, click cancellation, caption updates, and isolation
+between two players.
 
 The browser and headless renderer show a decoded `poster` before the first
 video frame. Poster URLs resolve through the document base, including script
@@ -1350,8 +1357,7 @@ tracks and confirmed that a CSS import issued no request. A video-only GTK
 check also verified linked document CSS, video selector scoping, screen
 media queries, and an inline style update while paused. Full WPT visual
 reftests still have media and cue rendering gaps. Shared `EventTarget`
-prototype support, a seek control in the native toolbar, and streaming
-manifests remain open.
+prototype support and streaming manifests remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).

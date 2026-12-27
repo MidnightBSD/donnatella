@@ -310,6 +310,11 @@ impl JsEngine {
         bindings::media_playback::update(&self.host, node, position, &mut self.ctx)
     }
 
+    /// Register a seek requested by the embedder's native media controls.
+    pub fn begin_native_media_seek(&self, node: NodeId, seconds: f64) -> MediaSeek {
+        bindings::media_playback::begin_seek(&self.host, node, seconds)
+    }
+
     pub fn fail_media_seek(&self, node: NodeId, id: u64) {
         bindings::media_playback::fail_seek(&self.host, node, id);
     }
