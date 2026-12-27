@@ -708,6 +708,30 @@ fn relative_font_sizes_resolve_once_against_the_parent() {
     }
 }
 
+fn computed_line_height(css: &str, body: &str) -> String {
+    let d = doc(body);
+    let mut engine = StyleEngine::new();
+    engine.add_stylesheet_text(css);
+    let styles = engine.compute_all(&d);
+    let cs = &styles[&d.get_element_by_id("t").unwrap()];
+    cs.get("line-height").unwrap_or("normal").to_string()
+}
+
+#[test]
+fn line_height_computes_lengths_before_inheritance() {
+    let body = "<body><div><p id=t>x</p></div></body>";
+    for (css, expected) in [
+        ("div { font-size: 20px; line-height: 2em } p { font-size: 10px }", "40px"),
+        ("div { font-size: 20px; line-height: 150% } p { font-size: 10px }", "30px"),
+        ("div { font-size: 20px; line-height: 2 } p { font-size: 10px }", "2"),
+        ("p { font-size: 20px; line-height: 150% }", "30px"),
+        ("div { font-size: 20px; line-height: 2em } p { font-size: 10px; line-height: 150% }", "15px"),
+        ("div { line-height: normal }", "normal"),
+    ] {
+        assert_eq!(computed_line_height(css, body), expected, "{css}");
+    }
+}
+
 #[test]
 fn font_shorthand_cascades_and_inherits() {
     let body = "<body><div><p id=t>x</p></div></body>";
