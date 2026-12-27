@@ -3935,10 +3935,11 @@ fn reorder_overrides(items: &mut [(InlineItem, f64)], depth: usize, parent: crat
     }
 }
 
-/// Resolve an isolated paragraph with the shaping backend's Unicode bidi engine.
+/// Resolve a paragraph containing isolation or explicit bidi controls with the
+/// shaping backend's Unicode bidi engine.
 /// Directional controls are temporary: the resulting fragments retain their
 /// logical text and originating element for shaping and hit testing.
-fn resolve_isolated_paragraph(
+fn resolve_bidi_paragraph(
     original: &mut Vec<InlineItem>,
     l: &Layout,
     base: crate::box_tree::Direction,
@@ -3948,6 +3949,10 @@ fn resolve_isolated_paragraph(
         item.bidi_scopes
             .iter()
             .any(|scope| scope.kind == BidiScopeKind::Isolate)
+            || item.text.as_ref().is_some_and(|text| {
+                text.chars()
+                    .any(|ch| matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            })
     }) {
         return false;
     }
@@ -4066,19 +4071,39 @@ fn resolve_isolated_paragraph(
                 continue;
             }
             for (a, b, level) in chunks {
-                let mut piece = item.text_piece(text[a - start..b - start].to_owned());
-                // An isolate starts a new directional context: an override
-                // outside the innermost isolate must not shape this run.
-                if piece
-                    .bidi_scopes
-                    .last()
-                    .is_some_and(|scope| scope.kind == BidiScopeKind::Isolate)
-                {
-                    piece.bidi_overrides.clear();
+                let fragment = &text[a - start..b - start];
+                let mut segment_start = 0;
+                for (offset, ch) in fragment.char_indices() {
+                    if !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                        continue;
+                    }
+                    if segment_start < offset {
+                        let mut piece = item.text_piece(fragment[segment_start..offset].to_owned());
+                        // Each Pango bidi run has a single resolved level;
+                        // shaping by its parity reproduces both overrides and
+                        // normal resolved directional runs.
+                        piece.bidi_overrides.clear();
+                        piece.resolved_bidi_level = Some(level);
+                        let width = piece.width(l);
+                        resolved.push((piece, width, level, false));
+                    }
+                    // X9 removes embedding/override controls. Isolate
+                    // controls participate in L1/L2 but paint no glyph.
+                    if matches!(ch, '\u{2066}'..='\u{2069}') {
+                        let mut ghost = item.text_piece(String::new());
+                        ghost.bidi_ghost = true;
+                        ghost.resolved_bidi_level = Some(level);
+                        resolved.push((ghost, 0.0, level, true));
+                    }
+                    segment_start = offset + ch.len_utf8();
                 }
-                piece.resolved_bidi_level = Some(level);
-                let width = piece.width(l);
-                resolved.push((piece, width, level, false));
+                if segment_start < fragment.len() {
+                    let mut piece = item.text_piece(fragment[segment_start..].to_owned());
+                    piece.bidi_overrides.clear();
+                    piece.resolved_bidi_level = Some(level);
+                    let width = piece.width(l);
+                    resolved.push((piece, width, level, false));
+                }
             }
         } else {
             let level = levels
@@ -4582,7 +4607,7 @@ fn layout_inline_run_f(
 ) -> (Vec<BoxNode>, f64) {
     let mut items = Vec::new();
     flatten_inline(run, l, width, cb, &mut items);
-    let paragraph_bidi = resolve_isolated_paragraph(&mut items, l, direction);
+    let paragraph_bidi = resolve_bidi_paragraph(&mut items, l, direction);
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, white_space, floats, first_indent);
     lb.paragraph_bidi = paragraph_bidi;

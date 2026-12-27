@@ -804,3 +804,54 @@ fn bidi_paragraph_context_survives_forced_break_inside_isolate() {
     assert!((last.y - end.y).abs() < 0.01 && end.x < last.x);
     assert!(last.y > first.y);
 }
+
+#[test]
+fn unicode_override_controls_span_styled_runs_and_match_bdo() {
+    let css = "div {font-family:monospace;font-size:20px}";
+    for (dir, control) in [("ltr", '\u{202d}'), ("rtl", '\u{202e}')] {
+        let raw = format!("<div><span>{control}</span>AB אב <b>CD גד</b> EF<span>\u{202c}</span></div>");
+        let explicit = format!("<div><bdo dir='{dir}'>AB אב <b>CD גד</b> EF</bdo></div>");
+        let (_, raw_path) = render("unicode-override", &raw, css, 500.0);
+        let (_, explicit_path) = render("bdo-override", &explicit, css, 500.0);
+        let mut raw_img = load(&raw_path); let mut explicit_img = load(&explicit_path);
+        assert_eq!(raw_img.data().unwrap().as_ref(), explicit_img.data().unwrap().as_ref(), "direction {dir}");
+    }
+}
+
+#[test]
+fn unicode_isolate_controls_match_equivalent_bdi() {
+    let css = "p {font-family:monospace}";
+    let (_, raw) = render("unicode-isolate", "<p>left \u{2067}A <b>B</b>\u{2069} right</p>", css, 500.0);
+    let (_, tagged) = render("tagged-isolate", "<p>left <bdi dir=rtl>A <b>B</b></bdi> right</p>", css, 500.0);
+    let mut a = load(&raw); let mut b = load(&tagged);
+    assert_eq!(a.data().unwrap().as_ref(), b.data().unwrap().as_ref());
+}
+
+#[test]
+fn unclosed_unicode_override_does_not_escape_bdi_isolate() {
+    let css = "p {font-family:monospace}";
+    let (_, unclosed) = render("bdi-unclosed-override", "<p>left <bdi dir=ltr>X\u{202e}AB</bdi> right</p>", css, 500.0);
+    let (_, closed) = render("bdi-closed-override", "<p>left <bdi dir=ltr>X\u{202e}AB\u{202c}</bdi> right</p>", css, 500.0);
+    let mut a = load(&unclosed); let mut b = load(&closed);
+    assert_eq!(a.data().unwrap().as_ref(), b.data().unwrap().as_ref());
+}
+
+#[test]
+fn unicode_override_run_order_matches_pango_paragraph() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out); }
+    }
+    let metrics = PangoMetrics::new();
+    let paragraph = "AA \u{202e}BB CC DD\u{202c} ZZ";
+    let doc = donnatella_html::parse("<p>AA \u{202e}BB <b>CC</b> DD\u{202c} ZZ</p>");
+    let tree = build_and_layout(&doc, "", 800.0, &metrics);
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs);
+    runs.sort_by(|a,b| a.x.total_cmp(&b.x));
+    let actual: Vec<_> = runs.iter().map(|run| run.text.as_str()).collect();
+    let layout = pango::Layout::new(metrics.context()); layout.set_text(paragraph);
+    let mut expected = vec!["AA", "BB", "CC", "DD", "ZZ"];
+    expected.sort_by_key(|word| { let rect = layout.index_to_pos(paragraph.find(word).unwrap() as i32); rect.x().min(rect.x() + rect.width()) });
+    assert_eq!(actual, expected);
+}

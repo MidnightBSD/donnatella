@@ -1676,21 +1676,24 @@ use HTML directionality independently of author CSS `direction`, and the HTML
 mutations are reflected on the next style calculation. XHTML elements use
 the HTML namespace; other namespaces inherit directionality.
 
-`bdi` now creates an isolation scope. Pango's Unicode bidi itemizer resolves
-logical inline paragraph text and nested isolate and override controls before
-line wrapping; each broken line applies visual reordering while retaining the
+`bdi` creates an isolation scope. Pango's Unicode bidi itemizer resolves
+logical inline paragraph text containing `bdi` or Unicode embedding, override,
+and isolate controls before line wrapping; each broken line applies visual reordering while retaining the
 originating nodes and logical text for hit testing and shaping. The existing
 bdo-only path is unchanged. A metrics backend without a bidi resolver falls
 back to the previous ordering.
 
 This is partial isolation: line-end reset currently covers ASCII whitespace
-and isolate controls, and general bidi without a `bdi` scope still uses the
+and isolate controls, and paragraphs without a `bdi` scope or explicit bidi controls still use the
 previous path. Across the 16 pinned bdi reftests and one DOM-directionality
-reftest at WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, 6/17 pass
-the runner's fuzz threshold versus 0/17 on the baseline. The wrapped case
+reftest at WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, 13/17 pass
+the runner's fuzz threshold versus 6/17 before Unicode control processing. The wrapped case
 improved from 2639 differing pixels on the baseline (3049 with line-local
 resolution) to 856, within the runner's threshold. The four bdo reftests
-remain 4/4. The DOM invalid-dir reference now matches pixel-for-pixel after
+remain 4/4. The four remaining bdi failures show fallback-font baseline
+misalignment: a Hebrew-only shaped run and a run containing Latin punctuation
+have different Pango baselines, which ordinary line layout does not align.
+This is a general line-baseline gap rather than isolate ordering. The DOM invalid-dir reference now matches pixel-for-pixel after
 correcting its absolutely positioned descendant's containing block. Shadow-tree directionality
 and the JS `textarea.value` live-state distinction remain unimplemented. Tests also compare nested and
 styled isolation order with Pango and check source-node preservation.

@@ -182,8 +182,11 @@ impl FontMetrics for PangoMetrics {
     }
 }
 
+// Pango itemization has already resolved every character in this run to the
+// same level. Force that final direction while shaping, including characters
+// whose original bidi class was overridden by an earlier Unicode control.
 fn bidi_level_text(text: &str, level: u8) -> String {
-    let control = if level % 2 == 0 { '\u{202a}' } else { '\u{202b}' };
+    let control = if level % 2 == 0 { '\u{202d}' } else { '\u{202e}' };
     format!("{control}{text}\u{202c}")
 }
 
