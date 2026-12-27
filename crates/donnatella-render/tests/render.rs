@@ -912,3 +912,18 @@ fn text_of_different_font_sizes_uses_a_shared_baseline() {
     let small_baseline = small.y + metrics.text_baseline(&small.text, &small.props.font);
     assert!((large_baseline - small_baseline).abs() < 0.01);
 }
+
+#[test]
+fn inline_svg_paints_in_flow_and_as_a_block_with_css_colors() {
+    let svg = "<svg width=20 height=20 viewBox='0 0 2 2'><path d='M0 0h2v2H0z'/></svg>";
+    let (_, path) = render(
+        "inline-svg",
+        &format!("<span>{svg}</span><div id=b>{svg}</div>"),
+        "svg { color: red } path { fill: currentColor } #b svg { display: block; color: lime }",
+        100.0,
+    );
+    assert!(has_color(&path, 255, 0, 0) && has_color(&path, 0, 255, 0));
+    // nothing paints over the picture, such as a form control face
+    assert!(!has_color(&path, 217, 217, 217));
+    std::fs::remove_file(path).ok();
+}

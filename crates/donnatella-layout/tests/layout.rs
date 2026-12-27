@@ -3183,3 +3183,32 @@ fn grid_area_places_items_from_two_values() {
     let grid = find(&tree.root, &|b| b.props.display == donnatella_layout::Display::Grid).unwrap();
     assert_eq!(grid.children[0].y, grid.children[1].y);
 }
+
+#[test]
+fn inline_svg_is_a_replaced_box_with_the_page_paint() {
+    let tree = layout(
+        "<div><svg viewBox='0 0 20 10' height=30><path class=p d='M0 0h20v10z'/></svg>
+         <span><svg width=16 height=16></svg></span></div>",
+        "svg { color: red } .p { fill: currentColor }",
+        400.0,
+    );
+    let mut svgs = Vec::new();
+    find_all(&tree.root, &|b| b.inline_svg.is_some(), &mut svgs);
+    assert_eq!(svgs.iter().map(|b| (b.width, b.height)).collect::<Vec<_>>(), [(60.0, 30.0), (16.0, 16.0)]);
+    let (doc, root) = &**svgs[0].inline_svg.as_ref().unwrap();
+    let style = doc.get_attribute(doc.children(*root)[0], "style").unwrap();
+    assert!(style.contains("fill:currentColor"), "{style}");
+}
+
+#[test]
+fn percent_heights_of_pictures_resolve_in_a_flex_container() {
+    for display in ["flex", "inline-flex"] {
+        let tree = layout(
+            "<div id=a><svg viewBox='0 0 189 53'></svg></div>",
+            &format!("#a {{ display: {display}; height: 44px }} svg {{ height: 100%; width: auto }}"),
+            600.0,
+        );
+        let svg = find(&tree.root, &|b| b.inline_svg.is_some()).unwrap();
+        assert_eq!((svg.width.round(), svg.height), (157.0, 44.0), "{display}");
+    }
+}

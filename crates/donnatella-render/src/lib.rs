@@ -1055,6 +1055,22 @@ fn paint_box_inner(
         }
     }
     if b.kind == BoxKind::Replaced {
+        if let Some(inline) = &b.inline_svg {
+            let [top, right, bottom, left] = border_px(&b.props);
+            let [p_top, p_right, p_bottom, p_left] = padding_px(&b.props, containing);
+            let content = [
+                b.x + left + p_left,
+                b.y + top + p_top,
+                b.width - left - right - p_left - p_right,
+                b.height - top - bottom - p_top - p_bottom,
+            ];
+            let (doc, root) = &**inline;
+            svg::paint_element(cr, doc, *root, b.props.color, content);
+            if clip {
+                cr.restore().unwrap();
+            }
+            return;
+        }
         if let Some(poster) = b.element.and_then(|el| images.posters.get(&el)) {
             paint_video_poster(cr, b, poster, &|label| {
                 make_layout(cr, label, &b.props.font, 0.0, 0.0)

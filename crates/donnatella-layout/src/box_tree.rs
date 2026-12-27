@@ -1204,6 +1204,9 @@ pub struct BoxNode {
     pub outside_marker: Option<Box<BoxNode>>,
     /// intrinsic (natural) size of replaced content, e.g. an <img>'s pixels
     pub natural_size: Option<(f64, f64)>,
+    /// An `<svg>` element inside HTML, copied into a document of its own with
+    /// the page's computed paint on each element, and its root in that copy.
+    pub inline_svg: Option<std::sync::Arc<(Document, NodeId)>>,
     /// size from the HTML width/height attributes (px)
     pub attr_size: Option<(f64, f64)>,
     /// alt text of an <img> (rendered when the image is unavailable)
@@ -1324,6 +1327,7 @@ impl BoxNode {
             soft_break: false,
             outside_marker: None,
             natural_size: None,
+            inline_svg: None,
             attr_size: None,
             alt_text: None,
             control_label: None,
@@ -3003,6 +3007,74 @@ pub(crate) fn details_content_skipped(doc: &Document, node: NodeId, style: Optio
             .map_or(!doc.has_attribute(node, "open"), |value| value.eq_ignore_ascii_case("hidden"))
 }
 
+const SVG_PAINT: &[&str] = &[
+    "color", "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
+    "stroke-opacity", "opacity", "display",
+];
+
+/// Copy an inline `<svg>` subtree and write the computed paint properties into
+/// `style` attributes, where the SVG painter reads them.
+fn copy_inline_svg(
+    doc: &Document,
+    node: NodeId,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+) -> std::sync::Arc<(Document, NodeId)> {
+    fn paint(source: &Document, from: NodeId, copy: &mut Document, to: NodeId, styles: &BTreeMap<NodeId, ComputedStyle>, root: bool) {
+        if let Some(style) = styles.get(&from) {
+            let mut css = source.get_attribute(from, "style").unwrap_or("").to_string();
+            for property in SVG_PAINT {
+                // the outer box already applies its own display and opacity
+                if root && matches!(*property, "display" | "opacity") {
+                    continue;
+                }
+                if let Some(value) = style.get(property) {
+                    css.push_str(&format!(";{property}:{value}"));
+                }
+            }
+            if !css.is_empty() {
+                copy.set_attribute(to, "style", &css);
+            }
+        }
+        let children = source.children(from).iter().copied().zip(copy.children(to).to_vec());
+        for (from, to) in children.collect::<Vec<_>>() {
+            paint(source, from, copy, to, styles, false);
+        }
+    }
+    let mut copy = Document::new();
+    let root = copy.import_node(doc, node, true);
+    paint(doc, node, &mut copy, root, styles, true);
+    std::sync::Arc::new((copy, root))
+}
+
+/// The intrinsic size of an inline `<svg>`, and its `width`/`height` attributes
+/// (0 where absent or relative).
+fn inline_svg_size(doc: &Document, node: NodeId) -> ((f64, f64), (f64, f64)) {
+    let length = |name| {
+        doc.get_attribute(node, name)
+            .and_then(|v| v.trim().trim_end_matches("px").trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let (width, height) = (length("width"), length("height"));
+    let ratio = doc.get_attribute(node, "viewBox").and_then(|value| {
+        let parts: Vec<f64> = value
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        (parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0).then(|| parts[2] / parts[3])
+    });
+    let natural = match (width, height, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(ratio)) => (w, w / ratio),
+        (None, Some(h), Some(ratio)) => (h * ratio, h),
+        (None, None, Some(ratio)) => {
+            let w = 300.0_f64.min(150.0 * ratio);
+            (w, w / ratio)
+        }
+        (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
+    };
+    (natural, (width.unwrap_or(0.0), height.unwrap_or(0.0)))
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
@@ -3195,7 +3267,10 @@ fn build_children_with(
                     .filter(|_| doc.quirks_mode != donnatella_dom::QuirksMode::Quirks
                         || (props.width.is_none() && props.height.is_none()));
                 let text_fallback = fallback.filter(|text| !text.is_empty());
-                let kind = if loaded_object || (REPLACED.contains(&name.as_str())
+                let inline_svg = name == "svg"
+                    && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Svg)
+                    && doc.document_element() != Some(child);
+                let kind = if inline_svg || loaded_object || (REPLACED.contains(&name.as_str())
                     && (!canvas || doc.scripting_enabled) && text_fallback.is_none())
                 {
                     BoxKind::Replaced
@@ -3209,7 +3284,7 @@ fn build_children_with(
                         _ => BoxKind::Inline,
                     }
                 };
-                let has_children = !is_gauge && matches!(
+                let has_children = !is_gauge && !inline_svg && matches!(
                     kind,
                     BoxKind::Block
                         | BoxKind::Inline
@@ -3361,6 +3436,11 @@ fn build_children_with(
                     let (width, height) = doc.canvas_dimensions(child);
                     b.natural_size = Some((f64::from(width), f64::from(height)));
                     b.alt_text = Some(String::new());
+                } else if inline_svg {
+                    b.inline_svg = Some(copy_inline_svg(doc, child, styles));
+                    let (natural, attributes) = inline_svg_size(doc, child);
+                    b.natural_size = Some(natural);
+                    b.attr_size = Some(attributes);
                 } else if b.kind == BoxKind::Replaced && name != "img" && !loaded_object {
                     apply_control_appearance(doc, child, name, &mut b);
                     if b.control_appearance.kind == ControlKind::Range {

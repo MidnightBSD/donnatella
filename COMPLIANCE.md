@@ -3104,3 +3104,19 @@ and inline SVG.
   product photography. Tiles whose content is positioned by apple's scroll
   animation framework (carousels) may still need that JS.
 - Tests: `crates/donnatella-render/tests/lazy.rs`.
+and inline SVG (see below).
+
+## Update: inline SVG
+
+Found with bing.com and duckduckgo.com. An `<svg>` element in an HTML page is a
+replaced box sized from `width`, `height` and `viewBox`, and painted by the
+built-in rasterizer with the page's computed `color`, `fill`, `stroke` and
+related properties, including `currentColor` and `fill-rule`.
+
+Deviations: the rasterizer draws the same basic shape set as for SVG images, so
+text, gradients, masks and `<use>` are not drawn. Path data is now read by the
+SVG grammar (packed numbers, repeated commands, `S`/`T` reflection and true
+arcs), for SVG images too. An SVG with only a `viewBox` is at most 300px wide instead of filling its
+container. A percentage height on a picture inside a flex container now resolves against
+the container's definite height. Content of a `<button>` is still not laid out, so icons inside
+buttons are missing.

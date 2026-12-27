@@ -2,7 +2,7 @@
 //! basic shape set onto a cairo surface (cairo does the actual rasterization
 //! of paths). Supports: svg (width/height/viewBox), g (opacity, transform
 //! translate/scale/matrix), rect, circle, ellipse, line, polyline,
-//! polygon, path (M L H V C S Q T Z; arcs approximated by a line), text is
+//! polygon, path (all commands, including arcs), text is
 //! skipped. Presentation attributes + `style` declarations: fill,
 //! fill-opacity, stroke, stroke-width, stroke-opacity, opacity, display.
 
@@ -50,7 +50,7 @@ impl SvgImage {
                          (height - vh * scale) / 2.0 - vy * scale);
             cr.scale(scale, scale);
         }
-        draw_children(cr, &self.doc, self.root, &Paint::default());
+        draw_children(cr, &self.doc, self.root, &style_of(&self.doc, self.root, &Paint::default()));
         cr.restore().unwrap();
     }
 }
@@ -118,7 +118,7 @@ pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Im
         cr.translate(-vx * s, -vy * s);
         cr.scale(s, s);
     }
-    draw_children(&cr, &doc, root, &Paint::default());
+    draw_children(&cr, &doc, root, &style_of(&doc, root, &Paint::default()));
     drop(cr);
     surface.flush();
     let stride = surface.stride() as usize;
@@ -173,6 +173,9 @@ struct Paint {
     stroke: Option<(u8, u8, u8, f64)>,
     stroke_width: f64,
     opacity: f64,
+    /// The `color` property, for `currentColor`.
+    color: (u8, u8, u8, f64),
+    even_odd: bool,
 }
 
 impl Default for Paint {
@@ -182,6 +185,8 @@ impl Default for Paint {
             stroke: None,
             stroke_width: 1.0,
             opacity: 1.0,
+            color: (0, 0, 0, 1.0),
+            even_odd: false,
         }
     }
 }
@@ -194,6 +199,8 @@ fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
             "fill" => {
                 if val == "none" {
                     p.fill = None;
+                } else if val.eq_ignore_ascii_case("currentcolor") {
+                    p.fill = Some(p.color);
                 } else {
                     let toks = Tokenizer::tokenize(val);
                     if let Some(c) = parse_color(&toks) {
@@ -211,6 +218,8 @@ fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
             "stroke" => {
                 if val == "none" {
                     p.stroke = None;
+                } else if val.eq_ignore_ascii_case("currentcolor") {
+                    p.stroke = Some(p.color);
                 } else {
                     let toks = Tokenizer::tokenize(val);
                     if let Some(c) = parse_color(&toks) {
@@ -218,6 +227,12 @@ fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
                     }
                 }
             }
+            "color" => {
+                if let Some(c) = parse_color(&Tokenizer::tokenize(val)) {
+                    p.color = (c.r, c.g, c.b, c.a);
+                }
+            }
+            "fill-rule" => p.even_odd = val == "evenodd",
             "stroke-width" => {
                 if let Ok(v) = val.trim_end_matches("px").parse::<f64>() {
                     p.stroke_width = v;
@@ -246,7 +261,22 @@ fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
         }
     };
     // presentation attributes first, then style="..." overrides
+    // `color` comes first: `currentColor` in the others refers to it
+    let inline: Vec<(&str, &str)> = doc
+        .get_attribute(el, "style")
+        .into_iter()
+        .flat_map(|s| s.split(';'))
+        .filter_map(|decl| decl.split_once(':'))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    if let Some(v) = doc.get_attribute(el, "color") {
+        apply("color", v);
+    }
+    for &(_, v) in inline.iter().filter(|(k, _)| *k == "color") {
+        apply("color", v);
+    }
     for prop in [
+        "fill-rule",
         "fill",
         "fill-opacity",
         "stroke",
@@ -259,14 +289,37 @@ fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
             apply(prop, v);
         }
     }
-    if let Some(s) = doc.get_attribute(el, "style") {
-        for decl in s.split(';') {
-            if let Some((k, v)) = decl.split_once(':') {
-                apply(k.trim(), v);
-            }
-        }
+    for (k, v) in inline {
+        apply(k, v);
     }
     p
+}
+
+/// Paint an `<svg>` element that lives inside another document.
+pub(crate) fn paint_element(
+    cr: &Context,
+    doc: &Document,
+    root: NodeId,
+    color: donnatella_css::Color,
+    [x, y, width, height]: [f64; 4],
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    cr.save().unwrap();
+    cr.rectangle(x, y, width, height);
+    cr.clip();
+    cr.translate(x, y);
+    if let Some([vx, vy, vw, vh]) = svg_view_box(doc, root) {
+        let scale = (width / vw).min(height / vh);
+        cr.translate((width - vw * scale) / 2.0 - vx * scale,
+                     (height - vh * scale) / 2.0 - vy * scale);
+        cr.scale(scale, scale);
+    }
+    let current = Paint { color: (color.r, color.g, color.b, color.a), ..Paint::default() };
+    draw_children(cr, doc, root, &style_of(doc, root, &current));
+    cr.restore().unwrap();
+    cr.new_path();
 }
 
 fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint) {
@@ -294,7 +347,7 @@ fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint) {
                 "ellipse" => draw_ellipse(cr, doc, c, &paint),
                 "line" => draw_line(cr, doc, c, &paint),
                 "polyline" | "polygon" => draw_poly(cr, doc, c, name == "polygon", &paint),
-                "path" => { let _ = draw_path(cr, doc, c, &paint); }
+                "path" => draw_path(cr, doc, c, &paint),
                 _ => {
                     // unknown/container-ish elements: recurse so nested shapes work
                     draw_children(cr, doc, c, &paint);
@@ -334,6 +387,7 @@ fn set_stroke(cr: &Context, paint: &Paint) {
 }
 
 fn fill_stroke(cr: &Context, paint: &Paint, fill: bool, stroke: bool) {
+    cr.set_fill_rule(if paint.even_odd { cairo::FillRule::EvenOdd } else { cairo::FillRule::Winding });
     if fill && paint.fill.is_some() {
         set_fill(cr, paint);
         let _ = cr.fill_preserve();
@@ -422,157 +476,205 @@ fn draw_poly(cr: &Context, doc: &Document, el: NodeId, close: bool, paint: &Pain
 /// Parse SVG path `d` and replay it on the cairo context.
 /// Supports M L H V C S Q T Z (absolute and relative); A is approximated
 /// with a straight line to the endpoint.
-fn draw_path(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) -> Option<()> {
-    let d = match doc.get_attribute(el, "d") {
-        Some(d) => d.to_string(),
-        None => return None,
-    };
-    let mut cur_x = 0.0;
-    let mut cur_y = 0.0;
-    let mut start_x = 0.0;
-    let mut start_y = 0.0;
-    let mut prev_cmd = ' ';
-    let mut i = 0;
-    let bytes = d.as_bytes();
-    let read_num = |i: &mut usize| -> Option<f64> {
-        while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') {
-            *i += 1;
-        }
-        let start = *i;
-        if *i < bytes.len() && (bytes[*i] == b'-' || bytes[*i] == b'+') {
-            *i += 1;
-        }
-        while *i < bytes.len() && (bytes[*i].is_ascii_digit() || bytes[*i] == b'.' || bytes[*i] == b'e' || bytes[*i] == b'E' || ((bytes[*i] == b'-' || bytes[*i] == b'+') && *i > start)) {
-            *i += 1;
-        }
-        if *i == start {
-            return None;
-        }
-        d[start..*i].parse::<f64>().ok()
-    };
-    cr.new_path();
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let cmd = if bytes[i].is_ascii_alphabetic() {
-            let c = bytes[i] as char;
-            i += 1;
-            prev_cmd = c;
-            c
-        } else {
-            prev_cmd
-        };
-        match cmd {
-            'M' | 'm' => {
-                let x = read_num(&mut i)?;
-                let y = read_num(&mut i)?;
-                let (x, y) = if cmd == 'm' {
-                    (cur_x + x, cur_y + y)
-                } else {
-                    (x, y)
-                };
-                cr.move_to(x, y);
-                cur_x = x;
-                cur_y = y;
-                start_x = x;
-                start_y = y;
-            }
-            'L' | 'l' => {
-                let x = read_num(&mut i)?;
-                let y = read_num(&mut i)?;
-                let (x, y) = if cmd == 'l' {
-                    (cur_x + x, cur_y + y)
-                } else {
-                    (x, y)
-                };
-                cr.line_to(x, y);
-                cur_x = x;
-                cur_y = y;
-            }
-            'H' | 'h' => {
-                let x = read_num(&mut i)?;
-                let x = if cmd == 'h' { cur_x + x } else { x };
-                cr.line_to(x, cur_y);
-                cur_x = x;
-            }
-            'V' | 'v' => {
-                let y = read_num(&mut i)?;
-                let y = if cmd == 'v' { cur_y + y } else { y };
-                cr.line_to(cur_x, y);
-                cur_y = y;
-            }
-            'C' | 'c' => {
-                let x1 = read_num(&mut i)?;
-                let y1 = read_num(&mut i)?;
-                let x2 = read_num(&mut i)?;
-                let y2 = read_num(&mut i)?;
-                let x = read_num(&mut i)?;
-                let y = read_num(&mut i)?;
-                let (x1, y1, x2, y2, x, y) = if cmd == 'c' {
-                    (cur_x + x1, cur_y + y1, cur_x + x2, cur_y + y2, cur_x + x, cur_y + y)
-                } else {
-                    (x1, y1, x2, y2, x, y)
-                };
-                cr.curve_to(x1, y1, x2, y2, x, y);
-                cur_x = x;
-                cur_y = y;
-            }
-            'S' | 's' | 'Q' | 'q' | 'T' | 't' => {
-                let rel = cmd.is_ascii_lowercase();
-                let (c1x, c1y, x, y) = match cmd.to_ascii_uppercase() {
-                    'S' => {
-                        let x2 = read_num(&mut i)?;
-                        let y2 = read_num(&mut i)?;
-                        let x = read_num(&mut i)?;
-                        let y = read_num(&mut i)?;
-                        let (c2x, c2y) = if rel { (cur_x + x2, cur_y + y2) } else { (x2, y2) };
-                        let (x, y) = if rel { (cur_x + x, cur_y + y) } else { (x, y) };
-                        (2.0 * cur_x - c2x, 2.0 * cur_y - c2y, x, y)
-                    }
-                    _ => {
-                        let x1 = read_num(&mut i)?;
-                        let y1 = read_num(&mut i)?;
-                        let x = read_num(&mut i)?;
-                        let y = read_num(&mut i)?;
-                        let (x1, y1) = if rel { (cur_x + x1, cur_y + y1) } else { (x1, y1) };
-                        let (x, y) = if rel { (cur_x + x, cur_y + y) } else { (x, y) };
-                        (x1, y1, x, y)
-                    }
-                };
-                cr.curve_to(c1x, c1y, x, y, x, y);
-                cur_x = x;
-                cur_y = y;
-            }
-            'A' | 'a' => {
-                // arc: skip params, line to endpoint (approximation)
-                let _ = read_num(&mut i)?;
-                let _ = read_num(&mut i)?;
-                let _ = read_num(&mut i)?;
-                let x = read_num(&mut i)?;
-                let y = read_num(&mut i)?;
-                let (x, y) = if cmd == 'a' {
-                    (cur_x + x, cur_y + y)
-                } else {
-                    (x, y)
-                };
-                cr.line_to(x, y);
-                cur_x = x;
-                cur_y = y;
-            }
-            'Z' | 'z' => {
-                cr.close_path();
-                cur_x = start_x;
-                cur_y = start_y;
-            }
-            _ => {}
+/// Reads numbers and flags from path data, where separators are optional:
+/// `1.5.5-2` is three numbers.
+struct PathData<'a> {
+    data: &'a str,
+    at: usize,
+}
+
+impl PathData<'_> {
+    fn skip_separators(&mut self) {
+        let bytes = self.data.as_bytes();
+        while self.at < bytes.len() && (bytes[self.at].is_ascii_whitespace() || bytes[self.at] == b',') {
+            self.at += 1;
         }
     }
+
+    fn command(&mut self) -> Option<char> {
+        self.skip_separators();
+        let c = char::from(*self.data.as_bytes().get(self.at)?);
+        c.is_ascii_alphabetic().then(|| {
+            self.at += 1;
+            c
+        })
+    }
+
+    fn number(&mut self) -> Option<f64> {
+        self.skip_separators();
+        let bytes = self.data.as_bytes();
+        let start = self.at;
+        let digits = |at: &mut usize| {
+            while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                *at += 1;
+            }
+        };
+        let mut at = start;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        digits(&mut at);
+        if bytes.get(at) == Some(&b'.') {
+            at += 1;
+            digits(&mut at);
+        }
+        if matches!(bytes.get(at), Some(b'e' | b'E')) {
+            let mut exponent = at + 1;
+            if matches!(bytes.get(exponent), Some(b'+' | b'-')) {
+                exponent += 1;
+            }
+            if bytes.get(exponent).is_some_and(u8::is_ascii_digit) {
+                at = exponent;
+                digits(&mut at);
+            }
+        }
+        let value = self.data.get(start..at)?.parse::<f64>().ok().filter(|v| v.is_finite())?;
+        self.at = at;
+        Some(value)
+    }
+
+    /// An arc flag is a single `0` or `1`.
+    fn flag(&mut self) -> Option<bool> {
+        self.skip_separators();
+        let flag = match self.data.as_bytes().get(self.at)? {
+            b'0' => false,
+            b'1' => true,
+            _ => return None,
+        };
+        self.at += 1;
+        Some(flag)
+    }
+
+    fn point(&mut self, origin: (f64, f64)) -> Option<(f64, f64)> {
+        Some((origin.0 + self.number()?, origin.1 + self.number()?))
+    }
+}
+
+/// An elliptical arc from `from` to `to`, converted from the endpoint form to a
+/// center and angles (SVG 1.1 appendix F.6).
+#[allow(clippy::too_many_arguments)]
+fn arc_to(cr: &Context, from: (f64, f64), rx: f64, ry: f64, rotation: f64, large: bool, sweep: bool, to: (f64, f64)) {
+    if from == to {
+        return;
+    }
+    let (mut rx, mut ry) = (rx.abs(), ry.abs());
+    if rx == 0.0 || ry == 0.0 {
+        cr.line_to(to.0, to.1);
+        return;
+    }
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let (dx, dy) = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
+    let (x, y) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+    // radii too small to reach are scaled up
+    let scale = (x / rx).powi(2) + (y / ry).powi(2);
+    if scale > 1.0 {
+        rx *= scale.sqrt();
+        ry *= scale.sqrt();
+    }
+    let denominator = (rx * y).powi(2) + (ry * x).powi(2);
+    let factor = (((rx * ry).powi(2) - denominator) / denominator).max(0.0).sqrt();
+    let factor = if large == sweep { -factor } else { factor };
+    let (cx, cy) = (factor * rx * y / ry, -factor * ry * x / rx);
+    let start = ((y - cy) / ry).atan2((x - cx) / rx);
+    let end = ((-y - cy) / ry).atan2((-x - cx) / rx);
+    cr.save().ok();
+    cr.translate(cos * cx - sin * cy + (from.0 + to.0) / 2.0, sin * cx + cos * cy + (from.1 + to.1) / 2.0);
+    cr.rotate(rotation.to_radians());
+    cr.scale(rx, ry);
+    if sweep {
+        cr.arc(0.0, 0.0, 1.0, start, end);
+    } else {
+        cr.arc_negative(0.0, 0.0, 1.0, start, end);
+    }
+    cr.restore().ok();
+}
+
+/// Append the path in `d` to the current cairo path. Drawing stops at the
+/// first error, keeping what came before, as SVG requires.
+fn trace_path(cr: &Context, d: &str) -> Option<()> {
+    let mut data = PathData { data: d, at: 0 };
+    let mut current = (0.0, 0.0);
+    let mut start = (0.0, 0.0);
+    // the last control point of a cubic and of a quadratic, for S and T
+    let mut cubic: Option<(f64, f64)> = None;
+    let mut quadratic: Option<(f64, f64)> = None;
+    let mut command = data.command()?;
+    loop {
+        let relative = command.is_ascii_lowercase();
+        let origin = if relative { current } else { (0.0, 0.0) };
+        let reflect = |control: Option<(f64, f64)>| {
+            control.map_or(current, |(x, y)| (2.0 * current.0 - x, 2.0 * current.1 - y))
+        };
+        let (mut next_cubic, mut next_quadratic) = (None, None);
+        match command.to_ascii_uppercase() {
+            'M' => {
+                current = data.point(origin)?;
+                start = current;
+                cr.move_to(current.0, current.1);
+                // further pairs are lines
+                command = if relative { 'l' } else { 'L' };
+            }
+            'L' => {
+                current = data.point(origin)?;
+                cr.line_to(current.0, current.1);
+            }
+            'H' => {
+                current.0 = origin.0 + data.number()?;
+                cr.line_to(current.0, current.1);
+            }
+            'V' => {
+                current.1 = origin.1 + data.number()?;
+                cr.line_to(current.0, current.1);
+            }
+            kind @ ('C' | 'S') => {
+                let first = if kind == 'C' { data.point(origin)? } else { reflect(cubic) };
+                let second = data.point(origin)?;
+                current = data.point(origin)?;
+                cr.curve_to(first.0, first.1, second.0, second.1, current.0, current.1);
+                next_cubic = Some(second);
+            }
+            kind @ ('Q' | 'T') => {
+                let control = if kind == 'Q' { data.point(origin)? } else { reflect(quadratic) };
+                let end = data.point(origin)?;
+                // the equivalent cubic
+                let toward = |p: (f64, f64)| (p.0 + (control.0 - p.0) * 2.0 / 3.0, p.1 + (control.1 - p.1) * 2.0 / 3.0);
+                let (first, second) = (toward(current), toward(end));
+                cr.curve_to(first.0, first.1, second.0, second.1, end.0, end.1);
+                current = end;
+                next_quadratic = Some(control);
+            }
+            'A' => {
+                let (rx, ry, rotation) = (data.number()?, data.number()?, data.number()?);
+                let (large, sweep) = (data.flag()?, data.flag()?);
+                let end = data.point(origin)?;
+                arc_to(cr, current, rx, ry, rotation, large, sweep, end);
+                current = end;
+            }
+            'Z' => {
+                cr.close_path();
+                current = start;
+            }
+            _ => return None,
+        }
+        (cubic, quadratic) = (next_cubic, next_quadratic);
+        // a new command, or more arguments for the last one
+        data.skip_separators();
+        if data.at >= d.len() {
+            return Some(());
+        }
+        match data.command() {
+            Some(next) => command = next,
+            None if command.eq_ignore_ascii_case(&'z') => return None,
+            None => {}
+        }
+    }
+}
+
+fn draw_path(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
+    let Some(d) = doc.get_attribute(el, "d") else { return };
+    cr.new_path();
+    let _ = trace_path(cr, d);
     fill_stroke(cr, paint, true, true);
-    Some(())
 }
 
 fn apply_transform(cr: &Context, t: &str) {
@@ -633,5 +735,30 @@ fn undo_transform(cr: &Context, t: &str) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extents(d: &str) -> [f64; 4] {
+        let surface = ImageSurface::create(Format::ARgb32, 1, 1).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        trace_path(&cr, d);
+        let (x0, y0, x1, y1) = cr.path_extents().unwrap();
+        [x0, y0, x1, y1].map(|v| (v * 10.0).round() / 10.0)
+    }
+
+    #[test]
+    fn path_data_without_separators_repeats_commands_and_draws_arcs() {
+        // `.5.5-1` is three numbers; pairs after M are lines
+        assert_eq!(extents("M.5.5 2-1 3 4z"), [0.5, -1.0, 3.0, 4.0]);
+        assert_eq!(extents("m1 1 2 0 0 2"), [1.0, 1.0, 3.0, 3.0]);
+        // a half circle of radius 5, with its flags run together
+        assert_eq!(extents("M0 0a5 5 0 0110 0"), [0.0, -5.0, 10.0, 0.0]);
+        assert_eq!(extents("M0 0Q5 10 10 0T20 0"), [0.0, -5.0, 20.0, 5.0]);
+        // an error keeps what was drawn before it
+        assert_eq!(extents("M0 0L4 4L oops"), [0.0, 0.0, 4.0, 4.0]);
     }
 }

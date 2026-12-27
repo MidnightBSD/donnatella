@@ -938,6 +938,9 @@ fn layout_flex_f(
         ^ (row && props.direction_rtl);
     let rev_wrap = (props.flex_wrap == FlexWrap::WrapReverse) ^ (!row && props.direction_rtl);
 
+    // percentage heights of replaced items resolve against a definite height
+    let item_layout = l.with_containing_height(specified_content_height);
+
     // available main size: definite for row (content width); for column only
     // when the container has a definite height
     let avail_main: Option<f64> = if row {
@@ -988,7 +991,7 @@ fn layout_flex_f(
                 + l.resolve_len(&p.border_width[3], p, None)
                 + l.resolve_len(&p.border_width[1], p, None)
         };
-        let border_base_main = flex_border_base_main(it, row, content_width, containing_width, l, cb);
+        let border_base_main = flex_border_base_main(it, row, content_width, containing_width, &item_layout, cb);
         info.push(FlexItemInfo {
             m_margin,
             c_margin,
@@ -1086,7 +1089,10 @@ fn layout_flex_f(
             let it = &items[i];
             let p = &it.props;
             let spec_cross = if row {
-                p.height.and_then(|h| l.resolve_height(&h, &it.props, containing_width))
+                p.height.and_then(|h| match specified_content_height {
+                    Some(height) if it.kind == BoxKind::Replaced => Some(l.resolve_len(&h, &it.props, Some(height))),
+                    _ => l.resolve_height(&h, &it.props, containing_width),
+                })
             } else {
                 p.width.map(|w| l.resolve_len(&w, &it.props, Some(containing_width)))
             };
@@ -1094,7 +1100,7 @@ fn layout_flex_f(
                 Some(v) => v,
                 None => {
                     if it.kind == BoxKind::Replaced {
-                        let (w, h) = replaced_size(it, l);
+                        let (w, h) = replaced_size(it, &item_layout);
                         if row { h } else { w }
                     } else {
                         // dry-run at the resolved main size to measure content cross
@@ -1262,9 +1268,9 @@ fn layout_flex_f(
                 }
             }
             if row {
-                layout_block_f(it, bx, by, content_main, l, floats, cb);
+                layout_block_f(it, bx, by, content_main, &item_layout, floats, cb);
             } else {
-                layout_block_f(it, bx, by, content_width, l, floats, cb);
+                layout_block_f(it, bx, by, content_width, &item_layout, floats, cb);
             }
             if it.props.position == Position::Relative {
                 let cw = if row { content_main } else { content_width };
@@ -3983,6 +3989,8 @@ fn layout_modal_dialog(dialog: &mut BoxNode, width: f64, height: f64, l: &Layout
 struct InlineItem {
     text: Option<String>,
     replaced: Option<(f64, f64)>, // (w, h)
+    /// the picture of a replaced item that is an inline `<svg>`
+    inline_svg: Option<std::sync::Arc<(donnatella_dom::Document, NodeId)>>,
     /// `display: inline-block` box (non-replaced): carried whole so its
     /// children can be laid out shrink-to-fit when the line is flushed
     ibox: Option<BoxNode>,
@@ -4018,6 +4026,7 @@ impl InlineItem {
         Self {
             text: Some(text),
             replaced: None,
+            inline_svg: None,
             ibox: None,
             fixed_w: 0.0,
             element: self.element,
@@ -4108,6 +4117,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     out.push(InlineItem {
                         text: None,
                         replaced: Some((w, h)),
+                        inline_svg: None,
                         ibox: None,
                         fixed_w: marker_image_gap(l, &b.props),
                         element: b.element,
@@ -4139,6 +4149,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 let mut item = InlineItem {
                     text: None,
                     replaced: None,
+                    inline_svg: None,
                     ibox: None,
                     fixed_w: 0.0,
                     element: b.element,
@@ -4198,6 +4209,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 out.push(InlineItem {
                     text: None,
                     replaced: Some((w, h)),
+                    inline_svg: b.inline_svg.clone(),
                     ibox: None,
                     fixed_w: margins[0] + margins[1],
                     element: b.element,
@@ -4256,6 +4268,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 out.push(InlineItem {
                     text: None,
                     replaced: None,
+                    inline_svg: None,
                     ibox: Some(b),
                     fixed_w: w,
                     element,
@@ -4908,6 +4921,7 @@ impl<'f> LineBuilder<'f> {
                     b.control_appearance = appearance;
                     b.focused = focused;
                 }
+                b.inline_svg = item.inline_svg;
                 if let Some((rw, rh)) = item.replaced {
                     b.x += l.resolve_len(&b.props.margin[3], &b.props, None);
                     b.width = rw;
