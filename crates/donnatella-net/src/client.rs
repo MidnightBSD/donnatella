@@ -76,12 +76,28 @@ pub fn set_thread_referer(referer: Option<String>) {
     });
 }
 
-/// The Referer to send: the client's explicit value, else the thread's.
+/// The referring page: the client's explicit value, else the thread's.
 pub(crate) fn effective_referer(client: &Client) -> Option<String> {
     client
         .referer
         .clone()
         .or_else(|| THREAD_REFERER.with(|r| r.borrow().clone()))
+}
+
+/// The `Referer` to send to `dest`, following the browsers' default policy,
+/// `strict-origin-when-cross-origin`: the page address (without credentials or
+/// fragment) to its own origin, only the origin elsewhere, and nothing when
+/// going from HTTPS to HTTP.
+pub(crate) fn referer_for(client: &Client, dest: &Url) -> Option<String> {
+    let page = Url::parse(&effective_referer(client)?).ok()?;
+    if !matches!(page.scheme(), "http" | "https") {
+        return None;
+    }
+    if page.scheme() == "https" && dest.scheme() != "https" {
+        return None;
+    }
+    let path = if page.same_http_origin(dest) { page.request_target() } else { "/".to_string() };
+    Some(format!("{}://{}{}", page.scheme(), page.authority(), path))
 }
 
 #[derive(Debug, Clone)]
@@ -165,7 +181,7 @@ pub fn request_same_origin(
             .as_ref()
             .and_then(|store| store.cookie_header(&current.to_string()));
         let version = client.forced_version.unwrap_or(Version::Http11);
-        let mut req = http1_req(&method, &current.request_target(), version, client, cookie.as_deref());
+        let mut req = http1_req(&method, &current, &current.request_target(), version, client, cookie.as_deref());
         for (name, value) in headers {
             http::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| Error::Http("invalid request header".into()))?;
@@ -470,12 +486,12 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
                     // retry the request once over HTTP/1.1 on a fresh connection.
                     eprintln!("[donnatella-net] h2 fetch failed ({}), retrying over HTTP/1.1", e);
                     let fallback = tls_connect(url, client, &[b"http/1.1"])?;
-                    let resp = http1::send(fallback, &http1_req("GET", &target, version, client, cookie.as_deref()), &authority)?;
+                    let resp = http1::send(fallback, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority)?;
                     return Ok(into_fetch(resp, url.clone(), "https"));
                 }
             }
         }
-        let resp = http1::send(tls_stream, &http1_req("GET", &target, version, client, cookie.as_deref()), &authority)?;
+        let resp = http1::send(tls_stream, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority)?;
         return Ok(into_fetch(resp, url.clone(), "https"));
     }
 
@@ -493,7 +509,7 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
             url.clone(),
         );
     }
-    let resp = http1::send(stream, &http1_req("GET", &target, version, client, cookie.as_deref()), &authority)?;
+    let resp = http1::send(stream, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority)?;
     Ok(into_fetch(resp, url.clone(), "http"))
 }
 
@@ -509,7 +525,7 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
         .cookies
         .as_ref()
         .and_then(|store| store.cookie_header(&url.to_string()));
-    let mut req = http1_req("POST", &url.request_target(), version, client, cookie.as_deref());
+    let mut req = http1_req("POST", url, &url.request_target(), version, client, cookie.as_deref());
     req.header("Content-Type", post.content_type);
     // Browsers send the initiator's origin on POST; derive it from the
     // page URL (the thread referer).
@@ -533,7 +549,7 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
     Ok(into_fetch(resp, url.clone(), url.scheme()))
 }
 
-fn http1_req(method: &str, target: &str, version: Version, client: &Client, cookie: Option<&str>) -> http1::Request {
+fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &Client, cookie: Option<&str>) -> http1::Request {
     let mut req = http1::Request {
         method: method.into(),
         target: target.into(),
@@ -548,7 +564,7 @@ fn http1_req(method: &str, target: &str, version: Version, client: &Client, cook
             client.accept.as_deref().unwrap_or("*/*"),
         );
         req.header("Accept-Language", &client.accept_language);
-        if let Some(referer) = effective_referer(client) {
+        if let Some(referer) = referer_for(client, url) {
             req.header("Referer", &referer);
         }
         if let Some(c) = cookie {

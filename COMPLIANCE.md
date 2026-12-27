@@ -2311,8 +2311,10 @@ customElements and MouseEvent/KeyboardEvent constructors.
 
 - `Referer` is sent on subresource fetches (stylesheets, fonts, images,
   scripts) and on navigations (previous page URL). Front ends set it per
-  page worker thread via `donnatella_net::set_thread_referer`; fragments
-  are stripped. This unblocks CDNs that refuse requests without a
+  page worker thread via `donnatella_net::set_thread_referer`. It follows
+  `strict-origin-when-cross-origin`, also across redirects: the same origin
+  gets the address without credentials or fragment, other origins only the
+  origin, and HTTPS to HTTP nothing. `Referrer-Policy` is not read. This unblocks CDNs that refuse requests without a
   Referer — apple.com's `/wss/fonts` CSS endpoint 404s without one, which
   was the root cause of the SF Pro webfont failure (45 SF Pro faces now
   download and register).

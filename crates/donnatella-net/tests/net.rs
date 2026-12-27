@@ -774,8 +774,8 @@ fn spawn_capture_server() -> (String, std::sync::mpsc::Receiver<String>) {
 
 #[test]
 fn sends_browser_like_headers() {
-    donnatella_net::set_thread_referer(Some("https://example.com/page#fragment".to_string()));
     let (base, rx) = spawn_capture_server();
+    donnatella_net::set_thread_referer(Some(format!("{base}page?q=1#fragment")));
     let client = Client {
         accept: Some("text/css,*/*;q=0.1".to_string()),
         ..Default::default()
@@ -784,8 +784,27 @@ fn sends_browser_like_headers() {
     let head = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(head.contains("Accept-Language: en-US,en;q=0.9\r\n"), "{head}");
     assert!(head.contains("Accept: text/css,*/*;q=0.1\r\n"), "{head}");
-    // Fragments are stripped from the Referer.
-    assert!(head.contains("Referer: https://example.com/page\r\n"), "{head}");
+    // The same origin gets the whole address, without the fragment.
+    assert!(head.contains(&format!("Referer: {base}page?q=1\r\n")), "{head}");
+    donnatella_net::set_thread_referer(None);
+}
+
+#[test]
+fn referer_is_trimmed_for_other_origins_and_dropped_on_downgrade() {
+    for (page, expected) in [
+        ("http://user:pw@other.example/reset?token=secret", Some("http://other.example/")),
+        ("https://other.example/reset?token=secret", None),
+    ] {
+        donnatella_net::set_thread_referer(Some(page.to_string()));
+        let (base, rx) = spawn_capture_server();
+        let _ = fetch_with(&Client::default(), &base).unwrap();
+        let head = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!head.contains("secret"), "{head}");
+        match expected {
+            Some(referer) => assert!(head.contains(&format!("Referer: {referer}\r\n")), "{head}"),
+            None => assert!(!head.contains("Referer:"), "{head}"),
+        }
+    }
     donnatella_net::set_thread_referer(None);
 }
 

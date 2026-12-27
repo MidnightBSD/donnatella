@@ -58,7 +58,7 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
         .header("user-agent", &client.user_agent)
         .header("accept", client.accept.as_deref().unwrap_or("*/*"))
         .header("accept-language", &client.accept_language);
-    if let Some(r) = crate::client::effective_referer(client) {
+    if let Some(r) = crate::client::referer_for(client, &url) {
         builder = builder.header("referer", r);
     }
     if let Some(c) = cookie {
