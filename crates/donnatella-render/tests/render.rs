@@ -759,12 +759,14 @@ fn bidi_paragraph_context_survives_soft_wraps_inside_isolate() {
         for child in &node.children { collect(child, out); }
     }
     let doc = donnatella_html::parse("<div dir=ltr>א &gt; <bdi>b WWWWWWWWWWWW c</bdi> &gt; ד</div>");
-    let tree = build_and_layout(&doc, "body {margin:0} div {width:100px;font-family:monospace;font-size:16px}", 400.0, &PangoMetrics::new());
+    let metrics = PangoMetrics::new();
+    let tree = build_and_layout(&doc, "body {margin:0} div {width:100px;font-family:monospace;font-size:16px}", 400.0, &metrics);
     let mut runs = Vec::new(); collect(&tree.root, &mut runs);
     let find = |text: &str| *runs.iter().find(|run| run.text == text).unwrap();
     let (start, first, last, end) = (find("א"), find("b"), find("c"), find("ד"));
-    assert!((start.y - first.y).abs() < 0.01 && first.x < start.x, "first line: {:?}", runs.iter().map(|run| (&run.text,run.x,run.y)).collect::<Vec<_>>());
-    assert!((last.y - end.y).abs() < 0.01 && end.x < last.x, "last line: {:?}", runs.iter().map(|run| (&run.text,run.x,run.y)).collect::<Vec<_>>());
+    let baseline = |run: &BoxNode| run.y + metrics.text_baseline(&run.text, &run.props.font);
+    assert!((baseline(start) - baseline(first)).abs() < 0.01 && first.x < start.x, "first line: {:?}", runs.iter().map(|run| (&run.text,run.x,run.y)).collect::<Vec<_>>());
+    assert!((baseline(last) - baseline(end)).abs() < 0.01 && end.x < last.x, "last line: {:?}", runs.iter().map(|run| (&run.text,run.x,run.y)).collect::<Vec<_>>());
     assert!(last.y > first.y);
 }
 
@@ -796,12 +798,14 @@ fn bidi_paragraph_context_survives_forced_break_inside_isolate() {
         for child in &node.children { collect(child, out); }
     }
     let doc = donnatella_html::parse("<div dir=ltr>א &gt; <bdi>b<br>c</bdi> &gt; ד</div>");
-    let tree = build_and_layout(&doc, "body {margin:0} div {font-family:monospace}", 400.0, &PangoMetrics::new());
+    let metrics = PangoMetrics::new();
+    let tree = build_and_layout(&doc, "body {margin:0} div {font-family:monospace}", 400.0, &metrics);
     let mut runs = Vec::new(); collect(&tree.root, &mut runs);
     let find = |text: &str| *runs.iter().find(|run| run.text == text).unwrap();
     let (start, first, last, end) = (find("א"), find("b"), find("c"), find("ד"));
-    assert!((start.y - first.y).abs() < 0.01 && first.x < start.x);
-    assert!((last.y - end.y).abs() < 0.01 && end.x < last.x);
+    let baseline = |run: &BoxNode| run.y + metrics.text_baseline(&run.text, &run.props.font);
+    assert!((baseline(start) - baseline(first)).abs() < 0.01 && first.x < start.x);
+    assert!((baseline(last) - baseline(end)).abs() < 0.01 && end.x < last.x);
     assert!(last.y > first.y);
 }
 
@@ -854,4 +858,40 @@ fn unicode_override_run_order_matches_pango_paragraph() {
     let mut expected = vec!["AA", "BB", "CC", "DD", "ZZ"];
     expected.sort_by_key(|word| { let rect = layout.index_to_pos(paragraph.find(word).unwrap() as i32); rect.x().min(rect.x() + rect.width()) });
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn fallback_font_runs_share_the_line_baseline() {
+    let css = "p {font-size:32px}";
+    let (_, separate) = render("fallback-baseline", "<p><bdo dir=ltr><span>א</span><span>ב</span>...</bdo></p>", css, 500.0);
+    let (_, combined) = render("fallback-reference", "<p><bdo dir=ltr>אב...</bdo></p>", css, 500.0);
+    let mut a = load(&separate); let mut b = load(&combined);
+    assert_eq!(a.data().unwrap().as_ref(), b.data().unwrap().as_ref());
+}
+
+#[test]
+fn isolated_fallback_font_runs_share_the_line_baseline() {
+    let css = "p {font-size:32px}";
+    let (_, isolated) = render("bdi-fallback-baseline", "<p><bdi dir=rtl>א</bdi><bdi dir=rtl>ב</bdi>...</p>", css, 500.0);
+    let (_, reference) = render("bdi-fallback-reference", "<p><bdo dir=ltr>אב...</bdo></p>", css, 500.0);
+    let mut a = load(&isolated); let mut b = load(&reference);
+    assert_eq!(a.data().unwrap().as_ref(), b.data().unwrap().as_ref());
+}
+
+#[test]
+fn text_of_different_font_sizes_uses_a_shared_baseline() {
+    use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
+    fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
+        for child in &node.children { collect(child, out); }
+    }
+    let metrics = PangoMetrics::new();
+    let doc = donnatella_html::parse("<p>large <span style='font-size:10px'>small</span></p>");
+    let tree = build_and_layout(&doc, "p {font-size:32px}", 400.0, &metrics);
+    let mut runs = Vec::new(); collect(&tree.root, &mut runs);
+    let large = runs.iter().find(|run| run.text == "large").unwrap();
+    let small = runs.iter().find(|run| run.text == "small").unwrap();
+    let large_baseline = large.y + metrics.text_baseline(&large.text, &large.props.font);
+    let small_baseline = small.y + metrics.text_baseline(&small.text, &small.props.font);
+    assert!((large_baseline - small_baseline).abs() < 0.01);
 }

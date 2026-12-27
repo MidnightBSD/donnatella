@@ -2571,3 +2571,24 @@ fn visible_overflow_hit_testing_respects_clipped_positioned_ancestor() {
     let target = find(&tree.root, &|b| b.element == Some(id)).unwrap();
     assert_ne!(donnatella_layout::hit_test_visible_overflow(&tree.root, target.x + 1.0, target.y + 1.0), Some(id));
 }
+
+#[test]
+fn text_runs_with_different_font_baselines_align_without_overlapping_next_line() {
+    use donnatella_css::FontSpec;
+    use donnatella_layout::{FontMetrics, build_and_layout};
+    struct ScriptMetrics;
+    impl FontMetrics for ScriptMetrics {
+        fn text_width(&self, text: &str, _: &FontSpec) -> f64 { text.chars().count() as f64 * 8.0 }
+        fn natural_line_height(&self, _: &FontSpec) -> f64 { 20.0 }
+        fn text_baseline(&self, text: &str, _: &FontSpec) -> f64 {
+            match text { "A" => 10.0, "B" => 16.0, _ => 12.0 }
+        }
+    }
+    let doc = donnatella_html::parse("<div>A<span>B</span><br>C</div>");
+    let tree = build_and_layout(&doc, "body {margin:0}", 400.0, &ScriptMetrics);
+    let find_run = |text: &str| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let (a, b, c) = (find_run("A"), find_run("B"), find_run("C"));
+    assert!((a.y + ScriptMetrics.text_baseline("A", &a.props.font) - b.y - ScriptMetrics.text_baseline("B", &b.props.font)).abs() < 0.01);
+    assert!(a.y + a.height <= c.y + 0.01);
+    assert!(b.y + b.height <= c.y + 0.01);
+}

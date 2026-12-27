@@ -1698,25 +1698,24 @@ the HTML namespace; other namespaces inherit directionality.
 
 `bdi` creates an isolation scope. Pango's Unicode bidi itemizer resolves
 logical inline paragraph text containing `bdi` or Unicode embedding, override,
-and isolate controls before line wrapping; each broken line applies visual reordering while retaining the
-originating nodes and logical text for hit testing and shaping. The existing
-bdo-only path is unchanged. A metrics backend without a bidi resolver falls
-back to the previous ordering.
+and isolate controls before line wrapping. Each broken line applies visual
+reordering while retaining the originating nodes and logical text for hit
+testing and shaping. The existing bdo-only path is unchanged. A metrics
+backend without a bidi resolver falls back to the previous ordering.
 
 This is partial isolation: line-end reset currently covers ASCII whitespace
-and isolate controls, and paragraphs without a `bdi` scope or explicit bidi controls still use the
-previous path. Across the 16 pinned bdi reftests and one DOM-directionality
-reftest at WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, 13/17 pass
-the runner's fuzz threshold versus 6/17 before Unicode control processing. The wrapped case
-improved from 2639 differing pixels on the baseline (3049 with line-local
-resolution) to 856, within the runner's threshold. The four bdo reftests
-remain 4/4. The four remaining bdi failures show fallback-font baseline
-misalignment: a Hebrew-only shaped run and a run containing Latin punctuation
-have different Pango baselines, which ordinary line layout does not align.
-This is a general line-baseline gap rather than isolate ordering. The DOM invalid-dir reference now matches pixel-for-pixel after
-correcting its absolutely positioned descendant's containing block. Shadow-tree directionality
-and the JS `textarea.value` live-state distinction remain unimplemented. Tests also compare nested and
-styled isolation order with Pango and check source-node preservation.
+and isolate controls, and paragraphs without a `bdi` scope or explicit bidi
+controls still use the previous path. Across the 16 pinned bdi reftests and
+one DOM-directionality reftest at WPT commit
+`078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, all 17 pass the runner's fuzz
+threshold, 16 with zero differing pixels. The wrapped case still differs by
+586 pixels. The four bdo reftests remain 4/4. The former four bdi failures
+were caused by fallback-font baseline misalignment, addressed by the text-line
+baseline work below. The DOM invalid-dir reference matches pixel-for-pixel
+after correcting its positioned descendant's containing block. Shadow-tree
+directionality and the JS `textarea.value` live-state distinction remain
+unimplemented. Tests also compare nested and styled isolation order with Pango
+and check source-node preservation.
 [HTML directionality](https://html.spec.whatwg.org/multipage/dom.html#the-directionality).
 
 
@@ -1741,3 +1740,21 @@ counts: `position-absolute-negative-sized-imcb-fit-content`,
 `position-sticky-nested-inline`. The pinned CSS2 positioning subset remained
 0/9. Positioned inline-element containing blocks, general static-position
 calculation for auto insets, and sticky positioning remain incomplete.
+
+
+## Text-line fallback baselines
+
+Text-only lines align each shaped run to the largest actual or font-strut
+baseline, including when fallback fonts have different ascents. Line height
+remains controlled by the existing line-height calculation, and text hit boxes
+stay within their line. Tests compare pixels for split versus combined Hebrew
+runs, cover mixed font sizes, and verify separate lines do not overlap.
+
+Against pinned WPT `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, the CSS2
+linebox and CSS inline subsets remained 81/232 passing with no lost passing
+cases, using the pinned fonts and shared references. Two already-failing
+`text-box-trim` cases have higher differing-pixel counts: the float/clear/br
+case 13993 to 16056, and the tall-line case 26400 to 33600. These properties
+remain unsupported. Baseline alignment in lines containing replaced elements
+or inline blocks, complete parent-strut behavior, and explicit inline
+vertical alignment remain incomplete.

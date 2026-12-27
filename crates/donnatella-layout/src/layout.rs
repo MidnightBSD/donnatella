@@ -4459,8 +4459,44 @@ impl<'f> LineBuilder<'f> {
             }
             cx += w;
         }
-        if placed.iter().any(|item| item.ruby_base_row.is_some()) {
+        let ruby = placed.iter().any(|item| item.ruby_base_row.is_some());
+        let text_only = placed.iter().all(|item| {
+            matches!(item.kind, BoxKind::TextRun | BoxKind::Marker) && item.natural_size.is_none()
+        });
+        if ruby {
             h = h.max(align_ruby_line(&mut placed, self.line_y, l));
+        } else if text_only {
+            // Each run's resolved font can have a different ascent, even when
+            // CSS font properties match (for example a fallback Hebrew font).
+            // Align them to the largest content or font-strut baseline.
+            let (target, baselines) = {
+                let mut target: f64 = 0.0;
+                let mut struts: Vec<(&FontSpec, f64)> = Vec::new();
+                let mut baselines = Vec::with_capacity(placed.len());
+                for item in &placed {
+                    if item.text.is_empty() {
+                        baselines.push(None);
+                        continue;
+                    }
+                    let font = &item.props.font;
+                    let strut = if let Some((_, baseline)) = struts.iter().find(|(known, _)| *known == font) {
+                        *baseline
+                    } else {
+                        let baseline = l.metrics.text_baseline("", font);
+                        struts.push((font, baseline));
+                        baseline
+                    };
+                    let baseline = l.metrics.text_baseline(&item.text, font);
+                    target = target.max(baseline).max(strut);
+                    baselines.push(Some(baseline));
+                }
+                (target, baselines)
+            };
+            for (item, baseline) in placed.iter_mut().zip(baselines) {
+                if let Some(baseline) = baseline {
+                    item.y += (target - baseline).max(0.0);
+                }
+            }
         }
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
         line.x = line_x;
@@ -4471,7 +4507,11 @@ impl<'f> LineBuilder<'f> {
             // text runs take the (possibly inline-block-grown) line height;
             // replaced/inline-block boxes keep their own height
             if matches!(b.kind, BoxKind::TextRun | BoxKind::Marker) && b.natural_size.is_none() {
-                b.height = h;
+                b.height = if text_only && !ruby {
+                    (h - (b.y - self.line_y)).max(0.0)
+                } else {
+                    h
+                };
             }
             line.children.push(b);
         }
