@@ -14,7 +14,7 @@ use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
 use crate::{child_events, child_history};
 
 pub(crate) enum Source<'a> {
-    Blank,
+    Blank { url: &'a str, inherited_base: &'a str },
     Inline {
         markup: &'a str,
         inherited_base: &'a str,
@@ -27,7 +27,7 @@ pub(crate) enum Source<'a> {
 
 #[derive(PartialEq, Eq)]
 enum SourceKey {
-    Blank,
+    Blank(String),
     Inline(String),
     Url(String),
     Posted,
@@ -38,7 +38,7 @@ enum SourceKey {
 impl From<&Source<'_>> for SourceKey {
     fn from(source: &Source<'_>) -> Self {
         match source {
-            Source::Blank => Self::Blank,
+            Source::Blank { url, .. } => Self::Blank((*url).to_owned()),
             Source::Inline { markup, .. } => Self::Inline((*markup).to_owned()),
             Source::Url(url) => Self::Url((*url).to_owned()),
             Source::Posted(_) => Self::Posted,
@@ -60,6 +60,7 @@ pub(crate) struct ScriptSettings {
 #[derive(PartialEq, Eq)]
 struct ChildKey {
     epoch: u64,
+    iframe_connection: Option<u64>,
     source: SourceKey,
     scripts: ScriptSettings,
     parent_url: String,
@@ -76,6 +77,7 @@ struct Child {
     /// Last URL accepted by the browser. The live DOM may already have a
     /// different hash when a script assigns Location.hash.
     committed_url: String,
+    security_url: String,
     token: Arc<()>,
     events: child_events::State,
     nested_responses: embedded::NestedResponseCache,
@@ -99,7 +101,7 @@ impl ScriptRuntime {
     ) -> T {
         match self {
             Self::Independent(engine) => action(engine),
-            Self::Shared(document) => agent.expect("object document uses the parent engine")
+            Self::Shared(document) => agent.expect("shared embedded document uses the parent engine")
                 .with_document(document, action),
         }
     }
@@ -150,7 +152,7 @@ impl Child {
         window: Option<WindowProxy>,
     ) -> Option<Self> {
         let inherited_origin = match source {
-            Source::Blank | Source::Inline { .. } => true,
+            Source::Blank { .. } | Source::Inline { .. } => true,
             Source::Object(object) => object.document.url.as_deref() == Some("about:blank"),
             Source::History(entry) => entry.response.inherited_origin,
             Source::Url(_) | Source::Posted(_) => false,
@@ -199,15 +201,17 @@ impl Child {
                     inherited_base,
                 } = source
                 {
-                    (Arc::from(markup), parent, inherited_base, "text/html", "UTF-8")
-                } else {
+                    (Arc::from(markup), "about:srcdoc", inherited_base, "text/html", "UTF-8")
+                } else if let Source::Blank { url, inherited_base } = source {
                     (
                         Arc::from("<!doctype html><html><body></body></html>"),
-                        "about:blank",
-                        "about:blank",
+                        url,
+                        inherited_base,
                         "text/html",
                         "UTF-8",
                     )
+                } else {
+                    return None;
                 };
 
             let mut document = embedded::parse_embedded_document(
@@ -231,15 +235,22 @@ impl Child {
             }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
-        let security_url = committed_url.clone();
+        let security_url = if key.scripts.opaque_origin {
+            "about:blank".to_owned()
+        } else if inherited_origin {
+            key.parent_url.clone()
+        } else {
+            committed_url.clone()
+        };
         let runtime = if key.scripts.enabled || agent.is_some() {
+            let loader_origin = security_url.clone();
             let loader: Loader = Rc::new(move |url| {
-                if !embedded::allowed_from(&security_url, url) {
+                if !embedded::allowed_from(&loader_origin, url) {
                     return None;
                 }
                 let response = crate::fetch_url(url)?;
                 ((200..300).contains(&response.status)
-                    && embedded::allowed_from(&security_url, &response.final_url.to_string()))
+                    && embedded::allowed_from(&loader_origin, &response.final_url.to_string()))
                     .then_some(response.body)
             });
             if let Some(engine) = agent.as_deref_mut() {
@@ -260,7 +271,7 @@ impl Child {
         let document = if let Some(mut runtime) = runtime {
             runtime.with_engine(agent, |engine| {
                 events.script_actions.attach(engine, key.scripts.forms_allowed, key.scripts.link_policy);
-                let stylesheet_page = if key.scripts.opaque_origin { "about:blank".into() } else { committed_url.clone() };
+                let stylesheet_page = security_url.clone();
                 engine.set_stylesheet_loader(Rc::new(move |url| {
                     crate::fetch_for_page(&stylesheet_page, url).and_then(donnatella_render::stylesheet_response_body)
                 }));
@@ -270,7 +281,7 @@ impl Child {
                 engine.set_picker_same_origin(!key.scripts.opaque_origin && (inherited_origin || same_origin));
                 let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
                 engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
-                engine.enable_declarative_refresh(refresh_header.as_deref());
+                engine.enable_declarative_refresh_with_meta(refresh_header.as_deref(), key.scripts.meta_refresh_allowed);
                 let image_viewport = image_viewport(viewport, dpr);
                 if images.is_some() {
                     engine.enable_lazy_image_loading(image_viewport);
@@ -279,12 +290,11 @@ impl Child {
                 let _ = engine.pump_jobs();
                 let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
                 let _ = engine.pump_jobs();
-                let security_url = image_security_url(&committed_url, key.scripts);
-                pump_images(engine, image_viewport, images, security_url, &mut image_cache);
+                pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
                 let _ = engine.pump_stylesheet_tasks();
                 let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
                 engine.finish_initial_image_loading();
-                pump_images(engine, image_viewport, images, security_url, &mut image_cache);
+                pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
                 let _ = engine.pump_jobs();
                 engine.refresh_document_loaded();
             });
@@ -307,6 +317,7 @@ impl Child {
             static_refresh,
             viewport,
             committed_url,
+            security_url,
             token: Arc::default(),
             events,
             nested_responses: embedded::NestedResponseCache::default(),
@@ -333,9 +344,8 @@ impl Child {
         if let Some(edit) = edits.last() {
             self.committed_url = edit.url.clone();
         }
-        let security_url = if self.key.scripts.opaque_origin { "about:blank" } else { &self.committed_url };
         let request = request.filter(|request| match request {
-            NavigationRequest::Load { url, .. } => embedded::allowed_from(security_url, url),
+            NavigationRequest::Load { url, .. } => embedded::allowed_from(&self.security_url, url),
             NavigationRequest::Traverse(_) => true,
         });
         HistoryOutput { edits, request, action: self.events.script_actions.take().or(picker) }
@@ -363,7 +373,7 @@ impl Child {
                 }
                 let _ = engine.pump_animation_frame();
                 let _ = engine.pump_stylesheet_tasks();
-                pump_images(engine, image_viewport, images, image_security_url(&self.committed_url, self.key.scripts),
+                pump_images(engine, image_viewport, images, &self.security_url,
                     &mut self.image_cache);
                 report(engine);
                 engine.take_dirty();
@@ -385,10 +395,6 @@ fn image_viewport([width, height]: [u32; 2], dpr: f64) -> ImageViewport {
         height: Some(f64::from(height)),
         device_pixel_ratio: dpr,
     }
-}
-
-fn image_security_url(url: &str, settings: ScriptSettings) -> &str {
-    if settings.opaque_origin { "about:blank" } else { url }
 }
 
 fn pump_images(
@@ -510,7 +516,7 @@ impl ChildDocuments {
                 }
                 if engine.host.dirty.get() {
                     pump_images(engine, image_viewport(child.viewport, dpr), images,
-                        image_security_url(&child.committed_url, child.key.scripts), &mut child.image_cache);
+                        &child.security_url, &mut child.image_cache);
                 }
                 report(engine);
                 engine.take_dirty()
@@ -519,7 +525,7 @@ impl ChildDocuments {
         dirty
     }
 
-    pub(crate) fn object_document(&self, node: NodeId) -> Option<&DocumentRealm> {
+    pub(crate) fn document_realm(&self, node: NodeId) -> Option<&DocumentRealm> {
         match &self.slots.get(&node)?.document {
             ChildDocument::Scripted(ScriptRuntime::Shared(document)) => Some(document),
             _ => None,
@@ -632,13 +638,14 @@ impl ChildDocuments {
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Option<EmbeddedDocument> {
-        self.render_with_agent(node, epoch, source, parent_url, parent_encoding, scripts, viewport, margins, fetch, load, None)
+        self.render_with_agent(node, epoch, None, source, parent_url, parent_encoding, scripts, viewport, margins, fetch, load, None)
     }
 
     pub(crate) fn render_with_agent(
         &mut self,
         node: NodeId,
         epoch: u64,
+        iframe_connection: Option<u64>,
         source: Source<'_>,
         parent_url: &str,
         parent_encoding: Option<&'static str>,
@@ -665,6 +672,7 @@ impl ChildDocuments {
         let images = self.image_client.as_ref();
         let key = ChildKey {
             epoch,
+            iframe_connection,
             source: SourceKey::from(&source),
             scripts,
             parent_encoding,
@@ -674,19 +682,17 @@ impl ChildDocuments {
                 .unwrap_or(parent_url)
                 .to_owned(),
         };
-        let replaced_window = if self.slots.get(&node).is_some_and(|child| child.key != key) {
-            let window = self.object_document(node).and_then(DocumentRealm::window_proxy).cloned();
-            self.slots.remove(&node);
-            window
-        } else {
-            None
-        };
-        let child = match self.slots.entry(node) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Child::new(
-                key, source, margins, viewport, fetch, history_position, images, dpr, agent.as_deref_mut(), replaced_window,
-            )?),
-        };
+        if self.slots.get(&node).is_none_or(|child| child.key != key) {
+            let same_connection = self.slots.get(&node)
+                .is_some_and(|child| child.key.iframe_connection == iframe_connection);
+            let window = same_connection.then(|| self.document_realm(node))
+                .flatten().and_then(DocumentRealm::window_proxy).cloned();
+            let child = Child::new(
+                key, source, margins, viewport, fetch, history_position, images, dpr, agent.as_deref_mut(), window,
+            )?;
+            self.slots.insert(node, child);
+        }
+        let child = self.slots.get_mut(&node)?;
         Self::paint_child(
             child, viewport, margins, fetch, load, images, dpr,
             self.viewport_offsets.get(&node), self.visible_images.get(&node), agent,
@@ -697,15 +703,19 @@ impl ChildDocuments {
     pub(crate) fn paint_current(
         &mut self,
         node: NodeId,
+        iframe_connection: u64,
         viewport: [u32; 2],
         margins: (Option<&str>, Option<&str>),
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        agent: Option<&mut JsEngine>,
     ) -> Option<EmbeddedDocument> {
+        let child = self.slots.get_mut(&node)
+            .filter(|child| child.key.iframe_connection == Some(iframe_connection))?;
         Self::paint_child(
-            self.slots.get_mut(&node)?, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
+            child, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
             fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
-            self.viewport_offsets.get(&node), self.visible_images.get(&node), None,
+            self.viewport_offsets.get(&node), self.visible_images.get(&node), agent,
         )
     }
 
@@ -730,7 +740,7 @@ impl ChildDocuments {
         let visible = visible.filter(|requests| Arc::ptr_eq(&requests.token, &child.token));
         let document = child.snapshot(viewport, margins, images, image_viewport, visible, agent.as_deref_mut());
         let body = child.source.clone();
-        let security_url = document.url.clone().unwrap_or_default();
+        let security_url = &child.security_url;
         let script = child.document.with_engine(agent.as_deref_mut(), |engine| {
             let css = engine.author_stylesheets(&document, image_viewport);
             let viewport_scroll = engine.requested_viewport_scroll();
@@ -761,7 +771,7 @@ impl ChildDocuments {
         } else if let Some(client) = images {
             let author_css = css.get_or_insert_with(|| {
                 donnatella_render::collect_author_css(&document, image_viewport, &|url| {
-                    embedded::allowed_from(&security_url, url).then(|| load(url)).flatten()
+                    embedded::allowed_from(security_url, url).then(|| load(url)).flatten()
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 })
             });
@@ -770,7 +780,7 @@ impl ChildDocuments {
             );
             let cache = std::cell::RefCell::new(&mut child.image_cache);
             let decoded = donnatella_render::load_selected_images(&sources, &|url| {
-                cached_image(&mut cache.borrow_mut(), client, &security_url, url)
+                cached_image(&mut cache.borrow_mut(), client, security_url, url)
                     .map(|resource| resource.image)
             });
             let natural = donnatella_render::image_intrinsic_sizes(&decoded, &sources);
@@ -787,7 +797,7 @@ impl ChildDocuments {
             document,
             body,
             viewport,
-            &security_url,
+            security_url,
             &child.committed_url,
             css,
             image_requests,

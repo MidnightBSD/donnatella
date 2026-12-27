@@ -18,6 +18,7 @@ use crate::child_history;
 pub(crate) struct EmbeddedDocument {
     pub(crate) url: String,
     pub(crate) base_url: String,
+    security_url: String,
     pub(crate) document: Document,
     pub(crate) tree: BoxTree,
     pub(crate) image: Image,
@@ -167,6 +168,7 @@ impl EmbeddedDocument {
             revision,
             history_entry: self.history_entry,
             base_url: self.base_url,
+            security_url: self.security_url,
             document: self.document,
             tree: self.tree,
             image: self.image,
@@ -324,11 +326,17 @@ pub(crate) fn parse_embedded_document(
     (margin_width, margin_height): (Option<&str>, Option<&str>),
 ) -> Document {
     let parse_html = || donnatella_html::parse_document_with_scripting(source, scripting);
-    let doc = if content_type.to_ascii_lowercase().contains("xml")
+    let mime = object_mime(content_type);
+    let doc = if mime.contains("xml")
         || document_url.ends_with(".xhtml")
         || source.trim_start().starts_with("<?xml")
     {
-        donnatella_xml::parse(source).unwrap_or_else(|_| parse_html())
+        donnatella_xml::parse(source).map_or_else(|_| parse_html(), |mut doc| {
+            if let Some(content_type) = object_xml_type(&mime) {
+                doc.content_type = Some(content_type);
+            }
+            doc
+        })
     } else {
         parse_html()
     };
@@ -495,6 +503,7 @@ fn paint_embedded_document_bounded(
     Some(EmbeddedDocument {
         url: document_url,
         base_url: effective_base,
+        security_url: security_url.to_owned(),
         document: doc,
         tree,
         image,
@@ -719,11 +728,13 @@ pub(crate) fn rgba_image(mut surface: cairo::ImageSurface, width: u32, height: u
     Some(Image { width, height, rgba: rgba.into() })
 }
 
-/// Load each iframe's independent source document and return its bitmap keyed
-/// by the iframe element. `srcdoc` inherits the embedding document's URL;
-/// ordinary `src` is resolved against that URL. Empty/missing sources use an
-/// empty `about:blank` document. An accepted POST response bypasses the
-/// source loader when the parent rerenders.
+pub(crate) fn is_about_blank(url: &str) -> bool {
+    donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "about" && url.path == "blank")
+}
+
+/// Load each iframe's source document and return its rendered state keyed by
+/// the iframe element. Blank and srcdoc documents inherit the embedding base.
+/// An accepted POST response bypasses the source loader.
 pub(crate) fn load_iframe_documents(
     parent: &Document,
     replaced_objects: &HashSet<NodeId>,
@@ -735,6 +746,7 @@ pub(crate) fn load_iframe_documents(
     epochs: &HashMap<NodeId, u64>,
     children: &mut crate::child_runtime::ChildDocuments,
     iframe_loads: &mut crate::iframe_loading::IframeLoads,
+    mut agent: Option<&mut donnatella_js::JsEngine>,
 ) -> HashMap<NodeId, EmbeddedDocument> {
     use crate::child_runtime::{ScriptSettings, Source};
     use crate::iframe_loading::Load;
@@ -770,30 +782,48 @@ pub(crate) fn load_iframe_documents(
                 link_policy: crate::page_runtime::LinkPolicy::from_sandbox(sandbox),
             };
             let epoch = epochs.get(&node).copied().unwrap_or_default();
+            let connection = parent.iframe_connection_epoch(node);
             let (navigation, parent_url, base, url) = match iframe_loads.select(
                 parent, node, parent_url, &parent_base,
                 navigated_urls.get(&node).map(String::as_str), posted_responses.contains_key(&node), epoch,
             ) {
-                Load::Deferred => return children.paint_current(node, viewport, container_margins, fetch, load)
-                    .map(|child| (node, child)),
-                Load::Failed => return None,
+                Load::Deferred => {
+                    let current = children.paint_current(node, connection, viewport, container_margins, fetch, load, agent.as_deref_mut());
+                    return current.or_else(|| {
+                        let agent = agent.as_deref_mut()?;
+                        children.render_with_agent(
+                            node, epoch, Some(connection), Source::Blank { url: "about:blank", inherited_base: &parent_base },
+                            parent_url, Some(parent.character_encoding), scripts, viewport,
+                            container_margins, fetch, load, Some(agent),
+                        )
+                    }).map(|child| (node, child));
+                }
+                Load::Failed => return children.paint_current(
+                    node, connection, viewport, container_margins, fetch, load, agent.as_deref_mut(),
+                ).map(|child| (node, child)),
                 Load::Start { navigation, parent_url, base, url } => (navigation, parent_url, base, url),
             };
             let source = if let Some(response) = posted_responses.get(&node) {
                 Source::Posted(response)
             } else if let Some(url) = &url {
-                Source::Url(url)
+                if is_about_blank(url) {
+                    Source::Blank { url, inherited_base: &base }
+                } else {
+                    Source::Url(url)
+                }
             } else if let Some(markup) = parent.get_attribute(node, "srcdoc") {
                 Source::Inline { markup, inherited_base: &base }
             } else {
-                Source::Blank
+                Source::Blank { url: "about:blank", inherited_base: &base }
             };
-            let child = children.render(
-                node, epoch, source, &parent_url, Some(parent.character_encoding),
-                scripts, viewport, container_margins, fetch, load,
+            let child = children.render_with_agent(
+                node, epoch, Some(connection), source, &parent_url, Some(parent.character_encoding),
+                scripts, viewport, container_margins, fetch, load, agent.as_deref_mut(),
             );
             iframe_loads.complete(node, navigation, child.is_some());
-            child.map(|child| (node, child))
+            child.or_else(|| children.paint_current(
+                node, connection, viewport, container_margins, fetch, load, agent.as_deref_mut(),
+            )).map(|child| (node, child))
         })
         .collect()
 }
@@ -918,7 +948,7 @@ impl ObjectDocument {
         };
         let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
         children.render_with_agent(
-            node, epoch, source, parent_url, None,
+            node, epoch, None, source, parent_url, None,
             scripts, viewport, (None, None), fetch, load, agent,
         )
     }
@@ -1203,7 +1233,7 @@ mod tests {
         posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     ) -> HashMap<NodeId, EmbeddedDocument> {
         load_iframe_documents(parent, &HashSet::new(), used_viewport, fetch, load, navigated_urls, posted_responses,
-            &HashMap::new(), &mut crate::child_runtime::ChildDocuments::default(), &mut Default::default())
+            &HashMap::new(), &mut crate::child_runtime::ChildDocuments::default(), &mut Default::default(), None)
     }
 
     #[test]
@@ -1212,7 +1242,7 @@ mod tests {
         let object = doc.get_element_by_id("parent").unwrap();
         let frames = load_iframe_documents(&doc, &HashSet::from([object]), &|_| None,
             &|_| panic!("replaced fallback should not fetch"), &|_| None,
-            &HashMap::new(), &HashMap::new(), &HashMap::new(), &mut Default::default(), &mut Default::default());
+            &HashMap::new(), &HashMap::new(), &HashMap::new(), &mut Default::default(), &mut Default::default(), None);
         assert!(frames.is_empty());
     }
 
@@ -1233,7 +1263,7 @@ mod tests {
         let mut children = crate::child_runtime::ChildDocuments::default();
         let mut render_local = |parent: &Document| {
             load_iframe_documents(parent, &HashSet::new(), &|_| None, &|_| None, &|_| None, &HashMap::new(),
-                &HashMap::new(), &HashMap::new(), &mut children, &mut Default::default())
+                &HashMap::new(), &HashMap::new(), &mut children, &mut Default::default(), None)
                 .remove(&node).unwrap().into_frame(slot.clone())
         };
         let local = render_local(&parent);
@@ -1243,7 +1273,7 @@ mod tests {
         state.content.push(local);
         let metrics = PangoMetrics::new();
         let (document, paint) = state.content[0]
-            .paint_fragment("https://example.test/container#target".into(), &metrics).unwrap();
+            .paint_fragment("about:srcdoc#target".into(), &metrics).unwrap();
         state.install_fragment(node, document, paint);
         let token = state.content[0].document_token.clone();
 
@@ -1252,7 +1282,7 @@ mod tests {
         resized.restore_child_state(&state.child_snapshots(), &metrics);
         crate::frame_scroll::restore(&mut resized, &state.scroll_offsets(), &metrics);
         assert!(Arc::ptr_eq(&token, &resized.document_token));
-        assert_eq!(resized.document.url.as_deref(), Some("https://example.test/container#target"));
+        assert_eq!(resized.document.url.as_deref(), Some("about:srcdoc#target"));
         assert!(resized.document.fragment_target().is_some());
         assert!(resized.offset[1] > 0.0);
     }
@@ -1366,7 +1396,8 @@ mod tests {
         let image = &child.image;
         assert_eq!((image.width, image.height), (96, 48));
         assert!(image.rgba.chunks_exact(4).any(|pixel| pixel[0] > 220 && pixel[1] < 50));
-        assert_eq!(child.url, "https://example.test/page.html");
+        assert_eq!(child.url, "about:srcdoc");
+        assert_eq!(child.base_url, "https://example.test/page.html");
         assert!(child.document.get_elements_by_tag_name("p").len() == 1);
         assert_eq!(child.tree.root.width, 96.0);
     }
@@ -1566,7 +1597,7 @@ mod tests {
         assert!(!fetched_src.get());
         assert!(requested.borrow().iter().any(|url| url == "https://example.test/shared/pixel.png"));
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
-        assert_eq!(children[&iframe].url, "https://example.test/docs/page.html");
+        assert_eq!(children[&iframe].url, "about:srcdoc");
         assert_eq!(children[&iframe].base_url, "https://example.test/shared/");
     }
 
@@ -1584,7 +1615,7 @@ mod tests {
         assert_eq!(*requested.borrow(), ["https://example.test/docs/shared/assets/pixel.png"]);
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
         assert_eq!(children[&iframe].base_url, "https://example.test/docs/shared/assets/");
-        assert_eq!(children[&iframe].document.url.as_deref(), parent.url.as_deref());
+        assert_eq!(children[&iframe].document.url.as_deref(), Some("about:srcdoc"));
     }
 
     #[test]
@@ -1883,7 +1914,7 @@ mod object_tests {
         let snapshot = blank.render_with_fetch(
             node, url, [80, 60], &|_| None, &|_| None, &mut children, Some(&mut engine),
         ).unwrap();
-        engine.set_object_document(node, revision, children.object_document(node));
+        engine.set_object_document(node, revision, children.document_realm(node));
         assert!(engine.eval(r#"
             const object = document.getElementById('embedded');
             const first = object.contentDocument;
@@ -1899,7 +1930,7 @@ mod object_tests {
             node, url, [80, 60], &|_| panic!("history must reuse the response"), &|_| None,
             &mut children, Some(&mut engine),
         ).unwrap();
-        engine.set_object_document(node, revision, children.object_document(node));
+        engine.set_object_document(node, revision, children.document_realm(node));
         assert_eq!(snapshot.document.url.as_deref(), Some("about:blank"));
         assert!(engine.eval(r#"
             const restored = object.contentDocument;

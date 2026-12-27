@@ -10,7 +10,9 @@ use donnatella_dom::{Document, NodeId};
 use donnatella_render::AuthorSheet;
 
 use crate::{
-    image_loading::LazyImages, DomHost, JsEngine, Loader, Origin, OriginSource, WindowProxy,
+    bindings::child_document::{ChildDocument, Container},
+    image_loading::LazyImages,
+    DomHost, JsEngine, Loader, Origin, OriginSource, WindowProxy,
 };
 
 /// An embedded document that shares an engine's JavaScript context.
@@ -129,6 +131,7 @@ impl JsEngine {
             || Origin::for_url(doc.url.as_deref(), opaque_origin),
             |origin| Origin::for_document(OriginSource::Inherited(origin), opaque_origin),
         );
+        let inherits_local_files = inherited_origin.is_some() && self.host.allow_local_files.get();
         let is_svg = doc.is_xml && doc.content_type == Some("image/svg+xml");
         if let Some(window) = &window {
             self.window_hooks.prepare(window);
@@ -147,7 +150,7 @@ impl JsEngine {
                 crate::window_proxy::install_interface(&mut self.ctx)?;
             }
             let host =
-                Self::install_document(doc, loader, None, opaque_origin, &origin, &mut self.ctx)?;
+                Self::install_document(doc, loader, None, opaque_origin, inherits_local_files, &origin, &mut self.ctx)?;
             if let Some(window) = &window {
                 window.install_location(&host, &mut self.ctx)?;
             }
@@ -181,23 +184,55 @@ impl JsEngine {
     /// The caller must clear the association when the resource is replaced
     /// by a non-document representation.
     pub fn set_object_document(&self, node: NodeId, revision: u64, child: Option<&DocumentRealm>) {
-        use crate::bindings::object_document::ObjectDocument;
+        self.set_child_document(node, Container::Object(revision), child);
+    }
 
-        if !ObjectDocument::is_current(&self.host, node, revision) {
+    /// Commit a child to the iframe's current connection. Changes to src and
+    /// srcdoc leave the registered document visible until a new commit.
+    pub fn set_iframe_document(&self, node: NodeId, child: Option<&DocumentRealm>) {
+        let epoch = {
+            let doc = self.host.doc.borrow();
+            if !doc.is_live_node(node) || !doc.is_html_element(node, "iframe") {
+                return;
+            }
+            doc.iframe_connection_epoch(node)
+        };
+        if child.is_none() {
+            self.host.child_documents.borrow_mut().remove(&node);
             return;
         }
-        let mut documents = self.host.object_documents.borrow_mut();
+        self.set_child_document(node, Container::IFrame(epoch), child);
+    }
+
+    fn set_child_document(
+        &self,
+        node: NodeId,
+        container: Container,
+        child: Option<&DocumentRealm>,
+    ) {
+        if !container.is_current(&self.host.doc.borrow(), node) {
+            return;
+        }
+        let mut documents = self.host.child_documents.borrow_mut();
         match child {
             Some(child) if child.agent.as_ptr() == Rc::as_ptr(&self.agent) => {
+                let window = child.window_proxy();
+                if let Container::IFrame(epoch) = container {
+                    if window.is_some_and(|window| {
+                        !window.belongs_to(&self.host) || !window.bind_iframe(node, epoch)
+                    }) {
+                        return;
+                    }
+                }
                 documents.insert(
                     node,
-                    ObjectDocument {
-                        revision,
+                    ChildDocument {
+                        container,
                         lifetime: Rc::downgrade(&child.lifetime),
                         owner_origin: self.origin.clone(),
                         origin: child.origin.clone(),
                         is_svg: child.is_svg,
-                        window: child.window_proxy().map(WindowProxy::object),
+                        window: window.map(WindowProxy::object),
                         host: Rc::downgrade(&child.host),
                     },
                 );
@@ -236,6 +271,128 @@ mod tests {
         let mut document = donnatella_html::parse(markup);
         document.set_url(Some(url.to_owned()));
         document
+    }
+
+    #[test]
+    fn iframe_exposes_the_committed_document_until_navigation_or_disconnection() {
+        let mut engine = JsEngine::new(page(
+            "<section id='wrapper'><iframe id='frame'></iframe></section>",
+            "https://example.test/parent",
+        ))
+        .unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("frame").unwrap();
+        let initialized = engine
+            .eval(
+                r#"
+            const frame = document.getElementById('frame');
+            const prototype = HTMLIFrameElement.prototype;
+            let branded = false;
+            try { prototype.getSVGDocument.call(document.createElement('object')); }
+            catch (error) { branded = error instanceof TypeError; }
+            branded && frame.contentWindow === null && frame.contentDocument === null &&
+                frame.getSVGDocument() === null;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(initialized.as_boolean(), Some(true));
+
+        let origin = engine.origin().clone();
+        let first = engine
+            .create_window_document_realm(
+                page("<p>initial</p>", "about:blank"),
+                None,
+                false,
+                Some(&origin),
+                None,
+            )
+            .unwrap();
+        engine.set_iframe_document(node, Some(&first));
+        let pending = engine
+            .eval(
+                r#"
+            const savedWindow = frame.contentWindow;
+            const savedDocument = frame.contentDocument;
+            frame.src = '/new';
+            frame.srcdoc = '<p>pending</p>';
+            savedWindow === frame.contentWindow && savedDocument === frame.contentDocument &&
+                savedDocument.defaultView === savedWindow && savedDocument.URL === 'about:blank';
+        "#,
+            )
+            .unwrap();
+        assert_eq!(pending.as_boolean(), Some(true));
+
+        let mut svg =
+            donnatella_xml::parse(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+        svg.set_url(Some("https://example.test/child.svg".into()));
+        svg.content_type = Some("image/svg+xml");
+        let second = engine
+            .create_window_document_realm(svg, None, false, None, first.window_proxy().cloned())
+            .unwrap();
+        engine.set_iframe_document(node, Some(&second));
+        drop(first);
+        let committed = engine
+            .eval(
+                r#"
+            const liveSvg = frame.getSVGDocument();
+            liveSvg === frame.contentDocument && liveSvg === savedWindow.document &&
+                savedWindow === frame.contentWindow && savedDocument.defaultView === null;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(committed.as_boolean(), Some(true));
+
+        let foreign = engine
+            .create_window_document_realm(
+                page("<p>foreign</p>", "https://example.test:8443/child"),
+                None,
+                false,
+                None,
+                second.window_proxy().cloned(),
+            )
+            .unwrap();
+        engine.set_iframe_document(node, Some(&foreign));
+        drop(second);
+        let across_origins = engine
+            .eval(
+                r#"
+            savedWindow === frame.contentWindow && !savedWindow.closed &&
+                frame.contentDocument === null && frame.getSVGDocument() === null;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(across_origins.as_boolean(), Some(true));
+
+        let reconnected = engine
+            .eval(
+                r#"
+            const wrapper = document.getElementById('wrapper');
+            wrapper.remove();
+            document.body.append(wrapper);
+            frame.isConnected && frame.contentWindow === null && frame.contentDocument === null &&
+                savedWindow.closed;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(reconnected.as_boolean(), Some(true));
+        let replacement = engine
+            .create_window_document_realm(
+                page("<p>replacement</p>", "about:blank"),
+                None,
+                false,
+                Some(&origin),
+                None,
+            )
+            .unwrap();
+        engine.set_iframe_document(node, Some(&replacement));
+        let replacement = engine
+            .eval(
+                r#"
+            frame.contentWindow !== savedWindow && savedWindow.closed &&
+                frame.contentWindow.document === frame.contentDocument;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(replacement.as_boolean(), Some(true));
     }
 
     #[test]

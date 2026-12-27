@@ -1,4 +1,4 @@
-//! Live child documents committed for HTML object elements.
+//! Live child documents committed for HTML embedding elements.
 
 use std::rc::Weak;
 
@@ -6,13 +6,36 @@ use boa_engine::{
     js_string, object::FunctionObjectBuilder, property::PropertyDescriptor, Context, JsObject,
     JsValue,
 };
-use donnatella_dom::NodeId;
+use donnatella_dom::{Document, NodeId};
 
 use super::{metadata, ElCap, JsResult2};
 use crate::{origin::caller_origin, DomHost, Origin};
 
-pub(crate) struct ObjectDocument {
-    pub(crate) revision: u64,
+#[derive(Clone, Copy)]
+pub(crate) enum Container {
+    Object(u64),
+    IFrame(u64),
+}
+
+impl Container {
+    pub(crate) fn is_current(self, doc: &Document, node: NodeId) -> bool {
+        if !doc.is_live_node(node) || !doc.is_connected(node) {
+            return false;
+        }
+        match self {
+            Self::Object(revision) => {
+                doc.is_html_element(node, "object")
+                    && doc.object_resource_revision(node) == revision
+            }
+            Self::IFrame(epoch) => {
+                doc.is_html_element(node, "iframe") && doc.iframe_connection_epoch(node) == epoch
+            }
+        }
+    }
+}
+
+pub(crate) struct ChildDocument {
+    pub(crate) container: Container,
     pub(crate) lifetime: Weak<()>,
     pub(crate) owner_origin: Origin,
     pub(crate) origin: Origin,
@@ -21,31 +44,31 @@ pub(crate) struct ObjectDocument {
     pub(crate) host: Weak<DomHost>,
 }
 
-impl ObjectDocument {
-    pub(crate) fn is_current(parent: &DomHost, node: NodeId, revision: u64) -> bool {
-        let doc = parent.doc.borrow();
-        doc.is_html_element(node, "object")
-            && doc.is_connected(node)
-            && doc.object_resource_revision(node) == revision
+impl ChildDocument {
+    fn is_current(&self, cap: &ElCap) -> bool {
+        self.lifetime.upgrade().is_some()
+            && self.container.is_current(&cap.host.doc.borrow(), cap.node)
     }
 }
 
-pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+pub(super) fn install(
+    prototype: &JsObject,
+    interface: metadata::Interface,
+    ctx: &mut Context,
+) -> JsResult2<()> {
     metadata::install_accessors(
         prototype,
-        metadata::Interface::Object,
+        interface,
         &[
             ("contentDocument", content_document, None),
             ("contentWindow", content_window, None),
         ],
         ctx,
     )?;
-    let method = FunctionObjectBuilder::new(
-        ctx.realm(),
-        metadata::bound_method(metadata::Interface::Object, svg_document),
-    )
-    .name(js_string!("getSVGDocument"))
-    .build();
+    let method =
+        FunctionObjectBuilder::new(ctx.realm(), metadata::bound_method(interface, svg_document))
+            .name(js_string!("getSVGDocument"))
+            .build();
     prototype.define_property_or_throw(
         js_string!("getSVGDocument"),
         PropertyDescriptor::builder()
@@ -60,13 +83,10 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
 }
 
 fn content_window(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    let documents = cap.host.object_documents.borrow();
+    let documents = cap.host.child_documents.borrow();
     let window = documents
         .get(&cap.node)
-        .filter(|child| {
-            child.lifetime.upgrade().is_some()
-                && ObjectDocument::is_current(&cap.host, cap.node, child.revision)
-        })
+        .filter(|child| child.is_current(cap))
         .and_then(|child| child.window.clone());
     Ok(window.map_or_else(JsValue::null, Into::into))
 }
@@ -87,15 +107,14 @@ fn svg_document(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> J
 fn committed_document(
     cap: &ElCap,
     ctx: &Context,
-    matches_type: impl FnOnce(&ObjectDocument) -> bool,
+    matches_type: impl FnOnce(&ChildDocument) -> bool,
 ) -> Option<JsObject> {
     let origin = caller_origin(ctx)?;
-    let documents = cap.host.object_documents.borrow();
+    let documents = cap.host.child_documents.borrow();
     let child = documents
         .get(&cap.node)
         .filter(|child| {
-            child.lifetime.upgrade().is_some()
-                && ObjectDocument::is_current(&cap.host, cap.node, child.revision)
+            child.is_current(cap)
                 && child.owner_origin.same_origin(&child.origin)
                 && origin.same_origin(&child.origin)
                 && matches_type(child)

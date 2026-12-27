@@ -95,7 +95,7 @@ impl IframeLoads {
         let lazy = parent.scripting_enabled
             && !posted
             && override_url.is_none()
-            && (slot.url.is_some() || matches!(slot.source, InlineSource::IframeSrcdoc(_)))
+            && (slot.url.is_some() || matches!(slot.source, InlineSource::IframeSrcdoc(..)))
             && parent
                 .get_attribute(node, "loading")
                 .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
@@ -162,7 +162,7 @@ impl Navigation {
         id: u64,
     ) -> Self {
         let url = override_url.map(str::to_owned).or_else(|| match &source {
-            InlineSource::IframeUrl(Some(src)) if !src.trim().is_empty() => Some(
+            InlineSource::IframeUrl(Some(src), _) if !src.trim().is_empty() => Some(
                 donnatella_net::Url::parse(base)
                     .and_then(|base| base.join(src))
                     .map(|url| url.to_string())

@@ -704,8 +704,8 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         if interface == Interface::Button {
             super::command::install(prototype, ctx)?;
         }
-        if interface == Interface::Object {
-            super::object_document::install(prototype, ctx)?;
+        if matches!(interface, Interface::Object | Interface::IFrame) {
+            super::child_document::install(prototype, interface, ctx)?;
         }
         if interface == Interface::Form {
             super::install_form_prototype(prototype, ctx)?;

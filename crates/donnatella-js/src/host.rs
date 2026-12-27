@@ -104,7 +104,7 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     node_identities: RefCell<HashMap<NodeId, Weak<crate::bindings::NodeIdentity>>>,
     #[unsafe_ignore_trace]
-    pub(crate) object_documents: RefCell<HashMap<NodeId, crate::bindings::object_document::ObjectDocument>>,
+    pub(crate) child_documents: RefCell<HashMap<NodeId, crate::bindings::child_document::ChildDocument>>,
     /// Detached documents can queue element tasks in this realm.
     #[unsafe_ignore_trace]
     detached_documents: RefCell<Vec<Weak<DomHost>>>,
@@ -160,6 +160,8 @@ pub struct DomHost {
     pub(crate) has_browsing_context: Cell<bool>,
     pub(crate) retired: Cell<bool>,
     pub(crate) opaque_origin: Cell<bool>,
+    #[unsafe_ignore_trace]
+    pub(crate) allow_local_files: Cell<bool>,
     #[unsafe_ignore_trace]
     pub(crate) track_loads: crate::bindings::text_tracks::loading::TrackLoads,
     pub(crate) playback: crate::bindings::media_playback::Playback,
@@ -330,7 +332,7 @@ impl DomHost {
         Rc::new(DomHost {
             doc: Rc::new(RefCell::new(doc)),
             node_identities: RefCell::new(HashMap::new()),
-            object_documents: RefCell::new(HashMap::new()),
+            child_documents: RefCell::new(HashMap::new()),
             detached_documents: RefCell::default(),
             listeners: GcRefCell::new(Vec::new()),
             timers: RefCell::new(Vec::new()),
@@ -361,6 +363,7 @@ impl DomHost {
             has_browsing_context: Cell::new(false),
             retired: Cell::new(false),
             opaque_origin: Cell::new(false),
+            allow_local_files: Cell::new(false),
             track_loads: Default::default(),
             playback: Default::default(),
             forms_allowed: Cell::new(true),
@@ -505,7 +508,7 @@ impl DomHost {
         self.picker_request.set(None);
         self.navigated_to.borrow_mut().take();
         self.history_edits.borrow_mut().clear();
-        self.object_documents.borrow_mut().clear();
+        self.child_documents.borrow_mut().clear();
     }
 
     pub fn schedule_timer(&self, delay_ms: u64, f: JsValue) -> u64 {

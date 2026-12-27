@@ -2,7 +2,7 @@
 
 mod location;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use boa_engine::context::{intrinsics::Intrinsics, HostHooks};
@@ -14,8 +14,10 @@ use boa_engine::symbol::JsSymbol;
 use boa_engine::{
     js_string, Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction,
 };
+use donnatella_dom::NodeId;
 
 use crate::{
+    bindings::child_document::Container,
     dom_exception,
     origin::{caller_origin, caller_realm},
     DomHost, Origin,
@@ -58,6 +60,8 @@ struct WindowTarget {
     owner_origin: Origin,
     #[unsafe_ignore_trace]
     owner: Weak<DomHost>,
+    #[unsafe_ignore_trace]
+    iframe_connection: Cell<Option<(NodeId, u64)>>,
 }
 
 #[derive(Clone, Trace, Finalize)]
@@ -65,6 +69,25 @@ struct Window {
     global: JsObject,
     origin: Origin,
     location: Option<location::Location>,
+}
+
+impl WindowTarget {
+    fn connected(&self) -> bool {
+        self.iframe_connection.get().is_none_or(|(node, epoch)| {
+            self.owner.upgrade().is_some_and(|owner| {
+                owner
+                    .doc
+                    .try_borrow()
+                    .is_ok_and(|doc| Container::IFrame(epoch).is_current(&doc, node))
+            })
+        })
+    }
+
+    fn current_window(&self) -> Option<Window> {
+        self.connected()
+            .then(|| self.window.borrow().clone())
+            .flatten()
+    }
 }
 
 #[derive(Clone, Trace, Finalize, JsData)]
@@ -121,6 +144,7 @@ impl WindowProxy {
                 reflect,
                 owner_origin,
                 owner: Rc::downgrade(owner),
+                iframe_connection: Cell::new(None),
             },
         )
         .downcast::<WindowTarget>()
@@ -147,7 +171,21 @@ impl WindowProxy {
     }
 
     pub(crate) fn belongs_to(&self, host: &Rc<DomHost>) -> bool {
-        self.target.borrow().data().owner.as_ptr() == Rc::as_ptr(host)
+        let target = self.target.borrow();
+        let state = target.data();
+        state.owner.as_ptr() == Rc::as_ptr(host) && state.connected()
+    }
+
+    pub(crate) fn bind_iframe(&self, node: NodeId, epoch: u64) -> bool {
+        let target = self.target.borrow();
+        let connection = &target.data().iframe_connection;
+        match connection.get() {
+            Some(existing) => existing == (node, epoch),
+            None => {
+                connection.set(Some((node, epoch)));
+                true
+            }
+        }
     }
 
     pub(crate) fn attach(&self, global: JsObject, origin: Origin) {
@@ -255,11 +293,8 @@ fn same_origin_window(target: &JsObject<WindowTarget>, ctx: &Context) -> Option<
     target
         .borrow()
         .data()
-        .window
-        .borrow()
-        .as_ref()
+        .current_window()
         .filter(|window| origin.same_origin(&window.origin))
-        .cloned()
 }
 
 fn security_error(ctx: &mut Context) -> JsError {
@@ -294,12 +329,10 @@ fn cross_origin_value(target: &JsObject<WindowTarget>, key: &JsValue) -> Option<
     }
     match key.as_string()?.to_std_string_escaped().as_str() {
         "window" | "self" | "frames" => state.proxy.borrow().clone().map(Into::into),
-        "closed" => Some(state.window.borrow().is_none().into()),
+        "closed" => Some(state.current_window().is_none().into()),
         "location" => state
-            .window
-            .borrow()
-            .as_ref()
-            .and_then(|window| window.location.as_ref())
+            .current_window()
+            .and_then(|window| window.location.clone())
             .map(|location| location.object.clone().into()),
         _ => None,
     }
@@ -337,10 +370,8 @@ fn set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
         let write = target
             .borrow()
             .data()
-            .window
-            .borrow()
-            .as_ref()
-            .and_then(|window| window.location.as_ref())
+            .current_window()
+            .and_then(|window| window.location.clone())
             .map(|location| location.write.clone());
         if let Some(write) = write {
             write.call(&JsValue::undefined(), &args[2..3], ctx)?;
@@ -394,9 +425,7 @@ fn descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
         let location = target
             .borrow()
             .data()
-            .window
-            .borrow()
-            .as_ref()
+            .current_window()
             .and_then(|window| window.location.clone())
             .ok_or_else(|| security_error(ctx))?;
         descriptor.create_data_property_or_throw(js_string!("get"), location.read.clone(), ctx)?;

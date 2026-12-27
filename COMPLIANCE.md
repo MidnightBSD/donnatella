@@ -2880,8 +2880,8 @@ relative child base is applied once.
 
 Thirteen assertions from six pinned WPT base fixtures at `078ddfbdf5`
 pass with a local assertion shim, loopback URLs, and substitutions for
-`URL()` and `prepend()` in that test run. Cross-frame script access and the
-full DOM attribute-node API remain open.
+`URL()` and `prepend()` in that test run. The full DOM attribute-node API
+remains open.
 [HTML base URL rules](https://html.spec.whatwg.org/multipage/semantics.html#the-base-element).
 
 ### Embedded content DOM attributes
@@ -2903,9 +2903,28 @@ interface prototypes, timers, and event paths follow their owning
 documents. Events in detached documents no longer propagate to the
 creating window. Engine tests cover same-origin access, inherited blank
 documents, opaque sandboxing, and stale resource revisions.
-Obsolete plugin execution remains open for objects. Window proxies for
-`iframe` and `frame`, and SVG document access through `iframe` and `embed`,
-remain open.
+Obsolete plugin execution remains open for objects.
+
+GTK exposes `HTMLIFrameElement.contentWindow`, `contentDocument`, and
+`getSVGDocument()` for loaded iframe documents in the outer page. The
+window proxy follows a connected iframe across navigations. Disconnecting
+the element closes the old proxy. Same-origin parents can access the live
+document, and sandboxed or cross-origin documents follow the iframe's
+origin policy. Blank and `srcdoc` documents inherit the embedding base
+and use their own `about:` URLs. SVG document access requires an
+`image/svg+xml` response. Synchronous access immediately after insertion,
+frame hierarchy APIs, and live realm access for nested iframes and
+frameset `frame` elements remain open. SVG document access through
+`embed` also remains open.
+
+Four assertions from two pinned WPT fixtures at `078ddfbdf5` passed in
+GTK, covering SVG MIME types and cross-origin document access. The MIME
+fixture used loopback HTTP responses in place of Blob URLs, with the
+original SVG bytes and MIME types. The cross-origin fixture kept its
+opaque data URL. A loopback GTK smoke test also verified inherited
+blank and `srcdoc` documents, sandbox script permissions, and window
+identity across navigations.
+
 Embedded child documents also paint descendant `iframe` documents, including
 iframes inside HTML object documents. Nested rendering is bounded to eight
 levels, 128 descendant documents, and 16 million descendant pixels per

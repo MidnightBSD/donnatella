@@ -522,6 +522,7 @@ mod target_tests {
 pub(crate) struct FrameContent {
     pub slot: FrameSlot,
     pub base_url: String,
+    pub security_url: String,
     pub document: Document,
     pub tree: donnatella_layout::BoxTree,
     pub image: donnatella_render::Image,
@@ -615,8 +616,8 @@ struct ChildElementFocus {
 /// Source attributes that identify a child across paints of its parent.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum InlineSource {
-    IframeUrl(Option<String>),
-    IframeSrcdoc(String),
+    IframeUrl(Option<String>, u64),
+    IframeSrcdoc(String, u64),
     Object {
         data: Option<String>,
         media_type: Option<String>,
@@ -627,7 +628,11 @@ impl InlineSource {
     pub(crate) fn read(doc: &Document, node: NodeId) -> Option<Self> {
         let attr = |name| doc.get_attribute(node, name).map(str::to_owned);
         if doc.is_html_element(node, "iframe") {
-            Some(attr("srcdoc").map_or_else(|| Self::IframeUrl(attr("src")), Self::IframeSrcdoc))
+            let connection = doc.iframe_connection_epoch(node);
+            Some(attr("srcdoc").map_or_else(
+                || Self::IframeUrl(attr("src"), connection),
+                |srcdoc| Self::IframeSrcdoc(srcdoc, connection),
+            ))
         } else if doc.is_html_element(node, "object") {
             Some(Self::Object { data: attr("data"), media_type: attr("type") })
         } else {
@@ -643,9 +648,11 @@ impl InlineSource {
         }
         let attr = |name| doc.get_attribute(node, name);
         match self {
-            Self::IframeUrl(src) => doc.is_html_element(node, "iframe")
+            Self::IframeUrl(src, connection) => doc.is_html_element(node, "iframe")
+                && *connection == doc.iframe_connection_epoch(node)
                 && attr("srcdoc").is_none() && src.as_deref() == attr("src"),
-            Self::IframeSrcdoc(srcdoc) => doc.is_html_element(node, "iframe")
+            Self::IframeSrcdoc(srcdoc, connection) => doc.is_html_element(node, "iframe")
+                && *connection == doc.iframe_connection_epoch(node)
                 && Some(srcdoc.as_str()) == attr("srcdoc"),
             Self::Object { data, media_type } => doc.is_html_element(node, "object")
                 && data.as_deref() == attr("data") && media_type.as_deref() == attr("type"),
@@ -659,6 +666,7 @@ impl InlineSource {
 pub(crate) struct InlineTarget {
     path: NodePath,
     kind: &'static str,
+    iframe_connection: u64,
     attributes: [Option<String>; 7],
 }
 
@@ -668,7 +676,12 @@ impl InlineTarget {
         let kind = ["frame", "iframe", "object"].into_iter().find(|name| doc.is_html_element(node, name))?;
         let attributes = ["name", "id", "src", "srcdoc", "data", "type", "sandbox"]
             .map(|attr| doc.get_attribute(node, attr).map(str::to_owned));
-        Some(Self { path: node_path(doc, node), kind, attributes })
+        Some(Self {
+            path: node_path(doc, node),
+            kind,
+            iframe_connection: doc.iframe_connection_epoch(node),
+            attributes,
+        })
     }
 
     pub(crate) fn resolve(&self, doc: &Document) -> Option<NodeId> {
@@ -1368,8 +1381,8 @@ impl FrameContent {
         let document_url = donnatella_net::Url::parse(doc.url.as_deref()?).ok()?;
         let base = donnatella_net::Url::parse(&self.base_url).ok().unwrap_or_else(|| document_url.clone());
         let destination = base.join(href).ok()?;
-        if destination.scheme() == "file" && document_url.scheme() != "file" { return None; }
         let url = destination.to_string();
+        if !crate::embedded::allowed_from(&self.security_url, &url) { return None; }
         let download = crate::downloads::Request::from_link(doc, node, &url);
         Some(FrameLink { target: target(slots, self.slot.node, name), url, download })
     }

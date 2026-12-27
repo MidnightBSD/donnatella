@@ -57,12 +57,12 @@ pub(crate) struct ScriptedLink {
 }
 
 fn scripted_link(
-    doc: &Document, node: NodeId, user_activation: bool, opaque_origin: bool, policy: LinkPolicy,
+    doc: &Document, node: NodeId, user_activation: bool, allow_local_files: bool, policy: LinkPolicy,
 ) -> Option<ScriptedLink> {
     let href = doc.content_attribute(node, "href")?;
     let base = donnatella_net::Url::parse(&crate::embedded::document_base_url(doc)).ok();
     let url = donnatella_net::Url::parse_with_base(href, base.as_ref()).ok()?.to_string();
-    let source = if opaque_origin { "about:blank" } else { doc.url.as_deref().unwrap_or("about:blank") };
+    let source = if allow_local_files { "file:///" } else { "about:blank" };
     if !crate::embedded::allowed_from(source, &url) {
         return None;
     }
@@ -78,16 +78,17 @@ pub(crate) struct ScriptActions {
 
 impl ScriptActions {
     pub(crate) fn attach(self: &Rc<Self>, engine: &JsEngine, allowed: bool, link_policy: LinkPolicy) {
+        let allow_local_files = engine.allows_local_files();
         let state = self.clone();
         engine.set_form_submitter(allowed, Rc::new(move |doc, form, submitter, entries| {
-            let action = submission_navigation_from_entries(doc, form, submitter, true, entries);
+            let action = submission_navigation_from_entries(doc, form, submitter, true, entries, allow_local_files);
             if !matches!(action, ControlAction::None) {
                 *state.pending.borrow_mut() = Some(action);
             }
         }));
         let state = self.clone();
         engine.set_link_activation_handler(Rc::new(move |doc, node, user_activation, opaque_origin| {
-            if let Some(link) = scripted_link(doc, node, user_activation, opaque_origin, link_policy) {
+            if let Some(link) = scripted_link(doc, node, user_activation, allow_local_files, link_policy) {
                 let action = if let Some(mut download) = crate::downloads::Request::from_link(doc, node, &link.url) {
                     if !link_policy.allows_downloads() { return; }
                     download.opaque_origin = opaque_origin;

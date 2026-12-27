@@ -114,9 +114,7 @@ impl Url {
                 };
             }
         };
-        if !is_special(&scheme) && scheme != "file" && scheme != "data" {
-            // Non-special scheme: opaque path. We support only hierarchical
-            // special schemes + file + data; reject others as unsupported.
+        if !is_special(&scheme) && !matches!(scheme.as_str(), "file" | "data" | "about") {
             return Err(ParseError::InvalidScheme);
         }
 
@@ -161,8 +159,8 @@ impl Url {
             if url.host.as_deref().map_or(false, |h| h != "localhost" && !h.is_empty()) {
                 // keep remote-looking file hosts; client layer rejects them
             }
-        } else if url.scheme == "data" {
-            // opaque payload, no host
+        } else if matches!(url.scheme.as_str(), "data" | "about") {
+            // opaque path, no host
         } else if url.host.is_none() {
             return Err(ParseError::MissingHost);
         }
@@ -277,6 +275,9 @@ impl fmt::Display for Url {
 
 /// RFC 3986 §5.2.2: resolve relative reference `input` against `base`.
 fn resolve_relative(base: &Url, input: &str) -> Result<Url, ParseError> {
+    if base.scheme == "about" && !input.starts_with('#') {
+        return Err(ParseError::RelativeWithoutBase);
+    }
     let mut s = input.to_string();
     // protocol-relative: "//host/path"
     if s.starts_with("//") {
@@ -539,6 +540,16 @@ mod tests {
             Url::parse("http://:8080/").unwrap_err(),
             ParseError::MissingHost
         );
+    }
+
+    #[test]
+    fn about_urls_have_an_opaque_path_and_support_fragments() {
+        let blank = Url::parse("about:blank?test#start").unwrap();
+        assert_eq!(blank.host, None);
+        assert_eq!(blank.path, "blank");
+        assert_eq!(blank.join("#target").unwrap().to_string(), "about:blank?test#target");
+        let srcdoc = Url::parse("about:srcdoc").unwrap();
+        assert_eq!(srcdoc.join("child.html"), Err(ParseError::RelativeWithoutBase));
     }
 
     #[test]

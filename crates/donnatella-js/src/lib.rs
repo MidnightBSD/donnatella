@@ -165,7 +165,7 @@ impl JsEngine {
             .build()?;
         let window_reflection = window_proxy::Reflection::new(&mut ctx)?;
         let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);
-        let host = Self::install_document(doc, loader, store, opaque_origin, &origin, &mut ctx)?;
+        let host = Self::install_document(doc, loader, store, opaque_origin, false, &origin, &mut ctx)?;
         Ok(JsEngine {
             ctx,
             host,
@@ -184,11 +184,13 @@ impl JsEngine {
         loader: Option<Loader>,
         store: Option<std::sync::Arc<donnatella_storage::Store>>,
         opaque_origin: bool,
+        inherits_local_files: bool,
         origin: &Origin,
         ctx: &mut Context,
     ) -> JsResult<Rc<DomHost>> {
         doc.refresh_fragment_target();
-        let allow_local_files = !opaque_origin && doc.url.as_deref().is_none_or(is_file_url);
+        let allow_local_files = !opaque_origin
+            && (inherits_local_files || doc.url.as_deref().is_none_or(is_file_url));
         let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
         let host = DomHost::with_storage(doc, loader, store);
         host.ready_state.set(script::ReadyState::Loading);
@@ -202,6 +204,7 @@ impl JsEngine {
             host.parser_scripts.borrow_mut().extend(scripts);
         }
         host.opaque_origin.set(opaque_origin);
+        host.allow_local_files.set(allow_local_files);
         ctx.realm().host_defined_mut().insert(origin.clone());
         bindings::install(&host, opaque_origin, ctx)?;
         xhr::install(&host, ctx)?;
@@ -885,6 +888,10 @@ impl JsEngine {
         self.host.sticky_activation.set(true);
     }
 
+    pub fn allows_local_files(&self) -> bool {
+        self.host.allow_local_files.get()
+    }
+
     pub fn set_picker_same_origin(&self, same_origin: bool) {
         self.host.picker_same_origin.set(same_origin);
     }
@@ -894,12 +901,18 @@ impl JsEngine {
     }
 
     pub fn enable_declarative_refresh(&self, header: Option<&str>) {
+        self.enable_declarative_refresh_with_meta(header, true);
+    }
+
+    pub fn enable_declarative_refresh_with_meta(&self, header: Option<&str>, allow_meta: bool) {
         let doc = self.host.doc.borrow();
         let mut refresh = DeclarativeRefresh::default();
         if let Some(header) = header {
             refresh.observe_header(&doc, header);
         }
-        refresh.observe_document(&doc);
+        if allow_meta {
+            refresh.observe_document(&doc);
+        }
         self.host.declarative_refresh.replace(Some(refresh));
     }
 
@@ -1069,8 +1082,8 @@ impl JsEngine {
         let base = donnatella_render::resolve_document_base(&doc, fallback.as_ref());
         let url = donnatella_net::Url::parse_with_base(&url, base.as_ref())
             .map_or(url, |url| url.to_string());
-        let page_is_local = doc.url.as_deref().is_none_or(is_file_url);
-        (page_is_local || !is_file_url(&url)).then_some(NavigationRequest::Load { url, replace })
+        (self.host.allow_local_files.get() || !is_file_url(&url))
+            .then_some(NavigationRequest::Load { url, replace })
     }
 
 }

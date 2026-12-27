@@ -113,7 +113,7 @@ impl Geometry {
 
 impl crate::JsEngine {
     pub fn set_stylesheet_loader(&self, loader: Loader) {
-        let allow_files = self.host.doc.borrow().url.as_deref().is_none_or(crate::is_file_url);
+        let allow_files = self.host.allow_local_files.get();
         let mut geometry = self.host.geometry.borrow_mut();
         geometry.stylesheet_loader = Some(crate::confine_to_origin_kind(allow_files, loader));
         geometry.sheets.get_mut().clear();

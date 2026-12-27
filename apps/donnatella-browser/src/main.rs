@@ -2625,11 +2625,17 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &child_epochs,
             &mut children,
             &mut iframe_loads,
+            Some(&mut engine),
         );
         child_offsets.retain(|&node, _| same_inline_source(node) || iframe_loads.is_deferred(node));
         child_snapshots.retain(|&node, _| same_inline_source(node) || iframe_loads.is_deferred(node));
         if iframe_state.lock().unwrap().generation != seq {
             continue 'page;
+        }
+        for &node in child_documents.keys() {
+            if engine.host.doc.borrow().iframe_connection_epoch(node) == doc.iframe_connection_epoch(node) {
+                engine.set_iframe_document(node, children.document_realm(node));
+            }
         }
         for (node, navigation) in iframe_loads.take_completed() {
             if iframe_loads.is_current(&engine.host.doc.borrow(), node, navigation) {
@@ -2674,7 +2680,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     continue;
                 };
                 if doc.is_html_element(node, "object") {
-                    engine.set_object_document(node, doc.object_resource_revision(node), children.object_document(node));
+                    engine.set_object_document(node, doc.object_resource_revision(node), children.document_realm(node));
                 }
                 child_slots.push(slot.clone());
                 let mut frame = child.into_frame(slot);
@@ -2986,9 +2992,13 @@ fn render_frameset(
         let source = if let Some(response) = responses.get(&slot.node) {
             Source::Posted(response)
         } else if let Some(url) = &url {
-            Source::Url(url)
+            if embedded::is_about_blank(url) {
+                Source::Blank { url, inherited_base: base_url }
+            } else {
+                Source::Url(url)
+            }
         } else {
-            Source::Blank
+            Source::Blank { url: "about:blank", inherited_base: base_url }
         };
         let fetch = |url: &str| {
             fetch_url(url).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html"))
@@ -3174,7 +3184,7 @@ fn submission_navigation(
         Some(doc.selected_files(node))
     }).map_or(ControlAction::None, |request| {
         let target = forms::submission_target(doc, form, submitter);
-        navigation_action(doc, request, target)
+        navigation_action(request, target, allows_local_navigation(doc))
     })
 }
 
@@ -3184,13 +3194,14 @@ fn submission_navigation_from_entries(
     submitter: Option<Submitter>,
     allow_disabled_submitter: bool,
     entries: Vec<donnatella_js::form_entries::FormEntry>,
+    allow_local_files: bool,
 ) -> ControlAction {
     if forms::exposes_password(doc, form, submitter) {
         return ControlAction::Blocked(PASSWORD_BLOCKED);
     }
     forms::build_submission_from_entries(doc, form, submitter, allow_disabled_submitter, || entries)
         .map_or(ControlAction::None, |request| {
-            navigation_action(doc, request, forms::submission_target(doc, form, submitter))
+            navigation_action(request, forms::submission_target(doc, form, submitter), allow_local_files)
         })
 }
 
@@ -3210,7 +3221,9 @@ fn native_submission_action(
     }
     let entries = engine.collect_submission_entries(form, submitter).ok().flatten();
     Some(entries.map_or(ControlAction::None, |entries| {
-        submission_navigation_from_entries(&engine.host.doc.borrow(), form, submitter, false, entries)
+        submission_navigation_from_entries(
+            &engine.host.doc.borrow(), form, submitter, false, entries, engine.allows_local_files(),
+        )
     }))
 }
 
@@ -4289,7 +4302,7 @@ fn link_action(doc: &Document, node: NodeId, url: String) -> ControlAction {
     if let Some(download) = downloads::Request::from_link(doc, node, &url) {
         return ControlAction::Download(download);
     }
-    navigation_action(doc, Submission::Get { url }, frames::link_target(doc, node))
+    navigation_action(Submission::Get { url }, frames::link_target(doc, node), allows_local_navigation(doc))
 }
 
 fn begin_download(page: &Rc<RefCell<PageState>>, download: downloads::Request, status: &Label) {
@@ -4308,11 +4321,13 @@ fn begin_download(page: &Rc<RefCell<PageState>>, download: downloads::Request, s
     });
 }
 
-fn navigation_action(doc: &Document, request: Submission, target: Option<&str>) -> ControlAction {
-    if donnatella_net::Url::parse(request.url()).is_ok_and(|url| url.scheme() == "file")
-        && !doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok())
-            .is_some_and(|url| url.scheme() == "file")
-    {
+fn allows_local_navigation(doc: &Document) -> bool {
+    doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok())
+        .is_some_and(|url| url.scheme() == "file")
+}
+
+fn navigation_action(request: Submission, target: Option<&str>, allow_local_files: bool) -> ControlAction {
+    if !allow_local_files && donnatella_net::Url::parse(request.url()).is_ok_and(|url| url.scheme() == "file") {
         return ControlAction::None;
     }
     ControlAction::Navigate { request, target: target.map(str::to_owned) }
