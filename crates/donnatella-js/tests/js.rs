@@ -692,6 +692,80 @@ fn pinned_wpt_namespace_creation_cases() {
 }
 
 #[test]
+#[ignore = "set DONNATELLA_WPT_TABLE_COLLECTION_DIR to pinned table collection fixtures"]
+fn pinned_wpt_table_collections() {
+    let root = std::path::PathBuf::from(std::env::var_os("DONNATELLA_WPT_TABLE_COLLECTION_DIR").unwrap());
+    for (file, expected) in [("table-rows.html", 5), ("table-rows-live-move.html", 1), ("cells.html", 1)] {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        let script = source.rsplit_once("<script>").unwrap().1.split("</script>").next().unwrap();
+        let mut engine = engine_with(&source);
+        let shim = r#"
+          var passed = 0;
+          function assert_equals(a, b) { if (a !== b) throw Error('not equal: ' + a + ' / ' + b); }
+          function assert_true(a) { if (!a) throw Error('not true'); }
+          function assert_false(a) { if (a) throw Error('not false'); }
+          function assert_array_equals(a, b) {
+            assert_equals(a.length, b.length);
+            for (let i = 0; i < b.length; i++) assert_equals(a[i], b[i]);
+          }
+          function test(f) { f(); passed++; }
+        "#;
+        let value = engine.eval(&format!("{shim}\n{script}\npassed;")).unwrap();
+        assert_eq!(value.as_number(), Some(expected as f64), "{file}");
+    }
+}
+
+#[test]
+#[ignore = "set DONNATELLA_WPT_COLLECTION_INDICES to the pinned HTMLCollection fixture"]
+fn pinned_wpt_collection_indices_on_table_rows() {
+    let source = std::fs::read_to_string(std::env::var_os("DONNATELLA_WPT_COLLECTION_INDICES").unwrap()).unwrap();
+    let (markup, script) = source.rsplit_once("<script>").unwrap();
+    let markup = markup.replace("<!-- Ids that look like negative indices", "<table id='wpt-table'><tbody><!-- Ids that look like negative indices")
+        .replace("<foo ", "<tr ").replace("</foo>", "</tr>") + "</tbody></table>";
+    let script = script.split("</script>").next().unwrap().replace("document.getElementsByTagName(\"foo\")", "document.getElementById('wpt-table').rows");
+    let shim = r#"
+      var passed = 0;
+      function assert_equals(a,b) { if (a !== b) throw Error('not equal: '+a+' / '+b); }
+      function assert_true(a) { if (!a) throw Error('not true'); }
+      function assert_false(a) { if (a) throw Error('not false'); }
+      function assert_throws_js(ty, f) { try { f(); } catch(e) { if (e instanceof ty) return; throw e; } throw Error('missing exception'); }
+      function test(f) { let cleanup = []; try { f.call({add_cleanup: cb => cleanup.push(cb)}); passed++; } finally { cleanup.forEach(f => f()); } }
+    "#;
+    let mut engine = engine_with(&markup);
+    let value = engine.eval(&format!("{shim}\n{script}\npassed;")).unwrap();
+    assert_eq!(value.as_number(), Some(7.0));
+}
+
+#[test]
+#[ignore = "set DONNATELLA_WPT_COLLECTION_NAMES to the pinned HTMLCollection fixture"]
+fn pinned_wpt_collection_names_on_table_rows() {
+    let source = std::fs::read_to_string(std::env::var_os("DONNATELLA_WPT_COLLECTION_NAMES").unwrap()).unwrap();
+    let (markup, script) = source.rsplit_once("<script>").unwrap();
+    let markup = markup.replace("<!-- with no attribute -->", "<table id='wpt-table'><tbody><!-- with no attribute -->")
+        .replace("<span", "<tr").replace("</span>", "</tr>") + "</tbody></table>";
+    let script = script.split("</script>").next().unwrap()
+        .replace("document.getElementsByTagName(\"span\")", "document.getElementById('wpt-table').rows")
+        .replace("document.createElement('span')", "document.createElement('tr')")
+        .replace("document.createElement(\"span\")", "document.createElement('tr')")
+        .replace("document.body.appendChild(span)", "document.getElementById('wpt-table').tBodies[0].appendChild(span)");
+    let shim = r#"
+      var passed = 0;
+      function assert_equals(a,b) { if (a !== b) throw Error('not equal: '+a+' / '+b); }
+      function assert_true(a) { if (!a) throw Error('not true'); }
+      function assert_false(a) { if (a) throw Error('not false'); }
+      function assert_array_equals(a,b) { assert_equals(a.length,b.length); for(let i=0;i<b.length;i++) assert_equals(a[i],b[i]); }
+      function assert_throws_js(ty, f) { try { f(); } catch(e) { if (e instanceof ty) return; throw e; } throw Error('missing exception'); }
+      function test(f, name) {
+        if (name.includes('non-HTML namespace') || name.includes('expando object')) return;
+        let cleanup=[]; try { f.call({add_cleanup: cb => cleanup.push(cb)}); passed++; } finally { cleanup.forEach(f => f()); }
+      }
+    "#;
+    let mut engine = engine_with(&markup);
+    let value = engine.eval(&format!("{shim}\n{script}\npassed;")).unwrap();
+    assert_eq!(value.as_number(), Some(4.0));
+}
+
+#[test]
 fn table_caption_sections_and_bodies_follow_tree_mutations() {
     let mut e = engine_with("");
     let result = e.eval(r#"
@@ -797,6 +871,68 @@ fn xhtml_parsed_prefix_is_preserved_in_dom_and_serialization() {
         w.outerHTML === '<x:Widget id="w"><x:Child></x:Child></x:Widget>';
     "#).unwrap();
     assert!(result.to_boolean());
+}
+
+#[test]
+fn table_collections_are_branded_and_expose_live_own_properties() {
+    let mut e = engine_with("<table><tbody id='group'><tr id='first' name='other'><td id='cell'></td></tr><tr id='second'></tr></tbody></table>");
+    let value = e.eval(r#"
+      (() => {
+        const t = document.querySelector('table'), group = document.getElementById('group');
+        const c = t.rows, cells = c[0].cells, bodies = t.tBodies;
+        if (!(c instanceof HTMLCollection) || Object.getPrototypeOf(c) !== HTMLCollection.prototype ||
+            Object.prototype.toString.call(c) !== '[object HTMLCollection]' ||
+            !['first','other','second'].every(n => c.namedItem(n)) ||
+            c !== t.rows || cells !== c[0].cells || bodies !== t.tBodies) return false;
+        if (Object.getOwnPropertyNames(c).join(',') !== '0,1,first,other,second' ||
+            Object.keys(c).join(',') !== '0,1' || Array.from(c).length !== 2) return false;
+        const numeric = Object.getOwnPropertyDescriptor(c, '0');
+        const named = Object.getOwnPropertyDescriptor(c, 'first');
+        if (numeric.value !== c[0] || !numeric.enumerable || numeric.writable || !numeric.configurable ||
+            named.value !== c[0] || named.enumerable || named.writable || !named.configurable) return false;
+        const first = c[0];
+        Object.prototype[0] = 99;
+        const inheritedIndex = c[0] === first && Object.getOwnPropertyDescriptor(c, '0').value === first;
+        delete Object.prototype[0];
+        if (!inheritedIndex) return false;
+        if (Reflect.preventExtensions(c) || !Object.isExtensible(c)) return false;
+        c[0] = 7; c.first = 7;
+        if (c[0] === 7 || c.first === 7 || delete c.first) return false;
+        let strict = 0;
+        for (const f of [() => { 'use strict'; c[0] = 7; }, () => { 'use strict'; c.first = 7; },
+                         () => Object.defineProperty(c, 'first', {value: 7})]) {
+          try { f(); } catch (e) { if (e.name === 'TypeError') strict++; }
+        }
+        c.future = 42;
+        const added = group.insertRow(); added.id = 'future';
+        if (c.future !== 42 || c.namedItem('future') !== added) return false;
+        delete c.future;
+        if (c.future !== added || Object.keys(c).join(',') !== '0,1,2') return false;
+        group.deleteRow(0);
+        return strict === 3 && c.length === 2 && c[0].id === 'second' &&
+          !Object.prototype.hasOwnProperty.call(c, 'first') && cells.length === 1 && bodies.length === 1;
+      })();
+    "#).unwrap();
+    assert!(value.to_boolean());
+}
+
+#[test]
+fn html_collection_uses_foreign_ids_but_not_foreign_names() {
+    let mut doc = donnatella_html::parse("<div id='root'></div>");
+    let root = doc.get_element_by_id("root").unwrap();
+    let node = doc.create_element("item", donnatella_dom::Namespace::Other("urn:foreign".into()));
+    doc.set_attribute(node, "id", "foreign-id");
+    doc.set_attribute(node, "name", "foreign-name");
+    doc.set_attribute(node, "class", "member");
+    doc.append_child(root, node);
+    let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+    let value = engine.eval(r#"
+      const c = document.getElementsByClassName('member');
+      c.length === 1 && c.namedItem('foreign-id') === c[0] &&
+        c.namedItem('foreign-name') === null && c['foreign-name'] === undefined &&
+        Object.getOwnPropertyNames(c).join(',') === '0,foreign-id';
+    "#).unwrap();
+    assert!(value.to_boolean());
 }
 
 #[test]

@@ -2,9 +2,10 @@
 
 use super::{arg_string, nf, node_to_js, ElCap, ElementData, JsResult2};
 use boa_engine::gc::{Finalize, Trace};
-use boa_engine::object::{builtins::JsProxy, JsObject};
+use boa_engine::object::{builtins::{JsArray, JsProxy, JsWeakMap}, FunctionObjectBuilder, JsObject};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
-use boa_engine::{js_string, Context, JsData, JsError, JsNativeError, JsValue};
+use boa_engine::symbol::JsSymbol;
+use boa_engine::{js_string, Context, JsData, JsError, JsNativeError, JsString, JsValue, NativeFunction};
 use donnatella_dom::{Document, Namespace, NodeId};
 
 #[derive(Clone, Copy)]
@@ -321,7 +322,7 @@ impl CollectionBinding {
             .into_iter()
             .find(|&node| {
                 doc.get_attribute(node, "id") == Some(name)
-                    || doc.get_attribute(node, "name") == Some(name)
+                    || (doc.element_namespace(node) == Some(&Namespace::Html) && doc.get_attribute(node, "name") == Some(name))
             })
     }
 
@@ -338,6 +339,61 @@ impl CollectionBinding {
     }
 }
 
+#[derive(Trace, Finalize, JsData)]
+struct CollectionInterface {
+    prototype: JsObject,
+    instances: JsWeakMap,
+    reflect: JsObject,
+}
+
+pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
+    let prototype = JsObject::with_object_proto(ctx.intrinsics());
+    let constructor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|_, _, _| {
+        Err(JsNativeError::typ().with_message("Illegal constructor").into())
+    })).name(js_string!("HTMLCollection")).constructor(true).build();
+    constructor.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(prototype.clone()).build(), ctx)?;
+    prototype.define_property_or_throw(js_string!("constructor"), PropertyDescriptor::builder().value(constructor.clone()).writable(true).configurable(true).build(), ctx)?;
+    prototype.define_property_or_throw(JsSymbol::to_string_tag(), PropertyDescriptor::builder().value(js_string!("HTMLCollection")).configurable(true).build(), ctx)?;
+    let length = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(collection_proto_length))
+        .name(js_string!("get length")).build();
+    prototype.define_property_or_throw(js_string!("length"), PropertyDescriptor::builder().get(length).enumerable(true).configurable(true).build(), ctx)?;
+    for (name, function) in [("item", collection_proto_item as fn(&JsValue, &[JsValue], &mut Context) -> JsResult2<JsValue>), ("namedItem", collection_proto_named_item)] {
+        let value = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(function))
+            .name(js_string!(name)).length(1).build();
+        prototype.define_property_or_throw(js_string!(name), PropertyDescriptor::builder().value(value).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    }
+    let iterator = ctx.intrinsics().constructors().array().prototype().get(JsSymbol::iterator(), ctx)?;
+    prototype.define_property_or_throw(JsSymbol::iterator(), PropertyDescriptor::builder().value(iterator).writable(true).configurable(true).build(), ctx)?;
+    ctx.register_global_property(js_string!("HTMLCollection"), constructor, boa_engine::property::Attribute::WRITABLE | boa_engine::property::Attribute::CONFIGURABLE)?;
+    let instances = JsWeakMap::new(ctx);
+    let reflect = JsObject::with_null_proto();
+    let built_in = ctx.global_object().get(js_string!("Reflect"), ctx)?.as_object().expect("Reflect");
+    for name in ["get", "getOwnPropertyDescriptor", "set", "deleteProperty", "defineProperty"] {
+        let key = JsString::from(name);
+        let function = built_in.get(key.clone(), ctx)?;
+        reflect.create_data_property_or_throw(key, function, ctx)?;
+    }
+    ctx.insert_data(CollectionInterface { prototype, instances, reflect });
+    Ok(())
+}
+
+fn collection_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<CollectionBinding> {
+    let object = this.as_object().ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLCollection receiver"))?;
+    let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
+    let target = instances.get(&object, ctx)?.as_object().ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLCollection receiver"))?;
+    let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data").clone();
+    Ok(data)
+}
+fn collection_proto_length(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    collection_length(this, args, &collection_receiver(this, ctx)?, ctx)
+}
+fn collection_proto_item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    collection_item(this, args, &collection_receiver(this, ctx)?, ctx)
+}
+fn collection_proto_named_item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    collection_named_item(this, args, &collection_receiver(this, ctx)?, ctx)
+}
+
 fn is_html_space(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
@@ -352,38 +408,25 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
         cap: cap.clone(),
         kind,
     };
-    let target = JsObject::from_proto_and_data(
-        ctx.intrinsics().constructors().object().prototype(),
-        data.clone(),
-    );
-    let function =
-        |f: fn(&JsValue, &[JsValue], &CollectionBinding, &mut Context) -> JsResult2<JsValue>,
-         ctx: &mut Context| {
-            nf(
-                boa_engine::NativeFunction::from_copy_closure_with_captures(f, data.clone()),
-                ctx,
-            )
-        };
-    let length = PropertyDescriptor::builder()
-        .get(function(collection_length, ctx))
-        .configurable(true)
-        .build();
-    target.define_property_or_throw(js_string!("length"), length, ctx)?;
-    target.create_data_property_or_throw(
-        js_string!("item"),
-        function(collection_item, ctx),
-        ctx,
-    )?;
-    target.create_data_property_or_throw(
-        js_string!("namedItem"),
-        function(collection_named_item, ctx),
-        ctx,
-    )?;
-    Ok(JsProxy::builder(target)
+    let prototype = ctx.get_data::<CollectionInterface>().expect("collection interface").prototype.clone();
+    let target = JsObject::from_proto_and_data(prototype, data.clone());
+    let proxy: JsObject = JsProxy::builder(target.clone())
         .get(collection_get)
         .has(collection_has)
-        .build(ctx)?
-        .into())
+        .own_keys(collection_own_keys)
+        .get_own_property_descriptor(collection_descriptor)
+        .set(collection_set)
+        .delete_property(collection_delete)
+        .define_property(collection_define)
+        .prevent_extensions(collection_prevent_extensions)
+        .build(ctx)?.into();
+    let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
+    instances.set(&proxy, target.into(), ctx)?;
+    Ok(proxy.into())
+}
+
+fn collection_prevent_extensions(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
+    Ok(false.into())
 }
 
 fn collection_length(
@@ -419,8 +462,14 @@ fn collection_named_item(
 fn collection_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
     let key = args[1].to_property_key(ctx)?;
+    if let PropertyKey::Index(index) = key {
+        let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
+        if let Some(node) = data.members().get(index.get() as usize).copied() {
+            return data.value(Some(node), JsValue::undefined(), ctx);
+        }
+    }
     if target.has_property(key.clone(), ctx)? {
-        return target.get(key, ctx);
+        return reflect_call("get", &args[..3], ctx);
     }
     let data = target
         .downcast_ref::<CollectionBinding>()
@@ -448,6 +497,85 @@ fn collection_has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
         PropertyKey::Symbol(_) => false,
     };
     Ok(present.into())
+}
+
+fn collection_virtual(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsResult2<Option<NodeId>> {
+    if !matches!(key, PropertyKey::Index(_)) && target.has_property(key.clone(), ctx)? { return Ok(None); }
+    let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
+    Ok(match key {
+        PropertyKey::Index(index) => data.members().get(index.get() as usize).copied(),
+        PropertyKey::String(name) => data.named(&name.to_std_string_escaped()),
+        PropertyKey::Symbol(_) => None,
+    })
+}
+
+fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let target = args[0].as_object().expect("collection proxy target");
+    let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
+    let doc = data.cap.host.doc.borrow();
+    let members = data.kind.members(&doc, data.cap.node);
+    let mut keys: Vec<JsValue> = (0..members.len()).map(|i| JsString::from(i.to_string()).into()).collect();
+    let mut names = Vec::<String>::new();
+    for node in members {
+        for (attribute, allowed) in [("id", true), ("name", doc.element_namespace(node) == Some(&Namespace::Html))] {
+            if allowed {
+                if let Some(name) = doc.get_attribute(node, attribute).filter(|s| !s.is_empty()) {
+                    if !names.iter().any(|n| n == name) { names.push(name.to_string()); }
+                }
+            }
+        }
+    }
+    drop(doc);
+    drop(data);
+    for name in names {
+        let key: PropertyKey = JsString::from(name).into();
+        if matches!(key, PropertyKey::String(_)) && !target.has_property(key.clone(), ctx)? {
+            keys.push(key.into());
+        }
+    }
+    keys.extend(target.own_property_keys(ctx)?.into_iter().map(JsValue::from));
+    Ok(JsArray::from_iter(keys, ctx).into())
+}
+
+fn reflect_call(name: &str, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let reflect = ctx.get_data::<CollectionInterface>().expect("collection interface").reflect.clone();
+    let function = reflect.get(JsString::from(name), ctx)?.as_callable().expect("Reflect method");
+    function.call(&reflect.into(), args, ctx)
+}
+
+fn collection_descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let target = args[0].as_object().expect("collection proxy target");
+    let key = args[1].to_property_key(ctx)?;
+    if let Some(node) = collection_virtual(&target, &key, ctx)? {
+        let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
+        let value = node_to_js(&data.cap.host, node, ctx)?;
+        let descriptor = JsObject::with_object_proto(ctx.intrinsics());
+        descriptor.create_data_property_or_throw(js_string!("value"), value, ctx)?;
+        descriptor.create_data_property_or_throw(js_string!("writable"), false, ctx)?;
+        descriptor.create_data_property_or_throw(js_string!("enumerable"), matches!(key, PropertyKey::Index(_)), ctx)?;
+        descriptor.create_data_property_or_throw(js_string!("configurable"), true, ctx)?;
+        return Ok(descriptor.into());
+    }
+    reflect_call("getOwnPropertyDescriptor", &args[..2], ctx)
+}
+
+fn collection_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let target = args[0].as_object().expect("collection proxy target");
+    let key = args[1].to_property_key(ctx)?;
+    if matches!(key, PropertyKey::Index(_)) || collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
+    reflect_call("set", &[args[0].clone(), args[1].clone(), args[2].clone(), args[0].clone()], ctx)
+}
+fn collection_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let target = args[0].as_object().expect("collection proxy target");
+    let key = args[1].to_property_key(ctx)?;
+    if collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
+    reflect_call("deleteProperty", &args[..2], ctx)
+}
+fn collection_define(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let target = args[0].as_object().expect("collection proxy target");
+    let key = args[1].to_property_key(ctx)?;
+    if matches!(key, PropertyKey::Index(_)) || collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
+    reflect_call("defineProperty", &args[..3], ctx)
 }
 
 fn index_in(doc: &Document, parent: NodeId, child: NodeId, kind: Collection) -> JsValue {

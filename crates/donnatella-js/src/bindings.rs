@@ -1871,6 +1871,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     ctx.register_global_property(js_string!("HTMLElement"), JsValue::from(el_iface), Attribute::all())?;
 
     metadata::install(ctx, host.doc.borrow().legacy_html_compatibility)?;
+    table::install_collection_interface(ctx)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     ctx.register_global_class::<crate::blob::Blob>()?;

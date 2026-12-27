@@ -754,9 +754,17 @@ attributes, including bounded column and row spans. The existing live
 row and cell collections retain their identity across mutations. Five
 IDL span assertions from the pinned WPT column and row span fixtures pass
 under a minimal assertion shim; their geometry assertions were not run.
-Native
-`HTMLCollection` branding and enumeration, the placement of existing
-collection and mutation operations on the prototypes remain open. Table
+These live collections expose an `HTMLCollection` prototype, iterator,
+indexed and named lookup, and live own-property descriptors and enumeration;
+named properties are non-enumerable. The pinned table rows, row-move,
+and cells tests pass under a focused assertion shim. Seven indexed-property
+and four named-property cases from the pinned generic
+HTMLCollection WPT also pass when adapted to table rows; two generic name
+cases were excluded because they depend on other collection-producing APIs.
+Some other DOM APIs still return array snapshots rather than live
+`HTMLCollection`s. Placement
+of the table element's collection and mutation operations on its prototypes
+remains open. Table
 caption, head, and foot properties support creation, replacement and
 deletion, and `createTBody()` inserts after the last direct body. These
 operations preserve live collections and reject cyclic insertion; moving
