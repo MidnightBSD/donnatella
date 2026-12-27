@@ -28,7 +28,7 @@ pub(crate) fn hidden_phase(doc: &Document, tree: &BoxTree) -> Option<BoxTree> {
 }
 
 fn hide_subtrees(node: &mut BoxNode, blinking: &HashSet<NodeId>, hidden_parent: bool) -> bool {
-    let hidden = hidden_parent || node.element.is_some_and(|id| blinking.contains(&id));
+    let hidden = hidden_parent || node.paint_origin().is_some_and(|id| blinking.contains(&id));
     let mut changed = hidden && node.props.visibility != Visibility::Hidden;
     if hidden {
         node.props.visibility = Visibility::Hidden;
@@ -46,6 +46,48 @@ fn hide_subtrees(node: &mut BoxNode, blinking: &HashSet<NodeId>, hidden_parent: 
 mod tests {
     use super::*;
     use donnatella_layout::BoxKind;
+
+    #[test]
+    fn generated_content_blinks_with_its_originating_element() {
+        let doc = donnatella_html::parse(
+            r#"<p><span id="neighbor"></span><blink id="blink"><span id="contents"></span></blink></p>"#,
+        );
+        let css = r#"
+            #neighbor::before { content: "Neighbor"; }
+            #blink { display: contents; }
+            #blink::before { content: "Before"; }
+            #contents { display: contents; }
+            #contents::after { display: block; content: "After"; }
+        "#;
+        let visible = donnatella_layout::build_and_layout(
+            &doc, css, 320.0, &donnatella_layout::MockMetrics,
+        );
+        let hidden = hidden_phase(&doc, &visible).unwrap();
+
+        fn text_run<'a>(node: &'a BoxNode, text: &str) -> Option<&'a BoxNode> {
+            if node.kind == BoxKind::TextRun && node.text == text {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| text_run(child, text))
+        }
+
+        for (text, owner, state) in [
+            ("Neighbor", "neighbor", Visibility::Visible),
+            ("Before", "blink", Visibility::Hidden),
+            ("After", "contents", Visibility::Hidden),
+        ] {
+            let visible = text_run(&visible.root, text).unwrap();
+            let hidden = text_run(&hidden.root, text).unwrap();
+            assert_eq!(visible.props.visibility, Visibility::Visible);
+            assert_eq!(hidden.props.visibility, state);
+            assert_eq!(hidden.paint_origin(), doc.get_element_by_id(owner));
+            assert!(hidden.element.is_none());
+            assert_eq!(
+                (visible.x, visible.y, visible.width, visible.height),
+                (hidden.x, hidden.y, hidden.width, hidden.height),
+            );
+        }
+    }
 
     #[test]
     fn hiding_a_blink_subtree_preserves_adjacent_text_and_geometry() {

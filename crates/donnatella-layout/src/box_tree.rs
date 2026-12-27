@@ -1081,6 +1081,8 @@ pub struct BoxNode {
     /// The base row of an inline ruby column, used for baseline alignment.
     pub(crate) ruby_base_row: Option<usize>,
     pub element: Option<NodeId>,
+    /// Originating element for generated boxes that have no DOM node of their own.
+    pub(crate) generated_from: Option<NodeId>,
     pub children: Vec<BoxNode>,
     /// absolute position/size, filled in by layout
     pub x: f64,
@@ -1147,6 +1149,10 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
+    pub fn paint_origin(&self) -> Option<NodeId> {
+        self.element.or(self.generated_from)
+    }
+
     pub fn is_dialog_backdrop(&self) -> bool {
         self.dialog_box == Some(DialogBox::Backdrop)
     }
@@ -1158,6 +1164,7 @@ impl BoxNode {
             fieldset: None,
             ruby_base_row: None,
             element,
+            generated_from: None,
             children: Vec::new(),
             x: 0.0,
             y: 0.0,
@@ -2436,6 +2443,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                         None,
                         resolve_props(style, &FontSpec::default(), Color::BLACK),
                     );
+                    backdrop.generated_from = Some(node);
                     backdrop.dialog_box = Some(DialogBox::Backdrop);
                     backdrop.props.display = Display::Block;
                     backdrop.props.position = Position::Fixed;
@@ -2465,6 +2473,7 @@ fn take_modal_boxes(doc: &Document, parent: &mut BoxNode, dialogs: &mut BTreeMap
 
 /// Build a `:before`/`:after` box from its computed style + `content`.
 fn pseudo_box(
+    owner: NodeId,
     pcs: &ComputedStyle,
     parent: &ResolvedProps,
     generated: Option<&str>,
@@ -2487,6 +2496,7 @@ fn pseudo_box(
         _ => BoxKind::Inline,
     };
     let mut b = BoxNode::new(kind, None, props);
+    b.generated_from = Some(owner);
     b.table_row_group_kind = TableRowGroupKind::from_style(pcs);
     // Counter output is already resolved in document order. Keep the legacy
     // string path for other generated content until more functions are supported.
@@ -2512,6 +2522,7 @@ fn pseudo_box(
                 ..Default::default()
             },
         );
+        t.generated_from = Some(owner);
         t.text = apply_transform(&text, b.props.text_transform);
         b.children.push(t);
     }
@@ -2527,6 +2538,7 @@ fn generated_box(
 ) -> Option<BoxNode> {
     let key = (node, element);
     pseudo_box(
+        node,
         pseudo.get(&key)?,
         props,
         counters.generated_content.get(&key).map(String::as_str),

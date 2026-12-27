@@ -1286,11 +1286,14 @@ rejection of a local-file image requested by an HTTP document.
 The browser alternates HTML `blink` contents about every 500 ms. Both phases
 share layout geometry and hit testing. The GTK view swaps cached textures
 without running scripts or laying out the page at each tick. The headless
-dump keeps the visible phase for deterministic output. Anonymous generated
-inline content can remain visible when the box lacks a DOM identifier.
+dump keeps the visible phase for deterministic output. Embedded documents
+currently paint the visible phase. CSS-generated content follows the phase
+of its originating element, including inline fragments whose element uses
+`display: contents`.
 
-An isolated GTK/Xvfb smoke test captured repeated visible and hidden phases
-while the adjacent text stayed pixel-identical.
+Isolated GTK/Xvfb smoke tests captured repeated visible and hidden phases
+for both ordinary and generated text while the adjacent text stayed
+pixel-identical.
 
 ## HTML template content
 

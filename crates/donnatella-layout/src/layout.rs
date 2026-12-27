@@ -3750,6 +3750,7 @@ struct InlineItem {
     /// precomputed width for `ibox` items (shrink-to-fit result)
     fixed_w: f64,
     element: Option<NodeId>,
+    generated_from: Option<NodeId>,
     alt_text: Option<String>,
     control: Option<(String, ControlAppearance, bool)>,
     /// Replaced boxes keep their whole style: backgrounds, borders, padding.
@@ -3781,6 +3782,7 @@ impl InlineItem {
             ibox: None,
             fixed_w: 0.0,
             element: self.element,
+            generated_from: self.generated_from,
             alt_text: None,
             control: None,
             style: None,
@@ -3870,6 +3872,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         ibox: None,
                         fixed_w: marker_image_gap(l, &b.props),
                         element: b.element,
+                        generated_from: b.generated_from,
                         alt_text: None,
                         control: None,
                         style: None,
@@ -3900,6 +3903,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     ibox: None,
                     fixed_w: 0.0,
                     element: b.element,
+                    generated_from: b.generated_from,
                     alt_text: None,
                     control: None,
                     style: None,
@@ -3952,6 +3956,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     ibox: None,
                     fixed_w: 0.0,
                     element: b.element,
+                    generated_from: b.generated_from,
                     alt_text: b.alt_text.clone(),
                     control: b.control_label.map(|label| (label, b.control_appearance, b.focused)),
                     style: Some(Box::new(b.props.clone())),
@@ -3976,6 +3981,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
             }
             BoxKind::InlineBlock => {
                 let element = b.element;
+                let generated_from = b.generated_from;
                 let font = b.props.font.clone();
                 let color = b.props.color;
                 let line_height = l.line_height_px(&b.props);
@@ -4005,6 +4011,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     ibox: Some(b),
                     fixed_w: w,
                     element,
+                    generated_from,
                     alt_text: None,
                     font,
                     control: None,
@@ -4548,6 +4555,7 @@ impl<'f> LineBuilder<'f> {
                         ..Default::default()
                     }),
                 );
+                b.generated_from = item.generated_from;
                 b.x = cx;
                 b.y = self.line_y;
                 b.width = w;
