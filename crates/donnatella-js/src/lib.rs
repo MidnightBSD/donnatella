@@ -143,6 +143,7 @@ impl JsEngine {
         xhr::install(&host, &mut ctx)?;
         observers::install(&host, &mut ctx)?;
         matrix::install(&mut ctx)?;
+        bindings::schedule_dom_updates(&host, &mut ctx);
         Ok(JsEngine { ctx, host })
     }
 
@@ -267,6 +268,9 @@ impl JsEngine {
                         let _ = self.eval_named(&code, Some(&code_url));
                     }
                     self.host.current_script.set(None);
+                    if !is_module {
+                        self.ctx.run_jobs()?;
+                    }
                 }
             }
         }
@@ -276,6 +280,7 @@ impl JsEngine {
     /// Run queued toggle and canvas export tasks and due timers.
     /// Repeating timers (setInterval) are rescheduled.
     pub fn pump_timers(&mut self) -> JsResult<usize> {
+        self.ctx.run_jobs()?;
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
         self.pump_resize_observers()?;
@@ -319,15 +324,13 @@ impl JsEngine {
         }
         let blobs = std::mem::take(&mut *self.host.canvas_blob_tasks.borrow_mut());
         let n = due.len() + blobs.len();
-        if !blobs.is_empty() {
-            self.ctx.run_jobs()?;
-        }
         for f in due {
             if let Some(c) = f.as_callable() {
                 // one failing timer callback must not stop the others
                 if let Err(e) = c.call(&JsValue::undefined(), &[], &mut self.ctx) {
                     self.report_error(&e);
                 }
+                self.ctx.run_jobs()?;
             }
         }
         for mut task in blobs {

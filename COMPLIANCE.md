@@ -1666,8 +1666,20 @@ matched 23. Both new matches cover border gaps.
   across eleven fixtures with explicit ID lookups, equivalent `appendChild`
   calls, and a synchronous assertion shim. The 92 shadow reftests retained
   the same 29 passes. Native focus and wheel events still need typed related
-  targets. Legacy UI event initializers, `slotchange` dispatch, and integration
-  of specialized events such as `ToggleEvent` remain open.
+  targets. Legacy UI event initializers and integration of specialized events
+  such as `ToggleEvent` remain open.
+- Named and manual slots now queue trusted `slotchange` events for assignment
+  changes and edits to active fallback children. Events coalesce per slot
+  before microtask delivery, bubble within the event path, and support
+  `onslotchange` on elements and shadow roots. GTK verified that two
+  assignments made in a native click handler produced one event before form
+  submission. The focused WPT harness at revision `078ddfbdf` passed 61 of 66
+  cases across six fixtures with explicit ID lookups, equivalent
+  `appendChild` calls, and zero-delay test timers. Four cases require the
+  missing `MutationObserver` API. One expects an event on a destination slot
+  whose assigned-node list stays empty because the node belongs to a
+  different host. The DOM assignment algorithm signals changes to the
+  assigned-node list. The shadow rendering reftests retained 29 of 92 passes.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

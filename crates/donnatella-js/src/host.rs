@@ -113,6 +113,7 @@ pub struct DomHost {
     /// re-style/re-layout/re-paint.
     pub dirty: Cell<bool>,
     pub(crate) selectedcontent_job_pending: Cell<bool>,
+    pub(crate) slot_change_job_pending: Cell<bool>,
     /// Set with `dirty`, but cleared only when scripts' measurements are redone.
     #[unsafe_ignore_trace]
     pub(crate) layout_stale: Cell<bool>,
@@ -215,6 +216,7 @@ impl DomHost {
             time_origin: Instant::now(),
             dirty: Cell::new(false),
             selectedcontent_job_pending: Cell::new(false),
+            slot_change_job_pending: Cell::new(false),
             layout_stale: Cell::new(false),
             geometry: RefCell::default(),
             loader,

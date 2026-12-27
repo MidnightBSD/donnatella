@@ -36,6 +36,7 @@ pub struct Document {
     legacy_xhtml_transitional: bool,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
+    pub(crate) pending_slot_changes: Vec<NodeId>,
     pub(crate) shadow_roots: BTreeMap<NodeId, crate::ShadowRoot>,
     pub(crate) shadow_hosts: BTreeMap<NodeId, NodeId>,
     pub(crate) manual_slot_nodes: BTreeMap<NodeId, Vec<NodeId>>,
@@ -97,6 +98,7 @@ impl Document {
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
             template_contents: BTreeMap::new(),
+            pending_slot_changes: Vec::new(),
             shadow_roots: BTreeMap::new(),
             shadow_hosts: BTreeMap::new(),
             manual_slot_nodes: BTreeMap::new(),
@@ -278,6 +280,7 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
+            let slots = self.snapshot_slot_tree_change(child, [p]);
             self.reset_split_parser_form_owners(child);
             if let Some(pos) = self.arena[p as usize].children.iter().rposition(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
@@ -286,8 +289,9 @@ impl Document {
             let mut disabled = std::mem::take(&mut self.disabled_style_elements);
             disabled.retain(|&style| !self.is_shadow_including_descendant(style, child));
             self.disabled_style_elements = disabled;
+            self.arena[child as usize].parent = None;
+            self.finish_slot_tree_change(slots, [p]);
         }
-        self.arena[child as usize].parent = None;
         self.prune_past_form_names();
         if let Some(select) = select {
             self.normalize_select(select);
@@ -365,8 +369,7 @@ impl Document {
         }
         let old_select = self.select_affected_by_option_subtree(child);
         self.detach_node(child, false);
-        self.arena[child as usize].parent = Some(parent);
-        self.arena[parent as usize].children.push(child);
+        self.insert_child_with_slots(parent, child, None);
         self.prune_past_form_names();
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
@@ -405,7 +408,7 @@ impl Document {
         }
         let old_select = self.select_affected_by_option_subtree(child);
         self.detach_node(child, false);
-        self.link_child_before(parent, child, ref_node);
+        self.insert_child_with_slots(parent, child, ref_node);
         self.prune_past_form_names();
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
@@ -418,6 +421,12 @@ impl Document {
             self.normalize_select(select);
         }
         self.selectedcontent_subtrees_inserted(&[child], new_select);
+    }
+
+    fn insert_child_with_slots(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
+        let slots = self.snapshot_slot_tree_change(child, [parent]);
+        self.link_child_before(parent, child, reference);
+        self.finish_slot_tree_change(slots, [parent]);
     }
 
     fn link_child_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
@@ -466,11 +475,13 @@ impl Document {
 
         let old_select = self.select_affected_by_option_subtree(child);
         let selectedcontent = self.selectedcontent_move_owners(child);
+        let slots = self.snapshot_slot_tree_change(child, [old_parent, parent]);
         self.reset_split_parser_form_owners(child);
         let siblings = &mut self.arena[old_parent as usize].children;
         let index = siblings.iter().position(|&node| node == child).expect("the old parent owns the node");
         siblings.remove(index);
         self.link_child_before(parent, child, reference);
+        self.finish_slot_tree_change(slots, [old_parent, parent]);
         self.prune_past_form_names();
         self.textarea_children_changed(old_parent);
         if parent != old_parent {
@@ -739,6 +750,12 @@ impl Document {
         }
         source.modal_dialogs.retain(|id| !seen.contains(id));
         if source.fragment_target.is_some_and(|id| seen.contains(&id)) { source.fragment_target = None; }
+        source.pending_slot_changes.retain(|id| {
+            if let Some(&mapped) = nodes.get(id) {
+                self.pending_slot_changes.push(mapped);
+                false
+            } else { true }
+        });
         source.pending_toggle_tasks.retain(|&(id, old, new)| {
             if let Some(&mapped) = nodes.get(&id) {
                 self.pending_toggle_tasks.push_back((mapped, old, new));
@@ -846,10 +863,11 @@ impl Document {
 
     /// Set (or add) an attribute on an element. Returns true if replaced.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> bool {
+        let name_lc = name.to_ascii_lowercase();
+        let slots = self.snapshot_slot_attribute_change(id, &name_lc);
         let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind else {
             return false;
         };
-        let name_lc = name.to_ascii_lowercase();
         let replaced = if let Some(attribute) = attributes.iter_mut().find(|a| a.name == name_lc || a.name == name) {
             attribute.value = value.to_owned();
             true
@@ -892,6 +910,7 @@ impl Document {
             self.disabled_style_elements.remove(&id);
         }
         self.selection_attribute_changed(id, &name_lc, !replaced, false);
+        self.finish_slot_assignment_change(slots);
         replaced
     }
 
@@ -918,8 +937,9 @@ impl Document {
     }
 
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
+        let name_lc = name.to_ascii_lowercase();
+        let slots = self.snapshot_slot_attribute_change(id, &name_lc);
         if let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind {
-            let name_lc = name.to_ascii_lowercase();
             if let Some(pos) = attributes.iter().position(|a| a.name == name_lc || a.name == name) {
                 attributes.remove(pos);
                 if matches!(name_lc.as_str(), "form" | "id") {
@@ -942,6 +962,7 @@ impl Document {
                 if name_lc == "type" {
                     self.selected_files.remove(&id);
                 }
+                self.finish_slot_assignment_change(slots);
                 return true;
             }
         }

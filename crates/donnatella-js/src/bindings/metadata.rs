@@ -657,6 +657,9 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                     }
                     donnatella_css::color_input_attribute_changed(&mut doc, node, attribute);
                 }
+                if matches!(attribute, "slot" | "name") {
+                    super::shadow::schedule_slot_changes(&host, ctx);
+                }
                 if interface == Interface::Source {
                     invalidate_image_request(&ElCap::new(host.clone(), node), attribute);
                 }

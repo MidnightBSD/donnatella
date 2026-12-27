@@ -109,11 +109,16 @@ pub(crate) fn element_native(method: ElementGetter, cap: &ElCap) -> NativeFuncti
         move |this, args, cap: &ElementCapture, ctx| {
             let cap = cap.resolved();
             let result = method(this, args, &cap, ctx);
-            schedule_selectedcontent_update(&cap.host, ctx);
+            schedule_dom_updates(&cap.host, ctx);
             result
         },
         cap.capture(),
     )
+}
+
+pub(crate) fn schedule_dom_updates(host: &Rc<DomHost>, ctx: &mut Context) {
+    shadow::schedule_slot_changes(host, ctx);
+    schedule_selectedcontent_update(host, ctx);
 }
 
 fn schedule_selectedcontent_update(host: &Rc<DomHost>, ctx: &mut Context) {
@@ -124,11 +129,12 @@ fn schedule_selectedcontent_update(host: &Rc<DomHost>, ctx: &mut Context) {
     }
     host.selectedcontent_job_pending.set(true);
     let host = host.clone();
-    ctx.enqueue_job(PromiseJob::with_realm(move |_| {
+    ctx.enqueue_job(PromiseJob::with_realm(move |ctx| {
         host.selectedcontent_job_pending.set(false);
         if host.doc.borrow().has_queued_selectedcontent_updates() {
             host.doc.borrow_mut().flush_selectedcontent_updates();
             host.mark_dirty();
+            shadow::schedule_slot_changes(&host, ctx);
         }
         Ok(JsValue::undefined())
     }, ctx.realm().clone()).into());
@@ -139,7 +145,7 @@ fn install_form_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<
         let (host, node) = metadata::receiver(this, metadata::Interface::Form, ctx)?;
         let cap = ElCap::new(host, node);
         let result = method(this, args, &cap, ctx);
-        schedule_selectedcontent_update(&cap.host, ctx);
+        schedule_dom_updates(&cap.host, ctx);
         result
     });
     for (name, method) in [
@@ -285,7 +291,7 @@ fn move_before(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     match result {
         Ok(()) => {
             parent.host.mark_dirty();
-            schedule_selectedcontent_update(&parent.host, ctx);
+            schedule_dom_updates(&parent.host, ctx);
             Ok(JsValue::undefined())
         }
         Err(donnatella_dom::MoveError::HierarchyRequest) => Err(crate::dom_exception::new_error(
@@ -462,6 +468,7 @@ fn define_reflected_accessor(
                     &value,
                 );
                 el.host.mark_dirty();
+                shadow::schedule_slot_changes(&el.host, ctx);
                 Ok(JsValue::undefined())
             },
             AttrCap { capture, name },
@@ -1483,7 +1490,7 @@ fn el_remove(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> Js
     }
     drop(doc);
     cap.host.mark_dirty();
-    schedule_selectedcontent_update(&cap.host, ctx);
+    schedule_dom_updates(&cap.host, ctx);
     Ok(JsValue::undefined())
 }
 
@@ -2301,7 +2308,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
                 nf(NativeFunction::from_copy_closure_with_captures(
                     move |this, args, cap: &Cap, ctx| {
                         let result = f(this, args, cap, ctx);
-                        schedule_selectedcontent_update(&cap.host, ctx);
+                        schedule_dom_updates(&cap.host, ctx);
                         result
                     },
                     cap.clone(),
@@ -2974,7 +2981,7 @@ fn build_event_object(
         ),
         None => JsObject::with_object_proto(ctx.intrinsics()),
     };
-    initialize_event(&ev, ctx, cap, ty, (bubbles, cancelable, composed))?;
+    initialize_event(&ev, ctx, &cap.host, ty, (bubbles, cancelable, composed), false)?;
     if custom {
         ev.create_data_property_or_throw(js_string!("detail"), detail, ctx)?;
     }
@@ -2982,7 +2989,7 @@ fn build_event_object(
 }
 
 fn initialize_event(
-    ev: &JsObject, ctx: &mut Context, cap: &Cap, ty: &str, options: (bool, bool, bool),
+    ev: &JsObject, ctx: &mut Context, host: &DomHost, ty: &str, options: (bool, bool, bool), trusted: bool,
 ) -> JsResult2<()> {
     let (bubbles, cancelable, composed) = options;
     ev.create_data_property_or_throw(js_string!("type"), JsValue::from(JsString::from(ty)), ctx)?;
@@ -2993,7 +3000,7 @@ fn initialize_event(
     ev.create_data_property_or_throw(js_string!("target"), JsValue::null(), ctx)?;
     ev.create_data_property_or_throw(js_string!("currentTarget"), JsValue::null(), ctx)?;
     ev.create_data_property_or_throw(js_string!("eventPhase"), JsValue::from(0), ctx)?;
-    let now = cap.host.time_origin.elapsed().as_secs_f64() * 1000.0;
+    let now = host.time_origin.elapsed().as_secs_f64() * 1000.0;
     ev.create_data_property_or_throw(js_string!("timeStamp"), JsValue::from(now), ctx)?;
     ev.create_data_property_or_throw(js_string!("cancelBubble"), JsValue::from(false), ctx)?;
     let prevent = nf(
@@ -3024,7 +3031,7 @@ fn initialize_event(
         ctx,
     )?;
     ev.define_property_or_throw(js_string!("isTrusted"),
-        PropertyDescriptor::builder().value(false).enumerable(true).build(), ctx)?;
+        PropertyDescriptor::builder().value(trusted).enumerable(true).build(), ctx)?;
     Ok(())
 }
 

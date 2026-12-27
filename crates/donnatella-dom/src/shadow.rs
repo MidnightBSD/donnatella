@@ -26,6 +26,12 @@ pub struct ShadowRoot {
     pub(crate) declarative: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct SlotAssignments {
+    roots: Vec<NodeId>,
+    slots: Vec<(NodeId, Vec<NodeId>)>,
+}
+
 impl Document {
     pub fn has_shadow_roots(&self) -> bool {
         !self.shadow_roots.is_empty()
@@ -165,15 +171,21 @@ impl Document {
             || (self.is_element(node) && !self.is_document_fragment(node))
     }
 
-    fn named_slot(&self, root: NodeId, name: &str) -> Option<NodeId> {
-        let mut children: Vec<_> = self.children(root).iter().rev().copied().collect();
-        while let Some(node) = children.pop() {
-            if self.is_html_element(node, "slot") && self.get_attribute(node, "name").unwrap_or("") == name {
-                return Some(node);
+    fn slots_in_tree(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let mut pending = vec![root];
+        std::iter::from_fn(move || {
+            while let Some(node) = pending.pop() {
+                pending.extend(self.children(node).iter().rev().copied());
+                if self.is_html_element(node, "slot") {
+                    return Some(node);
+                }
             }
-            children.extend(self.children(node).iter().rev().copied());
-        }
-        None
+            None
+        })
+    }
+
+    fn named_slot(&self, root: NodeId, name: &str) -> Option<NodeId> {
+        self.slots_in_tree(root).find(|&slot| self.get_attribute(slot, "name").unwrap_or("") == name)
     }
 
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
@@ -219,13 +231,130 @@ impl Document {
         result
     }
 
+    pub(crate) fn snapshot_slot_tree_change(
+        &self, child: NodeId, parents: impl IntoIterator<Item = NodeId>,
+    ) -> SlotAssignments {
+        if !self.has_shadow_roots() {
+            return SlotAssignments::default();
+        }
+        let mut roots = Vec::new();
+        for parent in parents {
+            if self.is_slottable(child) {
+                roots.extend(self.shadow_root(parent).map(|root| root.node));
+            }
+            let root = self.tree_root(parent);
+            if self.shadow_host(root).is_some() && self.slots_in_tree(child).next().is_some() {
+                roots.push(root);
+            }
+        }
+        self.snapshot_slot_assignments(roots)
+    }
+
+    pub(crate) fn snapshot_slot_attribute_change(&self, node: NodeId, name: &str) -> SlotAssignments {
+        let root = match name {
+            "slot" => self.parent(node).and_then(|parent| self.shadow_root(parent))
+                .filter(|root| !root.options.manual_slot_assignment).map(|root| root.node),
+            "name" if self.has_shadow_roots() && self.is_html_element(node, "slot") => {
+                Some(self.tree_root(node)).filter(|&root| self.shadow_host(root).is_some())
+            }
+            _ => None,
+        };
+        self.snapshot_slot_assignments(root)
+    }
+
+    fn snapshot_slot_assignments(&self, roots: impl IntoIterator<Item = NodeId>) -> SlotAssignments {
+        let mut snapshot = SlotAssignments::default();
+        for root in roots {
+            if snapshot.roots.contains(&root) {
+                continue;
+            }
+            snapshot.roots.push(root);
+            let Some(host) = self.shadow_host(root) else { continue };
+            if self.shadow_roots[&host].options.manual_slot_assignment {
+                snapshot.slots.extend(self.slots_in_tree(root)
+                    .map(|slot| (slot, self.assigned_nodes(slot, false))));
+                continue;
+            }
+            let mut first_by_name = std::collections::BTreeMap::new();
+            for slot in self.slots_in_tree(root) {
+                first_by_name.entry(self.get_attribute(slot, "name").unwrap_or(""))
+                    .or_insert(snapshot.slots.len());
+                snapshot.slots.push((slot, Vec::new()));
+            }
+            if first_by_name.is_empty() {
+                continue;
+            }
+            for &child in self.children(host).iter().filter(|&&node| self.is_slottable(node)) {
+                if let Some(&index) = first_by_name.get(self.get_attribute(child, "slot").unwrap_or("")) {
+                    snapshot.slots[index].1.push(child);
+                }
+            }
+        }
+        snapshot
+    }
+
+    pub(crate) fn finish_slot_tree_change(
+        &mut self, before: SlotAssignments, parents: impl IntoIterator<Item = NodeId>,
+    ) {
+        if !self.has_shadow_roots() {
+            return;
+        }
+        self.finish_slot_assignment_change(before);
+        for parent in parents {
+            if self.is_html_element(parent, "slot") && self.shadow_host(self.tree_root(parent)).is_some()
+                && self.assigned_nodes(parent, false).is_empty()
+            {
+                self.signal_slot_change(parent);
+            }
+        }
+    }
+
+    pub(crate) fn finish_slot_assignment_change(&mut self, before: SlotAssignments) {
+        if before.roots.is_empty() {
+            return;
+        }
+        let after = self.snapshot_slot_assignments(before.roots);
+        let mut previous: std::collections::BTreeMap<_, _> = before.slots.iter()
+            .map(|(slot, nodes)| (*slot, nodes.as_slice())).collect();
+        for (slot, nodes) in after.slots {
+            if previous.remove(&slot).unwrap_or_default() != nodes {
+                self.signal_slot_change(slot);
+            }
+        }
+        for (slot, nodes) in &before.slots {
+            if !nodes.is_empty() && previous.contains_key(slot) {
+                self.signal_slot_change(*slot);
+            }
+        }
+    }
+
+    fn signal_slot_change(&mut self, slot: NodeId) {
+        if !self.pending_slot_changes.contains(&slot) {
+            self.pending_slot_changes.push(slot);
+        }
+    }
+
+    pub fn has_pending_slot_changes(&self) -> bool {
+        !self.pending_slot_changes.is_empty()
+    }
+
+    pub fn take_pending_slot_changes(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.pending_slot_changes)
+    }
+
     pub fn assign_slot(&mut self, slot: NodeId, mut nodes: Vec<NodeId>) {
         let mut seen = std::collections::BTreeSet::new();
         nodes.retain(|&node| seen.insert(node));
+        let roots = std::iter::once(slot).chain(self.manual_slot_nodes.iter()
+            .filter(|(_, nodes)| nodes.iter().any(|node| seen.contains(node)))
+            .map(|(&slot, _)| slot))
+            .map(|slot| self.tree_root(slot)).filter(|&root| self.shadow_host(root).is_some());
+        let before = self.snapshot_slot_assignments(roots);
         for previous in self.manual_slot_nodes.values_mut() {
             previous.retain(|node| !seen.contains(node));
         }
         self.manual_slot_nodes.insert(slot, nodes);
+        self.finish_slot_assignment_change(before);
     }
 }
 

@@ -159,7 +159,7 @@ fn construct(
     }
     let proto = constructor.get(js_string!("prototype"), ctx)?.as_object().unwrap_or_else(|| default_proto.clone());
     let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers });
-    initialize_event(&event, ctx, cap, &ty, base)?;
+    initialize_event(&event, ctx, &cap.host, &ty, base, false)?;
     for (key, value) in fields.into_iter().chain([("detail", detail.into()), ("view", view)]) {
         event.define_property_or_throw(js_string!(key),
             PropertyDescriptor::builder().value(value).enumerable(true).configurable(true).build(), ctx)?;

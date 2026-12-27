@@ -1,8 +1,14 @@
 //! ShadowRoot, shadow hosts, and slot APIs.
 
+use std::rc::Rc;
+
+use boa_engine::builtins::object::OrdinaryObject;
+use boa_engine::job::PromiseJob;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::symbol::JsSymbol;
 use donnatella_dom::{DOCUMENT_NODE, ShadowMode, ShadowOptions};
+
+use crate::host::DomHost;
 
 use super::{
     Attribute, Cap, Context, ElCap, Finalize, FunctionObjectBuilder, JsData, JsNativeError,
@@ -37,6 +43,9 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
     install_interface("ShadowRoot", &root, NativeFunction::from_fn_ptr(|_, _, _| {
         Err(JsNativeError::typ().with_message("Illegal constructor").into())
     }), ctx)?;
+    for object in [&element, &root] {
+        install_slotchange_handler(object, ctx)?;
+    }
     super::install_move_before(&fragment, ctx)?;
     install_method(&fragment, "getElementById", 1, get_element_by_id, ctx)?;
     for object in [&node, document] {
@@ -60,6 +69,20 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
         root.map_or(Ok(JsValue::null()), |root| node_to_js(&cap.host, root.node, ctx))
     });
     install_getter(&element, "shadowRoot", get, ctx)?;
+    let getter = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, _, ctx| {
+        let cap = element_receiver(this, ctx)?;
+        let doc = cap.host.doc.borrow();
+        Ok(js_string!(doc.get_attribute(cap.node, "slot").unwrap_or("")).into())
+    })).name(js_string!("get slot")).build();
+    let setter = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, args, ctx| {
+        let cap = element_receiver(this, ctx)?;
+        let value = super::arg_string(args, 0, ctx)?;
+        cap.host.doc.borrow_mut().set_attribute(cap.node, "slot", &value);
+        cap.host.mark_dirty();
+        schedule_slot_changes(&cap.host, ctx);
+        Ok(JsValue::undefined())
+    })).name(js_string!("set slot")).length(1).build();
+    define_accessor(&element, "slot", getter.into(), Some(setter.into()), ctx)?;
     let assigned = NativeFunction::from_fn_ptr(assigned_slot);
     install_getter(&element, "assignedSlot", assigned, ctx)?;
     for name in ["host", "mode", "delegatesFocus", "clonable", "serializable", "slotAssignment"] {
@@ -158,6 +181,7 @@ fn attach_shadow(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let root = cap.host.doc.borrow_mut().attach_shadow(cap.node, options, false)
         .ok_or_else(|| crate::dom_exception::new_error("NotSupportedError", "Cannot attach a shadow root to this element", ctx))?;
     cap.host.mark_dirty();
+    schedule_slot_changes(&cap.host, ctx);
     node_to_js(&cap.host, root, ctx)
 }
 
@@ -192,7 +216,7 @@ fn set_html_unsafe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
         }
     }
     super::replace_inner_html(&cap, &html, true);
-    super::schedule_selectedcontent_update(&cap.host, ctx);
+    super::schedule_dom_updates(&cap.host, ctx);
     Ok(JsValue::undefined())
 }
 
@@ -276,5 +300,51 @@ fn assign(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsVa
     }
     cap.host.doc.borrow_mut().assign_slot(cap.node, nodes);
     cap.host.mark_dirty();
+    schedule_slot_changes(&cap.host, ctx);
     Ok(JsValue::undefined())
+}
+
+
+fn install_slotchange_handler(object: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    let get = NativeFunction::from_fn_ptr(|this, _, ctx| {
+        let cap = element_cap(this, ctx).filter(|cap| cap.host.doc.borrow().is_element(cap.node))
+            .ok_or_else(|| JsNativeError::typ().with_message("Invalid onslotchange receiver"))?;
+        Ok(cap.host.element_handler(cap.node, "slotchange"))
+    });
+    let set = NativeFunction::from_fn_ptr(|this, args, ctx| {
+        let cap = element_cap(this, ctx).filter(|cap| cap.host.doc.borrow().is_element(cap.node))
+            .ok_or_else(|| JsNativeError::typ().with_message("Invalid onslotchange receiver"))?;
+        let handler = args.first().cloned().unwrap_or_else(JsValue::null);
+        cap.host.set_element_handler(cap.node, "slotchange", handler);
+        Ok(JsValue::undefined())
+    });
+    let get = FunctionObjectBuilder::new(ctx.realm(), get).name(js_string!("get onslotchange")).build();
+    let set = FunctionObjectBuilder::new(ctx.realm(), set).name(js_string!("set onslotchange")).length(1).build();
+    define_accessor(object, "onslotchange", get.into(), Some(set.into()), ctx)
+}
+
+pub(super) fn schedule_slot_changes(host: &Rc<DomHost>, ctx: &mut Context) {
+    if host.slot_change_job_pending.get()
+        || !host.doc.try_borrow().is_ok_and(|doc| doc.has_pending_slot_changes())
+    {
+        return;
+    }
+    host.slot_change_job_pending.set(true);
+    let host = host.clone();
+    ctx.enqueue_job(PromiseJob::with_realm(move |ctx| {
+        host.slot_change_job_pending.set(false);
+        let slots = host.doc.borrow_mut().take_pending_slot_changes();
+        let slots: Vec<_> = slots.into_iter().map(|slot| host.node_identity(slot)).collect();
+        let proto = ctx.get_data::<super::EventPrototypes>().expect("Event prototype").event.clone();
+        for slot in slots {
+            let target = slot.location();
+            let event = JsObject::from_proto_and_data(proto.clone(), OrdinaryObject);
+            let result = super::initialize_event(&event, ctx, &target.host, "slotchange", (true, false, false), true)
+                .and_then(|_| crate::events::dispatch_object(ctx, &target.host, target.node, &event));
+            if let Err(error) = result {
+                crate::report_error(&target.host, ctx, &error);
+            }
+        }
+        Ok(JsValue::undefined())
+    }, ctx.realm().clone()).into());
 }

@@ -3149,3 +3149,73 @@ fn shadow_related_targets_are_retargeted_and_truncate_dispatch() {
     "#).unwrap();
     assert!(ok.to_boolean());
 }
+
+#[test]
+fn slotchange_coalesces_and_runs_at_the_microtask_checkpoint() {
+    let mut engine = engine_with("<div id=host></div>");
+    engine.eval(r#"
+        const host = document.getElementById('host');
+        const root = host.attachShadow({mode:'closed'});
+        root.innerHTML = '<slot name="a"></slot><slot name="b"></slot>';
+        const [a, b] = root.querySelectorAll('slot');
+        const seen = [];
+        root.onslotchange = event => {
+            if (!(event instanceof Event && event.isTrusted && event.bubbles &&
+                  !event.composed && !event.cancelable && event.currentTarget === root)) {
+                seen.push('invalid');
+            }
+            seen.push(event.target.name + event.target.assignedNodes().length);
+        };
+        host.addEventListener('slotchange', () => seen.push('escaped'));
+        const child = document.createElement('span');
+        child.slot = 'a';
+        host.appendChild(child);
+        const text = document.createElement('b');
+        text.slot = 'a';
+        host.appendChild(text);
+        queueMicrotask(() => { seen.push('microtask'); child.slot = 'b'; });
+        if (seen.length) throw Error('slotchange ran synchronously');
+    "#).unwrap();
+    engine.pump_jobs().unwrap();
+    assert!(engine.eval("seen.join(',') === 'a2,microtask,a1,b1'").unwrap().to_boolean());
+
+    engine.eval(r#"
+        seen.length = 0;
+        a.appendChild(document.createTextNode('hidden fallback'));
+        b.addEventListener('slotchange', event => {
+            if (event.currentTarget === b && event.composedPath().length === 1) seen.push('detached');
+        });
+        child.remove();
+        b.remove();
+    "#).unwrap();
+    engine.pump_jobs().unwrap();
+    assert!(engine.eval("seen.join(',') === 'detached'").unwrap().to_boolean());
+}
+
+#[test]
+fn manual_slotchange_tracks_assignment_and_fallback_separately() {
+    let mut engine = engine_with("<div id=host><i id=one></i><i id=two></i></div>");
+    engine.eval(r#"
+        const host = document.getElementById('host');
+        const one = document.getElementById('one'), two = document.getElementById('two');
+        const root = host.attachShadow({mode:'open', slotAssignment:'manual'});
+        root.innerHTML = '<slot id="first"></slot><slot id="second"></slot>';
+        const [first, second] = root.querySelectorAll('slot');
+        const seen = [];
+        first.onslotchange = event => seen.push(event.target.id + first.assignedNodes().map(node => node.id));
+        second.onslotchange = event => seen.push(event.target.id + second.assignedNodes().map(node => node.id));
+        first.assign(one, two);
+        second.assign(two);
+    "#).unwrap();
+    engine.pump_jobs().unwrap();
+    assert!(engine.eval("seen.join(',') === 'firstone,secondtwo'").unwrap().to_boolean());
+    engine.eval(r#"
+        seen.length = 0;
+        first.assign(one);
+        second.assign();
+        second.textContent = 'visible fallback';
+        second.firstChild.nodeValue = 'edited fallback';
+    "#).unwrap();
+    engine.pump_jobs().unwrap();
+    assert!(engine.eval("seen.join(',') === 'second'").unwrap().to_boolean());
+}
