@@ -301,7 +301,7 @@ pub fn content_height(tree: &BoxTree) -> f64 {
             return;
         }
         *acc = acc.max(b.y + b.height);
-        if b.table_cell_clip {
+        if b.overflow_clip_axes()[1] {
             return;
         }
         if let Some(marker) = &b.outside_marker {
@@ -324,7 +324,7 @@ pub fn content_width(tree: &BoxTree) -> f64 {
             return;
         }
         *acc = acc.max(b.x + b.width);
-        if b.table_cell_clip {
+        if b.overflow_clip_axes()[0] {
             return;
         }
         for c in &b.children {
@@ -334,6 +334,20 @@ pub fn content_width(tree: &BoxTree) -> f64 {
     let mut acc = tree.root.width;
     max_right(&tree.root, &mut acc);
     acc
+}
+
+fn clip_overflow(cr: &Context, b: &BoxNode) -> bool {
+    let [horizontal, vertical] = b.overflow_clip_axes();
+    if !horizontal && !vertical {
+        return false;
+    }
+    cr.save().unwrap();
+    let (left, top, right, bottom) = cr.clip_extents().unwrap();
+    let (x, w) = if horizontal { (b.x, b.width) } else { (left, right - left) };
+    let (y, h) = if vertical { (b.y, b.height) } else { (top, bottom - top) };
+    cr.rectangle(x, y, w, h);
+    cr.clip();
+    true
 }
 
 /// Paint one box. Handles `visibility` (hidden boxes are skipped, but their
@@ -1033,15 +1047,7 @@ fn paint_box_inner(
         }
         _ => {}
     }
-    // `overflow: hidden` clips painting to the border box
-    // controls clip their own label; clipping the box would halve the outline
-    // drawn along its edge
-    let clip = (b.props.overflow_hidden && b.control_label.is_none()) || b.table_cell_clip;
-    if clip {
-        cr.save().unwrap();
-        cr.rectangle(b.x, b.y, b.width, b.height);
-        cr.clip();
-    }
+    let clip = clip_overflow(cr, b);
     if decorate {
         paint_box_decoration(cr, b, images);
         if let Some(gauge) = b.gauge {

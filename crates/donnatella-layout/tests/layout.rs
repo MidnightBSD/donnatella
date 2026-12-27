@@ -1355,10 +1355,39 @@ fn misc_props_parse() {
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
     let li = find(&tree.root, &|b| b.props.display == donnatella_layout::Display::ListItem).unwrap();
     assert_eq!(li.props.list_style_type, donnatella_layout::ListStyleType::Decimal);
-    let d = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Block && b.element.is_some() && b.props.overflow_hidden).unwrap();
+    let d = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Block && b.element.is_some() && b.props.overflow == [donnatella_layout::Overflow::Hidden; 2]).unwrap();
     assert_eq!(d.props.border_radius[0], donnatella_css::Length::Px(8.0));
     assert!((d.props.opacity - 0.5).abs() < 0.001);
     assert!(d.props.text_decoration.underline && d.props.text_decoration.line_through && !d.props.text_decoration.overline);
+}
+
+#[test]
+fn nested_scrollports_clamp_offsets_and_move_visible_hit_targets() {
+    let doc = donnatella_html::parse(
+        "<div id=outer><div style='height:200px'></div><div id=inner>
+         <div style='height:300px'></div><div id=target></div>
+         </div></div>",
+    );
+    let mut tree = donnatella_layout::build_and_layout(
+        &doc,
+        "body {margin:0} #outer {width:120px;height:100px;overflow:auto}
+         #inner {width:100px;height:60px;overflow:auto} #target {width:150px;height:20px}",
+        400.0,
+        &donnatella_layout::MockMetrics,
+    );
+    let outer = doc.get_element_by_id("outer").unwrap();
+    let inner = doc.get_element_by_id("inner").unwrap();
+    let target = doc.get_element_by_id("target").unwrap();
+    let ports = donnatella_layout::apply_scroll_offsets(
+        &mut tree,
+        &std::collections::HashMap::from([(outer, [1000.0; 2]), (inner, [0.0, 1000.0])]),
+    );
+    assert_eq!(ports[&outer].offset, [0.0, 160.0]);
+    assert_eq!(ports[&inner].offset, [0.0, 260.0]);
+    let hit = |x, y| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y);
+    assert_eq!(hit(10.0, 90.0), Some(target));
+    assert_ne!(hit(110.0, 90.0), Some(target));
+    assert_ne!(hit(10.0, 105.0), Some(target));
 }
 
 #[test]

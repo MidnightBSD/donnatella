@@ -3380,7 +3380,7 @@ fn place_float(
 }
 
 /// Shift a box and its whole subtree (used for `position: relative`).
-fn translate(b: &mut BoxNode, dx: f64, dy: f64) {
+pub(crate) fn translate(b: &mut BoxNode, dx: f64, dy: f64) {
     b.x += dx;
     b.y += dy;
     if let Some(marker) = &mut b.outside_marker {
@@ -4092,11 +4092,16 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
             BoxKind::Replaced => {
                 set_image_button_insets(&mut b, l.containing_width, l);
                 let (w, h) = replaced_size(&b, l);
+                let margins: [f64; 2] = [3, 1].map(|side| {
+                    l.resolve_len(&b.props.margin[side], &b.props, l.containing_width.or(Some(avail)))
+                });
+                b.props.margin[3] = Length::Px(margins[0]);
+                b.props.margin[1] = Length::Px(margins[1]);
                 out.push(InlineItem {
                     text: None,
                     replaced: Some((w, h)),
                     ibox: None,
-                    fixed_w: 0.0,
+                    fixed_w: margins[0] + margins[1],
                     element: b.element,
                     generated_from: b.generated_from,
                     alt_text: b.alt_text.clone(),
@@ -4801,6 +4806,7 @@ impl<'f> LineBuilder<'f> {
                     b.focused = focused;
                 }
                 if let Some((rw, rh)) = item.replaced {
+                    b.x += l.resolve_len(&b.props.margin[3], &b.props, None);
                     b.width = rw;
                     b.height = rh;
                     if item.inside_marker {

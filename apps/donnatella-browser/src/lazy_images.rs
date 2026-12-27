@@ -78,7 +78,7 @@ pub(crate) fn resume_child_images(state: &mut FrameState, viewport: Rect) -> boo
     }
     let bounds: HashMap<_, _> =
         if let Some(page) = state.scene.as_ref().and_then(|scene| scene.page.as_ref()) {
-            replaced_bounds(&page.tree.root, candidates)
+            replaced_bounds(&page.tree.root, candidates, false)
                 .into_iter()
                 .collect()
         } else {
@@ -143,7 +143,7 @@ pub(crate) fn laid_out_images(
     root: &BoxNode,
     deferred: &mut HashMap<NodeId, String>,
 ) -> Vec<DeferredImage> {
-    replaced_bounds(root, deferred.keys().copied().collect())
+    replaced_bounds(root, deferred.keys().copied().collect(), true)
         .into_iter()
         .filter_map(|(node, bounds)| {
             Some(DeferredImage {
@@ -155,41 +155,65 @@ pub(crate) fn laid_out_images(
         .collect()
 }
 
-fn replaced_bounds(root: &BoxNode, mut wanted: HashSet<NodeId>) -> Vec<(NodeId, Rect)> {
+fn replaced_bounds(
+    root: &BoxNode,
+    mut wanted: HashSet<NodeId>,
+    preload: bool,
+) -> Vec<(NodeId, Rect)> {
+    type AxisClips = [Option<(f64, f64)>; 2];
+
     fn collect(
         node: &BoxNode,
         wanted: &mut HashSet<NodeId>,
-        clip: Option<Rect>,
+        clip: AxisClips,
+        preload: bool,
         out: &mut Vec<(NodeId, Rect)>,
     ) {
         if wanted.is_empty() || node.table_cell_fully_collapsed {
             return;
         }
-        let bounds = (node.x, node.y, node.width, node.height);
-        let visible_bounds = clip.map_or(Some(bounds), |clip| intersection(bounds, clip));
+        let axes = [
+            (node.x, node.x + node.width),
+            (node.y, node.y + node.height),
+        ];
+        let visible: [(f64, f64); 2] = std::array::from_fn(|axis| {
+            let (start, end) = axes[axis];
+            clip[axis].map_or((start, end), |(min, max)| (start.max(min), end.min(max)))
+        });
         if let Some(id) = node.element.filter(|_| node.kind == BoxKind::Replaced) {
-            if let Some(bounds) = visible_bounds {
+            let [(left, right), (top, bottom)] = visible;
+            if left <= right && top <= bottom {
                 if wanted.remove(&id) {
-                    out.push((id, bounds));
+                    out.push((id, (left, top, right - left, bottom - top)));
                 }
             }
         }
-        let clip = if node.table_cell_clip
-            || (node.props.overflow_hidden && node.control_label.is_none())
-        {
-            let Some(visible) = visible_bounds else {
-                return;
+        let clipped = node.overflow_clip_axes();
+        let clip: AxisClips = std::array::from_fn(|axis| {
+            if !clipped[axis] {
+                return clip[axis];
+            }
+            let (start, end) = axes[axis];
+            let margin = if preload
+                && !node.table_cell_clip
+                && node.props.overflow[axis].user_scrollable()
+            {
+                LOAD_MARGIN
+            } else {
+                0.0
             };
-            Some(visible)
-        } else {
-            clip
-        };
+            let (start, end) = (start - margin, end + margin);
+            Some(clip[axis].map_or((start, end), |(min, max)| (start.max(min), end.min(max))))
+        });
+        if clip.iter().flatten().any(|&(min, max)| min > max) {
+            return;
+        }
         for child in &node.children {
-            collect(child, wanted, clip, out);
+            collect(child, wanted, clip, preload, out);
         }
     }
     let mut images = Vec::new();
-    collect(root, &mut wanted, None, &mut images);
+    collect(root, &mut wanted, [None; 2], preload, &mut images);
     images
 }
 

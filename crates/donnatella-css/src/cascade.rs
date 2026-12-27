@@ -946,6 +946,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     }
     let keywords: &[_] = match declaration.name.as_str() {
         "empty-cells" => &["hide", "show"],
+        "overflow-x" | "overflow-y" => &["visible", "hidden", "clip", "scroll", "auto", "overlay"],
         "ruby-align" => RUBY_ALIGN_KEYWORDS,
         "visibility" => &["visible", "hidden", "collapse"],
         "direction" => &["ltr", "rtl"],
@@ -964,6 +965,25 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     }
     if matches!(declaration.name.as_str(), "margin" | "padding") {
         return box_declarations(declaration);
+    }
+    if declaration.name == "overflow" {
+        let parts = split_shorthand(&declaration.value);
+        if !(1..=2).contains(&parts.len()) {
+            return Vec::new();
+        }
+        let mut expanded = Vec::new();
+        for (axis, name) in ["overflow-x", "overflow-y"].into_iter().enumerate() {
+            let value = parts[axis.min(parts.len() - 1)].clone();
+            let declarations = cascade_declarations(Declaration {
+                name: name.into(), value, important: declaration.important,
+            });
+            if declarations.is_empty() {
+                return Vec::new();
+            }
+            expanded.extend(declarations);
+        }
+        expanded.push(declaration);
+        return expanded;
     }
     if matches!(declaration.name.as_str(), "margin-inline" | "margin-block") {
         return logical_margin_declarations(declaration);

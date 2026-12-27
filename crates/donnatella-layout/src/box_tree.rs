@@ -785,8 +785,8 @@ pub struct ResolvedProps {
     pub list_style_image: Option<String>,
     /// `box-sizing`
     pub box_sizing: BoxSizing,
-    /// `overflow: hidden`/`clip` clips painting to the border box
-    pub overflow_hidden: bool,
+    /// Physical overflow modes, horizontal then vertical.
+    pub overflow: [Overflow; 2],
     /// Whether the box separates its own margins from its children.
     pub separate_margin_context: bool,
     /// `border-radius` per corner: [top-left, top-right, bottom-right, bottom-left]
@@ -890,7 +890,7 @@ impl Default for ResolvedProps {
             list_style_position: ListStylePosition::Outside,
             list_style_image: None,
             box_sizing: BoxSizing::ContentBox,
-            overflow_hidden: false,
+            overflow: [Overflow::Visible; 2],
             separate_margin_context: false,
             border_radius: [Length::Px(0.0); 4],
             opacity: 1.0,
@@ -918,6 +918,31 @@ impl Default for ResolvedProps {
             grid_row_start: GridLine::Auto,
             grid_row_end: GridLine::Auto,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overflow {
+    Visible,
+    Hidden,
+    Clip,
+    Auto,
+    Scroll,
+}
+
+impl Overflow {
+    fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or("").to_ascii_lowercase().as_str() {
+            "hidden" => Self::Hidden,
+            "clip" => Self::Clip,
+            "auto" | "overlay" => Self::Auto,
+            "scroll" => Self::Scroll,
+            _ => Self::Visible,
+        }
+    }
+
+    pub fn user_scrollable(self) -> bool {
+        matches!(self, Self::Auto | Self::Scroll)
     }
 }
 
@@ -1220,6 +1245,17 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
+    /// Axes on which descendants are clipped by this box.
+    pub fn overflow_clip_axes(&self) -> [bool; 2] {
+        if self.table_cell_clip {
+            return [true; 2];
+        }
+        if self.control_label.is_some() || matches!(self.kind, BoxKind::Inline | BoxKind::Line | BoxKind::TextRun | BoxKind::Marker) {
+            return [false; 2];
+        }
+        self.props.overflow.map(|mode| mode != Overflow::Visible)
+    }
+
     /// Image submission and painting share the content edges of a loaded button.
     pub fn image_button_content_rect(&self) -> Option<[f64; 4]> {
         if self.control_appearance.kind != ControlKind::ImageButton {
@@ -2102,12 +2138,23 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     } else {
         BoxSizing::ContentBox
     };
-    p.overflow_hidden = matches!(get("overflow"), Some("hidden") | Some("clip"));
+    let mut overflow = get("overflow").unwrap_or("").split_ascii_whitespace();
+    let horizontal = Overflow::parse(overflow.next());
+    let vertical = overflow.next().map_or(horizontal, |value| Overflow::parse(Some(value)));
+    p.overflow = [
+        get("overflow-x").map_or(horizontal, |value| Overflow::parse(Some(value))),
+        get("overflow-y").map_or(vertical, |value| Overflow::parse(Some(value))),
+    ];
+    if p.overflow.iter().any(|value| !matches!(value, Overflow::Visible | Overflow::Clip)) {
+        p.overflow = p.overflow.map(|value| match value {
+            Overflow::Visible => Overflow::Auto,
+            Overflow::Clip => Overflow::Hidden,
+            _ => value,
+        });
+    }
     p.separate_margin_context = get("display")
         .is_some_and(|value| value.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case("flow-root")))
-        || ["overflow", "overflow-x", "overflow-y"].into_iter().filter_map(get)
-            .flat_map(str::split_ascii_whitespace)
-            .any(|value| matches!(value, "hidden" | "auto" | "scroll" | "overlay"));
+        || p.overflow.iter().any(|value| !matches!(value, Overflow::Visible | Overflow::Clip));
     // border-radius: values before any `/` (elliptical) expanded per corner
     p.border_radius = get("border-radius")
         .map(|v| {
@@ -3168,6 +3215,11 @@ fn build_children_with(
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                if doc.is_html_element(child, "body") || doc.is_html_element(child, "html") {
+                    b.props.overflow = b.props.overflow.map(|mode| {
+                        if mode.user_scrollable() { Overflow::Visible } else { mode }
+                    });
+                }
                 if style.get("appearance") != Some("none") {
                     if let Some(progress) = progress {
                         let accent = style.get("accent-color").and_then(|value| {

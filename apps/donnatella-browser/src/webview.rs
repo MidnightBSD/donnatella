@@ -42,6 +42,8 @@ pub struct PageState {
         std::sync::Mutex<std::collections::HashMap<String, Option<donnatella_render::DecodedImageResource>>>>,
     pub resize_scheduled: Cell<bool>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
+    pub(crate) element_scroll: std::collections::HashMap<donnatella_dom::NodeId, [f64; 2]>,
+    pub(crate) scrollports: std::collections::HashMap<donnatella_dom::NodeId, donnatella_layout::Scrollport>,
     /// Monotonic render generation; stale worker results are dropped.
     pub render_seq: Cell<u64>,
     /// (version, post-script DOM snapshot) shared with the devtools DOM

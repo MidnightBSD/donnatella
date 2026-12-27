@@ -16,15 +16,17 @@ pub mod box_tree;
 mod counter_style;
 mod counters;
 pub mod layout;
+mod scroll;
 mod table_border;
 
 pub use box_tree::{
     build_box_tree, parse_track_list, AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing,
     BoxTree, BgRepeat, CaptionSide, ClearSide, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, GridAutoFlow,
     GridLine, GridTrack, JustifyContent, JustifyItems, LineHeight, ListStylePosition, ListStyleType, Position,
-    ResolvedProps, TableLayout, TableRules, TextAlign, TextDecoration, TextTransform, VAlign, Visibility,
+    Overflow, ResolvedProps, TableLayout, TableRules, TextAlign, TextDecoration, TextTransform, VAlign, Visibility,
 };
 pub use layout::{layout_inline_run, resolve_grid_line, FloatRect, FontMetrics, Layout};
+pub use scroll::{Scrollport, apply_scroll_offsets};
 
 
 use donnatella_css::{ComputedStyle, StyleEngine};
@@ -289,15 +291,17 @@ pub fn hit_test_visible_overflow(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> 
 }
 
 fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<NodeId> {
-    let contained = x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height;
+    let in_x = x >= b.x && x <= b.x + b.width;
+    let in_y = y >= b.y && y <= b.y + b.height;
+    let contained = in_x && in_y;
     // zero-size containers (line boxes, empty cells) are layout artifacts:
     // don't reject on their bounds, but don't claim the point themselves
-    let clipped = b.table_cell_clip || if visible_overflow {
-        b.props.overflow_hidden && b.control_label.is_none()
+    let [clip_x, clip_y] = if visible_overflow {
+        b.overflow_clip_axes()
     } else {
-        b.width > 0.0 && b.height > 0.0
+        [b.table_cell_clip || (b.width > 0.0 && b.height > 0.0); 2]
     };
-    if !contained && clipped {
+    if (clip_x && !in_x) || (clip_y && !in_y) {
         return None;
     }
     if b.table_cell_fully_collapsed {

@@ -1270,9 +1270,20 @@ lazy images resume after it. A visibility update is tied to the child
 document that produced it. With child scripting disabled, images load
 eagerly. GTK smoke tests covered same-origin and cross-origin iframes,
 an HTML 4 frameset, outer and inner scrolling, and pixels from a picture
-source changed before the request started. Deeper embedded documents,
-CSS scroll containers, and the full asynchronous request lifecycle
-remain open.
+source changed before the request started. Deeper embedded documents
+and the full asynchronous request lifecycle remain open.
+
+Lazy image eligibility expands each CSS `auto` or `scroll` scrollport
+by the preload margin along its scrollable axes. Hidden and clipped
+overflow use their actual clip edges, including zero-area intersections.
+In the top-level desktop document, wheel input moves ordinary CSS
+scrollports on either axis. Painting, hit testing, and image eligibility
+use the resulting child positions. GTK passed 11 adapted WPT fixtures
+at `078ddfbdf` for nearby, distant, nested, clipped, and zero-area
+targets. A GTK smoke test scrolled horizontally and vertically,
+checking a single request and painted pixels for each image. CSS
+scrollport controls and DOM scrolling APIs, and wheel scrolling
+within CSS scrollports in child documents, remain open.
 
 Lazy images that allow `sizes="auto"` use their laid-out content width
 for width-descriptor candidates. The image keeps size containment with
