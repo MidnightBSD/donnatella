@@ -222,7 +222,7 @@ pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<usize> {
     let nodes: Vec<_> = host.doc.borrow().text_track_elements().collect();
     let mut tasks = 0;
     for node in nodes {
-        let (source, enabled, automatic) = {
+        let (source, enabled, automatic, media) = {
             let doc = host.doc.borrow();
             let Some(media) = doc.text_track_parent(node) else {
                 continue;
@@ -231,12 +231,14 @@ pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<usize> {
                 Source::new(&doc, node, host.opaque_origin.get()),
                 doc.text_track_mode(node) != TextTrackMode::Disabled,
                 automatically_selected(&doc, media, node),
+                media,
             )
         };
         if automatic {
             host.doc
                 .borrow_mut()
                 .set_text_track_mode(node, TextTrackMode::Showing);
+            super::list_events::mode_changed(ElCap::new(host.clone(), media), ctx)?;
             host.mark_dirty();
         }
         let mut loads = host.track_loads.loads.borrow_mut();

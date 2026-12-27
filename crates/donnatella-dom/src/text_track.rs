@@ -53,6 +53,27 @@ impl TextTrackMode {
 }
 
 impl Document {
+    pub fn enable_text_track_events(&mut self) {
+        if self.text_track_changes.is_none() {
+            self.text_track_changes = Some(self.text_track_elements().filter_map(|track| {
+                self.text_track_parent(track).map(|media| (media, track, true))
+            }).collect());
+        }
+    }
+
+    pub fn take_text_track_changes(&mut self) -> Vec<(NodeId, NodeId, bool)> {
+        self.text_track_changes.as_mut().map_or_else(Vec::new, std::mem::take)
+    }
+
+    pub(crate) fn record_text_track_change(&mut self, parent: NodeId, child: NodeId, added: bool) {
+        if self.text_track_changes.is_some()
+            && self.is_html_element(child, "track")
+            && (self.is_html_element(parent, "audio") || self.is_html_element(parent, "video"))
+        {
+            self.text_track_changes.as_mut().unwrap().push((parent, child, added));
+        }
+    }
+
     pub fn text_track_elements(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.text_track_nodes.iter().copied()
     }

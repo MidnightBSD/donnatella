@@ -129,6 +129,7 @@ pub(crate) fn element_native(method: ElementGetter, cap: &ElCap) -> NativeFuncti
 pub(crate) fn schedule_dom_updates(host: &Rc<DomHost>, ctx: &mut Context) {
     shadow::schedule_slot_changes(host, ctx);
     schedule_selectedcontent_update(host, ctx);
+    text_tracks::list_events::collect(host, None, ctx);
 }
 
 fn schedule_selectedcontent_update(host: &Rc<DomHost>, ctx: &mut Context) {
@@ -1124,6 +1125,7 @@ fn transfer_nodes(
         crate::dom_exception::new_error("HierarchyRequestError", "Cannot transfer this node", ctx)
     })?;
     host.receive_nodes(&child.host, &transfer.nodes);
+    text_tracks::list_events::collect(&child.host, Some((host, &transfer.nodes)), ctx);
     child.host.mark_dirty();
     host.mark_dirty();
     schedule_dom_updates(&child.host, ctx);
@@ -3062,7 +3064,6 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     crate::dom_exception::install(ctx)?;
     shadow::install(&cap, &document, ctx)?;
     table::install_collection_interface(ctx)?;
-    text_tracks::install(ctx)?;
     table::install_query_list_prototype(ctx)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
@@ -3098,6 +3099,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     // toggle_event/hashchange/popstate, which chain their prototypes from
     // Event.prototype).
     install_event_interfaces(ctx, &cap)?;
+    text_tracks::install(ctx, &cap)?;
     crate::toggle_event::install(ctx)?;
     crate::hashchange::install(ctx)?;
     crate::popstate::install(ctx)?;
@@ -4005,7 +4007,10 @@ fn dispatch_event_impl(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: b
     Ok(JsValue::from(true))
 }
 
-fn doc_create_event(_t: &JsValue, _args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+fn doc_create_event(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if arg_string(args, 0, ctx)?.eq_ignore_ascii_case("TrackEvent") {
+        return Err(crate::dom_exception::new_error("NotSupportedError", "Unsupported event interface", ctx));
+    }
     let ev = JsObject::with_null_proto();
     ev.create_data_property_or_throw(js_string!("type"), JsValue::from(JsString::default()), ctx)?;
     ev.create_data_property_or_throw(

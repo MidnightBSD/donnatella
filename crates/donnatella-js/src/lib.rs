@@ -290,6 +290,7 @@ impl JsEngine {
         let pending: Vec<_> = documents.iter().map(|host| host.doc.borrow().pending_toggle_count()).collect();
         let mut toggle_count = 0;
         for (host, count) in documents.into_iter().zip(pending) {
+            bindings::text_tracks::list_events::collect(&host, None, &mut self.ctx);
             for _ in 0..count {
                 let task = host.doc.borrow_mut().pop_toggle_task();
                 let Some((node, old, new)) = task else { break };
@@ -301,6 +302,7 @@ impl JsEngine {
                 self.ctx.run_jobs()?;
             }
         }
+        let track_events = bindings::text_tracks::list_events::pump(&mut self.ctx)?;
         let track_count = bindings::text_tracks::loading::pump(&self.host, &mut self.ctx)?;
         let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
             let mut timers = self.host.timers.borrow_mut();
@@ -345,7 +347,7 @@ impl JsEngine {
             }
             self.ctx.run_jobs()?;
         }
-        Ok(n + toggle_count + track_count)
+        Ok(n + toggle_count + track_count + track_events)
     }
 
     /// Re-evaluate registered MediaQueryLists and fire `change` listeners
@@ -781,7 +783,9 @@ impl JsEngine {
 
     /// How long until the next timer is due, if any is pending.
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
-        if self.host.task_documents().iter().any(|host| host.doc.borrow().pending_toggle_count() > 0) {
+        if bindings::text_tracks::list_events::pending(&self.ctx)
+            || self.host.task_documents().iter().any(|host| host.doc.borrow().pending_toggle_count() > 0)
+        {
             return Some(std::time::Duration::ZERO);
         }
         let now = Instant::now();

@@ -298,7 +298,8 @@ impl DomHost {
         Self::with_storage(doc, loader, None)
     }
 
-    pub fn with_storage(doc: Document, loader: Option<Loader>, store: Option<Arc<donnatella_storage::Store>>) -> Rc<DomHost> {
+    pub fn with_storage(mut doc: Document, loader: Option<Loader>, store: Option<Arc<donnatella_storage::Store>>) -> Rc<DomHost> {
+        doc.enable_text_track_events();
         Rc::new(DomHost {
             doc: Rc::new(RefCell::new(doc)),
             node_identities: RefCell::new(HashMap::new()),

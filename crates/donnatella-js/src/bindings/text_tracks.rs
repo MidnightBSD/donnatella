@@ -1,6 +1,7 @@
 //! Live text track and cue collections for HTML media elements.
 
 pub(crate) mod loading;
+pub(crate) mod list_events;
 
 use std::cell::Cell;
 
@@ -25,6 +26,7 @@ struct Interfaces {
     cue: JsObject,
     element_tracks: JsWeakMap,
     media_lists: JsWeakMap,
+    added_owners: JsWeakMap,
     proxy_targets: JsWeakMap,
 }
 
@@ -59,6 +61,7 @@ enum List {
     Tracks {
         media: ElementCapture,
         added: GcRefCell<Vec<JsObject>>,
+        listeners: list_events::Listeners,
     },
     Cues {
         track: JsObject,
@@ -72,7 +75,7 @@ fn illegal_constructor(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2
         .into())
 }
 
-pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
+pub(super) fn install(ctx: &mut Context, cap: &super::Cap) -> JsResult2<()> {
     let track = JsObject::with_object_proto(ctx.intrinsics());
     let track_list = JsObject::with_object_proto(ctx.intrinsics());
     let cue_list = JsObject::with_object_proto(ctx.intrinsics());
@@ -175,9 +178,11 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     )?;
 
     loading::install(&element, ctx)?;
+    list_events::install(&track_list, cap, ctx)?;
 
     let element_tracks = JsWeakMap::new(ctx);
     let media_lists = JsWeakMap::new(ctx);
+    let added_owners = JsWeakMap::new(ctx);
     let proxy_targets = JsWeakMap::new(ctx);
     ctx.insert_data(Interfaces {
         track,
@@ -186,6 +191,7 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
         cue,
         element_tracks,
         media_lists,
+        added_owners,
         proxy_targets,
     });
     Ok(())
@@ -378,28 +384,42 @@ fn set_mode(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<Js
     let track = object.downcast_ref::<TextTrack>().expect("validated track");
     if let Some(element) = &track.element {
         let cap = element.resolved();
-        cap.host
-            .doc
-            .borrow_mut()
-            .set_text_track_mode(cap.node, mode);
-        cap.host.mark_dirty();
-    } else {
-        track.mode.set(mode);
+        let (previous, parent) = {
+            let mut doc = cap.host.doc.borrow_mut();
+            let previous = doc.text_track_mode(cap.node);
+            doc.set_text_track_mode(cap.node, mode);
+            (previous, doc.text_track_parent(cap.node))
+        };
+        if previous != mode {
+            if let Some(media) = parent {
+                list_events::mode_changed(ElCap::new(cap.host.clone(), media), ctx)?;
+            }
+            cap.host.mark_dirty();
+        }
+    } else if track.mode.replace(mode) != mode {
+        if let Some(list) = interfaces(ctx).added_owners.clone().get(&object, ctx)?.as_object() {
+            list_events::enqueue(list, "change", None, ctx);
+        }
     }
     Ok(JsValue::undefined())
 }
 
 fn media_list(this: &JsValue, ctx: &mut Context) -> JsResult2<JsObject> {
     let (host, node) = receiver(this, Interface::Media, ctx)?;
-    let owner = super::element_obj(&host, node, ctx)?;
+    media_list_for(ElCap::new(host, node), ctx)
+}
+
+fn media_list_for(cap: ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
+    let owner = super::element_obj(&cap.host, cap.node, ctx)?;
     let cache = interfaces(ctx).media_lists.clone();
     if let Some(list) = cache.get(&owner, ctx)?.as_object() {
         return Ok(list);
     }
     let list = make_list(
         List::Tracks {
-            media: ElCap::new(host, node).capture(),
+            media: cap.capture(),
             added: GcRefCell::default(),
+            listeners: list_events::Listeners::default(),
         },
         ctx,
     )?;
@@ -429,19 +449,23 @@ fn add_track(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<J
     let label = optional(1, ctx)?;
     let language = optional(2, ctx)?;
     let object = create_track(None, kind, label, language, ctx);
-    let target = list_target(&media_list(this, ctx)?.into(), ctx)?;
+    let list = media_list(this, ctx)?;
+    let target = list_target(&list.clone().into(), ctx)?;
     let data = target.downcast_ref::<List>().expect("track list");
     let List::Tracks { added, .. } = &*data else {
         unreachable!("media list kind")
     };
     added.borrow_mut().push(object.clone());
+    interfaces(ctx).added_owners.clone().set(&object, list.clone().into(), ctx)?;
+    list_events::enqueue(list, "addtrack", Some(object.clone()), ctx);
     Ok(object.into())
 }
 
 fn remove_track(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     receiver(this, Interface::Media, ctx)?;
     let track = track_object(args.first().unwrap_or(&JsValue::undefined()))?;
-    let target = list_target(&media_list(this, ctx)?.into(), ctx)?;
+    let list = media_list(this, ctx)?;
+    let target = list_target(&list.clone().into(), ctx)?;
     let data = target.downcast_ref::<List>().expect("track list");
     let List::Tracks { added, .. } = &*data else {
         unreachable!("media list kind")
@@ -454,6 +478,8 @@ fn remove_track(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
             crate::dom_exception::new_error("NotFoundError", "No such programmatic track", ctx)
         })?;
     added.remove(index);
+    interfaces(ctx).added_owners.clone().delete(&track, ctx)?;
+    list_events::enqueue(list, "removetrack", Some(track), ctx);
     Ok(JsValue::undefined())
 }
 
@@ -496,7 +522,7 @@ fn list_members(target: &JsObject, ctx: &mut Context) -> JsResult2<Vec<JsObject>
         .downcast_ref::<List>()
         .expect("text track proxy target");
     match &*data {
-        List::Tracks { media, added } => {
+        List::Tracks { media, added, .. } => {
             let cap = media.resolved();
             let nodes: Vec<_> = cap.host.doc.borrow().media_tracks(cap.node).collect();
             let mut tracks = nodes

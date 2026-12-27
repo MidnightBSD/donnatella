@@ -438,18 +438,7 @@ fn invoke_path(
                 let current = location();
                 let host = current.as_ref().map_or(host, |location| &location.host);
                 let Some(listener) = host.take_listener(listener) else { continue };
-                let result = if let Some(callback) = listener.as_callable() {
-                    callback.call(&receiver, &[event.clone().into()], ctx)
-                } else if let Some(object) = listener.as_object() {
-                    object.get(js_string!("handleEvent"), ctx).and_then(|method| {
-                        method.as_callable().map_or(Ok(JsValue::undefined()), |callback| {
-                            callback.call(&listener, &[event.clone().into()], ctx)
-                        })
-                    })
-                } else {
-                    continue;
-                };
-                if let Err(error) = result {
+                if let Err(error) = call_listener(&listener, &receiver, event, ctx) {
                     crate::report_error(host, ctx, &error);
                 }
             }
@@ -504,4 +493,64 @@ pub(crate) fn attribute_handler(ctx: &mut Context, host: &Rc<DomHost>, node: Nod
             host.push_console("error", format!("Uncaught {error}"));
             JsValue::null()
         })
+}
+
+/// Dispatch on an EventTarget with no DOM parent.
+pub(crate) fn dispatch_at_target(
+    ctx: &mut Context,
+    target: &JsObject,
+    event: &JsObject,
+    mut invoke: impl FnMut(bool, &str, &mut Context) -> JsResult<()>,
+) -> JsResult<bool> {
+    if is_dispatching(ctx, event) {
+        return Err(crate::dom_exception::new_error(
+            "InvalidStateError", "Event is already being dispatched", ctx,
+        ));
+    }
+    let kind = event.get(js_string!("type"), ctx)?.to_string(ctx)?.to_std_string_escaped();
+    if ctx.get_data::<ActiveEvents>().is_none() {
+        ctx.insert_data(ActiveEvents::default());
+    }
+    let receiver: JsValue = target.clone().into();
+    set_target(event, receiver.clone(), ctx)?;
+    set_invocation(event, receiver.clone(), 2, ctx)?;
+    active_events(ctx).0.borrow_mut().push(ActiveDispatch {
+        event: event.clone(),
+        path: vec![PathMember { receiver, in_shadow: false, closed_root: false, closed_slot: false }],
+        current: 0,
+        stop_immediately: false,
+    });
+    let result = invoke(true, &kind, ctx).and_then(|()| {
+        if !event.get(js_string!("cancelBubble"), ctx)?.to_boolean() {
+            invoke(false, &kind, ctx)?;
+        }
+        Ok(())
+    });
+    active_events(ctx).0.borrow_mut().pop();
+    set_invocation(event, JsValue::null(), 0, ctx)?;
+    event.set(js_string!("cancelBubble"), false, true, ctx)?;
+    result?;
+    Ok(!event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
+}
+
+pub(crate) fn immediate_propagation_stopped(ctx: &Context) -> bool {
+    active_events(ctx).0.borrow().last().is_some_and(|entry| entry.stop_immediately)
+}
+
+pub(crate) fn call_listener(
+    listener: &JsValue,
+    receiver: &JsValue,
+    event: &JsObject,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let argument = event.clone().into();
+    if let Some(callback) = listener.as_callable() {
+        return callback.call(receiver, &[argument], ctx);
+    }
+    if let Some(object) = listener.as_object() {
+        if let Some(callback) = object.get(js_string!("handleEvent"), ctx)?.as_callable() {
+            return callback.call(listener, &[argument], ctx);
+        }
+    }
+    Ok(JsValue::undefined())
 }

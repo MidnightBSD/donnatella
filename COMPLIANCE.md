@@ -1245,14 +1245,19 @@ until after the current script task. WebVTT files populate the same live
 cue list with cue IDs, times, and raw WebVTT text. The track element
 reports `readyState` and dispatches `load` or `error`. Changing the source
 clears the existing cue list immediately and discards any pending result
-for the previous source.
+for the previous source. The live list dispatches queued `addtrack` and
+`removetrack` notifications as `TrackEvent` objects for markup and
+programmatic tracks. Mode changes queue a coalesced `change` event.
+The list supports event listeners and the corresponding event-handler
+properties.
 
-At WPT revision `078ddfbdf`, 82 track and cue cases across 31 fixtures
-passed with a headless assertion shim. GTK verified a same-origin HTTP
-WebVTT load, cue access, and an error for a response with the wrong MIME
-type. These tests avoid playback. Cross-origin track requests, redirects,
-source-abort event ordering, WebVTT cue settings and `getCueAsHTML()`,
-track-list events, and playback-driven active cues remain open.
+At WPT revision `078ddfbdf`, 94 track and cue cases across 40 fixtures
+passed with a headless assertion shim. GTK verified the three list
+notifications, a same-origin HTTP WebVTT load, cue access, and an error
+for a response with the wrong MIME type. These tests avoid playback.
+Cross-origin track requests, redirects, source-abort event ordering,
+WebVTT cue settings and `getCueAsHTML()`, shared `EventTarget` prototype
+support, and playback-driven active cues remain open.
 Scripted playback, runtime media state, autoplay, streaming manifests,
 parallel playback, and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)

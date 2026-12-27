@@ -3703,3 +3703,43 @@ fn text_track_ignores_pending_results_for_replaced_sources() {
     engine.pump_timers_until_quiet(10).unwrap();
     assert!(engine.eval("loaded.join() === 'new' && element.track.cues.length === 1").unwrap().to_boolean());
 }
+
+#[test]
+fn track_list_events_follow_membership_and_coalesce_modes() {
+    let mut engine = engine_with("<video id=a></video><audio id=b></audio>");
+    assert!(engine.eval(r#"
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        const first = a.textTracks, second = b.textTracks, log = [];
+        const markup = document.createElement('track');
+        const added = a.addTextTrack('metadata');
+        function record(event) {
+          const owner = event.target === first ? 'a' : 'b';
+          if (this !== event.target || event.currentTarget !== this ||
+              !event.isTrusted || event.bubbles || event.cancelable ||
+              event.eventPhase !== Event.AT_TARGET ||
+              event.composedPath()[0] !== this) throw new Error('invalid event');
+          const id = event instanceof TrackEvent
+              ? (event.track === added ? 'script' : event.track === markup.track ? 'markup' : 'unknown')
+              : (event instanceof Event ? 'event' : 'unknown');
+          log.push([owner, event.type, id].join('/'));
+        }
+        for (const list of [first, second]) {
+          list.addEventListener('addtrack', record);
+          list.onremovetrack = record;
+          list.onchange = record;
+        }
+        added.mode = 'showing';
+        added.mode = 'hidden';
+        a.appendChild(markup);
+        b.appendChild(markup);
+        a.removeTextTrack(added);
+        document.implementation.createHTMLDocument().adoptNode(markup);
+        log.length === 0 && first.length === 0 && second.length === 0;
+    "#).unwrap().to_boolean());
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval(r#"
+        log.join(',') ===
+            'a/addtrack/script,a/change/event,a/addtrack/markup,a/removetrack/markup,b/addtrack/markup,a/removetrack/script,b/removetrack/markup'
+    "#).unwrap().to_boolean());
+    assert!(engine.host.take_console().is_empty());
+}

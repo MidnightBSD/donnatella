@@ -35,6 +35,7 @@ pub struct Document {
     legacy_isindex_inputs: std::collections::BTreeSet<NodeId>,
     legacy_xhtml_transitional: bool,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
+    pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
     pub(crate) text_track_modes: BTreeMap<NodeId, crate::TextTrackMode>,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
@@ -108,6 +109,7 @@ impl Document {
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
             text_track_nodes: BTreeSet::new(),
+            text_track_changes: None,
             text_track_modes: BTreeMap::new(),
             template_contents: BTreeMap::new(),
             pending_slot_changes: Vec::new(),
@@ -300,6 +302,7 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
+            self.record_text_track_change(p, child, false);
             let slots = self.snapshot_slot_tree_change(child, [p]);
             self.reset_split_parser_form_owners(child);
             if let Some(pos) = self.arena[p as usize].children.iter().rposition(|&c| c == child) {
@@ -446,6 +449,7 @@ impl Document {
     fn insert_child_with_slots(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
         let slots = self.snapshot_slot_tree_change(child, [parent]);
         self.link_child_before(parent, child, reference);
+        self.record_text_track_change(parent, child, true);
         self.finish_slot_tree_change(slots, [parent]);
     }
 
@@ -501,6 +505,10 @@ impl Document {
         let index = siblings.iter().position(|&node| node == child).expect("the old parent owns the node");
         siblings.remove(index);
         self.link_child_before(parent, child, reference);
+        if old_parent != parent {
+            self.record_text_track_change(old_parent, child, false);
+            self.record_text_track_change(parent, child, true);
+        }
         self.finish_slot_tree_change(slots, [old_parent, parent]);
         self.prune_past_form_names();
         self.textarea_children_changed(old_parent);
