@@ -25,13 +25,15 @@ pub(super) fn install(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
     let state = JsObject::with_object_proto(ctx.intrinsics());
     state.define_property_or_throw(JsSymbol::to_string_tag(), PropertyDescriptor::builder()
         .value(js_string!("ValidityState")).configurable(true).build(), ctx)?;
-    for flag in ["typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow",
-        "rangeOverflow", "stepMismatch", "badInput"] {
+    for flag in ["patternMismatch", "tooLong", "tooShort", "stepMismatch", "badInput"] {
         state.define_property_or_throw(js_string!(flag), PropertyDescriptor::builder()
             .value(false).enumerable(true).configurable(true).build(), ctx)?;
     }
     live(&state, "customError", custom_error, ctx)?;
     live(&state, "valueMissing", value_missing, ctx)?;
+    live(&state, "typeMismatch", type_mismatch, ctx)?;
+    live(&state, "rangeUnderflow", range_underflow, ctx)?;
+    live(&state, "rangeOverflow", range_overflow, ctx)?;
     live(&state, "valid", valid, ctx)?;
     object.define_property_or_throw(js_string!("validity"), PropertyDescriptor::builder()
         .value(state).enumerable(true).configurable(true).build(), ctx)?;
@@ -50,9 +52,20 @@ fn value_missing(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> Js
     Ok(cap.host.doc.borrow().required_value_missing(cap.node).into())
 }
 
+fn type_mismatch(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().input_type_mismatch(cap.node).into())
+}
+
+fn range_underflow(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().input_range_validity(cap.node).is_some_and(|range| range.underflow).into())
+}
+
+fn range_overflow(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().input_range_validity(cap.node).is_some_and(|range| range.overflow).into())
+}
+
 fn valid(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    Ok((doc.custom_form_error(cap.node).is_none() && !doc.required_value_missing(cap.node)).into())
+    Ok(cap.host.doc.borrow().control_satisfies_constraints(cap.node).into())
 }
 
 fn validation_message(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -63,7 +76,15 @@ fn validation_message(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) 
     if let Some(message) = doc.custom_form_error(cap.node) {
         return Ok(JsString::from(message).into());
     }
-    let message = if doc.required_value_missing(cap.node) { "Please fill out this field." } else { "" };
+    let message = if doc.required_value_missing(cap.node) {
+        "Please fill out this field."
+    } else if doc.input_type_mismatch(cap.node) {
+        if doc.is_input_type(cap.node, "url") { "Please enter a URL." } else { "Please enter an email address." }
+    } else if doc.input_range_validity(cap.node).is_some_and(donnatella_dom::RangeValidity::out_of_range) {
+        "Please enter a value within the allowed range."
+    } else {
+        ""
+    };
     Ok(JsString::from(message).into())
 }
 

@@ -1330,9 +1330,13 @@ matched 23. Both new matches cover border gaps.
   no GTK validation prompt. WPT `078ddfbdf` passed 106 cases covering custom
   errors, required radio groups, and validation eligibility in a headless
   harness. The broader `checkValidity` and `reportValidity` fixtures passed
-  76 of 130 each. Native submission and `:valid` / `:invalid` use the same
-  supported constraints. Pattern, type, range, step, and file checks
-  remain incomplete.
+  104 of 130 each after adding email and URL type checks and range checks
+  for number, date, time, local date and time, month, and week inputs.
+  That implementation passed all 145 assertions in the five pinned WPT
+  type and range fixtures. Native submission and the validity selectors
+  use the same supported constraints. `:in-range` and `:out-of-range`
+  reflect supported bounds, including a time range that wraps at midnight.
+  Pattern, step, and file checks remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

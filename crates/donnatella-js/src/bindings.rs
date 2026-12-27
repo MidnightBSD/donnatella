@@ -604,6 +604,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if is_input || is_select || is_textarea {
             accessor("required", el_get_required, Some(el_set_required))?;
         }
+        if is_input || is_select {
+            accessor("multiple", el_get_multiple, Some(el_set_multiple))?;
+        }
         if is_input || is_textarea {
             accessor("readOnly", el_get_read_only, Some(el_set_read_only))?;
         }
@@ -1486,6 +1489,14 @@ fn el_get_option_label(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Con
 
 fn el_get_required(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(cap.host.doc.borrow().has_attribute(cap.node, "required").into())
+}
+
+fn el_get_multiple(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().has_attribute(cap.node, "multiple").into())
+}
+
+fn el_set_multiple(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    reflect_validation_flag(cap, args, "multiple")
 }
 
 fn el_get_read_only(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {

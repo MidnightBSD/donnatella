@@ -465,6 +465,47 @@ fn form_validation_checks_required_controls_and_live_custom_errors() {
 }
 
 #[test]
+fn input_type_and_range_constraints_share_submit_and_selector_state() {
+    let mut e = engine_with("<!doctype html><form id=f><input id=email type=email><input id=url type=url><input id=number type=number min=-1 max=3><input id=overnight type=time min=21:00 max=06:00><input id=date type=date required max=9999-12-31><input id=week type=week min=2000-W03></form>");
+    let submitted = Rc::new(std::cell::Cell::new(0));
+    let received = submitted.clone();
+    e.set_form_submitter(true, Rc::new(move |_, _, _| received.set(received.get() + 1)));
+    e.eval(r#"
+        function byId(id) { return document.getElementById(id); }
+        function check(ok, message) { if (!ok) throw new Error(message); }
+        const f = byId('f'), email = byId('email'), url = byId('url');
+        const number = byId('number'), overnight = byId('overnight'), date = byId('date'), week = byId('week');
+        email.value = 'first@example.test, second@example.test';
+        check(email.validity.typeMismatch && email.matches(':invalid'), 'single address constraint');
+        email.multiple = true;
+        check(!email.validity.typeMismatch, 'multiple addresses');
+        url.value = '../relative'; check(url.validity.typeMismatch && url.validationMessage, 'absolute URL required');
+        url.value = 'mailto:someone@example.test';
+        check(url.validity.valid, 'registered and opaque absolute URL schemes');
+        number.value = '3.25';
+        check(number.validity.rangeOverflow && number.matches(':out-of-range'), 'numeric upper bound');
+        number.value = '-1';
+        check(number.validity.valid && number.matches(':in-range'), 'inclusive numeric bound');
+        overnight.value = '12:00';
+        check(overnight.validity.rangeOverflow && overnight.validity.rangeUnderflow, 'reversed time bounds');
+        overnight.value = '22:30:00.125';
+        check(overnight.validity.valid, 'reversed range permits late hours');
+        date.value = '2025-02-29';
+        check(date.validity.valueMissing && !date.validity.rangeOverflow, 'invalid leap day');
+        date.value = '10000-01-01';
+        check(date.validity.rangeOverflow && !date.validity.valueMissing, 'five digit year');
+        date.value = '2024-02-29';
+        week.value = '2000-W02';
+        check(week.validity.rangeUnderflow && f.matches(':invalid'), 'ISO week lower bound');
+        f.requestSubmit();
+        week.value = '2000-W03';
+        check(f.matches(':valid') && f.checkValidity(), 'form validity after corrections');
+        f.requestSubmit();
+    "#).unwrap();
+    assert_eq!(submitted.get(), 1);
+}
+
+#[test]
 fn request_submit_validates_and_uses_its_optional_submitter() {
     let mut e = engine_with("<!doctype html><form id=f><fieldset><input id=q required></fieldset><input id=send type=submit><button id=disabled disabled>Send</button></form><form id=other><button id=foreign>Other form</button></form><dialog id=d open><form id=fd method=dialog><button id=ok value=done>Close</button></form></dialog>");
     let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));

@@ -266,7 +266,10 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             name, disabled, value, ("type", "type", ButtonType),
             form_action, form_target, form_no_validate, form_enctype, form_method,
         ][..]),
-        (Interface::Input, "HTMLInputElement", &[form_action, form_target, form_no_validate, form_enctype, form_method][..]),
+        (Interface::Input, "HTMLInputElement", &[
+            form_action, form_target, form_no_validate, form_enctype, form_method,
+            ("min", "min", DomString), ("max", "max", DomString),
+        ][..]),
         (Interface::Label, "HTMLLabelElement", &[("htmlFor", "for", DomString)][..]),
         (Interface::Fieldset, "HTMLFieldSetElement", &[name, disabled][..]),
         (Interface::Legend, "HTMLLegendElement", &[align][..]),

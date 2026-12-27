@@ -91,6 +91,8 @@ pub enum PseudoClass {
     Indeterminate,
     Valid,
     Invalid,
+    InRange,
+    OutOfRange,
     Disabled,
     Enabled,
 }
@@ -490,6 +492,8 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "indeterminate" => PseudoClass::Indeterminate,
         "valid" => PseudoClass::Valid,
         "invalid" => PseudoClass::Invalid,
+        "in-range" => PseudoClass::InRange,
+        "out-of-range" => PseudoClass::OutOfRange,
         "disabled" => PseudoClass::Disabled,
         "enabled" => PseudoClass::Enabled,
         other => return Err(SelectorError(format!("unknown pseudo-class :{}", other))),
@@ -791,6 +795,10 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         PseudoClass::Indeterminate => doc.progress(el).is_some_and(|progress| progress.value.is_none()),
         PseudoClass::Valid => doc.element_constraint_validity(el) == Some(true),
         PseudoClass::Invalid => doc.element_constraint_validity(el) == Some(false),
+        PseudoClass::InRange | PseudoClass::OutOfRange => doc.will_validate(el)
+            && doc.input_range_validity(el).is_some_and(|validity| {
+                validity.out_of_range() == matches!(pc, PseudoClass::OutOfRange)
+            }),
         PseudoClass::Checked => {
             (matches!(doc.element_name(el), Some("input"))
                 && doc

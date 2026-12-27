@@ -1,6 +1,22 @@
 //! HTML form constraint state shared by the DOM and browser.
 
+mod value;
+
 use crate::{Document, Namespace, NodeId, NodeKind};
+use value::{NumericType, trim_html_space};
+
+/// Constraint states tracked for controls that fall outside a parsed range.
+#[derive(Clone, Copy, Default)]
+pub struct RangeValidity {
+    pub underflow: bool,
+    pub overflow: bool,
+}
+
+impl RangeValidity {
+    pub fn out_of_range(self) -> bool {
+        self.underflow || self.overflow
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SelectOption {
@@ -18,8 +34,49 @@ impl Document {
     }
 
     pub fn control_validation_fails(&self, control: NodeId) -> bool {
-        self.will_validate(control)
-            && (self.custom_form_error(control).is_some() || self.required_value_missing(control))
+        self.will_validate(control) && !self.control_satisfies_constraints(control)
+    }
+
+    pub fn control_satisfies_constraints(&self, control: NodeId) -> bool {
+        self.custom_form_error(control).is_none()
+            && !self.required_value_missing(control)
+            && !self.input_type_mismatch(control)
+            && !self.input_range_validity(control).is_some_and(RangeValidity::out_of_range)
+    }
+
+    pub fn input_type_mismatch(&self, control: NodeId) -> bool {
+        if !self.is_html_element(control, "input") {
+            return false;
+        }
+        let kind = self.get_attribute(control, "type").unwrap_or_default();
+        if !kind.eq_ignore_ascii_case("email") && !kind.eq_ignore_ascii_case("url") {
+            return false;
+        }
+        let input = self.get_attribute(control, "value").unwrap_or_default();
+        value::type_mismatch(kind, input, self.has_attribute(control, "multiple"))
+    }
+
+    pub fn input_range_validity(&self, control: NodeId) -> Option<RangeValidity> {
+        if !self.is_html_element(control, "input") {
+            return None;
+        }
+        let kind = NumericType::for_kind(self.get_attribute(control, "type")?)?;
+        let min = self.get_attribute(control, "min").and_then(|value| kind.parse(value));
+        let max = self.get_attribute(control, "max").and_then(|value| kind.parse(value));
+        if min.is_none() && max.is_none() {
+            return None;
+        }
+        let Some(value) = self.get_attribute(control, "value").and_then(|value| kind.parse(value)) else {
+            return Some(RangeValidity::default());
+        };
+        let mut underflow = min.is_some_and(|min| value < min);
+        let mut overflow = max.is_some_and(|max| value > max);
+        if kind == NumericType::Time && min.zip(max).is_some_and(|(min, max)| max < min) {
+            let outside = underflow && overflow;
+            underflow = outside;
+            overflow = outside;
+        }
+        Some(RangeValidity { underflow, overflow })
     }
 
     /// State used by the :valid and :invalid pseudo-classes.
@@ -125,9 +182,11 @@ impl Document {
                     return false;
                 }
                 let value = self.get_attribute(control, "value").unwrap_or_default();
+                if let Some(kind) = NumericType::for_kind(&kind) {
+                    return kind.parse(value).is_none();
+                }
                 match kind.as_str() {
-                    "number" => value.starts_with('+') || !value.parse::<f64>().is_ok_and(f64::is_finite),
-                    "email" | "url" => value.trim_matches(['\t', '\n', '\x0C', '\r', ' ']).is_empty(),
+                    "email" | "url" => trim_html_space(value).is_empty(),
                     _ => value.is_empty(),
                 }
             }
