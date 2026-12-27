@@ -63,6 +63,8 @@ pub struct PageState {
     pub(crate) iframe_frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) scrollbar_drag: Option<crate::frame_scroll::ScrollbarDrag>,
     pub(crate) divider_drag: Option<crate::frames::DividerDrag>,
+    pub(crate) range_pointer: Option<crate::RangePointer>,
+    pub(crate) pointer_sequence: u64,
     pub(crate) dialog_pointer_down: Option<crate::dialog_input::PointerDown>,
 
 }

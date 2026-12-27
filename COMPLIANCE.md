@@ -1515,11 +1515,13 @@ matched 23. Both new matches cover border gaps.
   GTK verified that assigning a UTC leap-day Date and stepping once
   submitted March 1. Range inputs paint a horizontal track and thumb
   from the live value, with the minimum on the right in RTL. In the
-  top-level browser view, track clicks and keyboard adjustments snap to
-  the allowed step. GTK verified the submitted value and the `input`
-  and `change` events after clicking and using the arrow keys. Thumb
-  dragging, embedded-document slider interaction, vertical range
-  controls, and native date pickers remain open.
+  top-level browser view, track clicks, thumb drags, and keyboard
+  adjustments snap to the allowed step. GTK verified the submitted
+  value and the event sequence for pointer and arrow-key adjustments.
+  Dragging fires `input` as the value changes and commits with a single
+  `change` on release when the final value differs from the starting
+  value. Embedded-document slider interaction, vertical range controls,
+  and native date pickers remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

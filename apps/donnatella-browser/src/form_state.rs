@@ -137,6 +137,7 @@ pub(crate) struct FormState {
     pub(crate) output_resets: HashMap<NodePath, String>,
     pub(crate) live_value_resets: HashMap<NodePath, u64>,
     pub(crate) live_value_edits: HashMap<NodePath, u64>,
+    pub(crate) range_commits: HashMap<NodePath, u64>,
     live_value_sequence: u64,
     pub(crate) checked: HashMap<NodePath, bool>,
     pub(crate) disclosure_open: HashMap<NodePath, bool>,
@@ -275,6 +276,11 @@ impl FormState {
         self.clear_output_resets_for_control(doc, node);
     }
 
+    pub(crate) fn commit_range_edit(&mut self, doc: &Document, node: NodeId) {
+        self.live_value_sequence += 1;
+        self.range_commits.insert(node_path(doc, node), self.live_value_sequence);
+    }
+
     pub fn edit(&mut self, doc: &Document, path: &[usize], edit: impl FnOnce(&mut String)) -> bool {
         let Some(node) = path_to_node(doc, path) else { return false };
         if !text_like(doc, node) || is_disabled(doc, node) || doc.has_attribute(node, "readonly") {
@@ -374,6 +380,7 @@ impl FormState {
         self.output_resets.retain(|path, _| keep(path));
         self.live_value_resets.retain(|path, _| keep(path));
         self.live_value_edits.retain(|path, _| keep(path));
+        self.range_commits.retain(|path, _| keep(path));
         self.live_value_sequence += 1;
         self.live_value_resets.extend(doc.form_controls(form)
             .filter(|&node| keeps_live_value(doc, node))

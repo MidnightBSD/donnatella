@@ -748,6 +748,7 @@ fn build_ui(app: &Application) {
                                 p.frame_focus = None;
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
+                                p.range_pointer = None;
                                 // the old page's scripts stop with its thread
                                 p.live = None;
                             }
@@ -854,8 +855,8 @@ fn build_ui(app: &Application) {
                             continue;
                         }
                         match activation {
-                            Activation::Click { hit, x, y } => {
-                                click_default(&tab.page, &tab.webview, hit, x, y, &url_entry, &status);
+                            Activation::Click { hit, x, y, pointer } => {
+                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, &url_entry, &status);
                             }
                             Activation::Keyboard { path } => {
                                 activate_focused_default(&tab, &path, &url_entry, &status);
@@ -1138,6 +1139,8 @@ fn make_tab(
         iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         scrollbar_drag: None,
         divider_drag: None,
+        range_pointer: None,
+        pointer_sequence: 0,
         dialog_pointer_down: None,
         forms: FormState::default(),
         keyboard_tip: None,
@@ -1182,6 +1185,7 @@ fn make_tab(
         let page = page.clone();
         let widget = webview.downgrade();
         move |x, y| {
+            move_range_pointer(&page, x, true);
             page.borrow_mut().scrollbar_drag = None;
             page.borrow_mut().divider_drag = None;
             dialog_input::release(&page, x, y);
@@ -1359,6 +1363,7 @@ fn load_request_with_history(
     let seq = {
         let mut page = page.borrow_mut();
         page.navigation_seq += 1;
+        page.range_pointer = None;
         page.loading_document = true;
         page.navigation_seq
     };
@@ -2997,6 +3002,94 @@ enum RangeEdit {
     Step { down: bool, count: i32 },
 }
 
+pub(crate) struct RangePointer {
+    id: u64,
+    x: f64,
+    pressed: bool,
+    drag: Option<RangeDrag>,
+}
+
+#[derive(Clone, Copy)]
+struct RangeDrag {
+    node: NodeId,
+    initial: f64,
+    offset: f64,
+    edited: bool,
+}
+
+fn begin_range_pointer(
+    page: &Rc<RefCell<PageState>>,
+    doc: &mut Document,
+    node: NodeId,
+    press_x: f64,
+    pointer: u64,
+) {
+    let Some((start, end, radius)) = with_control_box(page, node, |b| {
+        b.range_track().map(|(start, end)| (start, end, b.range_thumb_radius()))
+    }).flatten() else { return };
+    if start == end || is_disabled(doc, node) {
+        return;
+    }
+    let Some(initial) = doc.numeric_input_as_number(node) else { return };
+    let Some(fraction) = doc.input_range_fraction(node) else { return };
+    let thumb = start + (end - start) * fraction;
+    let on_thumb = (press_x - thumb).abs() <= radius;
+    let offset = if on_thumb { press_x - thumb } else { 0.0 };
+    let mut state = page.borrow_mut();
+    let current = state.range_pointer.as_ref().filter(|current| current.id == pointer);
+    let x = current.map_or(press_x, |current| current.x);
+    let edited = (!on_thumb || x != press_x)
+        && adjust_range(doc, &mut state.forms, node, RangeEdit::Fraction((x - offset - start) / (end - start)));
+    if let Some(current) = state.range_pointer.as_mut().filter(|current| current.id == pointer && current.pressed) {
+        current.drag = Some(RangeDrag { node, initial, offset, edited });
+    } else if edited {
+        state.forms.commit_range_edit(doc, node);
+    }
+}
+
+fn move_range_pointer(page: &Rc<RefCell<PageState>>, x: f64, released: bool) -> bool {
+    let (drag, moved) = {
+        let mut state = page.borrow_mut();
+        let Some(pointer) = state.range_pointer.as_mut().filter(|pointer| pointer.pressed) else {
+            return false;
+        };
+        let moved = pointer.x != x;
+        pointer.x = x;
+        pointer.pressed = !released;
+        let drag = if released { pointer.drag.take() } else { pointer.drag };
+        (drag, moved)
+    };
+    let Some(mut drag) = drag else { return false };
+    let track = with_control_box(page, drag.node, |b| b.range_track()).flatten();
+    let changed = with_document(page, |doc| {
+        let node = drag.node;
+        if !form_state::disclosure_visible(doc, node) || is_disabled(doc, node) {
+            return false;
+        }
+        let mut state = page.borrow_mut();
+        let edited = track.filter(|(start, end)| moved && start != end).is_some_and(|(start, end)| {
+            let fraction = (x - drag.offset - start) / (end - start);
+            adjust_range(doc, &mut state.forms, node, RangeEdit::Fraction(fraction))
+        });
+        drag.edited |= edited;
+        if !released {
+            if let Some(pointer) = &mut state.range_pointer {
+                pointer.drag = Some(drag);
+            }
+            return edited;
+        }
+        let committed = drag.edited && doc.numeric_input_as_number(node).is_some_and(|value| value != drag.initial);
+        if committed {
+            state.forms.commit_range_edit(doc, node);
+        }
+        edited || committed
+    }).unwrap_or(false);
+    if changed {
+        rerender_page(page);
+    }
+    true
+}
+
 fn adjust_range(doc: &mut Document, forms: &mut FormState, node: NodeId, edit: RangeEdit) -> bool {
     if !doc.is_input_type(node, "range") || is_disabled(doc, node) {
         return false;
@@ -3047,7 +3140,12 @@ fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4
                 count: 1,
             },
         };
-        Some(adjust_range(doc, &mut page.borrow_mut().forms, node, edit))
+        let mut state = page.borrow_mut();
+        let changed = adjust_range(doc, &mut state.forms, node, edit);
+        if changed {
+            state.forms.commit_range_edit(doc, node);
+        }
+        Some(changed)
     }).flatten();
     if changed == Some(true) {
         rerender_page(page);
@@ -4082,6 +4180,13 @@ fn handle_click(
     url_entry: &Entry,
     status: &Label,
 ) {
+    let pointer = {
+        let mut state = page.borrow_mut();
+        state.pointer_sequence += 1;
+        let id = state.pointer_sequence;
+        state.range_pointer = Some(RangePointer { id, x, pressed: true, drag: None });
+        id
+    };
     title_tooltip::dismiss_keyboard(page);
     title_tooltip::dismiss_keyboard(page);
     close_datalist(page);
@@ -4154,8 +4259,8 @@ fn handle_click(
         set_frame_focus(page, widget, None);
     }
     let interactive = with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false);
-    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y }) {
-        click_default(page, widget, hit, x, y, url_entry, status);
+    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
+        click_default(page, widget, hit, (x, y), pointer, url_entry, status);
     }
 }
 
@@ -4164,8 +4269,8 @@ fn click_default(
     page: &Rc<RefCell<PageState>>,
     widget: &WebView,
     hit: NodeId,
-    x: f64,
-    y: f64,
+    (x, y): (f64, f64),
+    pointer: u64,
     url_entry: &Entry,
     status: &Label,
 ) {
@@ -4204,13 +4309,10 @@ fn click_default(
         if let Some(control) = hit_control(doc, hit) {
             let image_coordinates = control_rect(page, control)
                 .map_or((0, 0), |(left, top, _, _)| ((x - left).max(0.0) as u32, (y - top).max(0.0) as u32));
-            let track = (hit == control)
-                .then(|| with_control_box(page, control, |b| b.range_track()).flatten())
-                .flatten();
-            let mut state = page.borrow_mut();
-            if let Some((start, end)) = track.filter(|(start, end)| start != end) {
-                adjust_range(doc, &mut state.forms, control, RangeEdit::Fraction((x - start) / (end - start)));
+            if hit == control {
+                begin_range_pointer(page, doc, control, x, pointer);
             }
+            let mut state = page.borrow_mut();
             return activate_control(doc, &mut state.forms, control, image_coordinates);
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();
@@ -4244,6 +4346,9 @@ fn click_default(
 
 /// Hover: show the link target in the status bar.
 fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, status: &Label) {
+    if move_range_pointer(page, x, false) {
+        return;
+    }
     if drag_frame_divider(page, widget, x, y) {
         return;
     }

@@ -43,7 +43,7 @@ impl ScriptSubmissions {
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]
 pub(crate) enum Activation {
-    Click { hit: NodeId, x: f64, y: f64 },
+    Click { hit: NodeId, x: f64, y: f64, pointer: u64 },
     Keyboard { path: NodePath },
     ImplicitSubmit { path: NodePath },
 }
@@ -167,6 +167,7 @@ impl LiveForms {
         }
 
         let mut events: Vec<(NodeId, UiEvent)> = Vec::new();
+        let mut range_events: Vec<(NodeId, UiEvent)> = Vec::new();
         {
             let mut doc = engine.host.doc.borrow_mut();
             let new_focus = forms.focus_target(&doc);
@@ -216,15 +217,22 @@ impl LiveForms {
             }
             for path in delta.values.keys() {
                 if let Some(node) = path_to_node(&doc, path) {
-                    events.push((node, UiEvent::notification("input")));
                     if doc.is_input_type(node, "range") {
-                        events.push((node, UiEvent::notification("change")));
+                        range_events.push((node, UiEvent::notification("input")));
                     } else {
                         let before = value_of(&doc, node);
                         self.values.entry(path.clone()).or_insert(before);
+                        events.push((node, UiEvent::notification("input")));
                         if text_keyup {
                             events.push((node, UiEvent::notification("keyup")));
                         }
+                    }
+                }
+            }
+            for (path, revision) in &forms.range_commits {
+                if self.applied.range_commits.get(path) != Some(revision) {
+                    if let Some(node) = path_to_node(&doc, path).filter(|&node| doc.is_input_type(node, "range")) {
+                        range_events.push((node, UiEvent::notification("change")));
                     }
                 }
             }
@@ -283,7 +291,7 @@ impl LiveForms {
             }
         }
         self.applied = forms.clone();
-        for (node, event) in events {
+        for (node, event) in events.into_iter().chain(range_events) {
             let _ = engine.dispatch_ui_event(node, event);
         }
     }
@@ -328,7 +336,7 @@ mod tests {
     }
 
     fn click(engine: &JsEngine, id: &str) -> Activation {
-        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0 }
+        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0 }
     }
 
     const FORM: &str = "<form id=f><input id=u name=u><input id=p type=password name=p>
@@ -412,6 +420,33 @@ mod tests {
         let changed = live.script_values(&page.host.doc.borrow());
         assert_eq!(changed, vec![(path, "secret".into(), String::new())]);
         assert_eq!(text(&mut page, "document.getElementById('p').value"), "");
+    }
+
+    #[test]
+    fn range_edits_notify_immediately_and_commit_only_once() {
+        let mut page = engine(
+            "<input id=r type=range min=0 max=10 value=2>",
+            "var r = document.getElementById('r'), seen = [];
+             for (const type of ['input', 'change', 'keyup'])
+                 r.addEventListener(type, () => seen.push(type + r.value));",
+        );
+        let range = page.host.doc.borrow().get_element_by_id("r").unwrap();
+        let mut forms = FormState::default();
+        let mut live = LiveForms::default();
+        for value in ["5", "10"] {
+            forms.record_range_edit(&page.host.doc.borrow(), range, value.into());
+            live.apply(&mut page, &forms);
+        }
+        assert_eq!(text(&mut page, "seen.join()"), "input5,input10");
+        forms.commit_range_edit(&page.host.doc.borrow(), range);
+        live.apply(&mut page, &forms);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.join()"), "input5,input10,change10");
+
+        forms.record_range_edit(&page.host.doc.borrow(), range, "9".into());
+        forms.commit_range_edit(&page.host.doc.borrow(), range);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.join()"), "input5,input10,change10,input9,change9");
     }
 
     #[test]
