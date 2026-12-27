@@ -232,10 +232,12 @@ pub fn normalize_family_list(s: &str) -> String {
 }
 
 /// The parts of a `font` shorthand value.
-pub(crate) struct FontShorthand {
+pub struct FontShorthand {
     pub italic: bool,
+    pub small_caps: bool,
     pub weight: u16,
     pub size: crate::tokenizer::Token,
+    pub line_height: Option<crate::tokenizer::Token>,
     /// The family list as written, with its quoting intact.
     pub family: Vec<crate::tokenizer::Token>,
 }
@@ -258,8 +260,7 @@ pub(crate) fn font_size_keyword(value: &str, parent_px: f64) -> Option<f64> {
 }
 
 /// Split `[style] [variant] [weight] size[/line-height] family`.
-/// The line height is not returned.
-pub(crate) fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
+pub fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
     use crate::tokenizer::{Token, Tokenizer};
     // Tokenize once: `25px/1 Ahem` is Dimension Delim('/') Number Ident, so
     // splitting on whitespace cannot see the size.
@@ -273,11 +274,13 @@ pub(crate) fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
         _ => false,
     })?;
     let mut italic = false;
+    let mut small_caps = false;
     let mut weight = 400;
     for token in &tokens[..pos] {
         match token {
             Token::Ident(ident) => match ident.to_ascii_lowercase().as_str() {
                 "italic" | "oblique" => italic = true,
+                "small-caps" => small_caps = true,
                 "bold" | "bolder" => weight = 700,
                 "lighter" => weight = 300,
                 _ => {}
@@ -287,13 +290,18 @@ pub(crate) fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
         }
     }
     let mut family = pos + 1;
-    if family + 1 < tokens.len() && matches!(tokens[family], Token::Delim('/')) {
+    let line_height = if family + 1 < tokens.len() && matches!(tokens[family], Token::Delim('/')) {
         family += 2;
-    }
+        Some(tokens[family - 1].clone())
+    } else {
+        None
+    };
     Some(FontShorthand {
         italic,
+        small_caps,
         weight,
         size: tokens[pos].clone(),
+        line_height,
         family: tokens.get(family..).unwrap_or_default().to_vec(),
     })
 }

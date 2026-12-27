@@ -2,7 +2,7 @@
 
 mod settings;
 mod style;
-pub use style::{CueStyleSheet, StyledText};
+pub use style::{CueStyleSheet, RegionStyle, StyledText};
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -26,8 +26,21 @@ pub struct Cue {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaptionFrame {
     pub cues: Vec<Caption>,
-    pub regions: Vec<Region>,
+    pub regions: Vec<CaptionRegion>,
     pub document_styles: Arc<CueStyleSheet>,
+}
+
+/// One live region and the stylesheet of the track resource that defines it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptionRegion {
+    pub settings: Region,
+    pub styles: Arc<CueStyleSheet>,
+}
+
+impl CaptionRegion {
+    pub fn styled(&self, document_styles: &CueStyleSheet) -> RegionStyle {
+        CueStyleSheet::region(&[document_styles, &self.styles], &self.settings.id)
+    }
 }
 
 /// Ordinals of the timestamps that bound the past and future cue nodes.
@@ -79,6 +92,13 @@ impl Caption {
     pub fn styled_text(&self, document_styles: &CueStyleSheet) -> StyledText {
         style::paint_text(&self.text, &self.id, &[document_styles, &self.styles], self.phase)
     }
+
+    pub fn styled_text_in_region(&self, document_styles: &CueStyleSheet, region: &RegionStyle) -> StyledText {
+        style::paint_text_with_defaults(
+            &self.text, &self.id, &[document_styles, &self.styles], self.phase, region.inherited_text().clone(),
+        )
+    }
+
 }
 
 #[derive(Debug)]

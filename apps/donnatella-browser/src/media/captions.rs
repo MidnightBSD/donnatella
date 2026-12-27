@@ -6,11 +6,12 @@ mod placement;
 use gtk4::prelude::*;
 pub(super) use placement::Rect;
 
-use donnatella_render::webvtt::{CaptionFrame, CueSettings, StyledText};
+use donnatella_render::webvtt::{CaptionFrame, CueSettings, RegionStyle, StyledText};
 
 pub(super) struct Overlay {
     frame: std::sync::Arc<CaptionFrame>,
     cues: Vec<DisplayCue>,
+    region_styles: Vec<RegionStyle>,
 }
 
 pub(super) struct DisplayCue {
@@ -21,11 +22,15 @@ pub(super) struct DisplayCue {
 
 impl Overlay {
     pub(super) fn new(frame: std::sync::Arc<CaptionFrame>) -> Self {
+        let region_styles: Vec<_> = frame.regions.iter().map(|region| region.styled(&frame.document_styles)).collect();
         let cues = frame
             .cues
             .iter()
             .filter_map(|cue| {
-                let text = cue.styled_text(&frame.document_styles);
+                let text = match cue.region.and_then(|index| region_styles.get(index)) {
+                    Some(region) => cue.styled_text_in_region(&frame.document_styles, region),
+                    None => cue.styled_text(&frame.document_styles),
+                };
                 (!text.text.trim().is_empty()).then_some(DisplayCue {
                     settings: cue.settings,
                     region: cue.region,
@@ -33,7 +38,7 @@ impl Overlay {
                 })
             })
             .collect();
-        Self { frame, cues }
+        Self { frame, cues, region_styles }
     }
 
     pub(super) fn paint(
@@ -51,6 +56,7 @@ impl Overlay {
                 controls,
                 &self.cues,
                 &self.frame.regions,
+                &self.region_styles,
             );
         }
     }

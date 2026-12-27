@@ -1,10 +1,10 @@
 //! Paint measured WebVTT cue boxes on the native video snapshot.
 
-use donnatella_render::webvtt::{CueSettings, Region, StyledText};
+use donnatella_render::webvtt::{CaptionRegion, CueSettings, RegionStyle, StyledText};
 use gtk4::{gdk, graphene, pango, prelude::*};
 
-use super::DisplayCue;
 use super::placement::{self, Rect, WritingMode};
+use super::DisplayCue;
 
 impl Rect {
     fn graphene(self) -> graphene::Rect {
@@ -16,6 +16,7 @@ struct MeasuredCue {
     layout: pango::Layout,
     lines: Vec<Rect>,
     height: f32,
+    top_inset: f32,
 }
 
 fn direction(text: &str) -> pango::Direction {
@@ -70,6 +71,9 @@ fn attributes(text: &StyledText) -> pango::AttrList {
         if style.italic {
             insert(pango::AttrInt::new_style(pango::Style::Italic).into());
         }
+        if style.small_caps {
+            insert(pango::AttrInt::new_variant(pango::Variant::SmallCaps).into());
+        }
         if style.underline {
             insert(pango::AttrInt::new_underline(pango::Underline::Single).into());
         }
@@ -100,6 +104,7 @@ fn measure(
     settings: CueSettings,
     width: f32,
     font_size: f32,
+    line_height: Option<f32>,
     vertical: bool,
     rtl: bool,
 ) -> MeasuredCue {
@@ -128,11 +133,17 @@ fn measure(
         _ => pango::Alignment::Center,
     });
 
+    let scale = pango::SCALE as f32;
+    let top_inset = line_height.map_or(0.0, |height| {
+        let (_, first_line) = layout.iter().line_extents();
+        let extra = height - first_line.height() as f32 / scale;
+        layout.set_spacing((extra * scale).round() as i32);
+        extra / 2.0
+    });
     let mut lines = Vec::new();
     let mut iter = layout.iter();
     loop {
         let (_, rect) = iter.line_extents();
-        let scale = pango::SCALE as f32;
         lines.push(Rect {
             x: rect.x() as f32 / scale,
             y: rect.y() as f32 / scale,
@@ -143,11 +154,12 @@ fn measure(
             break;
         }
     }
-    let height = lines.last().map_or(0.0, |line| line.bottom());
+    let height = (lines.last().map_or(0.0, |line| line.bottom()) + 2.0 * top_inset).max(0.0);
     MeasuredCue {
         layout,
         lines,
         height,
+        top_inset,
     }
 }
 
@@ -170,7 +182,14 @@ fn draw(snapshot: &gtk4::Snapshot, cue: &MeasuredCue, bounds: Rect, writing: Wri
     }
     let vertical = writing == WritingMode::VerticalRl;
     let origin = if vertical { bounds.right() } else { bounds.x };
-    draw_layout(snapshot, cue, origin, bounds.y, 0.0, vertical);
+    draw_layout(
+        snapshot,
+        cue,
+        origin,
+        bounds.y + cue.top_inset,
+        0.0,
+        vertical,
+    );
 }
 
 fn draw_layout(
@@ -197,7 +216,8 @@ pub(super) fn captions(
     viewport: Rect,
     controls: Rect,
     visible: &[DisplayCue],
-    region_settings: &[Region],
+    region_settings: &[CaptionRegion],
+    region_styles: &[RegionStyle],
 ) {
     let mut ordinary = Vec::new();
     let mut regions = vec![Vec::new(); region_settings.len()];
@@ -212,15 +232,22 @@ pub(super) fn captions(
     snapshot.push_clip(&viewport.graphene());
     let font_size = (viewport.height * 0.05).max(1.0);
     let mut occupied = vec![controls];
-    for (region, cues) in region_settings
+    for ((region, appearance), cues) in region_settings
         .iter()
+        .zip(region_styles)
         .zip(regions)
         .filter(|(_, cues)| !cues.is_empty())
     {
+        let region = &region.settings;
         let bounds = placement::region_box(region, viewport);
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             continue;
         }
+        occupied.push(bounds);
+        if !appearance.visible || appearance.opacity == 0.0 {
+            continue;
+        }
+        let (region_font, line_height) = appearance.font_metrics(viewport.width, viewport.height);
         let layouts: Vec<_> = cues
             .into_iter()
             .map(|cue| {
@@ -232,7 +259,8 @@ pub(super) fn captions(
                     &cue.text,
                     settings,
                     bounds.width,
-                    font_size,
+                    region_font,
+                    line_height,
                     false,
                     rtl,
                 );
@@ -245,7 +273,18 @@ pub(super) fn captions(
         } else {
             bounds.y
         };
+        if appearance.opacity < 1.0 {
+            snapshot.push_opacity(appearance.opacity);
+        }
         snapshot.push_clip(&bounds.graphene());
+        let color = appearance.background;
+        if color.a > 0.0 {
+            let unit = |channel: u8| f32::from(channel) / 255.0;
+            snapshot.append_color(
+                &gdk::RGBA::new(unit(color.r), unit(color.g), unit(color.b), color.a as f32),
+                &bounds.graphene(),
+            );
+        }
         for (x, layout) in layouts {
             draw(
                 snapshot,
@@ -261,7 +300,9 @@ pub(super) fn captions(
             y += layout.height;
         }
         snapshot.pop();
-        occupied.push(bounds);
+        if appearance.opacity < 1.0 {
+            snapshot.pop();
+        }
     }
 
     for cue in ordinary {
@@ -284,6 +325,7 @@ pub(super) fn captions(
             settings,
             inline.size,
             font_size,
+            None,
             vertical,
             rtl,
         );

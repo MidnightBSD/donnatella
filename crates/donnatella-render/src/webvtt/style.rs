@@ -4,8 +4,9 @@ use std::{collections::HashMap, ops::Range};
 
 use donnatella_css::{
     matches_screen_media, matches_selector, normalize_family_list, parse_color,
-    parse_selector_list, parse_stylesheet, tokens_to_string, AtRuleBlock, Color, CueTiming,
-    Declaration, PseudoElement, PseudoState, Rule, Selector, Specificity, Token,
+    parse_font_shorthand, parse_length_raw, parse_selector_list, parse_stylesheet,
+    tokens_to_string, AtRuleBlock, Color, Compound, CueTiming, Declaration, Length, PseudoElement,
+    PseudoState, Rule, Selector, Specificity, Token,
 };
 use donnatella_dom::{Document, NodeId, NodeKind};
 
@@ -32,6 +33,7 @@ struct CueSelector {
 enum Target {
     Root,
     Node(Selector),
+    Region(Option<String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,11 +43,85 @@ enum Property {
     Bold(bool),
     Italic(bool),
     Family(String),
+    SmallCaps(bool),
+    FontSize(StyleLength),
+    LineHeight(LineHeight),
+    Opacity(f64),
+    Visibility(bool),
     Decoration {
         underline: bool,
         strike: bool,
         overline: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StyleLength {
+    Length(Length),
+    ViewportHeight(f64),
+    ViewportWidth(f64),
+}
+
+impl StyleLength {
+    fn pixels(self, font_size: f64, width: f64, height: f64) -> f64 {
+        match self {
+            Self::Length(length) => length.to_px(font_size, 16.0, Some(font_size)),
+            Self::ViewportHeight(value) => height * value / 100.0,
+            Self::ViewportWidth(value) => width * value / 100.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LineHeight {
+    Normal,
+    Factor(f64),
+    Length(StyleLength),
+}
+
+#[derive(Clone, Debug)]
+pub struct RegionStyle {
+    pub background: Color,
+    pub opacity: f64,
+    pub visible: bool,
+    text: TextStyle,
+    font_size: Option<StyleLength>,
+    line_height: LineHeight,
+}
+
+impl Default for RegionStyle {
+    fn default() -> Self {
+        let text = TextStyle::default();
+        Self {
+            background: text.background,
+            opacity: 1.0,
+            visible: true,
+            text,
+            font_size: None,
+            line_height: LineHeight::Normal,
+        }
+    }
+}
+
+impl RegionStyle {
+    pub fn font_metrics(&self, width: f32, height: f32) -> (f32, Option<f32>) {
+        let (width, height) = (f64::from(width), f64::from(height));
+        let default_size = (height * 0.05).max(1.0);
+        let size = self.font_size.map_or(default_size, |size| {
+            size.pixels(default_size, width, height)
+        });
+        let size = size.clamp(0.0, f64::from(i32::MAX) / 1024.0);
+        let line_height = match self.line_height {
+            LineHeight::Normal => None,
+            LineHeight::Factor(factor) => Some(factor * size),
+            LineHeight::Length(length) => Some(length.pixels(size, width, height)),
+        };
+        (size as f32, line_height.map(|height| height as f32))
+    }
+
+    pub(super) fn inherited_text(&self) -> &TextStyle {
+        &self.text
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +130,7 @@ pub struct TextStyle {
     pub background: Color,
     pub bold: bool,
     pub italic: bool,
+    pub small_caps: bool,
     pub underline: bool,
     pub strike: bool,
     pub overline: bool,
@@ -71,6 +148,7 @@ impl Default for TextStyle {
             },
             bold: false,
             italic: false,
+            small_caps: false,
             underline: false,
             strike: false,
             overline: false,
@@ -168,11 +246,19 @@ impl CueStyleSheet {
             if selectors.is_empty() {
                 continue;
             }
-            let declarations: Vec<_> = rule
-                .block
-                .iter()
-                .filter_map(|declaration| Some((declaration.important, property(declaration)?)))
-                .collect();
+            let mut declarations = Vec::new();
+            for declaration in &rule.block {
+                if declaration.name == "font" {
+                    declarations.extend(
+                        font_properties(&declaration.value)
+                            .into_iter()
+                            .flatten()
+                            .map(|property| (declaration.important, property)),
+                    );
+                } else if let Some(property) = property(declaration) {
+                    declarations.push((declaration.important, property));
+                }
+            }
             if !declarations.is_empty() {
                 self.0.push(CueRule {
                     selectors,
@@ -180,6 +266,25 @@ impl CueStyleSheet {
                 });
             }
         }
+    }
+
+    pub(super) fn region(sheets: &[&Self], id: &str) -> RegionStyle {
+        let mut style = RegionStyle::default();
+        for value in Self::cascade(sheets, |selector| match &selector.target {
+            Target::Region(None) => true,
+            Target::Region(Some(target)) => !id.is_empty() && target == id,
+            _ => false,
+        }) {
+            match value {
+                Property::Background(color) => style.background = *color,
+                Property::FontSize(size) => style.font_size = Some(*size),
+                Property::LineHeight(height) => style.line_height = *height,
+                Property::Opacity(opacity) => style.opacity = *opacity,
+                Property::Visibility(visible) => style.visible = *visible,
+                _ => apply_text_property(&mut style.text, value),
+            }
+        }
+        style
     }
 
     fn apply(
@@ -190,18 +295,24 @@ impl CueStyleSheet {
         state: &PseudoState<'_>,
         style: &mut TextStyle,
     ) {
+        for value in Self::cascade(sheets, |selector| match &selector.target {
+            Target::Root => node == root,
+            Target::Node(selector) => matches_selector(doc, node, selector, state),
+            Target::Region(_) => false,
+        }) {
+            apply_text_property(style, value);
+        }
+    }
+
+    fn cascade<'a>(
+        sheets: &[&'a Self],
+        matches: impl Fn(&CueSelector) -> bool,
+    ) -> impl Iterator<Item = &'a Property> {
         let mut cascade = Vec::new();
         for rule in sheets.iter().flat_map(|sheet| &sheet.0) {
             let mut specificity = None;
             let mut font_specificity = None;
-            for selector in rule
-                .selectors
-                .iter()
-                .filter(|selector| match &selector.target {
-                    Target::Root => node == root,
-                    Target::Node(selector) => matches_selector(doc, node, selector, state),
-                })
-            {
+            for selector in rule.selectors.iter().filter(|selector| matches(selector)) {
                 let rank = Some(selector.specificity);
                 specificity = specificity.max(rank);
                 if !selector.timed {
@@ -210,9 +321,12 @@ impl CueStyleSheet {
             }
             cascade.extend(rule.declarations.iter().filter_map(|(important, value)| {
                 let rank = match value {
-                    Property::Bold(_) | Property::Italic(_) | Property::Family(_) => {
-                        font_specificity
-                    }
+                    Property::Bold(_)
+                    | Property::Italic(_)
+                    | Property::Family(_)
+                    | Property::SmallCaps(_)
+                    | Property::FontSize(_)
+                    | Property::LineHeight(_) => font_specificity,
                     _ => specificity,
                 }?;
                 Some(((*important, rank), value))
@@ -220,24 +334,31 @@ impl CueStyleSheet {
         }
         // Stable sorting preserves declaration and rule order at equal priority.
         cascade.sort_by_key(|(priority, _)| *priority);
-        for (_, value) in cascade {
-            match value {
-                Property::Foreground(color) => style.foreground = *color,
-                Property::Background(color) => style.background = *color,
-                Property::Bold(value) => style.bold = *value,
-                Property::Italic(value) => style.italic = *value,
-                Property::Family(family) => style.family = Some(family.clone()),
-                Property::Decoration {
-                    underline,
-                    strike,
-                    overline,
-                } => {
-                    style.underline = *underline;
-                    style.strike = *strike;
-                    style.overline = *overline;
-                }
-            }
+        cascade.into_iter().map(|(_, property)| property)
+    }
+}
+
+fn apply_text_property(style: &mut TextStyle, value: &Property) {
+    match value {
+        Property::Foreground(color) => style.foreground = *color,
+        Property::Background(color) => style.background = *color,
+        Property::Bold(value) => style.bold = *value,
+        Property::Italic(value) => style.italic = *value,
+        Property::Family(family) => style.family = Some(family.clone()),
+        Property::SmallCaps(value) => style.small_caps = *value,
+        Property::Decoration {
+            underline,
+            strike,
+            overline,
+        } => {
+            style.underline = *underline;
+            style.strike = *strike;
+            style.overline = *overline;
         }
+        Property::FontSize(_)
+        | Property::LineHeight(_)
+        | Property::Opacity(_)
+        | Property::Visibility(_) => {}
     }
 }
 
@@ -245,21 +366,41 @@ fn cue_selectors(tokens: &[Token], document: bool) -> Option<Vec<CueSelector>> {
     let selectors = parse_selector_list(tokens).ok()?;
     let mut cues = Vec::new();
     for mut selector in selectors {
-        if selector.pseudo_element() != Some(&PseudoElement::Cue) {
-            if !document {
-                return None;
-            }
-            continue;
-        }
+        let region = match selector.pseudo_element() {
+            Some(PseudoElement::Cue) => false,
+            Some(PseudoElement::CueRegion) => true,
+            _ if !document => return None,
+            _ => continue,
+        };
         let specificity = selector.specificity();
         let last = selector
             .compounds
             .last_mut()
             .expect("parsed selector has a compound");
-        let target = last
-            .cue_selector
-            .take()
-            .map_or(Target::Root, |arg| Target::Node(*arg));
+        let argument = last.cue_selector.take();
+        let target = if region {
+            if let Some(argument) = argument {
+                let [compound] = argument.compounds.as_slice() else {
+                    continue;
+                };
+                let Some(id) = compound.id.clone() else {
+                    continue;
+                };
+                if *compound
+                    != (Compound {
+                        id: Some(id.clone()),
+                        ..Default::default()
+                    })
+                {
+                    continue;
+                }
+                Target::Region(Some(id))
+            } else {
+                Target::Region(None)
+            }
+        } else {
+            argument.map_or(Target::Root, |argument| Target::Node(*argument))
+        };
         last.pseudo_element = None;
         if !document
             && (selector.compounds.len() != 1 || selector.compounds[0] != Default::default())
@@ -290,11 +431,83 @@ fn trim(tokens: &[Token]) -> &[Token] {
     &tokens[..end]
 }
 
+fn style_length(tokens: &[Token]) -> Option<StyleLength> {
+    match tokens {
+        [Token::Dimension(value, unit)] if *value >= 0.0 && unit.eq_ignore_ascii_case("vh") => {
+            Some(StyleLength::ViewportHeight(*value))
+        }
+        [Token::Dimension(value, unit)] if *value >= 0.0 && unit.eq_ignore_ascii_case("vw") => {
+            Some(StyleLength::ViewportWidth(*value))
+        }
+        [Token::Number(value)] if *value != 0.0 => None,
+        _ => parse_length_raw(tokens)
+            .filter(|length| *length != Length::Auto && length.to_px(1.0, 1.0, Some(100.0)) >= 0.0)
+            .map(StyleLength::Length),
+    }
+}
+
+fn line_height(tokens: &[Token]) -> Option<LineHeight> {
+    match tokens {
+        [Token::Ident(value)] if value.eq_ignore_ascii_case("normal") => Some(LineHeight::Normal),
+        [Token::Number(value)] if *value >= 0.0 => Some(LineHeight::Factor(*value)),
+        _ => style_length(tokens).map(LineHeight::Length),
+    }
+}
+
+fn font_properties(tokens: &[Token]) -> Option<[Property; 6]> {
+    let font = parse_font_shorthand(&tokens_to_string(tokens))?;
+    let size = style_length(std::slice::from_ref(&font.size))?;
+    let height = match &font.line_height {
+        Some(value) => line_height(std::slice::from_ref(value))?,
+        None => LineHeight::Normal,
+    };
+    let family = normalize_family_list(&tokens_to_string(&font.family));
+    if family.is_empty() {
+        return None;
+    }
+    Some([
+        Property::Italic(font.italic),
+        Property::Bold(font.weight >= 600),
+        Property::SmallCaps(font.small_caps),
+        Property::FontSize(size),
+        Property::LineHeight(height),
+        Property::Family(family),
+    ])
+}
+
 fn property(declaration: &Declaration) -> Option<Property> {
     let tokens = trim(&declaration.value);
     match declaration.name.as_str() {
         "color" => parse_color(tokens).map(Property::Foreground),
         "background" | "background-color" => parse_color(tokens).map(Property::Background),
+        "font-size" => style_length(tokens).map(Property::FontSize),
+        "line-height" => line_height(tokens).map(Property::LineHeight),
+        "font-variant" | "font-variant-caps" => match tokens {
+            [Token::Ident(value)] if value.eq_ignore_ascii_case("small-caps") => {
+                Some(Property::SmallCaps(true))
+            }
+            [Token::Ident(value)] if value.eq_ignore_ascii_case("normal") => {
+                Some(Property::SmallCaps(false))
+            }
+            _ => None,
+        },
+        "opacity" => match tokens {
+            [Token::Number(value)] => Some(Property::Opacity(value.clamp(0.0, 1.0))),
+            [Token::Percentage(value)] => Some(Property::Opacity((value / 100.0).clamp(0.0, 1.0))),
+            _ => None,
+        },
+        "visibility" => match tokens {
+            [Token::Ident(value)] if value.eq_ignore_ascii_case("visible") => {
+                Some(Property::Visibility(true))
+            }
+            [Token::Ident(value)]
+                if value.eq_ignore_ascii_case("hidden")
+                    || value.eq_ignore_ascii_case("collapse") =>
+            {
+                Some(Property::Visibility(false))
+            }
+            _ => None,
+        },
         "font-weight" => match tokens {
             [Token::Ident(value)] if value.eq_ignore_ascii_case("bold") => {
                 Some(Property::Bold(true))
@@ -423,6 +636,16 @@ pub(super) fn paint_text(
     sheets: &[&CueStyleSheet],
     phase: CueTimestampPhase,
 ) -> StyledText {
+    paint_text_with_defaults(text, id, sheets, phase, TextStyle::default())
+}
+
+pub(super) fn paint_text_with_defaults(
+    text: &str,
+    id: &str,
+    sheets: &[&CueStyleSheet],
+    phase: CueTimestampPhase,
+    defaults: TextStyle,
+) -> StyledText {
     let mut doc = Document::new();
     let root = donnatella_html::webvtt::cue_style_tree(&mut doc, id, text);
     let timings = cue_timings(&doc, root, phase);
@@ -431,7 +654,7 @@ pub(super) fn paint_text(
         ..PseudoState::default()
     };
     let mut output = StyledText::default();
-    let mut stack = vec![(root, TextStyle::default())];
+    let mut stack = vec![(root, defaults)];
     let mut whitespace = false;
     while let Some((node, mut style)) = stack.pop() {
         match doc.kind(node) {
@@ -499,6 +722,66 @@ mod tests {
 
     fn paint_text(text: &str, id: &str, sheets: &[&CueStyleSheet]) -> StyledText {
         super::paint_text(text, id, sheets, CueTimestampPhase::default())
+    }
+
+    #[test]
+    fn region_rules_inherit_text_and_keep_backgrounds_and_track_styles_scoped() {
+        let doc = donnatella_html::parse("<video id=selected></video><video></video>");
+        let videos = doc.get_elements_by_tag_name("video");
+        let page = CueStyleSheet::from_document_css(
+            r#"video#selected::cue-region(#\31) {
+                font: italic small-caps bold 9px/18px sans-serif;
+                color: yellow;
+                background-color: blue;
+                opacity: .5;
+            }
+            ::cue-region(.unsupported) { visibility: hidden; }
+            ::cue(b) { font-weight: normal; }"#,
+            crate::ImageViewport {
+                width: 320.0,
+                height: Some(180.0),
+                device_pixel_ratio: 1.0,
+            },
+        );
+        let doc_styles = page.for_video(&doc, videos[0]);
+        let mut file_styles = CueStyleSheet::default();
+        file_styles.append(r"::cue-region(#\32) { color: lime; background-color: red; }");
+        let one = CueStyleSheet::region(&[&doc_styles, &file_styles], "1");
+        let two = CueStyleSheet::region(&[&doc_styles, &file_styles], "2");
+        let outside_file = CueStyleSheet::region(&[&doc_styles], "2");
+        let outside_video = CueStyleSheet::region(&[&page.for_video(&doc, videos[1])], "1");
+        assert_eq!(one.font_metrics(320.0, 180.0), (9.0, Some(18.0)));
+        assert_eq!(one.background, builtin_color("blue").unwrap());
+        assert_eq!(one.opacity, 0.5);
+        assert!(one.visible);
+        assert_eq!(two.text.foreground, builtin_color("lime").unwrap());
+        assert_eq!(two.background, builtin_color("red").unwrap());
+        assert_eq!(outside_file.text.foreground, Color::WHITE);
+        assert_eq!(outside_video.background, TextStyle::default().background);
+
+        let caption = paint_text_with_defaults(
+            "Region <b>text</b>",
+            "",
+            &[&doc_styles, &file_styles],
+            CueTimestampPhase::default(),
+            one.inherited_text().clone(),
+        );
+        assert_eq!(
+            caption.runs[0].style.foreground,
+            builtin_color("yellow").unwrap()
+        );
+        assert_eq!(
+            caption.runs[0].style.background,
+            TextStyle::default().background
+        );
+        assert!(
+            caption.runs[0].style.bold
+                && caption.runs[0].style.small_caps
+                && caption.runs[0].style.italic
+        );
+        assert!(!caption.runs[1].style.bold);
+        let ordinary = paint_text("Ordinary text", "", &[&doc_styles, &file_styles]);
+        assert_eq!(ordinary.runs[0].style, TextStyle::default());
     }
 
     #[test]

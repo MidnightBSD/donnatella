@@ -296,7 +296,7 @@ pub(crate) fn caption_frame(
                     let index = frame.regions.len();
                     frame
                         .regions
-                        .push(super::cue_settings::region_snapshot(region));
+                        .push(super::cue_settings::region_snapshot(region, &track.styles.borrow()));
                     index
                 })
             });

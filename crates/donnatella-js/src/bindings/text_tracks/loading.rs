@@ -413,7 +413,8 @@ fn append_file_cues(cap: ElCap, parsed: webvtt::ParsedTrack, ctx: &mut Context) 
     let data = track.downcast_ref::<TextTrack>().expect("markup track");
     let prototype = interfaces(ctx).cue.clone();
     let mut regions = BTreeMap::new();
-    *data.styles.borrow_mut() = Arc::new(parsed.styles);
+    let styles = Arc::new(parsed.styles);
+    *data.styles.borrow_mut() = styles.clone();
     data.cues.borrow_mut().extend(parsed.cues.into_iter().map(|cue| {
         JsObject::from_proto_and_data(
             prototype.clone(),
@@ -428,7 +429,7 @@ fn append_file_cues(cap: ElCap, parsed: webvtt::ParsedTrack, ctx: &mut Context) 
                 region: GcRefCell::new(cue.region.as_ref().map(|region| {
                     regions
                         .entry(Arc::as_ptr(region))
-                        .or_insert_with(|| super::cue_settings::parsed_region(region, ctx))
+                        .or_insert_with(|| super::cue_settings::parsed_region(region, styles.clone(), ctx))
                         .clone()
                 })),
                 owner: GcRefCell::new(Some(track.clone())),

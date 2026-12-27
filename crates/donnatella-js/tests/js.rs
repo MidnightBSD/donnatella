@@ -3902,7 +3902,7 @@ fn media_caption_frame_reflects_showing_tracks_and_live_edits_while_paused() {
     assert_eq!(frame.cues[0].text, "Updated");
     assert_eq!(frame.cues[0].settings.position, Some(75.0));
     assert_eq!(frame.regions.len(), 1);
-    assert_eq!(frame.regions[0].width, 27.0);
+    assert_eq!(frame.regions[0].settings.width, 27.0);
 }
 
 #[test]

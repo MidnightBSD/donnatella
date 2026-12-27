@@ -1,8 +1,8 @@
 //! VTTCue and VTTRegion settings.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 
-use donnatella_render::webvtt::{self, Region};
+use donnatella_render::webvtt::{self, CaptionRegion, CueStyleSheet, Region};
 
 use super::{
     Context, Finalize, FunctionObjectBuilder, GcRefCell, JsData, JsNativeError, JsObject,
@@ -18,6 +18,8 @@ struct RegionData {
     id: GcRefCell<JsString>,
     #[unsafe_ignore_trace]
     settings: RefCell<Region>,
+    #[unsafe_ignore_trace]
+    styles: Option<Arc<CueStyleSheet>>,
 }
 
 pub(super) fn install(cue: &JsObject, ctx: &mut Context) -> JsResult2<()> {
@@ -179,21 +181,23 @@ fn prototype(ctx: &Context) -> JsObject {
         .clone()
 }
 
-pub(super) fn parsed_region(settings: &Region, ctx: &Context) -> JsObject {
+pub(super) fn parsed_region(settings: &Region, styles: Arc<CueStyleSheet>, ctx: &Context) -> JsObject {
     JsObject::from_proto_and_data(
         prototype(ctx),
         RegionData {
             id: GcRefCell::new(JsString::from(settings.id.as_str())),
             settings: RefCell::new(settings.clone()),
+            styles: Some(styles),
         },
     )
 }
 
-pub(super) fn region_snapshot(object: &JsObject) -> Region {
+pub(super) fn region_snapshot(object: &JsObject, track_styles: &Arc<CueStyleSheet>) -> CaptionRegion {
     let data = object.downcast_ref::<RegionData>().expect("cue region");
-    let mut region = data.settings.borrow().clone();
-    region.id = data.id.borrow().to_std_string_lossy();
-    region
+    let mut settings = data.settings.borrow().clone();
+    settings.id = data.id.borrow().to_std_string_lossy();
+    let styles = data.styles.as_ref().unwrap_or(track_styles).clone();
+    CaptionRegion { settings, styles }
 }
 
 fn construct_region(new_target: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
@@ -209,6 +213,7 @@ fn construct_region(new_target: &JsValue, _: &[JsValue], ctx: &mut Context) -> J
         RegionData {
             id: GcRefCell::default(),
             settings: RefCell::default(),
+            styles: None,
         },
     )
     .into())

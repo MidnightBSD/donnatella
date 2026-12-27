@@ -32,8 +32,8 @@ pub mod values;
 
 pub use cascade::{compute_styles, matches_screen_media, parse_ruby_align, ComputedStyle, StyleEngine};
 pub use parse::{
-    computed_relative_rgb, expand_box, font_from_props, normalize_family_list, parse_color, parse_length, parse_length_raw,
-    split_shorthand, Color, FontSpec, Length,
+    computed_relative_rgb, expand_box, font_from_props, normalize_family_list, parse_color, parse_font_shorthand, parse_length, parse_length_raw,
+    split_shorthand, Color, FontShorthand, FontSpec, Length,
 };
 pub use parser::{parse_declarations, parse_stylesheet, ParseError, Parser};
 pub use presentational::parse_legacy_color;

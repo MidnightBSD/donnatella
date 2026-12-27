@@ -114,9 +114,14 @@ pub enum PseudoElement {
     DetailsContentBefore,
     DetailsContentAfter,
     Cue,
+    CueRegion,
 }
 
 impl PseudoElement {
+    pub(crate) fn is_webvtt(&self) -> bool {
+        matches!(self, Self::Cue | Self::CueRegion)
+    }
+
     pub fn is_details_content(&self) -> bool {
         matches!(self, Self::DetailsContent | Self::DetailsContentBefore | Self::DetailsContentAfter)
     }
@@ -288,7 +293,7 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
         return Err(SelectorError("empty compound".into()));
     };
     if ancestors.iter().any(|compound| compound.slotted.is_some() || compound.pseudo_element.as_ref()
-        .is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::Cue) || pe.is_details_content()))
+        .is_some_and(|pe| *pe == PseudoElement::Marker || pe.is_webvtt() || pe.is_details_content()))
     {
         return Err(SelectorError("pseudo-element must end the selector".into()));
     }
@@ -345,22 +350,27 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                         any = true;
                         continue;
                     }
-                    let is_cue = match p.peek() {
-                        Some(Token::Ident(name) | Token::Function(name)) => name.eq_ignore_ascii_case("cue"),
-                        _ => false,
+                    let webvtt = match p.peek() {
+                        Some(Token::Ident(name) | Token::Function(name)) if name.eq_ignore_ascii_case("cue") => {
+                            Some(PseudoElement::Cue)
+                        }
+                        Some(Token::Ident(name) | Token::Function(name)) if name.eq_ignore_ascii_case("cue-region") => {
+                            Some(PseudoElement::CueRegion)
+                        }
+                        _ => None,
                     };
-                    if is_cue {
-                        if c.pseudo_element.is_some() || c.slotted.is_some() {
-                            return Err(SelectorError("invalid ::cue chain".into()));
+                    if let Some(pseudo) = webvtt {
+                        if c.pseudo_element.is_some() || c.slotted.is_some() || p.cue_context {
+                            return Err(SelectorError("invalid WebVTT pseudo-element chain".into()));
                         }
                         if matches!(p.bump(), Some(Token::Function(_))) {
-                            c.cue_selector = Some(Box::new(parse_cue_argument(p)?));
+                            c.cue_selector = Some(Box::new(parse_cue_argument(p, pseudo == PseudoElement::Cue)?));
                         }
                         p.skip_ws();
                         if !matches!(p.peek(), None | Some(Token::Eof | Token::Delim(','))) {
-                            return Err(SelectorError("::cue must end the selector".into()));
+                            return Err(SelectorError("WebVTT pseudo-element must end the selector".into()));
                         }
-                        c.pseudo_element = Some(PseudoElement::Cue);
+                        c.pseudo_element = Some(pseudo);
                         return Ok(c);
                     }
                     let pseudo = parse_pseudo_element(p)?;
@@ -533,7 +543,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
             },
             "not" | "is" | "where" => {
                 let sels = parse_selectors(&args, p.cue_context)?;
-                if sels.iter().any(|selector| selector.pseudo_element() == Some(&PseudoElement::Cue)) {
+                if sels.iter().any(|selector| selector.pseudo_element().is_some_and(PseudoElement::is_webvtt)) {
                     return Err(SelectorError("::cue is not allowed in a pseudo-class argument".into()));
                 }
                 Ok(match name.as_str() {
@@ -590,14 +600,14 @@ fn parse_shadow_selector_argument(tokens: &[Token]) -> Result<Compound, Selector
     Ok(selector.compounds.pop().expect("one compound"))
 }
 
-fn parse_cue_argument(p: &mut SelParser) -> Result<Selector, SelectorError> {
+fn parse_cue_argument(p: &mut SelParser, cue_context: bool) -> Result<Selector, SelectorError> {
     let mut depth = 0;
     let start = p.pos;
     while let Some(token) = p.bump() {
         match token {
             Token::Function(_) | Token::Delim('(') => depth += 1,
             Token::Delim(')') if depth == 0 => {
-                let mut selectors = parse_selectors(&p.tokens[start..p.pos - 1], true)?;
+                let mut selectors = parse_selectors(&p.tokens[start..p.pos - 1], cue_context)?;
                 if selectors.len() == 1 && selectors[0].compounds.iter().all(|compound| {
                     compound.pseudo_element.is_none() && compound.slotted.is_none()
                 }) {
@@ -609,7 +619,7 @@ fn parse_cue_argument(p: &mut SelParser) -> Result<Selector, SelectorError> {
             _ => {}
         }
     }
-    Err(SelectorError("expected one selector in ::cue()".into()))
+    Err(SelectorError("expected one selector in a WebVTT pseudo-element".into()))
 }
 
 fn consume_function_args(p: &mut SelParser) -> Vec<Token> {
@@ -876,7 +886,7 @@ fn type_index(doc: &Document, el: NodeId) -> (i32, i32) {
 }
 
 fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState<'_>, scope: Option<ShadowScope>) -> bool {
-    if c.pseudo_element == Some(PseudoElement::Cue) {
+    if c.pseudo_element.as_ref().is_some_and(PseudoElement::is_webvtt) {
         return false;
     }
     if scope.is_some_and(|scope| el == scope.host)

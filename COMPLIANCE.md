@@ -1286,9 +1286,14 @@ imports or resources. Document and file cue selectors support `:past` and
 `:future` based on the timestamps before and after each node in cue-tree
 order. Captions restyle during playback and after seeking in either
 direction. Timestamp-dependent selectors ignore font declarations as the
-WebVTT cascade requires. Cue-region selectors, style animations and
-transitions, cascade layers, ruby positioning, animated region scrolling,
-and other WebVTT CSS properties remain open.
+WebVTT cascade requires. Document and file styles can target region
+containers with `::cue-region` and `::cue-region(#id)`. Active region
+cues inherit text color, decoration, and font styling from the region.
+Region styles support background color, opacity, visibility, font size,
+small caps, and line height. The region rectangle retains its WebVTT
+anchors and line-count clipping. Style animations and transitions,
+cascade layers, ruby positioning, animated region scrolling, and other
+WebVTT CSS properties remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1361,8 +1366,10 @@ tracks and confirmed that a CSS import issued no request. A video-only GTK
 check also verified linked document CSS, video selector scoping, screen
 media queries, and an inline style update while paused. A video-only GTK
 check using the WPT class-object cue fixture verified timestamp colors
-after forward and backward seeks and during uninterrupted playback. Full
-WPT visual reftests still have media and cue rendering gaps. Shared `EventTarget`
+after forward and backward seeks and during uninterrupted playback.
+A video-only check using the WPT region font fixture verified escaped
+region IDs, track-scoped styles, and a live region-ID edit. Full WPT
+visual reftests still have media and cue rendering gaps. Shared `EventTarget`
 prototype support and streaming manifests remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
