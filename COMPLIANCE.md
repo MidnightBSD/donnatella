@@ -2336,3 +2336,25 @@ customElements and MouseEvent/KeyboardEvent constructors.
 - Deliberately not sent: `Sec-Fetch-*` (bot-scoring speculative; wrong
   values are riskier than none), `Upgrade-Insecure-Requests`,
   `Connection: keep-alive` (we send `close`; connections are not reused).
+
+## Update: woff/woff2 webfont decoding
+
+- Fontconfig on the target systems only applies app fonts in sfnt form;
+  raw woff/woff2 files registered but never matched. `fontdecode.rs` now
+  converts compressed fonts before registration:
+  - **woff1** is decoded in pure Rust (header + table directory parse,
+    zlib decompress per table via flate2, sfnt rebuild with original
+    table checksums and a recomputed `head.checkSumAdjustment`).
+  - **woff2** is decoded with the system `woff2_decompress` tool when
+    present (brotli + glyf/loca transform reversal is not reimplemented);
+    without the tool the raw woff2 is registered as before, which works
+    on freetype builds with woff2 support.
+- The font cache now stores decoded sfnt under a `.font` name, invalidating
+  raw-compressed caches from earlier versions.
+- Verified: woff1-only and woff2-only `@font-face` pages render in the
+  actual font (SF Pro Display ultralight) instead of the fallback.
+- Known limitation: a `@font-face` whose CSS `font-family` alias differs
+  from the font's internal name table still does not match (fontconfig
+  indexes by internal names); apple.com uses matching names so it is
+  unaffected. Alias support needs name-table rewriting or fontconfig
+  substitution rules.

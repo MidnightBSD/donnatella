@@ -34,6 +34,7 @@ mod table_border;
 mod responsive_image;
 pub use responsive_image::{ImageViewport, SelectedImage, resolve_document_base, select_image_sources, select_image_requests, select_video_posters};
 pub mod webfont;
+pub mod fontdecode;
 
 pub use image::{DecodedImageResource, fetch_decoded_image, collect_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_favicon, decode_image, fetch_paint_resource, image_dimensions, paint_background, paint_image, Image, MarkerImages};
 

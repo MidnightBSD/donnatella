@@ -136,7 +136,10 @@ pub fn install_webfonts(
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         abs.hash(&mut h);
-        let path = dir.join(format!("{:016x}.{}", h.finish(), ext_for(&abs)));
+        // The cache always stores the decoded sfnt whatever the source
+        // format; the `.font` name also invalidates caches written by
+        // versions that stored raw woff/woff2 bytes.
+        let path = dir.join(format!("{:016x}.font", h.finish()));
         if path.exists() {
             // drop corrupt or error-page files cached by earlier runs
             let valid = std::fs::read(&path).map(|b| looks_like_font(&b)).unwrap_or(false);
@@ -150,13 +153,21 @@ pub fn install_webfonts(
                 eprintln!("[donnatella] webfont skipped (not a font file): {} <- {}", face.family, abs);
                 continue;
             }
+            // Decode woff/woff2 to sfnt: fontconfig only applies app fonts
+            // in sfnt form on the target systems. When no woff2 decoder is
+            // available the raw bytes are kept (some freetype builds read
+            // them directly).
+            let Some(bytes) = crate::fontdecode::decode_to_sfnt(&bytes) else {
+                eprintln!("[donnatella] webfont skipped (decode failed): {} <- {}", face.family, abs);
+                continue;
+            };
             if std::fs::write(&path, &bytes).is_err() {
                 continue;
             }
         }
         if fc::add_app_font(&path) {
             installed += 1;
-            eprintln!("[donnatella] webfont: {} ({}) <- {}", face.family, ext_for(&abs), abs);
+            eprintln!("[donnatella] webfont: {} <- {}", face.family, abs);
         } else {
             eprintln!("[donnatella] webfont rejected by fontconfig: {} <- {}", face.family, abs);
         }

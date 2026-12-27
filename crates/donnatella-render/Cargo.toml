@@ -10,6 +10,7 @@ donnatella-dom = { path = "../donnatella-dom" }
 donnatella-css = { path = "../donnatella-css" }
 donnatella-layout = { path = "../donnatella-layout" }
 donnatella-net = { path = "../donnatella-net" }
+flate2 = "1"
 donnatella-xml = { path = "../donnatella-xml" }
 cairo = { package = "cairo-rs", version = "0.22", features = ["png"] }
 pango = "0.22"

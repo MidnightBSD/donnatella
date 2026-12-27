@@ -563,6 +563,7 @@ dependencies = [
  "donnatella-layout",
  "donnatella-net",
  "donnatella-xml",
+ "flate2",
  "glib",
  "image",
  "pango",
