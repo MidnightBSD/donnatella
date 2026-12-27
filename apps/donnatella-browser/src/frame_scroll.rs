@@ -8,7 +8,7 @@ use donnatella_layout::BoxTree;
 use donnatella_render::{Image, ImageResources, MarkerImages, PangoMetrics};
 use gtk4::cairo::{self, ImageSurface};
 
-use crate::frames::{DividerAxis, FrameContent, FrameDivider, FrameState};
+use crate::frames::{DividerAxis, FormPaint, FrameContent, FrameDivider, FrameState};
 
 pub(crate) type Offsets = HashMap<NodeId, (Option<String>, Arc<()>, [f64; 2])>;
 pub(crate) type Rect = (f64, f64, f64, f64);
@@ -271,58 +271,87 @@ impl Scene {
         children: &[FrameContent],
         metrics: &PangoMetrics,
     ) -> Result<(ImageSurface, Option<ImageSurface>), cairo::Error> {
-        self.render_with_child_image(children, metrics, None)
+        self.render_with_child_update(children, metrics, None)
     }
 
-    pub(crate) fn render_with_child_image(
+    pub(crate) fn render_with_child_update(
         &self,
         children: &[FrameContent],
         metrics: &PangoMetrics,
-        updated: Option<(NodeId, &Image)>,
+        updated: Option<(NodeId, &FormPaint)>,
     ) -> Result<(ImageSurface, Option<ImageSurface>), cairo::Error> {
+        let update_for = |child: &FrameContent| updated.filter(|(node, _)| *node == child.slot.node)
+            .map(|(_, paint)| paint);
+        let visible_images = children.iter().map(|child| {
+            (child, update_for(child).map_or(&child.image, |paint| &paint.image))
+        });
+        let visible = self.render_phase(visible_images.clone(), metrics, false)?;
+        let alternates: Vec<_> = children.iter().map(|child| {
+            if let Some(paint) = update_for(child) {
+                paint.blink_image.clone()
+            } else {
+                child.paint.render_blink_phase(
+                    &child.document, &child.tree, &child.nested, child.offset, metrics,
+                )
+            }
+        }).collect();
+        if self.page.as_ref().is_none_or(|page| page.blink.is_none())
+            && alternates.iter().all(Option::is_none)
+        {
+            return Ok((visible, None));
+        }
+        let hidden_images = visible_images.zip(&alternates).map(|((child, image), alternate)| {
+            (child, alternate.as_ref().unwrap_or(image))
+        });
+        let hidden = match self.render_phase(hidden_images, metrics, true) {
+            Ok(surface) => Some(surface),
+            Err(error) => {
+                eprintln!("[donnatella] blink render error: {error}");
+                None
+            }
+        };
+        Ok((visible, hidden))
+    }
+
+    fn render_phase<'a>(
+        &self,
+        children: impl Iterator<Item = (&'a FrameContent, &'a Image)>,
+        metrics: &PangoMetrics,
+        hidden: bool,
+    ) -> Result<ImageSurface, cairo::Error> {
         if let Some(page) = &self.page {
             let mut images = page.images.clone();
-            for child in children {
-                let image = updated.filter(|(node, _)| *node == child.slot.node)
-                    .map_or(&child.image, |(_, image)| image);
+            for (child, image) in children {
                 images.insert(child.slot.node, image_with_scrollbars(child, image)?);
             }
-            let paint = |tree: &BoxTree, focus: &[Rect]| -> Result<_, cairo::Error> {
-                let resources = ImageResources {
-                    elements: &images, markers: &page.markers, posters: &page.posters,
-                };
-                let surface = donnatella_render::render_to_surface_with_resources(
-                    self.width, self.height, tree, resources, metrics,
-                )?;
-                for &bounds in focus {
-                    crate::image_map::paint_focus(&surface, bounds)?;
-                }
-                Ok(surface)
+            let (tree, focus) = if let Some(tree) = page.blink.as_ref().filter(|_| hidden) {
+                (tree, &page.blink_focus)
+            } else {
+                (page.tree.as_ref(), &page.focus)
             };
-            let visible = paint(&page.tree, &page.focus)?;
-            let hidden = page.blink.as_ref().and_then(|tree| match paint(tree, &page.blink_focus) {
-                Ok(surface) => Some(surface),
-                Err(error) => {
-                    eprintln!("[donnatella] blink render error: {error}");
-                    None
-                }
-            });
-            return Ok((visible, hidden));
+            let resources = ImageResources {
+                elements: &images, markers: &page.markers, posters: &page.posters,
+            };
+            let surface = donnatella_render::render_to_surface_with_resources(
+                self.width, self.height, tree, resources, metrics,
+            )?;
+            for &bounds in focus {
+                crate::image_map::paint_focus(&surface, bounds)?;
+            }
+            return Ok(surface);
         }
 
         let surface = ImageSurface::create(cairo::Format::ARgb32, self.width, self.height)?;
         let cr = cairo::Context::new(&surface)?;
         cr.set_source_rgb(1.0, 1.0, 1.0);
         cr.paint()?;
-        for child in children {
+        for (child, image) in children {
             let [x, y, width, height] = child.slot.bounds;
-            let image = updated.filter(|(node, _)| *node == child.slot.node)
-                .map_or(&child.image, |(_, image)| image);
             let image = image_with_scrollbars(child, image)?;
             donnatella_render::paint_image(&cr, &image, x, y, width, height);
         }
         paint_dividers(&surface, &self.dividers)?;
-        Ok((surface, None))
+        Ok(surface)
     }
 }
 
@@ -455,7 +484,7 @@ pub(crate) fn repaint_fragments(
             continue;
         };
         let scene = state.scene.as_ref()?;
-        match scene.render_with_child_image(&state.content, &metrics, Some((node, &paint.image))) {
+        match scene.render_with_child_update(&state.content, &metrics, Some((node, &paint))) {
             Ok(surfaces) => {
                 state.install_fragment(node, document, paint);
                 state.history.commit_fragment(node, url.clone(), update);
@@ -514,6 +543,44 @@ fn move_to(frame: &mut FrameContent, target: [f64; 2], metrics: &PangoMetrics) -
 mod tests {
     use super::*;
     use crate::{embedded, frames};
+
+    #[test]
+    fn nested_blink_phases_compose_after_scrolling_and_fragment_relayout() {
+        let child = embedded::render_embedded_document(
+            r#"<!doctype html><style>html,body{margin:0}iframe{display:block;border:0}</style>
+                <div style="height:60px"></div>
+                <iframe id="target" width="80" height="40" srcdoc="
+                    <!doctype html><body style='margin:0'>
+                    <blink style='display:block;height:20px;background:red'></blink>
+                    <div style='height:20px;background:lime'></div>
+                "></iframe><div style="height:60px"></div>"#,
+            "https://example.test/frame", "text/html", 80, 40, &|_| None,
+        ).unwrap();
+        let slot = frames::FrameSlot {
+            node: 1, name: None, src: None, bounds: [0.0, 0.0, 80.0, 40.0],
+        };
+        let mut frame = child.into_frame(slot);
+        let scene = Scene { width: 80, height: 40, page: None, dividers: Vec::new() };
+        let metrics = PangoMetrics::new();
+        let pixel = |surface: &mut ImageSurface, y: usize| -> [u8; 4] {
+            let start = y * surface.stride() as usize + 40 * 4;
+            surface.data().unwrap()[start..start + 4].try_into().unwrap()
+        };
+        let assert_phases = |(mut visible, hidden): (ImageSurface, Option<ImageSurface>)| {
+            let mut hidden = hidden.unwrap();
+            assert_eq!(pixel(&mut visible, 10), [0, 0, 255, 255]);
+            assert_eq!(pixel(&mut hidden, 10), [255; 4]);
+            assert_eq!(pixel(&mut visible, 30), [0, 255, 0, 255]);
+            assert_eq!(pixel(&mut hidden, 30), [0, 255, 0, 255]);
+        };
+
+        let (_, fragment_paint) = frame.paint_fragment("https://example.test/frame#target".into(), &metrics).unwrap();
+        assert_phases(scene.render_with_child_update(
+            std::slice::from_ref(&frame), &metrics, Some((1, &fragment_paint)),
+        ).unwrap());
+        assert!(move_to(&mut frame, [0.0, 60.0], &metrics));
+        assert_phases(scene.render(&[frame], &metrics).unwrap());
+    }
 
     #[test]
     fn wheel_moves_pixels_and_hits_together_within_the_child_viewport() {

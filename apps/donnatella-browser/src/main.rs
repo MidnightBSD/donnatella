@@ -2283,7 +2283,7 @@ fn render_frameset(
         }
     }
     let scene = frame_scroll::Scene { width: w, height: h, page: None, dividers: dividers.clone() };
-    let Ok((surface, _)) = scene.render(&content, &metrics) else { return };
+    let Ok((surface, blink)) = scene.render(&content, &metrics) else { return };
     let title = doc.document_title();
     {
         let mut state = state.lock().unwrap();
@@ -2299,7 +2299,7 @@ fn render_frameset(
     *dom_slot.lock().unwrap() = (seq, Some(doc.clone()));
     *tree_slot.lock().unwrap() = None;
     inbox().lock().unwrap().push(InboxMsg::Rendered {
-        tab_id, seq, pixels: packed_pixels(surface), blink_pixels: None,
+        tab_id, seq, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels),
         tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
         script_values: Vec::new(),
     });
@@ -3807,7 +3807,7 @@ fn repaint_child_controls(page: &Rc<RefCell<PageState>>, widget: &WebView, focus
         let node = focus.node();
         let Some(paint) = state.child(node).and_then(|frame| frame.paint_controls(&metrics)) else { return };
         let Some(scene) = &state.scene else { return };
-        let surfaces = match scene.render_with_child_image(&state.content, &metrics, Some((node, &paint.image))) {
+        let surfaces = match scene.render_with_child_update(&state.content, &metrics, Some((node, &paint))) {
             Ok(surfaces) => surfaces,
             Err(error) => {
                 eprintln!("[donnatella] child controls paint error: {error}");

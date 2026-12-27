@@ -1107,6 +1107,7 @@ pub(crate) struct FormPaint {
     tree: donnatella_layout::BoxTree,
     targets: Vec<ChildFocusTarget>,
     pub image: donnatella_render::Image,
+    pub(crate) blink_image: Option<donnatella_render::Image>,
     offset: [f64; 2],
     extent: [f64; 2],
 }
@@ -1243,8 +1244,9 @@ impl FrameContent {
         }
         let offset = self.paint.constrain_to(offset, extent);
         let image = self.paint.render(&tree, offset, metrics)?;
+        let blink_image = self.paint.render_blink_phase(&doc, &tree, &self.nested, offset, metrics);
         let targets = child_focus_targets(&doc, &tree);
-        Some(FormPaint { tree, targets, image, offset, extent })
+        Some(FormPaint { tree, targets, image, blink_image, offset, extent })
     }
 
     pub(crate) fn install_form_paint(&mut self, paint: FormPaint) {

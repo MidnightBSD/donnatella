@@ -527,8 +527,46 @@ impl ChildPaint {
     }
 
     pub(crate) fn render(&self, tree: &BoxTree, offset: [f64; 2], metrics: &PangoMetrics) -> Option<Image> {
+        self.render_with_images(tree, offset, &self.images, metrics)
+    }
+
+    pub(crate) fn render_blink_phase(
+        &self,
+        document: &Document,
+        tree: &BoxTree,
+        nested: &HashMap<NodeId, EmbeddedDocument>,
+        offset: [f64; 2],
+        metrics: &PangoMetrics,
+    ) -> Option<Image> {
+        let hidden = crate::blink::hidden_phase(document, tree);
+        let mut alternate_images = None;
+        for (&node, child) in nested {
+            if let Some(image) = child.paint.render_blink_phase(
+                &child.document, &child.tree, &child.nested, child.offset, metrics,
+            ) {
+                alternate_images.get_or_insert_with(|| self.images.clone()).insert(node, image);
+            }
+        }
+        if hidden.is_none() && alternate_images.is_none() {
+            return None;
+        }
+        self.render_with_images(
+            hidden.as_ref().unwrap_or(tree),
+            offset,
+            alternate_images.as_ref().unwrap_or(&self.images),
+            metrics,
+        )
+    }
+
+    fn render_with_images(
+        &self,
+        tree: &BoxTree,
+        offset: [f64; 2],
+        images: &HashMap<NodeId, Image>,
+        metrics: &PangoMetrics,
+    ) -> Option<Image> {
         let [width, height] = self.viewport;
-        let resources = ImageResources { elements: &self.images, markers: &self.markers, posters: &self.posters };
+        let resources = ImageResources { elements: images, markers: &self.markers, posters: &self.posters };
         let surface = donnatella_render::render_viewport_with_resources(
             width as i32, height as i32, tree, offset, resources, metrics,
         ).ok()?;
