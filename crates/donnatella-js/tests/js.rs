@@ -429,6 +429,40 @@ fn label_control_and_form_follow_tree_order_and_live_association() {
 }
 
 #[test]
+fn control_labels_are_live_indexed_node_lists() {
+    let mut e = engine_with("<!doctype html><label id=outer for=target>Before</label><label id=inner><input id=target></label><input id=other>");
+    e.eval(r#"
+        function check(ok, message) { if (!ok) throw new Error(message); }
+        var input = document.getElementById('target'), other = document.getElementById('other');
+        var outer = document.getElementById('outer'), inner = document.getElementById('inner');
+        var labels = input.labels, otherLabels = other.labels;
+        check(labels instanceof NodeList && !(labels instanceof HTMLCollection) && input.labels === labels, 'stable NodeList');
+        check(labels.length === 2 && labels[0] === outer && labels.item(1) === inner &&
+              labels.item(2) === null && labels[2] === undefined, 'indexed list');
+        check(!('outer' in labels) && labels.namedItem === undefined && Object.keys(labels).join() === '0,1', 'no named properties');
+        check([...labels].map(node => node.id).join() === 'outer,inner' && [...labels.keys()].join() === '0,1', 'iterators');
+        var visited = [];
+        labels.forEach((node, index, source) => visited.push(node === source[index]));
+        check(visited.every(Boolean) && visited.length === 2 && [...labels.entries()][0][1] === outer, 'iteration callbacks');
+        var rejected = false;
+        try { HTMLCollection.prototype.item.call(labels, 0); } catch (error) { rejected = error instanceof TypeError; }
+        check(rejected, 'collection brand');
+        outer.htmlFor = 'other';
+        check(labels.length === 1 && labels[0] === inner && otherLabels[0] === outer, 'target mutation');
+        other.type = 'hidden';
+        check(other.labels === null && otherLabels.length === 0, 'hidden input not labelable');
+        other.type = 'text';
+        check(other.labels === otherLabels && otherLabels[0] === outer, 'retained list resumes');
+        outer.remove();
+        check(otherLabels.length === 0 && Object.keys(otherLabels).length === 0, 'removal');
+        document.body.appendChild(outer);
+        check(otherLabels[0] === outer, 'reinsertion');
+        other.id = 'changed';
+        check(otherLabels.length === 0, 'control ID change');
+    "#).unwrap();
+}
+
+#[test]
 fn media_source_and_track_interfaces_reflect_content_attributes() {
     let mut e = engine_with("<!doctype html><base href='https://example.test/assets/'><audio id='a' controls preload='NONE'><source id='s' src='song.ogg'></audio><video id='v' poster='cover.png' width='320' playsinline><track id='t' kind='CAPTIONS' src='captions.vtt' srclang='en' label='English' default></video>");
     e.eval(r#"
@@ -1508,7 +1542,7 @@ fn progress_and_meter_expose_numeric_state_and_labels() {
         const p = document.getElementById('p');
         const m = document.getElementById('m');
         const initial = p.max === 10 && p.value === 0 && p.position === -1 &&
-            p.matches(':indeterminate') && p.labels.map(label => label.id).join() === 'outside,inside';
+            p.matches(':indeterminate') && Array.from(p.labels, label => label.id).join() === 'outside,inside';
         p.value = 20;
         p.max = -1;
         const clamped = p.value === 10 && p.position === 1 && !p.matches(':indeterminate') &&

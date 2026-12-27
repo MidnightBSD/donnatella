@@ -1,10 +1,9 @@
 //! DOM properties of the HTML progress and meter elements.
 
-use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsNativeError, JsResult, JsValue};
 use donnatella_dom::{Document, NodeId};
 
-use crate::bindings::{ElCap, element_obj};
+use crate::bindings::ElCap;
 
 pub(crate) fn set_number(
     args: &[JsValue],
@@ -99,17 +98,3 @@ meter_property!(min, set_min);
 meter_property!(low, set_low);
 meter_property!(high, set_high);
 meter_property!(optimum, set_optimum);
-
-pub(crate) fn labels(
-    _: &JsValue,
-    _: &[JsValue],
-    cap: &ElCap,
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let labels = cap.host.doc.borrow().labels_for(cap.node);
-    let objects = labels
-        .into_iter()
-        .map(|node| element_obj(&cap.host, node, ctx).map(JsValue::from))
-        .collect::<JsResult<Vec<_>>>()?;
-    Ok(JsArray::from_iter(objects, ctx).into())
-}

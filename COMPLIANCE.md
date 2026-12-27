@@ -1275,8 +1275,14 @@ matched 23. Both new matches cover border gaps.
   control's form owner. Browser label activation uses the same association.
   Six action reflection tests and seven label association and reflection
   tests passed from WPT `078ddfbdf` using a headless test harness shim.
-  Live label lists, scripted submission, and general constraint validation
-  remain incomplete.
+- Labelable controls expose a stable live `labels` NodeList with `item()`,
+  indexed access, and iteration. Retained lists track label and control
+  mutations, including detached trees. Hidden inputs expose `null`.
+  Twenty WPT label cases at `078ddfbdf` passed under a headless harness.
+  The runner used `appendChild()` and a direct parent assertion where the
+  fixtures use `append()` and `isConnected`. The shadow DOM and iframe
+  transfer cases were skipped. Scripted submission and general constraint
+  validation remain incomplete.
 - `input[list]` can show prefix-matched datalist options in a GTK popup;
   Up/Down moves the highlighted option, Enter accepts it, and Escape closes
   the popup. A pointer click also accepts an option. An isolated GTK test

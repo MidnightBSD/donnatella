@@ -44,7 +44,6 @@ pub(super) fn install(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
             Some(set_default_value as Method),
         ),
         ("form", form as Method, None),
-        ("labels", crate::gauge::labels as Method, None),
     ] {
         let get = function(cap, get, ctx);
         let set = set.map(|set| function(cap, set, ctx));

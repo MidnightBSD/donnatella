@@ -250,7 +250,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let (
         is_dialog, has_open, is_image, is_canvas, is_progress, is_meter,
-        is_output, is_form, is_label, is_input, is_datalist, is_option, is_select,
+        is_output, is_form, is_label, is_input, is_datalist, is_option, is_select, has_labels,
     ) = {
         let doc = host.doc.borrow();
         let is_dialog = doc.is_html_element(node, "dialog");
@@ -268,6 +268,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "datalist"),
             doc.is_html_element(node, "option"),
             doc.is_html_element(node, "select"),
+            doc.is_labelable(node) || doc.is_html_element(node, "input"),
         )
     };
     let prototype = if is_image {
@@ -422,6 +423,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("control", el_get_labeled_control, None)?;
             accessor("form", el_get_label_form, None)?;
         }
+        if has_labels {
+            accessor("labels", table::labels, None)?;
+        }
         if metadata == Some(metadata::Interface::Legend) {
             accessor("form", el_get_legend_form, None)?;
         }
@@ -437,7 +441,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if is_progress || is_meter {
             use crate::gauge;
             accessor("max", gauge::max, Some(gauge::set_max))?;
-            accessor("labels", gauge::labels, None)?;
             if is_progress {
                 accessor("position", gauge::position, None)?;
             } else {

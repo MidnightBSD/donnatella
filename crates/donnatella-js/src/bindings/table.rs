@@ -1,6 +1,6 @@
 //! HTML table collections and index-based edits.
 
-use super::{arg_string, element_native, nf, node_to_js, ElCap, ElementCapture, ElementData, JsResult2};
+use super::{arg_string, element_native, element_obj, nf, node_to_js, ElCap, ElementCapture, ElementData, JsResult2};
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::{builtins::{JsArray, JsProxy, JsWeakMap}, FunctionObjectBuilder, JsObject};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
@@ -232,6 +232,7 @@ enum Collection {
     Cells,
     Bodies,
     DatalistOptions,
+    Labels,
     Classes(Vec<String>),
 }
 
@@ -248,7 +249,14 @@ fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
 }
 
 impl Collection {
+    fn is_node_list(&self) -> bool {
+        matches!(self, Self::Labels)
+    }
+
     fn members(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
+        if self.is_node_list() {
+            return doc.labels_for(root);
+        }
         if let Self::Classes(classes) = self {
             if classes.is_empty() {
                 return Vec::new();
@@ -315,7 +323,7 @@ impl CollectionBinding {
     }
 
     fn named(&self, name: &str) -> Option<NodeId> {
-        if name.is_empty() {
+        if name.is_empty() || self.kind.is_node_list() {
             return None;
         }
         let cap = self.cap.resolved();
@@ -345,30 +353,17 @@ impl CollectionBinding {
 #[derive(Trace, Finalize, JsData)]
 struct CollectionInterface {
     prototype: JsObject,
+    node_list_prototype: JsObject,
     instances: JsWeakMap,
+    label_lists: JsWeakMap,
     reflect: JsObject,
 }
 
 pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
-    let prototype = JsObject::with_object_proto(ctx.intrinsics());
-    let constructor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|_, _, _| {
-        Err(JsNativeError::typ().with_message("Illegal constructor").into())
-    })).name(js_string!("HTMLCollection")).constructor(true).build();
-    constructor.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(prototype.clone()).build(), ctx)?;
-    prototype.define_property_or_throw(js_string!("constructor"), PropertyDescriptor::builder().value(constructor.clone()).writable(true).configurable(true).build(), ctx)?;
-    prototype.define_property_or_throw(JsSymbol::to_string_tag(), PropertyDescriptor::builder().value(js_string!("HTMLCollection")).configurable(true).build(), ctx)?;
-    let length = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(collection_proto_length))
-        .name(js_string!("get length")).build();
-    prototype.define_property_or_throw(js_string!("length"), PropertyDescriptor::builder().get(length).enumerable(true).configurable(true).build(), ctx)?;
-    for (name, function) in [("item", collection_proto_item as fn(&JsValue, &[JsValue], &mut Context) -> JsResult2<JsValue>), ("namedItem", collection_proto_named_item)] {
-        let value = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(function))
-            .name(js_string!(name)).length(1).build();
-        prototype.define_property_or_throw(js_string!(name), PropertyDescriptor::builder().value(value).writable(true).enumerable(true).configurable(true).build(), ctx)?;
-    }
-    let iterator = ctx.intrinsics().constructors().array().prototype().get(JsSymbol::iterator(), ctx)?;
-    prototype.define_property_or_throw(JsSymbol::iterator(), PropertyDescriptor::builder().value(iterator).writable(true).configurable(true).build(), ctx)?;
-    ctx.register_global_property(js_string!("HTMLCollection"), constructor, boa_engine::property::Attribute::WRITABLE | boa_engine::property::Attribute::CONFIGURABLE)?;
+    let prototype = install_collection_prototype(ctx, "HTMLCollection", false)?;
+    let node_list_prototype = install_collection_prototype(ctx, "NodeList", true)?;
     let instances = JsWeakMap::new(ctx);
+    let label_lists = JsWeakMap::new(ctx);
     let reflect = JsObject::with_null_proto();
     let built_in = ctx.global_object().get(js_string!("Reflect"), ctx)?.as_object().expect("Reflect");
     for name in ["get", "getOwnPropertyDescriptor", "set", "deleteProperty", "defineProperty"] {
@@ -376,25 +371,62 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         let function = built_in.get(key.clone(), ctx)?;
         reflect.create_data_property_or_throw(key, function, ctx)?;
     }
-    ctx.insert_data(CollectionInterface { prototype, instances, reflect });
+    ctx.insert_data(CollectionInterface { prototype, node_list_prototype, instances, label_lists, reflect });
     Ok(())
 }
 
-fn collection_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<CollectionBinding> {
-    let object = this.as_object().ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLCollection receiver"))?;
+fn install_collection_prototype(ctx: &mut Context, name: &'static str, node_list: bool) -> JsResult2<JsObject> {
+    let prototype = JsObject::with_object_proto(ctx.intrinsics());
+    let constructor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|_, _, _| {
+        Err(JsNativeError::typ().with_message("Illegal constructor").into())
+    })).name(js_string!(name)).constructor(true).build();
+    constructor.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(prototype.clone()).build(), ctx)?;
+    prototype.define_property_or_throw(js_string!("constructor"), PropertyDescriptor::builder().value(constructor.clone()).writable(true).configurable(true).build(), ctx)?;
+    prototype.define_property_or_throw(JsSymbol::to_string_tag(), PropertyDescriptor::builder().value(js_string!(name)).configurable(true).build(), ctx)?;
+    let length = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(move |this, _, ctx| {
+        let slots = collection_receiver(this, node_list, ctx)?;
+        Ok((slots.members().len() as u32).into())
+    }))
+        .name(js_string!("get length")).build();
+    prototype.define_property_or_throw(js_string!("length"), PropertyDescriptor::builder().get(length).enumerable(true).configurable(true).build(), ctx)?;
+    let item = NativeFunction::from_copy_closure(move |this, args, ctx| {
+        collection_item(args, &collection_receiver(this, node_list, ctx)?, ctx)
+    });
+    let item = FunctionObjectBuilder::new(ctx.realm(), item).name(js_string!("item")).length(1).build();
+    prototype.define_property_or_throw(js_string!("item"), PropertyDescriptor::builder().value(item).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    let array_prototype = ctx.intrinsics().constructors().array().prototype();
+    if node_list {
+        for method in ["entries", "keys", "values", "forEach"] {
+            let value = array_prototype.get(js_string!(method), ctx)?;
+            prototype.define_property_or_throw(js_string!(method), PropertyDescriptor::builder().value(value).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+        }
+    } else {
+        let method = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(collection_proto_named_item))
+            .name(js_string!("namedItem")).length(1).build();
+        prototype.define_property_or_throw(js_string!("namedItem"), PropertyDescriptor::builder().value(method).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    }
+    let iterator = array_prototype.get(JsSymbol::iterator(), ctx)?;
+    prototype.define_property_or_throw(JsSymbol::iterator(), PropertyDescriptor::builder().value(iterator).writable(true).configurable(true).build(), ctx)?;
+    ctx.register_global_property(js_string!(name), constructor, boa_engine::property::Attribute::WRITABLE | boa_engine::property::Attribute::CONFIGURABLE)?;
+    Ok(prototype)
+}
+
+fn collection_receiver(this: &JsValue, node_list: bool, ctx: &mut Context) -> JsResult2<CollectionBinding> {
+    let error = || JsNativeError::typ().with_message("Invalid DOM collection receiver");
+    let object = this.as_object().ok_or_else(error)?;
     let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
-    let target = instances.get(&object, ctx)?.as_object().ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLCollection receiver"))?;
+    let target = instances.get(&object, ctx)?.as_object().ok_or_else(error)?;
     let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data").clone();
+    if data.kind.is_node_list() != node_list {
+        return Err(error().into());
+    }
     Ok(data)
 }
-fn collection_proto_length(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    collection_length(this, args, &collection_receiver(this, ctx)?, ctx)
-}
-fn collection_proto_item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    collection_item(this, args, &collection_receiver(this, ctx)?, ctx)
-}
 fn collection_proto_named_item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    collection_named_item(this, args, &collection_receiver(this, ctx)?, ctx)
+    let data = collection_receiver(this, false, ctx)?;
+    required_argument(args)?;
+    let name = arg_string(args, 0, ctx)?;
+    data.value(data.named(&name), JsValue::null(), ctx)
 }
 
 fn is_html_space(ch: char) -> bool {
@@ -406,13 +438,29 @@ pub(super) fn class_collection(cap: &ElCap, name: &str, ctx: &mut Context) -> Js
     new_collection(cap, Collection::Classes(classes), ctx)
 }
 
+pub(super) fn labels(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if !cap.host.doc.borrow().is_labelable(cap.node) {
+        return Ok(JsValue::null());
+    }
+    let element = element_obj(&cap.host, cap.node, ctx)?;
+    let label_lists = ctx.get_data::<CollectionInterface>().expect("collection interface").label_lists.clone();
+    let cached = label_lists.get(&element, ctx)?;
+    if !cached.is_undefined() {
+        return Ok(cached);
+    }
+    let list = new_collection(cap, Collection::Labels, ctx)?;
+    label_lists.set(&element, list.clone(), ctx)?;
+    Ok(list)
+}
+
 fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
     let data = CollectionBinding {
         cap: cap.capture(),
         kind,
     };
-    let prototype = ctx.get_data::<CollectionInterface>().expect("collection interface").prototype.clone();
-    let target = JsObject::from_proto_and_data(prototype, data.clone());
+    let interface = ctx.get_data::<CollectionInterface>().expect("collection interface");
+    let prototype = if data.kind.is_node_list() { &interface.node_list_prototype } else { &interface.prototype };
+    let target = JsObject::from_proto_and_data(prototype.clone(), data);
     let proxy: JsObject = JsProxy::builder(target.clone())
         .get(collection_get)
         .has(collection_has)
@@ -432,34 +480,13 @@ fn collection_prevent_extensions(_: &JsValue, _: &[JsValue], _: &mut Context) ->
     Ok(false.into())
 }
 
-fn collection_length(
-    _: &JsValue,
-    _: &[JsValue],
-    data: &CollectionBinding,
-    _: &mut Context,
-) -> JsResult2<JsValue> {
-    Ok(JsValue::from(data.members().len() as u32))
-}
-
 fn collection_item(
-    _: &JsValue,
     args: &[JsValue],
     data: &CollectionBinding,
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
     let index = required_argument(args)?.to_u32(ctx)? as usize;
     data.value(data.members().get(index).copied(), JsValue::null(), ctx)
-}
-
-fn collection_named_item(
-    _: &JsValue,
-    args: &[JsValue],
-    data: &CollectionBinding,
-    ctx: &mut Context,
-) -> JsResult2<JsValue> {
-    required_argument(args)?;
-    let name = arg_string(args, 0, ctx)?;
-    data.value(data.named(&name), JsValue::null(), ctx)
 }
 
 fn collection_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
@@ -520,7 +547,7 @@ fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     let members = data.kind.members(&doc, cap.node);
     let mut keys: Vec<JsValue> = (0..members.len()).map(|i| JsString::from(i.to_string()).into()).collect();
     let mut names = Vec::<String>::new();
-    for node in members {
+    for node in members.into_iter().filter(|_| !data.kind.is_node_list()) {
         for (attribute, allowed) in [("id", true), ("name", doc.element_namespace(node) == Some(&Namespace::Html))] {
             if allowed {
                 if let Some(name) = doc.get_attribute(node, attribute).filter(|s| !s.is_empty()) {
