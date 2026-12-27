@@ -1422,7 +1422,7 @@ Window handler forms, URL pairs, a subsequent fragment change from an
 event handler, and unchanged POST request counts across resize. Child
 history remains open, so assign and replace use the same navigation path.
 Child storage and network APIs, cross-frame window access, nested
-browsing contexts, and draggable borders remain open.
+browsing contexts remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open
@@ -1462,6 +1462,16 @@ track paging. A covering link retains paint and pointer priority over the
 scrollbar.
 Wheel and keyboard scrolling continue to use the same child offsets and
 handoff behavior.
+
+Frameset tracks expose draggable 6 px divider hit regions and a native-style
+raised divider. Dragging a divider adjusts the adjacent track groups while
+preserving the proportions of tracks on each side; nested framesets maintain
+independent row and column overrides. A divider is disabled when either
+adjacent frame subtree carries `noresize`. A private GTK/Xvfb fixture moved a
+nested row divider and verified the changed child viewport split; geometry
+tests cover nested track independence, `noresize`, and preserving the other
+track proportions. Frame children stay in their existing runtime contexts
+through the relayout, so current child offsets and scripts are retained.
 
 ## Legacy applet fallback
 

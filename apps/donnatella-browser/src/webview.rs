@@ -59,6 +59,7 @@ pub struct PageState {
     /// Child browsing contexts created by ordinary `<iframe>` elements.
     pub(crate) iframe_frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) scrollbar_drag: Option<crate::frame_scroll::ScrollbarDrag>,
+    pub(crate) divider_drag: Option<crate::frames::DividerDrag>,
 
 }
 

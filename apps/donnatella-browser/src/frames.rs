@@ -66,6 +66,41 @@ pub(crate) struct FrameSlot {
     pub bounds: [f64; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DividerAxis { Columns, Rows }
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FrameDivider {
+    pub frameset: NodeId,
+    pub axis: DividerAxis,
+    pub boundary: usize,
+    /// The line where adjacent tracks meet, in parent viewport coordinates.
+    pub coordinate: f64,
+    /// Span of the other axis, in parent viewport coordinates.
+    pub start: f64,
+    pub end: f64,
+    pub track_count: usize,
+    pub track_sizes: Vec<f64>,
+    pub container: [f64; 4],
+    pub resizable: bool,
+    pub bounds: [f64; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DividerDrag {
+    pub frameset: NodeId,
+    pub axis: DividerAxis,
+    pub boundary: usize,
+    pub origin: [f64; 4],
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TrackOverride {
+    pub columns: Option<Vec<f64>>,
+    pub rows: Option<Vec<f64>>,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Track { Pixels(f64), Percent(f64), Relative(f64) }
 
@@ -112,21 +147,76 @@ fn track_sizes(spec: &[Track], available: f64) -> Vec<f64> {
     out
 }
 
-/// Lay out nested framesets in row-major order without manufacturing frames
-/// for missing cells. Borders and interactive resizing are not yet included.
-pub(crate) fn frame_slots(doc: &Document, width: f64, height: f64) -> Option<Vec<FrameSlot>> {
-    fn visit(doc: &Document, set: NodeId, bounds: [f64; 4], out: &mut Vec<FrameSlot>) {
-        let cols = track_sizes(&tracks(doc.get_attribute(set, "cols")), bounds[2]);
-        let rows = track_sizes(&tracks(doc.get_attribute(set, "rows")), bounds[3]);
+fn track_sizes_overridden(spec: &[Track], available: f64, override_values: Option<&[f64]>) -> Vec<f64> {
+    if let Some(values) = override_values.filter(|values| values.len() == spec.len()) {
+        let total: f64 = values.iter().map(|v| v.max(0.0)).sum();
+        if total > 0.0 {
+            return values.iter().map(|v| available.max(0.0) * v.max(0.0) / total).collect();
+        }
+    }
+    track_sizes(spec, available)
+}
+
+fn subtree_frames_resizable(doc: &Document, node: NodeId) -> bool {
+    if doc.is_html_element(node, "frame") {
+        return !doc.has_attribute(node, "noresize");
+    }
+    doc.children(node).iter().copied().filter(|&child| {
+        doc.is_html_element(child, "frame") || doc.is_html_element(child, "frameset")
+    }).all(|child| subtree_frames_resizable(doc, child))
+}
+
+/// Lay out nested framesets, exposing track dividers alongside frame slots.
+pub(crate) fn frame_layout(
+    doc: &Document,
+    width: f64,
+    height: f64,
+    overrides: &HashMap<NodeId, TrackOverride>,
+) -> Option<(Vec<FrameSlot>, Vec<FrameDivider>)> {
+    fn visit(
+        doc: &Document, set: NodeId, bounds: [f64; 4], overrides: &HashMap<NodeId, TrackOverride>,
+        out: &mut Vec<FrameSlot>, dividers: &mut Vec<FrameDivider>,
+    ) {
+        let custom = overrides.get(&set);
+        let column_tracks = tracks(doc.get_attribute(set, "cols"));
+        let row_tracks = tracks(doc.get_attribute(set, "rows"));
+        let cols = track_sizes_overridden(&column_tracks, bounds[2], custom.and_then(|v| v.columns.as_deref()));
+        let rows = track_sizes_overridden(&row_tracks, bounds[3], custom.and_then(|v| v.rows.as_deref()));
         let children = doc.children(set).iter().copied().filter(|&id| {
             doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
-        });
-        for (index, child) in children.take(cols.len().saturating_mul(rows.len())).enumerate() {
+        }).take(cols.len().saturating_mul(rows.len())).collect::<Vec<_>>();
+        for boundary in 1..cols.len() {
+            let adjacent = (0..rows.len()).filter_map(|row| {
+                let left_index = row * cols.len() + boundary - 1;
+                let right_index = row * cols.len() + boundary;
+                Some((children.get(left_index)?, children.get(right_index)?))
+            });
+            let resizable = adjacent.into_iter().all(|(a, b)| subtree_frames_resizable(doc, *a) && subtree_frames_resizable(doc, *b));
+            let coordinate = bounds[0] + cols[..boundary].iter().sum::<f64>();
+            dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Columns, boundary, coordinate,
+                start: bounds[1], end: bounds[1] + bounds[3], resizable,
+                track_count: cols.len(), track_sizes: cols.clone(), container: bounds,
+                bounds: [coordinate - 3.0, bounds[1], 6.0, bounds[3]] });
+        }
+        for boundary in 1..rows.len() {
+            let adjacent = (0..cols.len()).filter_map(|column| {
+                let above_index = (boundary - 1) * cols.len() + column;
+                let below_index = boundary * cols.len() + column;
+                Some((children.get(above_index)?, children.get(below_index)?))
+            });
+            let resizable = adjacent.into_iter().all(|(a, b)| subtree_frames_resizable(doc, *a) && subtree_frames_resizable(doc, *b));
+            let coordinate = bounds[1] + rows[..boundary].iter().sum::<f64>();
+            dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Rows, boundary, coordinate,
+                start: bounds[0], end: bounds[0] + bounds[2], resizable,
+                track_count: rows.len(), track_sizes: rows.clone(), container: bounds,
+                bounds: [bounds[0], coordinate - 3.0, bounds[2], 6.0] });
+        }
+        for (index, child) in children.into_iter().enumerate() {
             let column = index % cols.len();
             let row = index / cols.len();
             let cell = [bounds[0] + cols[..column].iter().sum::<f64>(), bounds[1] + rows[..row].iter().sum::<f64>(), cols[column], rows[row]];
             if doc.is_html_element(child, "frameset") {
-                visit(doc, child, cell, out);
+                visit(doc, child, cell, overrides, out, dividers);
             } else {
                 out.push(FrameSlot { node: child, name: doc.get_attribute(child, "name").map(str::to_owned), src: doc.get_attribute(child, "src").map(str::to_owned), bounds: cell });
             }
@@ -134,8 +224,14 @@ pub(crate) fn frame_slots(doc: &Document, width: f64, height: f64) -> Option<Vec
     }
     let root = frameset(doc)?;
     let mut out = Vec::new();
-    visit(doc, root, [0.0, 0.0, width.max(0.0), height.max(0.0)], &mut out);
-    Some(out)
+    let mut dividers = Vec::new();
+    visit(doc, root, [0.0, 0.0, width.max(0.0), height.max(0.0)], overrides, &mut out, &mut dividers);
+    Some((out, dividers))
+}
+
+/// Convenience wrapper for callers that only need child rectangles.
+pub(crate) fn frame_slots(doc: &Document, width: f64, height: f64) -> Option<Vec<FrameSlot>> {
+    frame_layout(doc, width, height, &HashMap::new()).map(|(slots, _)| slots)
 }
 
 #[cfg(test)]
@@ -163,6 +259,33 @@ mod geometry_tests {
         let slots = frame_slots(&doc, 400., 200.).unwrap();
         assert_eq!(slots[1].bounds, [0., 100., 400., 100.]);
         assert_eq!(slots[1].name.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn nested_framesets_expose_independent_resizable_tracks_and_noresize() {
+        let doc = donnatella_html::parse("<frameset cols='100,*'><frame noresize><frameset rows='*,*'><frame><frame></frameset></frameset>");
+        let (slots, dividers) = frame_layout(&doc, 500.0, 300.0, &HashMap::new()).unwrap();
+        assert_eq!(slots.len(), 3);
+        assert_eq!(dividers.len(), 2);
+        assert!(!dividers.iter().find(|d| d.axis == DividerAxis::Columns).unwrap().resizable);
+        let nested = dividers.iter().find(|d| d.axis == DividerAxis::Rows).unwrap();
+        assert!(nested.resizable);
+        assert_eq!(nested.container, [100.0, 0.0, 400.0, 300.0]);
+    }
+
+    #[test]
+    fn divider_resize_preserves_other_tracks_and_updates_nested_geometry() {
+        let doc = donnatella_html::parse("<frameset cols='100,25%,*'><frame><frameset rows='*,*'><frame><frame></frameset><frame></frameset>");
+        let (_, dividers) = frame_layout(&doc, 800.0, 600.0, &HashMap::new()).unwrap();
+        let (frameset, axis, boundary, origin) = dividers.iter().find(|d| d.axis == DividerAxis::Columns)
+            .map(|d| (d.frameset, d.axis, d.boundary, d.container)).unwrap();
+        let mut state = FrameState { generation: 9, presented: 9, dividers, ..Default::default() };
+        let drag = DividerDrag { frameset, axis, boundary, origin, generation: 9 };
+        assert!(state.resize_divider(drag, 180.0));
+        let (slots, _) = frame_layout(&doc, 800.0, 600.0, &state.track_overrides).unwrap();
+        assert_eq!(slots[0].bounds[2], 180.0);
+        assert!((slots[1].bounds[0] - 180.0).abs() < 0.001);
+        assert!((slots[1].bounds[2] / slots[3].bounds[2] - 200.0 / 500.0).abs() < 0.001);
     }
 }
 
@@ -474,6 +597,8 @@ pub(crate) struct FrameState {
     pub inline_sources: HashMap<NodeId, InlineSource>,
     pub inline_posts: InlinePosts,
     pub scene: Option<crate::frame_scroll::Scene>,
+    pub dividers: Vec<FrameDivider>,
+    pub track_overrides: HashMap<NodeId, TrackOverride>,
     pub presented: u64,
     presented_documents: HashMap<NodeId, Arc<()>>,
     pub reset_on_render: HashSet<NodeId>,
@@ -518,6 +643,46 @@ pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y:
 }
 
 impl FrameState {
+    pub(crate) fn resize_divider(&mut self, drag: DividerDrag, coordinate: f64) -> bool {
+        if self.generation != drag.generation {
+            return false;
+        }
+        let Some(divider) = self.dividers.iter().find(|divider| {
+            divider.frameset == drag.frameset && divider.axis == drag.axis
+                && divider.boundary == drag.boundary && divider.resizable
+        }) else { return false };
+        let axis = match drag.axis { DividerAxis::Columns => 0, DividerAxis::Rows => 1 };
+        let start = drag.origin[axis];
+        let length = drag.origin[axis + 2];
+        if length <= 0.0 { return false; }
+        // The first pass supports the common two-track resizing case. For
+        // larger grids, retain all existing proportions on either side.
+        let before = (coordinate - start).clamp(8.0, (length - 8.0).max(8.0));
+        let fraction = before / length;
+        let values = if drag.axis == DividerAxis::Columns {
+            self.track_overrides.get(&drag.frameset).and_then(|v| v.columns.clone())
+        } else {
+            self.track_overrides.get(&drag.frameset).and_then(|v| v.rows.clone())
+        };
+        let count = values.as_ref().map_or(divider.track_count, Vec::len);
+        if drag.boundary == 0 || drag.boundary >= count { return false; }
+        let values = values.unwrap_or_else(|| divider.track_sizes.clone());
+        let left_sum: f64 = values[..drag.boundary].iter().sum();
+        let right_sum: f64 = values[drag.boundary..].iter().sum();
+        if left_sum <= 0.0 || right_sum <= 0.0 { return false; }
+        let mut resized = values;
+        let total: f64 = resized.iter().sum();
+        let left_target = total * fraction;
+        let right_target = total - left_target;
+        for value in &mut resized[..drag.boundary] { *value *= left_target / left_sum; }
+        for value in &mut resized[drag.boundary..] { *value *= right_target / right_sum; }
+        let override_entry = self.track_overrides.entry(drag.frameset).or_default();
+        if drag.axis == DividerAxis::Columns { override_entry.columns = Some(resized); }
+        else { override_entry.rows = Some(resized); }
+        let _ = divider;
+        true
+    }
+
     pub(crate) fn update_inline_sources(&mut self, doc: &Document, slots: &[FrameSlot]) {
         let next = slots.iter().filter_map(|slot| {
             Some((slot.node, InlineSource::read(doc, slot.node)?))
@@ -913,7 +1078,7 @@ mod navigation_tests {
         let mut state = FrameState {
             slots: vec![slot.clone()],
             content: vec![frame],
-            scene: Some(crate::frame_scroll::Scene { width: 200, height: 100, page: None }),
+            scene: Some(crate::frame_scroll::Scene { width: 200, height: 100, page: None, dividers: Vec::new() }),
             ..Default::default()
         };
         state.inline_posts.update_targets(&host, std::slice::from_ref(&slot));

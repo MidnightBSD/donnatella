@@ -8,7 +8,7 @@ use donnatella_layout::BoxTree;
 use donnatella_render::{Image, ImageResources, MarkerImages, PangoMetrics};
 use gtk4::cairo::{self, ImageSurface};
 
-use crate::frames::{FrameContent, FrameState};
+use crate::frames::{DividerAxis, FrameContent, FrameDivider, FrameState};
 
 pub(crate) type Offsets = HashMap<NodeId, (Option<String>, [f64; 2])>;
 pub(crate) type Rect = (f64, f64, f64, f64);
@@ -252,6 +252,7 @@ pub(crate) struct Scene {
     pub(crate) width: i32,
     pub(crate) height: i32,
     pub(crate) page: Option<PagePaint>,
+    pub(crate) dividers: Vec<FrameDivider>,
 }
 
 pub(crate) struct PagePaint {
@@ -320,8 +321,33 @@ impl Scene {
             let image = image_with_scrollbars(child, image)?;
             donnatella_render::paint_image(&cr, &image, x, y, width, height);
         }
+        paint_dividers(&surface, &self.dividers)?;
         Ok((surface, None))
     }
+}
+
+fn paint_dividers(surface: &ImageSurface, dividers: &[FrameDivider]) -> Result<(), cairo::Error> {
+    if dividers.is_empty() { return Ok(()); }
+    let cr = cairo::Context::new(surface)?;
+    for divider in dividers {
+        let [x, y, width, height] = divider.bounds;
+        if divider.axis == DividerAxis::Columns {
+            cr.set_source_rgb(0.86, 0.87, 0.88);
+            cr.rectangle(x, y, 2.0, height);
+            cr.fill()?;
+            cr.set_source_rgb(0.55, 0.57, 0.60);
+            cr.rectangle(x + 2.0, y, 2.0, height);
+            cr.fill()?;
+        } else {
+            cr.set_source_rgb(0.86, 0.87, 0.88);
+            cr.rectangle(x, y, width, 2.0);
+            cr.fill()?;
+            cr.set_source_rgb(0.55, 0.57, 0.60);
+            cr.rectangle(x, y + 2.0, width, 2.0);
+            cr.fill()?;
+        }
+    }
+    Ok(())
 }
 
 fn image_with_scrollbars(frame: &FrameContent, image: &Image) -> Result<Image, cairo::Error> {

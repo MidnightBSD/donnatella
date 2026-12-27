@@ -1108,6 +1108,7 @@ fn make_tab(
         frame_focus: None,
         iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         scrollbar_drag: None,
+        divider_drag: None,
         forms: FormState::default(),
         keyboard_tip: None,
         datalist: None,
@@ -1152,6 +1153,7 @@ fn make_tab(
         let widget = webview.downgrade();
         move || {
             page.borrow_mut().scrollbar_drag = None;
+            page.borrow_mut().divider_drag = None;
             if let Some(widget) = widget.upgrade() {
                 widget.set_cursor_from_name(None);
             }
@@ -1489,9 +1491,10 @@ struct LivePage {
 }
 
 fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) -> RenderRequest {
-    let p = page.borrow();
+    let mut p = page.borrow_mut();
     let seq = p.render_seq.get() + 1;
     p.render_seq.set(seq);
+    if let Some(drag) = p.divider_drag.as_mut() { drag.generation = seq; }
     p.frames.lock().unwrap().generation = seq;
     let (iframe_urls, inline_sources, inline_posts, child_epochs, child_offsets, child_forms) = {
         let mut state = p.iframe_frames.lock().unwrap();
@@ -1994,6 +1997,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let scene = frame_scroll::Scene {
             width: paint_width,
             height,
+            dividers: Vec::new(),
             page: Some(frame_scroll::PagePaint {
                 tree: tree.clone(), blink, images, markers, posters, focus, blink_focus,
             }),
@@ -2158,7 +2162,8 @@ fn render_frameset(
 ) {
     let w = (width.ceil() as i32).clamp(1, 4096);
     let h = (height.ceil() as i32).clamp(1, 4096);
-    let Some(slots) = frames::frame_slots(doc, f64::from(w), f64::from(h)) else { return };
+    let overrides = state.lock().unwrap().track_overrides.clone();
+    let Some((slots, dividers)) = frames::frame_layout(doc, f64::from(w), f64::from(h), &overrides) else { return };
     children.retain(|node| slots.iter().any(|slot| slot.node == node));
     let (urls, offsets, posts, forms, epochs) = {
         let state = state.lock().unwrap();
@@ -2216,7 +2221,7 @@ fn render_frameset(
             content.push(frame);
         }
     }
-    let scene = frame_scroll::Scene { width: w, height: h, page: None };
+    let scene = frame_scroll::Scene { width: w, height: h, page: None, dividers: dividers.clone() };
     let Ok((surface, _)) = scene.render(&content, &metrics) else { return };
     let title = doc.get_elements_by_tag_name("title").first().map(|&id| doc.text_content(id)).unwrap_or_default();
     {
@@ -2224,6 +2229,7 @@ fn render_frameset(
         if state.generation != seq { return; }
         state.inline_posts.update_targets(doc, &slots);
         state.slots = slots;
+        state.dividers = dividers;
         state.reset_on_render.clear();
         state.scene = Some(scene);
         state.content = content;
@@ -3130,6 +3136,50 @@ fn child_scrollbar_at(
     Some((frames::Focus::Inline(hit.node), state.generation, hit))
 }
 
+fn frame_divider_at(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> Option<(frames::FrameDivider, u64)> {
+    let state = page.borrow().frames.clone();
+    let state = state.lock().unwrap();
+    (state.presented == state.generation).then(|| {
+        state.dividers.iter().find(|divider| divider.resizable
+            && x >= divider.bounds[0] && y >= divider.bounds[1]
+            && x <= divider.bounds[0] + divider.bounds[2]
+            && y <= divider.bounds[1] + divider.bounds[3])
+            .cloned().map(|divider| (divider, state.generation))
+    }).flatten()
+}
+
+fn begin_frame_divider_drag(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64) -> bool {
+    let Some((divider, generation)) = frame_divider_at(page, x, y) else { return false };
+    page.borrow_mut().divider_drag = Some(frames::DividerDrag {
+        frameset: divider.frameset,
+        axis: divider.axis,
+        boundary: divider.boundary,
+        origin: divider.container,
+        generation,
+    });
+    widget.set_cursor_from_name(Some(match divider.axis {
+        frames::DividerAxis::Columns => "col-resize",
+        frames::DividerAxis::Rows => "row-resize",
+    }));
+    true
+}
+
+fn drag_frame_divider(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64) -> bool {
+    let Some(drag) = page.borrow().divider_drag else { return false };
+    let coordinate = match drag.axis { frames::DividerAxis::Columns => x, frames::DividerAxis::Rows => y };
+    let changed = page.borrow().frames.lock().unwrap().resize_divider(drag, coordinate);
+    if changed {
+        rerender_page(page);
+    } else {
+        page.borrow_mut().divider_drag = None;
+    }
+    widget.set_cursor_from_name(Some(match drag.axis {
+        frames::DividerAxis::Columns => "col-resize",
+        frames::DividerAxis::Rows => "row-resize",
+    }));
+    true
+}
+
 fn begin_child_scrollbar_action(
     page: &Rc<RefCell<PageState>>,
     widget: &WebView,
@@ -3763,6 +3813,9 @@ fn handle_click(
     if begin_child_scrollbar_action(page, widget, x, y) {
         return;
     }
+    if begin_frame_divider_drag(page, widget, x, y) {
+        return;
+    }
     let frame_action = {
         let state = page.borrow().frames.clone();
         let state = state.lock().unwrap();
@@ -3898,11 +3951,21 @@ fn click_default(
 
 /// Hover: show the link target in the status bar.
 fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, status: &Label) {
+    if drag_frame_divider(page, widget, x, y) {
+        return;
+    }
     if drag_child_scrollbar(page, widget, x, y) {
         return;
     }
     if let Some((_, _, hit)) = child_scrollbar_at(page, x, y) {
         widget.set_cursor_from_name(Some(hit.axis.cursor()));
+        return;
+    }
+    if let Some((divider, _)) = frame_divider_at(page, x, y) {
+        widget.set_cursor_from_name(Some(match divider.axis {
+            frames::DividerAxis::Columns => "col-resize",
+            frames::DividerAxis::Rows => "row-resize",
+        }));
         return;
     }
     widget.set_cursor_from_name(None);
