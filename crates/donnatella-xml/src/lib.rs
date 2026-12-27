@@ -74,7 +74,9 @@ pub fn parse(input: &str) -> Result<Document> {
         entities: HashMap::new(),
         _marker: std::marker::PhantomData,
     };
+    let was_parsing = p.doc.begin_selectedcontent_parsing();
     p.run()?;
+    p.doc.finish_selectedcontent_parsing(donnatella_dom::DOCUMENT_NODE, 1, was_parsing);
     // XHTML documents are standards-mode
     p.doc.quirks_mode = QuirksMode::NoQuirks;
     p.doc.legacy_html_compatibility &= p.doc.document_element()

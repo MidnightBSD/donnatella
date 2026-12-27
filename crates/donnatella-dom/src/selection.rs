@@ -103,6 +103,7 @@ impl Document {
         } else {
             self.normalize_select(select);
         }
+        self.selectedcontent_selection_changed(select, true);
     }
 
     pub fn initialize_option_selectedness(&mut self, option: NodeId, selected: bool) {
@@ -141,6 +142,7 @@ impl Document {
             let chosen = selected == Some(option);
             self.set_selectedness(option, chosen, chosen);
         }
+        self.selectedcontent_selection_changed(select, true);
     }
 
     pub fn set_select_live_options(&mut self, select: NodeId, selected: &HashSet<NodeId>) {
@@ -153,6 +155,7 @@ impl Document {
             let chosen = selected.contains(&option.node);
             self.set_selectedness(option.node, chosen, chosen != option.selected);
         }
+        self.selectedcontent_selection_changed(select, true);
     }
 
     pub fn reset_select_selection(&mut self, select: NodeId) {
@@ -163,6 +166,7 @@ impl Document {
             self.option_states.remove(&option);
         }
         self.normalize_select(select);
+        self.selectedcontent_selection_changed(select, true);
     }
 
     pub fn reset_form_selects(&mut self, form: NodeId) {
@@ -181,21 +185,28 @@ impl Document {
                 }
                 if let Some(select) = self.option_select(node) {
                     self.normalize_select(select);
+                    self.selectedcontent_selection_changed(select, false);
                 }
             }
             (Some("option" | "optgroup"), "disabled") if presence_changed => {
                 if let Some(select) = self.option_select(node) {
                     self.normalize_select(select);
+                    self.selectedcontent_selection_changed(select, false);
                 }
             }
-            (Some("select"), "size") => self.normalize_select(node),
+            (Some("select"), "size") => {
+                self.normalize_select(node);
+                self.selectedcontent_selection_changed(node, false);
+            }
             (Some("select"), "multiple") if presence_changed && removed => {
                 let options = self.select_option_nodes(node);
                 for option in options.into_iter().filter(|&option| self.selectedness(option)).skip(1).collect::<Vec<_>>() {
                     self.set_selectedness(option, false, false);
                 }
                 self.normalize_select(node);
+                self.selectedcontent_mode_changed(node);
             }
+            (Some("select"), "multiple") if presence_changed => self.selectedcontent_mode_changed(node),
             _ => {}
         }
     }

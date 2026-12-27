@@ -215,11 +215,17 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         return cap.host.computed_transform_value(cap.node).unwrap_or_else(|| "none".to_string());
     }
     if matches!(name, "font-size" | "font-family") {
-        if let Some(value) = cap.host.computed_font_value(cap.node, name) {
+        let initial = if name == "font-size" { "16px" } else { "sans-serif" };
+        if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, initial) {
             return value;
         }
     }
     let Some(rect) = cap.host.element_boxes().get(&cap.node).copied() else {
+        if name == "display" {
+            if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "inline") {
+                return value;
+            }
+        }
         return value_of(cap, name);
     };
     let px = |value: f64| format!("{}px", (value * 100.0).round() / 100.0);

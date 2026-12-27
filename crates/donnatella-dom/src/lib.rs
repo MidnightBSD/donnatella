@@ -32,6 +32,7 @@ pub mod node;
 pub mod serialize;
 mod validation;
 mod selection;
+mod selectedcontent;
 
 pub use document::{Document, SubtreeTransfer, TransferError};
 pub use dialog::DialogCloseMode;

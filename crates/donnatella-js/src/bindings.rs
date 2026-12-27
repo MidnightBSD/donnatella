@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use boa_engine::gc::{Finalize, Trace};
+use boa_engine::job::PromiseJob;
 use boa_engine::native_function::NativeFunction;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
@@ -102,9 +103,32 @@ impl ElementCapture {
 
 pub(crate) fn element_native(method: ElementGetter, cap: &ElCap) -> NativeFunction {
     NativeFunction::from_copy_closure_with_captures(
-        move |this, args, cap: &ElementCapture, ctx| method(this, args, &cap.resolved(), ctx),
+        move |this, args, cap: &ElementCapture, ctx| {
+            let cap = cap.resolved();
+            let result = method(this, args, &cap, ctx);
+            schedule_selectedcontent_update(&cap.host, ctx);
+            result
+        },
         cap.capture(),
     )
+}
+
+fn schedule_selectedcontent_update(host: &Rc<DomHost>, ctx: &mut Context) {
+    if host.selectedcontent_job_pending.get()
+        || !host.doc.try_borrow().is_ok_and(|doc| doc.has_queued_selectedcontent_updates())
+    {
+        return;
+    }
+    host.selectedcontent_job_pending.set(true);
+    let host = host.clone();
+    ctx.enqueue_job(PromiseJob::with_realm(move |_| {
+        host.selectedcontent_job_pending.set(false);
+        if host.doc.borrow().has_queued_selectedcontent_updates() {
+            host.doc.borrow_mut().flush_selectedcontent_updates();
+            host.mark_dirty();
+        }
+        Ok(JsValue::undefined())
+    }, ctx.realm().clone()).into());
 }
 
 #[cfg(test)]
@@ -1309,13 +1333,14 @@ fn el_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -
     Ok(JsValue::from(r))
 }
 
-fn el_remove(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+fn el_remove(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let mut doc = cap.host.doc.borrow_mut();
     if let Some(p) = doc.parent(cap.node) {
         doc.remove_child(p, cap.node);
     }
     drop(doc);
     cap.host.mark_dirty();
+    schedule_selectedcontent_update(&cap.host, ctx);
     Ok(JsValue::undefined())
 }
 
@@ -2118,7 +2143,14 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
                        f: fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>| {
             document.create_data_property_or_throw(
                 js_string!(name),
-                nf(NativeFunction::from_copy_closure_with_captures(f, cap.clone()), ctx),
+                nf(NativeFunction::from_copy_closure_with_captures(
+                    move |this, args, cap: &Cap, ctx| {
+                        let result = f(this, args, cap, ctx);
+                        schedule_selectedcontent_update(&cap.host, ctx);
+                        result
+                    },
+                    cap.clone(),
+                ), ctx),
                 ctx,
             )
         };
@@ -2279,6 +2311,22 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         js_string!("clearInterval"),
         1,
         NativeFunction::from_copy_closure_with_captures(clear_timeout, cap.clone()),
+    )?;
+    ctx.register_global_callable(
+        js_string!("queueMicrotask"),
+        1,
+        NativeFunction::from_copy_closure_with_captures(|_, args, cap: &Cap, ctx| {
+            let callback = args.first().and_then(JsValue::as_callable)
+                .ok_or_else(|| JsNativeError::typ().with_message("queueMicrotask requires a callback"))?;
+            let host = cap.host.clone();
+            ctx.enqueue_job(PromiseJob::with_realm(move |ctx| {
+                if let Err(error) = callback.call(&JsValue::undefined(), &[], ctx) {
+                    crate::report_error(&host, ctx, &error);
+                }
+                Ok(JsValue::undefined())
+            }, ctx.realm().clone()).into());
+            Ok(JsValue::undefined())
+        }, cap.clone()),
     )?;
     ctx.register_global_callable(
         js_string!("alert"),

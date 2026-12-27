@@ -505,7 +505,10 @@ fn html5_select_preserves_customizable_markup_and_html4_keeps_legacy_rules() {
     let options = doc.select_option_nodes(select);
     assert_eq!(options.len(), 3);
     assert_eq!(doc.text_content(options[0]), "One");
-    assert_eq!(doc.parent(doc.get_elements_by_tag_name("span")[0]), Some(options[0]));
+    let spans = doc.get_elements_by_tag_name("span");
+    assert_eq!(spans.len(), 2);
+    assert_eq!(doc.parent(spans[0]), Some(selectedcontent));
+    assert_eq!(doc.parent(spans[1]), Some(options[0]));
     assert_eq!(doc.parent(doc.get_elements_by_tag_name("hr")[0]), Some(select));
     assert_eq!(doc.parent(doc.get_elements_by_tag_name("p")[0]), doc.body());
 

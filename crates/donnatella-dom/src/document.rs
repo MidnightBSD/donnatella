@@ -37,6 +37,11 @@ pub struct Document {
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
     pub(crate) option_states: BTreeMap<NodeId, crate::selection::OptionState>,
     pub(crate) empty_selects: BTreeSet<NodeId>,
+    pub(crate) selectedcontent_nodes: BTreeSet<NodeId>,
+    pub(crate) selectedcontent_updates: BTreeSet<NodeId>,
+    pub(crate) selectedcontent_snapshots: BTreeMap<NodeId, crate::selectedcontent::Snapshot>,
+    pub(crate) selectedcontent_clone_sources: BTreeMap<NodeId, NodeId>,
+    pub(crate) parsing_selectedcontent: bool,
     pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
     pub(crate) custom_form_errors: BTreeMap<NodeId, String>,
     pub(crate) selected_files: BTreeMap<NodeId, std::sync::Arc<[crate::FormFile]>>,
@@ -88,6 +93,11 @@ impl Document {
             live_input_values: BTreeMap::new(),
             option_states: BTreeMap::new(),
             empty_selects: BTreeSet::new(),
+            selectedcontent_nodes: BTreeSet::new(),
+            selectedcontent_updates: BTreeSet::new(),
+            selectedcontent_snapshots: BTreeMap::new(),
+            selectedcontent_clone_sources: BTreeMap::new(),
+            parsing_selectedcontent: false,
             output_states: BTreeMap::new(),
             custom_form_errors: BTreeMap::new(),
             selected_files: BTreeMap::new(),
@@ -155,6 +165,9 @@ impl Document {
             parent: None,
             children: Vec::new(),
         });
+        if self.is_html_element(id, "selectedcontent") {
+            self.selectedcontent_nodes.insert(id);
+        }
         id
     }
 
@@ -259,6 +272,7 @@ impl Document {
         self.arena[child as usize].parent = None;
         if let Some(select) = select {
             self.normalize_select(select);
+            self.queue_selectedcontent_update(select);
         }
         self.remove_detached_dialogs();
     }
@@ -274,6 +288,7 @@ impl Document {
         }
         if let Some(select) = select {
             self.normalize_select(select);
+            self.queue_selectedcontent_update(select);
         }
         children
     }
@@ -298,6 +313,11 @@ impl Document {
             _ => return,
         }
         self.normalize_select(select);
+        if length < options.len() {
+            self.queue_selectedcontent_update(select);
+        } else {
+            self.selectedcontent_options_inserted(select);
+        }
     }
 
     /// Replace an option in its own parent, which can be an option group.
@@ -313,6 +333,7 @@ impl Document {
         self.detach_node(old, false);
         self.insert_before(parent, option, next);
         self.normalize_select(select);
+        self.selectedcontent_options_inserted(select);
     }
 
     /// Append `child` to `parent`. Returns `child`.
@@ -320,10 +341,7 @@ impl Document {
         assert!(self.is_live_node(parent) && self.is_live_node(child), "cannot insert an invalid or transferred node");
         let parent = self.child_container(parent);
         if self.is_document_fragment(child) {
-            let children = self.children(child).to_vec();
-            for node in children {
-                self.append_child(parent, node);
-            }
+            self.insert_fragment_children(parent, child, None);
             return child;
         }
         let old_select = self.select_affected_by_option_subtree(child);
@@ -335,6 +353,7 @@ impl Document {
         let new_select = self.select_affected_by_option_subtree(child);
         if let Some(select) = old_select.filter(|select| Some(*select) != new_select) {
             self.normalize_select(select);
+            self.queue_selectedcontent_update(select);
         }
         if let Some(select) = new_select.filter(|select| Some(*select) != old_select) {
             // Appending an unselected option does not affect a first option
@@ -347,6 +366,7 @@ impl Document {
                 self.normalize_select(select);
             }
         }
+        self.selectedcontent_subtrees_inserted(&[child], new_select);
         child
     }
 
@@ -357,10 +377,7 @@ impl Document {
             "cannot insert using an invalid or transferred node");
         let parent = self.child_container(parent);
         if self.is_document_fragment(child) {
-            let children = self.children(child).to_vec();
-            for node in children {
-                self.insert_before(parent, node, ref_node);
-            }
+            self.insert_fragment_children(parent, child, ref_node);
             return;
         }
         if ref_node == Some(child) && self.parent(child) == Some(parent) {
@@ -379,9 +396,28 @@ impl Document {
         let new_select = self.select_affected_by_option_subtree(child);
         if let Some(select) = old_select.filter(|select| Some(*select) != new_select) {
             self.normalize_select(select);
+            self.queue_selectedcontent_update(select);
         }
         if let Some(select) = new_select.filter(|select| Some(*select) != old_select) {
             self.normalize_select(select);
+        }
+        self.selectedcontent_subtrees_inserted(&[child], new_select);
+    }
+
+    fn insert_fragment_children(&mut self, parent: NodeId, fragment: NodeId, reference: Option<NodeId>) {
+        let children = self.children(fragment).to_vec();
+        let was_parsing = self.begin_selectedcontent_parsing();
+        for &child in &children {
+            if reference.is_some() {
+                self.insert_before(parent, child, reference);
+            } else {
+                self.append_child(parent, child);
+            }
+        }
+        self.parsing_selectedcontent = was_parsing;
+        if !was_parsing && !self.selectedcontent_nodes.is_empty() {
+            let owner = children.iter().find_map(|&child| self.select_affected_by_option_subtree(child));
+            self.selectedcontent_subtrees_inserted(&children, owner);
         }
     }
 
@@ -397,6 +433,10 @@ impl Document {
 
     /// Deep-clone `id` (detached). With `deep`, recursively clones children.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        self.clone_node_filtering(id, deep, |_, _| true)
+    }
+
+    pub(crate) fn clone_node_filtering(&mut self, id: NodeId, deep: bool, include: fn(&Self, NodeId) -> bool) -> NodeId {
         assert!(self.is_live_node(id), "cannot clone an invalid or transferred node");
         let kind = self.arena[id as usize].kind.clone();
         let nid = self.alloc(kind.clone());
@@ -407,15 +447,19 @@ impl Document {
         if deep {
             let kids = self.arena[id as usize].children.clone();
             for c in kids {
-                let cc = self.clone_node(c, true);
-                self.append_child(nid, cc);
+                if include(self, c) {
+                    let cc = self.clone_node_filtering(c, true, include);
+                    self.append_child(nid, cc);
+                }
             }
             if let Some(source_content) = self.template_content(id) {
                 if let Some(clone_content) = self.template_content(nid) {
                     let content_children = self.children(source_content).to_vec();
                     for c in content_children {
-                        let cc = self.clone_node(c, true);
-                        self.append_child(clone_content, cc);
+                        if include(self, c) {
+                            let cc = self.clone_node_filtering(c, true, include);
+                            self.append_child(clone_content, cc);
+                        }
                     }
                 }
             }
@@ -545,6 +589,14 @@ impl Document {
         }
         for &id in &ids {
             let mapped = nodes[&id];
+            if source.selectedcontent_nodes.remove(&id) {
+                self.selectedcontent_nodes.insert(mapped);
+                source.selectedcontent_snapshots.remove(&id);
+            }
+            if let Some(origin) = source.selectedcontent_clone_sources.remove(&id).and_then(|origin| nodes.get(&origin)) {
+                self.selectedcontent_clone_sources.insert(mapped, *origin);
+            }
+            source.selectedcontent_updates.remove(&id);
             if let Some(content) = source.template_contents.remove(&id) {
                 self.template_contents.insert(mapped, nodes[&content]);
             }

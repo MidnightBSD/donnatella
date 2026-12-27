@@ -123,11 +123,10 @@ impl DomHost {
         boxes
     }
 
-    pub(crate) fn computed_font_value(&self, node: NodeId, name: &str) -> Option<String> {
+    pub(crate) fn computed_cascaded_value(&self, node: NodeId, name: &str, initial: &str) -> Option<String> {
         self.element_boxes();
         let geometry = self.geometry.borrow();
         let style = geometry.styles.get(&node)?;
-        let initial = if name == "font-size" { "16px" } else { "sans-serif" };
         Some(style.get(name).unwrap_or(initial).to_owned())
     }
 

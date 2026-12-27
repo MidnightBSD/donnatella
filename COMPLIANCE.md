@@ -1584,8 +1584,19 @@ matched 23. Both new matches cover border gaps.
   properties with explicit ID lookups. Four tentative input cases expect
   input tokens to stay inside a select. The current HTML Standard closes
   the select for those tokens in a document and ignores them in a select
-  fragment. HTML4 mode retains its legacy parsing rules. Live
-  `selectedcontent` updates and customizable select rendering remain open.
+  fragment. HTML4 mode retains its legacy parsing rules.
+- `HTMLSelectedContentElement` mirrors the selected option's child markup in
+  HTML5 and XHTML. Multiple selects clone all options and update their
+  selectedness in place. Scripts, frames, and embedded objects are excluded
+  from the copies. Value changes, option selectedness, and resets update
+  synchronously. Option removal and multiple-select option insertion queue
+  updates for a microtask. The native GTK picker updates the DOM before
+  firing events, verified in the main document and a same-origin iframe.
+  In a headless run of eight WPT fixtures at revision `078ddfbdf`, 28 of 35
+  cases passed. Adaptations covered picker automation, variadic append, and
+  checks that require shadow roots or frame enumeration. The remaining cases
+  exercise parser-time script execution, `MutationObserver`, and
+  `moveBefore`. Rich customizable picker rendering remains open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

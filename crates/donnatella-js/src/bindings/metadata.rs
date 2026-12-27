@@ -58,6 +58,7 @@ pub(super) enum Interface {
     Input,
     Select,
     Option,
+    SelectedContent,
     Textarea,
 }
 
@@ -116,6 +117,7 @@ impl Interface {
             "input" => Some(Self::Input),
             "select" => Some(Self::Select),
             "option" => Some(Self::Option),
+            "selectedcontent" => Some(Self::SelectedContent),
             "textarea" => Some(Self::Textarea),
             _ => None,
         }
@@ -334,6 +336,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         (Interface::Option, "HTMLOptionElement", &[
             disabled, ("defaultSelected", "selected", Boolean),
         ][..]),
+        (Interface::SelectedContent, "HTMLSelectedContentElement", &[][..]),
         (Interface::Textarea, "HTMLTextAreaElement", &[
             name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),
         ][..]),

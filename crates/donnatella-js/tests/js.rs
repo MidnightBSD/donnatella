@@ -2835,3 +2835,47 @@ fn select_collection_mutations_preserve_option_order_and_element_identity() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn selectedcontent_updates_on_selection_and_queues_option_removals() {
+    let mut engine = engine_with(r#"
+        <form id=f><select id=s><button><selectedcontent id=sc></selectedcontent></button>
+            <option value=one><span>One</span><svg><script></script></svg><iframe></iframe></option>
+            <option value=two><b>Two</b></option>
+        </select></form>
+    "#);
+    engine.eval(r#"
+        const [f, s, sc] = ['f', 's', 'sc'].map(id => document.getElementById(id));
+        if (!(sc instanceof HTMLSelectedContentElement) || sc.textContent !== 'One' ||
+            sc.querySelector('span') === s.options[0].querySelector('span') ||
+            sc.querySelector('script, iframe')) throw Error('parsed and filtered snapshot');
+        s.value = 'two';
+        if (sc.innerHTML !== '<b>Two</b>') throw Error('value update');
+        s.options[1].firstChild.textContent = 'Changed';
+        if (sc.textContent !== 'Two') throw Error('option edits must leave snapshot intact');
+        s.selectedIndex = s.selectedIndex;
+        if (sc.textContent !== 'Changed') throw Error('same-index update');
+        f.reset();
+        if (sc.textContent !== 'One') throw Error('reset update');
+        s.remove(0);
+        if (s.value !== 'two' || sc.textContent !== 'One') throw Error('removal timing');
+        let afterRemoval = '';
+        queueMicrotask(() => { afterRemoval = sc.textContent; });
+    "#).unwrap();
+    engine.pump_jobs().unwrap();
+    let result = engine.eval(r#"
+        if (afterRemoval !== 'Changed') throw Error('removal microtask');
+        s.multiple = true;
+        const clone = sc.firstChild;
+        if (clone.localName !== 'option' || !clone.selected || s.options.length !== 1)
+            throw Error('multiple snapshot');
+        s.options[0].selected = false;
+        if (clone !== sc.firstChild || clone.selected) throw Error('multiple selection updates in place');
+        s.appendChild(new Option('Three'));
+        if (sc.children.length !== 1) throw Error('multiple insertion timing');
+    "#);
+    result.unwrap();
+    engine.pump_jobs().unwrap();
+    assert!(engine.eval("sc.children.length === 2 && sc.children[1].textContent === 'Three'")
+        .unwrap().to_boolean());
+}

@@ -184,7 +184,9 @@ pub fn parse_with_scripting(input: &str, parser_mode: ParserMode, scripting: boo
     // character of the HTML input stream.
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut builder = document_builder(input, parser_mode, scripting);
+    let was_parsing = builder.doc.begin_selectedcontent_parsing();
     builder.run();
+    builder.doc.finish_selectedcontent_parsing(DOCUMENT_NODE, 1, was_parsing);
     builder.doc
 }
 
@@ -259,6 +261,8 @@ pub fn parse_fragment_into(
     context_name: &str,
     input: &str,
 ) -> Vec<NodeId> {
+    let was_parsing = doc.begin_selectedcontent_parsing();
+    let first_parsed_node = doc.node_count();
     let context = doc.create_element(context_name, Namespace::Html);
     let in_template = context_name == "template";
     let taken = std::mem::replace(doc, Document::new());
@@ -288,6 +292,7 @@ pub fn parse_fragment_into(
     for &n in &nodes {
         doc.append_child(parent, n);
     }
+    doc.finish_selectedcontent_parsing(parent, first_parsed_node, was_parsing);
     nodes
 }
 

@@ -128,6 +128,7 @@ pub(super) fn install_collection_mutators(prototype: &JsObject, collection: bool
         let length = args.first().cloned().unwrap_or_default().to_u32(ctx)? as usize;
         cap.host.doc.borrow_mut().resize_select_options(cap.node, length);
         cap.host.mark_dirty();
+        super::schedule_selectedcontent_update(&cap.host, ctx);
         Ok(JsValue::undefined())
     })).name(js_string!("set length")).length(1).build();
     prototype.define_property_or_throw(js_string!("length"),
@@ -145,7 +146,7 @@ pub(super) fn install_collection_mutators(prototype: &JsObject, collection: bool
         } else {
             let index = super::table::required_argument(args)?.to_i32(ctx)?;
             if let Ok(index) = usize::try_from(index) {
-                remove_option(&cap, index);
+                remove_option(&cap, index, ctx);
             }
         }
         Ok(JsValue::undefined())
@@ -164,11 +165,13 @@ fn select_receiver(this: &JsValue, collection: bool, ctx: &mut Context) -> JsRes
     }
 }
 
-fn remove_option(cap: &ElCap, index: usize) {
+fn remove_option(cap: &ElCap, index: usize, ctx: &mut Context) {
     let mut doc = cap.host.doc.borrow_mut();
     if let Some(&option) = doc.select_option_nodes(cap.node).get(index) {
         doc.detach(option);
+        drop(doc);
         cap.host.mark_dirty();
+        super::schedule_selectedcontent_update(&cap.host, ctx);
     }
 }
 
@@ -220,12 +223,14 @@ fn add_option(cap: &ElCap, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsV
         doc.insert_before(parent, option, reference);
         cap.host.mark_dirty();
     }
+    drop(doc);
+    super::schedule_selectedcontent_update(&cap.host, ctx);
     Ok(JsValue::undefined())
 }
 
 pub(super) fn set_indexed_option(cap: &ElCap, index: usize, value: &JsValue, ctx: &mut Context) -> JsResult2<()> {
     if value.is_null_or_undefined() {
-        remove_option(cap, index);
+        remove_option(cap, index, ctx);
         return Ok(());
     }
     let option = option_argument(cap, value, false, ctx)?;
@@ -249,6 +254,8 @@ pub(super) fn set_indexed_option(cap: &ElCap, index: usize, value: &JsValue, ctx
         }
         doc.append_child(cap.node, option);
     }
+    drop(doc);
     cap.host.mark_dirty();
+    super::schedule_selectedcontent_update(&cap.host, ctx);
     Ok(())
 }

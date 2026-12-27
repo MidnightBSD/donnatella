@@ -96,6 +96,7 @@ rt, rtc { font-size: 50% }
 rtc rt { font-size: inherit }
 ruby rp { display: none }
 img, input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
+selectedcontent > option:not(:checked) { display: none }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
 audio:not([controls]), source, track { display: none }
 audio { width: 300px; height: 32px }
