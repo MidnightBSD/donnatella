@@ -33,7 +33,7 @@ pub(crate) fn fire_focus_event(
     event.define_property_or_throw(js_string!("detail"),
         PropertyDescriptor::builder().value(0).enumerable(true).configurable(true).build(), ctx)?;
     event.define_property_or_throw(js_string!("view"),
-        PropertyDescriptor::builder().value(ctx.global_object()).enumerable(true).configurable(true).build(), ctx)?;
+        PropertyDescriptor::builder().value(crate::window_proxy::global_this(ctx)).enumerable(true).configurable(true).build(), ctx)?;
     events::dispatch_object(ctx, host, node, &event)?;
     Ok(())
 }
@@ -134,7 +134,7 @@ fn construct(
     let view = read("view", ctx)?;
     let view = if view.is_null_or_undefined() {
         JsValue::null()
-    } else if view.as_object().is_some_and(|window| window == ctx.global_object()) {
+    } else if view.as_object().is_some_and(|window| window == crate::window_proxy::global_this(ctx)) {
         view
     } else {
         return Err(JsNativeError::typ().with_message("UIEvent view must be a Window").into());
@@ -162,7 +162,7 @@ fn construct(
         if value.is_null_or_undefined() {
             JsValue::null()
         } else if node_location(&value, ctx).is_some()
-            || value.as_object().is_some_and(|window| window == ctx.global_object())
+            || value.as_object().is_some_and(|window| window == crate::window_proxy::global_this(ctx))
         {
             value
         } else {

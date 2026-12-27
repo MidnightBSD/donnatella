@@ -5,6 +5,7 @@
 //! creation and retain that origin for the life of the document.
 
 use boa_engine::gc::{Finalize, Trace};
+use boa_engine::realm::Realm;
 use boa_engine::vm::ActiveRunnable;
 use boa_engine::{Context, JsData};
 use donnatella_net::Url;
@@ -101,16 +102,16 @@ impl Origin {
 
 /// Native DOM accessors execute in their defining realm. The active script
 /// can belong to a different document when it borrows one of those accessors.
-pub(crate) fn caller_origin(ctx: &Context) -> Option<Origin> {
+pub(crate) fn caller_realm(ctx: &Context) -> Realm {
     match ctx.get_active_script_or_module() {
-        Some(ActiveRunnable::Script(script)) => {
-            script.realm().host_defined().get::<Origin>().cloned()
-        }
-        Some(ActiveRunnable::Module(module)) => {
-            module.realm().host_defined().get::<Origin>().cloned()
-        }
-        None => ctx.realm().host_defined().get::<Origin>().cloned(),
+        Some(ActiveRunnable::Script(script)) => script.realm().clone(),
+        Some(ActiveRunnable::Module(module)) => module.realm().clone(),
+        None => ctx.realm().clone(),
     }
+}
+
+pub(crate) fn caller_origin(ctx: &Context) -> Option<Origin> {
+    caller_realm(ctx).host_defined().get::<Origin>().cloned()
 }
 
 impl PartialEq for Origin {

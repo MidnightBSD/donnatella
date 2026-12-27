@@ -2690,7 +2690,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
     let document = JsObject::from_proto_and_data(prototype, DocumentData {
         cap: cap.clone(),
         realm: ctx.realm().clone(),
-        window: host.has_browsing_context.get().then(|| ctx.global_object()),
+        window: host.has_browsing_context.get().then(|| crate::window_proxy::global_this(ctx)),
     });
     install_parent_node_methods(&document, ctx)?;
     install_is_connected(&document, ctx)?;
@@ -3066,7 +3066,8 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         ctx,
     )?;
 
-    ctx.register_global_property(js_string!("window"), JsValue::from(global.clone()), Attribute::all())?;
+    let window = crate::window_proxy::global_this(ctx);
+    ctx.register_global_property(js_string!("window"), window.clone(), Attribute::all())?;
     for (name, getter) in [
         ("innerWidth", inner_width as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>),
         ("innerHeight", inner_height),
@@ -3080,7 +3081,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     }
 
     for name in ["self", "top", "parent", "frames"] {
-        ctx.register_global_property(js_string!(name), JsValue::from(global.clone()), Attribute::all())?;
+        ctx.register_global_property(js_string!(name), window.clone(), Attribute::all())?;
     }
 
     // navigator / screen / history

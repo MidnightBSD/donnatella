@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, JsEngine, Loader, NavigationRequest, UiEvent};
+use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, JsEngine, Loader, NavigationRequest, UiEvent, WindowProxy};
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
@@ -147,6 +147,7 @@ impl Child {
         images: Option<&donnatella_net::Client>,
         dpr: f64,
         mut agent: Option<&mut JsEngine>,
+        window: Option<WindowProxy>,
     ) -> Option<Self> {
         let inherited_origin = match source {
             Source::Blank | Source::Inline { .. } => true,
@@ -243,8 +244,9 @@ impl Child {
             });
             if let Some(engine) = agent.as_deref_mut() {
                 let parent_origin = inherited_origin.then(|| engine.origin().clone());
-                engine.create_document_realm(document.clone(), Some(loader), key.scripts.opaque_origin, parent_origin.as_ref())
-                    .ok().map(ScriptRuntime::Shared)
+                engine.create_window_document_realm(
+                    document.clone(), Some(loader), key.scripts.opaque_origin, parent_origin.as_ref(), window,
+                ).ok().map(ScriptRuntime::Shared)
             } else {
                 JsEngine::for_embedded_document(document.clone(), Some(loader), key.scripts.opaque_origin)
                     .ok().map(|engine| ScriptRuntime::Independent(Box::new(engine)))
@@ -672,13 +674,17 @@ impl ChildDocuments {
                 .unwrap_or(parent_url)
                 .to_owned(),
         };
-        if self.slots.get(&node).is_some_and(|child| child.key != key) {
+        let replaced_window = if self.slots.get(&node).is_some_and(|child| child.key != key) {
+            let window = self.object_document(node).and_then(DocumentRealm::window_proxy).cloned();
             self.slots.remove(&node);
-        }
+            window
+        } else {
+            None
+        };
         let child = match self.slots.entry(node) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Child::new(
-                key, source, margins, viewport, fetch, history_position, images, dpr, agent.as_deref_mut(),
+                key, source, margins, viewport, fetch, history_position, images, dpr, agent.as_deref_mut(), replaced_window,
             )?),
         };
         Self::paint_child(

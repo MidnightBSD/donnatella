@@ -188,7 +188,7 @@ pub(crate) fn dispatch(
     old_url: &str,
     new_url: &str,
 ) -> JsResult<()> {
-    let window: JsValue = ctx.global_object().into();
+    let window: JsValue = crate::window_proxy::global_this(ctx).into();
     let event = HashChangeEvent::from_data(
         HashChangeEvent {
             kind: js_string!("hashchange"),

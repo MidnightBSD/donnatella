@@ -159,7 +159,7 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
 }
 
 pub(crate) fn dispatch(ctx: &mut Context, host: &Rc<DomHost>) -> JsResult<()> {
-    let window: JsValue = ctx.global_object().into();
+    let window: JsValue = crate::window_proxy::global_this(ctx).into();
     let event = PopStateEvent::from_data(
         PopStateEvent {
             kind: js_string!("popstate"),

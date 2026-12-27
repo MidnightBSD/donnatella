@@ -2617,17 +2617,34 @@ through `contentDocument`. The standalone SVG root paints from the current
 DOM. GTK passed all six MIME cases from the pinned
 `object-getSVGDocument-content-type.html` fixture with loopback HTTP URLs
 substituted for Blob URLs. It also verified denial for a different port and
-an opaque data URL, and repaint after changing the SVG fill. `contentWindow`
-remains open.
+an opaque data URL, and repaint after changing the SVG fill.
 [SVG document getter](https://html.spec.whatwg.org/multipage/embedded-content-other.html#dom-media-getsvgdocument).
 [HTML object resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).
 
-GTK passed three of four pinned `object-events.html` subtests at revision
-`078ddfbdf`. The `about:blank` case reached its `load` handler and failed
-when it accessed `contentWindow`. The pinned display-none fixture passed
-without fetching the image. An isolated smoke test also verified event
-ordering for HTML children and failed images, replacement through `data`,
-repaint deduplication, and events after activating a legacy declaration.
+GTK exposes a stable `HTMLObjectElement.contentWindow` for a live child
+document. The reference follows document changes in the same object slot.
+Within the child, `window`, `self`, `globalThis`, and `document.defaultView`
+use that reference. Access checks follow the committed origin after each
+navigation. A cross-origin caller can use the window aliases and read
+`closed`. The embedding document can navigate a foreign child through
+`location.href` assignment, `location.replace()`, or assignment to
+`window.location`. Cross-origin reads of the child DOM and Location URL
+throw `SecurityError`. Image representations and fallback have no child
+window.
+
+The current Boa proxy keeps reflected property descriptors configurable and
+rejects explicitly non-configurable definitions on the proxy. Ancestor
+and indexed window access, window messaging, and cross-origin focus,
+blur, and close remain open.
+[HTML WindowProxy internal methods](https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-windowproxy-exotic-object).
+
+GTK passed all four pinned `object-events.html` subtests at revision
+`078ddfbdf`, including Window branding on `about:blank`. The pinned
+display-none fixture passed without fetching the image. Isolated smoke
+tests also verified stable proxy identity across same-origin and cross-port
+navigation, cross-origin Location writes, event ordering for HTML children
+and failed images, repaint deduplication, and events after activating a
+legacy declaration.
 
 In top-level HTML 4 and XHTML documents, `<object declare>` remains dormant
 until the browser follows a same-document fragment reference to its ID or
@@ -2886,8 +2903,9 @@ interface prototypes, timers, and event paths follow their owning
 documents. Events in detached documents no longer propagate to the
 creating window. Engine tests cover same-origin access, inherited blank
 documents, opaque sandboxing, and stale resource revisions.
-`contentWindow` and obsolete plugin execution remain open for objects.
-SVG document access through `iframe` and `embed` remains open.
+Obsolete plugin execution remains open for objects. Window proxies for
+`iframe` and `frame`, and SVG document access through `iframe` and `embed`,
+remain open.
 Embedded child documents also paint descendant `iframe` documents, including
 iframes inside HTML object documents. Nested rendering is bounded to eight
 levels, 128 descendant documents, and 16 million descendant pixels per

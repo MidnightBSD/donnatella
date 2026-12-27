@@ -17,6 +17,7 @@ pub(crate) struct ObjectDocument {
     pub(crate) owner_origin: Origin,
     pub(crate) origin: Origin,
     pub(crate) is_svg: bool,
+    pub(crate) window: Option<JsObject>,
     pub(crate) host: Weak<DomHost>,
 }
 
@@ -33,7 +34,10 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
     metadata::install_accessors(
         prototype,
         metadata::Interface::Object,
-        &[("contentDocument", content_document, None)],
+        &[
+            ("contentDocument", content_document, None),
+            ("contentWindow", content_window, None),
+        ],
         ctx,
     )?;
     let method = FunctionObjectBuilder::new(
@@ -53,6 +57,18 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
         ctx,
     )?;
     Ok(())
+}
+
+fn content_window(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let documents = cap.host.object_documents.borrow();
+    let window = documents
+        .get(&cap.node)
+        .filter(|child| {
+            child.lifetime.upgrade().is_some()
+                && ObjectDocument::is_current(&cap.host, cap.node, child.revision)
+        })
+        .and_then(|child| child.window.clone());
+    Ok(window.map_or_else(JsValue::null, Into::into))
 }
 
 fn content_document(

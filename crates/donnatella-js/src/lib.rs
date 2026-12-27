@@ -44,6 +44,8 @@ mod observers;
 mod xhr;
 mod script;
 mod document_realm;
+mod window_proxy;
+pub use window_proxy::WindowProxy;
 mod origin;
 pub use document_realm::DocumentRealm;
 pub use origin::{Origin, OriginSource};
@@ -112,6 +114,8 @@ pub struct JsEngine {
     pub ctx: Context,
     pub host: Rc<DomHost>,
     agent: Rc<()>,
+    window_hooks: Rc<window_proxy::WindowHooks>,
+    window_reflection: window_proxy::Reflection,
     origin: Origin,
     lazy_images: Option<image_loading::LazyImages>,
     auto_image_widths: std::collections::HashMap<NodeId, f64>,
@@ -154,15 +158,20 @@ impl JsEngine {
         store: Option<std::sync::Arc<donnatella_storage::Store>>,
         opaque_origin: bool,
     ) -> JsResult<JsEngine> {
+        let window_hooks = Rc::new(window_proxy::WindowHooks::default());
         let mut ctx = Context::builder()
+            .host_hooks(window_hooks.clone())
             .module_loader(Rc::new(module_loader::NetModuleLoader))
             .build()?;
+        let window_reflection = window_proxy::Reflection::new(&mut ctx)?;
         let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);
         let host = Self::install_document(doc, loader, store, opaque_origin, &origin, &mut ctx)?;
         Ok(JsEngine {
             ctx,
             host,
             agent: Rc::new(()),
+            window_hooks,
+            window_reflection,
             origin,
             lazy_images: None,
             auto_image_widths: Default::default(),

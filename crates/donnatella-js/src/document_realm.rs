@@ -5,11 +5,13 @@ use std::mem;
 use std::rc::{Rc, Weak};
 
 use boa_engine::realm::Realm;
-use boa_engine::JsResult;
+use boa_engine::{JsObject, JsResult};
 use donnatella_dom::{Document, NodeId};
 use donnatella_render::AuthorSheet;
 
-use crate::{image_loading::LazyImages, DomHost, JsEngine, Loader, Origin, OriginSource};
+use crate::{
+    image_loading::LazyImages, DomHost, JsEngine, Loader, Origin, OriginSource, WindowProxy,
+};
 
 /// An embedded document that shares an engine's JavaScript context.
 pub struct DocumentRealm {
@@ -20,6 +22,7 @@ pub struct DocumentRealm {
     origin: Origin,
     /// Whether this realm's document was created by an SVG XML navigation.
     is_svg: bool,
+    window: Option<(WindowProxy, JsObject)>,
     lazy_images: Option<LazyImages>,
     auto_image_widths: HashMap<NodeId, f64>,
     completed_stylesheets: HashMap<NodeId, AuthorSheet>,
@@ -32,6 +35,10 @@ impl DocumentRealm {
 
     pub fn origin(&self) -> &Origin {
         &self.origin
+    }
+
+    pub fn window_proxy(&self) -> Option<&WindowProxy> {
+        self.window.as_ref().map(|(window, _)| window)
     }
 
     fn exchange(&mut self, engine: &mut JsEngine) {
@@ -49,6 +56,9 @@ impl DocumentRealm {
 
 impl Drop for DocumentRealm {
     fn drop(&mut self) {
+        if let Some((window, global)) = &self.window {
+            window.detach(global);
+        }
         self.host.retire();
     }
 }
@@ -78,23 +88,89 @@ impl JsEngine {
         opaque_origin: bool,
         inherited_origin: Option<&Origin>,
     ) -> JsResult<DocumentRealm> {
+        self.create_child_realm(doc, loader, opaque_origin, inherited_origin, None)
+    }
+
+    /// Initialize a navigable whose global this value follows the child slot.
+    pub fn create_window_document_realm(
+        &mut self,
+        doc: Document,
+        loader: Option<Loader>,
+        opaque_origin: bool,
+        inherited_origin: Option<&Origin>,
+        existing_window: Option<WindowProxy>,
+    ) -> JsResult<DocumentRealm> {
+        let window = match existing_window {
+            Some(window) if window.belongs_to(&self.host) => window,
+            Some(_) => {
+                return Err(boa_engine::JsNativeError::typ()
+                    .with_message("Window proxy belongs to a different embedding document")
+                    .into())
+            }
+            None => WindowProxy::new(
+                self.window_reflection.clone(),
+                &self.host,
+                self.origin.clone(),
+                &mut self.ctx,
+            )?,
+        };
+        self.create_child_realm(doc, loader, opaque_origin, inherited_origin, Some(window))
+    }
+
+    fn create_child_realm(
+        &mut self,
+        doc: Document,
+        loader: Option<Loader>,
+        opaque_origin: bool,
+        inherited_origin: Option<&Origin>,
+        window: Option<WindowProxy>,
+    ) -> JsResult<DocumentRealm> {
         let origin = inherited_origin.map_or_else(
             || Origin::for_url(doc.url.as_deref(), opaque_origin),
             |origin| Origin::for_document(OriginSource::Inherited(origin), opaque_origin),
         );
         let is_svg = doc.is_xml && doc.content_type == Some("image/svg+xml");
-        let realm = self.ctx.create_realm()?;
+        if let Some(window) = &window {
+            self.window_hooks.prepare(window);
+        }
+        let realm = self.ctx.create_realm();
+        self.window_hooks.clear();
+        let realm = realm?;
         let previous = self.ctx.enter_realm(realm.clone());
-        let installed =
-            Self::install_document(doc, loader, None, opaque_origin, &origin, &mut self.ctx);
+        let global = self.ctx.global_object();
+        if let Some(window) = &window {
+            window.attach(global.clone(), origin.clone());
+            realm.host_defined_mut().insert(window.clone());
+        }
+        let installed = (|| {
+            if window.is_some() {
+                crate::window_proxy::install_interface(&mut self.ctx)?;
+            }
+            let host =
+                Self::install_document(doc, loader, None, opaque_origin, &origin, &mut self.ctx)?;
+            if let Some(window) = &window {
+                window.install_location(&host, &mut self.ctx)?;
+            }
+            Ok(host)
+        })();
         self.ctx.enter_realm(previous);
+        let host = match installed {
+            Ok(host) => host,
+            Err(error) => {
+                if let Some(window) = &window {
+                    window.detach(&global);
+                }
+                return Err(error);
+            }
+        };
         Ok(DocumentRealm {
             agent: Rc::downgrade(&self.agent),
             lifetime: Rc::new(()),
             realm,
-            host: installed?,
+            host,
             origin,
             is_svg,
+            window: window.map(|window| (window, global)),
             lazy_images: None,
             auto_image_widths: HashMap::new(),
             completed_stylesheets: HashMap::new(),
@@ -121,6 +197,7 @@ impl JsEngine {
                         owner_origin: self.origin.clone(),
                         origin: child.origin.clone(),
                         is_svg: child.is_svg,
+                        window: child.window_proxy().map(WindowProxy::object),
                         host: Rc::downgrade(&child.host),
                     },
                 );
@@ -322,6 +399,145 @@ mod object_tests {
         drop(svg);
         let observation = engine.eval("object.getSVGDocument() === null").unwrap();
         assert_eq!(observation.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn object_window_retargets_without_giving_out_the_raw_global() {
+        let mut engine = JsEngine::new(page(
+            "<object id='embedded' data='/first'></object>",
+            "https://example.test/",
+        ))
+        .unwrap();
+        let node = engine
+            .host
+            .doc
+            .borrow()
+            .get_element_by_id("embedded")
+            .unwrap();
+        let revision = engine.host.doc.borrow().object_resource_revision(node);
+        let mut first = engine
+            .create_window_document_realm(
+                page("<p>first</p>", "https://example.test/first"),
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        engine.with_document(&mut first, |child| {
+            let result = child
+                .eval(
+                    r#"
+                var hold = 1;
+                this === globalThis && self === window && document.defaultView === window &&
+                   window.hold === hold && window instanceof Window;
+            "#,
+                )
+                .unwrap();
+            assert_eq!(result.as_boolean(), Some(true));
+        });
+        engine.set_object_document(node, revision, Some(&first));
+        let result = engine.eval(r#"
+            const object = document.getElementById('embedded');
+            const retained = object.contentWindow, readDocument = () => retained.document;
+            const oldDoc = readDocument();
+            Object.defineProperty(retained, 'receiver', {configurable: true, get() {return this}});
+            const receiver = {};
+            const descriptor = Object.getOwnPropertyDescriptor(retained, 'document');
+            retained.receiver === retained && Reflect.get(retained, 'receiver', receiver) === receiver &&
+                retained === retained.globalThis && Object.getPrototypeOf(retained) === retained.Window.prototype &&
+                !Reflect.preventExtensions(retained) && Object.isExtensible(retained) &&
+                descriptor.value === oldDoc && descriptor.configurable;
+        "#).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
+
+        let window = first.window_proxy().cloned();
+        drop(first);
+        let mut foreign = engine
+            .create_window_document_realm(
+                page("<p>foreign</p>", "https://example.test:8443/"),
+                None,
+                false,
+                None,
+                window,
+            )
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&foreign));
+        let result = engine.eval(r#"
+            const fails = action => {
+              try { action(); return false; } catch (e) { return e.name === 'SecurityError'; }
+            };
+            retained === object.contentWindow && object.contentDocument === null &&
+                retained.window === retained && !retained.closed && retained.then === undefined &&
+                retained[Symbol.toStringTag] === undefined && Object.getPrototypeOf(retained) === null &&
+                !Reflect.setPrototypeOf(retained, {}) &&
+                fails(readDocument) && fails(() => 'document' in retained) &&
+                fails(() => retained.document = 42) && fails(() => delete retained.document) &&
+                fails(() => Object.getOwnPropertyDescriptor(retained, 'document')) &&
+                fails(() => Reflect.defineProperty(retained, 'document', {configurable: true, value: 42})) &&
+                !Reflect.ownKeys(retained).includes('document') &&
+                oldDoc.URL === 'https://example.test/first' && oldDoc.defaultView === null;
+        "#).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
+        engine.with_document(&mut foreign, |child| {
+            assert_eq!(
+                child
+                    .eval("window.document === document && this === window")
+                    .unwrap()
+                    .as_boolean(),
+                Some(true)
+            );
+        });
+        engine
+            .eval(
+                r#"
+            const foreignLocation = retained.location;
+            foreignLocation.href = '/via-href';
+        "#,
+            )
+            .unwrap();
+        engine.with_document(&mut foreign, |child| {
+            assert_eq!(
+                child.take_navigation_request(),
+                Some(crate::NavigationRequest::Load {
+                    url: "https://example.test/via-href".to_owned(),
+                    replace: false,
+                })
+            );
+        });
+        engine
+            .eval("foreignLocation.replace('/via-replace')")
+            .unwrap();
+        engine.with_document(&mut foreign, |child| {
+            assert_eq!(
+                child.take_navigation_request(),
+                Some(crate::NavigationRequest::Load {
+                    url: "https://example.test/via-replace".to_owned(),
+                    replace: true,
+                })
+            );
+        });
+        let win = foreign.window_proxy().cloned();
+        drop(foreign);
+        let last = engine
+            .create_window_document_realm(
+                page("<p>settled</p>", "https://example.test/last"),
+                None,
+                false,
+                None,
+                win,
+            )
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&last));
+        let result = engine.eval(r#"
+            object.contentWindow === retained && retained.document.URL === 'https://example.test/last'
+              && retained.document.defaultView === retained &&
+                (() => {
+                  try { foreignLocation.href = '/stale'; return false; }
+                  catch (e) { return e.name === 'SecurityError'; }
+                })();
+        "#).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
     }
 
     #[test]
