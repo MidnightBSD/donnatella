@@ -1637,8 +1637,19 @@ matched 23. Both new matches cover border gaps.
   Three cases depend on unavailable DOMParser, Range fragment parsing, or
   custom-element APIs. The opt-in fixture also has asynchronous cases the
   harness did not run. GTK verified DOM access in the main document and its
-  same-origin iframe. Layout and paint of shadow trees, scoped styles, and
-  event retargeting remain open.
+  same-origin iframe.
+- Shadow roots render through the flat tree. Assigned light children render
+  at their slots, empty slots render fallback, and unassigned light children
+  are omitted. Inline shadow styles apply within their own tree, including
+  `:host`, `:host()`, and `::slotted()`. Assigned content inherits through
+  its slot. GTK smoke testing verified scoped pixels and an image fetched
+  from inside a declarative shadow root, followed by a live form submission.
+  With scripts enabled at WPT revision `078ddfbdf`, 22 of 69 `css/css-shadow`
+  and 7 of 23 `shadow-dom` reftests passed, up from 8 and 8 respectively.
+  Both newly failing reassignment fixtures pass with explicit ID lookups in
+  place of the unsupported named window globals. Linked shadow stylesheets,
+  shadow stylesheet imports, `:host-context()`, `::part()`, and event
+  retargeting remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

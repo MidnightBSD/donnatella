@@ -2939,7 +2939,8 @@ fn build_children_with(
         fallback.children = group_inline_runs(vec![label], &props);
         out.push(fallback);
     }
-    let children = summary.into_iter().chain(doc.children(node).iter().copied()
+    let flat_children = doc.flat_children(node);
+    let children = summary.into_iter().chain(flat_children.iter().copied()
         .filter(|&child| Some(child) != summary));
     for child in children {
         let (parent, out) = if details && Some(child) != summary {

@@ -360,7 +360,8 @@ pub fn select_image_requests(
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = resolve_document_base(doc, document_url.as_ref());
     let mut sources = HashMap::new();
-    for node in doc.get_elements_by_tag_name("img").into_iter().chain(script_images.iter().copied()) {
+    let elements = doc.shadow_including_elements();
+    for node in elements.iter().copied().chain(script_images.iter().copied()) {
         if !is_html(doc, node, "img") {
             continue;
         }
@@ -370,8 +371,8 @@ pub fn select_image_requests(
             }
         }
     }
-    for node in doc.get_elements_by_tag_name("image") {
-        if doc.element_namespace(node) != Some(&Namespace::Svg) {
+    for node in elements {
+        if doc.element_namespace(node) != Some(&Namespace::Svg) || !doc.element_name(node).is_some_and(|name| name.eq_ignore_ascii_case("image")) {
             continue;
         }
         if let Some(url) = ["href", "xlink:href", "src"].into_iter().find_map(|name| {

@@ -284,7 +284,7 @@ impl Document {
                 self.textarea_children_changed(p);
             }
             let mut disabled = std::mem::take(&mut self.disabled_style_elements);
-            disabled.retain(|&style| !self.is_in_subtree(style, child));
+            disabled.retain(|&style| !self.is_shadow_including_descendant(style, child));
             self.disabled_style_elements = disabled;
         }
         self.arena[child as usize].parent = None;
@@ -910,7 +910,7 @@ impl Document {
     }
 
     pub fn set_style_element_disabled(&mut self, node: NodeId, disabled: bool) {
-        if disabled && self.is_css_style_element(node) && self.is_in_subtree(node, DOCUMENT_NODE) {
+        if disabled && self.is_css_style_element(node) && self.is_connected(node) {
             self.disabled_style_elements.insert(node);
         } else {
             self.disabled_style_elements.remove(&node);

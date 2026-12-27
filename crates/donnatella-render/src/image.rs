@@ -440,8 +440,7 @@ pub fn collect_background_images(
     let mut out = HashMap::new();
     let styles = donnatella_layout::style_document_with_viewport(doc, author_css, viewport_width);
     let base = css_document_base(doc);
-    for el in doc.get_elements_by_tag_name("*") {
-        let Some(cs) = styles.get(&el) else { continue };
+    for (el, cs) in styles {
         let src = ["background-image", "background"].iter().find_map(|p| {
             let v = cs.get(p)?;
             let toks = donnatella_css::Tokenizer::tokenize(v);

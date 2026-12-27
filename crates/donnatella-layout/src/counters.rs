@@ -97,7 +97,7 @@ fn directives(
             .and_then(|style| style.get(property.name()));
         match value {
             Some(value) if value.eq_ignore_ascii_case("inherit") => {
-                let Some(parent) = doc.parent(node) else {
+                let Some(parent) = doc.flat_parent(node) else {
                     return Vec::new();
                 };
                 node = parent;
@@ -241,7 +241,7 @@ fn quote_pairs(input: &CounterInput<'_>, mut node: NodeId, pseudo: &ComputedStyl
         }
     }
     while value.is_some_and(|value| value.eq_ignore_ascii_case("match-parent")) {
-        let Some(parent) = input.doc.parent(node) else { break };
+        let Some(parent) = input.doc.flat_parent(node) else { break };
         node = parent;
         value = element_quotes(node);
     }
@@ -639,7 +639,7 @@ impl CounterTree {
             self.collect_generated(input, (node, PseudoElement::DetailsContentBefore),
                 scope_parent, parent_scope, sibling_scope);
         }
-        for &child in input.doc.children(node).iter().filter(|&&child| Some(child) != summary) {
+        for &child in input.doc.flat_children(node).iter().filter(|&&child| Some(child) != summary) {
             self.collect(input, child, scope_parent, parent_scope, sibling_scope);
         }
         if details {

@@ -1,5 +1,7 @@
 //! Shadow trees and the slot assignment derived from their hosts' children.
 
+use std::borrow::Cow;
+
 use crate::{DOCUMENT_NODE, Document, Namespace, NodeId, NodeKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,12 +27,92 @@ pub struct ShadowRoot {
 }
 
 impl Document {
+    pub fn has_shadow_roots(&self) -> bool {
+        !self.shadow_roots.is_empty()
+    }
+
+    /// Children used for CSS inheritance and box construction. Slots stay
+    /// in the flat tree so their own style can affect assigned content.
+    pub fn flat_children(&self, node: NodeId) -> Cow<'_, [NodeId]> {
+        if let Some(root) = self.shadow_root(node) {
+            return Cow::Borrowed(self.children(root.node));
+        }
+        if self.has_shadow_roots() && self.is_html_element(node, "slot") {
+            let assigned = self.assigned_nodes(node, false);
+            if !assigned.is_empty() {
+                return Cow::Owned(assigned);
+            }
+        }
+        Cow::Borrowed(self.children(node))
+    }
+
+    pub fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
+        let parent = self.parent(node)?;
+        if let Some(host) = self.shadow_host(parent) {
+            return Some(host);
+        }
+        if self.shadow_root(parent).is_some() {
+            return self.assigned_slot(node);
+        }
+        if self.is_html_element(parent, "slot") && !self.assigned_nodes(parent, false).is_empty() {
+            return None;
+        }
+        Some(parent)
+    }
+
+    /// Elements in the document and its shadow trees, excluding template contents.
+    pub fn shadow_including_elements(&self) -> Vec<NodeId> {
+        if !self.has_shadow_roots() {
+            return self.get_elements_by_tag_name("*");
+        }
+        let mut result = Vec::new();
+        let mut pending = vec![DOCUMENT_NODE];
+        while let Some(node) = pending.pop() {
+            if self.is_element(node) && !self.is_document_fragment(node) {
+                result.push(node);
+            }
+            pending.extend(self.children(node).iter().rev().copied());
+            if let Some(root) = self.shadow_root(node) {
+                pending.push(root.node);
+            }
+        }
+        result
+    }
+
+    /// Element traversal with flat-tree parents before their children.
+    /// Unassigned light elements follow for CSSOM reads.
+    pub fn style_order(&self) -> Vec<NodeId> {
+        if !self.has_shadow_roots() {
+            return self.get_elements_by_tag_name("*");
+        }
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![DOCUMENT_NODE];
+        while let Some(node) = pending.pop() {
+            if self.is_element(node) && seen.insert(node) {
+                result.push(node);
+            }
+            pending.extend(self.flat_children(node).iter().rev().copied());
+        }
+        result.extend(self.shadow_including_elements().into_iter().filter(|node| !seen.contains(node)));
+        result
+    }
+
     pub fn shadow_root(&self, host: NodeId) -> Option<ShadowRoot> {
         self.shadow_roots.get(&host).copied()
     }
 
     pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
         self.shadow_hosts.get(&root).copied()
+    }
+
+    pub fn shadow_depth(&self, mut root: NodeId) -> i32 {
+        let mut depth = 0;
+        while let Some(host) = self.shadow_host(root) {
+            depth += 1;
+            root = self.tree_root(host);
+        }
+        depth
     }
 
     pub fn shadow_including_root(&self, node: NodeId) -> NodeId {

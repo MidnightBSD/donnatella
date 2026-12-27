@@ -2800,3 +2800,46 @@ fn horizontal_logical_sizes_and_margins_position_rtl_flex_items() {
     assert_eq!(f.children[0].x - f.x, 75.0);
     assert_eq!(f.children[1].x - f.x, 40.0);
 }
+
+#[test]
+fn shadow_layout_composes_named_slots_and_scopes_inline_styles() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><div id=host class=panel><template shadowrootmode=open>
+            <style>
+                :host(.panel) > section { padding-left: 24px }
+                :host { padding-top: 10px; padding-bottom: 12px !important }
+                .private { display: inline }
+                slot { font-size: 20px }
+                slot::slotted(.assigned) { font-size: 30px }
+            </style>
+            <section id=section><span class=private>SHADOW</span>
+                <slot name=chosen><span>HIDDEN FALLBACK</span></slot>
+                <slot name=empty>VISIBLE FALLBACK</slot>
+            </section>
+        </template><span class=assigned slot=chosen>ASSIGNED</span>
+        <span>UNASSIGNED</span></div><span class=private>OUTSIDE</span>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        ".private { display: none } #host { padding-top: 4px; padding-bottom: 2px !important }",
+        500.0,
+        &MockMetrics,
+    );
+    let host = doc.get_element_by_id("host").unwrap();
+    let root = doc.shadow_root(host).unwrap().node;
+    let section = doc.get_element_by_id_in_tree(root, "section").unwrap();
+    let host_box = find(&tree.root, &|node| node.element == Some(host)).unwrap();
+    let section_box = find(&tree.root, &|node| node.element == Some(section)).unwrap();
+    use donnatella_css::Length;
+    assert_eq!(section_box.props.padding[3], Length::Px(24.0));
+    assert_eq!(host_box.props.padding[0], Length::Px(4.0));
+    assert_eq!(host_box.props.padding[2], Length::Px(12.0));
+
+    for (text, font_size) in [("SHADOW", 16.0), ("ASSIGNED", 30.0), ("VISIBLE", 20.0)] {
+        let run = find(&tree.root, &|node| node.text.split_whitespace().any(|word| word == text)).unwrap();
+        assert_eq!(run.props.font.size_px, font_size, "{text}");
+    }
+    for text in ["HIDDEN", "UNASSIGNED", "OUTSIDE"] {
+        assert!(find(&tree.root, &|node| node.text.contains(text)).is_none(), "{text}");
+    }
+}

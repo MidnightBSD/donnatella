@@ -81,6 +81,7 @@ pub enum PseudoClass {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
+    Host(Option<Box<Compound>>),
     Hover,
     Active,
     Focus,
@@ -131,6 +132,7 @@ pub struct Compound {
     pub attrs: Vec<AttrSelector>,
     pub pseudo_classes: Vec<PseudoClass>,
     pub pseudo_element: Option<PseudoElement>,
+    pub slotted: Option<Box<Compound>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,7 +265,7 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
     let Some((_, ancestors)) = compounds.split_last() else {
         return Err(SelectorError("empty compound".into()));
     };
-    if ancestors.iter().any(|compound| compound.pseudo_element.as_ref()
+    if ancestors.iter().any(|compound| compound.slotted.is_some() || compound.pseudo_element.as_ref()
         .is_some_and(|pe| *pe == PseudoElement::Marker || pe.is_details_content()))
     {
         return Err(SelectorError("pseudo-element must end the selector".into()));
@@ -312,6 +314,15 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                 p.bump();
                 if matches!(p.peek(), Some(Token::Delim(':'))) {
                     p.bump();
+                    if matches!(p.peek(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("slotted")) {
+                        if c.slotted.is_some() || c.pseudo_element.is_some() {
+                            return Err(SelectorError("invalid ::slotted() chain".into()));
+                        }
+                        p.bump();
+                        c.slotted = Some(Box::new(parse_shadow_selector_argument(&consume_function_args(p))?));
+                        any = true;
+                        continue;
+                    }
                     let pseudo = parse_pseudo_element(p)?;
                     let pseudo = match (&c.pseudo_element, pseudo) {
                         (Some(PseudoElement::DetailsContent), PseudoElement::Before) => PseudoElement::DetailsContentBefore,
@@ -488,6 +499,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
                     _ => PseudoClass::Where(sels),
                 })
             }
+            "host" => Ok(PseudoClass::Host(Some(Box::new(parse_shadow_selector_argument(&args)?)))),
             "has" => Err(SelectorError(":has() not supported yet".into())),
             other => Err(SelectorError(format!("unknown functional pseudo :{}(...)", other))),
         };
@@ -501,6 +513,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "only-of-type" => PseudoClass::OnlyOfType,
         "empty" => PseudoClass::Empty,
         "root" => PseudoClass::Root,
+        "host" => PseudoClass::Host(None),
         "modal" => PseudoClass::Modal,
         "open" => PseudoClass::Open,
         "hover" => PseudoClass::Hover,
@@ -519,6 +532,17 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "enabled" => PseudoClass::Enabled,
         other => return Err(SelectorError(format!("unknown pseudo-class :{}", other))),
     })
+}
+
+fn parse_shadow_selector_argument(tokens: &[Token]) -> Result<Compound, SelectorError> {
+    let mut selectors = parse_selector_list(tokens)?;
+    let mut selector = selectors.pop().ok_or_else(|| SelectorError("empty shadow selector argument".into()))?;
+    if !selectors.is_empty() || selector.compounds.len() != 1
+        || selector.pseudo_element().is_some() || selector.compounds[0].slotted.is_some()
+    {
+        return Err(SelectorError("expected a single compound selector".into()));
+    }
+    Ok(selector.compounds.pop().expect("one compound"))
 }
 
 fn consume_function_args(p: &mut SelParser) -> Vec<Token> {
@@ -585,29 +609,43 @@ impl Selector {
     pub fn specificity(&self) -> Specificity {
         let mut s = Specificity::ZERO;
         for c in &self.compounds {
-            if c.id.is_some() {
-                s.a += 1;
-            }
-            s.b += c.classes.len() as u32 + c.attrs.len() as u32 + c.pseudo_classes.len() as u32;
-            if c.type_selector.is_some() {
-                s.c += 1;
-            }
-            s.c += match c.pseudo_element {
-                None => 0,
-                Some(PseudoElement::DetailsContentBefore | PseudoElement::DetailsContentAfter) => 2,
-                Some(_) => 1,
-            };
-            // :not()/:is() take the specificity of their most specific argument
-            for pc in &c.pseudo_classes {
-                match pc {
-                    PseudoClass::Not(sels) | PseudoClass::Is(sels) => {
-                        if let Some(max) = sels.iter().map(|s| s.specificity()).max() {
-                            s.add(&max);
-                        }
+            s.add(&c.specificity());
+        }
+        s
+    }
+}
+
+impl Compound {
+    fn specificity(&self) -> Specificity {
+        let c = self;
+        let mut s = Specificity::ZERO;
+        if c.id.is_some() {
+            s.a += 1;
+        }
+        s.b += c.classes.len() as u32 + c.attrs.len() as u32 + c.pseudo_classes.len() as u32;
+        if c.type_selector.is_some() {
+            s.c += 1;
+        }
+        s.c += match c.pseudo_element {
+            None => 0,
+            Some(PseudoElement::DetailsContentBefore | PseudoElement::DetailsContentAfter) => 2,
+            Some(_) => 1,
+        };
+        if let Some(slotted) = &c.slotted {
+            s.c += 1;
+            s.add(&slotted.specificity());
+        }
+        // :not()/:is() take the specificity of their most specific argument
+        for pc in &c.pseudo_classes {
+            match pc {
+                PseudoClass::Not(sels) | PseudoClass::Is(sels) => {
+                    if let Some(max) = sels.iter().map(|s| s.specificity()).max() {
+                        s.add(&max);
                     }
-                    PseudoClass::Where(_) => {} // zero specificity
-                    _ => {}
                 }
+                PseudoClass::Where(_) => {} // zero specificity
+                PseudoClass::Host(Some(argument)) => s.add(&argument.specificity()),
+                _ => {}
             }
         }
         s
@@ -631,51 +669,93 @@ pub fn matches_selector(doc: &Document, el: NodeId, sel: &Selector, state: &Pseu
         return false;
     }
     // right-to-left matching
-    match_from(doc, el, sel, sel.compounds.len() - 1, state)
+    match_from(doc, el, sel, sel.compounds.len() - 1, state, None)
 }
 
-fn match_from(doc: &Document, el: NodeId, sel: &Selector, idx: usize, state: &PseudoState) -> bool {
-    if !match_compound(doc, el, &sel.compounds[idx], state) {
+#[derive(Clone, Copy)]
+struct ShadowScope {
+    root: NodeId,
+    host: NodeId,
+}
+
+pub(crate) fn matches_scoped_selector(
+    doc: &Document, el: NodeId, sel: &Selector, state: &PseudoState, root: NodeId,
+) -> bool {
+    let Some(host) = doc.shadow_host(root) else { return false };
+    let last = sel.compounds.len() - 1;
+    if sel.compounds[last].slotted.is_none() && el != host && doc.tree_root(el) != root {
+        return false;
+    }
+    match_from(doc, el, sel, last, state, Some(ShadowScope { root, host }))
+}
+
+fn match_from(
+    doc: &Document, mut el: NodeId, sel: &Selector, idx: usize, state: &PseudoState, scope: Option<ShadowScope>,
+) -> bool {
+    let compound = &sel.compounds[idx];
+    if let Some(argument) = &compound.slotted {
+        let Some(scope) = scope else { return false };
+        if !match_compound(doc, el, argument, state, None) {
+            return false;
+        }
+        let Some(slot) = std::iter::successors(doc.assigned_slot(el), |&node| doc.assigned_slot(node))
+            .find(|&slot| doc.tree_root(slot) == scope.root)
+        else {
+            return false;
+        };
+        el = slot;
+    }
+    if !match_compound(doc, el, compound, state, scope) {
         return false;
     }
     if idx == 0 {
         return true;
     }
     let comb = &sel.combinators[idx - 1];
+    let parent = |node| {
+        if scope.is_some_and(|scope| node == scope.host) {
+            return None;
+        }
+        doc.parent(node).map(|parent| {
+            scope.filter(|scope| parent == scope.root).map_or(parent, |scope| scope.host)
+        })
+    };
     match comb {
         Combinator::Child => {
-            if let Some(p) = doc.parent(el) {
+            if let Some(p) = parent(el) {
                 if matches!(doc.kind(p), NodeKind::Element { .. }) {
-                    return match_from(doc, p, sel, idx - 1, state);
+                    return match_from(doc, p, sel, idx - 1, state, scope);
                 }
             }
             false
         }
         Combinator::Descendant => {
-            let mut p = doc.parent(el);
+            let mut p = parent(el);
             while let Some(id) = p {
                 if matches!(doc.kind(id), NodeKind::Element { .. })
-                    && match_from(doc, id, sel, idx - 1, state)
+                    && match_from(doc, id, sel, idx - 1, state, scope)
                 {
                     return true;
                 }
-                p = doc.parent(id);
+                p = parent(id);
             }
             false
         }
         Combinator::NextSibling => {
+            if scope.is_some_and(|scope| el == scope.host) { return false; }
             if let Some(s) = doc.prev_sibling(el) {
                 if matches!(doc.kind(s), NodeKind::Element { .. }) {
-                    return match_from(doc, s, sel, idx - 1, state);
+                    return match_from(doc, s, sel, idx - 1, state, scope);
                 }
             }
             false
         }
         Combinator::LaterSibling => {
+            if scope.is_some_and(|scope| el == scope.host) { return false; }
             let mut s = doc.prev_sibling(el);
             while let Some(id) = s {
                 if matches!(doc.kind(id), NodeKind::Element { .. })
-                    && match_from(doc, id, sel, idx - 1, state)
+                    && match_from(doc, id, sel, idx - 1, state, scope)
                 {
                     return true;
                 }
@@ -717,7 +797,13 @@ fn type_index(doc: &Document, el: NodeId) -> (i32, i32) {
     }
 }
 
-fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState) -> bool {
+fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState, scope: Option<ShadowScope>) -> bool {
+    if scope.is_some_and(|scope| el == scope.host)
+        && (c.type_selector.is_some() || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty()
+            || !c.pseudo_classes.iter().any(|pseudo| matches!(pseudo, PseudoClass::Host(_) | PseudoClass::Is(_) | PseudoClass::Where(_))))
+    {
+        return false;
+    }
     if let Some(t) = &c.type_selector {
         if doc.element_name(el).map(|n| n.to_ascii_lowercase()) != Some(t.clone()) {
             return false;
@@ -743,7 +829,7 @@ fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState)
         }
     }
     for pc in &c.pseudo_classes {
-        if !match_pseudo(doc, el, pc, state) {
+        if !match_pseudo(doc, el, pc, state, scope) {
             return false;
         }
     }
@@ -771,7 +857,7 @@ fn match_attr(doc: &Document, el: NodeId, a: &AttrSelector) -> bool {
     }
 }
 
-fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoState) -> bool {
+fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoState, scope: Option<ShadowScope>) -> bool {
     match pc {
         PseudoClass::FirstChild => sibling_elements(doc, el).next().is_none_or(|node| node == el),
         PseudoClass::LastChild => sibling_elements(doc, el).next_back().is_none_or(|node| node == el),
@@ -797,15 +883,17 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         }
         PseudoClass::Dir(direction) => doc.directionality(el) == *direction,
         PseudoClass::Root => doc.parent(el) == Some(donnatella_dom::DOCUMENT_NODE),
+        PseudoClass::Host(argument) => scope.is_some_and(|scope| scope.host == el)
+            && argument.as_ref().is_none_or(|argument| match_compound(doc, el, argument, state, None)),
         PseudoClass::Modal => doc.is_modal_dialog(el),
         PseudoClass::Open => (doc.is_html_element(el, "details") || doc.is_html_element(el, "dialog"))
             && doc.has_attribute(el, "open"),
         PseudoClass::Not(sels) => !sels
             .iter()
-            .any(|s| matches_selector(doc, el, s, state)),
+            .any(|s| match_from(doc, el, s, s.compounds.len() - 1, state, scope)),
         PseudoClass::Is(sels) | PseudoClass::Where(sels) => sels
             .iter()
-            .any(|s| matches_selector(doc, el, s, state)),
+            .any(|s| match_from(doc, el, s, s.compounds.len() - 1, state, scope)),
         PseudoClass::Hover => state.hover,
         PseudoClass::Active => state.active,
         PseudoClass::Focus => state.focus,

@@ -82,10 +82,11 @@ struct MatchedDeclaration {
     important: bool,
     inline: bool,
     user_agent: bool,
+    encapsulation_depth: Option<i32>,
 }
 
-/// Cascade rank: origin and importance, then inline status, specificity, and source order.
-type Rank = (u8, bool, Specificity, u64);
+/// Cascade rank: origin, encapsulation, inline status, specificity, source order.
+type Rank = (u8, i32, bool, Specificity, u64);
 
 impl MatchedDeclaration {
     fn rank(&self) -> Rank {
@@ -94,13 +95,15 @@ impl MatchedDeclaration {
 
     fn rank_for(&self, origin_sensitive: bool) -> Rank {
         // Expanded border and list longhands cascade across stylesheet origins.
-        let origin = match (self.important, self.user_agent && origin_sensitive) {
+        let origin = match (self.important, self.user_agent && (origin_sensitive || self.encapsulation_depth.is_some())) {
             (false, true) => 0,
             (false, false) => 1,
             (true, false) => 2,
             (true, true) => 3,
         };
-        (origin, self.inline, self.specificity, self.order)
+        let depth = self.encapsulation_depth.unwrap_or(0);
+        let context = if self.important { depth } else { -depth };
+        (origin, context, self.inline, self.specificity, self.order)
     }
 }
 
@@ -226,6 +229,29 @@ impl StyleEngine {
         }
     }
 
+    fn shadow_rules(&self, doc: &Document, elements: &[NodeId]) -> BTreeMap<NodeId, Vec<OwnedRule>> {
+        let mut scopes = BTreeMap::<NodeId, Vec<OwnedRule>>::new();
+        // Stylesheets cascade in DOM tree order within their own shadow root.
+        for &element in elements {
+            if !doc.is_css_style_element(element) || doc.style_element_disabled(element) {
+                continue;
+            }
+            let root = doc.tree_root(element);
+            if doc.shadow_host(root).is_none() {
+                continue;
+            }
+            if let Some(width) = self.viewport_width.get() {
+                let media = Tokenizer::tokenize(doc.get_attribute(element, "media").unwrap_or(""));
+                if !matches_screen_media(&media, width, self.viewport_height.get()) {
+                    continue;
+                }
+            }
+            let sheet = parser::parse_stylesheet(&doc.text_content(element));
+            collect_rules(&sheet.rules, scopes.entry(root).or_default(), &mut Vec::new(), false);
+        }
+        scopes
+    }
+
     /// Compute styles for every element in the document, in document order
     /// (so parents are resolved before children for inheritance).
     pub fn compute_all(&self, doc: &Document) -> BTreeMap<NodeId, ComputedStyle> {
@@ -244,7 +270,31 @@ impl StyleEngine {
         let mut out: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
         let state = PseudoState::default();
-        for el in doc.get_elements_by_tag_name("*") {
+        let shadow_dom = doc.has_shadow_roots();
+        let order = doc.style_order();
+        let shadow_rules = if shadow_dom {
+            self.shadow_rules(doc, &doc.shadow_including_elements())
+        } else {
+            BTreeMap::new()
+        };
+        for el in order {
+            let scope = shadow_dom.then(|| doc.tree_root(el));
+            let depth = scope.map(|root| doc.shadow_depth(root));
+            let mut shadow_scopes = Vec::new();
+            if shadow_dom {
+                shadow_scopes.extend(scope);
+                if let Some(root) = doc.shadow_root(el) {
+                    shadow_scopes.push(root.node);
+                }
+                for slot in std::iter::successors(doc.assigned_slot(el), |&slot| doc.assigned_slot(slot)) {
+                    let root = doc.tree_root(slot);
+                    if !shadow_scopes.contains(&root) {
+                        shadow_scopes.push(root);
+                    }
+                }
+            }
+            let scoped_cascade = shadow_scopes.iter().any(|root| doc.shadow_host(*root).is_some());
+            let depth = depth.filter(|_| scoped_cascade);
             let mut matched: Vec<MatchedDeclaration> = Vec::new();
             let mut pseudo_matched: Vec<(selector::PseudoElement, MatchedDeclaration)> = Vec::new();
             matched.extend(crate::presentational::for_element(doc, el).into_iter().map(|decl| {
@@ -255,27 +305,42 @@ impl StyleEngine {
                     important: false,
                     inline: false,
                     user_agent: false,
+                    encapsulation_depth: depth,
                 }
             }));
             let mut order: u64 = 1;
-            for rule in &self.flat_rules {
+            let rules = self.flat_rules.iter()
+                .filter(|rule| rule.user_agent || depth.unwrap_or(0) == 0)
+                .map(|rule| (None, rule));
+            let scoped_rules = shadow_scopes.iter().filter_map(|root| {
+                shadow_rules.get(root).map(|rules| (*root, rules))
+            }).flat_map(|(root, rules)| rules.iter().map(move |rule| (Some(root), rule)));
+            for (root, rule) in rules.chain(scoped_rules) {
                 if !media_all_match(&rule.media, self.viewport_width.get(), self.viewport_height.get()) {
                     continue;
                 }
-                let hits = if rule.pseudo.is_some() {
-                    rule.selectors.iter().any(|s| selector::matches_selector(doc, el, s, &state))
+                let specificity = if let Some(root) = root {
+                    rule.selectors.iter().filter(|s| selector::matches_scoped_selector(doc, el, s, &state, root))
+                        .map(Selector::specificity).max()
                 } else {
-                    selector::selector_list_matches(doc, el, &rule.selectors, &state)
+                    let hits = if rule.pseudo.is_some() {
+                        rule.selectors.iter().any(|s| selector::matches_selector(doc, el, s, &state))
+                    } else {
+                        selector::selector_list_matches(doc, el, &rule.selectors, &state)
+                    };
+                    hits.then_some(rule.specificity)
                 };
-                if hits {
+                if let Some(specificity) = specificity {
+                    let encapsulation_depth = root.map(|root| doc.shadow_depth(root)).or(scoped_cascade.then_some(0));
                     for d in &rule.declarations {
                         let m = MatchedDeclaration {
                             decl: d.clone(),
-                            specificity: rule.specificity,
+                            specificity,
                             order,
                             important: d.important,
                             inline: false,
                             user_agent: rule.user_agent,
+                            encapsulation_depth,
                         };
                         match &rule.pseudo {
                             Some(pe) => pseudo_matched.push((pe.clone(), m)),
@@ -299,6 +364,7 @@ impl StyleEngine {
                         important: d.important,
                         inline: true,
                         user_agent: false,
+                        encapsulation_depth: depth,
                     });
                 }
             }
@@ -318,7 +384,8 @@ impl StyleEngine {
                     cs.props.insert("direction".into(), direction.as_str().into());
                 }
             }
-            let parent_style = doc.parent(el).and_then(|parent| {
+            let parent = if shadow_dom { doc.flat_parent(el).or_else(|| doc.parent(el)) } else { doc.parent(el) };
+            let parent_style = parent.and_then(|parent| {
                 pseudo_out.get(&(parent, PseudoElement::DetailsContent))
                     .filter(|_| doc.details_summary(parent) != Some(el))
                     .or_else(|| out.get(&parent))
