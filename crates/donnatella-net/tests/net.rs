@@ -947,3 +947,26 @@ fn same_origin_subresource_refuses_cross_origin_redirect_before_network_io() {
     assert!(matches!(second.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
     server.join().unwrap();
 }
+
+#[test]
+fn cancelling_an_http_fetch_closes_the_active_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (started, request) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        capture_request(&mut socket);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nx").unwrap();
+        started.send(()).unwrap();
+        assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+    });
+
+    let cancellation = donnatella_net::RequestCancellation::default();
+    let client = Client { cancellation: Some(cancellation.clone()), ..post_test_client() };
+    let worker = thread::spawn(move || fetch_with(&client, &format!("http://{address}/slow")));
+    request.recv_timeout(Duration::from_secs(2)).unwrap();
+    cancellation.cancel();
+    assert!(worker.join().unwrap().is_err());
+    server.join().unwrap();
+}

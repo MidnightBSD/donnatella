@@ -11,7 +11,7 @@ use std::sync::{
 use std::time::Duration;
 
 use donnatella_dom::{Document, NodeId, TextTrackMode};
-use donnatella_net::Client;
+use donnatella_net::{Client, RequestCancellation};
 use donnatella_render::webvtt;
 
 use crate::DomHost;
@@ -36,7 +36,7 @@ pub(crate) struct TrackLoads {
     workers: Arc<AtomicUsize>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(in crate::bindings) enum Source {
     Resolved(webvtt::Source),
     Unavailable(Option<String>),
@@ -73,7 +73,22 @@ pub(in crate::bindings) fn source_changed(
             cap.host.opaque_origin.get(),
         );
         if current != previous {
-            cap.host.track_loads.loads.borrow_mut().remove(&cap.node);
+            let enabled =
+                cap.host.doc.borrow().text_track_mode(cap.node) != TextTrackMode::Disabled;
+            let mut loads = cap.host.track_loads.loads.borrow_mut();
+            if let Some(load) = loads.get_mut(&cap.node) {
+                load.cue_source = Some(current.clone());
+                match load.phase {
+                    Phase::Finished(_) => {
+                        loads.remove(&cap.node);
+                    }
+                    Phase::Fetching(_) | Phase::Ready(_) if enabled && load.source != current => {
+                        load.phase = Phase::Aborting;
+                    }
+                    _ => {}
+                }
+            }
+            drop(loads);
             clear_cues(cap.clone(), ctx)?;
         }
     }
@@ -82,26 +97,50 @@ pub(in crate::bindings) fn source_changed(
 
 struct Load {
     source: Source,
+    // The source currently represented by the cue list, while an older
+    // request may still be delivering its terminal event.
+    cue_source: Option<Source>,
     phase: Phase,
+}
+
+impl Load {
+    fn source_differs(&self, current: Option<&Source>) -> bool {
+        current
+            .or(self.cue_source.as_ref())
+            .is_some_and(|source| source != &self.source)
+    }
 }
 
 type ParsedTrack = Option<Vec<webvtt::Cue>>;
 
+struct Fetch {
+    receiver: Receiver<ParsedTrack>,
+    cancellation: RequestCancellation,
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
+}
+
 enum Phase {
-    Fetching(Receiver<ParsedTrack>),
+    Fetching(Fetch),
     Ready(ParsedTrack),
+    Aborting,
     Finished(u32),
 }
 
 impl Phase {
     fn poll(&mut self) -> Option<ParsedTrack> {
         match self {
-            Self::Fetching(receiver) => match receiver.try_recv() {
+            Self::Fetching(fetch) => match fetch.receiver.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(None),
             },
             Self::Ready(result) => Some(result.take()),
+            Self::Aborting => Some(None),
             Self::Finished(_) => None,
         }
     }
@@ -166,13 +205,13 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
 
 fn ready_state(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let (host, node) = receiver(this, Interface::Track, ctx)?;
-    let source = Source::new(&host.doc.borrow(), node, host.opaque_origin.get());
-    let loads = host.track_loads.loads.borrow();
-    Ok(loads
+    let state = host
+        .track_loads
+        .loads
+        .borrow()
         .get(&node)
-        .filter(|load| load.source == source)
-        .map_or(NONE, |load| load.phase.state())
-        .into())
+        .map_or(NONE, |load| load.phase.state());
+    Ok(state.into())
 }
 
 fn automatically_selected(doc: &Document, media: NodeId, node: NodeId) -> bool {
@@ -187,28 +226,34 @@ pub(crate) fn next_delay(host: &DomHost) -> Option<Duration> {
     let mut delay = None;
     let at_capacity = host.track_loads.workers.load(Ordering::Relaxed) >= FETCH_LIMIT;
     for node in doc.text_track_elements() {
-        let Some(media) = doc.text_track_parent(node) else {
-            continue;
-        };
+        let enabled = doc.text_track_mode(node) != TextTrackMode::Disabled;
+        let media = doc.text_track_parent(node);
         let load = loads.get(&node);
-        match load {
-            Some(load) if load.source == Source::new(&doc, node, host.opaque_origin.get()) => {
-                match load.phase {
-                    Phase::Ready(_) => return Some(Duration::ZERO),
-                    Phase::Fetching(_) => delay = Some(POLL_DELAY),
-                    Phase::Finished(_) => {}
+        if let Some(load) = load {
+            match load.phase {
+                Phase::Ready(_) | Phase::Aborting => return Some(Duration::ZERO),
+                Phase::Fetching(_) => {
+                    if enabled {
+                        let source =
+                            media.map(|_| Source::new(&doc, node, host.opaque_origin.get()));
+                        if load.source_differs(source.as_ref()) {
+                            return Some(Duration::ZERO);
+                        }
+                    }
+                    delay = Some(POLL_DELAY);
+                    continue;
                 }
+                Phase::Finished(_) => {}
             }
-            _ if doc.text_track_mode(node) != TextTrackMode::Disabled
-                || automatically_selected(&doc, media, node) =>
-            {
-                if !at_capacity {
-                    return Some(Duration::ZERO);
-                }
-                delay = Some(POLL_DELAY);
+        }
+        if media.is_some_and(|media| enabled || automatically_selected(&doc, media, node))
+            && load
+                .is_none_or(|load| load.source != Source::new(&doc, node, host.opaque_origin.get()))
+        {
+            if !at_capacity {
+                return Some(Duration::ZERO);
             }
-            Some(_) => return Some(Duration::ZERO),
-            None => {}
+            delay = Some(POLL_DELAY);
         }
     }
     delay
@@ -222,40 +267,67 @@ pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<usize> {
     let nodes: Vec<_> = host.doc.borrow().text_track_elements().collect();
     let mut tasks = 0;
     for node in nodes {
-        let (source, enabled, automatic, media) = {
+        let (source, mut enabled, media, automatic) = {
             let doc = host.doc.borrow();
-            let Some(media) = doc.text_track_parent(node) else {
-                continue;
-            };
+            let media = doc.text_track_parent(node);
             (
                 Source::new(&doc, node, host.opaque_origin.get()),
                 doc.text_track_mode(node) != TextTrackMode::Disabled,
-                automatically_selected(&doc, media, node),
                 media,
+                media.filter(|&media| automatically_selected(&doc, media, node)),
             )
         };
-        if automatic {
+        if let Some(media) = automatic {
             host.doc
                 .borrow_mut()
                 .set_text_track_mode(node, TextTrackMode::Showing);
             super::list_events::mode_changed(ElCap::new(host.clone(), media), ctx)?;
             host.mark_dirty();
+            enabled = true;
         }
+
+        let clear = media.is_some()
+            && host
+                .track_loads
+                .loads
+                .borrow_mut()
+                .get_mut(&node)
+                .is_some_and(|load| {
+                    if load.cue_source.as_ref().unwrap_or(&load.source) == &source {
+                        return false;
+                    }
+                    load.cue_source = Some(source.clone());
+                    true
+                });
+        if clear {
+            clear_cues(ElCap::new(host.clone(), node), ctx)?;
+        }
+
         let mut loads = host.track_loads.loads.borrow_mut();
-        if let Some(load) = loads.get_mut(&node).filter(|load| load.source == source) {
-            if let Some(result) = load.phase.poll() {
-                let event = if result.is_some() { "load" } else { "error" };
-                load.phase = Phase::Finished(if result.is_some() { LOADED } else { ERROR });
-                drop(loads);
-                if let Some(cues) = result {
-                    append_file_cues(ElCap::new(host.clone(), node), cues, ctx)?;
+        if let Some(load) = loads.get_mut(&node) {
+            let stale = load.source_differs(media.map(|_| &source));
+            if !matches!(load.phase, Phase::Finished(_)) {
+                if enabled && stale {
+                    load.phase = Phase::Aborting;
                 }
+                let Some(result) = load.phase.poll() else {
+                    continue;
+                };
+                let success = result.is_some();
+                load.phase = Phase::Finished(if success { LOADED } else { ERROR });
+                drop(loads);
+                if !stale {
+                    if let Some(cues) = result {
+                        append_file_cues(ElCap::new(host.clone(), node), cues, ctx)?;
+                    }
+                }
+                let kind = if success { "load" } else { "error" };
                 events::dispatch(
                     ctx,
                     host,
                     node,
                     UiEvent {
-                        kind: event,
+                        kind,
                         bubbles: false,
                         cancelable: false,
                     },
@@ -263,21 +335,23 @@ pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<usize> {
                 )?;
                 ctx.run_jobs()?;
                 tasks += 1;
+                continue;
             }
-        } else {
-            let stale = loads.remove(&node).is_some();
-            let phase = if enabled || automatic {
-                start_fetch(host, &source)
-            } else {
-                None
-            };
-            if let Some(phase) = phase {
-                loads.insert(node, Load { source, phase });
+            if !stale || !enabled || media.is_none() {
+                continue;
+            }
+        }
+        if enabled && media.is_some() {
+            if let Some(phase) = start_fetch(host, &source) {
+                loads.insert(
+                    node,
+                    Load {
+                        source,
+                        cue_source: None,
+                        phase,
+                    },
+                );
                 tasks += 1;
-            }
-            drop(loads);
-            if stale {
-                clear_cues(ElCap::new(host.clone(), node), ctx)?;
             }
         }
     }
@@ -296,8 +370,10 @@ fn start_fetch(host: &DomHost, source: &Source) -> Option<Phase> {
         return None;
     }
     let source = source.clone();
+    let cancellation = RequestCancellation::default();
     let client = Client {
         cookies: host.store.clone(),
+        cancellation: Some(cancellation.clone()),
         ..Client::default()
     };
     let (send, receive) = mpsc::channel();
@@ -310,7 +386,10 @@ fn start_fetch(host: &DomHost, source: &Source) -> Option<Phase> {
             let _ = send.send(result);
             worker_count.fetch_sub(1, Ordering::Relaxed);
         }) {
-        Ok(_) => Some(Phase::Fetching(receive)),
+        Ok(_) => Some(Phase::Fetching(Fetch {
+            receiver: receive,
+            cancellation,
+        })),
         Err(_) => {
             workers.fetch_sub(1, Ordering::Relaxed);
             Some(Phase::Ready(None))
@@ -344,8 +423,10 @@ fn append_file_cues(cap: ElCap, parsed: Vec<webvtt::Cue>, ctx: &mut Context) -> 
                 pause_on_exit: Cell::new(false),
                 settings: RefCell::new(cue.settings),
                 region: GcRefCell::new(cue.region.as_ref().map(|region| {
-                    regions.entry(Arc::as_ptr(region))
-                        .or_insert_with(|| super::cue_settings::parsed_region(region, ctx)).clone()
+                    regions
+                        .entry(Arc::as_ptr(region))
+                        .or_insert_with(|| super::cue_settings::parsed_region(region, ctx))
+                        .clone()
                 })),
                 owner: GcRefCell::new(Some(track.clone())),
             },

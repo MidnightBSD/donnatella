@@ -7,7 +7,9 @@
 //! - [`post_with`] submits a request body over HTTP/1.x
 //! - redirects (301/302/303/307/308) are followed up to `max_redirects`
 
+mod cancellation;
 mod cors;
+pub use cancellation::RequestCancellation;
 pub use cors::{CorsMode, fetch_cors_with};
 
 use std::io::Read;
@@ -38,6 +40,8 @@ pub struct Client {
     pub referer: Option<String>,
     /// Serialized request origin for CORS requests.
     pub origin: Option<String>,
+    /// Optional cancellation shared by the requests in one fetch.
+    pub cancellation: Option<RequestCancellation>,
     /// `Accept` header value; None sends `*/*`. Front ends set the
     /// resource-appropriate value (e.g. `text/css,*/*;q=0.1` for
     /// stylesheets, an image list for images) like browsers do.
@@ -58,6 +62,7 @@ impl Default for Client {
             cookies: None,
             referer: None,
             origin: None,
+            cancellation: None,
             accept: None,
             accept_language: "en-US,en;q=0.9".to_string(),
         }
@@ -201,7 +206,7 @@ pub fn request_same_origin(
             let stream = tls_connect(&current, client, &[b"http/1.1"])?;
             http1::send_with_body(stream, &req, &authority, body)?
         } else {
-            let stream = connect_tcp(&current, client.timeout)?;
+            let stream = connect_http(&current, client)?;
             http1::send_with_body(stream, &req, &authority, body)?
         };
         let response = into_fetch(response, current.clone(), current.scheme());
@@ -393,6 +398,17 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn connect_http(url: &Url, client: &Client) -> Result<TcpStream> {
+    if let Some(cancellation) = &client.cancellation {
+        cancellation.check()?;
+    }
+    let stream = connect_tcp(url, client.timeout)?;
+    if let Some(cancellation) = &client.cancellation {
+        cancellation.attach(&stream)?;
+    }
+    Ok(stream)
+}
+
 fn connect_tcp(url: &Url, timeout: Option<Duration>) -> Result<TcpStream> {
     let host = url.host_str();
     let port = url.port_or_default().ok_or_else(|| {
@@ -450,7 +466,7 @@ fn tls_connect(
     client: &Client,
     alpn: &[&[u8]],
 ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
-    let stream = connect_tcp(url, client.timeout)?;
+    let stream = connect_http(url, client)?;
     let server_name = ServerName::try_from(url.host_str().trim_start_matches('[').trim_end_matches(']').to_string())
         .map_err(|e| Error::Tls(format!("bad server name: {}", e)))?;
     let cfg = tls_config(alpn)?;
@@ -501,7 +517,7 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
         return Ok(into_fetch(resp, url.clone(), "https"));
     }
 
-    let stream = connect_tcp(url, client.timeout)?;
+    let stream = connect_http(url, client)?;
 
     // plain http
     if client.h2c_prior_knowledge && client.forced_version.is_none() {
@@ -549,7 +565,7 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
         let stream = tls_connect(url, client, &[b"http/1.1"])?;
         http1::send_with_body(stream, &req, &authority, post.body)?
     } else {
-        let stream = connect_tcp(url, client.timeout)?;
+        let stream = connect_http(url, client)?;
         http1::send_with_body(stream, &req, &authority, post.body)?
     };
     Ok(into_fetch(resp, url.clone(), url.scheme()))

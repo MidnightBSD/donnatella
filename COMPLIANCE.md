@@ -1251,8 +1251,11 @@ tracks and the selected default subtitle or caption track defer loading
 until after the current script task. WebVTT files populate the same live
 cue list with cue IDs, times, and raw WebVTT text. The track element
 reports `readyState` and dispatches `load` or `error`. Changing the source
-clears the existing cue list immediately and discards any pending result
-for the previous source. The live list dispatches queued `addtrack` and
+clears the existing cue list immediately. An enabled track whose source
+changes during loading cancels the old request, dispatches `error` at
+`ERROR`, then starts the current source. A superseded request cannot
+publish its cues. Native captions also cancel an active HTTP request
+when their selected source changes. The live list dispatches queued `addtrack` and
 `removetrack` notifications as `TrackEvent` objects for markup and
 programmatic tracks. Mode changes queue a coalesced `change` event.
 The list supports event listeners and the corresponding event-handler
@@ -1274,10 +1277,12 @@ regions, and an error for a response with the wrong MIME type. These
 tests avoid playback. An additional GTK loopback matrix passed 50 media
 track CORS cases, including 44 adapted WPT scenarios. The loopback server
 used two ports for separate origins, served `text/vtt`, and returned the
-matching `null` origin on allowed redirects with a tainted origin.
-Source-abort event ordering, visual cue and region layout, shared
-`EventTarget` prototype support, and playback-driven active cues remain
-open.
+matching `null` origin on allowed redirects with a tainted origin. A
+separate GTK loopback check verified that replacing a stalled track
+closed its active connection, dispatched `error` before the replacement
+`load`, and skipped an intermediate URL set in the same script task.
+Visual cue and region layout, shared `EventTarget` prototype support, and
+playback-driven active cues remain open.
 Scripted playback, runtime media state, autoplay, streaming manifests,
 parallel playback, and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)

@@ -1,7 +1,9 @@
 //! Default subtitle and caption tracks for HTML video.
 
 use donnatella_dom::{Document, NodeId};
-use donnatella_net::Client;
+use std::sync::mpsc;
+
+use donnatella_net::{Client, RequestCancellation};
 use donnatella_render::webvtt;
 
 pub(super) use webvtt::{Cue, Source, active_text};
@@ -11,14 +13,35 @@ pub(super) fn default_track(doc: &Document, video: NodeId) -> Option<Source> {
     webvtt::resolve_source(doc, track, false)
 }
 
-pub(super) fn fetch(source: &Source) -> Option<Vec<Cue>> {
-    webvtt::fetch(
-        source,
-        Client {
+pub(super) struct Fetch {
+    receiver: mpsc::Receiver<Option<Vec<Cue>>>,
+    cancellation: RequestCancellation,
+}
+
+impl Fetch {
+    pub(super) fn start(source: Source) -> Self {
+        let cancellation = RequestCancellation::default();
+        let client = Client {
             cookies: Some(crate::store()),
+            cancellation: Some(cancellation.clone()),
             ..Client::default()
-        },
-    )
+        };
+        let (sender, receiver) = mpsc::channel();
+        crate::spawn_worker(move || {
+            let _ = sender.send(webvtt::fetch(&source, client));
+        });
+        Self { receiver, cancellation }
+    }
+
+    pub(super) fn try_recv(&self) -> Result<Option<Vec<Cue>>, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
 }
 
 #[cfg(test)]

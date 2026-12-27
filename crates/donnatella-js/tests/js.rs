@@ -3685,23 +3685,38 @@ fn text_track_loads_webvtt_into_its_existing_cue_list() {
 }
 
 #[test]
-fn text_track_ignores_pending_results_for_replaced_sources() {
-    let mut engine = engine_with("<video><track id=t default></video>");
+fn text_track_reports_abort_before_loading_the_replacement() {
+    let mut engine = engine_with("<video crossorigin><track id=t default></video>");
     engine.eval(r#"
         const element = document.getElementById('t');
         const source = id => 'data:text/vtt,' +
           encodeURIComponent('WEBVTT\n\n' + id + '\n00:01.000 --> 00:02.000\nCue');
-        const loaded = [];
-        element.addEventListener('load', () => loaded.push(element.track.cues[0].id));
+        const events = [];
+        const track = element.track;
+        element.addEventListener('error', () => {
+            events.push('error/' + element.readyState);
+            track.addCue(new VTTCue(3, 4, 'script-created during the error callback'));
+        });
+        element.addEventListener('load', () => events.push('load/' + element.readyState));
         element.src = source('old');
     "#).unwrap();
     engine.pump_timers().unwrap();
     assert!(engine.eval(r#"
+        element.src = source('intermediate');
         element.src = source('new');
-        element.track.mode === 'showing' && element.readyState === element.NONE;
+        track.mode === 'showing' && element.readyState === element.LOADING && events.length === 0;
     "#).unwrap().to_boolean());
     engine.pump_timers_until_quiet(10).unwrap();
-    assert!(engine.eval("loaded.join() === 'new' && element.track.cues.length === 1").unwrap().to_boolean());
+    assert!(engine.eval(r#"
+        events.join() === 'error/3,load/2' &&
+          track.cues.length === 2 && track.cues[0].id === 'new' &&
+          track.cues[1].text === 'script-created during the error callback';
+    "#).unwrap().to_boolean());
+
+    engine.eval("element.parentNode.removeChild(element);").unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval("element.readyState === element.LOADED && track.cues[0].id === 'new'")
+        .unwrap().to_boolean());
 }
 
 #[test]

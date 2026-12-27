@@ -218,7 +218,7 @@ pub(crate) struct Player {
     looped: bool,
     ended: bool,
     caption_source: Option<captions::Source>,
-    pending_captions: Option<mpsc::Receiver<Option<Vec<captions::Cue>>>>,
+    pending_captions: Option<captions::Fetch>,
     captions: Vec<captions::Cue>,
     caption_text: String,
 }
@@ -280,17 +280,11 @@ impl Player {
         if self.caption_source == selected {
             return;
         }
-        // Dropping the old receiver discards responses from a previous selection.
+        self.pending_captions = None;
         self.caption_text.clear();
         self.captions.clear();
         self.caption_source = selected.clone();
-        self.pending_captions = selected.map(|url| {
-            let (sender, receiver) = mpsc::channel();
-            crate::spawn_worker(move || {
-                let _ = sender.send(captions::fetch(&url));
-            });
-            receiver
-        });
+        self.pending_captions = selected.map(captions::Fetch::start);
     }
 
     pub(crate) fn toggle(&mut self) -> Result<(), String> {
