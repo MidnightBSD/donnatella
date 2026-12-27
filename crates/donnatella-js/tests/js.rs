@@ -936,6 +936,79 @@ fn html_collection_uses_foreign_ids_but_not_foreign_names() {
 }
 
 #[test]
+#[ignore = "set DONNATELLA_WPT_IMPORT_NODE to the pinned Document-importNode.html"]
+fn pinned_wpt_import_node_supported_cases() {
+    let source = std::fs::read_to_string(std::env::var_os("DONNATELLA_WPT_IMPORT_NODE").unwrap()).unwrap();
+    let script = source.rsplit_once("<script>").unwrap().1.split("</script>").next().unwrap();
+    let shim = r#"
+      var passed = 0;
+      function assert_equals(a,b) { if (a !== b) throw Error('not equal'); }
+      function test(f, name) {
+        if (name.startsWith('Import an Attr') || name.startsWith('Import a DocumentType')) return;
+        f(); passed++;
+      }
+    "#;
+    let mut engine = engine_with("");
+    let value = engine.eval(&format!("{shim}\n{script}\npassed;")).unwrap();
+    assert_eq!(value.as_number(), Some(4.0));
+}
+
+#[test]
+fn import_node_copies_tables_fragments_and_template_content_between_documents() {
+    let mut e = engine_with("<main id='destination'></main>");
+    let result = e.eval(r#"
+      (() => {
+        const foreign = document.implementation.createHTMLDocument('other');
+        const table = foreign.createElement('table');
+        const head = table.createTHead(), row = head.insertRow(), cell = row.insertCell();
+        cell.textContent = 'source'; cell.setAttribute('data-x', 'value');
+        const other = foreign.createElementNS('urn:test', 'p:Widget');
+        other.setAttribute('id', 'widget'); cell.appendChild(other);
+        foreign.body.appendChild(table);
+        let clicks = 0; cell.addEventListener('click', () => clicks++);
+        const shallow = document.importNode(table), deep = document.importNode(table, true);
+        if (shallow === table || shallow.ownerDocument !== document || shallow.rows.length !== 0 ||
+            deep.ownerDocument !== document || deep.rows.length !== 1 ||
+            deep.rows[0].ownerDocument !== document || deep.rows[0].cells[0].textContent !== 'source' ||
+            deep.rows[0].cells[0].getAttribute('data-x') !== 'value') return false;
+        const importedForeign = deep.rows[0].cells[0].firstElementChild;
+        if (importedForeign.prefix !== 'p' || importedForeign.localName !== 'Widget' ||
+            importedForeign.namespaceURI !== 'urn:test' || importedForeign.ownerDocument !== document) return false;
+        deep.rows[0].cells[0].click();
+        deep.rows[0].cells[0].textContent = 'copy';
+        document.getElementById('destination').appendChild(deep);
+        if (clicks !== 0 || sourceRowsBroken()) return false;
+        function sourceRowsBroken() { return table.rows[0].cells[0].textContent !== 'source' ||
+          table.parentNode !== foreign.body || cell.ownerDocument !== foreign; }
+        const template = foreign.createElement('template');
+        template.innerHTML = '<table><tr><td>inside</td></tr></table>';
+        const clonedTemplate = document.importNode(template, true);
+        const emptyTemplate = document.importNode(template, false);
+        if (clonedTemplate.content === template.content || clonedTemplate.content.ownerDocument !== document ||
+            clonedTemplate.content.querySelector('td').textContent !== 'inside' ||
+            clonedTemplate.content.querySelector('td').ownerDocument !== document ||
+            emptyTemplate.content.firstChild !== null) return false;
+        const fragment = foreign.createDocumentFragment();
+        fragment.appendChild(foreign.createTextNode('a'));
+        fragment.appendChild(foreign.createComment('note'));
+        const imported = document.importNode(fragment, true);
+        if (imported.nodeType !== 11 || imported.ownerDocument !== document || imported.childNodes.length !== 2 ||
+            imported.firstChild.textContent !== 'a' || imported.childNodes[1].nodeType !== 8 ||
+            fragment.childNodes.length !== 2) return false;
+        const optionsDeep = document.importNode(table, {});
+        const optionsShallow = document.importNode(table, {selfOnly:true});
+        const sameDoc = foreign.importNode(table, true);
+        let docError = false, argError = false;
+        try { document.importNode(foreign); } catch (e) { docError = e.name === 'NotSupportedError'; }
+        try { document.importNode({}); } catch (e) { argError = e.name === 'TypeError'; }
+        return optionsDeep.rows.length === 1 && optionsShallow.rows.length === 0 &&
+          sameDoc.ownerDocument === foreign && sameDoc !== table && sameDoc.rows.length === 1 && docError && argError;
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn foreign_document_nodes_cannot_alias_local_nodes_by_arena_index() {
     let mut e = engine_with("<div id='container'><table id='local'><tbody><tr id='local-row'><td>local</td></tr></tbody></table></div>");
     let result = e.eval(r#"

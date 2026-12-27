@@ -782,6 +782,16 @@ element prefixes are retained in the DOM and serialization. All 182 pinned
 `Document-createElementNS.js` cases pass for HTML, XML, and XHTML documents
 under a focused assertion shim. Cross-document node adoption remains unsupported.
 
+`document.importNode` copies elements, text, comments, and fragments into the
+destination document. The core copy operation also preserves document type
+and processing instruction data; their JavaScript exposure remains limited. Deep
+copies include independently owned template content, attributes and namespace
+prefixes; copied nodes do not retain listeners. Importing a document is
+rejected. Four pinned WPT shallow/deep import cases pass under an assertion
+shim; the attribute-node and doctype WPT cases need currently unavailable
+attribute-node and doctype creation APIs. Attribute-node imports, scoped custom
+element registries, and cross-document adoption remain unsupported.
+
 ### Table accessibility
 
 The GTK browser exposes visible HTML tables with rows, data cells, and

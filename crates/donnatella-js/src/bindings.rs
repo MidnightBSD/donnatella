@@ -48,6 +48,9 @@ pub struct ElementData {
     pub node: NodeId,
 }
 
+#[derive(Trace, Finalize, JsData)]
+struct DocumentData;
+
 /// Turn a native function into a callable JS value.
 pub(crate) fn nf(f: NativeFunction, ctx: &mut Context) -> JsValue {
     JsValue::from(FunctionObjectBuilder::new(ctx.realm(), f).build())
@@ -1485,7 +1488,7 @@ fn class_list_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
 /// Build a `document`-like JS object for `host` (used for the main document
 /// and for `document.implementation.createHTMLDocument`).
 pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
-    let document = JsObject::with_null_proto();
+    let document = JsObject::from_proto_and_data(None, DocumentData);
     let cap = Cap { host: host.clone() };
 
     {
@@ -1505,6 +1508,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("getElementsByName", doc_get_elements_by_name)?;
         add("createElement", doc_create_element)?;
         add("createElementNS", doc_create_element_ns)?;
+        add("importNode", doc_import_node)?;
         add("createTextNode", doc_create_text_node)?;
         add("createComment", doc_create_comment)?;
         add("createDocumentFragment", doc_create_document_fragment)?;
@@ -2249,6 +2253,43 @@ fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
     let n = cap.host.doc.borrow_mut().create_element(&name, Namespace::Html);
     cap.host.mark_dirty();
     node_to_js(&cap.host, n, ctx)
+}
+
+fn doc_import_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let object = args.first().and_then(JsValue::as_object)
+        .ok_or_else(|| JsNativeError::typ().with_message("importNode requires a Node"))?;
+    if object.is::<DocumentData>() {
+        let error = JsNativeError::typ().with_message("Cannot import a Document").into_opaque(ctx);
+        error.set(js_string!("name"), js_string!("NotSupportedError"), true, ctx)?;
+        error.set(js_string!("code"), 9, true, ctx)?;
+        return Err(JsError::from_opaque(error.into()));
+    }
+    let source = object.downcast_ref::<ElementData>()
+        .ok_or_else(|| JsNativeError::typ().with_message("importNode requires a Node"))?;
+    let source_host = source.host.clone();
+    let source_node = source.node;
+    drop(source);
+    let deep = match args.get(1) {
+        None => false,
+        Some(value) if value.is_undefined() => false,
+        Some(value) if value.is_null() => true,
+        Some(value) if value.is_object() => {
+            let options = value.as_object().expect("object options");
+            if !options.get(js_string!("customElementRegistry"), ctx)?.is_undefined() {
+                return Err(JsNativeError::typ().with_message("Custom element registries are not supported").into());
+            }
+            !options.get(js_string!("selfOnly"), ctx)?.to_boolean()
+        }
+        Some(value) => value.to_boolean(),
+    };
+    let node = if Rc::ptr_eq(&source_host, &cap.host) {
+        cap.host.doc.borrow_mut().clone_node(source_node, deep)
+    } else {
+        let source_doc = source_host.doc.borrow();
+        cap.host.doc.borrow_mut().import_node(&source_doc, source_node, deep)
+    };
+    cap.host.mark_dirty();
+    node_to_js(&cap.host, node, ctx)
 }
 
 fn invalid_namespace_name_char(c: char) -> bool {

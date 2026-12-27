@@ -287,6 +287,30 @@ impl Document {
         nid
     }
 
+    /// Copy a node from another document into this document's arena.
+    /// The returned node is detached and all copied descendants belong here.
+    pub fn import_node(&mut self, source: &Document, id: NodeId, deep: bool) -> NodeId {
+        let copy = self.alloc(source.kind(id).clone());
+        if source.template_content(id).is_some() {
+            let content = self.create_document_fragment();
+            self.template_contents.insert(copy, content);
+        }
+        if deep {
+            for &child in source.children(id) {
+                let imported = self.import_node(source, child, true);
+                self.append_child(copy, imported);
+            }
+            if let Some(source_content) = source.template_content(id) {
+                let content = self.template_content(copy).expect("imported template content");
+                for &child in source.children(source_content) {
+                    let imported = self.import_node(source, child, true);
+                    self.append_child(content, imported);
+                }
+            }
+        }
+        copy
+    }
+
     /// Depth-first document order of all nodes reachable from the document
     /// node, as (node, index) pairs. Used for `compareDocumentPosition`.
     pub fn document_order(&self) -> Vec<NodeId> {

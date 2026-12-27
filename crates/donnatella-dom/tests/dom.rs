@@ -147,3 +147,34 @@ fn html_template_owns_inert_fragment_content() {
     assert!(doc.children(cloned_content).is_empty());
     assert_eq!(doc.parent(cloned_p), Some(destination));
 }
+#[test]
+fn import_node_preserves_foreign_namespaces_attributes_and_template_contents() {
+    use donnatella_dom::{Attribute, Document, Namespace, NodeKind};
+    let mut source = Document::new();
+    let root = source.create_element_with_prefix("thing", Namespace::Other("urn:example".into()), Some("p".into()));
+    if let NodeKind::Element { attributes, .. } = &mut source.node_mut(root).kind {
+        attributes.push(Attribute { name: "href".into(), prefix: Some("xlink".into()),
+            namespace: Some(Namespace::Xlink), value: "target".into() });
+    }
+    let template = source.create_element("template", Namespace::Html);
+    source.append_child(root, template);
+    let content = source.template_content(template).unwrap();
+    let text = source.create_text("original");
+    source.append_child(content, text);
+    let mut destination = Document::new();
+    let clone = destination.import_node(&source, root, true);
+    assert_eq!(destination.kind(clone), source.kind(root));
+    let clone_template = destination.children(clone)[0];
+    let clone_content = destination.template_content(clone_template).unwrap();
+    assert_eq!(destination.text_content(clone_content), "original");
+    destination.set_text_content(clone_content, "changed");
+    assert_eq!(source.text_content(content), "original");
+    let shallow = destination.import_node(&source, template, false);
+    assert!(destination.children(destination.template_content(shallow).unwrap()).is_empty());
+    let doctype = source.create_doctype("html", Some("public".into()), Some("system".into()), false);
+    let doctype_copy = destination.import_node(&source, doctype, false);
+    assert_eq!(source.kind(doctype), destination.kind(doctype_copy));
+    let pi = source.create_processing_instruction("xml-stylesheet", "href='example.css'");
+    let pi_copy = destination.import_node(&source, pi, false);
+    assert_eq!(source.kind(pi), destination.kind(pi_copy));
+}
