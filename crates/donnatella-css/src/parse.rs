@@ -156,6 +156,9 @@ pub fn parse_color(tokens: &[Token]) -> Option<Color> {
 }
 
 fn parse_hex_color(h: &str) -> Option<Color> {
+    if !h.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     let v = h;
     let hex = |c: char| c.to_digit(16).map(|d| d as u8);
     match v.len() {

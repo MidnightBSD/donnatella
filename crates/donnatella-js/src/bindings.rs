@@ -1428,6 +1428,9 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
     if let Some(value) = doc.numeric_input_value(cap.node) {
         return Ok(JsString::from(value.as_ref()).into());
     }
+    if let Some(value) = donnatella_css::color_input_value(&doc, cap.node) {
+        return Ok(JsString::from(value).into());
+    }
     let default = if doc.is_input_type(cap.node, "radio") || doc.is_input_type(cap.node, "checkbox") { "on" } else { "" };
     Ok(JsString::from(doc.get_attribute(cap.node, "value").unwrap_or(default)).into())
 }
@@ -1446,6 +1449,9 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
             return Err(JsError::from_opaque(JsValue::from(error)));
         }
         doc.clear_selected_files(cap.node);
+    } else if doc.is_input_type(cap.node, "color") {
+        let value = donnatella_css::sanitize_color_input_value(&doc, cap.node, &v);
+        doc.set_color_input_value(cap.node, &value);
     } else if !doc.set_numeric_input_value(cap.node, &v) {
         doc.set_attribute(cap.node, "value", &v);
     }

@@ -132,17 +132,30 @@ impl Document {
         self.numeric_input_type(node).is_some()
     }
 
-    fn raw_numeric_input_value(&self, node: NodeId) -> &str {
-        self.numeric_input_values
+    fn raw_input_value(&self, node: NodeId) -> &str {
+        self.live_input_values
             .get(&node)
             .map(String::as_str)
             .or_else(|| self.get_attribute(node, "value"))
             .unwrap_or_default()
     }
 
+    /// The current color source, before parsing and CSS color serialization.
+    pub fn raw_color_input_value(&self, node: NodeId) -> Option<&str> {
+        self.is_input_type(node, "color").then(|| self.raw_input_value(node))
+    }
+
+    pub fn set_color_input_value(&mut self, node: NodeId, value: &str) -> bool {
+        if !self.is_input_type(node, "color") {
+            return false;
+        }
+        self.live_input_values.insert(node, value.to_owned());
+        true
+    }
+
     pub fn numeric_input_value(&self, node: NodeId) -> Option<Cow<'_, str>> {
         let kind = self.numeric_input_type(node)?;
-        let raw = self.raw_numeric_input_value(node);
+        let raw = self.raw_input_value(node);
         if kind == NumericType::Range {
             return Some(Cow::Owned(range_value(self, node, raw)));
         }
@@ -154,7 +167,7 @@ impl Document {
 
     pub fn numeric_input_edit_text(&self, node: NodeId) -> Option<Cow<'_, str>> {
         if self.numeric_input_type(node)? != NumericType::Range {
-            if let Some(raw) = self.numeric_input_values.get(&node) {
+            if let Some(raw) = self.live_input_values.get(&node) {
                 return Some(Cow::Borrowed(raw));
             }
         }
@@ -174,15 +187,15 @@ impl Document {
         } else {
             String::new()
         };
-        self.numeric_input_values.insert(node, value);
+        self.live_input_values.insert(node, value);
         true
     }
 
     pub(crate) fn refresh_numeric_range_value(&mut self, node: NodeId) {
         if self.numeric_input_type(node) == Some(NumericType::Range) {
-            if let Some(current) = self.numeric_input_values.get(&node) {
+            if let Some(current) = self.live_input_values.get(&node) {
                 let value = range_value(self, node, current);
-                self.numeric_input_values.insert(node, value);
+                self.live_input_values.insert(node, value);
             }
         }
     }
@@ -192,23 +205,23 @@ impl Document {
         if !self.has_numeric_input_value(node) {
             return false;
         }
-        self.numeric_input_values.insert(node, raw.to_owned());
+        self.live_input_values.insert(node, raw.to_owned());
         true
     }
 
-    pub fn reset_numeric_input_value(&mut self, node: NodeId) {
-        self.numeric_input_values.remove(&node);
+    pub fn reset_live_input_value(&mut self, node: NodeId) {
+        self.live_input_values.remove(&node);
     }
 
-    pub fn reset_form_numeric_inputs(&mut self, form: NodeId) {
+    pub fn reset_form_live_inputs(&mut self, form: NodeId) {
         let inputs: Vec<_> = self
-            .numeric_input_values
+            .live_input_values
             .keys()
             .copied()
             .filter(|&node| self.form_owner(node) == Some(form))
             .collect();
         for node in inputs {
-            self.reset_numeric_input_value(node);
+            self.reset_live_input_value(node);
         }
     }
 
@@ -216,7 +229,7 @@ impl Document {
         self.numeric_input_type(node).is_some_and(|kind| {
             kind != NumericType::Range
                 && self
-                    .numeric_input_values
+                    .live_input_values
                     .get(&node)
                     .is_some_and(|raw| !raw.is_empty() && kind.parse(raw).is_none())
         })
@@ -288,7 +301,7 @@ impl Document {
 
     pub fn input_date_millis(&self, node: NodeId) -> Option<i64> {
         self.numeric_input_type(node)?
-            .parse_date_millis(self.raw_numeric_input_value(node))
+            .parse_date_millis(self.raw_input_value(node))
     }
 
     pub fn set_input_date_millis(&mut self, node: NodeId, millis: Option<i64>) -> bool {

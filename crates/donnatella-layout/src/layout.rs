@@ -3032,6 +3032,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let limit = |length: Option<Length>, base| length.and_then(|v| definite(v, base));
     let control_size = match b.control_appearance.kind {
         ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => Some((13.0, 13.0)),
+        ControlKind::ColorWell => Some((50.0, 27.0)),
         ControlKind::Range => Some(match b.control_appearance.range_start {
             Some(donnatella_css::logical::PhysicalSide::Top | donnatella_css::logical::PhysicalSide::Bottom) =>
                 (16.0, 129.0),

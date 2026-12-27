@@ -110,7 +110,7 @@ pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
 }
 
 pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
-    doc.is_html_element(node, "textarea") || doc.has_numeric_input_value(node)
+    doc.is_html_element(node, "textarea") || doc.has_numeric_input_value(node) || doc.is_input_type(node, "color")
 }
 
 pub(crate) fn temporal_picker_allowed(doc: &Document, node: NodeId) -> bool {
@@ -127,6 +127,8 @@ pub(crate) fn initial_value(doc: &Document, node: NodeId) -> String {
         doc.textarea_value(node)
     } else if let Some(value) = doc.numeric_input_edit_text(node) {
         value.into_owned()
+    } else if let Some(value) = donnatella_css::color_input_value(doc, node) {
+        value
     } else {
         doc.get_attribute(node, "value").unwrap_or("").to_owned()
     }
@@ -146,7 +148,7 @@ pub(crate) struct FormState {
     pub(crate) output_resets: HashMap<NodePath, String>,
     pub(crate) live_value_resets: HashMap<NodePath, u64>,
     pub(crate) live_value_edits: HashMap<NodePath, u64>,
-    pub(crate) numeric_commits: HashMap<NodePath, u64>,
+    pub(crate) value_commits: HashMap<NodePath, u64>,
     live_value_sequence: u64,
     pub(crate) checked: HashMap<NodePath, bool>,
     pub(crate) disclosure_open: HashMap<NodePath, bool>,
@@ -278,16 +280,16 @@ impl FormState {
         true
     }
 
-    pub(crate) fn record_numeric_edit(&mut self, doc: &Document, node: NodeId, value: String) {
+    pub(crate) fn record_value_edit(&mut self, doc: &Document, node: NodeId, value: String) {
         let path = node_path(doc, node);
         self.record_live_value_edit(doc, node, &path);
         self.values.insert(path, value);
         self.clear_output_resets_for_control(doc, node);
     }
 
-    pub(crate) fn commit_numeric_edit(&mut self, doc: &Document, node: NodeId) {
+    pub(crate) fn commit_value_edit(&mut self, doc: &Document, node: NodeId) {
         self.live_value_sequence += 1;
-        self.numeric_commits.insert(node_path(doc, node), self.live_value_sequence);
+        self.value_commits.insert(node_path(doc, node), self.live_value_sequence);
     }
 
     /// A picker selection is a committed user edit of the live value.
@@ -300,9 +302,26 @@ impl FormState {
             return Some(false);
         }
         doc.set_numeric_input_value(node, &value);
-        self.record_numeric_edit(doc, node, value.into_owned());
-        self.commit_numeric_edit(doc, node);
+        self.record_value_edit(doc, node, value.into_owned());
+        self.commit_value_edit(doc, node);
         Some(true)
+    }
+
+    pub(crate) fn choose_color(&mut self, doc: &mut Document, node: NodeId, color: donnatella_css::Color) -> bool {
+        if (node as usize) >= doc.node_count() || !doc.is_in_subtree(node, DOCUMENT_NODE)
+            || !disclosure_visible(doc, node) || is_disabled(doc, node)
+        {
+            return false;
+        }
+        let Some(before) = donnatella_css::color_input_value(doc, node) else { return false };
+        let value = donnatella_css::serialize_color_input(color, doc.has_attribute(node, "alpha"));
+        if before == value {
+            return false;
+        }
+        doc.set_color_input_value(node, &value);
+        self.record_value_edit(doc, node, value);
+        self.commit_value_edit(doc, node);
+        true
     }
 
     pub fn edit(&mut self, doc: &Document, path: &[usize], edit: impl FnOnce(&mut String)) -> bool {
@@ -404,7 +423,7 @@ impl FormState {
         self.output_resets.retain(|path, _| keep(path));
         self.live_value_resets.retain(|path, _| keep(path));
         self.live_value_edits.retain(|path, _| keep(path));
-        self.numeric_commits.retain(|path, _| keep(path));
+        self.value_commits.retain(|path, _| keep(path));
         self.live_value_sequence += 1;
         self.live_value_resets.extend(doc.form_controls(form)
             .filter(|&node| keeps_live_value(doc, node))
@@ -464,7 +483,7 @@ impl FormState {
             for path in self.live_value_resets.keys() {
                 if let Some(node) = path_to_node(doc, path) {
                     doc.reset_textarea_value(node);
-                    doc.reset_numeric_input_value(node);
+                    doc.reset_live_input_value(node);
                 }
             }
         }
@@ -477,7 +496,9 @@ impl FormState {
             if let Some(node) = path_to_node(doc, path) {
                 if !keeps_live_value(doc, node) {
                     doc.set_attribute(node, "value", value);
-                } else if !preserve_live_values && !doc.edit_numeric_input_value(node, value) {
+                } else if !preserve_live_values && !doc.edit_numeric_input_value(node, value)
+                    && !doc.set_color_input_value(node, value)
+                {
                     doc.set_textarea_value(node, value);
                 }
             }

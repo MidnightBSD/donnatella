@@ -55,6 +55,7 @@ pub(crate) enum Action {
         value: String,
     },
     Temporal { node: NodeId, kind: TemporalInputKind, value: String },
+    Color { node: NodeId, color: donnatella_css::Color },
 }
 
 #[derive(Clone, Copy)]
@@ -186,6 +187,14 @@ impl State {
                 if doc.temporal_input_kind(node) == Some(kind)
                     && self.forms.choose_temporal_value(&mut doc, node, value) == Some(true)
                 {
+                    Effect::Control(ControlAction::Refresh)
+                } else {
+                    Effect::None
+                }
+            }
+            Action::Color { node, color } => {
+                let mut doc = engine.host.doc.borrow().clone();
+                if self.forms.choose_color(&mut doc, node, color) {
                     Effect::Control(ControlAction::Refresh)
                 } else {
                     Effect::None

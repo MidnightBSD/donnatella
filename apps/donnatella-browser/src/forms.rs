@@ -270,6 +270,11 @@ fn collect_entries<'a>(
                     "hidden" if name.eq_ignore_ascii_case("_charset_") => {
                         entries.push(Entry::text(name, "UTF-8"))
                     }
+                    "color" => {
+                        if let Some(value) = donnatella_css::color_input_value(doc, node) {
+                            entries.push(Entry::text(name, value));
+                        }
+                    }
                     "file" => {
                         let files = files(node).unwrap_or_default();
                         if files.is_empty() {

@@ -941,6 +941,7 @@ pub enum ControlKind {
     Checkbox { checked: bool },
     Radio { checked: bool },
     Range,
+    ColorWell,
     Temporal(TemporalInputKind),
     Textarea { cols: u32, rows: u32 },
     Select { rows: u32, dropdown: bool },
@@ -965,6 +966,7 @@ pub struct ControlAppearance {
     /// Distance along a range track from the minimum to the maximum.
     pub range_fraction: f64,
     pub range_start: Option<PhysicalSide>,
+    pub color_swatch: Option<Color>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2784,6 +2786,7 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
                 "checkbox" => (ControlKind::Checkbox { checked }, String::new()),
                 "radio" => (ControlKind::Radio { checked }, String::new()),
                 "range" => (ControlKind::Range, String::new()),
+                "color" => (ControlKind::ColorWell, String::new()),
                 "password" => (ControlKind::Field { size: 20 }, "\u{2022}".repeat(value.chars().count())),
                 kind @ ("button" | "submit" | "reset") => {
                     let fallback = match kind {
@@ -2841,6 +2844,7 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         placeholder,
         range_fraction: doc.input_range_fraction(node).unwrap_or(0.0),
         range_start: None,
+        color_swatch: if kind == ControlKind::ColorWell { donnatella_css::color_input_color(doc, node) } else { None },
     };
     b.focused = !disabled && doc.has_attribute(node, "focused");
 }

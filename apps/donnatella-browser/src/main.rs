@@ -2859,6 +2859,7 @@ enum ControlAction {
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
     Suggestions { node: NodeId },
     TemporalPicker { node: NodeId, kind: TemporalInputKind, value: String },
+    ColorPicker { node: NodeId, color: donnatella_css::Color, alpha: bool },
     Upload { node: NodeId, multiple: bool, accept: Option<String> },
     /// The submission was refused; the text says why.
     Blocked(&'static str),
@@ -2881,11 +2882,19 @@ fn script_picker_action(doc: &Document, node: NodeId) -> Option<ControlAction> {
             node, multiple, accept: doc.get_attribute(node, "accept").map(str::to_owned),
         });
     }
+    if let Some(action) = color_picker_action(doc, node) {
+        return Some(action);
+    }
     if let Some(kind) = doc.temporal_input_kind(node).filter(|_| form_state::temporal_picker_allowed(doc, node)) {
         let value = doc.numeric_input_value(node)?.into_owned();
         return Some(ControlAction::TemporalPicker { node, kind, value });
     }
     datalist::is_suggestible_input(doc, node).then_some(ControlAction::Suggestions { node })
+}
+
+fn color_picker_action(doc: &Document, node: NodeId) -> Option<ControlAction> {
+    let color = donnatella_css::color_input_color(doc, node)?;
+    Some(ControlAction::ColorPicker { node, color, alpha: doc.has_attribute(node, "alpha") })
 }
 
 fn activate_control(
@@ -2920,6 +2929,9 @@ fn activate_control(
             multiple: doc.has_attribute(node, "multiple"),
             accept: doc.get_attribute(node, "accept").map(str::to_owned),
         };
+    } else if tag == "input" && ty == "color" {
+        state.apply_to_snapshot(doc, doc.scripting_enabled);
+        return color_picker_action(doc, node).unwrap_or(ControlAction::Refresh);
     } else if let Some(kind) = doc.temporal_input_kind(node).filter(|_| form_state::temporal_picker_allowed(doc, node)) {
         return ControlAction::TemporalPicker { node, kind, value: state.current_value(doc, node) };
     } else if matches!(tag, "input" | "button") && ty == "reset" {
@@ -2993,6 +3005,18 @@ fn perform_control_action(
                     rerender_page(&page);
                 }
                 accepted.is_some()
+            });
+        }
+        ControlAction::ColorPicker { node, color, alpha } => {
+            let navigation = page.borrow().navigation_seq;
+            let page = Rc::downgrade(page);
+            form_widgets::choose_color(widget, color, alpha, move |color| {
+                let Some(page) = page.upgrade() else { return };
+                if page.borrow().navigation_seq == navigation
+                    && with_document(&page, |doc| page.borrow_mut().forms.choose_color(doc, node, color)) == Some(true)
+                {
+                    rerender_page(&page);
+                }
             });
         }
         ControlAction::Upload { node, multiple, accept } => {
@@ -3139,7 +3163,7 @@ fn update_range_drag(
     let committed = released && drag.edited
         && doc.numeric_input_as_number(node).is_some_and(|value| value != drag.initial);
     if committed {
-        forms.commit_numeric_edit(doc, node);
+        forms.commit_value_edit(doc, node);
     }
     edited || committed
 }
@@ -3227,7 +3251,7 @@ fn adjust_range(doc: &mut Document, forms: &mut FormState, node: NodeId, edit: R
     if before.as_ref() == Some(&after) {
         return false;
     }
-    forms.record_numeric_edit(doc, node, after);
+    forms.record_value_edit(doc, node, after);
     true
 }
 
@@ -3246,7 +3270,7 @@ fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4
         let mut state = page.borrow_mut();
         let changed = adjust_range(doc, &mut state.forms, node, edit);
         if changed {
-            state.forms.commit_numeric_edit(doc, node);
+            state.forms.commit_value_edit(doc, node);
         }
         Some(changed)
     }).flatten();
@@ -4123,7 +4147,7 @@ fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, ke
     if doc.is_input_type(node, "range") && !is_disabled(doc, node) {
         if let Some(edit) = range_key_edit(key, range_start) {
             if adjust_range(doc, forms, node, edit) {
-                forms.commit_numeric_edit(doc, node);
+                forms.commit_value_edit(doc, node);
             }
             return Some(ControlAction::Refresh);
         }
@@ -4295,6 +4319,9 @@ fn perform_child_control_action(
         ControlAction::TemporalPicker { node, kind, value } => {
             show_child_temporal_picker(page, widget, source, node, kind, &value);
         }
+        ControlAction::ColorPicker { node, color, alpha } => {
+            show_child_color_picker(page, widget, source, node, color, alpha);
+        }
         ControlAction::Suggestions { node } => {
             let Some(host) = with_document(page, |doc| {
                 frames::InlineTarget::from_document(doc, source.node())
@@ -4464,6 +4491,61 @@ fn show_child_temporal_picker(
             Some(false) => {}
         }
         true
+    });
+}
+
+fn show_child_color_picker(
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    source: frames::Focus,
+    node: NodeId,
+    color: donnatella_css::Color,
+    alpha: bool,
+) {
+    let Some(host) = with_document(page, |doc| {
+        frames::InlineTarget::from_document(doc, source.node())
+    }).flatten() else { return };
+    let (navigation, token) = {
+        let page = page.borrow();
+        let state = page.child_frames(source).lock().unwrap();
+        let Some(frame) = state.child(source.node()).filter(|frame| state.child_was_presented(frame)) else { return };
+        (page.navigation_seq, frame.document_token.clone())
+    };
+    let page = Rc::downgrade(page);
+    let view = widget.downgrade();
+    form_widgets::choose_color(widget, color, alpha, move |color| {
+        let (Some(page), Some(widget)) = (page.upgrade(), view.upgrade()) else { return };
+        if page.borrow().navigation_seq != navigation
+            || !with_document(&page, |doc| {
+                host.resolve(doc) == Some(source.node()) && disclosure_visible(doc, source.node())
+            }).unwrap_or(false)
+        {
+            return;
+        }
+        let changed = {
+            let page = page.borrow();
+            let mut state = page.child_frames(source).lock().unwrap();
+            if !state.has_child_document(source.node(), &token) {
+                return;
+            }
+            let Some(frame) = state.child_mut(source.node()) else { return };
+            if frame.scripted {
+                None
+            } else {
+                let mut doc = frame.document.clone();
+                frame.forms.apply_to_snapshot(&mut doc, false);
+                Some(frame.forms.choose_color(&mut doc, node, color))
+            }
+        };
+        match changed {
+            None => {
+                offer_child_interaction(&page, source, |_, frame| {
+                    Arc::ptr_eq(&token, &frame.document_token).then_some(child_events::Action::Color { node, color })
+                });
+            }
+            Some(true) => repaint_child_controls(&page, &widget, source),
+            Some(false) => {}
+        }
     });
 }
 

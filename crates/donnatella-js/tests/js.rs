@@ -2704,3 +2704,26 @@ fn show_picker_checks_origin_rendering_and_consumes_native_activation() {
     engine.eval("x.showPicker(); expect('NotAllowedError', () => d.showPicker())").unwrap();
     assert_eq!(engine.take_picker_request(), None);
 }
+
+#[test]
+fn color_input_sanitizes_live_values_and_restores_the_markup_color_on_reset() {
+    let mut engine = engine_with("<form id=f><input id=c type=color value=crimson></form>");
+    let result = engine.eval(r#"
+        const f = document.getElementById('f');
+        const c = document.getElementById('c');
+        if (c.value !== '#dc143c') throw Error('initial named color');
+        c.value = ' #ABC ';
+        c.defaultValue = '#010203';
+        if (c.value !== '#aabbcc' || c.defaultValue !== '#010203') throw Error('dirty value');
+        c.value = '#f☺ab';
+        if (c.value !== '#000000') throw Error('invalid color fallback');
+        c.alpha = true;
+        c.value = '#ffffff08';
+        if (c.value !== 'color(srgb 1 1 1 / 0.031373)') throw Error('alpha serialization');
+        c.alpha = false;
+        if (c.value !== '#ffffff') throw Error('opaque serialization');
+        f.reset();
+        c.value === '#010203' && c.defaultValue === '#010203'
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

@@ -566,7 +566,7 @@ fn form_control_enabled(doc: &Document, node: NodeId) -> bool {
             || doc.is_html_element(node, "button")
             || doc.is_html_element(node, "select")
             || doc.temporal_input_kind(node).is_some()
-            || doc.is_html_element(node, "input") && matches!(kind.as_str(), "checkbox" | "radio" | "reset" | "file" | "range"))
+            || doc.is_html_element(node, "input") && matches!(kind.as_str(), "checkbox" | "radio" | "reset" | "file" | "range" | "color"))
 }
 
 fn control_boxes(doc: &Document, root: &donnatella_layout::BoxNode, bounds: &mut HashMap<NodeId, Vec<crate::link_focus::Rect>>) {

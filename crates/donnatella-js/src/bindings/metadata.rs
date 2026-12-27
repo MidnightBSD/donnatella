@@ -307,6 +307,8 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         ][..]),
         (Interface::Input, "HTMLInputElement", &[
             form_action, form_target, form_no_validate, form_enctype, form_method,
+            ("alpha", "alpha", Boolean),
+            ("colorSpace", "colorspace", Enumerated(&["limited-srgb", "display-p3"], "limited-srgb")),
             ("min", "min", DomString), ("max", "max", DomString), ("pattern", "pattern", DomString),
             ("step", "step", DomString), ("defaultValue", "value", DomString),
             ("type", "type", Enumerated(&[

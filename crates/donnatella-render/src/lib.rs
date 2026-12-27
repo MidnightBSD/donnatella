@@ -510,6 +510,26 @@ fn paint_form_control(
     let accent = if disabled { (0.52, 0.52, 0.52) } else { (0.10, 0.45, 0.91) };
     let surface = if disabled { 0.93 } else { 1.0 };
 
+    if let Some(color) = appearance.color_swatch {
+        cr.rectangle(x + 0.5, y + 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
+        cr.set_source_rgb(surface, surface, surface);
+        cr.fill_preserve().unwrap();
+        if focused {
+            cr.set_source_rgb(accent.0, accent.1, accent.2);
+        } else {
+            cr.set_source_rgb(0.46, 0.46, 0.46);
+        }
+        cr.set_line_width(1.0);
+        cr.stroke().unwrap();
+        let inset = (w.min(h) / 4.0).min(4.0);
+        cr.rectangle(x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset);
+        cr.set_source_rgb(0.74, 0.74, 0.74);
+        cr.fill_preserve().unwrap();
+        set_color(cr, color);
+        cr.fill().unwrap();
+        return;
+    }
+
     if let Some(track) = control.range_track() {
         let [start_x, start_y] = track.start;
         let [end_x, end_y] = track.end;

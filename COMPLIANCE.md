@@ -1547,8 +1547,15 @@ matched 23. Both new matches cover border gaps.
   from trusted clicks, date-picker rejection in cross-origin and
   opaque sandboxed iframes, and the GTK fallback file chooser in an
   opaque sandboxed iframe. All 23 tested WPT disabled-control
-  assertions passed. Native color selection and activation propagation
-  between browsing contexts remain open.
+  assertions passed. Color inputs show a native GTK swatch chooser,
+  including through `showPicker()` in opaque sandboxed iframes. The
+  control serializes limited-sRGB colors, honors `alpha`, and keeps
+  selections separate from the markup default. GTK verified one
+  `input` and one `change` and the submitted color after selection.
+  The pinned color value and attribute fixtures passed 25 of 30
+  assertions. The five remaining failures cover HSL, Display P3,
+  and system colors. Activation propagation between browsing contexts
+  remains open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

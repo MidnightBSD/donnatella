@@ -19,7 +19,7 @@ pub(super) fn install(prototype: &JsObject, interface: Interface, ctx: &mut Cont
             let mutable = !doc.form_control_disabled(node)
                 && !(readonly_applies && doc.has_attribute(node, "readonly"));
             let exempt = !select && matches!(kind.as_str(), "file" | "color");
-            let supported = select || kind == "file" || doc.temporal_input_kind(node).is_some()
+            let supported = select || matches!(kind.as_str(), "file" | "color") || doc.temporal_input_kind(node).is_some()
                 || doc.has_attribute(node, "list");
             (mutable, exempt, supported && doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE))
         };

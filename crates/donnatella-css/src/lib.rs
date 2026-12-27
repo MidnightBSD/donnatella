@@ -20,6 +20,8 @@ pub mod counters;
 mod borders;
 mod lists;
 pub mod logical;
+mod color_input;
+pub use color_input::{color_input_color, color_input_value, sanitize_color_input_value, serialize_color_input};
 mod presentational;
 pub mod parse;
 pub mod parser;

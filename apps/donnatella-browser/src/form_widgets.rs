@@ -592,6 +592,33 @@ pub(crate) fn choose_files(
     });
 }
 
+pub(crate) fn choose_color(
+    widget: &WebView,
+    initial: donnatella_css::Color,
+    alpha: bool,
+    callback: impl FnOnce(donnatella_css::Color) + 'static,
+) {
+    let Some(parent) = widget.root().and_downcast::<gtk4::Window>() else { return };
+    let dialog = gtk4::ColorDialog::builder().title("Choose color").with_alpha(alpha).modal(true).build();
+    let initial = gdk::RGBA::new(
+        f32::from(initial.r) / 255.0,
+        f32::from(initial.g) / 255.0,
+        f32::from(initial.b) / 255.0,
+        initial.a as f32,
+    );
+    dialog.choose_rgba(Some(&parent), Some(&initial), gio::Cancellable::NONE, move |result| {
+        if let Ok(color) = result {
+            let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            callback(donnatella_css::Color {
+                r: channel(color.red()),
+                g: channel(color.green()),
+                b: channel(color.blue()),
+                a: f64::from(color.alpha()),
+            });
+        }
+    });
+}
+
 fn configure_filters(dialog: &gtk4::FileDialog, accept: &str) {
     let accepted = gtk4::FileFilter::new();
     accepted.set_name(Some("Accepted files"));
