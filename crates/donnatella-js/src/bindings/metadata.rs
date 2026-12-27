@@ -610,10 +610,14 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                     EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),
                 };
-                if let Some(value) = value {
-                    host.doc.borrow_mut().set_attribute(node, attribute, &value);
-                } else {
-                    host.doc.borrow_mut().remove_attribute(node, attribute);
+                {
+                    let mut doc = host.doc.borrow_mut();
+                    if let Some(value) = value {
+                        doc.set_attribute(node, attribute, &value);
+                    } else {
+                        doc.remove_attribute(node, attribute);
+                    }
+                    donnatella_css::color_input_attribute_changed(&mut doc, node, attribute);
                 }
                 if interface == Interface::Source {
                     invalidate_image_request(&ElCap::new(host.clone(), node), attribute);

@@ -1549,12 +1549,15 @@ matched 23. Both new matches cover border gaps.
   opaque sandboxed iframe. All 23 tested WPT disabled-control
   assertions passed. Color inputs show a native GTK swatch chooser,
   including through `showPicker()` in opaque sandboxed iframes. The
-  control serializes limited-sRGB colors, honors `alpha`, and keeps
-  selections separate from the markup default. GTK verified one
-  `input` and one `change` and the submitted color after selection.
-  The pinned color value and attribute fixtures passed 25 of 30
-  assertions. The five remaining failures cover HSL, Display P3,
-  and system colors. Activation propagation between browsing contexts
+  control serializes limited-sRGB and Display P3 colors, honors
+  `alpha`, and keeps selections separate from the markup default.
+  It accepts HSL, system palette colors, and relative RGB channel
+  references. The GTK picker previews in sRGB and converts new
+  selections to the requested color space. GTK verified Display P3
+  submission in top-level and sandboxed documents and preserved an
+  out-of-gamut value when the picker was confirmed unchanged. All 226
+  assertions in the three pinned color input fixtures passed with the
+  headless harness. Activation propagation between browsing contexts
   remains open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit

@@ -160,8 +160,11 @@ impl DomHost {
         self.element_boxes();
         let geometry = self.geometry.borrow();
         let style = geometry.styles.get(&node)?;
-        let color = style.get("color")
-            .and_then(|value| donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(value)))
+        let tokens = style.get("color").map(donnatella_css::Tokenizer::tokenize).unwrap_or_default();
+        if let Some(relative) = donnatella_css::computed_relative_rgb(&tokens) {
+            return Some(relative);
+        }
+        let color = donnatella_css::parse_color(&tokens)
             .unwrap_or(donnatella_css::Color::BLACK);
         let donnatella_css::Color { r, g, b, a } = color;
         Some(if a == 1.0 {

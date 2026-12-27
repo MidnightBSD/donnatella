@@ -21,7 +21,8 @@ mod borders;
 mod lists;
 pub mod logical;
 mod color_input;
-pub use color_input::{color_input_color, color_input_value, sanitize_color_input_value, serialize_color_input};
+mod color_space;
+pub use color_input::{color_input_attribute_changed, color_input_color, color_input_value, sanitize_color_input_value, serialize_color_input};
 mod presentational;
 pub mod parse;
 pub mod parser;
@@ -31,7 +32,7 @@ pub mod values;
 
 pub use cascade::{compute_styles, matches_screen_media, ComputedStyle, StyleEngine};
 pub use parse::{
-    expand_box, font_from_props, normalize_family_list, parse_color, parse_length, parse_length_raw,
+    computed_relative_rgb, expand_box, font_from_props, normalize_family_list, parse_color, parse_length, parse_length_raw,
     split_shorthand, Color, FontSpec, Length,
 };
 pub use parser::{parse_declarations, parse_stylesheet, ParseError, Parser};

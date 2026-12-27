@@ -150,3 +150,23 @@ pub static NAMED_COLORS: &[(&str, u8, u8, u8)] = &[
     ("yellow", 255, 255, 0),
     ("yellowgreen", 154, 205, 50),
 ];
+use crate::Color;
+
+/// System colors for the renderer's light UA palette.
+pub(crate) fn system_color(name: &str) -> Option<Color> {
+    let (r, g, b) = match name {
+        "accentcolor" | "highlight" | "selecteditem" => (26, 115, 232),
+        "accentcolortext" | "highlighttext" | "selecteditemtext"
+        | "canvas" | "field" | "window" | "threedhighlight" => (255, 255, 255),
+        "canvastext" | "buttontext" | "fieldtext" | "windowtext" => (0, 0, 0),
+        "linktext" => (0, 0, 238),
+        "visitedtext" => (85, 26, 139),
+        "activetext" => (255, 0, 0),
+        "graytext" | "activeborder" | "buttonborder" => (118, 118, 118),
+        "buttonface" | "threedface" => (192, 192, 192),
+        "mark" => (255, 255, 0),
+        "marktext" => (0, 0, 0),
+        _ => return None,
+    };
+    Some(Color { r, g, b, a: 1.0 })
+}

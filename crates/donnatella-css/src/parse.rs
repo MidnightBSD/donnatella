@@ -96,8 +96,7 @@ pub fn parse_length_raw(tokens: &[Token]) -> Option<Length> {
     }
 }
 
-/// Parse a color value: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`,
-/// `rgb()`/`rgba()`, or a named color. `currentcolor`/`transparent` handled.
+/// Parse a CSS color for sRGB painting, including functional and system colors.
 pub fn parse_color(tokens: &[Token]) -> Option<Color> {
     match tokens {
         [Token::Hash(h)] => parse_hex_color(h),
@@ -106,53 +105,30 @@ pub fn parse_color(tokens: &[Token]) -> Option<Color> {
             if l == "transparent" {
                 return Some(Color::TRANSPARENT);
             }
-            if l == "threedface" {
-                // The renderer uses a light palette for this legacy system color.
-                return Some(Color { r: 192, g: 192, b: 192, a: 1.0 });
-            }
             if l == "currentcolor" {
                 return None; // caller resolves against `color`
             }
-            colors::NAMED_COLORS
+            colors::system_color(&l).or_else(|| colors::NAMED_COLORS
                 .binary_search_by(|(n, _, _, _)| (*n).cmp(l.as_str()))
                 .ok()
                 .map(|i| {
                     let (_, r, g, b) = colors::NAMED_COLORS[i];
                     Color { r, g, b, a: 1.0 }
-                })
+                }))
         }
-        [Token::Function(f), rest @ .., Token::Delim(')')] if f.eq_ignore_ascii_case("rgb") || f.eq_ignore_ascii_case("rgba") => {
-            let args = split_args(rest);
-            let parse_component = |t: &[Token]| -> Option<f64> {
-                match t {
-                    [Token::Number(n)] => Some(*n),
-                    [Token::Percentage(p)] => Some(p * 255.0 / 100.0),
-                    _ => None,
-                }
-            };
-            let alpha = if f.eq_ignore_ascii_case("rgba") {
-                args.get(3)
-                    .and_then(|t| match &t[..] {
-                        [Token::Number(n)] => Some(*n),
-                        [Token::Percentage(p)] => Some(p / 100.0),
-                        _ => None,
-                    })
-                    .unwrap_or(1.0)
-            } else {
-                1.0
-            };
-            let r = parse_component(args.get(0)?)?;
-            let g = parse_component(args.get(1)?)?;
-            let b = parse_component(args.get(2)?)?;
-            Some(Color {
-                r: r.clamp(0.0, 255.0) as u8,
-                g: g.clamp(0.0, 255.0) as u8,
-                b: b.clamp(0.0, 255.0) as u8,
-                a: alpha.clamp(0.0, 1.0),
-            })
-        }
+        [Token::Function(_), ..] => crate::color_space::parse_function(tokens).map(|color| color.paint_color()),
         _ => None,
     }
+}
+
+/// Serialize a resolved relative RGB color without rounding its components to bytes.
+pub fn computed_relative_rgb(tokens: &[Token]) -> Option<String> {
+    use crate::color_space::{parse_function, relative_rgb_tokens, serialize_function};
+    if !relative_rgb_tokens(tokens) {
+        return None;
+    }
+    let color = parse_function(tokens)?;
+    Some(serialize_function("srgb", color.channels, color.alpha))
 }
 
 fn parse_hex_color(h: &str) -> Option<Color> {
@@ -190,24 +166,6 @@ fn parse_hex_color(h: &str) -> Option<Color> {
         }
         _ => None,
     }
-}
-
-fn split_args(tokens: &[Token]) -> Vec<Vec<Token>> {
-    let mut args = Vec::new();
-    let mut cur = Vec::new();
-    for t in tokens {
-        match t {
-            Token::Delim(',') => {
-                args.push(std::mem::take(&mut cur));
-            }
-            Token::WhiteSpace => {}
-            t => cur.push(t.clone()),
-        }
-    }
-    if !cur.is_empty() {
-        args.push(cur);
-    }
-    args
 }
 
 /// Split a shorthand (margin/padding/border-width) into 1-4 raw token runs.

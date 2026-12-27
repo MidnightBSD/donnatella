@@ -314,7 +314,7 @@ impl FormState {
             return false;
         }
         let Some(before) = donnatella_css::color_input_value(doc, node) else { return false };
-        let value = donnatella_css::serialize_color_input(color, doc.has_attribute(node, "alpha"));
+        let value = donnatella_css::serialize_color_input(doc, node, color);
         if before == value {
             return false;
         }

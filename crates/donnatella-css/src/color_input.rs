@@ -1,34 +1,24 @@
-//! Color well parsing and limited-sRGB serialization.
+//! Color well parsing and serialization.
 
-use crate::{Color, Token, Tokenizer, parse_color};
+use crate::color_space::{parse_function, serialize_function, to_byte, RgbColor, RgbSpace};
+use crate::{parse_color, Color, Token, Tokenizer};
 use donnatella_dom::{Document, NodeId};
 
-fn parse(value: &str) -> Color {
+fn parse(value: &str) -> RgbColor {
     if value.contains('\0') {
-        return Color::BLACK;
+        return RgbColor::srgb(Color::BLACK);
     }
     let tokens = Tokenizer::tokenize(value.trim_ascii());
-    if let Some(color) = parse_color(&tokens) {
-        return color;
+    match tokens.first() {
+        Some(Token::Function(_)) => {
+            parse_function(&tokens).unwrap_or_else(|| RgbColor::srgb(Color::BLACK))
+        }
+        _ => RgbColor::srgb(parse_color(&tokens).unwrap_or(Color::BLACK)),
     }
-    let tokens: Vec<_> = tokens.iter().filter(|token| **token != Token::WhiteSpace).collect();
-    let [Token::Function(function), Token::Ident(space), Token::Number(red),
-        Token::Number(green), Token::Number(blue), suffix @ .., Token::Delim(')')] = tokens.as_slice()
-    else { return Color::BLACK };
-    if !function.eq_ignore_ascii_case("color") || !space.eq_ignore_ascii_case("srgb") {
-        return Color::BLACK;
-    }
-    let alpha = match suffix {
-        [] => 1.0,
-        [Token::Delim('/'), Token::Number(value)] => value.clamp(0.0, 1.0),
-        _ => return Color::BLACK,
-    };
-    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color { r: channel(*red), g: channel(*green), b: channel(*blue), a: alpha }
 }
 
 pub fn color_input_color(doc: &Document, node: NodeId) -> Option<Color> {
-    let mut color = parse(doc.raw_color_input_value(node)?);
+    let mut color = parse(doc.raw_color_input_value(node)?).paint_color();
     if !doc.has_attribute(node, "alpha") {
         color.a = 1.0;
     }
@@ -36,25 +26,53 @@ pub fn color_input_color(doc: &Document, node: NodeId) -> Option<Color> {
 }
 
 pub fn color_input_value(doc: &Document, node: NodeId) -> Option<String> {
-    Some(serialize_color_input(color_input_color(doc, node)?, doc.has_attribute(node, "alpha")))
+    Some(sanitize_color_input_value(
+        doc,
+        node,
+        doc.raw_color_input_value(node)?,
+    ))
 }
 
 pub fn sanitize_color_input_value(doc: &Document, node: NodeId, value: &str) -> String {
-    serialize_color_input(parse(value), doc.has_attribute(node, "alpha"))
+    serialize(doc, node, parse(value))
 }
 
-pub fn serialize_color_input(color: Color, alpha: bool) -> String {
-    let Color { r, g, b, a } = color;
-    if !alpha {
-        return format!("#{r:02x}{g:02x}{b:02x}");
+pub fn color_input_attribute_changed(doc: &mut Document, node: NodeId, attribute: &str) {
+    if attribute.eq_ignore_ascii_case("alpha") || attribute.eq_ignore_ascii_case("colorspace") {
+        if let Some(value) = doc.dirty_color_input_value(node) {
+            let value = sanitize_color_input_value(doc, node, value);
+            doc.set_color_input_value(node, &value);
+        }
     }
-    let fraction = |value: f64| {
-        format!("{value:.6}").trim_end_matches('0').trim_end_matches('.').to_owned()
-    };
-    let [r, g, b] = [r, g, b].map(|channel| fraction(f64::from(channel) / 255.0));
-    if a < 1.0 {
-        format!("color(srgb {r} {g} {b} / {})", fraction(a))
+}
+
+pub fn serialize_color_input(doc: &Document, node: NodeId, color: Color) -> String {
+    serialize(doc, node, RgbColor::srgb(color))
+}
+
+fn serialize(doc: &Document, node: NodeId, color: RgbColor) -> String {
+    let alpha = doc.has_attribute(node, "alpha");
+    let p3 = doc
+        .get_attribute(node, "colorspace")
+        .is_some_and(|value| value.eq_ignore_ascii_case("display-p3"));
+    let (space, channels, opacity) = if p3 {
+        let color = color.convert(RgbSpace::DisplayP3);
+        (
+            "display-p3",
+            color.channels,
+            if alpha { color.alpha } else { 1.0 },
+        )
     } else {
-        format!("color(srgb {r} {g} {b})")
-    }
+        let srgb = color.convert(RgbSpace::Srgb);
+        let [r, g, b] = srgb.channels.map(to_byte);
+        if !alpha {
+            return format!("#{r:02x}{g:02x}{b:02x}");
+        }
+        (
+            "srgb",
+            [r, g, b].map(|channel| f64::from(channel) / 255.0),
+            f64::from(to_byte(srgb.alpha)) / 255.0,
+        )
+    };
+    serialize_function(space, channels, opacity)
 }

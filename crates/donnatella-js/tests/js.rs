@@ -2727,3 +2727,26 @@ fn color_input_sanitizes_live_values_and_restores_the_markup_color_on_reset() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn color_input_converts_profiles_and_resanitizes_dirty_values_on_attribute_changes() {
+    let mut engine = engine_with("<input id=c type=color value='#ffffff08'>");
+    let result = engine.eval(r#"
+        const c = document.getElementById('c');
+        c.alpha = true;
+        if (c.value !== 'color(srgb 1 1 1 / 0.031373)') throw Error('markup alpha');
+        c.colorSpace = 'display-p3';
+        c.value = 'color(display-p3 3 none .2 / .6)';
+        if (c.value !== 'color(display-p3 3 0 0.2 / 0.6)') throw Error('out-of-gamut P3');
+        c.removeAttribute('alpha');
+        c.alpha = true;
+        if (c.value !== 'color(display-p3 3 0 0.2)') throw Error('dirty alpha restored');
+        c.setAttribute('colorspace', 'limited-srgb');
+        c.alpha = false;
+        c.value = 'color(display-p3 .5 0 0)';
+        if (c.value !== '#8c0000') throw Error('P3 to sRGB conversion');
+        c.value = 'hsl(150deg 100 53.5)';
+        c.value === '#12ff88' && c.defaultValue === '#ffffff08'
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

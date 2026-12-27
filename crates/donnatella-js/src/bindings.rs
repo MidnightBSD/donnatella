@@ -742,7 +742,11 @@ fn el_get_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
 fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
     let value = arg_string(args, 1, ctx)?;
-    cap.host.doc.borrow_mut().set_attribute(cap.node, &name, &value);
+    {
+        let mut doc = cap.host.doc.borrow_mut();
+        doc.set_attribute(cap.node, &name, &value);
+        donnatella_css::color_input_attribute_changed(&mut doc, cap.node, &name);
+    }
     // An attribute introduced after the element was wrapped gets its
     // reflected accessor defined now (attributes present at wrap time were
     // handled in element_obj).
@@ -765,6 +769,7 @@ fn el_has_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
 fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
     if cap.host.doc.borrow_mut().remove_attribute(cap.node, &name) {
+        donnatella_css::color_input_attribute_changed(&mut cap.host.doc.borrow_mut(), cap.node, &name);
         crate::canvas::attribute_changed(cap, &name);
         invalidate_image_request(cap, &name);
     }

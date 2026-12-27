@@ -145,6 +145,11 @@ impl Document {
         self.is_input_type(node, "color").then(|| self.raw_input_value(node))
     }
 
+    pub fn dirty_color_input_value(&self, node: NodeId) -> Option<&str> {
+        self.raw_color_input_value(node)?;
+        self.live_input_values.get(&node).map(String::as_str)
+    }
+
     pub fn set_color_input_value(&mut self, node: NodeId, value: &str) -> bool {
         if !self.is_input_type(node, "color") {
             return false;

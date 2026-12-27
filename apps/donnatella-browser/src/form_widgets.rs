@@ -607,15 +607,17 @@ pub(crate) fn choose_color(
         initial.a as f32,
     );
     dialog.choose_rgba(Some(&parent), Some(&initial), gio::Cancellable::NONE, move |result| {
-        if let Ok(color) = result {
-            let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-            callback(donnatella_css::Color {
-                r: channel(color.red()),
-                g: channel(color.green()),
-                b: channel(color.blue()),
-                a: f64::from(color.alpha()),
-            });
+        let Ok(color) = result else { return };
+        if color == initial {
+            return;
         }
+        let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        callback(donnatella_css::Color {
+            r: channel(color.red()),
+            g: channel(color.green()),
+            b: channel(color.blue()),
+            a: f64::from(color.alpha()),
+        });
     });
 }
 
