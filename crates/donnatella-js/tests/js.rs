@@ -2620,3 +2620,37 @@ fn numeric_stepping_keeps_form_defaults_and_does_not_dispatch_edit_events() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn input_date_value_uses_utc_and_the_date_internal_slot() {
+    let mut engine = engine_with(r#"
+        <form id="form">
+            <input id="week" type="week" value="2024-W01">
+            <input id="month" type="month">
+            <input id="time" type="time">
+        </form>
+    "#);
+    let result = engine.eval(r#"
+        const form = document.getElementById('form');
+        const week = document.getElementById('week');
+        const month = document.getElementById('month');
+        const time = document.getElementById('time');
+        const NativeDate = Date;
+        const original = new NativeDate('2021-01-02T23:59:10.120Z');
+        original.getTime = () => { throw Error('getTime override was called'); };
+        Date = () => { throw Error('global Date override was called'); };
+        week.valueAsDate = month.valueAsDate = time.valueAsDate = original;
+        if (week.value !== '2020-W53' || week.valueAsDate.toISOString() !== '2020-12-28T00:00:00.000Z')
+            throw Error('ISO week and UTC Monday');
+        if (month.value !== '2021-01' || month.valueAsDate.toISOString() !== '2021-01-01T00:00:00.000Z')
+            throw Error('UTC month and month start');
+        if (time.value !== '23:59:10.12' || time.valueAsDate.toISOString() !== '1970-01-01T23:59:10.120Z')
+            throw Error('UTC time and epoch date');
+        month.valueAsDate = new NativeDate(NaN);
+        if (month.value !== '' || month.valueAsDate !== null) throw Error('invalid Date clears value');
+        form.reset();
+        Date = NativeDate;
+        week.value === '2024-W01' && time.value === ''
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

@@ -102,6 +102,37 @@ impl NumericType {
         }
     }
 
+    pub(super) fn supports_date(self) -> bool {
+        matches!(self, Self::Date | Self::Month | Self::Week | Self::Time)
+    }
+
+    pub(super) fn parse_date_millis(self, value: &str) -> Option<i64> {
+        match self {
+            Self::Date | Self::Week => Some(self.temporal_value(value)? * MILLIS_PER_DAY),
+            Self::Month => {
+                let (year, month) = parse_month(value)?;
+                let day = Date::from_calendar_date(year, month, 1).ok()?;
+                Some(day_number(day) * MILLIS_PER_DAY)
+            }
+            Self::Time => self.temporal_value(value),
+            _ => None,
+        }
+    }
+
+    pub(super) fn format_date_millis(self, millis: i64) -> Option<String> {
+        let day = millis.div_euclid(MILLIS_PER_DAY);
+        match self {
+            Self::Date => format_date(date_from_day(day)?),
+            Self::Month => {
+                let (year, month, _) = date_from_day(day)?.to_calendar_date();
+                (year > 0).then(|| format!("{year:04}-{:02}", u8::from(month)))
+            }
+            Self::Week => format_week(date_from_day(day)?),
+            Self::Time => Some(format_time(millis.rem_euclid(MILLIS_PER_DAY))),
+            _ => None,
+        }
+    }
+
     pub(super) fn format_number(self, number: f64) -> Option<String> {
         if !number.is_finite() {
             return None;
@@ -115,11 +146,7 @@ impl NumericType {
             )?)?)?,
             Self::Week => {
                 let date = date_from_day(bounded_integer((number / self.number_scale()).floor())?)?;
-                let (year, week, _) = date.to_iso_week_date();
-                if year < 1 {
-                    return None;
-                }
-                format!("{year:04}-W{week:02}")
+                format_week(date)?
             }
             Self::Month => {
                 let months = bounded_integer(number.trunc())?;
@@ -223,6 +250,11 @@ fn date_from_day(day: i64) -> Option<Date> {
 fn format_date(date: Date) -> Option<String> {
     let (year, month, day) = date.to_calendar_date();
     (year > 0).then(|| format!("{year:04}-{:02}-{day:02}", u8::from(month)))
+}
+
+fn format_week(date: Date) -> Option<String> {
+    let (year, week, _) = date.to_iso_week_date();
+    (year > 0).then(|| format!("{year:04}-W{week:02}"))
 }
 
 fn format_time(millis: i64) -> String {

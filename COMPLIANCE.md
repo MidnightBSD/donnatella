@@ -1508,8 +1508,12 @@ matched 23. Both new matches cover border gaps.
   for stepping and numeric conversion passed. The large-step crash
   fixture also ran successfully. GTK verified that a script call to
   `stepUp()` realigned an off-step value and that native form submission
-  sent the new value. `valueAsDate` and native range and date pickers
-  remain open.
+  sent the new value. `valueAsDate` uses UTC conversions for date, month,
+  week, and time inputs. All 43 assertions in five pinned WPT fixtures
+  passed. The datetime-local fixture passed with an explicit element
+  lookup in place of an unsupported window global named by element ID.
+  GTK verified that assigning a UTC leap-day Date and stepping once
+  submitted March 1. Native range and date pickers remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

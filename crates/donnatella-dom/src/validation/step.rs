@@ -254,6 +254,27 @@ impl Document {
         self.set_numeric_input_value(node, &value)
     }
 
+    pub fn has_date_input_value(&self, node: NodeId) -> bool {
+        self.numeric_input_type(node)
+            .is_some_and(NumericType::supports_date)
+    }
+
+    pub fn input_date_millis(&self, node: NodeId) -> Option<i64> {
+        self.numeric_input_type(node)?
+            .parse_date_millis(self.raw_numeric_input_value(node))
+    }
+
+    pub fn set_input_date_millis(&mut self, node: NodeId, millis: Option<i64>) -> bool {
+        let Some(kind) = self
+            .numeric_input_type(node)
+            .filter(|kind| kind.supports_date())
+        else {
+            return false;
+        };
+        let value = millis.and_then(|millis| kind.format_date_millis(millis));
+        self.set_numeric_input_value(node, value.as_deref().unwrap_or_default())
+    }
+
     /// Returns None if stepping is unavailable, or whether the value was set.
     pub fn step_numeric_input(&mut self, node: NodeId, down: bool, count: i32) -> Option<bool> {
         let kind = self.numeric_input_type(node)?;
