@@ -340,6 +340,38 @@ fn events_add_and_dispatch() {
 }
 
 #[test]
+fn bubbling_keeps_original_ancestors_when_a_listener_moves_the_target() {
+    let mut e = engine_with("<div id='a'><button id='b'>go</button></div><div id='c'></div>");
+    e.eval(r#"
+        var a = document.getElementById('a'), b = document.getElementById('b');
+        var c = document.getElementById('c'), trace = [], saved;
+        for (let type of ['click', 'custom']) {
+            b.addEventListener(type, event => {
+                trace.push(event.target === b && event.currentTarget === b ? 'target' : 'wrong');
+                saved = event;
+                c.appendChild(b);
+            });
+            a.addEventListener(type, event => trace.push(event.currentTarget === a ? 'original' : 'wrong'));
+            c.addEventListener(type, () => trace.push('new'));
+            document.addEventListener(type, event => trace.push(event.currentTarget === document ? 'doc' : 'wrong'));
+        }
+    "#).unwrap();
+    let node = e.host.doc.borrow().get_element_by_id("b").unwrap();
+    e.dispatch_ui_event(node, donnatella_js::UiEvent::cancelable("click")).unwrap();
+    let result = e.eval(r#"
+        trace.join(',') === 'target,original,doc' && saved.currentTarget === null && b.parentNode === c
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+    let result = e.eval(r#"
+        a.appendChild(b);
+        trace.length = 0;
+        b.dispatchEvent(new ToggleEvent('custom', {bubbles: true}));
+        trace.join(',') === 'target,original,doc' && saved.currentTarget === null && b.parentNode === c
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
 fn responsive_image_properties_reflect_the_current_request_and_load_once() {
     let mut e = engine_with("<picture><source id=source><img id=art></picture>");
     e.eval(

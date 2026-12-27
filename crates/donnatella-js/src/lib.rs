@@ -753,7 +753,8 @@ pub(crate) fn dispatch_cancelable_event(
     ty: &str,
 ) -> JsResult<bool> {
     use boa_engine::{object::FunctionObjectBuilder, NativeFunction};
-    let target = bindings::element_obj(host, node, ctx)?;
+    let path = events::propagation_path(host, node, true);
+    let target = events::target_object(ctx, host, node)?;
     let event = boa_engine::JsObject::with_null_proto();
     event.create_data_property_or_throw(js_string!("type"), js_string!(ty), ctx)?;
     event.create_data_property_or_throw(js_string!("target"), target.clone(), ctx)?;
@@ -768,21 +769,22 @@ pub(crate) fn dispatch_cancelable_event(
     });
     let prevent = FunctionObjectBuilder::new(ctx.realm(), prevent).build();
     event.create_data_property_or_throw(js_string!("preventDefault"), prevent, ctx)?;
-    let mut current = Some(node);
-    while let Some(id) = current {
-        let receiver = bindings::element_obj(host, id, ctx)?;
+    for identity in path {
+        let location = identity.location();
+        let (host, id) = (&location.host, location.node);
+        let receiver = events::target_object(ctx, host, id)?;
         event.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
         let mut listeners = host.listeners_for(id, ty);
         listeners.push(host.element_handler(id, ty));
         for listener in listeners {
             if let Some(callback) = listener.as_callable() {
-                if let Err(error) = callback.call(&JsValue::from(receiver.clone()), &[JsValue::from(event.clone())], ctx) {
+                if let Err(error) = callback.call(&receiver, &[JsValue::from(event.clone())], ctx) {
                     host.push_console("error", format!("Uncaught {error}"));
                 }
             }
         }
-        current = host.doc.borrow().parent(id);
     }
+    event.set(js_string!("currentTarget"), JsValue::null(), true, ctx)?;
     Ok(event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
 }
 

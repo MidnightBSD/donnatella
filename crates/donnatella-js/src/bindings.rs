@@ -228,16 +228,21 @@ pub(crate) fn js_to_node_in(v: &JsValue, host: &Rc<DomHost>) -> Option<NodeId> {
         }))
 }
 
-// Scripts must get the same object for the same node every time: libraries
-// keep state in expando properties. Keep the cache in the JS context, whose lifetime bounds the wrappers.
+// Each cached wrapper owns its identity, so the address remains unique for
+// as long as the wrapper is cached. Moving a node does not change this key.
 #[derive(Default)]
-struct StableNodes(RefCell<BTreeMap<(usize, NodeId), JsObject>>);
+struct StableNodes(RefCell<BTreeMap<usize, JsObject>>);
 
 #[derive(Trace, Finalize, JsData)]
 struct ImagePrototype(JsObject);
 
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
+    let cap = ElCap::new(host.clone(), node);
+    let key = Rc::as_ptr(&cap.identity) as usize;
+    if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
+        return Ok(cached);
+    }
     let part = table::part(&host.doc.borrow(), node);
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let (
@@ -264,10 +269,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_html_element(node, "select"),
         )
     };
-    let key = (Rc::as_ptr(host) as usize, node);
-    if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
-        return Ok(cached);
-    }
     let prototype = if is_image {
         host.script_images.borrow_mut().insert(node);
         ctx.get_data::<ImagePrototype>().map(|prototype| prototype.0.clone())
@@ -289,7 +290,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
                 })
             })
     };
-    let cap = ElCap::new(host.clone(), node);
     let obj = JsObject::from_proto_and_data(
         prototype,
         ElementData {

@@ -784,10 +784,11 @@ under a focused assertion shim. Cross-document node adoption remains unsupported
 
 JavaScript node wrappers and element operation captures now share a stable,
 weakly cached identity object. Retained element methods, style views, token
-lists, table collections and canvas bindings resolve its current location;
-this is a foundation only and does not enable adoption. The remaining
-ownership, event-state, live-collection and cross-realm work is described in
-`NODE_IDENTITY_PLAN.md`.
+lists, table collections and canvas bindings resolve its current location.
+The wrapper cache uses that stable identity as its key. Native bubbling
+events and scripted `ToggleEvent` dispatch capture their original propagation
+path, including when a listener moves the target during dispatch.
+Cross-document adoption remains pending in `NODE_IDENTITY_PLAN.md`.
 
 `document.importNode` copies elements, text, comments, and fragments into the
 destination document. The core copy operation also preserves document type

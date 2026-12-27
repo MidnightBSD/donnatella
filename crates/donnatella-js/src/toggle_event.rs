@@ -311,27 +311,29 @@ pub(crate) fn dispatch(
         .get(js_string!("type"), ctx)?
         .to_string(ctx)?
         .to_std_string_escaped();
-    let target = crate::bindings::element_obj(host, node, ctx)?;
+    let target = crate::events::target_object(ctx, host, node)?;
     *event
         .downcast_ref::<ToggleEvent>()
         .expect("ToggleEvent")
         .target
-        .borrow_mut() = target.into();
+        .borrow_mut() = target;
     let bubbles = event.get(js_string!("bubbles"), ctx)?.to_boolean();
-    let mut current = Some(node);
-    while let Some(id) = current {
-        let receiver = crate::bindings::element_obj(host, id, ctx)?;
+    let path = crate::events::propagation_path(host, node, bubbles);
+    for (index, identity) in path.into_iter().enumerate() {
+        let location = identity.location();
+        let (host, id) = (&location.host, location.node);
+        let receiver = crate::events::target_object(ctx, host, id)?;
         {
             let data = event.downcast_ref::<ToggleEvent>().expect("ToggleEvent");
-            *data.current_target.borrow_mut() = receiver.clone().into();
-            data.phase.set(if id == node { 2 } else { 3 });
+            *data.current_target.borrow_mut() = receiver.clone();
+            data.phase.set(if index == 0 { 2 } else { 3 });
         }
         let mut listeners = host.listeners_for(id, &ty);
         listeners.push(host.element_handler(id, &ty));
         for listener in listeners {
             if let Some(callback) = listener.as_callable() {
                 if let Err(error) = callback.call(
-                    &JsValue::from(receiver.clone()),
+                    &receiver,
                     &[JsValue::from(event.clone())],
                     ctx,
                 ) {
@@ -339,11 +341,6 @@ pub(crate) fn dispatch(
                 }
             }
         }
-        current = if bubbles {
-            host.doc.borrow().parent(id)
-        } else {
-            None
-        };
     }
     {
         let data = event.downcast_ref::<ToggleEvent>().expect("ToggleEvent");

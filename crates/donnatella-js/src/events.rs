@@ -1,6 +1,7 @@
 //! Events raised by the user: they bubble from the target to the document and
 //! window, and handlers may cancel the default action.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
@@ -8,6 +9,7 @@ use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsResult, JsString, JsValue, NativeFunction, Source};
 use donnatella_dom::{NodeId, DOCUMENT_NODE};
 
+use crate::bindings::NodeIdentity;
 use crate::host::DomHost;
 
 /// A user action to report to the page.
@@ -36,6 +38,25 @@ pub(crate) enum EventDetail<'a> {
     Submit(Option<NodeId>),
 }
 
+/// Capture the propagation path before invoking any handlers. Its nodes keep
+/// their identity if a listener moves them while dispatch is in progress.
+pub(crate) fn propagation_path(host: &Rc<DomHost>, node: NodeId, bubbles: bool) -> Vec<Rc<NodeIdentity>> {
+    let doc = host.doc.borrow();
+    let mut path = vec![host.node_identity(node)];
+    if bubbles {
+        let mut seen = HashSet::from([node]);
+        let mut parent = doc.parent(node);
+        while let Some(id) = parent {
+            if !seen.insert(id) {
+                break;
+            }
+            path.push(host.node_identity(id));
+            parent = doc.parent(id);
+        }
+    }
+    path
+}
+
 pub(crate) fn dispatch(
     ctx: &mut Context,
     host: &Rc<DomHost>,
@@ -43,6 +64,7 @@ pub(crate) fn dispatch(
     event: UiEvent,
     detail: EventDetail<'_>,
 ) -> JsResult<bool> {
+    let path = propagation_path(host, node, event.bubbles);
     let target = target_object(ctx, host, node)?;
     let object = ObjectInitializer::new(ctx)
         .property(js_string!("type"), js_string!(event.kind), Attribute::all())
@@ -91,8 +113,9 @@ pub(crate) fn dispatch(
         object.create_data_property_or_throw(JsString::from(name), function, ctx)?;
     }
 
-    let mut current = Some(node);
-    while let Some(id) = current {
+    for identity in path {
+        let location = identity.location();
+        let (host, id) = (&location.host, location.node);
         let receiver = target_object(ctx, host, id)?;
         object.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
         let mut listeners = host.listeners_for(id, event.kind);
@@ -112,15 +135,15 @@ pub(crate) fn dispatch(
                 Err(error) => host.push_console("error", format!("Uncaught {error}")),
             }
         }
-        if !event.bubbles || object.get(js_string!("cancelBubble"), ctx)?.to_boolean() {
+        if object.get(js_string!("cancelBubble"), ctx)?.to_boolean() {
             break;
         }
-        current = host.doc.borrow().parent(id);
     }
+    object.set(js_string!("currentTarget"), JsValue::null(), true, ctx)?;
     Ok(object.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
 }
 
-fn target_object(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<JsValue> {
+pub(crate) fn target_object(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<JsValue> {
     if node == DOCUMENT_NODE {
         if let Some(document) = host.document_obj.borrow().clone() {
             return Ok(document.into());

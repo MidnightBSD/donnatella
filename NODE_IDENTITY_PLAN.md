@@ -11,8 +11,10 @@ Each `(host, node ID)` has a canonical weakly cached `NodeIdentity`, shared
 by the wrapper and retained element operations. Its location is represented
 separately from the identity. Element wrappers no longer store host and ID
 snapshots; retained element methods, table collections, token lists, style
-objects and canvas context bindings resolve the identity when used. The
-token-list cache is keyed by identity. An internal test redirects identities
+objects and canvas context bindings resolve the identity when used. Wrapper
+and token-list cache keys use the stable identity. Native event dispatch and
+scripted toggle event dispatch capture the propagation path before callbacks
+and resolve each path node when visited. An internal test redirects identities
 between existing nodes solely to verify those receivers; it is not adoption.
 Changing a location remains unavailable to web content, and cross-document
 insertion remains rejected.
@@ -29,9 +31,9 @@ The migration has five stages.
    Validate hierarchy and reserve all required destination state before
    mutating either document. Source and destination observers and dirty flags
    must be updated only after a successful transfer.
-3. Atomically update identity locations and wrapper-cache keys for the whole
-   subtree, with no window in which a lookup creates a second wrapper or an
-   old arena ID can alias another node. Keep source and destination wrappers
+3. Atomically update identity locations and the per-host identity indexes for
+   the whole subtree. The wrapper cache follows the identity automatically.
+   Keep source and destination wrappers
    stable across repeated moves. Separate JS contexts, including iframe
    runtimes, need an explicit cross-realm object and security design.
 4. Migrate per-node listener and event-handler state, live collection roots,
