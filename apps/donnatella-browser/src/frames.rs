@@ -1144,14 +1144,15 @@ impl FrameContent {
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
     }
 
-    pub(crate) fn range_fraction_at(&self, node: NodeId, x: f64) -> Option<f64> {
+    pub(crate) fn range_position_at(&self, node: NodeId, x: f64) -> Option<(f64, f64)> {
         let [left, _, width, _] = self.slot.bounds;
-        let (start, end) = crate::control_box(&self.tree.root, node)?.range_track()?;
+        let control = crate::control_box(&self.tree.root, node)?;
+        let (start, end) = control.range_track()?;
         if width <= 0.0 || start == end {
             return None;
         }
         let cx = (x - left) * f64::from(self.image.width) / width + self.offset[0];
-        Some((cx - start) / (end - start))
+        Some(((cx - start) / (end - start), control.range_thumb_radius() / (end - start).abs()))
     }
 
     pub(crate) fn range_rtl(&self, node: NodeId) -> bool {

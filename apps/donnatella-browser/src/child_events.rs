@@ -11,7 +11,8 @@ use crate::form_state::{FormState, hit_control, input_type, node_path, text_like
 use crate::forms::{UploadedFile, form_owner, is_disabled, is_submit_button};
 use crate::frames;
 use crate::page_runtime::{LiveForms, ScriptSubmissions};
-use crate::{ControlAction, child_key_default, click_child_control, implicit_submitter};
+use crate::{ControlAction, RangeDrag, activate_control, child_key_default, implicit_submitter,
+    start_range_drag, update_range_drag};
 
 pub(crate) struct Target {
     pub source: frames::Focus,
@@ -25,8 +26,13 @@ pub(crate) enum Action {
         hit: NodeId,
         focus: Option<NodeId>,
         coordinates: (u32, u32),
-        range_fraction: Option<f64>,
+        range: Option<RangePress>,
         nested_fragment: Option<frames::NestedFragment>,
+    },
+    RangeMove {
+        id: u64,
+        position: Option<f64>,
+        released: bool,
     },
     Key {
         node: NodeId,
@@ -46,6 +52,13 @@ pub(crate) enum Action {
         node: NodeId,
         value: String,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RangePress {
+    pub id: u64,
+    pub position: f64,
+    pub thumb_radius: f64,
 }
 
 pub(crate) enum Effect {
@@ -77,6 +90,7 @@ pub(crate) struct State {
     pub forms: FormState,
     pub revision: u64,
     live: LiveForms,
+    range_drag: Option<(u64, RangeDrag)>,
     pub(crate) submissions: Rc<ScriptSubmissions>,
 }
 
@@ -94,15 +108,19 @@ impl State {
                 hit,
                 focus,
                 coordinates,
-                range_fraction,
+                range,
                 nested_fragment,
             } => {
-                let effect = self.click(engine, hit, coordinates, range_fraction, nested_fragment);
+                self.range_drag = None;
+                let effect = self.click(engine, hit, coordinates, range, nested_fragment);
                 if effect.is_some() {
                     self.focus(engine, focus);
                     focus_update = Some(focus);
                 }
                 effect.unwrap_or(Effect::None)
+            }
+            Action::RangeMove { id, position, released } => {
+                self.move_range(engine, id, position, released)
             }
             Action::Key { node, key, range_rtl } if interactive(&engine.host.doc.borrow(), node) => {
                 let name = key_value(key);
@@ -193,7 +211,7 @@ impl State {
         engine: &mut JsEngine,
         hit: NodeId,
         coordinates: (u32, u32),
-        range_fraction: Option<f64>,
+        range: Option<RangePress>,
         nested_fragment: Option<frames::NestedFragment>,
     ) -> Option<Effect> {
         {
@@ -222,17 +240,28 @@ impl State {
         }
         self.sync_script_values(engine);
         let mut doc = engine.host.doc.borrow().clone();
-        Some(if interactive(&doc, node) {
-            Effect::Control(click_child_control(
-                &mut doc,
-                &mut self.forms,
-                node,
-                coordinates,
-                range_fraction.filter(|_| hit == node),
-            ))
-        } else {
-            Effect::None
-        })
+        if !interactive(&doc, node) {
+            return Some(Effect::None);
+        }
+        if let Some(press) = range.filter(|_| hit == node) {
+            self.range_drag = start_range_drag(&mut doc, &mut self.forms, node, press.position,
+                press.position, press.thumb_radius).map(|drag| (press.id, drag));
+        }
+        Some(Effect::Control(activate_control(&mut doc, &mut self.forms, node, coordinates)))
+    }
+
+    fn move_range(&mut self, engine: &JsEngine, id: u64, position: Option<f64>, released: bool) -> Effect {
+        let Some((current, mut drag)) = self.range_drag.filter(|(current, _)| *current == id) else {
+            return Effect::None;
+        };
+        let mut doc = engine.host.doc.borrow().clone();
+        if !interactive(&doc, drag.node) || is_disabled(&doc, drag.node) {
+            self.range_drag = None;
+            return Effect::None;
+        }
+        let changed = update_range_drag(&mut doc, &mut self.forms, &mut drag, position, released);
+        self.range_drag = (!released).then_some((current, drag));
+        if changed { Effect::Control(ControlAction::Refresh) } else { Effect::None }
     }
 
     fn cancel_form_default(&self, engine: &mut JsEngine, node: NodeId) -> bool {
@@ -455,7 +484,7 @@ mod tests {
                 hit: button,
                 focus: Some(button),
                 coordinates: (0, 0),
-                range_fraction: None,
+                range: None,
                 nested_fragment: None,
             });
             let mut snapshot = result.document;
@@ -522,7 +551,7 @@ mod tests {
             hit,
             focus: Some(hit),
             coordinates: (0, 0),
-            range_fraction: None,
+            range: None,
             nested_fragment: None,
         };
         assert!(matches!(
@@ -569,7 +598,7 @@ mod tests {
             hit: iframe,
             focus: None,
             coordinates: (0, 0),
-            range_fraction: None,
+            range: None,
             nested_fragment: Some(fragment.clone()),
         };
         let result = state.interact(&mut engine, click());
@@ -581,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn scripted_child_range_clicks_and_keys_commit_only_when_allowed() {
+    fn scripted_child_range_drags_and_keys_commit_only_when_allowed() {
         let doc = donnatella_html::parse("<input id=r type=range min=0 max=10 step=2 value=6>");
         let node = doc.get_element_by_id("r").unwrap();
         let mut engine = JsEngine::new(doc).unwrap();
@@ -592,23 +621,29 @@ mod tests {
             r.addEventListener('keydown', e => { if (e.key === 'ArrowDown') e.preventDefault(); });
             for (const type of ['input', 'change']) r.addEventListener(type, () => seen.push(type + r.value));
         "#).unwrap();
-        let click = || Action::Click {
+        let click = |id| Action::Click {
             hit: node,
             focus: Some(node),
             coordinates: (0, 0),
-            range_fraction: Some(0.79),
+            range: Some(RangePress { id, position: 0.79, thumb_radius: 0.04 }),
             nested_fragment: None,
         };
         let mut state = State::default();
-        let result = state.interact(&mut engine, click());
+        state.interact(&mut engine, click(1));
+        let result = state.interact(&mut engine, Action::RangeMove {
+            id: 1, position: Some(1.0), released: true,
+        });
         assert_eq!(result.document.numeric_input_value(node).as_deref(), Some("6"));
         engine.eval("cancel = false").unwrap();
-        let result = state.interact(&mut engine, click());
+        let result = state.interact(&mut engine, click(2));
         assert_eq!(result.document.numeric_input_value(node).as_deref(), Some("8"));
+        state.interact(&mut engine, Action::RangeMove { id: 2, position: Some(1.0), released: false });
+        assert!(engine.eval("seen.join() === 'input8,input10'").unwrap().to_boolean());
+        state.interact(&mut engine, Action::RangeMove { id: 2, position: None, released: true });
         for key in [Key::Down, Key::Right] {
             state.interact(&mut engine, Action::Key { node, key, range_rtl: true });
         }
-        assert!(engine.eval("r.value === '6' && r.defaultValue === '6' && seen.join() === 'input8,change8,input6,change6'")
+        assert!(engine.eval("r.value === '8' && r.defaultValue === '6' && seen.join() === 'input8,input10,change10,input8,change8'")
             .unwrap().to_boolean());
     }
 }
