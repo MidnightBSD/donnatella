@@ -1,4 +1,4 @@
-//! Session history for individual HTML frame and iframe browsing contexts.
+//! Session history for individual embedded document browsing contexts.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -67,7 +67,7 @@ impl Histories {
             .retain(|node, timeline| targets.target(*node) == Some(&timeline.host));
         for frame in children {
             let node = frame.slot.node;
-            let Some(host) = targets.target(node).filter(|host| !host.is_object()) else {
+            let Some(host) = targets.target(node) else {
                 continue;
             };
             let Some(entry) = &frame.history_entry else {

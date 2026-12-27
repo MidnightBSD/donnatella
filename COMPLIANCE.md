@@ -1429,7 +1429,8 @@ commit do not dispatch an event. Isolated GTK fixtures verified both
 Window handler forms, URL pairs, a subsequent fragment change from an
 event handler, and unchanged POST request counts across resize.
 
-Each iframe or legacy frame has its own session history.
+Each iframe, legacy frame, and embedded HTML or XHTML object document has
+its own session history.
 `history.back()`, `history.forward()`, `history.go(delta)` with a nonzero
 delta, and `history.length` use that child’s entries. `location.assign()`
 adds an entry and `location.replace()` replaces the current one. Same-document
@@ -1562,8 +1563,13 @@ object viewport. The object can also take focus by pointer. Fallback
 controls remain in the parent tab order when the resource fails to load
 and are skipped when the object is replaced. An isolated GTK fixture
 verified both directions of Tab traversal, independent object scrolling,
-link activation, child GET forms, and fallback access. Object history and
-nested embedded content remain open.
+link activation, child GET forms, and fallback access. Another fixture
+verified assign, replace, back, forward, and `go(-2)` inside an object,
+including an unaffected sibling iframe and forward-history truncation.
+Returning after a GET restores the cached object POST receipt and its
+fragment through resize with one POST and no receipt GET. Changing
+`object.data` invalidates the previous source's history. Nested embedded
+content remains open.
 
 ## Quotation, edit, date and data DOM attributes
 

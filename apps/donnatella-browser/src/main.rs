@@ -1889,6 +1889,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &iframe_urls,
             &posted_responses,
             &child_epochs,
+            &child_history,
             &mut object_cache,
         );
         let loaded_objects = object_images.keys().chain(object_documents.keys()).copied().collect();

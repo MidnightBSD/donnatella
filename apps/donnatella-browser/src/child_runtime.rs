@@ -64,7 +64,7 @@ struct ChildKey {
 struct Child {
     key: ChildKey,
     source: Arc<str>,
-    history_response: Option<Arc<child_history::Response>>,
+    history_response: Arc<child_history::Response>,
     document: ChildDocument,
     viewport: [u32; 2],
     /// Last URL accepted by the browser. The live DOM may already have a
@@ -170,12 +170,11 @@ impl Child {
             (document, markup)
         };
         let history_response = match source {
-            Source::History(entry) => Some(entry.response.clone()),
-            Source::Object(_) => None,
-            _ => Some(Arc::new(child_history::Response {
+            Source::History(entry) => entry.response.clone(),
+            _ => Arc::new(child_history::Response {
                 document: document.clone(),
                 markup: markup.clone(),
-            })),
+            }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
         let security_url = committed_url.clone();
@@ -199,9 +198,7 @@ impl Child {
             })
             .flatten();
         let document = if let Some(mut engine) = engine {
-            if history_response.is_some() {
-                engine.set_child_history_length(history_length);
-            }
+            engine.set_child_history_length(history_length);
             engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
             let _ = engine.run_document_scripts();
             let _ = engine.pump_jobs();
@@ -388,9 +385,7 @@ impl ChildDocuments {
         let Some(engine) = child.document.engine_mut() else {
             return false;
         };
-        if child.history_response.is_some() {
-            engine.set_child_history_length(length);
-        }
+        engine.set_child_history_length(length);
         let old_url = std::mem::replace(&mut child.committed_url, url);
         let new_url = &child.committed_url;
         engine.host.doc.borrow_mut().set_url(Some(new_url.clone()));
@@ -414,10 +409,7 @@ impl ChildDocuments {
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Option<EmbeddedDocument> {
-        let history = self
-            .history
-            .get(&node)
-            .filter(|_| !matches!(source, Source::Object(_)));
+        let history = self.history.get(&node);
         let history_length = history.map_or(1, |history| history.length);
         let source = history
             .and_then(|history| history.restored.as_ref())
@@ -455,10 +447,8 @@ impl ChildDocuments {
                 history_length,
             )?),
         };
-        if child.history_response.is_some() {
-            if let Some(engine) = child.document.engine() {
-                engine.set_child_history_length(history_length);
-            }
+        if let Some(engine) = child.document.engine() {
+            engine.set_child_history_length(history_length);
         }
         let document = child.snapshot(viewport, margins);
         let body = child.source.clone();
@@ -472,14 +462,10 @@ impl ChildDocuments {
                 revision: child.events.revision,
             });
         }
-        snapshot.history_entry =
-            child
-                .history_response
-                .as_ref()
-                .map(|response| child_history::Entry {
-                    response: response.clone(),
-                    url: child.committed_url.clone(),
-                });
+        snapshot.history_entry = Some(child_history::Entry {
+            response: child.history_response.clone(),
+            url: child.committed_url.clone(),
+        });
         Some(snapshot)
     }
 }
