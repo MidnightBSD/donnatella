@@ -108,6 +108,7 @@ pub struct Layout<'a> {
     containing_width: Option<f64>,
     inside_table_cell: bool,
     inside_fieldset: bool,
+    inside_absolute: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -121,6 +122,7 @@ impl<'a> Layout<'a> {
             containing_width: None,
             inside_table_cell: false,
             inside_fieldset: false,
+            inside_absolute: false,
         }
     }
 
@@ -162,6 +164,10 @@ impl<'a> Layout<'a> {
             tree.root.height = tree.root.height.max(extent);
             tree.root.children.extend(top_layer);
         }
+        // Out-of-flow boxes are placed after normal flow, when every
+        // positioned ancestor's final padding-box geometry is known.
+        let viewport = (0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY));
+        finalize_positioned_descendants(&mut tree.root, viewport, &context);
     }
 
     fn with_containing_height(&self, height: Option<f64>) -> Self {
@@ -174,11 +180,12 @@ impl<'a> Layout<'a> {
             containing_width: self.containing_width,
             inside_table_cell: self.inside_table_cell,
             inside_fieldset: self.inside_fieldset,
+            inside_absolute: self.inside_absolute,
         }
     }
 
     fn percentage_height(&self) -> Option<f64> {
-        if self.inside_table_cell || self.inside_fieldset { self.containing_height } else { self.viewport_height.get() }
+        if self.inside_table_cell || self.inside_fieldset || self.inside_absolute { self.containing_height } else { self.viewport_height.get() }
     }
 
     fn em_base(&self, props: &ResolvedProps) -> f64 {
@@ -537,34 +544,19 @@ fn layout_block_with_child_height(
     ).max(legend_extra);
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
 
-    // place the out-of-flow children: against this block's padding box when
-    // it is itself positioned, otherwise against the inherited containing block
-    if !abs.is_empty() {
-        let child_cb: Cb = if props.position != Position::Static {
-            (
-                b.x + border[3],
-                b.y + border[0],
-                (b.width - border[1] - border[3]).max(0.0),
-                (b.height - border[0] - border[2]).max(0.0),
-            )
-        } else {
-            cb
-        };
-        let in_flow_children = b.children.len();
-        for (index, mut child) in abs {
-            if b.kind == BoxKind::TableCell {
-                // A table cell's final dimensions and static position are only
-                // known after its rows have been sized and positioned.
-                child.x = content_x;
-                child.y = b.children[..index.min(in_flow_children)].iter().rev()
-                    .find(|sibling| sibling.props.float == FloatSide::None)
-                    .map_or(content_y, |sibling| sibling.y + sibling.height
-                        + l.resolve_len(&sibling.props.margin[2], &sibling.props, Some(content_width)));
-            } else {
-                layout_abs(&mut child, child_cb, l, floats);
-            }
-            b.children.push(child);
+    // Keep out-of-flow boxes unlaid until all ancestor geometry is final.
+    // Table cells also remember the flow position for auto insets; later cell
+    // placement translates these coordinates together with the cell.
+    let in_flow_children = b.children.len();
+    for (index, mut child) in abs {
+        if b.kind == BoxKind::TableCell {
+            child.x = content_x;
+            child.y = b.children[..index.min(in_flow_children)].iter().rev()
+                .find(|sibling| sibling.props.float == FloatSide::None)
+                .map_or(content_y, |sibling| sibling.y + sibling.height
+                    + l.resolve_len(&sibling.props.margin[2], &sibling.props, Some(content_width)));
         }
+        b.children.push(child);
     }
     if let Some(legend) = legend {
         b.children.insert(0, legend);
@@ -1150,25 +1142,9 @@ fn layout_flex_f(
     }
     b.children = items;
 
-    // out-of-flow children (same rule as block layout)
-    if !abs.is_empty() {
-        let child_cb: Cb = if props.position != Position::Static {
-            (
-                b.x + border[3],
-                b.y + border[0],
-                (b.width - border[1] - border[3]).max(0.0),
-                (b.height - border[0] - border[2]).max(0.0),
-            )
-        } else {
-            cb
-        };
-        for mut child in abs {
-            layout_abs(&mut child, child_cb, l, floats);
-            b.children.push(child);
-        }
-    }
+    // Position out-of-flow children after the container's final height exists.
+    b.children.extend(abs);
 
-    // container height: cross total for row, main total for column
     let content_height = if row { container_cross.max(sum_lines.min(container_cross)) } else { content_main_total };
     let used_height = l.clamp_height(
         specified_content_height.unwrap_or(content_height),
@@ -1745,23 +1721,8 @@ fn layout_grid_f(
     }
     b.children = items.into_iter().map(|it| it.b).collect();
 
-    // out-of-flow children (same rule as block layout)
-    if !abs.is_empty() {
-        let child_cb: Cb = if props.position != Position::Static {
-            (
-                b.x + border[3],
-                b.y + border[0],
-                (b.width - border[1] - border[3]).max(0.0),
-                (b.height - border[0] - border[2]).max(0.0),
-            )
-        } else {
-            cb
-        };
-        for mut child in abs {
-            layout_abs(&mut child, child_cb, l, floats);
-            b.children.push(child);
-        }
-    }
+    // Position out-of-flow children after the container's final height exists.
+    b.children.extend(abs);
 
     let content_height = if specified_content_height.is_some() {
         specified_content_height.unwrap()
@@ -2725,12 +2686,6 @@ fn layout_table_f(
             cap_top.push(cap);
         }
     }
-    let table_cb = if props.position == Position::Static {
-        cb
-    } else {
-        let height = row_tracks.end + row_tracks.leading_spacing();
-        (b.x + border[3], cursor_y, (b.width - border[1] - border[3]).max(0.0), height + padding[0] + padding[2])
-    };
     let content_y = cursor_y + row_tracks.leading_spacing();
     for r in 0..nrows {
         let row_y = content_y + row_tracks.offsets[r];
@@ -2782,21 +2737,6 @@ fn layout_table_f(
             }
             cell.width = visible_width;
             cell.height = row_tracks.extent(row_range);
-            if cell.children.iter().any(|child| matches!(child.props.position, Position::Absolute | Position::Fixed)) {
-                let edge = cell.props.border_width.map(|width| l.resolve_len(&width, &cell.props, None));
-                let cell_cb = if cell.props.position == Position::Static {
-                    table_cb
-                } else {
-                    (cell.x + edge[3], cell.y + edge[0], (cell.width - edge[1] - edge[3]).max(0.0),
-                        (cell.height - edge[0] - edge[2]).max(0.0))
-                };
-                for child in &mut cell.children {
-                    if matches!(child.props.position, Position::Absolute | Position::Fixed) {
-                        let static_position = Some((child.x, child.y));
-                        layout_abs_with_static(child, cell_cb, &intrinsic_context, &mut Vec::new(), static_position);
-                    }
-                }
-            }
         }
         rows[r].x = content_x;
         rows[r].y = row_y;
@@ -3444,13 +3384,43 @@ fn outer_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     width + margins
 }
 
+/// Place out-of-flow descendants against their nearest positioned ancestor.
+/// Normal flow has already established the ancestor's final padding box.
+fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
+    let cb = if b.props.position == Position::Static {
+        inherited
+    } else {
+        let edge = b
+            .props
+            .border_width
+            .map(|width| l.resolve_len(&width, &b.props, None));
+        (
+            b.x + edge[3],
+            b.y + edge[0],
+            (b.width - edge[1] - edge[3]).max(0.0),
+            (b.height - edge[0] - edge[2]).max(0.0),
+        )
+    };
+    let mut child_context = l.with_containing_height(l.containing_height);
+    child_context.inside_table_cell |= b.kind == BoxKind::TableCell;
+    child_context.inside_fieldset |= b.fieldset.is_some();
+    for child in &mut b.children {
+        if matches!(child.props.position, Position::Absolute | Position::Fixed)
+            && !matches!(
+                child.dialog_box,
+                Some(DialogBox::Modal | DialogBox::Backdrop)
+            )
+        {
+            let static_position = (b.kind == BoxKind::TableCell).then_some((child.x, child.y));
+            layout_abs_with_static(child, cb, &child_context, &mut Vec::new(), static_position);
+        }
+        finalize_positioned_descendants(child, cb, &child_context);
+    }
+}
+
 /// Position and lay out an absolutely/fixed positioned box. `cb` is the
 /// containing block: the padding box of the nearest positioned ancestor,
 /// or the viewport for `fixed` (and for boxes with no positioned ancestor).
-fn layout_abs(b: &mut BoxNode, cb: Cb, l: &Layout, floats: &mut Vec<FloatRect>) {
-    layout_abs_with_static(b, cb, l, floats, None);
-}
-
 fn layout_abs_with_static(
     b: &mut BoxNode,
     cb: Cb,
@@ -3553,13 +3523,37 @@ fn layout_abs_with_static(
     } else {
         static_y + mt
     };
-    let context = l.with_containing_height(h_base);
+    let mut context = l.with_containing_height(h_base);
+    context.inside_absolute = true;
     if props.width.is_none() && left.is_some() && right.is_some() {
         // block layout applies the margins itself: hand it the margin box
         layout_block_f(b, x - ml, y, width + ml + mr, &context, floats, cb);
+    } else if props.width.is_some() {
+        // Percentage widths resolve against the containing block, not the
+        // already-resolved used width.
+        layout_block_f(b, x, y, cbw, &context, floats, cb);
     } else {
         layout_block_f(b, x, y, width, &context, floats, cb);
     }
+    // Position the used border box, including padding and borders. Its
+    // height can be content-dependent, so right/bottom anchoring must use
+    // the final laid-out size rather than the content width or zero height.
+    let final_x = if let Some(lo) = left {
+        cbx + ml + lo
+    } else if let Some(ro) = right {
+        cbx + cbw - mr - ro - b.width
+    } else {
+        static_x + ml
+    };
+    let final_y = if let Some(to) = top {
+        cby + mt + to
+    } else if let Some(bo) = bottom.filter(|_| cbh.is_finite()) {
+        cby + cbh - mb - bo - b.height
+    } else {
+        static_y + mt
+    };
+    translate(b, final_x - b.x, final_y - b.y);
+
     if b.dialog_box == Some(DialogBox::Modeless)
         && matches!(props.margin[3], Length::Auto)
         && matches!(props.margin[1], Length::Auto)

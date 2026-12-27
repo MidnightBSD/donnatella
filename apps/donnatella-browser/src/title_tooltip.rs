@@ -28,7 +28,7 @@ fn title_at(page: &PageState, x: f64, y: f64) -> Option<String> {
     }
     let hit = {
         let tree = page.tree.lock().unwrap();
-        donnatella_layout::hit_test(&tree.as_ref()?.root, x, y)?
+        donnatella_layout::hit_test_visible_overflow(&tree.as_ref()?.root, x, y)?
     };
     let snapshot = page.dom.lock().unwrap();
     let doc = snapshot.1.as_ref()?;

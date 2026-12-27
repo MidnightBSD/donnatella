@@ -2791,7 +2791,7 @@ fn scroll_child(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
     let hit = if is_frameset {
         None
     } else {
-        let Some(hit) = tree.and_then(|tree| donnatella_layout::hit_test(&tree.root, x, y)) else { return false };
+        let Some(hit) = tree.and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y)) else { return false };
         if !with_document(&page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false) {
             return false;
         }
@@ -3203,7 +3203,7 @@ fn handle_click(
     let hit = {
         let state = page.borrow();
         let guard = state.tree.lock().unwrap();
-        guard.as_ref().and_then(|tree| donnatella_layout::hit_test(&tree.root, x, y))
+        guard.as_ref().and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y))
     };
     let Some(hit) = hit else {
         set_frame_focus(page, widget, None);
@@ -3327,7 +3327,7 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) 
         let tree_guard = p.tree.lock().unwrap();
         tree_guard
             .as_ref()
-            .and_then(|t| donnatella_layout::hit_test(&t.root, x, y))
+            .and_then(|t| donnatella_layout::hit_test_visible_overflow(&t.root, x, y))
     };
     let Some(hit) = hit else { return };
     if let Some(action) = inline_child_link(page, hit, x, y) {

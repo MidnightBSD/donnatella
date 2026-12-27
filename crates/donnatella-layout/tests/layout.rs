@@ -2374,3 +2374,145 @@ fn xhtml_directionality_respects_namespaces_and_own_dir() {
     let bdi = find(&tree.root, &|b| b.element == Some(node)).unwrap();
     assert!(bdi.props.direction_rtl);
 }
+
+#[test]
+fn absolute_descendants_use_nearest_positioned_padding_box() {
+    let doc = donnatella_html::parse("<div id=outer><div id=middle><div id=inner><span id=target></span></div></div></div>");
+    let css = "body {margin:0} #outer {position:relative;left:15px;top:10px;width:200px;height:100px;border:5px solid;padding:10px} #middle {margin:25px} #inner {margin:20px} #target {position:absolute;left:7px;top:11px;width:20px;height:10px}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+    assert!((box_of("target").x - (box_of("outer").x + 5.0 + 7.0)).abs() < 0.01);
+    assert!((box_of("target").y - (box_of("outer").y + 5.0 + 11.0)).abs() < 0.01);
+    let target = box_of("target");
+    assert_eq!(donnatella_layout::hit_test_visible_overflow(&tree.root, target.x + 1.0, target.y + 1.0), doc.get_element_by_id("target"));
+}
+
+#[test]
+fn positioned_descendant_uses_nearest_ancestor_and_fixed_uses_viewport() {
+    let doc = donnatella_html::parse("<div id=outer><div id=inner><div><i id=absolute></i><i id=fixed></i></div></div></div>");
+    let css = "body {margin:0} #outer {position:relative;left:40px;top:30px;width:220px;height:140px} #inner {position:relative;left:20px;top:10px;width:100px;height:60px;border:3px solid} #absolute {position:absolute;right:7px;bottom:9px;width:20px;height:10px} #fixed {position:fixed;left:3px;top:4px;width:8px;height:8px}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+    let inner = box_of("inner"); let absolute = box_of("absolute"); let fixed = box_of("fixed");
+    assert!((absolute.x - (inner.x + inner.width - 3.0 - 7.0 - absolute.width)).abs() < 0.01);
+    assert!((absolute.y - (inner.y + inner.height - 3.0 - 9.0 - absolute.height)).abs() < 0.01);
+    assert!((fixed.x - 3.0).abs() < 0.01 && (fixed.y - 4.0).abs() < 0.01);
+}
+
+#[test]
+fn absolute_bottom_and_percentages_use_auto_height_positioned_ancestor() {
+    let doc = donnatella_html::parse("<div id=outer><div id=flow><div id=target></div></div></div>");
+    let css = "body {margin:0} #outer {position:relative;width:200px;border:5px solid;padding:10px} #flow {height:80px} #target {position:absolute;left:10%;bottom:10%;width:20%;height:25%}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+    let outer = box_of("outer"); let target = box_of("target");
+    let cw = outer.width - 10.0; let ch = outer.height - 10.0;
+    assert!((target.x - (outer.x + 5.0 + cw * 0.1)).abs() < 0.01);
+    assert!((target.width - cw * 0.2).abs() < 0.01);
+    assert!((target.height - ch * 0.25).abs() < 0.01);
+    assert!((target.y - (outer.y + 5.0 + ch * 0.9 - target.height)).abs() < 0.01);
+}
+
+#[test]
+fn absolute_descendants_cross_static_flex_grid_and_table_boxes() {
+    for (markup, css) in [
+        ("<div id=outer><div id=container><div><i id=target></i></div></div></div>", "#container {display:flex}"),
+        ("<div id=outer><div id=container><div><i id=target></i></div></div></div>", "#container {display:grid}"),
+        ("<div id=outer><table id=container><tr><td><div><i id=target></i></div></td></tr></table></div>", "table {border-spacing:0} td {padding:0}"),
+    ] {
+        let doc = donnatella_html::parse(markup);
+        let css = format!("body {{margin:0}} #outer {{position:relative;left:17px;top:13px;width:200px;height:120px;border:4px solid}} #target {{position:absolute;left:8px;top:9px;width:12px;height:10px}} {css}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+        assert!((box_of("target").x - (box_of("outer").x + 12.0)).abs() < 0.01, "{markup}");
+        assert!((box_of("target").y - (box_of("outer").y + 13.0)).abs() < 0.01, "{markup}");
+    }
+}
+
+#[test]
+fn positioned_flex_and_grid_containers_bound_direct_and_nested_absolute_boxes() {
+    for display in ["flex", "grid"] {
+        let doc = donnatella_html::parse("<div id=outer><div id=mid><i id=nested></i></div><i id=direct></i></div>");
+        let css = format!("body {{margin:0}} #outer {{display:{display};position:relative;left:17px;top:13px;width:200px;height:120px;border:4px solid}} #nested, #direct {{position:absolute;right:8px;bottom:9px;width:12px;height:10px}}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+        let outer = box_of("outer");
+        for id in ["nested", "direct"] {
+            let child = box_of(id);
+            assert!((child.x - (outer.x + outer.width - 4.0 - 8.0 - child.width)).abs() < 0.01, "{display} {id} x");
+            assert!((child.y - (outer.y + outer.height - 4.0 - 9.0 - child.height)).abs() < 0.01, "{display} {id} y");
+        }
+    }
+}
+
+#[test]
+fn nested_absolute_boxes_establish_their_own_containing_block_in_rtl() {
+    let doc = donnatella_html::parse("<div id=outer dir=rtl><div><div id=parent><div><i id=child></i></div></div></div></div>");
+    let css = "body {margin:0} #outer {position:relative;left:30px;top:20px;width:200px;height:120px} #parent {position:absolute;left:12px;top:14px;width:80px;height:40px;border:3px solid} #child {position:absolute;right:7px;bottom:5px;width:10px;height:8px}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+    let (outer, parent, child) = (box_of("outer"), box_of("parent"), box_of("child"));
+    assert!((parent.x - (outer.x + 12.0)).abs() < 0.01);
+    assert!((parent.y - (outer.y + 14.0)).abs() < 0.01);
+    assert!((child.x - (parent.x + parent.width - 3.0 - 7.0 - child.width)).abs() < 0.01);
+    assert!((child.y - (parent.y + parent.height - 3.0 - 5.0 - child.height)).abs() < 0.01);
+}
+
+#[test]
+fn fixed_percentages_and_descendant_absolute_use_distinct_containing_blocks() {
+    let doc = donnatella_html::parse("<div id=outer><div><div id=fixed><div><i id=inner></i></div></div></div></div>");
+    let css = "body {margin:0} #outer {position:relative;left:30px;top:20px;width:150px;height:100px} #fixed {position:fixed;right:10px;bottom:20px;width:20%;height:10%} #inner {position:absolute;right:7px;bottom:5px;width:10px;height:8px}";
+    let tree = donnatella_layout::build_and_layout_vh(&doc, css, 400.0, Some(300.0), &MockMetrics);
+    let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+    let (fixed, inner) = (box_of("fixed"), box_of("inner"));
+    assert!((fixed.x - 310.0).abs() < 0.01 && (fixed.y - 250.0).abs() < 0.01);
+    assert!((fixed.width - 80.0).abs() < 0.01 && (fixed.height - 30.0).abs() < 0.01);
+    assert!((inner.x - (fixed.x + fixed.width - 7.0 - inner.width)).abs() < 0.01);
+    assert!((inner.y - (fixed.y + fixed.height - 5.0 - inner.height)).abs() < 0.01);
+}
+
+#[test]
+fn absolute_right_bottom_uses_the_final_border_box_and_margins() {
+    let doc = donnatella_html::parse("<div id=outer><div><div id=target>content</div></div></div>");
+    let css = "body {margin:0} #outer {position:relative;width:200px;height:100px;border:5px solid} #target {position:absolute;right:7px;bottom:9px;width:20px;padding:3px;border:2px solid;margin:4px}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+    let (outer, target) = (box_of("outer"), box_of("target"));
+    assert!((target.x - (outer.x + outer.width - 5.0 - 7.0 - 4.0 - target.width)).abs() < 0.01, "x={} width={}", target.x, target.width);
+    assert!((target.y - (outer.y + outer.height - 5.0 - 9.0 - 4.0 - target.height)).abs() < 0.01, "y={} height={}", target.y, target.height);
+}
+
+#[test]
+fn absolute_top_left_applies_margin_once() {
+    let doc = donnatella_html::parse("<div id=outer><div><div id=target></div></div></div>");
+    let css = "body {margin:0} #outer {position:relative;width:200px;height:100px;border:5px solid} #target {position:absolute;left:7px;top:9px;width:20px;height:10px;margin:4px;border:2px solid}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+    let (outer, target) = (box_of("outer"), box_of("target"));
+    assert!((target.x - (outer.x + 5.0 + 7.0 + 4.0)).abs() < 0.01);
+    assert!((target.y - (outer.y + 5.0 + 9.0 + 4.0)).abs() < 0.01);
+}
+
+#[test]
+fn positioned_table_and_cell_contain_nested_absolute_descendants() {
+    for positioned in ["table", "cell"] {
+        let doc = donnatella_html::parse("<table id=table><tr><td id=cell><div><i id=target></i></div></td></tr></table>");
+        let css = format!("body {{margin:0}} table {{width:200px;height:100px;border-spacing:0;border:3px solid}} td {{padding:0;border:2px solid}} #{positioned} {{position:relative}} #target {{position:absolute;right:7px;bottom:5px;width:10px;height:8px}}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+        let ancestor = box_of(positioned); let target = box_of("target");
+        let border = if positioned == "table" { 3.0 } else { 2.0 };
+        assert!((target.x - (ancestor.x + ancestor.width - border - 7.0 - target.width)).abs() < 0.01, "{positioned} x");
+        assert!((target.y - (ancestor.y + ancestor.height - border - 5.0 - target.height)).abs() < 0.01, "{positioned} y");
+    }
+}
+
+#[test]
+fn visible_overflow_hit_testing_respects_clipped_positioned_ancestor() {
+    let doc = donnatella_html::parse("<div id=outer><div id=clip><i id=target></i></div></div>");
+    let css = "body {margin:0} #outer {width:100px;height:80px} #clip {position:relative;width:10px;height:10px;overflow:hidden} #target {position:absolute;left:20px;top:1px;width:10px;height:8px}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let id = doc.get_element_by_id("target").unwrap();
+    let target = find(&tree.root, &|b| b.element == Some(id)).unwrap();
+    assert_ne!(donnatella_layout::hit_test_visible_overflow(&tree.root, target.x + 1.0, target.y + 1.0), Some(id));
+}

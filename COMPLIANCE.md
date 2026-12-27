@@ -1647,13 +1647,35 @@ back to the previous ordering.
 This is partial isolation: line-end reset currently covers ASCII whitespace
 and isolate controls, and general bidi without a `bdi` scope still uses the
 previous path. Across the 16 pinned bdi reftests and one DOM-directionality
-reftest at WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, 5/17 pass
+reftest at WPT commit `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, 6/17 pass
 the runner's fuzz threshold versus 0/17 on the baseline. The wrapped case
 improved from 2639 differing pixels on the baseline (3049 with line-local
 resolution) to 856, within the runner's threshold. The four bdo reftests
-remain 4/4. The DOM invalid-dir reference still fails because an absolutely
-positioned descendant uses the viewport instead of its positioned grandparent;
-that containing-block issue is separate from bidi. Shadow-tree directionality
+remain 4/4. The DOM invalid-dir reference now matches pixel-for-pixel after
+correcting its absolutely positioned descendant's containing block. Shadow-tree directionality
 and the JS `textarea.value` live-state distinction remain unimplemented. Tests also compare nested and
 styled isolation order with Pango and check source-node preservation.
 [HTML directionality](https://html.spec.whatwg.org/multipage/dom.html#the-directionality).
+
+
+## Positioned containing blocks
+
+Out-of-flow boxes are positioned after normal-flow geometry is known, so an
+absolute descendant uses the final padding box of its nearest positioned block
+through intervening static blocks. Fixed boxes use the viewport. The pass
+handles nested absolute boxes and positioned flex, grid, table, and table-cell
+ancestors, including percentage offsets and dimensions and content-dependent
+bottom positioning. Root browser pointer hit testing follows visible overflow,
+so controls placed outside a static intermediary remain reachable. An isolated
+GTK loopback test confirmed that such a positioned link receives a click.
+
+Against pinned WPT `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`, the
+`bdi-element-invalid-dir` pair changed from 2272 differing pixels to zero;
+the other 16 bdi/directionality pairs and all four bdo pairs retained their
+prior pass status. The `css/css-position` reftests remained 35/167 with no
+lost passing cases. Three already-failing cases had higher differing-pixel
+counts: `position-absolute-negative-sized-imcb-fit-content`,
+`position-sticky-contained-by-display-table`, and
+`position-sticky-nested-inline`. The pinned CSS2 positioning subset remained
+0/9. Positioned inline-element containing blocks, general static-position
+calculation for auto insets, and sticky positioning remain incomplete.
