@@ -4,7 +4,7 @@
 //! resource loader, and receive a decoded bitmap suitable for compositing in
 //! the embedding document.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use donnatella_dom::{Document, NodeId};
@@ -328,6 +328,7 @@ fn rgba_image(mut surface: cairo::ImageSurface, width: u32, height: u32) -> Opti
 /// source loader when the parent rerenders.
 pub(crate) fn load_iframe_documents(
     parent: &Document,
+    replaced_objects: &HashSet<NodeId>,
     used_viewport: &dyn Fn(NodeId) -> Option<[u32; 2]>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
@@ -342,6 +343,10 @@ pub(crate) fn load_iframe_documents(
     let parent_base = document_base_url(parent);
     nodes.into_iter()
         .filter(|&node| parent.is_html_element(node, "iframe"))
+        .filter(|&node| {
+            !std::iter::successors(parent.parent(node), |&node| parent.parent(node))
+                .any(|ancestor| replaced_objects.contains(&ancestor))
+        })
         .filter_map(|node| {
             let container_margins = (
                 parent.get_attribute(node, "marginwidth"),
@@ -605,8 +610,18 @@ mod tests {
         navigated_urls: &HashMap<NodeId, String>,
         posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     ) -> HashMap<NodeId, EmbeddedDocument> {
-        load_iframe_documents(parent, used_viewport, fetch, load, navigated_urls, posted_responses,
+        load_iframe_documents(parent, &HashSet::new(), used_viewport, fetch, load, navigated_urls, posted_responses,
             &HashMap::new(), &mut crate::child_runtime::ChildDocuments::default())
+    }
+
+    #[test]
+    fn replaced_object_fallback_does_not_load_its_nested_iframe() {
+        let doc = donnatella_html::parse("<object id=parent><div><iframe src='https://example.test/fallback'></iframe></div></object>");
+        let object = doc.get_element_by_id("parent").unwrap();
+        let frames = load_iframe_documents(&doc, &HashSet::from([object]), &|_| None,
+            &|_| panic!("replaced fallback should not fetch"), &|_| None,
+            &HashMap::new(), &HashMap::new(), &HashMap::new(), &mut Default::default());
+        assert!(frames.is_empty());
     }
 
     #[test]
@@ -625,7 +640,7 @@ mod tests {
         let slot = crate::frames::FrameSlot { node, name: None, src: None, bounds: [0.0, 0.0, 300.0, 150.0] };
         let mut children = crate::child_runtime::ChildDocuments::default();
         let mut render_local = |parent: &Document| {
-            load_iframe_documents(parent, &|_| None, &|_| None, &|_| None, &HashMap::new(),
+            load_iframe_documents(parent, &HashSet::new(), &|_| None, &|_| None, &|_| None, &HashMap::new(),
                 &HashMap::new(), &HashMap::new(), &mut children)
                 .remove(&node).unwrap().into_frame(slot.clone())
         };

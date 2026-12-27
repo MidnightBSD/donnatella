@@ -1869,6 +1869,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         );
         let mut child_documents = embedded::load_iframe_documents(
             &doc,
+            &loaded_objects,
             &|node| {
                 let [_, _, width, height] = embedded_box_bounds(&tree.root, node)?;
                 Some([width.ceil() as u32, height.ceil() as u32])

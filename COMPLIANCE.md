@@ -1472,7 +1472,8 @@ repaint. A new `data` value or accepted navigation starts a fresh child
 runtime. These contexts use the same local-file restrictions and isolated
 storage and network environment as frame scripts. An isolated GTK fixture
 verified one external script fetch, a timer and resize callback, and a fresh
-script after replacing `object.data`.
+script after replacing `object.data`. Iframes in inactive object fallback
+do not load until the fallback is used.
 
 Links in embedded documents navigate within the object by default and can target
 the parent or another named inline child. Parent links and controls remain
