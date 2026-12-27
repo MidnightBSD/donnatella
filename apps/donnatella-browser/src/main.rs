@@ -2368,6 +2368,14 @@ fn submit_form(
     form: NodeId,
     submitter: Option<Submitter>,
 ) -> ControlAction {
+    // Scripted contexts validate before dispatching the submit event. A
+    // static child has no runtime to dispatch events or check constraints.
+    if !doc.scripting_enabled && !doc.form_submission_skips_validation(form, submitter.map(|button| button.node)) {
+        state.apply(doc);
+        if doc.form_controls(form).any(|node| doc.control_validation_fails(node)) {
+            return ControlAction::None;
+        }
+    }
     if let Some((dialog, value)) = dialog_submission(doc, form, submitter) {
         return if state.close_dialog(doc, dialog, value) {
             ControlAction::Refresh
@@ -2376,19 +2384,20 @@ fn submit_form(
         };
     }
     state.apply(doc);
-    submission_navigation(doc, form, submitter, &state.files)
+    submission_navigation(doc, form, submitter, false, &state.files)
 }
 
 fn submission_navigation(
     doc: &Document,
     form: NodeId,
     submitter: Option<Submitter>,
+    allow_disabled_submitter: bool,
     files: &HashMap<NodePath, Arc<[forms::UploadedFile]>>,
 ) -> ControlAction {
     if forms::exposes_password(doc, form, submitter) {
         return ControlAction::Blocked(PASSWORD_BLOCKED);
     }
-    build_submission_with_files(doc, form, submitter, |node| {
+    build_submission_with_files(doc, form, submitter, allow_disabled_submitter, |node| {
         files.get(&node_path(doc, node)).map(|files| files.as_ref())
     }).map_or(ControlAction::None, |request| {
         let target = forms::submission_target(doc, form, submitter);

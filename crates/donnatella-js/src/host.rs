@@ -18,7 +18,7 @@ use donnatella_dom::{Document, NodeId};
 pub type Loader = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 
 /// The front end captures a form's data and destination from the live DOM.
-pub type FormSubmitHandler = Rc<dyn Fn(&Document, NodeId)>;
+pub type FormSubmitHandler = Rc<dyn Fn(&Document, NodeId, Option<NodeId>)>;
 
 /// One registered `MediaQueryList` (see `observers.rs`). Listeners are
 /// traced so the GC keeps them alive.
@@ -105,6 +105,8 @@ pub struct DomHost {
     pub(crate) forms_allowed: Cell<bool>,
     #[unsafe_ignore_trace]
     pub(crate) form_submitter: RefCell<Option<FormSubmitHandler>>,
+    #[unsafe_ignore_trace]
+    pub(crate) firing_submission_events: RefCell<HashSet<NodeId>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
     #[unsafe_ignore_trace]
@@ -182,6 +184,7 @@ impl DomHost {
             has_browsing_context: Cell::new(false),
             forms_allowed: Cell::new(true),
             form_submitter: RefCell::new(None),
+            firing_submission_events: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
             child_history_length: Cell::new(None),

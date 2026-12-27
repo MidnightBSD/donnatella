@@ -671,12 +671,10 @@ impl JsEngine {
         bindings::close_dialog(&bindings::ElCap::new(self.host.clone(), node), result, &mut self.ctx)
     }
 
-    /// Fire the cancelable native submission event with its actual submitter.
+    /// Validate a native submission and report whether its default is prevented.
     pub fn dispatch_submit_event(&mut self, form: NodeId, submitter: Option<NodeId>) -> JsResult<bool> {
-        let canceled = events::dispatch(
-            &mut self.ctx, &self.host, form, UiEvent::cancelable("submit"),
-            events::EventDetail::Submit(submitter),
-        )?;
+        let cap = bindings::ElCap::new(self.host.clone(), form);
+        let canceled = bindings::submission_canceled(&cap, submitter, &mut self.ctx)?;
         self.ctx.run_jobs()?;
         Ok(canceled)
     }

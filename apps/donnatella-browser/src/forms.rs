@@ -553,13 +553,14 @@ pub(crate) fn build_submission(
     form: NodeId,
     submitter: Option<Submitter>,
 ) -> Option<Submission> {
-    build_submission_with_files(doc, form, submitter, |_| None)
+    build_submission_with_files(doc, form, submitter, false, |_| None)
 }
 
 pub(crate) fn build_submission_with_files<'a>(
     doc: &Document,
     form: NodeId,
     submitter: Option<Submitter>,
+    allow_disabled_submitter: bool,
     files: impl Fn(NodeId) -> Option<&'a [UploadedFile]>,
 ) -> Option<Submission> {
     if html_name(doc, form) != Some("form") && !doc.is_legacy_xhtml_isindex(form) {
@@ -568,7 +569,7 @@ pub(crate) fn build_submission_with_files<'a>(
     if submitter.is_some_and(|submitter| {
         !is_submit_button(doc, submitter.node)
             || form_owner(doc, submitter.node) != Some(form)
-            || is_disabled(doc, submitter.node)
+            || (!allow_disabled_submitter && is_disabled(doc, submitter.node))
             || ancestor(doc, submitter.node, "datalist").is_some()
     }) {
         return None;
@@ -893,13 +894,15 @@ mod tests {
     fn default_submitter_keeps_the_disabled_first_candidate() {
         let (doc, form) = document(
             r#"
-            <button id=first form=f disabled>Disabled</button>
+            <button id=first form=f formaction=/override name=disabled value=ignored disabled>Disabled</button>
             <form id=f><button id=second>Enabled</button></form>
         "#,
         );
         let first = submitter(&doc, "first");
         assert_eq!(default_submitter(&doc, form), Some(first.node));
         assert_eq!(build_submission(&doc, form, Some(first)), None);
+        let scripted = build_submission_with_files(&doc, form, Some(first), true, |_| None).unwrap();
+        assert_eq!(scripted.url(), "https://example.test/override?");
     }
 
     #[test]
@@ -980,7 +983,7 @@ mod tests {
             },
         ];
         let node = doc.get_element_by_id("uploads").unwrap();
-        let submission = build_submission_with_files(&doc, form, None, |element| {
+        let submission = build_submission_with_files(&doc, form, None, false, |element| {
             (element == node).then_some(uploads.as_slice())
         });
         let Some(Submission::Post {
@@ -1015,7 +1018,7 @@ mod tests {
         ];
         let node = doc.get_element_by_id("upload").unwrap();
         assert_eq!(
-            build_submission_with_files(&doc, form, None, |element| (element == node)
+            build_submission_with_files(&doc, form, None, false, |element| (element == node)
                 .then_some(uploads.as_slice())),
             Some(Submission::Get {
                 url: "https://example.test/start?doc=first+file#document".into()

@@ -12,6 +12,34 @@ pub struct SelectOption {
 }
 
 impl Document {
+    pub fn form_submission_skips_validation(&self, form: NodeId, submitter: Option<NodeId>) -> bool {
+        self.has_attribute(form, "novalidate")
+            || submitter.is_some_and(|node| self.has_attribute(node, "formnovalidate"))
+    }
+
+    pub fn control_validation_fails(&self, control: NodeId) -> bool {
+        self.will_validate(control)
+            && (self.custom_form_error(control).is_some() || self.required_value_missing(control))
+    }
+
+    /// State used by the :valid and :invalid pseudo-classes.
+    pub fn element_constraint_validity(&self, node: NodeId) -> Option<bool> {
+        if self.is_html_element(node, "form") {
+            return Some(!self.form_controls(node).any(|control| self.control_validation_fails(control)));
+        }
+        if self.is_html_element(node, "fieldset") {
+            let mut pending = self.children(node).to_vec();
+            while let Some(child) = pending.pop() {
+                if self.control_validation_fails(child) {
+                    return Some(false);
+                }
+                pending.extend(self.children(child).iter().copied());
+            }
+            return Some(true);
+        }
+        self.will_validate(node).then(|| !self.control_validation_fails(node))
+    }
+
     fn html_form_tag(&self, node: NodeId) -> Option<&str> {
         match self.kind(node) {
             NodeKind::Element { name, namespace: Namespace::Html, .. } => Some(name),

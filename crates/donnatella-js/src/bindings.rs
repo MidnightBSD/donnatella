@@ -345,6 +345,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if is_form {
             add("reset", output::reset)?;
             add("submit", el_form_submit)?;
+            add("requestSubmit", el_form_request_submit)?;
             add("checkValidity", validation::check_form)?;
             add("reportValidity", validation::check_form)?;
         }
@@ -1137,7 +1138,18 @@ fn el_noop(_t: &JsValue, _a: &[JsValue], _cap: &ElCap, _ctx: &mut Context) -> Js
 }
 
 fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if crate::dispatch_click(ctx, &cap.host, cap.node)? {
+    if cap.host.doc.borrow().form_control_disabled(cap.node) || crate::dispatch_click(ctx, &cap.host, cap.node)? {
+        return Ok(JsValue::undefined());
+    }
+    let submit_form = {
+        let doc = cap.host.doc.borrow();
+        doc.is_submit_button(cap.node).then(|| doc.form_owner(cap.node)).flatten()
+    };
+    if let Some(form) = submit_form {
+        let form = ElCap::new(cap.host.clone(), form);
+        if !submission_canceled(&form, Some(cap.node), ctx)? {
+            submit_form_default(&form, Some(cap.node), ctx);
+        }
         return Ok(JsValue::undefined());
     }
     let form = {
@@ -1412,24 +1424,80 @@ fn el_get_attr(_t: &JsValue, _a: &[JsValue], cap: &ElCap, attr: &str) -> JsResul
 }
 
 fn el_form_submit(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if !cap.host.has_browsing_context.get() || !cap.host.forms_allowed.get() {
-        return Ok(JsValue::undefined());
-    }
-    let doc = cap.host.doc.borrow();
-    if !doc.is_in_subtree(cap.node, DOCUMENT_NODE) {
-        return Ok(JsValue::undefined());
-    }
-    if doc.get_attribute(cap.node, "method").is_some_and(|method| method.eq_ignore_ascii_case("dialog")) {
-        let dialogue = std::iter::successors(doc.parent(cap.node), |&node| doc.parent(node))
-            .find(|&node| doc.is_html_element(node, "dialog"));
-        drop(doc);
-        if let Some(node) = dialogue {
-            close_dialog(&ElCap::new(cap.host.clone(), node), None, ctx);
+    submit_form_default(cap, None, ctx);
+    Ok(JsValue::undefined())
+}
+
+fn el_form_request_submit(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let submitter = if let Some(argument) = args.first().filter(|value| !value.is_null_or_undefined()) {
+        let button = argument.as_object().and_then(|object| {
+            object.downcast_ref::<ElementData>().map(|data| data.identity.location())
+        }).ok_or_else(|| JsNativeError::typ().with_message("requestSubmit requires a submit button"))?;
+        let document = button.host.doc.borrow();
+        if !document.is_submit_button(button.node) {
+            return Err(JsNativeError::typ().with_message("requestSubmit requires a submit button").into());
         }
-    } else if let Some(submit) = cap.host.form_submitter.borrow().as_ref() {
-        submit(&doc, cap.node);
+        if !Rc::ptr_eq(&button.host, &cap.host) || document.form_owner(button.node) != Some(cap.node) {
+            let error = JsNativeError::error().with_message("The submitter is not owned by this form").into_opaque(ctx);
+            error.set(js_string!("name"), js_string!("NotFoundError"), true, ctx)?;
+            error.set(js_string!("code"), 8, true, ctx)?;
+            return Err(JsError::from_opaque(error.into()));
+        }
+        Some(button.node)
+    } else {
+        None
+    };
+    if !submission_canceled(cap, submitter, ctx)? {
+        submit_form_default(cap, submitter, ctx);
     }
     Ok(JsValue::undefined())
+}
+
+fn can_submit_form(cap: &ElCap) -> bool {
+    cap.host.has_browsing_context.get() && cap.host.forms_allowed.get()
+        && cap.host.doc.borrow().is_in_subtree(cap.node, DOCUMENT_NODE)
+}
+
+pub(crate) fn submission_canceled(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context) -> JsResult2<bool> {
+    if !can_submit_form(cap) || !cap.host.firing_submission_events.borrow_mut().insert(cap.node) {
+        return Ok(true);
+    }
+    let result = (|| {
+        let skip = cap.host.doc.borrow().form_submission_skips_validation(cap.node, submitter);
+        if !skip && !validation::validate_form(cap, ctx)? {
+            return Ok(true);
+        }
+        crate::events::dispatch(ctx, &cap.host, cap.node, crate::UiEvent::cancelable("submit"),
+            crate::events::EventDetail::Submit(submitter))
+    })();
+    cap.host.firing_submission_events.borrow_mut().remove(&cap.node);
+    result
+}
+
+fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context) {
+    if !can_submit_form(cap) {
+        return;
+    }
+    let doc = cap.host.doc.borrow();
+    let method = submitter.and_then(|node| doc.get_attribute(node, "formmethod"))
+        .or_else(|| doc.get_attribute(cap.node, "method"));
+    if method.is_some_and(|method| method.eq_ignore_ascii_case("dialog")) {
+        let dialog = std::iter::successors(doc.parent(cap.node), |&node| doc.parent(node))
+            .find(|&node| doc.is_html_element(node, "dialog"));
+        let value = submitter.and_then(|node| {
+            if doc.is_input_type(node, "image") {
+                Some("0,0".to_owned())
+            } else {
+                doc.get_attribute(node, "value").map(str::to_owned)
+            }
+        });
+        drop(doc);
+        if let Some(node) = dialog {
+            close_dialog(&ElCap::new(cap.host.clone(), node), value, ctx);
+        }
+    } else if let Some(submit) = cap.host.form_submitter.borrow().as_ref() {
+        submit(&doc, cap.node, submitter);
+    }
 }
 
 fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue> {

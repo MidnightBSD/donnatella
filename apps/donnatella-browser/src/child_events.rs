@@ -263,7 +263,7 @@ impl State {
             return false;
         };
         let canceled = if kind == "submit" {
-            engine.dispatch_submit_event(form, Some(node)).unwrap_or(false)
+            engine.dispatch_submit_event(form, Some(node)).unwrap_or(true)
         } else {
             send(engine, form, kind)
         };
@@ -302,7 +302,7 @@ impl State {
                 })
             };
             if !same_submission(&doc)
-                || engine.dispatch_submit_event(form, button).unwrap_or(false)
+                || engine.dispatch_submit_event(form, button).unwrap_or(true)
                 || !same_submission(&engine.host.doc.borrow())
             {
                 return (Effect::None, false);

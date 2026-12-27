@@ -71,11 +71,8 @@ fn set_custom_validity(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     let message = required_string(args, ctx)?;
     let location = cap.identity.location();
     location.host.doc.borrow_mut().set_custom_form_error(location.node, message);
+    location.host.mark_dirty();
     Ok(JsValue::undefined())
-}
-
-fn invalid(doc: &donnatella_dom::Document, node: donnatella_dom::NodeId) -> bool {
-    doc.will_validate(node) && (doc.custom_form_error(node).is_some() || doc.required_value_missing(node))
 }
 
 fn notify_invalid(cap: &ElCap, node: donnatella_dom::NodeId, ctx: &mut Context) -> JsResult2<()> {
@@ -85,7 +82,7 @@ fn notify_invalid(cap: &ElCap, node: donnatella_dom::NodeId, ctx: &mut Context) 
 }
 
 fn check_control(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let invalid = invalid(&cap.host.doc.borrow(), cap.node);
+    let invalid = cap.host.doc.borrow().control_validation_fails(cap.node);
     if invalid {
         notify_invalid(cap, cap.node, ctx)?;
     }
@@ -93,12 +90,16 @@ fn check_control(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> 
 }
 
 pub(super) fn check_form(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(validate_form(cap, ctx)?.into())
+}
+
+pub(super) fn validate_form(cap: &ElCap, ctx: &mut Context) -> JsResult2<bool> {
     let invalid = {
         let doc = cap.host.doc.borrow();
-        doc.form_controls(cap.node).filter(|&node| invalid(&doc, node)).collect::<Vec<_>>()
+        doc.form_controls(cap.node).filter(|&node| doc.control_validation_fails(node)).collect::<Vec<_>>()
     };
     for &node in &invalid {
         notify_invalid(cap, node, ctx)?;
     }
-    Ok(invalid.is_empty().into())
+    Ok(invalid.is_empty())
 }

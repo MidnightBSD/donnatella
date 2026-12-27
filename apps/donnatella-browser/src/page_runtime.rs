@@ -24,9 +24,10 @@ pub(crate) struct ScriptSubmissions {
 impl ScriptSubmissions {
     pub(crate) fn attach(self: &Rc<Self>, engine: &JsEngine, allowed: bool) {
         let state = self.clone();
-        engine.set_form_submitter(allowed, Rc::new(move |doc, form| {
+        engine.set_form_submitter(allowed, Rc::new(move |doc, form, button| {
             let files = state.files.borrow();
-            let action = submission_navigation(doc, form, None, &files);
+            let submitter = button.map(|node| crate::forms::Submitter { node, image_coordinates: (0, 0) });
+            let action = submission_navigation(doc, form, submitter, true, &files);
             if !matches!(action, ControlAction::None) {
                 *state.pending.borrow_mut() = Some(action);
             }
@@ -96,7 +97,7 @@ pub(crate) fn activate(engine: &mut JsEngine, activation: &Activation) -> bool {
         return true;
     }
     before.is_some_and(|(form, button)| {
-        engine.dispatch_submit_event(form, button).unwrap_or(false)
+        engine.dispatch_submit_event(form, button).unwrap_or(true)
             || submission(&engine.host.doc.borrow()) != before
     })
 }

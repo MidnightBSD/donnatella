@@ -465,11 +465,54 @@ fn form_validation_checks_required_controls_and_live_custom_errors() {
 }
 
 #[test]
+fn request_submit_validates_and_uses_its_optional_submitter() {
+    let mut e = engine_with("<!doctype html><form id=f><fieldset><input id=q required></fieldset><input id=send type=submit><button id=disabled disabled>Send</button></form><form id=other><button id=foreign>Other form</button></form><dialog id=d open><form id=fd method=dialog><button id=ok value=done>Close</button></form></dialog>");
+    let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = submitted.clone();
+    e.set_form_submitter(true, Rc::new(move |doc, form, submitter| {
+        received.borrow_mut().push((doc.get_attribute(form, "id").unwrap().to_owned(),
+            submitter.and_then(|node| doc.get_attribute(node, "id")).map(str::to_owned)));
+    }));
+    e.eval(r#"
+        var f = document.getElementById('f'), q = document.getElementById('q');
+        var send = document.getElementById('send'), disabled = document.getElementById('disabled');
+        var invalid = 0, sent = [], cancel = true;
+        function check(ok, message) { if (!ok) throw new Error(message); }
+        function throwsName(action, name) {
+            try { action(); } catch (error) { return error.name === name; }
+            return false;
+        }
+        check(throwsName(() => f.requestSubmit(q), 'TypeError'), 'wrong element type');
+        check(throwsName(() => f.requestSubmit(document.getElementById('foreign')), 'NotFoundError'), 'foreign form owner');
+        q.addEventListener('invalid', () => { invalid++; if (invalid < 4) f.requestSubmit(); });
+        f.addEventListener('submit', event => {
+            sent.push(event.submitter);
+            if (cancel) { f.requestSubmit(); send.click(); event.preventDefault(); }
+        });
+        f.requestSubmit();
+        check(invalid === 1 && !sent.length && f.matches(':invalid') && q.matches(':invalid'), 'validation and reentrancy');
+        send.formNoValidate = true;
+        f.requestSubmit(send);
+        check(sent.length === 1 && sent[0] === send && invalid === 1, 'per-button validation override');
+        cancel = false;
+        q.value = 'ok';
+        check(q.matches(':valid') && f.matches(':valid'), 'live constraint selectors');
+        f.requestSubmit(null);
+        f.requestSubmit(disabled);
+        check(sent.length === 3 && sent[1] === null && sent[2] === disabled, 'null and disabled submitters');
+        document.getElementById('fd').requestSubmit(document.getElementById('ok'));
+        var dialog = document.getElementById('d');
+        check(!dialog.open && dialog.returnValue === 'done', 'dialog result');
+    "#).unwrap();
+    assert_eq!(*submitted.borrow(), [("f".to_owned(), None), ("f".to_owned(), Some("disabled".to_owned()))]);
+}
+
+#[test]
 fn form_submit_snapshots_values_and_bypasses_submit_event() {
     let mut e = engine_with("<!doctype html><form id=f action='/original'><input id=q name=q value=first required></form><dialog id=d open><form id=inside method=dialog></form></dialog>");
     let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
     let received = submitted.clone();
-    e.set_form_submitter(true, Rc::new(move |doc, form| {
+    e.set_form_submitter(true, Rc::new(move |doc, form, _| {
         let field = doc.get_element_by_id("q").unwrap();
         received.borrow_mut().push((doc.get_attribute(form, "action").unwrap().to_owned(),
             doc.get_attribute(field, "value").unwrap().to_owned()));

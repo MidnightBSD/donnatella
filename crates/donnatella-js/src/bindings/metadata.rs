@@ -48,6 +48,7 @@ pub(super) enum Interface {
     Label,
     Fieldset,
     Legend,
+    Input,
 }
 
 impl Interface {
@@ -95,6 +96,7 @@ impl Interface {
             "label" => Some(Self::Label),
             "fieldset" => Some(Self::Fieldset),
             "legend" => Some(Self::Legend),
+            "input" => Some(Self::Input),
             _ => None,
         }
     }
@@ -106,7 +108,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; Interface::Legend as usize + 1]);
+struct Prototypes([JsObject; Interface::Input as usize + 1]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -213,7 +215,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         element: element_proto,
         html_element: html_element_proto.clone(),
     });
-    let prototypes: [JsObject; Interface::Legend as usize + 1] = std::array::from_fn(|_| {
+    let prototypes: [JsObject; Interface::Input as usize + 1] = std::array::from_fn(|_| {
         JsObject::from_proto_and_data(html_element_proto.clone(), OrdinaryObject)
     });
     for interface in [Interface::Audio, Interface::Video] {
@@ -241,6 +243,15 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     let form_encodings = &["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
     let form_methods = &["get", "post", "dialog"];
     let disabled = ("disabled", "disabled", Boolean);
+    let form_action = ("formAction", "formaction", FormActionUrl);
+    let form_target = ("formTarget", "formtarget", DomString);
+    let form_no_validate = ("formNoValidate", "formnovalidate", Boolean);
+    let form_enctype = ("formEnctype", "formenctype", EnumeratedDefaults {
+        keywords: form_encodings, missing: Some(""), empty: "application/x-www-form-urlencoded", invalid: "application/x-www-form-urlencoded",
+    });
+    let form_method = ("formMethod", "formmethod", EnumeratedDefaults {
+        keywords: form_methods, missing: Some(""), empty: "get", invalid: "get",
+    });
     let mut media_constructor = None;
     for (interface, name, attributes) in [
         (Interface::Form, "HTMLFormElement", &[
@@ -253,15 +264,9 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         ][..]),
         (Interface::Button, "HTMLButtonElement", &[
             name, disabled, value, ("type", "type", ButtonType),
-            ("formAction", "formaction", FormActionUrl), ("formTarget", "formtarget", DomString),
-            ("formNoValidate", "formnovalidate", Boolean),
-            ("formEnctype", "formenctype", EnumeratedDefaults {
-                keywords: form_encodings, missing: Some(""), empty: "application/x-www-form-urlencoded", invalid: "application/x-www-form-urlencoded",
-            }),
-            ("formMethod", "formmethod", EnumeratedDefaults {
-                keywords: form_methods, missing: Some(""), empty: "get", invalid: "get",
-            }),
+            form_action, form_target, form_no_validate, form_enctype, form_method,
         ][..]),
+        (Interface::Input, "HTMLInputElement", &[form_action, form_target, form_no_validate, form_enctype, form_method][..]),
         (Interface::Label, "HTMLLabelElement", &[("htmlFor", "for", DomString)][..]),
         (Interface::Fieldset, "HTMLFieldSetElement", &[name, disabled][..]),
         (Interface::Legend, "HTMLLegendElement", &[align][..]),

@@ -1317,15 +1317,22 @@ matched 23. Both new matches cover border gaps.
   A `method=dialog` form closes its ancestor dialog without navigation.
   Isolated GTK checks confirmed top-level and iframe POST bodies before
   subsequent script edits and blocked submission without `allow-forms`.
-  `requestSubmit()` and `formdata` events remain open.
+  `requestSubmit()` and scripted submit-button clicks run the supported
+  constraints and dispatch a cancelable `submit` event. An explicit
+  submitter supplies submission overrides and participates in entry
+  collection when successful. The form and submitter validation opt-outs
+  apply to both scripted and native activations. Seven synchronous WPT
+  `form-requestsubmit.html` cases passed using a headless harness and a
+  fixture markup insertion shim. `formdata` events remain open.
 - Form controls expose live required-field and custom-error validity state.
   `checkValidity()` and `reportValidity()` check controls in tree order and
   send cancelable, non-bubbling `invalid` events. The latter currently has
   no GTK validation prompt. WPT `078ddfbdf` passed 106 cases covering custom
   errors, required radio groups, and validation eligibility in a headless
   harness. The broader `checkValidity` and `reportValidity` fixtures passed
-  76 of 130 each. Pattern, type, range, step, and file checks, plus native
-  submission validation, remain incomplete.
+  76 of 130 each. Native submission and `:valid` / `:invalid` use the same
+  supported constraints. Pattern, type, range, step, and file checks
+  remain incomplete.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or
