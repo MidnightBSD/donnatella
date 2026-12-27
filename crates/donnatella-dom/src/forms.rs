@@ -17,7 +17,7 @@ pub(crate) struct OutputState {
 }
 
 impl Document {
-    /// Selected files originate in the browser's file chooser.
+    /// Files selected through the browser picker or assigned by script.
     pub fn selected_files(&self, input: NodeId) -> &[FormFile] {
         self.selected_files.get(&input).map_or(&[], |files| files.as_ref())
     }

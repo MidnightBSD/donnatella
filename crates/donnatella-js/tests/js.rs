@@ -2375,3 +2375,45 @@ fn load_runs_window_onload_or_the_body_attribute() {
         assert_eq!(ran.as_string().unwrap().to_std_string_escaped(), expected, "{html}");
     }
 }
+
+#[test]
+fn data_transfer_file_list_updates_assigned_inputs_until_reset() {
+    let mut engine = engine_with("<form id='form'><input id='input' type='file' required></form>");
+    let result = engine.eval(r#"
+        const input = document.getElementById('input');
+        const form = document.getElementById('form');
+        const transfer = new DataTransfer();
+        const files = transfer.files;
+        input.files = files;
+        if (form.checkValidity() || input.files !== files) throw Error('initial empty list');
+
+        const file = new File(['payload'], 'test.txt', {type: 'text/plain'});
+        const item = transfer.items.add(file);
+        if (!form.checkValidity() || files.item(0) !== file ||
+            input.files !== files || item.getAsFile() !== file)
+            throw Error('live selection after adding a file');
+
+        form.reset();
+        transfer.items.remove(0);
+        transfer.items.add(file);
+        !form.checkValidity() && input.files.length === 0 && files.length === 1 &&
+            item.kind === '' && item.getAsFile() === null
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn data_transfer_get_as_string_queues_the_current_value() {
+    let mut engine = engine_with("");
+    let result = engine.eval(r#"
+        const transfer = new DataTransfer();
+        const item = transfer.items.add('original', 'text/plain');
+        let received;
+        item.getAsString(value => { received = value; });
+        transfer.setData('text/plain', 'replacement');
+        received === undefined
+    "#).unwrap();
+    assert!(result.to_boolean());
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval("received === 'original'").unwrap().to_boolean());
+}

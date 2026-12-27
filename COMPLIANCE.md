@@ -1441,10 +1441,14 @@ matched 23. Both new matches cover border gaps.
   its identity. The contained `File` objects expose basenames, media
   types, modification times, and Blob reads. A GTK smoke test read the
   selected file with `File.text()` before submitting it.
-  At WPT `078ddfbdf`, the headless assertion shim passed all seven
-  `filelist.html` cases, 23 of 24 input `files.html` cases, and all 51
-  `File-constructor.any.js` cases. The remaining input case depends on
-  `DataTransfer`. Pattern and step checks remain open.
+  Script-created `DataTransfer` stores accept strings and `File` objects
+  and provide a live `FileList` that scripts can assign to an input. A GTK
+  smoke test verified required validation and multipart submission of a
+  script-created file. Native drag-and-drop and clipboard event integration
+  remain open. At WPT `078ddfbdf`, the headless assertion shim passed all
+  seven `filelist.html` cases, all 24 input `files.html` cases, all 51
+  `File-constructor.any.js` cases, and all 40 cases in eight selected
+  writable drag data store tests. Pattern and step checks remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

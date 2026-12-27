@@ -157,6 +157,15 @@ pub(crate) struct File {
 }
 
 impl File {
+    pub(crate) fn selection_data(&self) -> donnatella_dom::FormFile {
+        donnatella_dom::FormFile {
+            bytes: self.blob.bytes.clone(),
+            content_type: self.blob.mime.clone(),
+            name: self.name.clone(),
+            last_modified: self.last_modified,
+        }
+    }
+
     pub(crate) fn from_selection(file: &donnatella_dom::FormFile, ctx: &mut Context) -> JsResult<JsObject> {
         Ok(Self::from_data(Self {
             blob: Blob { bytes: file.bytes.clone(), mime: file.content_type.to_ascii_lowercase() },

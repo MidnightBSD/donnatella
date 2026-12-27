@@ -758,7 +758,7 @@ fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     Ok(JsArray::from_iter(keys, ctx).into())
 }
 
-fn reflect_call(name: &str, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+pub(super) fn reflect_call(name: &str, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let reflect = ctx.get_data::<CollectionInterface>().expect("collection interface").reflect.clone();
     let function = reflect.get(JsString::from(name), ctx)?.as_callable().expect("Reflect method");
     function.call(&reflect.into(), args, ctx)

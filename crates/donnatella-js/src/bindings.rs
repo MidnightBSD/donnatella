@@ -8,6 +8,8 @@ mod table;
 mod geometry;
 mod validation;
 mod file_list;
+mod indexed_list;
+mod data_transfer;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -2513,6 +2515,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     crate::blob::install(ctx)?;
     file_list::install(ctx)?;
+    data_transfer::install(host, ctx)?;
 
     let image_prototype = ctx
         .get_data::<metadata::DomPrototypes>()
