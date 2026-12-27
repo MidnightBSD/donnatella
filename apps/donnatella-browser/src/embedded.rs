@@ -755,6 +755,7 @@ pub(crate) fn load_iframe_documents(
                 opaque_origin: !permits("allow-same-origin"),
                 forms_allowed: permits("allow-forms"),
                 meta_refresh_allowed: permits("allow-scripts"),
+                link_policy: crate::page_runtime::LinkPolicy::from_sandbox(sandbox),
             };
             let epoch = epochs.get(&node).copied().unwrap_or_default();
             let (navigation, parent_url, base, url) = match iframe_loads.select(
@@ -856,7 +857,7 @@ impl ObjectDocument {
                 (*epoch, Source::History(entry), &entry.response.document)
             }
         };
-        let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true };
+        let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
         children.render(
             node, epoch, source, parent_url, None,
             scripts, viewport, (None, None), fetch, load,

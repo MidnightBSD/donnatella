@@ -2623,7 +2623,7 @@ against the live document base. Assigning a writable URL component updates
 the link's content attribute, which browser link activation then uses.
 Anchors expose `text`, and both interfaces expose a live `relList`. The
 `HTMLMapElement.areas` collection tracks descendant areas in tree order.
-Link download behavior and script-triggered navigation remain open.
+Link download behavior remains open.
 
 Scripts can access the legacy `HTMLDivElement.align` and
 `HTMLPreElement.width` reflections. A `div align` attribute supplies a
@@ -2644,8 +2644,29 @@ Browser navigation from `a` and image-map `area` honors the element's
 can select an inline child or open and reuse a named tab within the same
 group of related tabs. `_blank` opens a separate tab. A named link with
 `rel=noopener` or `rel=noreferrer` also opens a separate tab. Child-document
-links can open tabs. Popup navigation from sandboxed iframes remains
-disabled, and JavaScript opener relationships and form targets remain open.
+links can open tabs. Child links honor sandbox navigation permissions.
+A sandboxed iframe may follow links in its own context. Navigation to the
+top requires `allow-top-navigation` or `allow-top-navigation-by-user-activation`
+with genuine user activation. Opening a tab from a sandbox also requires
+`allow-popups-to-escape-sandbox`, since new tabs cannot inherit its sandbox
+yet. JavaScript opener relationships and form targets remain open.
+
+Scripted `a.click()` and `area.click()` resolve the destination after click
+handlers, including `onclick`, have run. Cancellation stops the default
+action. Detached anchors in an active document can follow links. Areas must
+be connected, and elements in inactive documents cannot navigate. Native
+and scripted links share target routing while sandboxed scripts retain the
+permissions of the child document that issued the request. Download actions,
+`javascript:` URL handling, and scripted targets in deeper nested contexts
+remain open.
+
+An isolated GTK fixture exercised the active-document scenarios from pinned
+WPT `activation-behavior.window.js` with loopback destinations. It verified
+a detached anchor with a rewritten base and named target, a connected area,
+cancellation, sibling-frame and same-frame navigation, blocked sandbox
+targets, and top-level navigation with genuine user activation. Pointer
+clicks in frames with scripts disabled followed the same sandbox rules.
+A sandbox that explicitly allows escaping popups opened a new tab.
 
 The isolated GTK test followed a default `_blank` link, opened and reused a
 named tab, and navigated a named iframe from its parent page.

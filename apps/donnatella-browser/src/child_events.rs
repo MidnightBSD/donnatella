@@ -12,7 +12,7 @@ use gtk4::gdk::Key;
 use crate::form_state::{FormState, hit_control, input_type, node_path, text_like};
 use crate::forms::{UploadedFile, form_owner, is_disabled, is_submit_button};
 use crate::frames;
-use crate::page_runtime::{LiveForms, ScriptSubmissions};
+use crate::page_runtime::{LiveForms, ScriptActions};
 use crate::{ControlAction, RangeDrag, activate_control, child_key_default, implicit_submitter,
     start_range_drag, update_range_drag};
 
@@ -94,7 +94,7 @@ pub(crate) struct State {
     pub revision: u64,
     live: LiveForms,
     range_drag: Option<(u64, RangeDrag)>,
-    pub(crate) submissions: Rc<ScriptSubmissions>,
+    pub(crate) script_actions: Rc<ScriptActions>,
 }
 
 impl State {
@@ -458,7 +458,7 @@ mod tests {
         let file = doc.get_element_by_id("file").unwrap();
         let mut engine = JsEngine::new(doc).unwrap();
         let mut state = State::default();
-        state.submissions.attach(&engine, true);
+        state.script_actions.attach(&engine, true, crate::page_runtime::LinkPolicy::Unrestricted);
         engine.eval(r#"
             var file = document.getElementById('file'), form = file.form, changes = [];
             var empty = file.files;
@@ -468,7 +468,7 @@ mod tests {
             form.requestSubmit();
             if (!file.validity.valueMissing || file.value !== '') throw Error('markup is not a selection');
         "#).unwrap();
-        assert!(state.submissions.take().is_none());
+        assert!(state.script_actions.take().is_none());
 
         for name in ["first.txt", "second.txt"] {
             let result = state.interact(&mut engine, Action::Files {
@@ -497,7 +497,7 @@ mod tests {
             "#).unwrap();
             engine.eval("form.requestSubmit()").unwrap();
             let Some(crate::ControlAction::Navigate { request: crate::forms::Submission::Post { body, .. }, .. }) =
-                state.submissions.take() else { panic!("selected file should permit submission"); };
+                state.script_actions.take() else { panic!("selected file should permit submission"); };
             let body = String::from_utf8(body).unwrap();
             assert!(body.contains(&format!("filename=\"{name}\"")) && body.contains("fixture contents"));
         }
@@ -514,7 +514,7 @@ mod tests {
         "#).unwrap();
         state.interact(&mut engine, Action::Focus(None));
         assert!(engine.host.doc.borrow().selected_files(file).is_empty());
-        assert!(state.submissions.take().is_none());
+        assert!(state.script_actions.take().is_none());
     }
 
     #[test]

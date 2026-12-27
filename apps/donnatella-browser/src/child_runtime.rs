@@ -54,6 +54,7 @@ pub(crate) struct ScriptSettings {
     pub(crate) opaque_origin: bool,
     pub(crate) forms_allowed: bool,
     pub(crate) meta_refresh_allowed: bool,
+    pub(crate) link_policy: crate::page_runtime::LinkPolicy,
 }
 
 #[derive(PartialEq, Eq)]
@@ -112,7 +113,7 @@ pub(crate) struct Navigation {
 pub(crate) struct HistoryOutput {
     pub(crate) edits: Vec<HistoryEdit>,
     pub(crate) request: Option<NavigationRequest>,
-    pub(crate) submission: Option<crate::ControlAction>,
+    pub(crate) action: Option<crate::ControlAction>,
 }
 
 impl Child {
@@ -227,7 +228,7 @@ impl Child {
         let mut static_refresh = DeclarativeRefresh::default();
         let mut image_cache = HashMap::new();
         let document = if let Some(mut engine) = engine {
-            events.submissions.attach(&engine, key.scripts.forms_allowed);
+            events.script_actions.attach(&engine, key.scripts.forms_allowed, key.scripts.link_policy);
             let stylesheet_page = if key.scripts.opaque_origin { "about:blank".into() } else { committed_url.clone() };
             engine.set_stylesheet_loader(Rc::new(move |url| {
                 crate::fetch_for_page(&stylesheet_page, url).and_then(donnatella_render::stylesheet_response_body)
@@ -314,7 +315,7 @@ impl Child {
         HistoryOutput {
             edits,
             request: self.take_navigation(),
-            submission: self.events.submissions.take().or(picker),
+            action: self.events.script_actions.take().or(picker),
         }
     }
 
@@ -524,7 +525,7 @@ impl ChildDocuments {
                     return None;
                 }
                 let output = child.take_history_output();
-                (output.request.is_some() || output.submission.is_some() || !output.edits.is_empty()).then(|| Navigation {
+                (output.request.is_some() || output.action.is_some() || !output.edits.is_empty()).then(|| Navigation {
                     node,
                     token: child.token.clone(),
                     output,
@@ -806,7 +807,7 @@ mod tests {
         let render = |children: &mut ChildDocuments, epoch| {
             children.render(1, epoch, Source::Inline { markup: &markup, inherited_base: parent },
                 parent, None, ScriptSettings {
-                    enabled: true, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true,
+                    enabled: true, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted,
                 }, [200, 100], (None, None), &|_| None, &|_| None).unwrap()
         };
         let first = render(&mut children, 0);
@@ -832,7 +833,7 @@ mod tests {
             enabled: true,
             opaque_origin: false,
             forms_allowed: true,
-            meta_refresh_allowed: true,
+            meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted,
         };
         let fetch = |url: &str| {
             Some(EmbeddedResponse {
@@ -956,7 +957,7 @@ mod tests {
                         enabled: scripting,
                         opaque_origin: false,
                         forms_allowed: true,
-                        meta_refresh_allowed: true,
+                        meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted,
                     },
                     [width, 150],
                     (None, None),
@@ -991,7 +992,7 @@ mod tests {
                 enabled: false,
                 opaque_origin: true,
                 forms_allowed: false,
-                meta_refresh_allowed: false,
+                meta_refresh_allowed: false, link_policy: crate::page_runtime::LinkPolicy::Unrestricted,
             },
             [120, 80],
             (None, None),
@@ -1036,7 +1037,7 @@ mod tests {
                 Source::Inline { markup, inherited_base: "https://example.test/" },
                 "https://example.test/parent",
                 None,
-                ScriptSettings { enabled: false, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true },
+                ScriptSettings { enabled: false, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted },
                 [120, 80],
                 (None, None),
                 &fetch,

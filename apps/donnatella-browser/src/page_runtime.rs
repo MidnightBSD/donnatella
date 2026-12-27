@@ -17,20 +17,73 @@ use crate::form_state::{
 use crate::forms::{form_owner, is_disabled, is_submit_button};
 use crate::{ControlAction, submission_navigation_from_entries};
 
-/// Browser glue for capturing a scripted submission before the script can
-/// change the form again. Only the pending navigation leaves the worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkPolicy {
+    Unrestricted,
+    Sandboxed { top: bool, top_with_activation: bool, escaping_popups: bool },
+}
+
+impl LinkPolicy {
+    pub(crate) fn from_sandbox(sandbox: Option<&str>) -> Self {
+        let Some(sandbox) = sandbox else { return Self::Unrestricted };
+        let allows = |name| sandbox.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(name));
+        Self::Sandboxed {
+            top: allows("allow-top-navigation"),
+            top_with_activation: allows("allow-top-navigation-by-user-activation"),
+            escaping_popups: allows("allow-popups") && allows("allow-popups-to-escape-sandbox"),
+        }
+    }
+
+    pub(crate) fn permits(self, source: NodeId, target: &crate::frames::Target, user_activation: bool) -> bool {
+        let Self::Sandboxed { top, top_with_activation, escaping_popups } = self else { return true };
+        match target {
+            crate::frames::Target::Frame(node) => *node == source,
+            crate::frames::Target::Top => top || (top_with_activation && user_activation),
+            crate::frames::Target::New(_) => escaping_popups,
+        }
+    }
+}
+
+pub(crate) struct ScriptedLink {
+    pub(crate) url: String,
+    pub(crate) target: Option<String>,
+    pub(crate) user_activation: bool,
+    pub(crate) policy: LinkPolicy,
+}
+
+fn scripted_link(
+    doc: &Document, node: NodeId, user_activation: bool, opaque_origin: bool, policy: LinkPolicy,
+) -> Option<ScriptedLink> {
+    let href = doc.content_attribute(node, "href")?;
+    let base = donnatella_net::Url::parse(&crate::embedded::document_base_url(doc)).ok();
+    let url = donnatella_net::Url::parse_with_base(href, base.as_ref()).ok()?.to_string();
+    let source = if opaque_origin { "about:blank" } else { doc.url.as_deref().unwrap_or("about:blank") };
+    if !crate::embedded::allowed_from(source, &url) {
+        return None;
+    }
+    let target = crate::frames::link_target(doc, node).map(str::to_owned);
+    Some(ScriptedLink { url, target, user_activation, policy })
+}
+
+/// Capture a scripted navigation before script can mutate its source element.
 #[derive(Default)]
-pub(crate) struct ScriptSubmissions {
+pub(crate) struct ScriptActions {
     pending: RefCell<Option<ControlAction>>,
 }
 
-impl ScriptSubmissions {
-    pub(crate) fn attach(self: &Rc<Self>, engine: &JsEngine, allowed: bool) {
+impl ScriptActions {
+    pub(crate) fn attach(self: &Rc<Self>, engine: &JsEngine, allowed: bool, link_policy: LinkPolicy) {
         let state = self.clone();
         engine.set_form_submitter(allowed, Rc::new(move |doc, form, submitter, entries| {
             let action = submission_navigation_from_entries(doc, form, submitter, true, entries);
             if !matches!(action, ControlAction::None) {
                 *state.pending.borrow_mut() = Some(action);
+            }
+        }));
+        let state = self.clone();
+        engine.set_link_activation_handler(Rc::new(move |doc, node, user_activation, opaque_origin| {
+            if let Some(link) = scripted_link(doc, node, user_activation, opaque_origin, link_policy) {
+                *state.pending.borrow_mut() = Some(ControlAction::FollowLink(link));
             }
         }));
     }
@@ -399,6 +452,81 @@ mod tests {
 
     const FORM: &str = "<form id=f><input id=u name=u><input id=p type=password name=p>
         <button id=go>Go</button></form><a id=a href=/x onclick='return false'>x</a>";
+
+    #[test]
+    fn scripted_link_uses_post_click_attributes_and_blocks_reentry() {
+        let mut page = engine(
+            "<base href='/initial/' target='named'><a id=a href=old><span id=label>Go</span></a>",
+            "",
+        );
+        let actions = Rc::new(ScriptActions::default());
+        actions.attach(&page, true, LinkPolicy::Unrestricted);
+        page.eval(r#"
+            const a = document.getElementById('a');
+            let clicks = 0;
+            a.addEventListener('click', event => {
+                if (event.isTrusted) throw new Error('expected a synthetic click');
+                clicks++;
+                a.click();
+                a.href = 'new';
+                document.querySelector('base').href = '/updated/';
+            });
+            a.click();
+        "#).unwrap();
+        let Some(ControlAction::FollowLink(link)) = actions.take() else { panic!("missing link activation") };
+        assert_eq!(link.url, "https://example.test/updated/new");
+        assert_eq!(link.target.as_deref(), Some("named"));
+        assert!(!link.user_activation);
+        assert_eq!(text(&mut page, "String(clicks)"), "1");
+        page.eval("document.getElementById('label').click()").unwrap();
+        assert!(matches!(actions.take(), Some(ControlAction::FollowLink(_))));
+        page.eval("a.onclick = () => false; a.click()").unwrap();
+        assert!(actions.take().is_none());
+    }
+
+    #[test]
+    fn scripted_link_respects_document_liveness_and_local_file_rules() {
+        let mut page = engine("<map><area id=area href='/area'></map>", "");
+        let actions = Rc::new(ScriptActions::default());
+        actions.attach(&page, false, LinkPolicy::from_sandbox(Some("allow-scripts")));
+        page.eval("document.getElementById('area').click()").unwrap();
+        let Some(ControlAction::FollowLink(link)) = actions.take() else { panic!("missing area activation") };
+        assert_eq!(link.url, "https://example.test/area");
+        page.eval(r#"
+            for (const element of [
+                document.createElement('area'),
+                document.implementation.createHTMLDocument('').createElement('a'),
+            ]) {
+                element.href = 'https://example.test/ignored';
+                element.click();
+            }
+            const detached = document.createElement('a');
+            detached.href = 'file:///ignored';
+            detached.click();
+        "#).unwrap();
+        assert!(actions.take().is_none());
+        page.eval("detached.href = '/detached'; detached.click()").unwrap();
+        let Some(ControlAction::FollowLink(link)) = actions.take() else { panic!("missing detached anchor activation") };
+        assert_eq!(link.url, "https://example.test/detached");
+    }
+
+    #[test]
+    fn scripted_link_targets_apply_the_committed_sandbox_policy() {
+        use crate::frames::Target;
+        let ordinary = LinkPolicy::from_sandbox(Some("allow-scripts allow-forms"));
+        assert!(ordinary.permits(1, &Target::Frame(1), false));
+        assert!(!ordinary.permits(1, &Target::Frame(2), true));
+        assert!(!ordinary.permits(1, &Target::Top, true));
+        assert!(!ordinary.permits(1, &Target::New(None), true));
+        let top = LinkPolicy::from_sandbox(Some("allow-top-navigation-by-user-activation"));
+        assert!(!top.permits(1, &Target::Top, false));
+        assert!(top.permits(1, &Target::Top, true));
+        assert!(LinkPolicy::from_sandbox(Some("allow-top-navigation")).permits(1, &Target::Top, false));
+        let inherited = LinkPolicy::from_sandbox(Some("allow-popups"));
+        assert!(!inherited.permits(1, &Target::New(None), true));
+        let escape = LinkPolicy::from_sandbox(Some("allow-popups allow-popups-to-escape-sandbox"));
+        assert!(escape.permits(1, &Target::New(None), false));
+    }
 
     #[test]
     fn a_script_can_cancel_a_submit_and_a_link() {

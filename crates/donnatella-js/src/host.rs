@@ -26,6 +26,9 @@ pub type FormSubmitHandler = Rc<dyn Fn(
     Vec<crate::form_entries::FormEntry>,
 )>;
 
+/// Capture hyperlink activation from the live document and its browsing context.
+pub type LinkActivationHandler = Rc<dyn Fn(&Document, NodeId, bool, bool)>;
+
 #[derive(Trace, Finalize)]
 struct EventListener {
     #[unsafe_ignore_trace]
@@ -160,6 +163,8 @@ pub struct DomHost {
     pub(crate) forms_allowed: Cell<bool>,
     #[unsafe_ignore_trace]
     pub(crate) form_submitter: RefCell<Option<FormSubmitHandler>>,
+    #[unsafe_ignore_trace]
+    pub(crate) link_activation: RefCell<Option<LinkActivationHandler>>,
     #[unsafe_ignore_trace]
     pub(crate) activation_time: Cell<Option<Instant>>,
     #[unsafe_ignore_trace]
@@ -353,6 +358,7 @@ impl DomHost {
             playback: Default::default(),
             forms_allowed: Cell::new(true),
             form_submitter: RefCell::new(None),
+            link_activation: RefCell::new(None),
             activation_time: Cell::new(None),
             sticky_activation: Cell::new(false),
             picker_same_origin: Cell::new(true),

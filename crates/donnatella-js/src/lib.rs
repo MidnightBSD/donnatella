@@ -823,6 +823,10 @@ impl JsEngine {
         *self.host.form_submitter.borrow_mut() = Some(submit);
     }
 
+    pub fn set_link_activation_handler(&self, activate: host::LinkActivationHandler) {
+        *self.host.link_activation.borrow_mut() = Some(activate);
+    }
+
     /// Record activation from a native input event.
     pub fn notify_user_activation(&self, input_time: Instant) {
         self.host.activation_time.set(Some(input_time));

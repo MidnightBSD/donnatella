@@ -65,6 +65,7 @@ pub struct ElCap {
 pub(crate) struct NodeIdentity {
     location: RefCell<NodeLocation>,
     pub(crate) constructing_entry_list: Cell<bool>,
+    click_in_progress: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -75,7 +76,7 @@ pub(crate) struct NodeLocation {
 
 impl NodeIdentity {
     pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
-        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default() }
+        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false) }
     }
     pub(crate) fn relocate(&self, host: Rc<DomHost>, node: NodeId) {
         *self.location.borrow_mut() = NodeLocation { host, node };
@@ -1767,7 +1768,25 @@ fn el_noop(_t: &JsValue, _a: &[JsValue], _cap: &ElCap, _ctx: &mut Context) -> Js
 }
 
 fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if cap.host.doc.borrow().form_control_disabled(cap.node) || crate::dispatch_click(ctx, &cap.host, cap.node)? {
+    if cap.host.doc.borrow().form_control_disabled(cap.node) || cap.identity.click_in_progress.replace(true) {
+        return Ok(JsValue::undefined());
+    }
+    let result = activate_click(cap, ctx);
+    cap.identity.click_in_progress.set(false);
+    result
+}
+
+fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let link = {
+        let doc = cap.host.doc.borrow();
+        click_hyperlink_target(&doc, cap.node)
+    }.map(|node| ElCap::new(cap.host.clone(), node));
+    if crate::dispatch_click(ctx, &cap.host, cap.node)? {
+        return Ok(JsValue::undefined());
+    }
+    let cap = &cap.current();
+    if let Some(link) = link {
+        follow_clicked_hyperlink(&link.current());
         return Ok(JsValue::undefined());
     }
     let submit_form = {
@@ -1799,6 +1818,35 @@ fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsR
         }
     }
     Ok(JsValue::undefined())
+}
+
+fn click_hyperlink_target(doc: &Document, node: NodeId) -> Option<NodeId> {
+    for current in std::iter::successors(Some(node), |&node| doc.parent(node)) {
+        if doc.element_namespace(current) != Some(&Namespace::Html) {
+            continue;
+        }
+        match doc.element_name(current) {
+            Some("a" | "area") => return Some(current),
+            Some("button" | "input" | "label" | "select" | "summary" | "textarea") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn follow_clicked_hyperlink(cap: &ElCap) {
+    if !cap.host.has_browsing_context.get() {
+        return;
+    }
+    let doc = cap.host.doc.borrow();
+    if !doc.is_live_node(cap.node) || doc.content_attribute(cap.node, "href").is_none()
+        || (!doc.is_html_element(cap.node, "a") && !doc.is_connected(cap.node))
+    {
+        return;
+    }
+    if let Some(activate) = cap.host.link_activation.borrow().as_ref() {
+        activate(&doc, cap.node, cap.host.has_transient_activation(), cap.host.opaque_origin.get());
+    }
 }
 
 fn el_get_toggle(_t: &JsValue, _args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
@@ -2467,11 +2515,6 @@ fn el_get_natural_width(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context
 
 fn el_get_natural_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(JsValue::from(natural_image_size(cap).1))
-}
-
-fn get_formdata_handler(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(cap.host.element_handler_override(cap.node, "formdata")
-        .unwrap_or_else(|| crate::events::attribute_handler(ctx, &cap.host, cap.node, "formdata")))
 }
 
 fn set_formdata_handler(cap: &ElCap, args: &[JsValue]) -> JsResult2<JsValue> {

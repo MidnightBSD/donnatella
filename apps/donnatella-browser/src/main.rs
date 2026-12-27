@@ -52,7 +52,7 @@ use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, la
 use forms::{build_submission_with_files, default_submitter, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
 use donnatella_js::{JsEngine, UiEvent};
-use page_runtime::{Activation, LiveForms, ScriptSubmissions};
+use page_runtime::{Activation, LiveForms, ScriptActions};
 use std::collections::HashMap;
 #[cfg(feature = "media")]
 use std::collections::BTreeMap;
@@ -171,7 +171,7 @@ enum InboxMsg {
     },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
-    FormSubmitted { tab_id: usize, navigation: u64, action: ControlAction },
+    ScriptAction { tab_id: usize, navigation: u64, action: ControlAction },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
@@ -916,12 +916,12 @@ fn build_ui(app: &Application) {
                             let moved = output.request.is_some_and(|request| {
                                 !matches!(navigate_scripted_child(&tab.page, &target, request), ChildGet::Rejected)
                             });
-                            if let Some(action) = output.submission.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
+                            if let Some(action) = output.action.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
                                 perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status);
                             }
                         }
                     }
-                    InboxMsg::FormSubmitted { tab_id, navigation, action } => {
+                    InboxMsg::ScriptAction { tab_id, navigation, action } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
@@ -1864,12 +1864,12 @@ impl LiveCaptions {
     }
 }
 
-fn report_scripted_form(engine: &JsEngine, submissions: &ScriptSubmissions, tab_id: usize, navigation: u64) -> Option<NodeId> {
+fn report_scripted_action(engine: &JsEngine, script_actions: &ScriptActions, tab_id: usize, navigation: u64) -> Option<NodeId> {
     let picker = engine.take_picker_request();
-    let action = submissions.take()
+    let action = script_actions.take()
         .or_else(|| script_picker_action(&engine.host.doc.borrow(), picker?));
     if let Some(action) = action {
-        inbox().lock().unwrap().push(InboxMsg::FormSubmitted { tab_id, navigation, action });
+        inbox().lock().unwrap().push(InboxMsg::ScriptAction { tab_id, navigation, action });
     }
     picker
 }
@@ -2141,8 +2141,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
             body
         }));
-        let submissions = Rc::new(ScriptSubmissions::default());
-        submissions.attach(&engine, true);
+        let script_actions = Rc::new(ScriptActions::default());
+        script_actions.attach(&engine, true, page_runtime::LinkPolicy::Unrestricted);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
         engine.set_requester(donnatella_js::network_requester(store()));
         #[cfg(feature = "media")]
@@ -2241,7 +2241,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             inbox().lock().unwrap().push(InboxMsg::NativeSeek { tab_id, navigation, request, seek });
                             let _ = engine.pump_timers();
                             report(&mut engine, tab_id, navigation);
-                            report_scripted_form(&engine, &submissions, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation);
                             repaint |= engine.take_dirty();
                         }
                         continue;
@@ -2251,7 +2251,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         finish_media_command(&mut engine, result);
                         let _ = engine.pump_timers();
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_form(&engine, &submissions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -2267,7 +2267,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let _ = engine.pump_timers();
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_form(&engine, &submissions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -2320,7 +2320,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         // the default action reads the document the handlers left
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
-                        let picker = report_scripted_form(&engine, &submissions, tab_id, navigation);
+                        let picker = report_scripted_action(&engine, &script_actions, tab_id, navigation);
                         let canceled = canceled || picker.is_some_and(|node| {
                             page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, node)
                         });
@@ -2338,7 +2338,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             captions.publish(&mut engine, tab_id, navigation);
                             *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                             report(&mut engine, tab_id, navigation);
-                            report_scripted_form(&engine, &submissions, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation);
                             repaint |= engine.take_dirty();
                         }
                         continue;
@@ -2362,7 +2362,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         #[cfg(feature = "media")]
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_form(&engine, &submissions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
                         repaint |= engine.take_dirty() | children.pump_timers();
                         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
                             &iframe_state, &mut children, frames::Focus::Inline);
@@ -2684,7 +2684,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             inbox().lock().unwrap().push(InboxMsg::AutoloadMedia { tab_id, navigation });
             captions.publish(&mut engine, tab_id, navigation);
         }
-        report_scripted_form(&engine, &submissions, tab_id, navigation);
+        report_scripted_action(&engine, &script_actions, tab_id, navigation);
         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
             &iframe_state, &mut children, frames::Focus::Inline);
         }
@@ -2837,7 +2837,7 @@ fn render_frameset(
                 .then_some(response.body)
         };
         let epoch = epochs.get(&slot.node).copied().unwrap_or_default();
-        let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true };
+        let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
         let child = children.render(slot.node, epoch, source, base_url, Some(doc.character_encoding), scripts,
             viewport, margins, &fetch, &load,
         ).or_else(|| embedded::render_embedded_document_with_frame_margins(
@@ -3621,6 +3621,7 @@ fn image_map_hit<'a>(page: &Rc<RefCell<PageState>>, doc: &'a Document, node: Nod
 enum ControlAction {
     None,
     Navigate { request: Submission, target: Option<String> },
+    FollowLink(page_runtime::ScriptedLink),
     Refresh,
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
     Suggestions { node: NodeId },
@@ -3728,6 +3729,9 @@ fn perform_control_action(
         ControlAction::None => {}
         ControlAction::Blocked(reason) => status.set_label(reason),
         ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status),
+        ControlAction::FollowLink(link) => {
+            follow_target(page, Submission::Get { url: link.url }, link.target, entry, status);
+        }
         ControlAction::Refresh => rerender_page(page),
         ControlAction::Select { node, path, choices, multiple } => {
             let (x, y) = control_rect(page, node)
@@ -4728,6 +4732,30 @@ fn follow_child_link(
     entry: &Entry,
     status: &Label,
 ) -> bool {
+    if let frames::Focus::Inline(node) = source {
+        let Some(policy) = with_document(page, |doc| {
+            let sandbox = if doc.is_html_element(node, "iframe") {
+                doc.content_attribute(node, "sandbox")
+            } else {
+                None
+            };
+            page_runtime::LinkPolicy::from_sandbox(sandbox)
+        }) else { return false };
+        if !policy.permits(node, &target, true) {
+            return false;
+        }
+    }
+    navigate_child_link(page, source, target, url, entry, status)
+}
+
+fn navigate_child_link(
+    page: &Rc<RefCell<PageState>>,
+    source: frames::Focus,
+    target: frames::Target,
+    url: String,
+    entry: &Entry,
+    status: &Label,
+) -> bool {
     match target {
         frames::Target::Frame(node) => {
             let target = match source {
@@ -4743,15 +4771,7 @@ fn follow_child_link(
             true
         }
         frames::Target::New(name) => {
-            let allowed = match source {
-                frames::Focus::Frameset(_) => true,
-                frames::Focus::Inline(node) => with_document(page, |doc| {
-                    !doc.is_html_element(node, "iframe") || !doc.has_attribute(node, "sandbox")
-                }).unwrap_or(false),
-            };
-            if allowed {
-                open_link(page, url, name);
-            }
+            open_link(page, url, name);
             false
         }
     }
@@ -4933,7 +4953,7 @@ fn finish_child_interaction(
             ChildGet::Rejected => {}
         }
     }
-    let effect = output.submission.map_or(result.effect, Effect::Control);
+    let effect = output.action.map_or(result.effect, Effect::Control);
     let navigating = match effect {
         Effect::Control(action) => perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status),
         Effect::Link(_) => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),
@@ -5177,6 +5197,17 @@ fn perform_child_control_action(
                 }
             };
             show_datalist_for_target(page, widget, target, None);
+        }
+        ControlAction::FollowLink(link) => {
+            let destination = {
+                let page = page.borrow();
+                let state = page.child_frames(source).lock().unwrap();
+                frames::target(&state.slots, source.node(), link.target.as_deref())
+            };
+            if !link.policy.permits(source.node(), &destination, link.user_activation) {
+                return false;
+            }
+            return navigate_child_link(page, source, destination, link.url, entry, status);
         }
         ControlAction::Navigate { request, target } => {
             let sandbox = match source {
