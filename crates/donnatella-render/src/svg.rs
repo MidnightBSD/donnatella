@@ -6,7 +6,7 @@
 //! skipped. Presentation attributes + `style` declarations: fill,
 //! fill-opacity, stroke, stroke-width, stroke-opacity, opacity, display.
 
-use cairo::{Context, Format, ImageSurface};
+use cairo::{Content, Context, Format, ImageSurface, RecordingSurface};
 use donnatella_css::{parse_color, Tokenizer};
 use donnatella_dom::{Document, NodeId};
 use donnatella_layout::box_tree::MarkerImageSize;
@@ -44,13 +44,9 @@ impl SvgImage {
         cr.clip();
         cr.translate(x, y);
         paint_root_background(cr, &self.doc, self.root);
-        if let Some([vx, vy, vw, vh]) = svg_view_box(&self.doc, self.root) {
-            let scale = (width / vw).min(height / vh);
-            cr.translate((width - vw * scale) / 2.0 - vx * scale,
-                         (height - vh * scale) / 2.0 - vy * scale);
-            cr.scale(scale, scale);
+        if fit_view_box(cr, &self.doc, self.root, width, height) {
+            draw_children(cr, &self.doc, self.root, &style_of(&self.doc, self.root, &Paint::default()));
         }
-        draw_children(cr, &self.doc, self.root, &style_of(&self.doc, self.root, &Paint::default()));
         cr.restore().unwrap();
     }
 }
@@ -115,8 +111,9 @@ pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Im
     paint_root_background(&cr, &doc, root);
     if vw > 0.0 && vh > 0.0 {
         let s = (w / vw).min(h / vh);
-        cr.translate(-vx * s, -vy * s);
-        cr.scale(s, s);
+        if !transform(&cr, cairo::Matrix::new(s, 0.0, 0.0, s, -vx * s, -vy * s)) {
+            return None;
+        }
     }
     draw_children(&cr, &doc, root, &style_of(&doc, root, &Paint::default()));
     drop(cr);
@@ -234,7 +231,7 @@ fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
             }
             "fill-rule" => p.even_odd = val == "evenodd",
             "stroke-width" => {
-                if let Ok(v) = val.trim_end_matches("px").parse::<f64>() {
+                if let Some(v) = val.trim_end_matches("px").parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0) {
                     p.stroke_width = v;
                 }
             }
@@ -295,6 +292,15 @@ fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
     p
 }
 
+/// Map the `viewBox`, if any, onto a `width` x `height` viewport, keeping its
+/// aspect ratio and centering it.
+fn fit_view_box(cr: &Context, doc: &Document, root: NodeId, width: f64, height: f64) -> bool {
+    let Some([vx, vy, vw, vh]) = svg_view_box(doc, root) else { return true };
+    let s = (width / vw).min(height / vh);
+    let (x, y) = ((width - vw * s) / 2.0 - vx * s, (height - vh * s) / 2.0 - vy * s);
+    transform(cr, cairo::Matrix::new(s, 0.0, 0.0, s, x, y))
+}
+
 /// Paint an `<svg>` element that lives inside another document.
 pub(crate) fn paint_element(
     cr: &Context,
@@ -303,23 +309,22 @@ pub(crate) fn paint_element(
     color: donnatella_css::Color,
     [x, y, width, height]: [f64; 4],
 ) {
-    if width <= 0.0 || height <= 0.0 {
+    if !(width > 0.0 && height > 0.0) {
         return;
     }
-    cr.save().unwrap();
-    cr.rectangle(x, y, width, height);
-    cr.clip();
-    cr.translate(x, y);
-    if let Some([vx, vy, vw, vh]) = svg_view_box(doc, root) {
-        let scale = (width / vw).min(height / vh);
-        cr.translate((width - vw * scale) / 2.0 - vx * scale,
-                     (height - vh * scale) / 2.0 - vy * scale);
-        cr.scale(scale, scale);
+    // drawn apart, so that an error stays with this picture
+    let extents = cairo::Rectangle::new(0.0, 0.0, width, height);
+    let Ok(surface) = RecordingSurface::create(Content::ColorAlpha, Some(extents)) else { return };
+    let Ok(picture) = Context::new(&surface) else { return };
+    if fit_view_box(&picture, doc, root, width, height) {
+        let current = Paint { color: (color.r, color.g, color.b, color.a), ..Paint::default() };
+        draw_children(&picture, doc, root, &style_of(doc, root, &current));
     }
-    let current = Paint { color: (color.r, color.g, color.b, color.a), ..Paint::default() };
-    draw_children(cr, doc, root, &style_of(doc, root, &current));
-    cr.restore().unwrap();
-    cr.new_path();
+    if picture.status().is_ok() && cr.save().is_ok() {
+        let _ = cr.set_source_surface(&surface, x, y);
+        let _ = cr.paint();
+        let _ = cr.restore();
+    }
 }
 
 fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint) {
@@ -331,16 +336,11 @@ fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint) {
             }
             match name {
                 "g" | "svg" | "a" => {
-                    let mut child_paint = paint.clone();
-                    if let Some(t) = doc.get_attribute(c, "transform") {
-                        apply_transform(cr, t);
-                        draw_children(cr, doc, c, &child_paint);
-                        // undo transform
-                        undo_transform(cr, t);
-                    } else {
-                        draw_children(cr, doc, c, &child_paint);
+                    cr.save().ok();
+                    if doc.get_attribute(c, "transform").is_none_or(|t| apply_transform(cr, t)) {
+                        draw_children(cr, doc, c, &paint);
                     }
-                    let _ = &mut child_paint;
+                    cr.restore().ok();
                 }
                 "rect" => draw_rect(cr, doc, c, &paint),
                 "circle" => draw_circle(cr, doc, c, &paint),
@@ -360,6 +360,7 @@ fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint) {
 fn num(doc: &Document, el: NodeId, attr: &str, default: f64) -> f64 {
     doc.get_attribute(el, attr)
         .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(default)
 }
 
@@ -433,9 +434,10 @@ fn draw_ellipse(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
         return;
     }
     cr.save().ok();
-    cr.translate(cx, cy);
-    cr.scale(rx, ry);
-    cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+    let round = translate(cr, cx, cy) && scale(cr, rx, ry);
+    if round {
+        cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+    }
     cr.restore().ok();
     fill_stroke(cr, paint, true, true);
 }
@@ -566,10 +568,10 @@ fn arc_to(cr: &Context, from: (f64, f64), rx: f64, ry: f64, rotation: f64, large
     let (dx, dy) = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
     let (x, y) = (cos * dx + sin * dy, -sin * dx + cos * dy);
     // radii too small to reach are scaled up
-    let scale = (x / rx).powi(2) + (y / ry).powi(2);
-    if scale > 1.0 {
-        rx *= scale.sqrt();
-        ry *= scale.sqrt();
+    let excess = (x / rx).powi(2) + (y / ry).powi(2);
+    if excess > 1.0 {
+        rx *= excess.sqrt();
+        ry *= excess.sqrt();
     }
     let denominator = (rx * y).powi(2) + (ry * x).powi(2);
     let factor = (((rx * ry).powi(2) - denominator) / denominator).max(0.0).sqrt();
@@ -578,10 +580,13 @@ fn arc_to(cr: &Context, from: (f64, f64), rx: f64, ry: f64, rotation: f64, large
     let start = ((y - cy) / ry).atan2((x - cx) / rx);
     let end = ((-y - cy) / ry).atan2((-x - cx) / rx);
     cr.save().ok();
-    cr.translate(cos * cx - sin * cy + (from.0 + to.0) / 2.0, sin * cx + cos * cy + (from.1 + to.1) / 2.0);
-    cr.rotate(rotation.to_radians());
-    cr.scale(rx, ry);
-    if sweep {
+    let center = (cos * cx - sin * cy + (from.0 + to.0) / 2.0, sin * cx + cos * cy + (from.1 + to.1) / 2.0);
+    let ellipse = translate(cr, center.0, center.1)
+        && transform(cr, cairo::Matrix::new(cos, sin, -sin, cos, 0.0, 0.0))
+        && scale(cr, rx, ry);
+    if !(ellipse && start.is_finite() && end.is_finite()) {
+        cr.line_to(to.0, to.1);
+    } else if sweep {
         cr.arc(0.0, 0.0, 1.0, start, end);
     } else {
         cr.arc_negative(0.0, 0.0, 1.0, start, end);
@@ -677,65 +682,47 @@ fn draw_path(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
     fill_stroke(cr, paint, true, true);
 }
 
-fn apply_transform(cr: &Context, t: &str) {
-    for part in t.split(')').map(|s| s.trim_start_matches(|c: char| c == '(' || c.is_whitespace())) {
-        let name = part.trim_start();
-        let args: Vec<f64> = name
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| {
-                let end = s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+').unwrap_or(s.len());
-                s[..end].parse().ok()
-            })
-            .collect();
-        let key = name.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>();
-        match key.as_str() {
-            "translate" => cr.translate(args.first().copied().unwrap_or(0.0), args.get(1).copied().unwrap_or(0.0)),
-            "scale" => {
-                let sy = args.get(1).copied().unwrap_or(args[0]);
-                cr.scale(args.first().copied().unwrap_or(1.0), sy);
-            }
-            "matrix" if args.len() == 6 => {
-                cr.transform(cairo::Matrix::new(args[0], args[1], args[2], args[3], args[4], args[5]));
-            }
-            _ => {}
-        }
+/// Multiply `matrix` into the current transformation, unless the result could
+/// not be inverted: cairo would then stop drawing altogether.
+fn transform(cr: &Context, matrix: cairo::Matrix) -> bool {
+    let m = cairo::Matrix::multiply(&matrix, &cr.matrix());
+    let determinant = m.xx() * m.yy() - m.xy() * m.yx();
+    let usable = [m.xx(), m.yx(), m.xy(), m.yy(), m.x0(), m.y0(), determinant, determinant.recip()]
+        .iter()
+        .all(|v| v.is_finite())
+        && determinant != 0.0;
+    if usable {
+        cr.set_matrix(m);
     }
+    usable
 }
 
-fn undo_transform(cr: &Context, t: &str) {
-    // invert by applying the inverse transform in reverse order
-    let parts: Vec<&str> = t.split(')').map(|s| s.trim_start_matches(|c: char| c == '(' || c.is_whitespace())).filter(|s| !s.trim().is_empty()).collect();
-    for part in parts.iter().rev() {
-        let name = part.trim_start();
-        let args: Vec<f64> = name
+fn translate(cr: &Context, x: f64, y: f64) -> bool {
+    transform(cr, cairo::Matrix::new(1.0, 0.0, 0.0, 1.0, x, y))
+}
+
+fn scale(cr: &Context, x: f64, y: f64) -> bool {
+    transform(cr, cairo::Matrix::new(x, 0.0, 0.0, y, 0.0, 0.0))
+}
+
+/// Apply a `transform` attribute. False if the element cannot be drawn.
+fn apply_transform(cr: &Context, list: &str) -> bool {
+    list.split(')').all(|part| {
+        let Some((name, args)) = part.split_once('(') else { return true };
+        let args: Vec<f64> = args
             .split(|c: char| c.is_whitespace() || c == ',')
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| {
-                let end = s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+').unwrap_or(s.len());
-                s[..end].parse().ok()
-            })
+            .filter_map(|s| s.parse().ok())
             .collect();
-        let key = name.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>();
-        match key.as_str() {
-            "translate" => cr.translate(-args.first().copied().unwrap_or(0.0), -args.get(1).copied().unwrap_or(0.0)),
-            "scale" => {
-                let sx = args.first().copied().unwrap_or(1.0);
-                let sy = args.get(1).copied().unwrap_or(sx);
-                if sx != 0.0 && sy != 0.0 {
-                    cr.scale(1.0 / sx, 1.0 / sy);
-                }
-            }
-            "matrix" if args.len() == 6 => {
-                let (a, b, c, d, e, f) = (args[0], args[1], args[2], args[3], args[4], args[5]);
-                let det = a * d - b * c;
-                if det.abs() > 1e-12 {
-                    cr.transform(cairo::Matrix::new(d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det));
-                }
-            }
-            _ => {}
+        match (name.trim_start_matches(|c: char| c == ',' || c.is_whitespace()).trim_end(), args.as_slice()) {
+            ("translate", &[x]) => translate(cr, x, 0.0),
+            ("translate", &[x, y]) => translate(cr, x, y),
+            ("scale", &[both]) => scale(cr, both, both),
+            ("scale", &[x, y]) => scale(cr, x, y),
+            ("matrix", &[a, b, c, d, e, f]) => transform(cr, cairo::Matrix::new(a, b, c, d, e, f)),
+            // unknown or malformed functions are ignored
+            _ => true,
         }
-    }
+    })
 }
 
 #[cfg(test)]

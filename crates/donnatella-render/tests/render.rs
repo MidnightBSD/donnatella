@@ -927,3 +927,21 @@ fn inline_svg_paints_in_flow_and_as_a_block_with_css_colors() {
     assert!(!has_color(&path, 217, 217, 217));
     std::fs::remove_file(path).ok();
 }
+
+#[test]
+fn hostile_svg_transforms_and_sizes_do_not_break_the_page() {
+    let shape = "<rect width=2 height=2 />";
+    let mut html = String::new();
+    for transform in ["scale(2)", "scale()", "scale(0)", "translate(1e308) translate(1e308)",
+        "matrix(0 0 0 0 0 0)", "scale(1e-320)", "matrix(nan 1 1 1 1 1)"]
+    {
+        html.push_str(&format!("<svg width=10 height=10><g transform='{transform}'>{shape}</g></svg>"));
+    }
+    html.push_str("<svg width=10 height=10 viewBox='0 0 1e-320 1e-320'><rect width=2 height=2 /></svg>");
+    html.push_str("<svg width=10 height=10><ellipse rx=1e-320 ry=1e-320 /><circle r=inf />
+        <path d='M0 0A1e-320 1e-320 0 0 1 5 5'/></svg><div>after</div>");
+    let (_, path) = render("hostile-svg", &html, "div { color: red }", 200.0);
+    // what follows the pictures is still painted
+    assert!(has_color(&path, 255, 0, 0));
+    std::fs::remove_file(path).ok();
+}
