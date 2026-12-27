@@ -2,8 +2,6 @@
 //! [`Tokenizer`](crate::tokenizer::Tokenizer).
 //!
 //! Phase-1 deviations from the full spec, all documented here:
-//! * the adoption agency algorithm is approximated: mis-nested formatting
-//!   elements are closed naively (pop until match) instead of re-parenting;
 //! * `<template>` contents use an inert, detached DocumentFragment; template
 //!   insertion-mode stack handling is still simplified;
 //! * script-data escaped states are not modelled (see tokenizer);
@@ -11,6 +9,7 @@
 //!   rules to the doctype.
 
 pub mod body;
+mod formatting;
 pub mod table;
 
 use crate::tokenizer::{Token, Tokenizer};
@@ -59,7 +58,7 @@ pub struct AfeEntry {
 pub const BLOCK_CLOSES_P: &[&str] = &[
     "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div",
     "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav",
-    "ol", "p", "section", "summary", "ul",
+    "ol", "p", "search", "section", "summary", "ul",
 ];
 
 pub const HEAD_ELEMENTS: &[&str] = &["base", "basefont", "bgsound", "link", "meta"];
@@ -74,8 +73,20 @@ pub const FORMATTING: &[&str] = &[
     "u",
 ];
 
-const SPECIAL: &[&str] = &[
+const SCOPE_BOUNDARIES: &[&str] = &[
     "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
+];
+
+#[rustfmt::skip]
+const SPECIAL: &[&str] = &[
+    "address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote",
+    "body", "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dialog",
+    "dir", "div", "dl", "dt", "embed", "fieldset", "figcaption", "figure", "footer", "form",
+    "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr",
+    "html", "iframe", "img", "input", "keygen", "li", "link", "listing", "main", "marquee", "menu",
+    "meta", "nav", "noembed", "noframes", "noscript", "object", "ol", "p", "param", "plaintext",
+    "pre", "script", "search", "section", "select", "source", "style", "summary", "table", "tbody",
+    "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp",
 ];
 
 /// Elements that break out of SVG/MathML foreign content.
@@ -299,20 +310,31 @@ impl TreeBuilder {
     }
 
     pub fn is_special(&self, id: NodeId) -> bool {
-        if let Some(name) = self.doc.element_name(id) {
-            if SPECIAL.contains(&name) {
-                return true;
+        self.in_category(id, SPECIAL)
+    }
+
+    fn is_scope_boundary(&self, id: NodeId) -> bool {
+        self.in_category(id, SCOPE_BOUNDARIES)
+    }
+
+    fn in_category(&self, id: NodeId, html_names: &[&str]) -> bool {
+        let name = self.doc.element_name(id).unwrap_or("");
+        match self.doc.element_namespace(id) {
+            Some(Namespace::Html) => html_names.contains(&name),
+            Some(Namespace::MathMl) => {
+                matches!(name, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml")
             }
-            match self.doc.element_namespace(id) {
-                Some(Namespace::MathMl) => {
-                    matches!(name, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml")
-                }
-                Some(Namespace::Svg) => matches!(name, "foreignObject" | "desc" | "title"),
-                _ => false,
-            }
-        } else {
-            false
+            Some(Namespace::Svg) => matches!(name, "foreignObject" | "desc" | "title"),
+            _ => false,
         }
+    }
+
+    fn node_in_scope(&self, node: NodeId) -> bool {
+        self.stack
+            .iter()
+            .rev()
+            .take_while(|&&id| id == node || !self.is_scope_boundary(id))
+            .any(|&id| id == node)
     }
 
     /// "has an element in scope" per the spec's default scope.
@@ -341,7 +363,7 @@ impl TreeBuilder {
                     return false;
                 }
             }
-            if self.is_special(id) {
+            if self.is_scope_boundary(id) {
                 return false;
             }
         }
@@ -496,7 +518,10 @@ impl TreeBuilder {
     // ---- insertion ------------------------------------------------------------
 
     fn insertion_location(&self) -> (NodeId, Option<NodeId>) {
-        let parent = self.current_node().unwrap_or(DOCUMENT_NODE);
+        self.insertion_location_for(self.current_node().unwrap_or(DOCUMENT_NODE))
+    }
+
+    fn insertion_location_for(&self, parent: NodeId) -> (NodeId, Option<NodeId>) {
         if self.foster && ["table", "tbody", "tfoot", "thead", "tr"].iter()
             .any(|name| self.doc.is_html_element(parent, name))
         {
@@ -625,19 +650,7 @@ impl TreeBuilder {
             i
         };
         for j in start..self.afe.len() {
-            let (name, ns, attrs) = match self.doc.kind(self.afe[j].node) {
-                NodeKind::Element {
-                    name,
-                    namespace,
-                    attributes,
-                    ..
-                } => (name.clone(), namespace.clone(), attributes.clone()),
-                _ => continue,
-            };
-            let new = self.make_element(&name, ns, &[]);
-            if let NodeKind::Element { attributes, .. } = &mut self.doc.node_mut(new).kind {
-                *attributes = attrs;
-            }
+            let new = self.doc.clone_node(self.afe[j].node, false);
             self.insert_node(new);
             self.stack.push(new);
             self.afe[j].node = new;

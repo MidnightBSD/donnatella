@@ -4,20 +4,6 @@ use super::*;
 use crate::tokenizer::Token;
 use donnatella_dom::Namespace;
 
-// HTML's special elements stop the start-tag scan except address, div, and p.
-// This set is broader than the default element-in-scope boundaries.
-#[rustfmt::skip]
-const LIST_ITEM_START_BOUNDARIES: &[&str] = &[
-    "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br",
-    "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "dl", "dt", "embed",
-    "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3",
-    "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "keygen",
-    "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes",
-    "noscript", "object", "ol", "param", "plaintext", "pre", "script", "search", "section",
-    "select", "source", "style", "summary", "table", "tbody", "td", "template", "textarea",
-    "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp",
-];
-
 impl TreeBuilder {
     pub fn in_body(&mut self, tok: Token) {
         match tok {
@@ -195,27 +181,26 @@ impl TreeBuilder {
                 self.insert_element(name, attrs);
             }
             "a" => {
-                if let Some(pos) = self.afe.iter().rposition(|e| {
-                    !e.marker && self.doc.element_name(e.node) == Some("a")
-                }) {
-                    self.generate_implied_end_tags(None);
-                    self.pop_until("a");
-                    self.afe.truncate(pos);
+                if let Some(index) = self.active_formatting_index("a") {
+                    let old_anchor = self.afe[index].node;
+                    self.adopt_misnested_formatting("a");
+                    self.afe.retain(|entry| entry.marker || entry.node != old_anchor);
+                    self.stack.retain(|&node| node != old_anchor);
                 }
                 self.reconstruct_afe();
-                let id = self.insert_element(name, attrs);
-                self.afe.push(AfeEntry {
-                    node: id,
-                    marker: false,
-                });
+                self.insert_formatting_element(name, attrs);
+            }
+            "nobr" => {
+                self.reconstruct_afe();
+                if self.in_scope(&["nobr"]) {
+                    self.adopt_misnested_formatting("nobr");
+                    self.reconstruct_afe();
+                }
+                self.insert_formatting_element(name, attrs);
             }
             n if FORMATTING.contains(&n) => {
                 self.reconstruct_afe();
-                let id = self.insert_element(name, attrs);
-                self.afe.push(AfeEntry {
-                    node: id,
-                    marker: false,
-                });
+                self.insert_formatting_element(name, attrs);
             }
             "applet" | "marquee" | "object" => {
                 self.reconstruct_afe();
@@ -312,10 +297,11 @@ impl TreeBuilder {
                     self.pop_until(target);
                     return;
                 }
-                if LIST_ITEM_START_BOUNDARIES.contains(&name) {
-                    return;
+                if matches!(name, "address" | "div" | "p") {
+                    continue;
                 }
-            } else if self.is_special(id) {
+            }
+            if self.is_special(id) {
                 return;
             }
         }
@@ -333,9 +319,9 @@ impl TreeBuilder {
                     self.mode = InsertionMode::AfterBody;
                 }
             }
-            // note: "p" is in BLOCK_CLOSES_P but has its own end-tag rule
-            // below, so it is excluded here
-            n if BLOCK_CLOSES_P.contains(&n) && n != "p" => {
+            n if (BLOCK_CLOSES_P.contains(&n) && n != "p")
+                || matches!(n, "button" | "listing" | "pre") =>
+            {
                 if self.in_scope(&[n]) {
                     self.generate_implied_end_tags(None);
                     self.pop_until(n);
@@ -380,7 +366,7 @@ impl TreeBuilder {
                             break;
                         }
                     }
-                    if self.is_special(id) {
+                    if self.is_scope_boundary(id) {
                         break;
                     }
                 }
@@ -395,18 +381,7 @@ impl TreeBuilder {
                     }
                 }
             }
-            n if FORMATTING.contains(&n) => {
-                // naive adoption agency: close until the element is popped
-                if self.in_scope(&[n]) {
-                    self.generate_implied_end_tags(None);
-                    self.pop_until(n);
-                    if let Some(pos) = self.afe.iter().rposition(|e| {
-                        !e.marker && self.doc.element_name(e.node) == Some(n)
-                    }) {
-                        self.afe.truncate(pos);
-                    }
-                }
-            }
+            n if FORMATTING.contains(&n) => self.adopt_misnested_formatting(n),
             "applet" | "marquee" | "object" => {
                 if self.in_scope(&[name]) {
                     self.generate_implied_end_tags(None);
@@ -418,25 +393,19 @@ impl TreeBuilder {
                 self.reconstruct_afe();
                 self.insert_void("br", &[]);
             }
-            _ => {
-                for &id in self.stack.iter().rev() {
-                    let en = self.doc.element_name(id).unwrap_or("");
-                    if en == name {
-                        self.generate_implied_end_tags(Some(name));
-                        self.pop_until(name);
-                        if let Some(pos) = self
-                            .afe
-                            .iter()
-                            .rposition(|e| !e.marker && self.doc.element_name(e.node) == Some(name))
-                        {
-                            self.afe.truncate(pos);
-                        }
-                        return;
-                    }
-                    if self.is_special(id) {
-                        return;
-                    }
-                }
+            _ => self.any_other_end_tag(name),
+        }
+    }
+
+    pub(super) fn any_other_end_tag(&mut self, name: &str) {
+        for (index, &node) in self.stack.iter().enumerate().rev() {
+            if self.doc.is_html_element(node, name) {
+                self.generate_implied_end_tags(Some(name));
+                self.stack.truncate(index);
+                return;
+            }
+            if self.is_special(node) {
+                return;
             }
         }
     }

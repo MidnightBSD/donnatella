@@ -99,6 +99,37 @@ fn template_fragment_uses_its_context_without_consuming_it() {
 }
 
 #[test]
+fn misnested_formatting_reparents_the_special_block_and_preserves_attributes() {
+    let doc = parse("<b class=x>1<i id=y>2<p>3</b>4");
+    assert!(serialize_document(&doc).contains(concat!(
+        "<body><b class=\"x\">1<i id=\"y\">2</i></b>",
+        "<i id=\"y\"><p><b class=\"x\">3</b>4</p></i></body>"
+    )));
+}
+
+#[test]
+fn formatting_recovery_stays_in_the_template_fragment() {
+    for (markup, expected) in [
+        (
+            "<body><template><i><menu>Foo</i>",
+            "<template><i></i><menu><i>Foo</i></menu></template>",
+        ),
+        (
+            "<template><a><table><a>",
+            "<template><a><a></a><table></table></a></template>",
+        ),
+    ] {
+        let doc = parse(markup);
+        let template = doc.get_elements_by_tag_name("template")[0];
+        let content = doc.template_content(template).unwrap();
+        assert!(doc.children(template).is_empty());
+        assert!(!doc.children(content).is_empty());
+        assert!(serialize_document(&doc).contains(expected));
+        assert_eq!(body_text(&doc), "");
+    }
+}
+
+#[test]
 fn document_bom_is_removed_without_removing_an_interior_character() {
     let doc = parse("\u{FEFF}<!doctype html><title>Hi</title><p>A\u{FEFF}B</p>");
     assert_eq!(doc.quirks_mode, QuirksMode::NoQuirks);
@@ -438,13 +469,9 @@ fn foster_parenting_moves_text_before_table() {
 }
 
 #[test]
-fn misnested_formatting_naive_close() {
+fn misnested_formatting_closes_after_the_reparented_text() {
     let doc = parse("<body><b>1<p>2</b>3</p></body>");
-    // naive close: <b> wraps 1 and 2; "3" ends up in body
-    let bs = doc.get_elements_by_tag_name("b");
-    assert_eq!(bs.len(), 1);
-    assert!(doc.text_content(bs[0]).contains("1"));
-    assert!(body_text(&doc).contains("3"));
+    assert!(serialize_document(&doc).contains("<body><b>1</b><p><b>2</b>3</p></body>"));
 }
 
 #[test]

@@ -1178,10 +1178,26 @@ Bare table rows, cells, and columns enter their appropriate modes in
 template contents and fragments, and closing a template restores the
 enclosing mode. Fostered table text stays inside the nearest template.
 
-The [pinned WPT template tree-builder data](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/syntax/parsing/resources/template.dat)
-matched in 250 of 254 runs across both scripting settings, up from 60.
-The two misnested formatting cases still differ with either setting.
+The pinned WPT template tree-builder data matches in all 254 runs across
+both scripting settings, up from 250. The two malformed formatting cases use
+the shared formatting recovery rules inside the template fragment.
+[WPT template data](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/syntax/parsing/resources/template.dat),
 [HTML template insertion mode](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intemplate).
+
+## HTML formatting recovery
+
+The adoption agency algorithm recovers misnested formatting and handles
+nested `a` and `nobr` starts. It respects formatting markers and scope
+boundaries, reparents special blocks, and reconstructs formatting with its
+original attributes. In both scripting settings the pinned static `adoption01`
+and `adoption02` datasets match in all 44 runs, up from 8. The pinned mixed
+`tests1` dataset improved from 136 to 188 of 224 runs. Across 39 additional
+static datasets, matches rose from 1,493 to 1,589 of 2,357 runs, with every
+previous match retained. These comparisons toggle the scripting flag.
+Script mutations during tree construction remain open.
+[HTML adoption agency algorithm](https://html.spec.whatwg.org/multipage/parsing.html#adoption-agency-algorithm),
+[WPT adoption01](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/syntax/parsing/resources/adoption01.dat),
+[WPT adoption02](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/syntax/parsing/resources/adoption02.dat).
 
 ## HTML fieldset and legend rendering
 
