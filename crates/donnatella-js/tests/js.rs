@@ -1634,3 +1634,120 @@ fn module_load_failure_is_reported_not_fatal() {
     let v = e.eval("globalThis.after").unwrap();
     assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "1");
 }
+
+#[test]
+fn match_media_evaluates_against_the_viewport() {
+    let mut e = engine_with("<html><body></body></html>");
+    e.set_viewport(800.0, Some(600.0));
+    let mut read = |script: &str| {
+        let v = e.eval(script).unwrap();
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped()
+    };
+    assert_eq!(read("matchMedia('(min-width: 500px)').matches"), "true");
+    assert_eq!(read("matchMedia('(max-width: 500px)').matches"), "false");
+    assert_eq!(read("matchMedia('(min-width: 500px)').media"), "(min-width: 500px)");
+    assert_eq!(read("typeof matchMedia('all').addEventListener"), "function");
+}
+
+#[test]
+fn match_media_change_fires_on_viewport_resize() {
+    let mut e = engine_with("<html><body></body></html>");
+    e.set_viewport(800.0, Some(600.0));
+    e.eval(
+        "var mql = matchMedia('(min-width: 500px)'); var changes = [];\
+         mql.addEventListener('change', function (ev) { changes.push(ev.matches); });",
+    )
+    .unwrap();
+    // no change yet: nothing fires while the query still matches
+    e.pump_timers().unwrap();
+    assert_eq!(e.eval("changes.length").unwrap().to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "0");
+    e.set_viewport(400.0, Some(600.0));
+    e.pump_timers().unwrap();
+    let v = e.eval("changes.join(',') + '|' + mql.matches").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "false|false");
+    // legacy addListener + onchange handler also fire
+    e.eval("mql.addListener(function (ev) { changes.push('legacy:' + ev.matches); });\
+            mql.onchange = function (ev) { changes.push('handler:' + ev.matches); };")
+        .unwrap();
+    e.set_viewport(800.0, Some(600.0));
+    e.pump_timers().unwrap();
+    let v = e.eval("changes.join(',')").unwrap();
+    // the original listener fires again too, then legacy and onchange
+    assert_eq!(
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
+        "false,true,legacy:true,handler:true"
+    );
+}
+
+#[test]
+fn intersection_observer_reports_viewport_intersection() {
+    let mut e = engine_with(
+        "<html><head><style>body { margin: 0 } #near { width: 100px; height: 100px }\
+         #far { margin-top: 5000px; width: 100px; height: 100px }</style></head>\
+         <body><div id='near'></div><div id='far'></div></body></html>",
+    );
+    e.set_viewport(800.0, Some(600.0));
+    e.eval(
+        "var calls = [];\
+         var io = new IntersectionObserver(function (entries) {\
+           for (var i = 0; i < entries.length; i++) {\
+             calls.push(entries[i].target.id + ':' + entries[i].isIntersecting + ':' + entries[i].intersectionRatio);\
+           }\
+         });\
+         io.observe(document.getElementById('near'));\
+         io.observe(document.getElementById('far'));",
+    )
+    .unwrap();
+    e.pump_intersection_observers().unwrap();
+    let v = e.eval("calls.join('|')").unwrap();
+    let got = v.to_string(&mut e.ctx).unwrap().to_std_string_escaped();
+    assert!(got.contains("near:true:1"), "near should fully intersect: {got}");
+    assert!(got.contains("far:false:0"), "far should not intersect: {got}");
+    // state unchanged: a second pump delivers nothing new
+    e.pump_intersection_observers().unwrap();
+    let v = e.eval("calls.length").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "2");
+}
+
+#[test]
+fn intersection_observer_root_margin_extends_the_root() {
+    let mut e = engine_with(
+        "<html><head><style>body { margin: 0 } #below { margin-top: 700px; width: 50px; height: 50px }</style></head>\
+         <body><div id='below'></div></body></html>",
+    );
+    e.set_viewport(800.0, Some(600.0));
+    e.eval(
+        "var calls = [];\
+         var io = new IntersectionObserver(function (entries) {\
+           calls.push(entries[0].isIntersecting);\
+         }, { rootMargin: '200px 0px 200px 0px' });\
+         io.observe(document.getElementById('below'));",
+    )
+    .unwrap();
+    e.pump_intersection_observers().unwrap();
+    // 700px top is outside the 600px viewport but inside the 200px bottom margin
+    let v = e.eval("calls.join(',')").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "true");
+}
+
+#[test]
+fn element_instanceof_walks_the_dom_prototype_chain() {
+    let mut e = engine_with(
+        "<html><body><div id='d'></div><table id='t'></table><p id='txt'>hi</p></body></html>",
+    );
+    let mut read = |script: &str| {
+        let v = e.eval(script).unwrap();
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped()
+    };
+    assert_eq!(read("document.getElementById('d') instanceof HTMLElement"), "true");
+    assert_eq!(read("document.getElementById('d') instanceof Element"), "true");
+    assert_eq!(read("document.getElementById('d') instanceof Node"), "true");
+    assert_eq!(read("document.getElementById('t') instanceof HTMLTableElement"), "true");
+    assert_eq!(read("document.getElementById('t') instanceof HTMLElement"), "true");
+    assert_eq!(read("document.getElementById('d') instanceof HTMLTableElement"), "false");
+    assert_eq!(read("Node.ELEMENT_NODE"), "1");
+    assert_eq!(read("Node.DOCUMENT_NODE"), "9");
+    assert_eq!(read("typeof HTMLElement"), "function");
+    assert_eq!(read("document.getElementById('txt').firstChild instanceof Node"), "true");
+    assert_eq!(read("document.getElementById('txt').firstChild instanceof HTMLElement"), "false");
+}

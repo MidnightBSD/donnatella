@@ -23,7 +23,7 @@ use donnatella_dom::{Document, Namespace, NodeId, NodeKind, DOCUMENT_NODE};
 
 use crate::host::DomHost;
 
-type JsResult2<T> = Result<T, JsError>;
+pub(crate) type JsResult2<T> = Result<T, JsError>;
 
 // ---- capture types -----------------------------------------------------------
 
@@ -49,18 +49,18 @@ pub struct ElementData {
 }
 
 /// Turn a native function into a callable JS value.
-fn nf(f: NativeFunction, ctx: &mut Context) -> JsValue {
+pub(crate) fn nf(f: NativeFunction, ctx: &mut Context) -> JsValue {
     JsValue::from(FunctionObjectBuilder::new(ctx.realm(), f).build())
 }
 
-fn arg_string(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult2<String> {
+pub(crate) fn arg_string(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult2<String> {
     match args.get(i) {
         Some(v) => Ok(v.to_string(ctx)?.to_std_string_escaped()),
         None => Ok(String::new()),
     }
 }
 
-fn define_accessor(
+pub(crate) fn define_accessor(
     object: &JsObject,
     name: &str,
     get: JsValue,
@@ -90,7 +90,7 @@ fn node_to_js(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<
     Ok(JsValue::from(element_obj(host, node, ctx)?))
 }
 
-fn js_to_node_in(v: &JsValue, host: &Rc<DomHost>) -> Option<NodeId> {
+pub(crate) fn js_to_node_in(v: &JsValue, host: &Rc<DomHost>) -> Option<NodeId> {
     v.as_object()
         .and_then(|o| o.downcast_ref::<ElementData>().filter(|d| Rc::ptr_eq(&d.host, host)).map(|d| d.node))
 }
@@ -139,7 +139,22 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         host.script_images.borrow_mut().insert(node);
         ctx.get_data::<ImagePrototype>().map(|prototype| prototype.0.clone())
     } else {
-        metadata.and_then(|interface| interface.prototype(ctx))
+        metadata
+            .and_then(|interface| interface.prototype(ctx))
+            .or_else(|| {
+                // Generic elements root at HTMLElement.prototype, text nodes
+                // at Node.prototype, so `instanceof` walks the DOM chain.
+                let protos = ctx.get_data::<metadata::DomPrototypes>()?;
+                let is_text = matches!(
+                    host.doc.borrow().kind(node),
+                    NodeKind::Text { .. } | NodeKind::Comment { .. }
+                );
+                Some(if is_text {
+                    protos.node.clone()
+                } else {
+                    protos.html_element.clone()
+                })
+            })
     };
     let obj = JsObject::from_proto_and_data(
         prototype,
@@ -1844,6 +1859,54 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         1,
         NativeFunction::from_copy_closure_with_captures(cancel_raf, cap.clone()),
     )?;
+    {
+        // performance.now()/timeOrigin, plus scroll stubs (no scrolling
+        // offset is tracked in the JS host yet).
+        let performance = JsObject::with_null_proto();
+        performance.create_data_property_or_throw(
+            js_string!("now"),
+            nf(
+                NativeFunction::from_copy_closure_with_captures(
+                    |_t, _args, cap: &Cap, _ctx| {
+                        Ok(JsValue::from(cap.host.time_origin.elapsed().as_secs_f64() * 1000.0))
+                    },
+                    cap.clone(),
+                ),
+                ctx,
+            ),
+            ctx,
+        )?;
+        performance.create_data_property_or_throw(
+            js_string!("timeOrigin"),
+            JsValue::from(0),
+            ctx,
+        )?;
+        ctx.register_global_property(js_string!("performance"), JsValue::from(performance), Attribute::all())?;
+        for name in ["scrollTo", "scrollBy", "scroll"] {
+            ctx.register_global_callable(
+                js_string!(name),
+                0,
+                NativeFunction::from_fn_ptr(noop_fn),
+            )?;
+        }
+        for (name, value) in [("scrollX", 0), ("scrollY", 0), ("pageXOffset", 0), ("pageYOffset", 0)] {
+            ctx.register_global_property(js_string!(name), JsValue::from(value), Attribute::all())?;
+        }
+        // AbortController stub: scripts use it to cancel fetches/observers;
+        // nothing here actually aborts, but the shape must exist.
+        let abort_ctor = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(abort_controller_ctor, cap.clone()),
+        )
+        .name(js_string!("AbortController"))
+        .constructor(true)
+        .build();
+        ctx.register_global_property(
+            js_string!("AbortController"),
+            JsValue::from(abort_ctor),
+            Attribute::all(),
+        )?;
+    }
     ctx.register_global_callable(
         js_string!("confirm"),
         1,
@@ -1877,27 +1940,23 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         )?;
     }
 
-    // Node / Element interface constants
-    let node_iface = JsObject::with_null_proto();
-    for (k, v) in [
-        ("ELEMENT_NODE", 1), ("TEXT_NODE", 3), ("COMMENT_NODE", 8),
-        ("DOCUMENT_NODE", 9), ("DOCUMENT_TYPE_NODE", 10), ("DOCUMENT_FRAGMENT_NODE", 11),
-    ] {
-        node_iface.create_data_property_or_throw(js_string!(k), JsValue::from(v), ctx)?;
-    }
-    ctx.register_global_property(js_string!("Node"), JsValue::from(node_iface.clone()), Attribute::all())?;
-    let el_iface = JsObject::with_null_proto();
-    el_iface.create_data_property_or_throw(js_string!("ELEMENT_NODE"), JsValue::from(1), ctx)?;
-    ctx.register_global_property(js_string!("Element"), JsValue::from(el_iface.clone()), Attribute::all())?;
-    ctx.register_global_property(js_string!("HTMLElement"), JsValue::from(el_iface), Attribute::all())?;
-
+    // Node / Element / HTMLElement constructors (with the node-type
+    // constants) and their prototype chain are installed by metadata::install.
     metadata::install(ctx, host.doc.borrow().legacy_html_compatibility)?;
     table::install_collection_interface(ctx)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     ctx.register_global_class::<crate::blob::Blob>()?;
 
-    let image_prototype = JsObject::with_object_proto(ctx.intrinsics());
+    let image_prototype = ctx
+        .get_data::<metadata::DomPrototypes>()
+        .map(|p| {
+            JsObject::from_proto_and_data(
+                p.html_element.clone(),
+                boa_engine::builtins::object::OrdinaryObject,
+            )
+        })
+        .unwrap_or_else(|| JsObject::with_object_proto(ctx.intrinsics()));
     let image_ctor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure_with_captures(image_ctor, cap.clone()))
         .name(js_string!("Image"))
         .constructor(true)
@@ -1983,6 +2042,33 @@ fn get_computed_style(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Cont
         Some(element) => crate::style::computed(element, ctx),
         None => Ok(JsValue::from(JsObject::with_null_proto())),
     }
+}
+
+fn abort_controller_ctor(_t: &JsValue, _args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let ctrl = JsObject::with_null_proto();
+    let signal = JsObject::with_null_proto();
+    signal.create_data_property_or_throw(js_string!("aborted"), JsValue::from(false), ctx)?;
+    for name in ["addEventListener", "removeEventListener"] {
+        signal.create_data_property_or_throw(
+            js_string!(name),
+            nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
+            ctx,
+        )?;
+    }
+    let abort = nf(
+        NativeFunction::from_copy_closure_with_captures(
+            |_t, _args, signal: &JsObject, ctx: &mut Context| {
+                signal.set(js_string!("aborted"), JsValue::from(true), true, ctx)?;
+                Ok(JsValue::undefined())
+            },
+            signal.clone(),
+        ),
+        ctx,
+    );
+    ctrl.create_data_property_or_throw(js_string!("abort"), abort, ctx)?;
+    ctrl.create_data_property_or_throw(js_string!("signal"), JsValue::from(signal), ctx)?;
+    let _ = cap;
+    Ok(JsValue::from(ctrl))
 }
 
 fn inner_width(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {

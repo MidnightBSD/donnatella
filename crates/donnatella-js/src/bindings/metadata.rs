@@ -103,9 +103,92 @@ enum Reflection {
     TokenList(token_list::Metadata),
 }
 
+/// The shared `Node`/`Element`/`HTMLElement` prototype chain, stored in the
+/// context so `element_obj` can root generic elements at `HTMLElement.prototype`
+/// and `instanceof` works against the registered constructors.
+#[derive(Trace, Finalize, JsData)]
+pub(super) struct DomPrototypes {
+    pub node: JsObject,
+    pub element: JsObject,
+    pub html_element: JsObject,
+}
+
 pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsResult2<()> {
     use Reflection::*;
-    let prototypes = std::array::from_fn(|_| JsObject::with_object_proto(ctx.intrinsics()));
+    use boa_engine::builtins::object::OrdinaryObject;
+    // Node.prototype <- Element.prototype <- HTMLElement.prototype, so
+    // `el instanceof HTMLElement` (and Element/Node) walks the chain.
+    let object_proto = ctx.intrinsics().constructors().object().prototype();
+    let node_proto = JsObject::from_proto_and_data(object_proto, OrdinaryObject);
+    let element_proto = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
+    let html_element_proto = JsObject::from_proto_and_data(element_proto.clone(), OrdinaryObject);
+    for (name, proto) in [
+        ("Node", &node_proto),
+        ("Element", &element_proto),
+        ("HTMLElement", &html_element_proto),
+    ] {
+        let constructor = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_fn_ptr(|_, _, _| {
+                Err(JsNativeError::typ()
+                    .with_message("Illegal constructor")
+                    .into())
+            }),
+        )
+        .name(js_string!(name))
+        .constructor(true)
+        .build();
+        constructor.define_property_or_throw(
+            js_string!("prototype"),
+            PropertyDescriptor::builder().value(proto.clone()).build(),
+            ctx,
+        )?;
+        proto.define_property_or_throw(
+            js_string!("constructor"),
+            PropertyDescriptor::builder()
+                .value(constructor.clone())
+                .writable(true)
+                .configurable(true)
+                .build(),
+            ctx,
+        )?;
+        proto.define_property_or_throw(
+            JsSymbol::to_string_tag(),
+            PropertyDescriptor::builder()
+                .value(js_string!(name))
+                .configurable(true)
+                .build(),
+            ctx,
+        )?;
+        let constants: &[(&str, i32)] = match name {
+            "Node" => &[
+                ("ELEMENT_NODE", 1),
+                ("TEXT_NODE", 3),
+                ("COMMENT_NODE", 8),
+                ("DOCUMENT_NODE", 9),
+                ("DOCUMENT_TYPE_NODE", 10),
+                ("DOCUMENT_FRAGMENT_NODE", 11),
+            ],
+            "Element" | "HTMLElement" => &[("ELEMENT_NODE", 1)],
+            _ => &[],
+        };
+        for (k, v) in constants {
+            constructor.create_data_property_or_throw(js_string!(*k), JsValue::from(*v), ctx)?;
+        }
+        ctx.register_global_property(
+            js_string!(name),
+            constructor,
+            Attribute::WRITABLE | Attribute::CONFIGURABLE,
+        )?;
+    }
+    ctx.insert_data(DomPrototypes {
+        node: node_proto,
+        element: element_proto,
+        html_element: html_element_proto.clone(),
+    });
+    let prototypes = std::array::from_fn(|_| {
+        JsObject::from_proto_and_data(html_element_proto.clone(), OrdinaryObject)
+    });
     let date_time = ("dateTime", "datetime", DomString);
     let cite = ("cite", "cite", UsvUrl);
     let value = ("value", "value", DomString);

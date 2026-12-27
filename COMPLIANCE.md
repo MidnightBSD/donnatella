@@ -2000,3 +2000,34 @@ remaining script errors are missing DOM bindings (IntersectionObserver,
 matchMedia, MutationObserver, event constructors, fetch, URL, ...), not
 module syntax. Not yet supported: import maps, bare specifiers, JSON/CSS
 module attributes, top-level await across the load boundary.
+
+## Update: matchMedia, IntersectionObserver, DOM prototype chain
+
+- `window.matchMedia(query)` returns a MediaQueryList with live `matches`
+  (evaluated with the CSS media-query engine against the script viewport),
+  `media`, `onchange`, and `addEventListener`/`removeEventListener`/
+  `addListener`/`removeListener`. `JsEngine::pump_media_queries` (run from
+  the timer and animation-frame pumps) fires `change` when a resize flips
+  the result.
+- `IntersectionObserver` with `observe`/`unobserve`/`disconnect`/
+  `takeRecords`, `root`, `rootMargin` (px, 1-4 values) and `threshold`
+  (number or array). `JsEngine::pump_intersection_observers` measures
+  targets with the same on-demand layout `getBoundingClientRect` uses and
+  delivers entries (`isIntersecting`, `intersectionRatio`,
+  `boundingClientRect`/`intersectionRect`/`rootBounds` DOMRect-shaped
+  objects, `time`, `target`) on first observation and on state/threshold
+  changes. Root bounds are document coordinates at scroll 0; scroll
+  tracking is not yet wired.
+- `Node`/`Element`/`HTMLElement` are now real constructors with a
+  prototype chain (Node <- Element <- HTMLElement); generic elements root
+  at `HTMLElement.prototype`, text nodes at `Node.prototype`, and the
+  specialized interface prototypes (HTMLTableElement etc.) chain from
+  `HTMLElement.prototype`, so `instanceof` works across the hierarchy.
+  Node-type constants (ELEMENT_NODE ...) live on the constructors.
+- Added `performance.now()`/`timeOrigin`, scroll stubs (scrollTo/scrollBy/
+  scroll, scrollX/scrollY/pageXOffset/pageYOffset = 0) and an
+  `AbortController` stub (signal.aborted flips on abort()).
+
+apple.com script errors dropped from 7 to 4; the remainder are inside
+specific scripts (the globalfooter browserify prelude, inline-media module
+internals, one timer callback) and need per-script tracing.

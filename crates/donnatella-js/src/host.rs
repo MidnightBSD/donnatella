@@ -17,6 +17,36 @@ use donnatella_dom::{Document, NodeId};
 /// fetch function.
 pub type Loader = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 
+/// One registered `MediaQueryList` (see `observers.rs`). Listeners are
+/// traced so the GC keeps them alive.
+#[derive(Clone, Trace, Finalize)]
+pub(crate) struct MediaQueryListEntry {
+    pub list: JsObject,
+    #[unsafe_ignore_trace]
+    pub query: String,
+    #[unsafe_ignore_trace]
+    pub last_matches: bool,
+    pub listeners: Vec<JsValue>,
+}
+
+/// One registered `IntersectionObserver`.
+#[derive(Clone, Trace, Finalize)]
+pub(crate) struct IntersectionObserverEntry {
+    pub observer: JsObject,
+    pub callback: JsValue,
+    #[unsafe_ignore_trace]
+    pub root: Option<NodeId>,
+    #[unsafe_ignore_trace]
+    pub root_margin: [f64; 4],
+    #[unsafe_ignore_trace]
+    pub thresholds: Vec<f64>,
+    /// Observed element wrappers (traced); mapped back to NodeIds at pump.
+    pub targets: Vec<JsObject>,
+    /// Last delivered (isIntersecting, threshold-bucket) per target.
+    #[unsafe_ignore_trace]
+    pub last: HashMap<NodeId, (bool, usize)>,
+}
+
 /// The current image request reported by the front end.
 pub struct ImageRequest {
     pub url: String,
@@ -91,6 +121,9 @@ pub struct DomHost {
     /// exceptions: (level, text). Drained by the front end's devtools.
     #[unsafe_ignore_trace]
     pub console_log: std::sync::Mutex<Vec<(String, String)>>,
+    /// Registered MediaQueryLists and IntersectionObservers (observers.rs).
+    pub(crate) media_query_lists: GcRefCell<Vec<MediaQueryListEntry>>,
+    pub(crate) intersection_observers: GcRefCell<Vec<IntersectionObserverEntry>>,
 }
 
 impl DomHost {
@@ -132,11 +165,14 @@ impl DomHost {
             requester: RefCell::new(None),
             store,
             console_log: std::sync::Mutex::new(Vec::new()),
+            media_query_lists: GcRefCell::new(Vec::new()),
+            intersection_observers: GcRefCell::new(Vec::new()),
         })
     }
 
     /// Record a console message (level like "log"/"warn"/"error").
     pub fn push_console(&self, level: &str, msg: String) {
+        if std::env::var("DONNATELLA_DEBUG_SCRIPTS").is_ok() { eprintln!("[console.{}] {}", level, msg); }
         self.console_log.lock().unwrap().push((level.to_string(), msg));
     }
 

@@ -28,6 +28,7 @@ mod hashchange;
 mod history_state;
 mod popstate;
 pub mod module_loader;
+mod observers;
 mod xhr;
 
 use std::path::Path;
@@ -35,6 +36,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use boa_engine::builtins::promise::PromiseState;
+use boa_engine::object::builtins::JsArray;
+use boa_engine::object::JsObject;
 use boa_engine::{js_string, Context, JsResult, JsValue, Module, Source};
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
@@ -115,6 +118,7 @@ impl JsEngine {
             .build()?;
         bindings::install(&host, opaque_origin, &mut ctx)?;
         xhr::install(&host, &mut ctx)?;
+        observers::install(&host, &mut ctx)?;
         Ok(JsEngine { ctx, host })
     }
 
@@ -231,6 +235,8 @@ impl JsEngine {
     /// Run queued disclosure and canvas export tasks and due timers.
     /// Repeating timers (setInterval) are rescheduled.
     pub fn pump_timers(&mut self) -> JsResult<usize> {
+        self.pump_media_queries()?;
+        self.pump_intersection_observers()?;
         let toggles = self.host.doc.borrow_mut().take_details_toggles();
         let toggle_count = toggles.len();
         for (node, old, new) in toggles {
@@ -294,9 +300,206 @@ impl JsEngine {
         Ok(())
     }
 
+    /// Re-evaluate registered MediaQueryLists and fire `change` listeners
+    /// whose result flipped since the last pump (e.g. after a viewport
+    /// resize). Returns how many lists changed.
+    pub fn pump_media_queries(&mut self) -> JsResult<usize> {
+        let (w, h) = self.host.viewport();
+        let mut due = Vec::new();
+        {
+            let mut lists = self.host.media_query_lists.borrow_mut();
+            for entry in lists.iter_mut() {
+                let m = observers::media_matches(&entry.query, w, h);
+                if m != entry.last_matches {
+                    entry.last_matches = m;
+                    let onchange = entry
+                        .list
+                        .get(js_string!("onchange"), &mut self.ctx)
+                        .unwrap_or(JsValue::null());
+                    due.push((
+                        entry.list.clone(),
+                        entry.query.clone(),
+                        m,
+                        entry.listeners.clone(),
+                        onchange,
+                    ));
+                }
+            }
+        }
+        let mut fired = 0;
+        for (list, query, m, listeners, onchange) in due {
+            let event = JsObject::with_null_proto();
+            event.create_data_property_or_throw(
+                js_string!("type"),
+                js_string!("change"),
+                &mut self.ctx,
+            )?;
+            event.create_data_property_or_throw(js_string!("matches"), JsValue::from(m), &mut self.ctx)?;
+            event.create_data_property_or_throw(
+                js_string!("media"),
+                js_string!(query.as_str()),
+                &mut self.ctx,
+            )?;
+            let event = JsValue::from(event);
+            let this = JsValue::from(list);
+            for f in listeners.into_iter().chain(std::iter::once(onchange)) {
+                if let Some(cb) = f.as_callable() {
+                    if let Err(e) = cb.call(&this, std::slice::from_ref(&event), &mut self.ctx) {
+                        self.host.push_console("error", format!("Uncaught {e}"));
+                    }
+                }
+            }
+            fired += 1;
+        }
+        if fired > 0 {
+            self.ctx.run_jobs()?;
+        }
+        Ok(fired)
+    }
+
+    /// Measure observed targets with the on-demand layout and deliver
+    /// IntersectionObserver notifications whose state changed since the last
+    /// pump (first observation always delivers, per spec). Returns how many
+    /// observers fired.
+    pub fn pump_intersection_observers(&mut self) -> JsResult<usize> {
+        let count = self.host.intersection_observers.borrow().len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let boxes = self.host.element_boxes();
+        let (vw, vh) = self.host.viewport();
+        let time_ms = self.host.time_origin.elapsed().as_secs_f64() * 1000.0;
+        let mut fired = 0;
+        for i in 0..count {
+            // Compute notifications without holding the registry borrow
+            // across JS calls (callbacks may observe/disconnect).
+            let computed = {
+                let observers = self.host.intersection_observers.borrow();
+                let Some(entry) = observers.get(i) else {
+                    continue;
+                };
+                let root_rect = match entry.root {
+                    Some(node) => boxes.get(&node).map(|b| observers::Rect {
+                        x: b.x,
+                        y: b.y,
+                        w: b.width,
+                        h: b.height,
+                    }),
+                    None => Some(observers::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: vw,
+                        h: vh,
+                    }),
+                };
+                let Some(root_rect) = root_rect else {
+                    continue;
+                };
+                let root_rect = root_rect.expanded(entry.root_margin);
+                let mut notifications = Vec::new();
+                let mut new_last = entry.last.clone();
+                for target in &entry.targets {
+                    let Some(node) = observers::target_node(&self.host, target) else {
+                        continue;
+                    };
+                    let (bounding, intersection) = match boxes.get(&node) {
+                        Some(b) => {
+                            let bounding = observers::Rect {
+                                x: b.x,
+                                y: b.y,
+                                w: b.width,
+                                h: b.height,
+                            };
+                            let intersection = bounding.intersection(&root_rect);
+                            (bounding, intersection)
+                        }
+                        None => (
+                            observers::Rect {
+                                x: 0.0,
+                                y: 0.0,
+                                w: 0.0,
+                                h: 0.0,
+                            },
+                            None,
+                        ),
+                    };
+                    let is_intersecting = intersection.is_some();
+                    let area = bounding.w * bounding.h;
+                    let ratio = match &intersection {
+                        Some(ix) if area > 0.0 => ((ix.w * ix.h) / area).clamp(0.0, 1.0),
+                        Some(_) => 1.0,
+                        None => 0.0,
+                    };
+                    let bucket = entry.thresholds.iter().filter(|t| ratio >= **t).count();
+                    let state = (is_intersecting, bucket);
+                    if entry.last.get(&node) != Some(&state) {
+                        new_last.insert(node, state);
+                        notifications.push((
+                            target.clone(),
+                            is_intersecting,
+                            ratio,
+                            bounding,
+                            intersection,
+                        ));
+                    }
+                }
+                (
+                    entry.observer.clone(),
+                    entry.callback.clone(),
+                    root_rect,
+                    notifications,
+                    new_last,
+                )
+            };
+            let (observer_obj, callback, root_rect, notifications, new_last) = computed;
+            if notifications.is_empty() {
+                continue;
+            }
+            let mut entries = Vec::new();
+            for (target, is_intersecting, ratio, bounding, intersection) in &notifications {
+                entries.push(observers::intersection_entry_object(
+                    time_ms,
+                    target,
+                    *is_intersecting,
+                    *ratio,
+                    bounding,
+                    intersection.as_ref(),
+                    Some(&root_rect),
+                    &mut self.ctx,
+                )?);
+            }
+            let arr = JsArray::from_iter(entries.into_iter().map(JsValue::from), &mut self.ctx);
+            if let Some(cb) = callback.as_callable() {
+                let this = JsValue::from(observer_obj.clone());
+                let args = [JsValue::from(arr), this.clone()];
+                if let Err(e) = cb.call(&this, &args, &mut self.ctx) {
+                    self.host.push_console("error", format!("Uncaught {e}"));
+                }
+            }
+            // Write back state by identity: callbacks may have re-ordered
+            // the registry (observe/disconnect).
+            {
+                let mut observers = self.host.intersection_observers.borrow_mut();
+                if let Some(entry) = observers
+                    .iter_mut()
+                    .find(|e| JsObject::equals(&e.observer, &observer_obj))
+                {
+                    entry.last = new_last;
+                }
+            }
+            fired += 1;
+        }
+        if fired > 0 {
+            self.ctx.run_jobs()?;
+        }
+        Ok(fired)
+    }
+
     /// Run one snapshot's animation callbacks. Calls registered by these
     /// callbacks stay queued for the next frame.
     pub fn pump_animation_frame(&mut self) -> JsResult<()> {
+        self.pump_media_queries()?;
+        self.pump_intersection_observers()?;
         let timestamp = JsValue::from(self.host.time_origin.elapsed().as_secs_f64() * 1000.0);
         let ids: Vec<_> = self.host.animation_frames.borrow().iter().map(|(id, _)| *id).collect();
         for id in ids {
