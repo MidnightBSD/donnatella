@@ -5,6 +5,8 @@
 use crate::table_accessibility::{Table, TableWidget};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+#[cfg(feature = "media")]
+use std::sync::Arc;
 use std::time::Instant;
 
 use gtk4::glib;
@@ -89,7 +91,7 @@ pub struct WebViewImp {
     #[cfg(feature = "media")]
     media: RefCell<Option<crate::media::Player>>,
     #[cfg(feature = "media")]
-    media_request: RefCell<Option<crate::form_state::NodePath>>,
+    media_request: RefCell<Option<Arc<crate::media::Request>>>,
     table_models: RefCell<Vec<Table>>,
     table_widgets: RefCell<Vec<TableWidget>>,
     pub content_height: Cell<i32>,
@@ -392,9 +394,10 @@ impl WebView {
         self.queue_draw();
     }
 
-    pub(crate) fn toggle_media(&self, path: &[usize]) -> Result<Option<bool>, String> {
+    pub(crate) fn toggle_media(&self, request: &crate::media::Request) -> Result<Option<bool>, String> {
         let mut media = self.imp().media.borrow_mut();
-        if let Some(player) = media.as_mut().filter(|player| player.path == path) {
+        if let Some(player) = media.as_mut().filter(|player| player.request.same_resource(request)) {
+            self.imp().media_request.take();
             player.toggle()?;
             self.queue_draw();
             Ok(Some(player.playing))
@@ -403,27 +406,27 @@ impl WebView {
         }
     }
 
-    pub(crate) fn begin_media_request(&self, path: &[usize]) -> bool {
-        let mut request = self.imp().media_request.borrow_mut();
-        if request.as_deref() == Some(path) {
+    pub(crate) fn begin_media_request(&self, request: &Arc<crate::media::Request>) -> bool {
+        let mut pending = self.imp().media_request.borrow_mut();
+        if pending.as_ref() == Some(request) {
             return false;
         }
-        *request = Some(path.to_vec());
+        *pending = Some(request.clone());
         true
     }
 
-    pub(crate) fn take_media_request(&self, path: &[usize]) -> bool {
-        let mut request = self.imp().media_request.borrow_mut();
-        if request.as_deref() != Some(path) {
+    pub(crate) fn take_media_request(&self, request: &Arc<crate::media::Request>) -> bool {
+        let mut pending = self.imp().media_request.borrow_mut();
+        if !pending.as_ref().is_some_and(|current| Arc::ptr_eq(current, request)) {
             return false;
         }
-        request.take();
+        pending.take();
         true
     }
 
     pub(crate) fn start_media(
         &self,
-        request: crate::media::Request,
+        request: Arc<crate::media::Request>,
         bytes: Vec<u8>,
         bounds: [f64; 4],
     ) -> Result<(), String> {
@@ -433,10 +436,10 @@ impl WebView {
         Ok(())
     }
 
-    pub(crate) fn update_media_bounds(&self, bounds: impl FnOnce(&[usize]) -> Option<[f64; 4]>) {
+    pub(crate) fn update_media_bounds(&self, bounds: impl FnOnce(&crate::media::Request) -> Option<[f64; 4]>) {
         let mut media = self.imp().media.borrow_mut();
         if let Some(player) = media.as_mut() {
-            if let Some(bounds) = bounds(&player.path) {
+            if let Some(bounds) = bounds(&player.request) {
                 player.bounds = bounds;
             } else {
                 media.take();

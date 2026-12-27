@@ -1036,8 +1036,10 @@ The GTK browser's optional `media` feature uses GStreamer to play
 self-contained audio and video resources. Build it with
 `cargo build --locked -p donnatella-browser --features media` and install
 the GStreamer plugins needed for the desired codecs. A click on a media
-element with `controls` starts or pauses playback. The browser handles
-direct `src` and child `source` URLs, feeds downloaded bytes through
+element with `controls` starts or pauses playback when the page's click
+handlers allow it. The browser resolves direct `src` and child `source`
+URLs against the document base. A completed fetch is discarded if a newer
+request replaced it or the original element or source changed. The browser feeds downloaded bytes through
 `appsrc`, and composites video frames from `appsink` in the GTK page.
 It honors initial `muted` and `loop` attributes. Playback is stopped
 when leaving the page. Only one player per page is active at a time.
@@ -1060,6 +1062,8 @@ track selection, cue styling, and text-track DOM APIs are open.
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
 after their cue ended. Both file and loopback HTTP fixtures passed.
+An isolated loopback fixture canceled the first click without fetching the
+video. A subsequent click fetched the video through `<base>` and decoded it.
 
 Scripts can identify the audio, video, source, and track DOM interfaces and
 read or write their reflected content attributes. Audio and video share the

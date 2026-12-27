@@ -9,18 +9,29 @@ use gstreamer_app::{AppSink, AppSrc, AppSrcCallbacks, AppStreamType};
 use gstreamer_video::{prelude::VideoFrameExt, VideoFrameRef, VideoInfo};
 use gtk4::{gdk, glib, graphene, prelude::*};
 
-use crate::form_state::{node_path, NodePath};
+use crate::form_state::disclosure_visible;
 
 mod captions;
 
-#[derive(Clone)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct Request {
-    pub(crate) path: NodePath,
+    node: NodeId,
     urls: Vec<Url>,
     kind: Kind,
     muted: bool,
     looped: bool,
     caption_url: Option<Url>,
+}
+
+impl Request {
+    pub(crate) fn current_node(&self, doc: &Document) -> Option<NodeId> {
+        let current = request(doc, self.node)?;
+        self.same_resource(&current).then_some(self.node)
+    }
+
+    pub(crate) fn same_resource(&self, other: &Self) -> bool {
+        self.node == other.node && self.urls == other.urls && self.kind == other.kind
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +43,10 @@ enum Kind {
 /// Find supported media at the hit node without consuming clicks on links or
 /// fallback descendants inside the element.
 pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
+    if !doc.is_live_node(node) || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+        || !disclosure_visible(doc, node) {
+        return None;
+    }
     let initial = node;
     let mut node = node;
     // Fallback links and controls keep their normal interaction.
@@ -67,12 +82,13 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
     if !embedded && !doc.has_attribute(node, "controls") {
         return None;
     }
-    let base = Url::parse(doc.url.as_deref()?).ok()?;
+    let origin = Url::parse(doc.url.as_deref()?).ok()?;
+    let base = donnatella_render::resolve_document_base(doc, Some(&origin)).unwrap_or_else(|| origin.clone());
     let source = |value: &str| {
         let url = base.join(value.trim()).ok()?;
         match url.scheme() {
             "http" | "https" | "data" => Some(url),
-            "file" if base.scheme() == "file" => Some(url),
+            "file" if origin.scheme() == "file" => Some(url),
             _ => None,
         }
     };
@@ -98,13 +114,13 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
         return None;
     }
     Some(Request {
-        path: node_path(doc, node),
+        node,
         urls,
         kind,
         muted: doc.has_attribute(node, "muted"),
         looped: doc.has_attribute(node, "loop"),
         caption_url: if !embedded && kind == Kind::Video {
-            captions::default_track(doc, node, &base)
+            captions::default_track(doc, node, &origin)
         } else {
             None
         },
@@ -194,7 +210,7 @@ fn attach_source(source: &AppSrc, bytes: Arc<[u8]>) {
 pub(crate) struct Player {
     pipeline: gst::Element,
     sink: AppSink,
-    pub(crate) path: NodePath,
+    pub(crate) request: Arc<Request>,
     pub(crate) bounds: [f64; 4],
     pub(crate) texture: Option<gdk::MemoryTexture>,
     pub(crate) playing: bool,
@@ -208,7 +224,7 @@ pub(crate) struct Player {
 
 impl Player {
     pub(crate) fn start(
-        request: Request,
+        request: Arc<Request>,
         bytes: Vec<u8>,
         bounds: [f64; 4],
     ) -> Result<Self, String> {
@@ -242,7 +258,7 @@ impl Player {
         let mut player = Self {
             pipeline,
             sink,
-            path: request.path,
+            request: request.clone(),
             bounds,
             texture: None,
             playing: false,
@@ -254,7 +270,7 @@ impl Player {
             caption_text: String::new(),
         };
         player.toggle()?;
-        if let Some(url) = request.caption_url {
+        if let Some(url) = request.caption_url.clone() {
             let (sender, receiver) = mpsc::channel();
             crate::spawn_worker(move || {
                 let _ = sender.send(captions::fetch(&url));
@@ -467,6 +483,27 @@ mod tests {
         );
         assert_eq!(direct.urls.len(), 1);
         assert!(!is_media_file(b"#EXTM3U"));
+    }
+
+    #[test]
+    fn media_resolves_base_and_rejects_stale_or_replaced_elements() {
+        let mut doc = donnatella_html::parse("<!doctype html><base href='/assets/'><video id=v controls src=movie.webm></video>");
+        doc.url = Some("https://example.test/media/page.html".into());
+        let node = doc.get_element_by_id("v").unwrap();
+        let original = request(&doc, node).unwrap();
+        assert_eq!(original.urls[0].to_string(), "https://example.test/assets/movie.webm");
+        assert_eq!(original.current_node(&doc), Some(node));
+        doc.set_attribute(node, "src", "changed.webm");
+        assert_eq!(original.current_node(&doc), None);
+        doc.set_attribute(node, "src", "movie.webm");
+        let replacement = doc.clone_node(node, true);
+        let parent = doc.parent(node).unwrap();
+        doc.insert_before(parent, replacement, Some(node));
+        doc.detach(node);
+        assert_eq!(original.current_node(&doc), None);
+        let base = doc.get_elements_by_tag_name("base")[0];
+        doc.set_attribute(base, "href", "file:///tmp/");
+        assert!(request(&doc, replacement).is_none());
     }
 
     #[test]

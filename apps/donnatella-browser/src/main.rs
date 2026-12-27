@@ -114,7 +114,7 @@ enum InboxMsg {
     MediaLoaded {
         tab_id: usize,
         navigation: u64,
-        request: media::Request,
+        request: Arc<media::Request>,
         bytes: Result<Vec<u8>, String>,
     },
     /// A script navigated via `location.href` / `location.assign`.
@@ -905,13 +905,14 @@ fn build_ui(app: &Application) {
                         let tab = tabs.borrow().iter().find(|t| t.id == tab_id).cloned();
                         let Some(tab) = tab else { continue };
                         if tab.page.borrow().navigation_seq != navigation
-                            || !tab.webview.take_media_request(&request.path)
+                            || !tab.webview.take_media_request(&request)
                         {
                             continue;
                         }
+                        let Some(node) = with_document(&tab.page, |doc| request.current_node(doc)).flatten() else {
+                            continue;
+                        };
                         let result = bytes.and_then(|bytes| {
-                            let node = with_document(&tab.page, |doc| path_to_node(doc, &request.path))
-                                .flatten().ok_or_else(|| "Media element is no longer present".to_owned())?;
                             let bounds = control_rect(&tab.page, node)
                                 .ok_or_else(|| "Media element is no longer visible".to_owned())?;
                             tab.webview.start_media(request, bytes, [bounds.0, bounds.1, bounds.2, bounds.3])
@@ -990,8 +991,8 @@ fn build_ui(app: &Application) {
                                 scroll_to_fragment(&tab, height, scroll);
                             }
                             #[cfg(feature = "media")]
-                            tab.webview.update_media_bounds(|path| {
-                                let id = with_document(&tab.page, |doc| path_to_node(doc, path)).flatten()?;
+                            tab.webview.update_media_bounds(|request| {
+                                let id = with_document(&tab.page, |doc| request.current_node(doc)).flatten()?;
                                 let (x, y, width, height) = control_rect(&tab.page, id)?;
                                 Some([x, y, width, height])
                             });
@@ -3949,33 +3950,6 @@ fn handle_click(
     if with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false) {
         set_frame_focus(page, widget, None);
     }
-    #[cfg(feature = "media")]
-    if let Some(request) = with_document(page, |doc| {
-        if doc.dialog_allows_interaction(hit) {
-            media::request(doc, hit)
-        } else {
-            None
-        }
-    }).flatten() {
-        match widget.toggle_media(&request.path) {
-            Ok(Some(playing)) => status.set_label(if playing { "Playing media" } else { "Media paused" }),
-            Err(error) => status.set_label(&error),
-            Ok(None) if widget.begin_media_request(&request.path) => {
-                let state = page.borrow();
-                let tab_id = state.tab_id;
-                let navigation = state.navigation_seq;
-                status.set_label("Loading media");
-                spawn_worker(move || {
-                    let bytes = media::fetch(&request);
-                    inbox().lock().unwrap().push(InboxMsg::MediaLoaded {
-                        tab_id, navigation, request, bytes,
-                    });
-                });
-            }
-            Ok(None) => (),
-        }
-        return;
-    }
     let interactive = with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false);
     if !interactive || !offer_to_page(page, Activation::Click { hit, x, y }) {
         click_default(page, widget, hit, x, y, url_entry, status);
@@ -3992,6 +3966,34 @@ fn click_default(
     url_entry: &Entry,
     status: &Label,
 ) {
+    #[cfg(feature = "media")]
+    if let Some(request) = with_document(page, |doc| {
+        if doc.dialog_allows_interaction(hit) {
+            media::request(doc, hit)
+        } else {
+            None
+        }
+    }).flatten() {
+        let request = Arc::new(request);
+        match widget.toggle_media(&request) {
+            Ok(Some(playing)) => status.set_label(if playing { "Playing media" } else { "Media paused" }),
+            Err(error) => status.set_label(&error),
+            Ok(None) if widget.begin_media_request(&request) => {
+                let state = page.borrow();
+                let tab_id = state.tab_id;
+                let navigation = state.navigation_seq;
+                status.set_label("Loading media");
+                spawn_worker(move || {
+                    let bytes = media::fetch(&request);
+                    inbox().lock().unwrap().push(InboxMsg::MediaLoaded {
+                        tab_id, navigation, request, bytes,
+                    });
+                });
+            }
+            Ok(None) => (),
+        }
+        return;
+    }
     let action = with_document(page, |doc| {
         if !doc.dialog_allows_interaction(hit) {
             return ControlAction::None;
