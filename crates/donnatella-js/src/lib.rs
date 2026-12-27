@@ -24,6 +24,7 @@ pub mod host;
 mod style;
 mod geometry;
 mod events;
+mod hashchange;
 mod xhr;
 
 use std::rc::Rc;
@@ -279,6 +280,11 @@ impl JsEngine {
     /// document-level listeners).
     pub fn dispatch_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
         dispatch_event(&mut self.ctx, &self.host, node, ty)
+    }
+
+    /// Dispatch a trusted fragment change to this realm's window.
+    pub fn dispatch_hashchange(&mut self, old_url: &str, new_url: &str) -> JsResult<()> {
+        hashchange::dispatch(&mut self.ctx, &self.host, old_url, new_url)
     }
 
     /// Complete selected image requests through the front end's paint loader.

@@ -1406,10 +1406,16 @@ same interaction. Network children cannot navigate to local files, even
 through HTTP redirects. Isolated GTK fixtures verified initial assignment
 in a sandboxed `srcdoc`, deferred navigation in an HTML4 frame, replacement
 after a native fragment, and fragment navigation across resize of a POST
-receipt. Child history and hash-change events remain open, so assign and
-replace use the same navigation path. Child storage and network APIs,
-cross-frame window access, nested browsing contexts, scrollbars, and
-draggable borders remain open.
+receipt. A committed child fragment change queues a trusted
+`HashChangeEvent` on the child window with its previous and new URLs.
+Both native fragment links and scripted location changes dispatch it.
+Initial fragments, unchanged fragments, and changes superseded before
+commit do not dispatch an event. Isolated GTK fixtures verified both
+Window handler forms, URL pairs, a subsequent fragment change from an
+event handler, and unchanged POST request counts across resize. Child
+history remains open, so assign and replace use the same navigation path.
+Child storage and network APIs, cross-frame window access, nested
+browsing contexts, scrollbars, and draggable borders remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open

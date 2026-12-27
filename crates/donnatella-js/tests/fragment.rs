@@ -50,3 +50,52 @@ fn assigning_window_location_keeps_the_location_object_and_uses_the_document_bas
     engine.eval("location.href = 'file:///private'").unwrap();
     assert_eq!(engine.take_navigation(), None);
 }
+
+#[test]
+fn trusted_hashchange_targets_only_the_window_and_reports_both_urls() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<title>fragment</title>")).unwrap();
+    engine.eval(r#"
+        let captured, count = 0, documentCount = 0, removedCount = 0, once = 0;
+        const removed = () => { ++removedCount; };
+        window.addEventListener('hashchange', removed);
+        window.removeEventListener('hashchange', removed);
+        document.addEventListener('hashchange', () => { ++documentCount; });
+        window.addEventListener('hashchange', () => { ++once; }, { once: true });
+        window.onhashchange = function (event) {
+            ++count;
+            event.preventDefault();
+            if (this === window && event instanceof HashChangeEvent && event instanceof Event &&
+                event.isTrusted && event.target === window && event.currentTarget === window &&
+                event.eventPhase === 2 && !event.bubbles && !event.cancelable && !event.defaultPrevented)
+            {
+                captured = event;
+            }
+        };
+    "#).unwrap();
+    engine
+        .dispatch_hashchange(
+            "https://example.test/frame#a",
+            "https://example.test/frame#b",
+        )
+        .unwrap();
+    engine
+        .dispatch_hashchange(
+            "https://example.test/frame#b",
+            "https://example.test/frame#c",
+        )
+        .unwrap();
+    assert!(
+        engine
+            .eval(
+                r#"
+        count === 2 && documentCount === 0 && removedCount === 0 && once === 1 &&
+        captured.type === 'hashchange' && captured.currentTarget === null &&
+        captured.eventPhase === 0 && captured.oldURL === 'https://example.test/frame#b' &&
+        captured.newURL === 'https://example.test/frame#c' &&
+        (new HashChangeEvent('change', { oldURL: 'old', newURL: 'new' })).newURL === 'new'
+    "#
+            )
+            .unwrap()
+            .to_boolean()
+    );
+}

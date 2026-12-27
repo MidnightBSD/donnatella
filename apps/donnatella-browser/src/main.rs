@@ -1554,7 +1554,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     match command {
                         Ok(PageCmd::Render(next)) => { request = next; break; }
                         Ok(PageCmd::FragmentUrl(url)) => doc.set_url(Some(url)),
-                        Ok(PageCmd::ChildFragmentUrl(node, token, url)) => children.commit_fragment(node, &token, url),
+                        Ok(PageCmd::ChildFragmentUrl(node, token, url)) => {
+                            let dirty = commit_child_fragment(tab_id, navigation, &doc, &frame_state, &mut children,
+                                frames::Focus::Frameset(node), token, url);
+                            if dirty && !repaint {
+                                repaint = true;
+                                inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
+                            }
+                        }
                         Ok(PageCmd::Activate(..)) => {}
                         Ok(PageCmd::ChildInteraction(target, action)) => {
                             dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action);
@@ -1737,7 +1744,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::ChildFragmentUrl(node, token, url)) => {
-                        children.commit_fragment(node, &token, url);
+                        repaint |= commit_child_fragment(tab_id, navigation, &engine.host.doc.borrow(), &iframe_state,
+                            &mut children, frames::Focus::Inline(node), token, url);
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation)) => {
@@ -2052,6 +2060,34 @@ fn dispatch_child_interaction(
     if let Some((result, location)) = children.interact(node, &target.token, action) {
         inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, location });
     }
+}
+
+fn commit_child_fragment(
+    tab_id: usize,
+    navigation: u64,
+    parent: &Document,
+    state: &Mutex<frames::FrameState>,
+    children: &mut child_runtime::ChildDocuments,
+    source: frames::Focus,
+    token: Arc<()>,
+    url: String,
+) -> bool {
+    let node = source.node();
+    let current = {
+        let state = state.lock().unwrap();
+        state.has_child_document(node, &token)
+            && state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
+    };
+    if !current {
+        return false;
+    }
+    let dirty = children.commit_fragment(node, &token, url);
+    let make_source = match source {
+        frames::Focus::Frameset(_) => frames::Focus::Frameset as fn(NodeId) -> frames::Focus,
+        frames::Focus::Inline(_) => frames::Focus::Inline,
+    };
+    report_child_navigations(tab_id, navigation, parent, state, children, make_source);
+    dirty
 }
 
 fn report_child_navigations(
@@ -3099,12 +3135,16 @@ fn present_child_fragments(tab: &Tab) {
         (page.frames.clone(), page.iframe_frames.clone(), page.live.as_ref().map(|live| live.sender.clone()))
     };
     for state in [frames, iframes] {
+        let mut committed = Vec::new();
         let surfaces = frame_scroll::repaint_fragments(&mut state.lock().unwrap(), |node, token, url| {
-            if let Some(worker) = &worker {
-                let _ = worker.send(PageCmd::ChildFragmentUrl(node, token, url));
-            }
+            committed.push((node, token, url));
         });
         show_frame_repaint(&tab.webview, surfaces);
+        if let Some(worker) = &worker {
+            for (node, token, url) in committed {
+                let _ = worker.send(PageCmd::ChildFragmentUrl(node, token, url));
+            }
+        }
     }
 }
 

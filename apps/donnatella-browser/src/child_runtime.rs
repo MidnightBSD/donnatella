@@ -62,6 +62,9 @@ struct Child {
     source: Arc<str>,
     document: ChildDocument,
     viewport: [u32; 2],
+    /// Last URL accepted by the browser. The live DOM may already have a
+    /// different hash when a script assigns Location.hash.
+    committed_url: String,
     token: Arc<()>,
     events: child_events::State,
 }
@@ -158,7 +161,8 @@ impl Child {
             );
             (document, markup)
         };
-        let security_url = document.url.clone().unwrap_or_default();
+        let committed_url = document.url.clone().unwrap_or_default();
+        let security_url = committed_url.clone();
         let engine = key
             .scripts
             .enabled
@@ -195,6 +199,7 @@ impl Child {
             source: markup,
             document,
             viewport,
+            committed_url,
             token: Arc::default(),
             events: child_events::State::default(),
         })
@@ -234,6 +239,10 @@ impl Child {
         document.container_frame_margin_height = margins.1.map(str::to_owned);
         document
     }
+}
+
+fn fragment(url: &str) -> Option<&str> {
+    url.split_once('#').map(|(_, fragment)| fragment)
 }
 
 fn report(engine: &JsEngine) {
@@ -324,25 +333,29 @@ impl ChildDocuments {
             .collect()
     }
 
-    /// A native fragment keeps the same runtime and updates its Location.
-    pub(crate) fn commit_fragment(&self, node: NodeId, token: &Arc<()>, url: String) {
-        let Some(child) = self.slots.get(&node) else {
-            return;
+    /// Deliver the fragment change acknowledged by the UI, still on the
+    /// original document. The view may have repainted before this task ran.
+    pub(crate) fn commit_fragment(&mut self, node: NodeId, token: &Arc<()>, url: String) -> bool {
+        let Some(child) = self.slots.get_mut(&node) else {
+            return false;
         };
-        if !Arc::ptr_eq(&child.token, token) {
-            return;
-        }
-        let Some(engine) = child.document.engine() else {
-            return;
-        };
-        let mut doc = engine.host.doc.borrow_mut();
-        if doc
-            .url
-            .as_deref()
-            .is_some_and(|current| crate::fragment::same_document(current, &url))
+        if !Arc::ptr_eq(&child.token, token)
+            || !crate::fragment::same_document(&child.committed_url, &url)
         {
-            doc.set_url(Some(url));
+            return false;
         }
+        let Some(engine) = child.document.engine_mut() else {
+            return false;
+        };
+        let old_url = std::mem::replace(&mut child.committed_url, url);
+        let new_url = &child.committed_url;
+        engine.host.doc.borrow_mut().set_url(Some(new_url.clone()));
+        if fragment(&old_url) == fragment(new_url) {
+            return false;
+        }
+        let _ = engine.dispatch_hashchange(&old_url, new_url);
+        report(engine);
+        engine.take_dirty()
     }
 
     pub(crate) fn render(
@@ -417,7 +430,11 @@ mod tests {
             Some(EmbeddedResponse {
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
-                body: b"<div id=next></div><script>location.assign('#next')</script>".to_vec(),
+                body: br#"<div id=next></div><script>
+                let seen = [];
+                window.onhashchange = event => seen.push([event.oldURL, event.newURL, location.hash]);
+                location.hash = '#next';
+            </script>"#.to_vec(),
             })
         };
         let request = "https://example.test/child";
@@ -444,32 +461,38 @@ mod tests {
         assert_eq!(pending[0].url, "https://example.test/child#next");
         assert!(children.take_navigations(|_, _| true).is_empty());
 
+        let engine = children
+            .slots
+            .get_mut(&1)
+            .unwrap()
+            .document
+            .engine_mut()
+            .unwrap();
+        assert!(engine.eval("seen.length === 0").unwrap().to_boolean());
         children.commit_fragment(1, &token, "https://example.test/child#next".into());
-        let old = &children.slots[&1];
-        assert!(
-            old.document
-                .engine()
-                .unwrap()
-                .host
-                .doc
-                .borrow()
-                .fragment_target()
-                .is_some()
-        );
+        children.commit_fragment(1, &token, "https://example.test/child#next".into());
+        let engine = children
+            .slots
+            .get_mut(&1)
+            .unwrap()
+            .document
+            .engine_mut()
+            .unwrap();
+        assert!(engine.host.doc.borrow().fragment_target().is_some());
+        assert!(engine.eval("seen.length === 1 &&
+            seen[0].join(' ') === 'https://example.test/child https://example.test/child#next #next'")
+            .unwrap().to_boolean());
         let replacement = render(&mut children, 1);
         assert!(!Arc::ptr_eq(&replacement, &token));
         children.commit_fragment(1, &token, "https://example.test/child#next".into());
-        assert!(
-            children.slots[&1]
-                .document
-                .engine()
-                .unwrap()
-                .host
-                .doc
-                .borrow()
-                .fragment_target()
-                .is_none()
-        );
+        let engine = children
+            .slots
+            .get_mut(&1)
+            .unwrap()
+            .document
+            .engine_mut()
+            .unwrap();
+        assert!(engine.eval("seen.length === 0").unwrap().to_boolean());
     }
 
     #[test]

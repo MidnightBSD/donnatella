@@ -1750,21 +1750,40 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     let session_storage = make_storage_object(&cap, true, ctx)?;
     ctx.register_global_property(js_string!("sessionStorage"), JsValue::from(session_storage), Attribute::all())?;
 
-    // window event handlers delegate to document-level listeners
+    // Events exposed on the window use the shared listener registry.
     ctx.register_global_callable(
         js_string!("addEventListener"),
         2,
-        NativeFunction::from_copy_closure_with_captures(doc_add_event_listener, cap.clone()),
+        NativeFunction::from_copy_closure_with_captures(window_add_event_listener, cap.clone()),
     )?;
     ctx.register_global_callable(
         js_string!("removeEventListener"),
         2,
-        NativeFunction::from_copy_closure_with_captures(doc_remove_event_listener, cap.clone()),
+        NativeFunction::from_copy_closure_with_captures(window_remove_event_listener, cap.clone()),
     )?;
     ctx.register_global_callable(
         js_string!("dispatchEvent"),
         1,
         NativeFunction::from_copy_closure_with_captures(doc_dispatch_event, cap.clone()),
+    )?;
+
+    global.define_property_or_throw(
+        js_string!("onhashchange"),
+        PropertyDescriptor::builder()
+            .get(nf(NativeFunction::from_copy_closure_with_captures(
+                |_, _, cap: &Cap, _| Ok(cap.host.element_handler(crate::hashchange::WINDOW_TARGET, "hashchange")),
+                cap.clone(),
+            ), ctx))
+            .set(nf(NativeFunction::from_copy_closure_with_captures(
+                |_, args, cap: &Cap, _| {
+                    cap.host.set_element_handler(crate::hashchange::WINDOW_TARGET, "hashchange",
+                        args.first().cloned().unwrap_or_else(JsValue::null));
+                    Ok(JsValue::undefined())
+                },
+                cap.clone(),
+            ), ctx))
+            .enumerable(true).configurable(true).build(),
+        ctx,
     )?;
 
     // getComputedStyle: measured box values, else the inline style
@@ -1855,6 +1874,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     // Event constructor: function Event(type) { this.type = type }
     ctx.register_global_callable(js_string!("Event"), 1, NativeFunction::from_fn_ptr(event_ctor))?;
     crate::toggle_event::install(ctx)?;
+    crate::hashchange::install(ctx)?;
 
     Ok(document)
 }
@@ -2052,10 +2072,22 @@ fn append_fragment_to_body(host: &Rc<DomHost>, html: &str) {
 }
 
 fn doc_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    add_event_listener(args, cap, ctx, false)
+}
+
+fn window_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    add_event_listener(args, cap, ctx, true)
+}
+
+fn listener_target(window: bool, kind: &str) -> NodeId {
+    if window && kind == "hashchange" { crate::hashchange::WINDOW_TARGET } else { DOCUMENT_NODE }
+}
+
+fn add_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
         let once = listener_once(args.get(2), ctx)?;
-        cap.host.add_listener(DOCUMENT_NODE, &ty, f.clone(), once);
+        cap.host.add_listener(listener_target(window, &ty), &ty, f.clone(), once);
     }
     Ok(JsValue::undefined())
 }
@@ -2177,9 +2209,17 @@ fn doc_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut C
 }
 
 fn doc_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    remove_event_listener(args, cap, ctx, false)
+}
+
+fn window_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    remove_event_listener(args, cap, ctx, true)
+}
+
+fn remove_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        cap.host.remove_listener(DOCUMENT_NODE, &ty, f);
+        cap.host.remove_listener(listener_target(window, &ty), &ty, f);
     }
     Ok(JsValue::undefined())
 }
