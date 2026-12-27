@@ -2161,3 +2161,58 @@ module attributes, top-level await across the load boundary.
 apple.com script errors dropped from 7 to 4; the remainder are inside
 specific scripts (the globalfooter browserify prelude, inline-media module
 internals, one timer callback) and need per-script tracing.
+
+## Update: script error tracing, reflection, observers, events (apple.com 7 -> 0 errors)
+
+- **Error tracing**: classic scripts evaluate with their URL as the boa
+  source path (`eval_named`), so uncaught errors and their `.stack` traces
+  name the file and line/column, including inside later timer/event
+  callbacks. `report_error` appends the JS stack to the console message.
+- **Attribute reflection**: present content attributes get live
+  getter/setter accessors on the element wrapper (camelCase property names,
+  `data-*` excluded), so `el.hreflang`, `el.sandbox`, ... read and write
+  through to the DOM. A live `dataset` snapshot getter backs `data-*`.
+- **`DOMMatrix` stub** (`matrix.rs`): parses `none`/`matrix()`/`matrix3d()`/
+  `translate*`/`scale*`, exposes `a`-`f`, `m11`-`m44` (m41/m42 = 2D
+  translation), `is2D`/`isIdentity` and chainable approximate arithmetic
+  methods. Instances root at a real `DOMMatrix.prototype` so
+  `instanceof DOMMatrix` works. Transform *arithmetic* is approximate.
+- **`NodeList` global**: `querySelectorAll`/`childNodes` results are arrays
+  rooted at `NodeList.prototype` (which chains from `Array.prototype`, so
+  `forEach`/`map`/spread keep working — a deliberate superset of the spec,
+  where NodeList is not an Array). `item(i)` returns null out of range.
+  `HTMLCollection` already existed for class/table collections.
+- **`ResizeObserver`**: constructor with callback, `observe`/`unobserve`/
+  `disconnect`/`takeRecords`; `JsEngine::pump_resize_observers` (run from
+  the timer and animation-frame pumps) delivers the initial notification
+  after `observe` and on box-size changes. Entries carry `target`,
+  `contentRect` and `borderBoxSize`/`contentBoxSize`; all report the layout
+  border box (content/padding boxes are not tracked separately).
+  `IntersectionObserver` and `ResizeObserver` instances now root at real
+  prototypes, so `instanceof` works for both.
+- **`Event`/`CustomEvent` constructors** with real prototypes
+  (`CustomEvent.prototype` chains from `Event.prototype`): `type`,
+  `bubbles`/`cancelable`/`composed` options, `detail`, `target`/
+  `currentTarget`, `preventDefault` (respects `cancelable`),
+  `stopPropagation`, `timeStamp`. `dispatchEvent(event)` now accepts event
+  objects (the legacy string form still works), sets `target` (window for
+  `window.dispatchEvent`, the cached document wrapper for
+  `document.dispatchEvent`, the element otherwise) and `currentTarget`,
+  calls listeners, and returns false when a cancelable event was
+  prevented. Propagation is still target + document listeners only — no
+  capture phase, no full bubble path for script-dispatched events.
+- **Focus model**: `element.focus()`/`blur()` track the focused node on the
+  host and dispatch `focus`/`focusin`/`blur`/`focusout`;
+  `document.activeElement` returns the focused element, else `<body>`,
+  else null; `document.hasFocus()` returns true. There is no real
+  keyboard-focus ring or tab-order navigation yet.
+
+With these, apple.com's scripts run with **zero uncaught errors** (down
+from 7): the gallery's `instanceof DOMMatrix`/`NodeList` checks, the
+global header's `ResizeObserver` font-size observer, and the homepage's
+`CustomEvent` text-zoom dispatch all work. Remaining apple.com rendering
+gaps are layout/paint issues (flexbox/grid coverage, lazy-loaded images,
+SF Pro webfonts blocked by Akamai for non-browser UAs, woff2 unsupported),
+not script errors. Still missing bindings include MutationObserver, fetch,
+URL/URLSearchParams, DOMParser, CSS.supports, FormData, FileReader,
+customElements and MouseEvent/KeyboardEvent constructors.

@@ -231,6 +231,140 @@ pub(crate) fn js_to_node_in(v: &JsValue, host: &Rc<DomHost>) -> Option<NodeId> {
 
 // Each cached wrapper owns its identity, so the address remains unique for
 // as long as the wrapper is cached. Moving a node does not change this key.
+
+/// Capture for reflected-attribute accessors. Holds the node's stable
+/// identity (like every retained capture) so the accessor keeps working if
+/// the node is relocated; the attribute name rides along.
+#[derive(Clone, Trace, Finalize)]
+struct AttrCap {
+    capture: ElementCapture,
+    name: JsString,
+}
+
+/// Map a content-attribute name to its reflected JS property name:
+/// dashed names camelCase (`accept-charset` -> `acceptCharset`), `data-*`
+/// attributes are excluded (they back `dataset` instead).
+fn js_property_name(attribute: &str) -> String {
+    if attribute.starts_with("data-") || attribute.contains(':') {
+        return String::new();
+    }
+    let mut out = String::with_capacity(attribute.len());
+    let mut upper = false;
+    for c in attribute.chars() {
+        if c == '-' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Define a live reflected accessor for one content attribute (getter reads
+/// the attribute through, setter writes it). Skips names the prototype
+/// chain already provides. Used both at wrap time and when setAttribute
+/// introduces a new attribute after the element was wrapped.
+fn define_reflected_accessor(
+    obj: &JsObject,
+    host: &Rc<DomHost>,
+    node: NodeId,
+    attr_name: &str,
+    prop: &str,
+    ctx: &mut Context,
+) -> JsResult2<()> {
+    if prop.is_empty() || obj.has_property(js_string!(prop), ctx).unwrap_or(true) {
+        return Ok(());
+    }
+    let name = js_string!(attr_name);
+    let capture = ElCap::new(host.clone(), node).capture();
+    let getter = nf(
+        NativeFunction::from_copy_closure_with_captures(
+            |_t, _args, cap: &AttrCap, _ctx| {
+                let el = cap.capture.resolved();
+                let value = el
+                    .host
+                    .doc
+                    .borrow()
+                    .get_attribute(el.node, &cap.name.to_std_string_escaped())
+                    .unwrap_or("")
+                    .to_string();
+                Ok(JsValue::from(js_string!(value.as_str())))
+            },
+            AttrCap {
+                capture: capture.clone(),
+                name: name.clone(),
+            },
+        ),
+        ctx,
+    );
+    let setter = nf(
+        NativeFunction::from_copy_closure_with_captures(
+            |_t, args: &[JsValue], cap: &AttrCap, ctx: &mut Context| {
+                let el = cap.capture.resolved();
+                let value = args
+                    .first()
+                    .map(|v| v.to_string(ctx).map(|s| s.to_std_string_escaped()))
+                    .transpose()?
+                    .unwrap_or_default();
+                el.host.doc.borrow_mut().set_attribute(
+                    el.node,
+                    &cap.name.to_std_string_escaped(),
+                    &value,
+                );
+                el.host.mark_dirty();
+                Ok(JsValue::undefined())
+            },
+            AttrCap { capture, name },
+        ),
+        ctx,
+    );
+    define_accessor(obj, prop, getter, Some(setter), ctx)
+}
+
+/// `data-foo-bar` -> `fooBar` for the `dataset` getter.
+fn dataset_key(attribute: &str) -> Option<String> {
+    let rest = attribute.strip_prefix("data-")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(rest.len());
+    let mut upper = false;
+    for c in rest.chars() {
+        if c == '-' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// `element.dataset`: a fresh snapshot object built from the element's
+/// current `data-*` attributes on every access (writes to the snapshot do
+/// not persist — a deviation from the live DOMStringMap).
+fn el_dataset(_t: &JsValue, _args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let obj = JsObject::with_object_proto(ctx.intrinsics());
+    let doc = cap.host.doc.borrow();
+    if let Some(attrs) = doc.attributes(cap.node) {
+        for attr in attrs {
+            if let Some(key) = dataset_key(&attr.name) {
+                obj.create_data_property_or_throw(
+                    js_string!(key.as_str()),
+                    JsValue::from(js_string!(attr.value.as_str())),
+                    ctx,
+                )?;
+            }
+        }
+    }
+    Ok(JsValue::from(obj))
+}
+
 #[derive(Default)]
 struct StableNodes(RefCell<BTreeMap<usize, JsObject>>);
 
@@ -300,6 +434,24 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             identity: cap.identity.clone(),
         },
     );
+    // Reflect content attributes as live JS accessors (hreflang, rel, ...),
+    // so scripts can read/write them without getAttribute. Defined before
+    // the method chain below so real accessors (id, title, ...) win, and
+    // skipping names the prototype chain already provides (sandbox, open,
+    // colspan, ... are reflected there). Getters read the attribute through,
+    // so setAttribute/removeAttribute need no sync.
+    {
+        let doc = host.doc.borrow();
+        if let Some(attrs) = doc.attributes(node) {
+            for attr in attrs {
+                if attr.prefix.is_some() {
+                    continue;
+                }
+                let prop = js_property_name(&attr.name);
+                let _ = define_reflected_accessor(&obj, host, node, &attr.name, &prop, ctx);
+            }
+        }
+    }
 
     {
         let obj = &obj;
@@ -339,8 +491,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("remove", el_remove)?;
         add("getBoundingClientRect", geometry::bounding_client_rect)?;
         add("getClientRects", geometry::client_rects)?;
-        add("focus", el_noop)?;
-        add("blur", el_noop)?;
+        add("focus", el_focus)?;
+        add("blur", el_blur)?;
         add("click", el_click)?;
         if is_form {
             add("reset", output::reset)?;
@@ -389,6 +541,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             obj.define_property_or_throw(js_string!(name), b.build(), ctx)
         };
         accessor("id", el_get_id, Some(el_set_id))?;
+        accessor("dataset", el_dataset, None)?;
         if host.doc.borrow().element_namespace(node) == Some(&donnatella_dom::Namespace::Html) {
             accessor("dir", el_get_dir, Some(el_set_dir))?;
         }
@@ -570,10 +723,18 @@ fn el_get_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
     })
 }
 
-fn el_set_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
     let value = arg_string(args, 1, ctx)?;
     cap.host.doc.borrow_mut().set_attribute(cap.node, &name, &value);
+    // An attribute introduced after the element was wrapped gets its
+    // reflected accessor defined now (attributes present at wrap time were
+    // handled in element_obj).
+    let lowered = name.to_ascii_lowercase();
+    let prop = js_property_name(&lowered);
+    if let Some(obj) = this.as_object() {
+        let _ = define_reflected_accessor(&obj, &cap.host, cap.node, &lowered, &prop, ctx);
+    }
     crate::canvas::attribute_changed(cap, &name);
     invalidate_image_request(cap, &name);
     cap.host.mark_dirty();
@@ -665,6 +826,9 @@ fn el_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
             return Ok(crate::toggle_event::dispatch(&cap.host, cap.node, &event, ctx)?.into());
         }
     }
+    if let Some(event) = args.first().and_then(JsValue::as_object) {
+        return Ok(JsValue::from(crate::dispatch_event_object(ctx, &cap.host, cap.node, &event, false)?));
+    }
     let ty = arg_string(args, 0, ctx)?;
     crate::dispatch_event(ctx, &cap.host, cap.node, &ty)?;
     Ok(JsValue::from(true))
@@ -676,14 +840,11 @@ fn el_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut 
         let doc = cap.host.doc.borrow();
         select(&doc, cap.node, &sel)
     };
-    let arr = JsArray::from_iter(
-        nodes
-            .into_iter()
-            .map(|n| node_to_js(&cap.host, n, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
-        ctx,
-    );
-    Ok(JsValue::from(arr))
+    let items = nodes
+        .into_iter()
+        .map(|n| node_to_js(&cap.host, n, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    table::node_list(items, ctx)
 }
 
 fn el_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -873,14 +1034,11 @@ fn el_get_parent(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -
 
 fn el_get_child_nodes(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let children = cap.host.doc.borrow().children(cap.node).to_vec();
-    let arr = JsArray::from_iter(
-        children
-            .into_iter()
-            .map(|n| node_to_js(&cap.host, n, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
-        ctx,
-    );
-    Ok(JsValue::from(arr))
+    let items = children
+        .into_iter()
+        .map(|n| node_to_js(&cap.host, n, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    table::node_list(items, ctx)
 }
 
 fn el_get_first_child(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1858,6 +2016,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("removeEventListener", doc_remove_event_listener)?;
         add("dispatchEvent", doc_dispatch_event)?;
         add("createEvent", doc_create_event)?;
+        add("hasFocus", doc_has_focus)?;
 
         let mut accessor = |name: &str,
                             get: fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>,
@@ -1882,6 +2041,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("body", doc_get_body, None)?;
         accessor("head", doc_get_head, None)?;
         accessor("documentElement", doc_get_document_element, None)?;
+        accessor("activeElement", doc_get_active_element, None)?;
         accessor("title", doc_get_title, Some(doc_set_title))?;
         accessor("URL", doc_get_url, None)?;
         accessor("documentURI", doc_get_url, None)?;
@@ -2158,7 +2318,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     ctx.register_global_callable(
         js_string!("dispatchEvent"),
         1,
-        NativeFunction::from_copy_closure_with_captures(doc_dispatch_event, cap.clone()),
+        NativeFunction::from_copy_closure_with_captures(window_dispatch_event, cap.clone()),
     )?;
 
     for (name, kind) in [("onhashchange", "hashchange"), ("onpopstate", "popstate")] {
@@ -2288,6 +2448,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     // constants) and their prototype chain are installed by metadata::install.
     metadata::install(ctx, host.doc.borrow().legacy_html_compatibility)?;
     table::install_collection_interface(ctx)?;
+    table::install_query_list_prototype(ctx)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     ctx.register_global_class::<crate::blob::Blob>()?;
@@ -2315,8 +2476,10 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     ctx.register_global_property(js_string!("Image"), image_ctor, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
     ctx.register_global_property(js_string!("HTMLImageElement"), interface, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
 
-    // Event constructor: function Event(type) { this.type = type }
-    ctx.register_global_callable(js_string!("Event"), 1, NativeFunction::from_fn_ptr(event_ctor))?;
+    // Event/CustomEvent constructors with real prototypes (installed before
+    // toggle_event/hashchange/popstate, which chain their prototypes from
+    // Event.prototype).
+    install_event_interfaces(ctx, &cap)?;
     crate::toggle_event::install(ctx)?;
     crate::hashchange::install(ctx)?;
     crate::popstate::install(ctx)?;
@@ -2352,13 +2515,160 @@ fn image_ctor(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> Js
     node_to_js(&cap.host, node, ctx)
 }
 
-fn event_ctor(_t: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let ty = arg_string(args, 0, ctx)?;
-    let ev = JsObject::with_null_proto();
+/// `Event.prototype` / `CustomEvent.prototype`, stored in the context so
+/// `event_ctor` can root instances at them (`instanceof Event`).
+#[derive(Trace, Finalize, JsData)]
+struct EventPrototypes {
+    event: JsObject,
+    custom: JsObject,
+}
+
+/// Install the `Event` and `CustomEvent` constructors. boa's
+/// `FunctionObjectBuilder` does not create a `prototype` property, so this
+/// builds both by hand; `CustomEvent.prototype` chains from `Event.prototype`.
+fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
+    let object_proto = ctx.intrinsics().constructors().object().prototype();
+    let event_proto = JsObject::from_proto_and_data(
+        object_proto,
+        boa_engine::builtins::object::OrdinaryObject,
+    );
+    let custom_proto = JsObject::from_proto_and_data(
+        event_proto.clone(),
+        boa_engine::builtins::object::OrdinaryObject,
+    );
+    for (name, proto, ctor, length) in [
+        ("Event", &event_proto, event_ctor as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>, 1usize),
+        ("CustomEvent", &custom_proto, custom_event_ctor, 1usize),
+    ] {
+        let function = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(ctor, cap.clone()),
+        )
+        .name(js_string!(name))
+        .length(length)
+        .constructor(true)
+        .build();
+        function.define_property_or_throw(
+            js_string!("prototype"),
+            PropertyDescriptor::builder().value(proto.clone()).build(),
+            ctx,
+        )?;
+        proto.define_property_or_throw(
+            js_string!("constructor"),
+            PropertyDescriptor::builder()
+                .value(function.clone())
+                .writable(true)
+                .configurable(true)
+                .build(),
+            ctx,
+        )?;
+        proto.define_property_or_throw(
+            boa_engine::symbol::JsSymbol::to_string_tag(),
+            PropertyDescriptor::builder()
+                .value(js_string!(name))
+                .configurable(true)
+                .build(),
+            ctx,
+        )?;
+        ctx.register_global_property(
+            js_string!(name),
+            JsValue::from(function),
+            Attribute::WRITABLE | Attribute::CONFIGURABLE,
+        )?;
+    }
+    ctx.insert_data(EventPrototypes { event: event_proto, custom: custom_proto });
+    Ok(())
+}
+
+/// Read `{bubbles, cancelable}` from a constructor's options argument.
+fn event_options(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<(bool, bool)> {
+    let Some(obj) = options.and_then(JsValue::as_object) else {
+        return Ok((false, false));
+    };
+    let bubbles = obj.get(js_string!("bubbles"), ctx)?.to_boolean();
+    let cancelable = obj.get(js_string!("cancelable"), ctx)?.to_boolean();
+    Ok((bubbles, cancelable))
+}
+
+/// Shared `Event`/`CustomEvent` instance construction.
+fn build_event_object(
+    ctx: &mut Context,
+    cap: &Cap,
+    custom: bool,
+    ty: &str,
+    bubbles: bool,
+    cancelable: bool,
+    detail: JsValue,
+) -> JsResult2<JsValue> {
+    let proto = ctx.get_data::<EventPrototypes>().map(|p| {
+        if custom { p.custom.clone() } else { p.event.clone() }
+    });
+    let ev = match proto {
+        Some(proto) => JsObject::from_proto_and_data(
+            proto,
+            boa_engine::builtins::object::OrdinaryObject,
+        ),
+        None => JsObject::with_object_proto(ctx.intrinsics()),
+    };
     ev.create_data_property_or_throw(js_string!("type"), JsValue::from(JsString::from(ty)), ctx)?;
-    ev.create_data_property_or_throw(js_string!("bubbles"), JsValue::from(false), ctx)?;
-    ev.create_data_property_or_throw(js_string!("cancelable"), JsValue::from(false), ctx)?;
+    ev.create_data_property_or_throw(js_string!("bubbles"), JsValue::from(bubbles), ctx)?;
+    ev.create_data_property_or_throw(js_string!("cancelable"), JsValue::from(cancelable), ctx)?;
+    ev.create_data_property_or_throw(js_string!("composed"), JsValue::from(false), ctx)?;
+    ev.create_data_property_or_throw(js_string!("defaultPrevented"), JsValue::from(false), ctx)?;
+    ev.create_data_property_or_throw(js_string!("target"), JsValue::null(), ctx)?;
+    ev.create_data_property_or_throw(js_string!("currentTarget"), JsValue::null(), ctx)?;
+    ev.create_data_property_or_throw(js_string!("eventPhase"), JsValue::from(0), ctx)?;
+    let now = cap.host.time_origin.elapsed().as_secs_f64() * 1000.0;
+    ev.create_data_property_or_throw(js_string!("timeStamp"), JsValue::from(now), ctx)?;
+    ev.create_data_property_or_throw(js_string!("cancelBubble"), JsValue::from(false), ctx)?;
+    let prevent = nf(
+        NativeFunction::from_copy_closure(|this, _, ctx| {
+            if let Some(ev) = this.as_object() {
+                if ev.get(js_string!("cancelable"), ctx)?.to_boolean() {
+                    ev.set(js_string!("defaultPrevented"), JsValue::from(true), true, ctx)?;
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        ctx,
+    );
+    ev.create_data_property_or_throw(js_string!("preventDefault"), prevent, ctx)?;
+    let stop = nf(
+        NativeFunction::from_copy_closure(|this, _, ctx| {
+            if let Some(ev) = this.as_object() {
+                ev.set(js_string!("cancelBubble"), JsValue::from(true), true, ctx)?;
+            }
+            Ok(JsValue::undefined())
+        }),
+        ctx,
+    );
+    ev.create_data_property_or_throw(js_string!("stopPropagation"), stop.clone(), ctx)?;
+    ev.create_data_property_or_throw(js_string!("stopImmediatePropagation"), stop, ctx)?;
+    ev.create_data_property_or_throw(
+        js_string!("initEvent"),
+        nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
+        ctx,
+    )?;
+    if custom {
+        ev.create_data_property_or_throw(js_string!("detail"), detail, ctx)?;
+    }
     Ok(JsValue::from(ev))
+}
+
+fn event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let ty = arg_string(args, 0, ctx)?;
+    let (bubbles, cancelable) = event_options(args.get(1), ctx)?;
+    build_event_object(ctx, cap, false, &ty, bubbles, cancelable, JsValue::undefined())
+}
+
+fn custom_event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let ty = arg_string(args, 0, ctx)?;
+    let (bubbles, cancelable) = event_options(args.get(1), ctx)?;
+    let detail = match args.get(1).and_then(JsValue::as_object) {
+        Some(options) => options.get(js_string!("detail"), ctx)?,
+        None => JsValue::null(),
+    };
+    build_event_object(ctx, cap, true, &ty, bubbles, cancelable, detail)
 }
 
 fn raf(_t: &JsValue, args: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
@@ -2841,14 +3151,11 @@ fn doc_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut C
         let doc = cap.host.doc.borrow();
         select(&doc, DOCUMENT_NODE, &sel)
     };
-    let arr = JsArray::from_iter(
-        nodes
-            .into_iter()
-            .map(|n| node_to_js(&cap.host, n, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
-        ctx,
-    );
-    Ok(JsValue::from(arr))
+    let items = nodes
+        .into_iter()
+        .map(|n| node_to_js(&cap.host, n, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    table::node_list(items, ctx)
 }
 
 fn doc_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -2868,6 +3175,20 @@ fn remove_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window:
 }
 
 fn doc_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    dispatch_event_impl(args, cap, ctx, false)
+}
+
+/// `window.dispatchEvent`: same as the document's, but the event target is
+/// the window global. (Detected by registration site rather than the `this`
+/// value: boa passes `undefined` as the receiver for these native globals.)
+fn window_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    dispatch_event_impl(args, cap, ctx, true)
+}
+
+fn dispatch_event_impl(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
+    if let Some(event) = args.first().and_then(JsValue::as_object) {
+        return Ok(JsValue::from(crate::dispatch_event_object(ctx, &cap.host, DOCUMENT_NODE, &event, window)?));
+    }
     let ty = arg_string(args, 0, ctx)?;
     crate::dispatch_event(ctx, &cap.host, DOCUMENT_NODE, &ty)?;
     Ok(JsValue::from(true))
@@ -2882,6 +3203,37 @@ fn doc_create_event(_t: &JsValue, _args: &[JsValue], _cap: &Cap, ctx: &mut Conte
         ctx,
     )?;
     Ok(JsValue::from(ev))
+}
+
+fn doc_get_active_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if let Some(node) = cap.host.focused.get() {
+        return node_to_js(&cap.host, node, ctx);
+    }
+    // No focus system focus yet: browsers report <body> as the active element.
+    match cap.host.doc.borrow().body() {
+        Some(b) => node_to_js(&cap.host, b, ctx),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn doc_has_focus(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsValue::from(true))
+}
+
+fn el_focus(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    cap.host.focused.set(Some(cap.node));
+    crate::dispatch_event(ctx, &cap.host, cap.node, "focus")?;
+    crate::dispatch_event(ctx, &cap.host, cap.node, "focusin")?;
+    Ok(JsValue::undefined())
+}
+
+fn el_blur(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.host.focused.get() == Some(cap.node) {
+        cap.host.focused.set(None);
+    }
+    crate::dispatch_event(ctx, &cap.host, cap.node, "blur")?;
+    crate::dispatch_event(ctx, &cap.host, cap.node, "focusout")?;
+    Ok(JsValue::undefined())
 }
 
 fn doc_get_head(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

@@ -2195,3 +2195,126 @@ fn element_instanceof_walks_the_dom_prototype_chain() {
     assert_eq!(read("document.getElementById('txt').firstChild instanceof Node"), "true");
     assert_eq!(read("document.getElementById('txt').firstChild instanceof HTMLElement"), "false");
 }
+
+#[test]
+fn query_selector_all_returns_a_node_list() {
+    let mut e = engine_with(
+        "<html><body><div id='a'></div><div id='b'></div><p id='c'></p></body></html>",
+    );
+    let mut read = |script: &str| {
+        let v = e.eval(script).unwrap();
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped()
+    };
+    assert_eq!(read("typeof NodeList"), "function");
+    assert_eq!(read("typeof NodeList.prototype"), "object");
+    assert_eq!(read("document.querySelectorAll('div') instanceof NodeList"), "true");
+    assert_eq!(read("document.body.childNodes instanceof NodeList"), "true");
+    // Array methods keep working (the prototype chains from Array.prototype)
+    assert_eq!(read("document.querySelectorAll('div').length"), "2");
+    assert_eq!(read("document.querySelectorAll('div').item(1).id"), "b");
+    assert_eq!(read("document.querySelectorAll('div').item(9)"), "null");
+    assert_eq!(
+        read("var n = 0; document.querySelectorAll('div').forEach(function () { n++ }); n"),
+        "2"
+    );
+    assert_eq!(read("Array.isArray(document.querySelectorAll('div'))"), "true");
+}
+
+#[test]
+fn dom_matrix_parses_transforms_and_supports_instanceof() {
+    let mut e = engine_with("<html><body></body></html>");
+    let mut read = |script: &str| {
+        let v = e.eval(script).unwrap();
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped()
+    };
+    assert_eq!(read("typeof DOMMatrix.prototype"), "object");
+    assert_eq!(read("var m = new DOMMatrix('matrix(1, 0, 0, 1, 10, 20)'); m instanceof DOMMatrix"), "true");
+    assert_eq!(read("m.e"), "10");
+    assert_eq!(read("m.f"), "20");
+    // m41/m42 are the 2D translation components (column 4, rows 1/2)
+    assert_eq!(read("m.m41"), "10");
+    assert_eq!(read("m.m42"), "20");
+    assert_eq!(read("m.m11"), "1");
+    assert_eq!(read("new DOMMatrix('none').isIdentity"), "true");
+    assert_eq!(read("new DOMMatrix('translate(5px, 7px)').m41"), "5");
+    assert_eq!(read("m.translate(1, 1) instanceof DOMMatrix"), "true");
+}
+
+#[test]
+fn resize_observer_reports_initial_size_then_changes() {
+    let mut e = engine_with(
+        "<html><head><style>body { margin: 0 } #box { width: 100px; height: 50px }</style></head>\
+         <body><div id='box'></div></body></html>",
+    );
+    e.eval(
+        "var calls = [];\
+         var ro = new ResizeObserver(function (entries) {\
+           calls.push(entries[0].target.id + ':' + entries[0].contentRect.width + 'x' + entries[0].contentRect.height);\
+         });\
+         ro.observe(document.getElementById('box'));",
+    )
+    .unwrap();
+    assert_eq!(e.eval("ro instanceof ResizeObserver").unwrap().to_boolean(), true);
+    e.pump_resize_observers().unwrap();
+    let v = e.eval("calls.join('|')").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "box:100x50");
+    // No size change: a second pump delivers nothing new
+    e.pump_resize_observers().unwrap();
+    let v = e.eval("calls.length").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "1");
+}
+
+#[test]
+fn custom_events_dispatch_to_listeners_with_targets() {
+    let mut e = engine_with("<html><body><div id='d'></div></body></html>");
+    let mut read = |script: &str| {
+        let v = e.eval(script).unwrap();
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped()
+    };
+    assert_eq!(read("var ev = new Event('resize', { cancelable: true }); ev instanceof Event"), "true");
+    assert_eq!(
+        read("var ce = new CustomEvent('zoom', { detail: { z: 2 } }); ce instanceof CustomEvent"),
+        "true"
+    );
+    assert_eq!(read("ce instanceof Event"), "true");
+    assert_eq!(read("ce.detail.z"), "2");
+    assert_eq!(
+        read("var got = null; window.addEventListener('resize', function (e) { got = e.type }); window.dispatchEvent(ev); got"),
+        "resize"
+    );
+    assert_eq!(read("ev.target === window"), "true");
+    assert_eq!(
+        read("var got2 = null; document.addEventListener('zoom', function (e) { got2 = e.detail.z }); document.dispatchEvent(ce); got2"),
+        "2"
+    );
+    assert_eq!(read("ce.target === document"), "true");
+    assert_eq!(
+        read("var got3 = null; document.getElementById('d').addEventListener('zoom', function (e) { got3 = e.target.id }); document.getElementById('d').dispatchEvent(ce); got3"),
+        "d"
+    );
+    // dispatchEvent returns false when a cancelable event is prevented
+    assert_eq!(
+        read("var e2 = new Event('resize', { cancelable: true }); window.addEventListener('resize', function (e) { e.preventDefault() }); window.dispatchEvent(e2)"),
+        "false"
+    );
+}
+
+#[test]
+fn active_element_tracks_focus_and_blur() {
+    let mut e = engine_with("<html><body><div id='d' tabindex='0'></div></body></html>");
+    let mut read = |script: &str| {
+        let v = e.eval(script).unwrap();
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped()
+    };
+    // With nothing focused, browsers report <body>
+    assert_eq!(read("document.activeElement.tagName"), "BODY");
+    assert_eq!(read("document.hasFocus()"), "true");
+    assert_eq!(
+        read("document.getElementById('d').focus(); document.activeElement.id"),
+        "d"
+    );
+    assert_eq!(
+        read("document.getElementById('d').blur(); document.activeElement.tagName"),
+        "BODY"
+    );
+}

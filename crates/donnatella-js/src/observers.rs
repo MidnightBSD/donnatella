@@ -1,28 +1,114 @@
-//! `window.matchMedia` and `IntersectionObserver`.
+//! `window.matchMedia`, `IntersectionObserver` and `ResizeObserver`.
 //!
-//! Both are driven by the engine's pump loop rather than a real rendering
+//! All three are driven by the engine's pump loop rather than a real rendering
 //! vsync: `JsEngine::pump_media_queries` re-evaluates registered query lists
-//! (firing `change` listeners when a viewport resize flips the result) and
+//! (firing `change` listeners when a viewport resize flips the result),
 //! `JsEngine::pump_intersection_observers` measures observed elements with
 //! the same on-demand layout `getBoundingClientRect` uses, delivering
 //! notifications when a target's intersection state or threshold bucket
-//! changes. Viewport root bounds are document coordinates at scroll 0.
+//! changes, and `JsEngine::pump_resize_observers` delivers a notification
+//! whenever an observed element's box size changes (plus the initial
+//! notification right after `observe`). Viewport root bounds are document
+//! coordinates at scroll 0.
 
 use std::rc::Rc;
 
+use boa_engine::gc::{Finalize, Trace};
 use boa_engine::native_function::NativeFunction;
 use boa_engine::object::builtins::JsArray;
-use boa_engine::object::JsObject;
-use boa_engine::{js_string, Context, JsNativeError, JsValue};
+use boa_engine::object::{FunctionObjectBuilder, JsObject};
+use boa_engine::property::{Attribute, PropertyDescriptor};
+use boa_engine::symbol::JsSymbol;
+use boa_engine::{js_string, Context, JsData, JsNativeError, JsValue};
 use donnatella_dom::NodeId;
 
 use crate::bindings::{arg_string, define_accessor, js_to_node_in, nf, Cap, JsResult2};
-use crate::host::{DomHost, IntersectionObserverEntry, MediaQueryListEntry};
+use crate::host::{
+    DomHost, IntersectionObserverEntry, MediaQueryListEntry, ResizeObserverEntry,
+};
 
 /// Evaluate a media query string against a viewport.
 pub(crate) fn media_matches(query: &str, width: f64, height: f64) -> bool {
     let tokens = donnatella_css::Tokenizer::tokenize(query);
     donnatella_css::matches_screen_media(&tokens, width, Some(height))
+}
+
+/// Observer prototypes, stored in the context so constructor instances can be
+/// rooted at them (`instanceof IntersectionObserver` / `ResizeObserver`).
+/// boa's `FunctionObjectBuilder` does not create a `prototype` property, so
+/// without this `x instanceof IntersectionObserver` would throw.
+#[derive(Trace, Finalize, JsData)]
+struct ObserverPrototypes {
+    intersection: JsObject,
+    resize: JsObject,
+}
+
+type ObserverCtor = fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>;
+
+/// Build an observer constructor with a real `prototype` property and
+/// register it as a global. Returns the prototype.
+fn observer_constructor(
+    ctx: &mut Context,
+    name: &str,
+    length: usize,
+    ctor: ObserverCtor,
+    cap: &Cap,
+) -> JsResult2<JsObject> {
+    let proto = JsObject::with_object_proto(ctx.intrinsics());
+    let function = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(ctor, cap.clone()),
+    )
+    .name(js_string!(name))
+    .length(length)
+    .constructor(true)
+    .build();
+    function.define_property_or_throw(
+        js_string!("prototype"),
+        PropertyDescriptor::builder().value(proto.clone()).build(),
+        ctx,
+    )?;
+    proto.define_property_or_throw(
+        js_string!("constructor"),
+        PropertyDescriptor::builder()
+            .value(function.clone())
+            .writable(true)
+            .configurable(true)
+            .build(),
+        ctx,
+    )?;
+    proto.define_property_or_throw(
+        JsSymbol::to_string_tag(),
+        PropertyDescriptor::builder()
+            .value(js_string!(name))
+            .configurable(true)
+            .build(),
+        ctx,
+    )?;
+    ctx.register_global_property(
+        js_string!(name),
+        JsValue::from(function),
+        Attribute::WRITABLE | Attribute::CONFIGURABLE,
+    )?;
+    Ok(proto)
+}
+
+/// Root a new observer instance at its constructor's prototype.
+fn observer_object(ctx: &mut Context, which: &str) -> JsObject {
+    let proto = ctx.get_data::<ObserverPrototypes>().map(|p| {
+        if which == "resize" {
+            p.resize.clone()
+        } else {
+            p.intersection.clone()
+        }
+    });
+    match proto {
+        Some(proto) => JsObject::from_proto_and_data(
+            proto,
+            boa_engine::builtins::object::OrdinaryObject,
+        ),
+        None => JsObject::with_object_proto(ctx.intrinsics()),
+    }
 }
 
 pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
@@ -32,11 +118,9 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
         1,
         NativeFunction::from_copy_closure_with_captures(match_media, cap.clone()),
     )?;
-    ctx.register_global_callable(
-        js_string!("IntersectionObserver"),
-        2,
-        NativeFunction::from_copy_closure_with_captures(intersection_observer_ctor, cap),
-    )?;
+    let intersection = observer_constructor(ctx, "IntersectionObserver", 2, intersection_observer_ctor, &cap)?;
+    let resize = observer_constructor(ctx, "ResizeObserver", 1, resize_observer_ctor, &cap)?;
+    ctx.insert_data(ObserverPrototypes { intersection, resize });
     Ok(())
 }
 
@@ -198,7 +282,7 @@ fn intersection_observer_ctor(
             }
         }
     }
-    let observer = JsObject::with_null_proto();
+    let observer = observer_object(ctx, "intersection");
     let root_value = match root {
         Some(n) => crate::bindings::element_obj(&cap.host, n, ctx)
             .map(JsValue::from)
@@ -285,6 +369,116 @@ fn io_method(
         // Records are delivered synchronously at pump time; none pending here.
         _ => Ok(JsValue::from(JsArray::new(ctx)?)),
     }
+}
+
+// ---- ResizeObserver ------------------------------------------------------------
+
+fn find_resize_observer(host: &DomHost, observer: &JsObject) -> Option<usize> {
+    host.resize_observers
+        .borrow()
+        .iter()
+        .position(|e| JsObject::equals(&e.observer, observer))
+}
+
+fn resize_observer_ctor(
+    _t: &JsValue,
+    args: &[JsValue],
+    cap: &Cap,
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let callback = args
+        .first()
+        .filter(|c| c.as_callable().is_some())
+        .cloned()
+        .ok_or_else(|| JsNativeError::typ().with_message("ResizeObserver needs a callback"))?;
+    let observer = observer_object(ctx, "resize");
+    for name in ["observe", "unobserve", "disconnect", "takeRecords"] {
+        let f = nf(
+            NativeFunction::from_copy_closure_with_captures(
+                ro_method,
+                (observer.clone(), cap.clone(), name),
+            ),
+            ctx,
+        );
+        observer.create_data_property_or_throw(js_string!(name), f, ctx)?;
+    }
+    cap.host.resize_observers.borrow_mut().push(ResizeObserverEntry {
+        observer: observer.clone(),
+        callback,
+        targets: Vec::new(),
+        last: std::collections::HashMap::new(),
+    });
+    Ok(JsValue::from(observer))
+}
+
+fn ro_method(
+    _t: &JsValue,
+    args: &[JsValue],
+    (observer, cap, name): &(JsObject, Cap, &'static str),
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let Some(index) = find_resize_observer(&cap.host, observer) else {
+        return Ok(JsValue::undefined());
+    };
+    let mut observers = cap.host.resize_observers.borrow_mut();
+    let entry = &mut observers[index];
+    match *name {
+        "observe" => {
+            if let Some(target) = args.first().and_then(|v| v.as_object()) {
+                if js_to_node_in(&JsValue::from(target.clone()), &cap.host).is_some()
+                    && !entry.targets.iter().any(|t| JsObject::equals(t, &target))
+                {
+                    entry.targets.push(target);
+                }
+            }
+            Ok(JsValue::undefined())
+        }
+        "unobserve" => {
+            if let Some(target) = args.first().and_then(|v| v.as_object()) {
+                entry.targets.retain(|t| !JsObject::equals(t, &target));
+            }
+            Ok(JsValue::undefined())
+        }
+        "disconnect" => {
+            entry.targets.clear();
+            entry.last.clear();
+            Ok(JsValue::undefined())
+        }
+        // Records are delivered synchronously at pump time; none pending here.
+        _ => Ok(JsValue::from(JsArray::new(ctx)?)),
+    }
+}
+
+/// Build one ResizeObserverEntry object. `contentRect` and the box-size
+/// arrays all report the layout border box: the engine does not track
+/// content/padding boxes separately for this measurement (deviation).
+pub(crate) fn resize_entry_object(
+    target: &JsObject,
+    width: f64,
+    height: f64,
+    ctx: &mut Context,
+) -> JsResult2<JsObject> {
+    let e = JsObject::with_null_proto();
+    e.create_data_property_or_throw(js_string!("target"), JsValue::from(target.clone()), ctx)?;
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: width,
+        h: height,
+    };
+    e.create_data_property_or_throw(
+        js_string!("contentRect"),
+        JsValue::from(rect_object(&rect, ctx)?),
+        ctx,
+    )?;
+    for name in ["borderBoxSize", "contentBoxSize"] {
+        let size = JsObject::with_null_proto();
+        size.create_data_property_or_throw(js_string!("inlineSize"), JsValue::from(width), ctx)?;
+        size.create_data_property_or_throw(js_string!("blockSize"), JsValue::from(height), ctx)?;
+        let arr = JsArray::from_iter([JsValue::from(size)], ctx);
+        e.create_data_property_or_throw(js_string!(name), JsValue::from(arr), ctx)?;
+    }
+    Ok(e)
 }
 
 // ---- shared rect/entry construction (used by the pump in lib.rs) ---------------

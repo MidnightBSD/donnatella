@@ -50,6 +50,19 @@ pub(crate) struct IntersectionObserverEntry {
     pub last: HashMap<NodeId, (bool, usize)>,
 }
 
+/// One registered `ResizeObserver`.
+#[derive(Clone, Trace, Finalize)]
+pub(crate) struct ResizeObserverEntry {
+    pub observer: JsObject,
+    pub callback: JsValue,
+    /// Observed element wrappers (traced); mapped back to NodeIds at pump.
+    pub targets: Vec<JsObject>,
+    /// Last delivered (width, height) per target; absent = initial notification
+    /// still pending (spec fires once right after `observe`).
+    #[unsafe_ignore_trace]
+    pub last: HashMap<NodeId, (f64, f64)>,
+}
+
 /// The current image request reported by the front end.
 pub struct ImageRequest {
     pub url: String,
@@ -75,6 +88,9 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub timers: RefCell<Vec<(u64, Instant, JsValue, Option<u64>)>>,
     pub next_timer: Cell<u64>,
+    /// The focused element, if any (`element.focus()` / `document.activeElement`).
+    #[unsafe_ignore_trace]
+    pub(crate) focused: Cell<Option<NodeId>>,
     pub(crate) animation_frames: GcRefCell<Vec<(u64, JsValue)>>,
     #[unsafe_ignore_trace]
     pub(crate) time_origin: Instant,
@@ -140,6 +156,7 @@ pub struct DomHost {
     /// Registered MediaQueryLists and IntersectionObservers (observers.rs).
     pub(crate) media_query_lists: GcRefCell<Vec<MediaQueryListEntry>>,
     pub(crate) intersection_observers: GcRefCell<Vec<IntersectionObserverEntry>>,
+    pub(crate) resize_observers: GcRefCell<Vec<ResizeObserverEntry>>,
 }
 
 impl DomHost {
@@ -168,6 +185,7 @@ impl DomHost {
             listeners: GcRefCell::new(Vec::new()),
             timers: RefCell::new(Vec::new()),
             next_timer: Cell::new(1),
+            focused: Cell::new(None),
             animation_frames: GcRefCell::new(Vec::new()),
             time_origin: Instant::now(),
             dirty: Cell::new(false),
@@ -199,6 +217,7 @@ impl DomHost {
             console_log: std::sync::Mutex::new(Vec::new()),
             media_query_lists: GcRefCell::new(Vec::new()),
             intersection_observers: GcRefCell::new(Vec::new()),
+            resize_observers: GcRefCell::new(Vec::new()),
         })
     }
 

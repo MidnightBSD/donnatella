@@ -28,6 +28,7 @@ mod hashchange;
 mod history_state;
 mod popstate;
 pub mod module_loader;
+mod matrix;
 mod observers;
 mod xhr;
 
@@ -38,13 +39,34 @@ use std::time::Instant;
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::JsObject;
-use boa_engine::{js_string, Context, JsResult, JsValue, Module, Source};
+use boa_engine::{js_string, Context, JsError, JsResult, JsValue, Module, Source};
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
 pub use host::{DomHost, ImageRequest, Loader};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryState};
 pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
+
+/// Report an uncaught error to the console, appending the JS stack trace
+/// when the error value carries one (boa Error objects expose `.stack`,
+/// which includes the shadow stack of JS call sites).
+pub(crate) fn report_error(host: &Rc<DomHost>, ctx: &mut Context, error: &JsError) {
+    let mut message = format!("Uncaught {error}");
+    if let Ok(value) = error.clone().into_opaque(ctx) {
+        if let Some(obj) = value.as_object() {
+            if let Ok(stack) = obj.get(js_string!("stack"), ctx) {
+                if let Some(s) = stack.as_string() {
+                    let s = s.to_std_string_escaped();
+                    if !s.is_empty() && !message.contains(&s) {
+                        message.push('\n');
+                        message.push_str(&s);
+                    }
+                }
+            }
+        }
+    }
+    host.push_console("error", message);
+}
 
 /// Keep a page that did not come from disk from loading local files through
 /// its scripts and stylesheets.
@@ -119,6 +141,7 @@ impl JsEngine {
         bindings::install(&host, opaque_origin, &mut ctx)?;
         xhr::install(&host, &mut ctx)?;
         observers::install(&host, &mut ctx)?;
+        matrix::install(&mut ctx)?;
         Ok(JsEngine { ctx, host })
     }
 
@@ -131,11 +154,28 @@ impl JsEngine {
     /// Evaluate ECMAScript source in the global scope. Uncaught exceptions
     /// are also recorded in the host console sink (devtools console panel).
     pub fn eval(&mut self, src: &str) -> JsResult<JsValue> {
-        let r = self.ctx.eval(Source::from_bytes(src));
+        self.eval_named(src, None)
+    }
+
+    /// Evaluate classic script source, optionally naming the source (usually
+    /// the script's URL). The name rides along in boa's source map, so errors
+    /// — including ones thrown later from this script's timer/event
+    /// callbacks — report the file they came from instead of "unknown".
+    pub fn eval_named(&mut self, src: &str, name: Option<&str>) -> JsResult<JsValue> {
+        let source = match name {
+            Some(name) => Source::from_bytes(src).with_path(Path::new(name)),
+            None => Source::from_bytes(src),
+        };
+        let r = self.ctx.eval(source);
         if let Err(e) = &r {
-            self.host.push_console("error", format!("Uncaught {}", e));
+            self.report_error(e);
         }
         r
+    }
+
+    /// Report an uncaught error to the console (see [`report_error`]).
+    fn report_error(&mut self, error: &JsError) {
+        report_error(&self.host, &mut self.ctx, error);
     }
 
     /// Evaluate an ES module (`<script type="module">`). `url` is the
@@ -150,7 +190,7 @@ impl JsEngine {
         ) {
             Ok(m) => m,
             Err(e) => {
-                self.host.push_console("error", format!("Uncaught {}", e));
+                self.report_error(&e);
                 return Err(e);
             }
         };
@@ -159,12 +199,12 @@ impl JsEngine {
         }
         let promise = module.load_link_evaluate(&mut self.ctx);
         if let Err(e) = self.ctx.run_jobs() {
-            self.host.push_console("error", format!("Uncaught {}", e));
+            self.report_error(&e);
             return Err(e);
         }
         if let PromiseState::Rejected(err) = promise.state() {
             let e = boa_engine::JsError::from_opaque(err);
-            self.host.push_console("error", format!("Uncaught {}", e));
+            self.report_error(&e);
             return Err(e);
         }
         Ok(())
@@ -223,7 +263,7 @@ impl JsEngine {
                     if is_module {
                         let _ = self.eval_module(&code, &code_url);
                     } else {
-                        let _ = self.eval(&code);
+                        let _ = self.eval_named(&code, Some(&code_url));
                     }
                     self.host.current_script.set(None);
                 }
@@ -237,6 +277,7 @@ impl JsEngine {
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
+        self.pump_resize_observers()?;
         let toggles = self.host.doc.borrow_mut().take_details_toggles();
         let toggle_count = toggles.len();
         for (node, old, new) in toggles {
@@ -278,13 +319,13 @@ impl JsEngine {
             if let Some(c) = f.as_callable() {
                 // one failing timer callback must not stop the others
                 if let Err(e) = c.call(&JsValue::undefined(), &[], &mut self.ctx) {
-                    self.host.push_console("error", format!("Uncaught {}", e));
+                    self.report_error(&e);
                 }
             }
         }
         for mut task in blobs {
             if let Err(error) = task.run(&mut self.ctx) {
-                self.host.push_console("error", format!("Uncaught {error}"));
+                self.report_error(&error);
             }
             self.ctx.run_jobs()?;
         }
@@ -345,7 +386,7 @@ impl JsEngine {
             for f in listeners.into_iter().chain(std::iter::once(onchange)) {
                 if let Some(cb) = f.as_callable() {
                     if let Err(e) = cb.call(&this, std::slice::from_ref(&event), &mut self.ctx) {
-                        self.host.push_console("error", format!("Uncaught {e}"));
+                        self.report_error(&e);
                     }
                 }
             }
@@ -473,7 +514,7 @@ impl JsEngine {
                 let this = JsValue::from(observer_obj.clone());
                 let args = [JsValue::from(arr), this.clone()];
                 if let Err(e) = cb.call(&this, &args, &mut self.ctx) {
-                    self.host.push_console("error", format!("Uncaught {e}"));
+                    self.report_error(&e);
                 }
             }
             // Write back state by identity: callbacks may have re-ordered
@@ -495,11 +536,91 @@ impl JsEngine {
         Ok(fired)
     }
 
+    /// Deliver `ResizeObserver` notifications: the initial observation plus
+    /// any target whose layout box size changed since the last delivery.
+    pub fn pump_resize_observers(&mut self) -> JsResult<usize> {
+        let count = self.host.resize_observers.borrow().len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let boxes = self.host.element_boxes();
+        let mut fired = 0;
+        for i in 0..count {
+            // Compute notifications without holding the registry borrow
+            // across JS calls (callbacks may observe/disconnect).
+            let computed = {
+                let observers = self.host.resize_observers.borrow();
+                let Some(entry) = observers.get(i) else {
+                    continue;
+                };
+                let mut notifications = Vec::new();
+                let mut new_last = entry.last.clone();
+                for target in &entry.targets {
+                    let Some(node) = observers::target_node(&self.host, target) else {
+                        continue;
+                    };
+                    let (w, h) = boxes
+                        .get(&node)
+                        .map(|b| (b.width, b.height))
+                        .unwrap_or((0.0, 0.0));
+                    if entry.last.get(&node) != Some(&(w, h)) {
+                        new_last.insert(node, (w, h));
+                        notifications.push((target.clone(), w, h));
+                    }
+                }
+                (
+                    entry.observer.clone(),
+                    entry.callback.clone(),
+                    notifications,
+                    new_last,
+                )
+            };
+            let (observer_obj, callback, notifications, new_last) = computed;
+            if notifications.is_empty() {
+                continue;
+            }
+            let mut entries = Vec::new();
+            for (target, w, h) in &notifications {
+                entries.push(observers::resize_entry_object(
+                    target,
+                    *w,
+                    *h,
+                    &mut self.ctx,
+                )?);
+            }
+            let arr = JsArray::from_iter(entries.into_iter().map(JsValue::from), &mut self.ctx);
+            if let Some(cb) = callback.as_callable() {
+                let this = JsValue::from(observer_obj.clone());
+                let args = [JsValue::from(arr), this.clone()];
+                if let Err(e) = cb.call(&this, &args, &mut self.ctx) {
+                    self.report_error(&e);
+                }
+            }
+            // Write back state by identity: callbacks may have re-ordered
+            // the registry (observe/disconnect).
+            {
+                let mut observers = self.host.resize_observers.borrow_mut();
+                if let Some(entry) = observers
+                    .iter_mut()
+                    .find(|e| JsObject::equals(&e.observer, &observer_obj))
+                {
+                    entry.last = new_last;
+                }
+            }
+            fired += 1;
+        }
+        if fired > 0 {
+            self.ctx.run_jobs()?;
+        }
+        Ok(fired)
+    }
+
     /// Run one snapshot's animation callbacks. Calls registered by these
     /// callbacks stay queued for the next frame.
     pub fn pump_animation_frame(&mut self) -> JsResult<()> {
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
+        self.pump_resize_observers()?;
         let timestamp = JsValue::from(self.host.time_origin.elapsed().as_secs_f64() * 1000.0);
         let ids: Vec<_> = self.host.animation_frames.borrow().iter().map(|(id, _)| *id).collect();
         for id in ids {
@@ -511,7 +632,7 @@ impl JsEngine {
             if let Some(callback) = callback.and_then(|value| value.as_callable())
             {
                 if let Err(error) = callback.call(&JsValue::undefined(), std::slice::from_ref(&timestamp), &mut self.ctx) {
-                    self.host.push_console("error", format!("Uncaught {error}"));
+                    self.report_error(&error);
                 }
                 self.ctx.run_jobs()?;
             }
@@ -743,6 +864,52 @@ pub fn dispatch_event(
     call_event_listeners(ctx, host, node, ty, listeners)
 }
 
+/// Dispatch a script-created event object (`dispatchEvent(event)`). Sets
+/// `target`/`currentTarget`, calls the listeners registered for the event's
+/// type on `node` and the document, and returns whether the event was not
+/// canceled (the spec's dispatchEvent return value). `window` selects the
+/// global object as the target (window.dispatchEvent) instead of the node's
+/// wrapper.
+pub fn dispatch_event_object(
+    ctx: &mut Context,
+    host: &Rc<DomHost>,
+    node: NodeId,
+    event: &JsObject,
+    window: bool,
+) -> JsResult<bool> {
+    let ty = event
+        .get(js_string!("type"), ctx)?
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let target = if window {
+        JsValue::from(ctx.global_object())
+    } else if node == DOCUMENT_NODE {
+        // Use the cached document wrapper so `e.target === document` holds.
+        match &*host.document_obj.borrow() {
+            Some(d) => JsValue::from(d.clone()),
+            None => JsValue::from(bindings::document_object(host, ctx)?),
+        }
+    } else {
+        JsValue::from(bindings::element_obj(host, node, ctx)?)
+    };
+    event.set(js_string!("target"), target.clone(), true, ctx)?;
+    let mut listeners = host.listeners_for(node, &ty);
+    if node != DOCUMENT_NODE {
+        listeners.extend(host.listeners_for(DOCUMENT_NODE, &ty));
+    }
+    for f in listeners {
+        event.set(js_string!("currentTarget"), target.clone(), true, ctx)?;
+        if let Some(c) = f.as_callable() {
+            // one failing listener must not stop the others (browser behavior)
+            if let Err(e) = c.call(&target, &[JsValue::from(event.clone())], ctx) {
+                report_error(host, ctx, &e);
+            }
+        }
+    }
+    event.set(js_string!("currentTarget"), JsValue::null(), true, ctx)?;
+    Ok(!event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
+}
+
 /// Dispatch a cancelable click, returning whether its default was prevented.
 pub(crate) fn dispatch_click(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<bool> {
     dispatch_cancelable_event(ctx, host, node, "click")
@@ -782,7 +949,7 @@ pub(crate) fn dispatch_cancelable_event(
         for listener in listeners {
             if let Some(callback) = listener.as_callable() {
                 if let Err(error) = callback.call(&receiver, &[JsValue::from(event.clone())], ctx) {
-                    host.push_console("error", format!("Uncaught {error}"));
+                    report_error(host, ctx, &error);
                 }
             }
         }
@@ -813,7 +980,7 @@ fn call_event_listeners(
         if let Some(c) = f.as_callable() {
             // one failing listener must not stop the others (browser behavior)
             if let Err(e) = c.call(&JsValue::from(target.clone()), &[JsValue::from(event.clone())], ctx) {
-                host.push_console("error", format!("Uncaught {}", e));
+                report_error(host, ctx, &e);
             }
         }
     }

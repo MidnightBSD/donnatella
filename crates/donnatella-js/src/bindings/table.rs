@@ -433,7 +433,16 @@ fn install_collection_subclass(ctx: &mut Context, name: &str, parent_name: &str,
 }
 
 fn install_collection_prototype(ctx: &mut Context, name: &'static str, node_list: bool) -> JsResult2<JsObject> {
-    let prototype = JsObject::with_object_proto(ctx.intrinsics());
+    // NodeList.prototype chains from Array.prototype (a deliberate superset
+    // of the spec): querySelectorAll/childNodes results are plain arrays
+    // rooted below this prototype (see QueryListPrototype), and scripts
+    // rely on forEach/map/spread working on them.
+    let prototype = if node_list {
+        let array_proto = ctx.intrinsics().constructors().array().prototype();
+        JsObject::from_proto_and_data(array_proto, boa_engine::builtins::object::OrdinaryObject)
+    } else {
+        JsObject::with_object_proto(ctx.intrinsics())
+    };
     let constructor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|_, _, _| {
         Err(JsNativeError::typ().with_message("Illegal constructor").into())
     })).name(js_string!(name)).constructor(true).build();
@@ -450,7 +459,7 @@ fn install_collection_prototype(ctx: &mut Context, name: &'static str, node_list
         collection_item(args, &collection_receiver(this, node_list, ctx)?, ctx)
     });
     let item = FunctionObjectBuilder::new(ctx.realm(), item).name(js_string!("item")).length(1).build();
-    prototype.define_property_or_throw(js_string!("item"), PropertyDescriptor::builder().value(item).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    prototype.define_property_or_throw(js_string!("item"), PropertyDescriptor::builder().value(item).writable(true).configurable(true).build(), ctx)?;
     let array_prototype = ctx.intrinsics().constructors().array().prototype();
     if node_list {
         for method in ["entries", "keys", "values", "forEach"] {
@@ -466,6 +475,56 @@ fn install_collection_prototype(ctx: &mut Context, name: &'static str, node_list
     prototype.define_property_or_throw(JsSymbol::iterator(), PropertyDescriptor::builder().value(iterator).writable(true).configurable(true).build(), ctx)?;
     ctx.register_global_property(js_string!(name), constructor, boa_engine::property::Attribute::WRITABLE | boa_engine::property::Attribute::CONFIGURABLE)?;
     Ok(prototype)
+}
+
+/// Prototype for `querySelectorAll`/`childNodes` results: an intermediate
+/// object between the result array and the collection system's
+/// `NodeList.prototype`, so `instanceof NodeList` walks the chain. It
+/// carries its own `item` because the collection prototype's `item` (like
+/// its `length` getter) requires a proxy receiver, which a plain array is
+/// not; the array's own `length` data property shadows that getter.
+#[derive(Trace, Finalize, JsData)]
+struct QueryListPrototype(JsObject);
+
+pub(super) fn install_query_list_prototype(ctx: &mut Context) -> JsResult2<()> {
+    let node_list_proto = ctx
+        .get_data::<CollectionInterface>()
+        .expect("collection interface")
+        .node_list_prototype
+        .clone();
+    let prototype = JsObject::from_proto_and_data(
+        node_list_proto,
+        boa_engine::builtins::object::OrdinaryObject,
+    );
+    let item = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(query_list_item))
+        .name(js_string!("item")).length(1).build();
+    prototype.define_property_or_throw(js_string!("item"), PropertyDescriptor::builder().value(item).writable(true).configurable(true).build(), ctx)?;
+    ctx.insert_data(QueryListPrototype(prototype));
+    Ok(())
+}
+
+fn query_list_item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let object = this.as_object().ok_or_else(|| JsNativeError::typ().with_message("Invalid NodeList receiver"))?;
+    let index = match args.first() {
+        Some(v) => v.to_number(ctx)?,
+        None => 0.0,
+    };
+    if !index.is_finite() || index < 0.0 {
+        return Ok(JsValue::null());
+    }
+    let value = object.get(index as u32, ctx)?;
+    Ok(if value.is_undefined() { JsValue::null() } else { value })
+}
+
+/// Build a `querySelectorAll`/`childNodes` result: an array rooted at the
+/// query-list prototype so `instanceof NodeList` holds while array methods
+/// (forEach/map/spread) keep working.
+pub(super) fn node_list(items: Vec<JsValue>, ctx: &mut Context) -> JsResult2<JsValue> {
+    let value = JsValue::from(JsArray::from_iter(items, ctx));
+    if let (Some(object), Some(proto)) = (value.as_object(), ctx.get_data::<QueryListPrototype>()) {
+        object.set_prototype(Some(proto.0.clone()));
+    }
+    Ok(value)
 }
 
 fn collection_receiver(this: &JsValue, node_list: bool, ctx: &mut Context) -> JsResult2<CollectionBinding> {
