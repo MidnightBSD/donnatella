@@ -485,10 +485,14 @@ pub(crate) enum Focus {
 }
 
 impl Focus {
-    pub(crate) fn element_name(self) -> &'static str {
+    pub(crate) fn matches_document(self, doc: &Document) -> bool {
+        let node = self.node();
+        if node as usize >= doc.node_count() {
+            return false;
+        }
         match self {
-            Self::Frameset(_) => "frame",
-            Self::Inline(_) => "iframe",
+            Self::Frameset(_) => doc.is_html_element(node, "frame"),
+            Self::Inline(_) => doc.is_html_element(node, "iframe") || doc.is_html_element(node, "object"),
         }
     }
 

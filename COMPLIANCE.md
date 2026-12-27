@@ -1461,8 +1461,15 @@ in embedded documents navigate within the object by default and can target
 the parent or another named inline child. Parent links and controls remain
 interactive alongside inline objects and iframes. An isolated GTK/Xvfb test
 followed a relative link inside a CSS-scaled object and a parent link while
-an iframe was present. Object document scripts, keyboard focus, history, and nested
-embedded content remain open.
+an iframe was present. Tab and Shift+Tab move between the parent and a
+rendered object document's links and native controls. Enter activates a
+focused link or submits a child form, and scroll keys move the focused
+object viewport. The object can also take focus by pointer. Fallback
+controls remain in the parent tab order when the resource fails to load
+and are skipped when the object is replaced. An isolated GTK fixture
+verified both directions of Tab traversal, independent object scrolling,
+link activation, child GET forms, and fallback access. Object document
+scripts, history, and nested embedded content remain open.
 
 ## Quotation, edit, date and data DOM attributes
 

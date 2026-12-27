@@ -2141,7 +2141,7 @@ fn embedded_box(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<&donn
 
 fn focusable_frame(doc: &Document, tree: Option<&donnatella_layout::BoxTree>, focus: frames::Focus) -> bool {
     let node = focus.node();
-    if !doc.is_html_element(node, focus.element_name()) || !disclosure_visible(doc, node) {
+    if !focus.matches_document(doc) || !disclosure_visible(doc, node) || !doc.dialog_allows_interaction(node) {
         return false;
     }
     match focus {
@@ -2493,7 +2493,15 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
             };
             let mut controls = Vec::new();
             for node in doc.get_elements_by_tag_name("*") {
-                if !disclosure_visible(doc, node) {
+                if !disclosure_visible(doc, node) || !doc.dialog_allows_interaction(node) {
+                    continue;
+                }
+                // The DOM retains an object's fallback even when its resource
+                // replaced it. Only the active representation participates.
+                if tree.as_ref().is_some_and(|tree| {
+                    std::iter::successors(doc.parent(node), |&parent| doc.parent(parent))
+                        .any(|parent| doc.is_html_element(parent, "object") && embedded_box(&tree.root, parent).is_some())
+                }) {
                     continue;
                 }
                 if frame_at(node).is_some() || links.contains_key(&node) || labelable(doc, node) && !is_disabled(doc, node)
@@ -2934,7 +2942,12 @@ fn scroll_child(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
 }
 
 fn focused_frame(page: &Rc<RefCell<PageState>>) -> Option<frames::Focus> {
-    let focus = page.borrow().frame_focus?;
+    let focus = {
+        let page = page.borrow();
+        let focus = page.frame_focus?;
+        page.child_frames(focus).lock().unwrap().child(focus.node())?;
+        focus
+    };
     with_document(page, |doc| {
         let page = page.borrow();
         let tree = page.tree.lock().unwrap();
@@ -3501,18 +3514,14 @@ fn handle_click(
         return;
     };
     if let Some(action) = inline_child_link(page, hit, x, y) {
-        let focus = with_document(page, |doc| {
-            doc.is_html_element(hit, "iframe").then_some(frames::Focus::Inline(hit))
-        }).flatten();
-        let blurred_form = set_frame_focus(page, widget, focus);
-        let navigating = if focus.is_some_and(|source| offer_child_click(page, source, x, y)) {
+        let source = frames::Focus::Inline(hit);
+        let blurred_form = set_frame_focus(page, widget, Some(source));
+        let navigating = if offer_child_click(page, source, x, y) {
             false
-        } else if let Some((source, control)) = focus.and_then(|source| {
-            Some((source, child_control_at(page, source, x, y)?))
-        }) {
+        } else if let Some(control) = child_control_at(page, source, x, y) {
             perform_child_control_action(control, page, widget, source, url_entry, status)
         } else {
-            action.is_some_and(|action| follow_child_link(page, frames::Focus::Inline(hit), action, url_entry, status))
+            action.is_some_and(|action| follow_child_link(page, source, action, url_entry, status))
         };
         if blurred_form && !navigating {
             rerender_page(page);
