@@ -1575,7 +1575,17 @@ matched 23. Both new matches cover border gaps.
   intact. All 29 cases across seven additional WPT fixtures at revision
   `078ddfbdf` passed with the headless harness. One fixture used
   `getElementById` in place of implicit window named properties.
-  Cross-document option adoption and customizable select rendering remain open.
+  Cross-document option adoption remains open.
+- HTML5 select parsing preserves the authored button, `selectedcontent`,
+  rich option markup, and datalist markup. It closes implied option and
+  optgroup tags and handles nested select tokens in documents and fragments.
+  All 17 cases in `customizable-select/select-parsing.html` at revision
+  `078ddfbdf` passed with the headless harness after replacing window named
+  properties with explicit ID lookups. Four tentative input cases expect
+  input tokens to stay inside a select. The current HTML Standard closes
+  the select for those tokens in a document and ignores them in a select
+  fragment. HTML4 mode retains its legacy parsing rules. Live
+  `selectedcontent` updates and customizable select rendering remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

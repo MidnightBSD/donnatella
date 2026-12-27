@@ -217,6 +217,19 @@ impl TreeBuilder {
             }
             "hr" => {
                 self.close_p();
+                if self.parser_mode == ParserMode::Html5 && self.in_scope(&["select"]) {
+                    self.generate_implied_end_tags(None);
+                }
+                self.insert_void(name, attrs);
+            }
+            "input" if self.parser_mode == ParserMode::Html5 => {
+                if self.select_fragment {
+                    return;
+                }
+                if self.in_scope(&["select"]) {
+                    self.pop_until("select");
+                }
+                self.reconstruct_afe();
                 self.insert_void(name, attrs);
             }
             n if VOID.contains(&n) => {
@@ -244,20 +257,23 @@ impl TreeBuilder {
                 self.generic_rawtext(name, attrs, false);
             }
             "select" => {
+                if self.select_fragment {
+                    return;
+                }
+                if self.in_scope(&["select"]) {
+                    self.pop_until("select");
+                    return;
+                }
                 self.reconstruct_afe();
                 self.insert_element(name, attrs);
-                self.mode = if self
-                    .stack
-                    .iter()
-                    .any(|&i| self.doc.element_name(i) == Some("table") && self.is_html_element(i))
-                {
-                    InsertionMode::InSelectInTable
-                } else {
-                    InsertionMode::InSelect
-                };
+                if self.parser_mode == ParserMode::Html4 {
+                    self.reset_insertion_mode();
+                }
             }
             "optgroup" | "option" => {
-                if self
+                if self.parser_mode == ParserMode::Html5 && self.in_scope(&["select"]) {
+                    self.generate_implied_end_tags((name == "option").then_some("optgroup"));
+                } else if self
                     .current_node()
                     .and_then(|c| self.doc.element_name(c))
                     == Some("option")
@@ -321,8 +337,11 @@ impl TreeBuilder {
                 }
             }
             n if (BLOCK_CLOSES_P.contains(&n) && n != "p")
-                || matches!(n, "button" | "listing" | "pre") =>
+                || matches!(n, "button" | "listing" | "pre" | "select") =>
             {
+                if n == "select" && self.select_fragment {
+                    return;
+                }
                 if self.in_scope(&[n]) {
                     self.generate_implied_end_tags(None);
                     self.pop_until(n);

@@ -493,6 +493,28 @@ fn select_options() {
 }
 
 #[test]
+fn html5_select_preserves_customizable_markup_and_html4_keeps_legacy_rules() {
+    let html = "<select><button><selectedcontent></selectedcontent></button>\
+        <optgroup><option><span>One</span><option>Two<hr><option>Three</select><p>After";
+    let doc = parse(html);
+    let select = doc.get_elements_by_tag_name("select")[0];
+    let button = doc.get_elements_by_tag_name("button")[0];
+    let selectedcontent = doc.get_elements_by_tag_name("selectedcontent")[0];
+    assert_eq!(doc.parent(button), Some(select));
+    assert_eq!(doc.parent(selectedcontent), Some(button));
+    let options = doc.select_option_nodes(select);
+    assert_eq!(options.len(), 3);
+    assert_eq!(doc.text_content(options[0]), "One");
+    assert_eq!(doc.parent(doc.get_elements_by_tag_name("span")[0]), Some(options[0]));
+    assert_eq!(doc.parent(doc.get_elements_by_tag_name("hr")[0]), Some(select));
+    assert_eq!(doc.parent(doc.get_elements_by_tag_name("p")[0]), doc.body());
+
+    let legacy = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+    assert!(legacy.get_elements_by_tag_name("selectedcontent").is_empty());
+    assert!(legacy.get_elements_by_tag_name("span").is_empty());
+}
+
+#[test]
 fn svg_foreign_content() {
     let doc = parse("<body><svg viewBox=\"0 0 10 10\"><foreignObject><p>hi</p></foreignObject><circle/></svg></body>");
     let svg = doc.get_elements_by_tag_name("svg")[0];

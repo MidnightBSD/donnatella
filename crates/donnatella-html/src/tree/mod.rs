@@ -208,6 +208,7 @@ fn document_builder(input: &str, parser_mode: ParserMode, scripting: bool) -> Tr
         pending_table_text: String::new(),
         template_modes: Vec::new(),
         parser_mode,
+        select_fragment: false,
         seen_doctype: bool::default(),
     }
 }
@@ -277,6 +278,7 @@ pub fn parse_fragment_into(
         pending_table_text: String::new(),
         template_modes: if in_template { vec![InsertionMode::InTemplate] } else { Vec::new() },
         parser_mode: ParserMode::Html5,
+        select_fragment: context_name == "select",
         seen_doctype: true,
     };
     b.run();
@@ -306,6 +308,7 @@ pub struct TreeBuilder {
     /// Current insertion mode for each open HTML template.
     pub template_modes: Vec<InsertionMode>,
     pub parser_mode: ParserMode,
+    select_fragment: bool,
     pub seen_doctype: bool,
 }
 
@@ -517,7 +520,7 @@ impl TreeBuilder {
                     self.mode = InsertionMode::InTable;
                     return;
                 }
-                "select" => {
+                "select" if self.parser_mode == ParserMode::Html4 => {
                     self.mode = if self
                         .stack
                         .iter()
