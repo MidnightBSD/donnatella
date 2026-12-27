@@ -748,8 +748,16 @@ The JavaScript bindings expose live table and section `rows`, table
 cell indices reflect the current tree. Insertion and deletion update these
 collections. The focused Rust tests and the pinned WPT table row-move
 assertions passed. The WPT assertions ran under a minimal assertion shim.
-Native `HTMLCollection` branding and enumeration and complete table
-interfaces remain open.
+Table, caption, column, section, row, and cell elements expose their
+specialized HTML element prototypes and reflected modern and legacy
+attributes, including bounded column and row spans. The existing live
+row and cell collections retain their identity across mutations. Five
+IDL span assertions from the pinned WPT column and row span fixtures pass
+under a minimal assertion shim; their geometry assertions were not run.
+Native
+`HTMLCollection` branding and enumeration, the placement of existing
+collection and mutation operations on the prototypes, and the table
+caption, head, foot, and body creation and replacement APIs remain open.
 
 ### Table accessibility
 

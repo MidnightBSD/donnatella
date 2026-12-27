@@ -32,6 +32,12 @@ pub(super) enum Interface {
     Font,
     BaseFont,
     Applet,
+    Table,
+    TableCaption,
+    TableCol,
+    TableSection,
+    TableRow,
+    TableCell,
 }
 
 impl Interface {
@@ -64,6 +70,12 @@ impl Interface {
             "font" => Some(Self::Font),
             "basefont" if doc.legacy_html_compatibility => Some(Self::BaseFont),
             "applet" if doc.legacy_html_compatibility => Some(Self::Applet),
+            "table" => Some(Self::Table),
+            "caption" => Some(Self::TableCaption),
+            "col" | "colgroup" => Some(Self::TableCol),
+            "thead" | "tbody" | "tfoot" => Some(Self::TableSection),
+            "tr" => Some(Self::TableRow),
+            "td" | "th" => Some(Self::TableCell),
             _ => None,
         }
     }
@@ -75,7 +87,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 24]);
+struct Prototypes([JsObject; 30]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -84,6 +96,7 @@ enum Reflection {
     DomUrl,
     Boolean,
     Unsigned,
+    LimitedUnsigned(u32, u32, u32),
     Signed(i32),
     NullAsEmptyString,
     Enumerated(&'static [&'static str], &'static str),
@@ -108,7 +121,31 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     let margin_height = ("marginHeight", "marginheight", NullAsEmptyString);
     let margin_width = ("marginWidth", "marginwidth", NullAsEmptyString);
     let compact = ("compact", "compact", Boolean);
+    let ch = ("ch", "char", DomString);
+    let ch_off = ("chOff", "charoff", DomString);
+    let valign = ("vAlign", "valign", DomString);
+    let bg_color = ("bgColor", "bgcolor", NullAsEmptyString);
     for (interface, name, attributes) in [
+        (Interface::Table, "HTMLTableElement", &[
+            align, ("border", "border", DomString), ("frame", "frame", DomString),
+            ("rules", "rules", DomString), ("summary", "summary", DomString), width,
+            bg_color, ("cellPadding", "cellpadding", NullAsEmptyString),
+            ("cellSpacing", "cellspacing", NullAsEmptyString),
+        ][..]),
+        (Interface::TableCaption, "HTMLTableCaptionElement", &[align][..]),
+        (Interface::TableCol, "HTMLTableColElement", &[
+            ("span", "span", LimitedUnsigned(1, 1, 1000)), align, ch, ch_off, valign, width,
+        ][..]),
+        (Interface::TableSection, "HTMLTableSectionElement", &[align, ch, ch_off, valign][..]),
+        (Interface::TableRow, "HTMLTableRowElement", &[align, ch, ch_off, valign, bg_color][..]),
+        (Interface::TableCell, "HTMLTableCellElement", &[
+            ("colSpan", "colspan", LimitedUnsigned(1, 1, 1000)),
+            ("rowSpan", "rowspan", LimitedUnsigned(1, 0, 65534)),
+            ("headers", "headers", DomString), ("abbr", "abbr", DomString),
+            ("scope", "scope", Enumerated(&["row", "col", "rowgroup", "colgroup"], "")),
+            align, ("axis", "axis", DomString), height, width, ch, ch_off,
+            ("noWrap", "nowrap", Boolean), valign, bg_color,
+        ][..]),
         (Interface::Applet, "HTMLAppletElement", &[
             align, ("alt", "alt", DomString), ("archive", "archive", DomString),
             ("code", "code", DomString), ("codeBase", "codebase", DomUrl), height,
@@ -273,6 +310,11 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                     UsvUrl | DomUrl => reflect_url(&doc, node, attribute),
                     Boolean => Ok(value.is_some().into()),
                     Unsigned => Ok(value.and_then(parse_unsigned).unwrap_or(0).into()),
+                    LimitedUnsigned(default, min, max) => {
+                        let number = value.and_then(parse_unsigned_large).unwrap_or(u64::from(default));
+                        let number = if number < u64::from(min) { default } else { number.min(u64::from(max)) as u32 };
+                        Ok(number.into())
+                    }
                     Signed(default) => Ok(value.and_then(donnatella_dom::parse_html_integer).unwrap_or(default).into()),
                     DomString | NullAsEmptyString => Ok(JsString::from(value.unwrap_or("")).into()),
                     Enumerated(keywords, fallback) => {
@@ -301,6 +343,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                         let number = input.to_u32(ctx)?;
                         Some(i32::try_from(number).unwrap_or(0).to_string())
                     }
+                    LimitedUnsigned(_, _, _) => Some(input.to_u32(ctx)?.to_string()),
                     Signed(_) => Some(input.to_i32(ctx)?.to_string()),
                     UsvUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
                     NullAsEmptyString if input.is_null() => Some(String::new()),
@@ -340,6 +383,14 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     }
     ctx.insert_data(Prototypes(prototypes));
     Ok(())
+}
+
+fn parse_unsigned_large(value: &str) -> Option<u64> {
+    let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let end = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
+    if end == 0 { return None; }
+    Some(value[..end].bytes().fold(0u64, |n, digit| n.saturating_mul(10).saturating_add(u64::from(digit - b'0'))))
 }
 
 fn parse_unsigned(value: &str) -> Option<i32> {

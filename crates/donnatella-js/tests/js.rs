@@ -532,6 +532,87 @@ fn script_error_does_not_stop_later_scripts() {
 }
 
 #[test]
+fn table_element_interfaces_reflect_attributes_and_keep_live_collections() {
+    let mut e = engine_with("<table><tbody><tr><td></td></tr></tbody></table>");
+    let result = e.eval(r#"
+        const tags = [
+          ['table', HTMLTableElement], ['caption', HTMLTableCaptionElement],
+          ['col', HTMLTableColElement], ['colgroup', HTMLTableColElement],
+          ['thead', HTMLTableSectionElement], ['tbody', HTMLTableSectionElement],
+          ['tfoot', HTMLTableSectionElement], ['tr', HTMLTableRowElement],
+          ['td', HTMLTableCellElement], ['th', HTMLTableCellElement]
+        ];
+        const brands = tags.every(([tag, type]) => {
+          const el = document.createElement(tag);
+          return el instanceof type && Object.getPrototypeOf(el) === type.prototype &&
+            Object.prototype.toString.call(el) === '[object ' + type.name + ']';
+        });
+        const table = document.querySelector('table'), row = table.rows[0], cell = row.cells[0];
+        const rows = table.rows, cells = row.cells;
+        table.cellPadding = null; table.cellSpacing = '4'; table.bgColor = null;
+        cell.ch = '.'; cell.chOff = '2'; cell.vAlign = 'middle'; cell.noWrap = true;
+        cell.scope = 'ROWGROUP'; cell.headers = 'a b';
+        const attrs = table.getAttribute('cellpadding') === '' && table.cellSpacing === '4' &&
+          table.bgColor === '' && cell.getAttribute('char') === '.' &&
+          cell.getAttribute('charoff') === '2' && cell.getAttribute('valign') === 'middle' &&
+          cell.hasAttribute('nowrap') && cell.scope === 'rowgroup' && cell.headers === 'a b';
+        cell.scope = 'bogus'; cell.noWrap = false;
+        const mutation = cell.scope === '' && !cell.hasAttribute('nowrap') &&
+          rows === table.rows && cells === row.cells && row.insertCell().cellIndex === 1;
+        let wrong = false;
+        try { Object.getOwnPropertyDescriptor(HTMLTableCellElement.prototype, 'colSpan').get.call(table); }
+        catch (e) { wrong = e instanceof TypeError; }
+        brands && attrs && mutation && wrong;
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn table_spans_follow_limited_unsigned_reflection() {
+    let mut e = engine_with("");
+    let result = e.eval(r#"
+      (() => {
+      const cell = document.createElement('td'), col = document.createElement('col');
+      if (cell.colSpan !== 1 || cell.rowSpan !== 1 || col.span !== 1) return false;
+      cell.colSpan = 0; cell.rowSpan = 0; col.span = 1001;
+      if (cell.colSpan !== 1 || cell.rowSpan !== 0 || col.span !== 1000) return false;
+      cell.colSpan = 1001; cell.rowSpan = 65535;
+      if (cell.colSpan !== 1000 || cell.rowSpan !== 65534) return false;
+      cell.setAttribute('colspan', '  +25garbage');
+      cell.setAttribute('rowspan', '99999999999999999999999999999');
+      col.setAttribute('span', '-2');
+      return cell.colSpan === 25 && cell.rowSpan === 65534 && col.span === 1;
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+// Run against the pinned WPT files supplied separately, without importing WPT
+// into the repository. The geometry and large-table tests need a layout harness.
+#[test]
+#[ignore = "set DONNATELLA_WPT_TABLE_DIR to the pinned processing-model-1 directory"]
+fn pinned_wpt_table_span_idl_assertions() {
+    let root = std::path::PathBuf::from(std::env::var_os("DONNATELLA_WPT_TABLE_DIR").unwrap());
+    for (file, expected) in [("col-span-limits.html", 3), ("span-limits.html", 2)] {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        let script = source.rsplit_once("<script>").unwrap().1.split("</script>").next().unwrap();
+        let mut engine = engine_with(&source);
+        let shim = r#"
+          var wptCount = 0;
+          function assert_equals(actual, expected) {
+            if (actual !== expected) throw new Error('expected ' + expected + ', got ' + actual);
+          }
+          function test(callback, name) {
+            if (name.startsWith('colspan must') || name.startsWith('column span must') ||
+                name.startsWith('rowspan must')) { callback(); wptCount++; }
+          }
+        "#;
+        let value = engine.eval(&format!("{shim}\n{script}\nwptCount;")).unwrap();
+        assert_eq!(value.as_number(), Some(expected as f64), "{file}");
+    }
+}
+
+#[test]
 fn table_rows_and_cells_are_live_in_table_order() {
     let mut e = engine_with(
         "<table id='outer'><tfoot><tr id='foot'><td>footer</td></tr></tfoot>
