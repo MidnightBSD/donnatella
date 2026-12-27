@@ -47,7 +47,7 @@ mod document_realm;
 mod window_proxy;
 pub use window_proxy::WindowProxy;
 mod origin;
-pub use document_realm::DocumentRealm;
+pub use document_realm::{DocumentRealm, InitialFrame};
 pub use origin::{Origin, OriginSource};
 
 #[cfg(test)]
@@ -148,13 +148,18 @@ fn is_about_blank(url: &donnatella_net::Url) -> bool {
 pub struct JsEngine {
     pub ctx: Context,
     pub host: Rc<DomHost>,
-    agent: Rc<()>,
-    window_hooks: Rc<window_proxy::WindowHooks>,
-    window_reflection: window_proxy::Reflection,
+    agent: Rc<document_realm::RealmAgent>,
     origin: Origin,
     lazy_images: Option<image_loading::LazyImages>,
     auto_image_widths: std::collections::HashMap<NodeId, f64>,
     completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
+}
+
+impl Drop for JsEngine {
+    fn drop(&mut self) {
+        let pending = std::mem::take(&mut *self.host.initial_frames.borrow_mut());
+        drop(pending);
+    }
 }
 
 impl JsEngine {
@@ -198,15 +203,16 @@ impl JsEngine {
             .host_hooks(window_hooks.clone())
             .module_loader(Rc::new(module_loader::NetModuleLoader))
             .build()?;
-        let window_reflection = window_proxy::Reflection::new(&mut ctx)?;
+        let agent = Rc::new(document_realm::RealmAgent {
+            window_hooks,
+            reflection: window_proxy::Reflection::new(&mut ctx)?,
+        });
         let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);
-        let host = Self::install_document(doc, loader, store, opaque_origin, None, &origin, &mut ctx)?;
+        let host = Self::install_document(doc, loader, store, opaque_origin, None, &origin, &agent, &mut ctx)?;
         Ok(JsEngine {
             ctx,
             host,
-            agent: Rc::new(()),
-            window_hooks,
-            window_reflection,
+            agent,
             origin,
             lazy_images: None,
             auto_image_widths: Default::default(),
@@ -221,9 +227,11 @@ impl JsEngine {
         opaque_origin: bool,
         local_file_policy: Option<bool>,
         origin: &Origin,
+        agent: &Rc<document_realm::RealmAgent>,
         ctx: &mut Context,
     ) -> JsResult<Rc<DomHost>> {
         doc.refresh_fragment_target();
+        doc.bootstrap_frame_initializations();
         let allow_local_files = !opaque_origin
             && local_file_policy.unwrap_or_else(|| doc.url.as_deref().is_none_or(is_file_url));
         let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
@@ -240,6 +248,7 @@ impl JsEngine {
         }
         host.opaque_origin.set(opaque_origin);
         host.allow_local_files.set(allow_local_files);
+        host.realm_agent.replace(Some((Rc::downgrade(agent), origin.clone())));
         ctx.realm().host_defined_mut().insert(origin.clone());
         ctx.realm().host_defined_mut().insert(NavigationHost(Rc::downgrade(&host)));
         bindings::install(&host, opaque_origin, ctx)?;

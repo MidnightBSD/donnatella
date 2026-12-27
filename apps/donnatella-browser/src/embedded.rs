@@ -773,59 +773,43 @@ pub(crate) fn load_iframe_documents(
                 dimension(parent.get_attribute(node, "width"), 300),
                 dimension(parent.get_attribute(node, "height"), 150),
             ]);
-            let sandbox = parent.get_attribute(node, "sandbox");
-            let permits = |name: &str| sandbox.is_none_or(|value| {
-                value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(name))
-            });
-            let scripts = ScriptSettings {
-                enabled: parent.scripting_enabled && permits("allow-scripts"),
-                opaque_origin: !permits("allow-same-origin"),
-                forms_allowed: permits("allow-forms"),
-                meta_refresh_allowed: permits("allow-scripts"),
-                link_policy: crate::page_runtime::LinkPolicy::from_sandbox(sandbox),
-            };
             let epoch = epochs.get(&node).copied().unwrap_or_default();
             let connection = parent.iframe_connection_epoch(node);
-            let (navigation, parent_url, base, url) = match iframe_loads.select(
+            iframe_loads.collect_initial_navigation(parent, node, agent.as_deref_mut());
+            let (navigation, parent_url, base, url, sandbox, initiator) = match iframe_loads.select(
                 parent, node, parent_url, &parent_base,
                 navigated_urls.get(&node).map(String::as_str), posted_responses.contains_key(&node), epoch,
             ) {
-                Load::Deferred => {
-                    let current = children.paint_current(node, connection, viewport, container_margins, fetch, load, agent.as_deref_mut());
-                    return current.or_else(|| {
-                        let agent = agent.as_deref_mut()?;
-                        children.render_with_agent(
-                            node, epoch, Some(connection), Source::Blank { url: "about:blank", inherited_base: &parent_base },
-                            parent_url, Some(parent.character_encoding), scripts, viewport,
-                            container_margins, fetch, load, Some(agent),
-                        )
-                    }).map(|child| (node, child));
-                }
-                Load::Failed => return children.paint_current(
-                    node, connection, viewport, container_margins, fetch, load, agent.as_deref_mut(),
+                Load::Deferred | Load::Failed => return children.render_frame_fallback(
+                    node, epoch, connection, parent, &parent_base, viewport, container_margins,
+                    fetch, load, agent.as_deref_mut(),
                 ).map(|child| (node, child)),
-                Load::Start { navigation, parent_url, base, url } => (navigation, parent_url, base, url),
+                Load::Start { navigation, parent_url, base, url, sandbox, initiator } => {
+                    (navigation, parent_url, base, url, sandbox, initiator)
+                }
             };
             let source = if let Some(response) = posted_responses.get(&node) {
                 Source::Posted(response)
             } else if let Some(url) = &url {
                 if is_about_blank(url) {
-                    Source::Blank { url, inherited_base: &base }
+                    Source::Blank { url, inherited_base: &base, initiator: initiator.as_ref() }
                 } else {
                     Source::Url(url)
                 }
             } else if let Some(markup) = parent.get_attribute(node, "srcdoc") {
                 Source::Inline { markup, inherited_base: &base }
             } else {
-                Source::Blank { url: "about:blank", inherited_base: &base }
+                Source::Blank { url: "about:blank", inherited_base: &base, initiator: None }
             };
             let child = children.render_with_agent(
                 node, epoch, Some(connection), source, &parent_url, Some(parent.character_encoding),
-                scripts, viewport, container_margins, fetch, load, agent.as_deref_mut(),
+                ScriptSettings::for_frame(parent.scripting_enabled, sandbox.as_deref()), viewport,
+                container_margins, fetch, load, agent.as_deref_mut(),
             );
             iframe_loads.complete(node, navigation, child.is_some());
-            child.or_else(|| children.paint_current(
-                node, connection, viewport, container_margins, fetch, load, agent.as_deref_mut(),
+            child.or_else(|| children.render_frame_fallback(
+                node, epoch, connection, parent, &parent_base, viewport, container_margins,
+                fetch, load, agent.as_deref_mut(),
             )).map(|child| (node, child))
         })
         .collect()

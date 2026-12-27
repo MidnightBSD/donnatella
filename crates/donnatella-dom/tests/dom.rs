@@ -3,6 +3,83 @@
 use donnatella_dom::{serialize_document, Document, Namespace, NodeKind, DOCUMENT_NODE};
 
 #[test]
+fn frame_initialization_keeps_connection_settings_through_bootstrap_and_moves() {
+    let mut doc = Document::new();
+    let root = doc.create_element("html", Namespace::Html);
+    let base = doc.create_element("base", Namespace::Html);
+    let left = doc.create_element("div", Namespace::Html);
+    let right = doc.create_element("div", Namespace::Html);
+    let frame = doc.create_element("iframe", Namespace::Html);
+    doc.set_attribute(base, "href", "assets/");
+    doc.set_attribute(frame, "sandbox", "allow-forms");
+    doc.set_attribute(frame, "src", "first.html");
+    doc.set_attribute(frame, "srcdoc", "<p>initial</p>");
+    assert!(doc.take_frame_initialization(frame).is_none());
+    doc.append_child(DOCUMENT_NODE, root);
+    doc.append_child(root, base);
+    doc.append_child(root, left);
+    doc.append_child(root, right);
+    doc.append_child(left, frame);
+    let epoch = doc.frame_connection_epoch(frame);
+
+    doc.set_url(Some("https://example.test/page".into()));
+    doc.set_attribute(base, "href", "/updated/");
+    doc.remove_attribute(frame, "sandbox");
+    doc.remove_attribute(frame, "srcdoc");
+    doc.set_attribute(frame, "src", "about:blank");
+    doc.move_before(right, frame, None).unwrap();
+    doc.bootstrap_frame_initializations();
+
+    let initial = doc.take_frame_initialization(frame).unwrap();
+    assert_eq!(initial.node, frame);
+    assert_eq!(initial.connection_epoch, epoch);
+    assert_eq!(initial.sandbox.as_deref(), Some("allow-forms"));
+    assert_eq!(initial.src.as_deref(), Some("first.html"));
+    assert_eq!(initial.srcdoc.as_deref(), Some("<p>initial</p>"));
+    assert_eq!(initial.base_href.as_deref(), Some("assets/"));
+    assert_eq!(initial.fallback_base_url.as_deref(), Some("https://example.test/page"));
+    doc.bootstrap_frame_initializations();
+    assert!(doc.take_frame_initialization(frame).is_none());
+
+    doc.detach(right);
+    assert!(doc.take_frame_initialization(frame).is_none());
+    doc.append_child(root, right);
+    let next = doc.take_frame_initialization(frame).unwrap();
+    assert_eq!(next.connection_epoch, epoch + 1);
+    assert_eq!(next.sandbox, None);
+    assert_eq!(next.src.as_deref(), Some("about:blank"));
+    assert_eq!(next.srcdoc, None);
+    assert_eq!(next.base_href.as_deref(), Some("/updated/"));
+}
+
+#[test]
+fn adopting_a_frame_discards_its_old_connection_settings() {
+    let mut source = Document::new();
+    let root = source.create_element("html", Namespace::Html);
+    let frame = source.create_element("frame", Namespace::Html);
+    source.set_url(Some("https://source.test/".into()));
+    source.set_attribute(frame, "sandbox", "");
+    source.append_child(DOCUMENT_NODE, root);
+    source.append_child(root, frame);
+
+    let mut destination = Document::new();
+    let root = destination.create_element("html", Namespace::Html);
+    destination.set_url(Some("https://destination.test/".into()));
+    destination.append_child(DOCUMENT_NODE, root);
+    let moved = destination.transfer_subtree_from(&mut source, frame).unwrap().root;
+    assert!(source.take_frame_initialization(frame).is_none());
+    destination.bootstrap_frame_initializations();
+    assert!(destination.take_frame_initialization(moved).is_none());
+    destination.append_child(root, moved);
+
+    let initial = destination.take_frame_initialization(moved).unwrap();
+    assert_eq!(initial.node, moved);
+    assert_eq!(initial.connection_epoch, 0);
+    assert_eq!(initial.fallback_base_url.as_deref(), Some("https://destination.test/"));
+    assert_eq!(initial.sandbox, None);
+}
+
+#[test]
 fn legacy_object_declaration_activation_belongs_to_its_document() {
     let mut source = donnatella_dom::Document::new();
     source.legacy_html_compatibility = true;

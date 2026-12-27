@@ -2926,10 +2926,24 @@ the element closes the old proxy. Same-origin parents can access the live
 document, and sandboxed or cross-origin documents follow the iframe's
 origin policy. Blank and `srcdoc` documents inherit the embedding base
 and use their own `about:` URLs. SVG document access requires an
-`image/svg+xml` response. Synchronous access immediately after insertion,
-frame hierarchy APIs, live realm access for nested embedded documents,
-and `javascript:` frame source navigation remain open. SVG document access
-through `embed` also remains open.
+`image/svg+xml` response. Frame hierarchy APIs, live navigation for
+nested embedded documents, and `javascript:` frame source navigation
+remain open. SVG document access through `embed` also remains open.
+
+Connected `frame` and `iframe` elements expose their initial blank
+document synchronously. It uses the base URL and sandbox policy captured
+at connection. A frame that stays blank retains the same document,
+including DOM edits made before first paint. The window proxy survives
+navigation, and an initial Location write can select the first network
+request. A failed first fetch leaves the initial blank realm active.
+
+GTK smoke tests exercised parser-created and dynamically inserted frames,
+detached getters, retained edits, and sandbox and base changes after
+insertion. The pinned iframe load-maturity fixture at `078ddfbdf5`
+reached the delayed child and passed the parent-side URL checks under a
+loopback adapter. The child still raised an error calling its parent
+during parsing, so the full fixture remains open.
+[HTML Standard initial browsing context](https://html.spec.whatwg.org/multipage/document-sequences.html#creating-browsing-contexts).
 
 Four assertions from two pinned WPT fixtures at `078ddfbdf5` passed in
 GTK, covering SVG MIME types and cross-origin document access. The MIME

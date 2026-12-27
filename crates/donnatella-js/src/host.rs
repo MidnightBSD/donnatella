@@ -105,6 +105,10 @@ pub struct DomHost {
     node_identities: RefCell<HashMap<NodeId, Weak<crate::bindings::NodeIdentity>>>,
     #[unsafe_ignore_trace]
     pub(crate) child_documents: RefCell<HashMap<NodeId, crate::bindings::child_document::ChildDocument>>,
+    #[unsafe_ignore_trace]
+    pub(crate) initial_frames: RefCell<HashMap<NodeId, crate::document_realm::InitialFrame>>,
+    #[unsafe_ignore_trace]
+    pub(crate) realm_agent: RefCell<Option<(Weak<crate::document_realm::RealmAgent>, crate::Origin)>>,
     /// Detached documents can queue element tasks in this realm.
     #[unsafe_ignore_trace]
     detached_documents: RefCell<Vec<Weak<DomHost>>>,
@@ -333,6 +337,8 @@ impl DomHost {
             doc: Rc::new(RefCell::new(doc)),
             node_identities: RefCell::new(HashMap::new()),
             child_documents: RefCell::new(HashMap::new()),
+            initial_frames: RefCell::default(),
+            realm_agent: RefCell::default(),
             detached_documents: RefCell::default(),
             listeners: GcRefCell::new(Vec::new()),
             timers: RefCell::new(Vec::new()),
@@ -509,6 +515,8 @@ impl DomHost {
         self.navigated_to.borrow_mut().take();
         self.history_edits.borrow_mut().clear();
         self.child_documents.borrow_mut().clear();
+        let initial_frames = std::mem::take(&mut *self.initial_frames.borrow_mut());
+        drop(initial_frames);
     }
 
     pub fn schedule_timer(&self, delay_ms: u64, f: JsValue) -> u64 {

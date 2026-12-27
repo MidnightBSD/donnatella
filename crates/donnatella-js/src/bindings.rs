@@ -141,6 +141,7 @@ pub(crate) fn schedule_dom_updates(host: &Rc<DomHost>, ctx: &mut Context) {
     if host.retired.get() {
         return;
     }
+    crate::document_realm::prune_initial_frames(host);
     shadow::schedule_slot_changes(host, ctx);
     schedule_selectedcontent_update(host, ctx);
     text_tracks::list_events::collect(host, None, ctx);
@@ -3003,6 +3004,11 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
             .enumerable(true)
             .configurable(true)
             .build(),
+        ctx,
+    )?;
+    location.create_data_property_or_throw(
+        js_string!("toString"),
+        nf(NativeFunction::from_copy_closure_with_captures(loc_get_href, cap.clone()), ctx),
         ctx,
     )?;
     location.create_data_property_or_throw(

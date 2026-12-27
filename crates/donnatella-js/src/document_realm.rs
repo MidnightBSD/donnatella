@@ -6,18 +6,29 @@ use std::rc::{Rc, Weak};
 
 use boa_engine::realm::Realm;
 use boa_engine::{JsObject, JsResult};
-use donnatella_dom::{Document, NodeId};
+use donnatella_dom::{Document, FrameInitialization, NodeId};
 use donnatella_render::AuthorSheet;
 
 use crate::{
+    DomHost, JsEngine, Loader, NavigationInitiator, Origin, OriginSource, WindowProxy,
     bindings::child_document::{ChildDocument, Container},
     image_loading::LazyImages,
-    DomHost, JsEngine, Loader, NavigationInitiator, Origin, OriginSource, WindowProxy,
 };
+
+/// Realm creation services shared by the live documents in a JS context.
+pub(crate) struct RealmAgent {
+    pub(crate) window_hooks: Rc<crate::window_proxy::WindowHooks>,
+    pub(crate) reflection: crate::window_proxy::Reflection,
+}
+
+pub struct InitialFrame {
+    pub initialization: FrameInitialization,
+    pub document: DocumentRealm,
+}
 
 /// An embedded document that shares an engine's JavaScript context.
 pub struct DocumentRealm {
-    agent: Weak<()>,
+    agent: Weak<RealmAgent>,
     lifetime: Rc<()>,
     realm: Realm,
     host: Rc<DomHost>,
@@ -92,7 +103,8 @@ impl JsEngine {
     ) -> JsResult<DocumentRealm> {
         let inheritance =
             inherited_origin.map(|origin| (origin, self.host.allow_local_files.get()));
-        self.create_child_realm(doc, loader, opaque_origin, inheritance, None)
+        self.agent
+            .create_realm(doc, loader, opaque_origin, inheritance, None, &mut self.ctx)
     }
 
     /// Initialize a navigable whose global this value follows the child slot.
@@ -107,7 +119,14 @@ impl JsEngine {
         let window = self.child_window(existing_window)?;
         let inheritance =
             inherited_origin.map(|origin| (origin, self.host.allow_local_files.get()));
-        self.create_child_realm(doc, loader, opaque_origin, inheritance, Some(window))
+        self.agent.create_realm(
+            doc,
+            loader,
+            opaque_origin,
+            inheritance,
+            Some(window),
+            &mut self.ctx,
+        )
     }
 
     /// Initialize a blank navigation using the initiating document's provenance.
@@ -122,7 +141,14 @@ impl JsEngine {
         let window = self.child_window(existing_window)?;
         doc.inherited_base_url = Some(initiator.base_url.clone());
         let inheritance = Some((&initiator.origin, initiator.allow_local_files));
-        self.create_child_realm(doc, loader, opaque_origin, inheritance, Some(window))
+        self.agent.create_realm(
+            doc,
+            loader,
+            opaque_origin,
+            inheritance,
+            Some(window),
+            &mut self.ctx,
+        )
     }
 
     fn child_window(&mut self, existing_window: Option<WindowProxy>) -> JsResult<WindowProxy> {
@@ -132,7 +158,7 @@ impl JsEngine {
                 .with_message("Window proxy belongs to a different embedding document")
                 .into()),
             None => WindowProxy::new(
-                self.window_reflection.clone(),
+                self.agent.reflection.clone(),
                 &self.host,
                 self.origin.clone(),
                 &mut self.ctx,
@@ -140,72 +166,35 @@ impl JsEngine {
         }
     }
 
-    fn create_child_realm(
+    /// Transfer a frame's initial blank realm to its browser worker once the
+    /// worker is ready to commit a navigation or keep the blank document.
+    pub fn take_initial_frame(
         &mut self,
-        doc: Document,
-        loader: Option<Loader>,
-        opaque_origin: bool,
-        inheritance: Option<(&Origin, bool)>,
-        window: Option<WindowProxy>,
-    ) -> JsResult<DocumentRealm> {
-        let origin = inheritance.map_or_else(
-            || Origin::for_url(doc.url.as_deref(), opaque_origin),
-            |(origin, _)| Origin::for_document(OriginSource::Inherited(origin), opaque_origin),
-        );
-        let local_file_policy = inheritance.map(|(_, policy)| policy);
-        let is_svg = doc.is_xml && doc.content_type == Some("image/svg+xml");
-        if let Some(window) = &window {
-            self.window_hooks.prepare(window);
+        node: NodeId,
+        connection: u64,
+    ) -> JsResult<Option<InitialFrame>> {
+        if !Container::Frame(connection).is_current(&self.host.doc.borrow(), node) {
+            return Ok(None);
         }
-        let realm = self.ctx.create_realm();
-        self.window_hooks.clear();
-        let realm = realm?;
-        let previous = self.ctx.enter_realm(realm.clone());
-        let global = self.ctx.global_object();
-        if let Some(window) = &window {
-            window.attach(global.clone(), origin.clone());
-            realm.host_defined_mut().insert(window.clone());
+        ensure_initial_frame(&self.host, node, &mut self.ctx)?;
+        Ok(self.host.initial_frames.borrow_mut().remove(&node))
+    }
+
+    /// Resolve a Location write made before the browser takes over a frame.
+    pub fn take_initial_frame_navigation(
+        &mut self,
+        node: NodeId,
+        connection: u64,
+    ) -> Option<crate::NavigationRequest> {
+        if !Container::Frame(connection).is_current(&self.host.doc.borrow(), node) {
+            return None;
         }
-        let installed = (|| {
-            if window.is_some() {
-                crate::window_proxy::install_interface(&mut self.ctx)?;
-            }
-            let host = Self::install_document(
-                doc,
-                loader,
-                None,
-                opaque_origin,
-                local_file_policy,
-                &origin,
-                &mut self.ctx,
-            )?;
-            if let Some(window) = &window {
-                window.install_location(&host, &mut self.ctx)?;
-            }
-            Ok(host)
-        })();
-        self.ctx.enter_realm(previous);
-        let host = match installed {
-            Ok(host) => host,
-            Err(error) => {
-                if let Some(window) = &window {
-                    window.detach(&global);
-                }
-                return Err(error);
-            }
-        };
-        Ok(DocumentRealm {
-            agent: Rc::downgrade(&self.agent),
-            lifetime: Rc::new(()),
-            realm,
-            host,
-            origin,
-            is_svg,
-            window: window.map(|window| (window, global)),
-            lazy_images: None,
-            auto_image_widths: HashMap::new(),
-            completed_stylesheets: HashMap::new(),
-        })
+        let mut initial = self.host.initial_frames.borrow_mut().remove(&node)?;
+        let request = self.with_document(&mut initial.document, |engine| {
+            engine.take_navigation_request()
+        });
+        self.host.initial_frames.borrow_mut().insert(node, initial);
+        request
     }
 
     /// Register the live document committed by an object resource.
@@ -236,10 +225,6 @@ impl JsEngine {
             }
             doc.frame_connection_epoch(node)
         };
-        if child.is_none() {
-            self.host.child_documents.borrow_mut().remove(&node);
-            return;
-        }
         self.set_child_document(node, Container::Frame(epoch), child);
     }
 
@@ -252,32 +237,16 @@ impl JsEngine {
         if !container.is_current(&self.host.doc.borrow(), node) {
             return;
         }
-        let mut documents = self.host.child_documents.borrow_mut();
         match child {
             Some(child) if child.agent.as_ptr() == Rc::as_ptr(&self.agent) => {
-                let window = child.window_proxy();
-                if let Container::Frame(epoch) = container {
-                    if window.is_some_and(|window| {
-                        !window.belongs_to(&self.host) || !window.bind_frame(node, epoch)
-                    }) {
-                        return;
-                    }
-                }
-                documents.insert(
-                    node,
-                    ChildDocument {
-                        container,
-                        lifetime: Rc::downgrade(&child.lifetime),
-                        owner_origin: self.origin.clone(),
-                        origin: child.origin.clone(),
-                        is_svg: child.is_svg,
-                        window: window.map(WindowProxy::object),
-                        host: Rc::downgrade(&child.host),
-                    },
-                );
+                register_child_document(&self.host, &self.origin, node, container, child);
+                let initial = self.host.initial_frames.borrow_mut().remove(&node);
+                drop(initial);
             }
             None => {
-                documents.remove(&node);
+                self.host.child_documents.borrow_mut().remove(&node);
+                let initial = self.host.initial_frames.borrow_mut().remove(&node);
+                drop(initial);
             }
             Some(_) => {}
         }
@@ -300,6 +269,243 @@ impl JsEngine {
         };
         action(active.engine)
     }
+}
+
+impl RealmAgent {
+    fn create_realm(
+        self: &Rc<Self>,
+        doc: Document,
+        loader: Option<Loader>,
+        opaque_origin: bool,
+        inheritance: Option<(&Origin, bool)>,
+        window: Option<WindowProxy>,
+        ctx: &mut boa_engine::Context,
+    ) -> JsResult<DocumentRealm> {
+        let origin = inheritance.map_or_else(
+            || Origin::for_url(doc.url.as_deref(), opaque_origin),
+            |(origin, _)| Origin::for_document(OriginSource::Inherited(origin), opaque_origin),
+        );
+        let local_file_policy = inheritance.map(|(_, policy)| policy);
+        let is_svg = doc.is_xml && doc.content_type == Some("image/svg+xml");
+        if let Some(window) = &window {
+            self.window_hooks.prepare(window);
+        }
+        let previous = ctx.realm().clone();
+        let realm = ctx.create_realm();
+        self.window_hooks.clear();
+        ctx.enter_realm(previous);
+        let realm = realm?;
+        let previous = ctx.enter_realm(realm.clone());
+        let global = ctx.global_object();
+        if let Some(window) = &window {
+            window.attach(global.clone(), origin.clone());
+            realm.host_defined_mut().insert(window.clone());
+        }
+        let installed = (|| {
+            if window.is_some() {
+                crate::window_proxy::install_interface(ctx)?;
+            }
+            let host = JsEngine::install_document(
+                doc,
+                loader,
+                None,
+                opaque_origin,
+                local_file_policy,
+                &origin,
+                self,
+                ctx,
+            )?;
+            if let Some(window) = &window {
+                window.install_location(&host, ctx)?;
+            }
+            Ok(host)
+        })();
+        ctx.enter_realm(previous);
+        let host = match installed {
+            Ok(host) => host,
+            Err(error) => {
+                if let Some(window) = &window {
+                    window.detach(&global);
+                }
+                return Err(error);
+            }
+        };
+        Ok(DocumentRealm {
+            agent: Rc::downgrade(self),
+            lifetime: Rc::new(()),
+            realm,
+            host,
+            origin,
+            is_svg,
+            window: window.map(|window| (window, global)),
+            lazy_images: None,
+            auto_image_widths: HashMap::new(),
+            completed_stylesheets: HashMap::new(),
+        })
+    }
+}
+
+fn register_child_document(
+    owner: &Rc<DomHost>,
+    owner_origin: &Origin,
+    node: NodeId,
+    container: Container,
+    child: &DocumentRealm,
+) {
+    let window = child.window_proxy();
+    if let Container::Frame(epoch) = container {
+        if window.is_some_and(|window| !window.belongs_to(owner) || !window.bind_frame(node, epoch))
+        {
+            return;
+        }
+    }
+    owner.child_documents.borrow_mut().insert(
+        node,
+        ChildDocument {
+            container,
+            lifetime: Rc::downgrade(&child.lifetime),
+            owner_origin: owner_origin.clone(),
+            origin: child.origin.clone(),
+            is_svg: child.is_svg,
+            window: window.map(WindowProxy::object),
+            host: Rc::downgrade(&child.host),
+        },
+    );
+}
+
+pub(crate) fn prune_initial_frames(owner: &DomHost) {
+    if owner.initial_frames.borrow().is_empty() {
+        return;
+    }
+    let stale: Vec<_> = {
+        let Ok(doc) = owner.doc.try_borrow() else {
+            return;
+        };
+        owner
+            .initial_frames
+            .borrow_mut()
+            .extract_if(|&node, child| {
+                !Container::Frame(child.initialization.connection_epoch).is_current(&doc, node)
+            })
+            .collect()
+    };
+    {
+        let mut committed = owner.child_documents.borrow_mut();
+        for (node, initial) in &stale {
+            if committed.get(node).is_some_and(|child| {
+                matches!(child.container, Container::Frame(epoch)
+                    if epoch == initial.initialization.connection_epoch)
+            }) {
+                committed.remove(node);
+            }
+        }
+    }
+    drop(stale);
+}
+
+pub(crate) fn ensure_initial_frame(
+    owner: &Rc<DomHost>,
+    node: NodeId,
+    ctx: &mut boa_engine::Context,
+) -> JsResult<()> {
+    if !owner.has_browsing_context.get() {
+        return Ok(());
+    }
+    let Some((agent, owner_origin)) = owner.realm_agent.borrow().clone() else {
+        return Ok(());
+    };
+    let Some(agent) = agent.upgrade() else {
+        return Ok(());
+    };
+    prune_initial_frames(owner);
+    {
+        let doc = owner.doc.borrow();
+        if !doc.is_frame_element(node) || !doc.is_connected(node) {
+            return Ok(());
+        }
+        if owner
+            .child_documents
+            .borrow()
+            .get(&node)
+            .is_some_and(|child| {
+                child.lifetime.upgrade().is_some() && child.container.is_current(&doc, node)
+            })
+        {
+            return Ok(());
+        }
+    }
+    let (initialization, scripting_enabled) = {
+        let mut doc = owner.doc.borrow_mut();
+        let Some(initialization) = doc.take_frame_initialization(node) else {
+            return Ok(());
+        };
+        (initialization, doc.scripting_enabled)
+    };
+    let permits = |flag: &str| {
+        initialization.sandbox.as_deref().is_none_or(|sandbox| {
+            sandbox
+                .split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case(flag))
+        })
+    };
+    let mut doc = donnatella_html::parse_document_with_scripting(
+        "<!doctype html><html><head></head><body></body></html>",
+        scripting_enabled && permits("allow-scripts"),
+    );
+    let fallback = initialization
+        .fallback_base_url
+        .as_deref()
+        .unwrap_or("about:blank");
+    let fallback_url = donnatella_net::Url::parse(fallback).ok();
+    let base = initialization
+        .base_href
+        .as_deref()
+        .and_then(|href| donnatella_net::Url::parse_with_base(href, fallback_url.as_ref()).ok())
+        .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
+        .or(fallback_url);
+    let initial_url = initialization
+        .src
+        .as_deref()
+        .filter(|_| initialization.srcdoc.is_none())
+        .and_then(|src| donnatella_net::Url::parse_with_base(src, base.as_ref()).ok())
+        .filter(crate::is_about_blank)
+        .map_or_else(|| "about:blank".into(), |url| url.to_string());
+    doc.set_url(Some(initial_url));
+    doc.inherited_base_url = Some(base.map_or_else(|| fallback.to_owned(), |url| url.to_string()));
+
+    let opaque_origin = owner.opaque_origin.get() || !permits("allow-same-origin");
+    let window = WindowProxy::new(agent.reflection.clone(), owner, owner_origin.clone(), ctx)?;
+    let document = agent.create_realm(
+        doc,
+        owner.loader.clone(),
+        opaque_origin,
+        Some((&owner_origin, owner.allow_local_files.get())),
+        Some(window),
+        ctx,
+    )?;
+    document
+        .host
+        .ready_state
+        .set(crate::script::ReadyState::Complete);
+    document
+        .host
+        .forms_allowed
+        .set(owner.forms_allowed.get() && permits("allow-forms"));
+    register_child_document(
+        owner,
+        &owner_origin,
+        node,
+        Container::Frame(initialization.connection_epoch),
+        &document,
+    );
+    owner.initial_frames.borrow_mut().insert(
+        node,
+        InitialFrame {
+            initialization,
+            document,
+        },
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -462,13 +668,50 @@ mod tests {
                 r#"
             const layout = document.getElementById('layout');
             child.remove();
+            const detached = child.contentWindow === null && child.contentDocument === null;
             layout.append(child);
-            child.isConnected && child.contentWindow === null && child.contentDocument === null &&
-                savedWindow.closed;
+            detached && child.isConnected && child.contentWindow !== savedWindow &&
+                child.contentDocument.URL === 'about:blank' && savedWindow.closed;
         "#,
             )
             .unwrap();
         assert_eq!(removed.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn initial_frames_capture_base_and_sandbox_before_first_access() {
+        let mut engine = JsEngine::new(page(
+            "<base href='/original/'><iframe id='from-parser' src='about:blank?initial#target'></iframe>",
+            "https://example.test/page",
+        ))
+        .unwrap();
+        let result = engine.eval(r#"
+            const base = document.querySelector('base');
+            base.href = '/second/';
+            const parser = document.getElementById('from-parser');
+            const frame = document.createElement('iframe');
+            const detached = frame.contentWindow === null && frame.contentDocument === null;
+            document.body.append(frame);
+            base.href = '/third/';
+            const liveWindow = frame.contentWindow;
+            const liveDocument = frame.contentDocument;
+            const script = liveDocument.createElement('script');
+            script.textContent = 'window.initialScriptRan = true';
+            liveDocument.body.appendChild(script);
+            const valid = detached && liveWindow.initialScriptRan === true &&
+                window.initialScriptRan === undefined && parser.contentDocument.baseURI === 'https://example.test/original/' &&
+                parser.contentDocument.location.toString() === 'about:blank?initial#target' &&
+                liveDocument.baseURI === 'https://example.test/second/' &&
+                liveDocument.readyState === 'complete' && liveDocument.defaultView === liveWindow;
+            frame.remove();
+            const retired = liveWindow.closed && liveDocument.defaultView === null &&
+                frame.contentWindow === null;
+            frame.sandbox = 'allow-scripts';
+            document.body.append(frame);
+            frame.removeAttribute('sandbox');
+            valid && retired && frame.contentWindow !== liveWindow && frame.contentDocument === null;
+        "#).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
     }
 
     #[test]
@@ -487,8 +730,8 @@ mod tests {
             let branded = false;
             try { prototype.getSVGDocument.call(document.createElement('object')); }
             catch (error) { branded = error instanceof TypeError; }
-            branded && frame.contentWindow === null && frame.contentDocument === null &&
-                frame.getSVGDocument() === null;
+            branded && frame.contentWindow.document === frame.contentDocument &&
+                frame.contentDocument.URL === 'about:blank' && frame.getSVGDocument() === null;
         "#,
             )
             .unwrap();
@@ -496,14 +739,10 @@ mod tests {
 
         let origin = engine.origin().clone();
         let first = engine
-            .create_window_document_realm(
-                page("<p>initial</p>", "about:blank"),
-                None,
-                false,
-                Some(&origin),
-                None,
-            )
-            .unwrap();
+            .take_initial_frame(node, 0)
+            .unwrap()
+            .unwrap()
+            .document;
         engine.set_iframe_document(node, Some(&first));
         let pending = engine
             .eval(
@@ -565,9 +804,10 @@ mod tests {
                 r#"
             const wrapper = document.getElementById('wrapper');
             wrapper.remove();
+            const detached = frame.contentWindow === null && frame.contentDocument === null;
             document.body.append(wrapper);
-            frame.isConnected && frame.contentWindow === null && frame.contentDocument === null &&
-                savedWindow.closed;
+            detached && frame.isConnected && frame.contentWindow !== savedWindow &&
+                frame.contentDocument.URL === 'about:blank' && savedWindow.closed;
         "#,
             )
             .unwrap();
@@ -647,7 +887,7 @@ mod tests {
 
     #[test]
     fn document_guard_restores_the_parent_on_unwind() {
-        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let mut engine = JsEngine::new(page("<p></p>", "https://parent.test/")).unwrap();
         let host = engine.host.clone();

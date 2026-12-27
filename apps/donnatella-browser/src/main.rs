@@ -2073,10 +2073,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
-        let use_frameset = vh > 0.0
-            && frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty());
+        let fallback = frames::fallback(&doc, is_xml);
+        let use_frameset = vh > 0.0 && frames::frameset(&doc).is_some()
+            && (fallback.is_none()
+                || frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()));
         if !use_frameset {
-            if let Some(fallback) = frames::fallback(&doc, is_xml) {
+            if let Some(fallback) = fallback {
                 doc = fallback;
             }
         }
@@ -2499,7 +2501,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
                         report_scripted_action(&engine, &script_actions, tab_id, navigation);
-                        repaint |= engine.take_dirty() | children.pump_timers(Some(&mut engine));
+                        repaint |= children.pump_timers(Some(&mut engine)) | engine.take_dirty();
                         report_child_navigations(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, frames::Focus::Inline);
                         if repaint && asked.elapsed() >= Duration::from_millis(250) {
@@ -3033,20 +3035,21 @@ fn render_frameset(
         let epoch = epochs.get(&node).copied().unwrap_or_default();
         let connection = doc.frame_connection_epoch(node);
         let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
+        frame_loads.collect_initial_navigation(doc, node, Some(engine));
         let child = match frame_loads.select(doc, node, parent_url, &parent_base,
             urls.get(&node).map(String::as_str), responses.contains_key(&node), epoch)
         {
-            Load::Start { navigation, parent_url, base, url } => {
+            Load::Start { navigation, parent_url, base, url, initiator, .. } => {
                 let source = if let Some(response) = responses.get(&node) {
                     Source::Posted(response)
                 } else if let Some(url) = &url {
                     if embedded::is_about_blank(url) {
-                        Source::Blank { url, inherited_base: &base }
+                        Source::Blank { url, inherited_base: &base, initiator: initiator.as_ref() }
                     } else {
                         Source::Url(url)
                     }
                 } else {
-                    Source::Blank { url: "about:blank", inherited_base: &base }
+                    Source::Blank { url: "about:blank", inherited_base: &base, initiator: None }
                 };
                 let child = children.render_with_agent(
                     node, epoch, Some(connection), source, &parent_url, Some(doc.character_encoding),
@@ -3056,7 +3059,9 @@ fn render_frameset(
                 child
             }
             Load::Failed | Load::Deferred => None,
-        }.or_else(|| children.paint_current(node, connection, viewport, margins, &fetch, &load, Some(engine)));
+        }.or_else(|| children.render_frame_fallback(
+            node, epoch, connection, doc, &parent_base, viewport, margins, &fetch, &load, Some(engine),
+        ));
         let child = if child.is_some() {
             if engine.host.doc.borrow().frame_connection_epoch(node) == connection {
                 engine.set_frame_document(node, children.document_realm(node));

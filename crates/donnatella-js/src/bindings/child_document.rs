@@ -3,13 +3,13 @@
 use std::rc::Weak;
 
 use boa_engine::{
-    js_string, object::FunctionObjectBuilder, property::PropertyDescriptor, Context, JsObject,
-    JsValue,
+    Context, JsObject, JsValue, js_string, object::FunctionObjectBuilder,
+    property::PropertyDescriptor,
 };
 use donnatella_dom::{Document, NodeId};
 
-use super::{metadata, ElCap, JsResult2};
-use crate::{origin::caller_origin, DomHost, Origin};
+use super::{ElCap, JsResult2, metadata};
+use crate::{DomHost, Origin, origin::caller_origin};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Container {
@@ -85,7 +85,13 @@ pub(super) fn install(
     Ok(())
 }
 
-fn content_window(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+fn content_window(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    crate::document_realm::ensure_initial_frame(&cap.host, cap.node, ctx)?;
     let documents = cap.host.child_documents.borrow();
     let window = documents
         .get(&cap.node)
@@ -100,6 +106,7 @@ fn content_document(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
+    crate::document_realm::ensure_initial_frame(&cap.host, cap.node, ctx)?;
     Ok(committed_document(cap, ctx, |_| true).map_or_else(JsValue::null, Into::into))
 }
 

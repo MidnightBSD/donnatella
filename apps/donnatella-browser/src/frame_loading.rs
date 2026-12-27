@@ -3,17 +3,25 @@
 use std::collections::HashMap;
 
 use donnatella_dom::{Document, NodeId};
+use donnatella_js::{JsEngine, NavigationInitiator, NavigationRequest};
 
 use crate::frames::InlineSource;
 
 #[derive(Default)]
 pub(crate) struct FrameLoads {
     requests: HashMap<NodeId, Navigation>,
+    initial_navigations: HashMap<NodeId, InitialNavigation>,
     visible: HashMap<NodeId, u64>,
     deferred: HashMap<NodeId, u64>,
     completed: Vec<(NodeId, u64)>,
     next_request: u64,
     pub(crate) window_loaded: bool,
+}
+
+struct InitialNavigation {
+    source: InlineSource,
+    url: String,
+    initiator: Option<NavigationInitiator>,
 }
 
 struct Navigation {
@@ -38,6 +46,8 @@ pub(crate) enum Load {
         parent_url: String,
         base: String,
         url: Option<String>,
+        sandbox: Option<String>,
+        initiator: Option<NavigationInitiator>,
     },
 }
 
@@ -45,9 +55,21 @@ impl FrameLoads {
     pub(crate) fn begin_pass(&mut self, parent: &Document, visible: HashMap<NodeId, u64>) {
         self.visible = visible;
         self.deferred.clear();
+        self.initial_navigations.retain(|&node, navigation| navigation.source.matches(parent, node));
         self.requests
             .retain(|&node, _| parent.is_connected(node)
                 && (parent.is_html_element(node, "frame") || parent.is_html_element(node, "iframe")));
+    }
+
+    pub(crate) fn collect_initial_navigation(
+        &mut self, parent: &Document, node: NodeId, agent: Option<&mut JsEngine>,
+    ) {
+        let Some(agent) = agent else { return };
+        let Some(NavigationRequest::Load { url, initiator, .. }) =
+            agent.take_initial_frame_navigation(node, parent.frame_connection_epoch(node))
+        else { return };
+        let Some(source) = InlineSource::read(parent, node) else { return };
+        self.initial_navigations.insert(node, InitialNavigation { source, url, initiator });
     }
 
     pub(crate) fn select(
@@ -61,6 +83,11 @@ impl FrameLoads {
         epoch: u64,
     ) -> Load {
         let source = InlineSource::read(parent, node).expect("HTML frame or iframe");
+        if posted || override_url.is_some() {
+            self.initial_navigations.remove(&node);
+        }
+        let initial = self.initial_navigations.get(&node);
+        let override_url = override_url.or_else(|| initial.map(|initial| initial.url.as_str()));
         let iframe = parent.is_html_element(node, "iframe");
         let sandbox = iframe.then(|| parent.get_attribute(node, "sandbox")).flatten();
         let slot = self.requests.entry(node).or_insert_with(|| {
@@ -78,7 +105,6 @@ impl FrameLoads {
         });
         if slot.source != source
             || slot.override_url.as_deref() != override_url
-            || slot.sandbox.as_deref() != sandbox
             || slot.posted != posted
             || slot.epoch != epoch
         {
@@ -97,7 +123,8 @@ impl FrameLoads {
         let lazy = iframe && parent.scripting_enabled
             && !posted
             && override_url.is_none()
-            && (slot.url.is_some() || matches!(slot.source, InlineSource::IframeSrcdoc(..)))
+            && (slot.url.as_deref().is_some_and(|url| !crate::embedded::is_about_blank(url))
+                || matches!(slot.source, InlineSource::IframeSrcdoc(..)))
             && parent
                 .get_attribute(node, "loading")
                 .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
@@ -111,11 +138,16 @@ impl FrameLoads {
         if slot.failed {
             return Load::Failed;
         }
+        if !slot.started {
+            slot.sandbox = sandbox.map(str::to_owned);
+        }
         Load::Start {
             navigation: slot.id,
             parent_url: slot.parent_url.clone(),
             base: slot.base.clone(),
             url: slot.url.clone(),
+            sandbox: slot.sandbox.clone(),
+            initiator: initial.and_then(|initial| initial.initiator.clone()),
         }
     }
 
@@ -139,8 +171,7 @@ impl FrameLoads {
         self.requests.get(&node).is_some_and(|slot| {
             slot.id == id
                 && slot.source.matches(doc, node)
-                && (!doc.is_html_element(node, "iframe")
-                    || slot.sandbox.as_deref() == doc.get_attribute(node, "sandbox"))
+
         })
     }
 

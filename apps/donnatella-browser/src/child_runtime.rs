@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
+use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, InitialFrame, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
 use crate::{child_events, child_history};
 
 pub(crate) enum Source<'a> {
-    Blank { url: &'a str, inherited_base: &'a str },
+    Blank { url: &'a str, inherited_base: &'a str, initiator: Option<&'a NavigationInitiator> },
+    InitialBlank { inherited_base: &'a str },
     Inline {
         markup: &'a str,
         inherited_base: &'a str,
@@ -28,6 +29,7 @@ pub(crate) enum Source<'a> {
 #[derive(PartialEq, Eq)]
 enum SourceKey {
     Blank(String),
+    InitialBlank,
     Inline(String),
     Url(String),
     Posted,
@@ -39,6 +41,7 @@ impl From<&Source<'_>> for SourceKey {
     fn from(source: &Source<'_>) -> Self {
         match source {
             Source::Blank { url, .. } => Self::Blank((*url).to_owned()),
+            Source::InitialBlank { .. } => Self::InitialBlank,
             Source::Inline { markup, .. } => Self::Inline((*markup).to_owned()),
             Source::Url(url) => Self::Url((*url).to_owned()),
             Source::Posted(_) => Self::Posted,
@@ -57,6 +60,21 @@ pub(crate) struct ScriptSettings {
     pub(crate) link_policy: crate::page_runtime::LinkPolicy,
 }
 
+impl ScriptSettings {
+    pub(crate) fn for_frame(scripting: bool, sandbox: Option<&str>) -> Self {
+        let permits = |flag: &str| sandbox.is_none_or(|value| {
+            value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(flag))
+        });
+        Self {
+            enabled: scripting && permits("allow-scripts"),
+            opaque_origin: !permits("allow-same-origin"),
+            forms_allowed: permits("allow-forms"),
+            meta_refresh_allowed: permits("allow-scripts"),
+            link_policy: crate::page_runtime::LinkPolicy::from_sandbox(sandbox),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct ChildKey {
     epoch: u64,
@@ -70,6 +88,7 @@ struct ChildKey {
 
 struct Child {
     key: ChildKey,
+    scripts: ScriptSettings,
     source: Arc<str>,
     history_response: Arc<child_history::Response>,
     document: ChildDocument,
@@ -141,6 +160,7 @@ pub(crate) struct HistoryOutput {
 
 impl Child {
     fn new(
+        node: NodeId,
         key: ChildKey,
         source: Source<'_>,
         margins: (Option<&str>, Option<&str>),
@@ -153,7 +173,7 @@ impl Child {
         window: Option<WindowProxy>,
     ) -> Option<Self> {
         let inherited_origin = match source {
-            Source::Blank { .. } | Source::Inline { .. } => true,
+            Source::Blank { .. } | Source::InitialBlank { .. } | Source::Inline { .. } => true,
             Source::Object(object) => object.document.url.as_deref().is_some_and(embedded::is_about_blank),
             Source::History(entry) => entry.response.inherited_origin,
             Source::Url(_) | Source::Posted(_) => false,
@@ -203,10 +223,18 @@ impl Child {
                 } = source
                 {
                     (Arc::from(markup), "about:srcdoc", inherited_base, "text/html", "UTF-8")
-                } else if let Source::Blank { url, inherited_base } = source {
+                } else if let Source::Blank { url, inherited_base, .. } = source {
                     (
                         Arc::from("<!doctype html><html><body></body></html>"),
                         url,
+                        inherited_base,
+                        "text/html",
+                        "UTF-8",
+                    )
+                } else if let Source::InitialBlank { inherited_base } = source {
+                    (
+                        Arc::from("<!doctype html><html><body></body></html>"),
+                        "about:blank",
                         inherited_base,
                         "text/html",
                         "UTF-8",
@@ -229,6 +257,31 @@ impl Child {
         if let Some(initiator) = &key.blank_initiator {
             document.inherited_base_url = Some(initiator.base_url.clone());
         }
+        let initial = if let (Some(engine), Some(connection)) = (agent.as_deref_mut(), key.frame_connection) {
+            engine.take_initial_frame(node, connection).ok().flatten()
+        } else {
+            None
+        };
+        let adopt_initial = initial.as_ref().zip(agent.as_ref()).is_some_and(|(initial, engine)| {
+            match source {
+                Source::InitialBlank { .. } => true,
+                Source::Blank { .. } if key.blank_initiator.is_none() => {
+                    let doc = engine.host.doc.borrow();
+                    let snapshot = &initial.initialization;
+                    snapshot.src.as_deref() == doc.get_attribute(node, "src")
+                        && snapshot.srcdoc.as_deref() == doc.get_attribute(node, "srcdoc")
+                }
+                _ => false,
+            }
+        });
+        let scripts = if let Some(initial) = initial.as_ref().filter(|_| adopt_initial) {
+            let live_doc = initial.document.host().doc.borrow();
+            document.inherited_base_url.clone_from(&live_doc.inherited_base_url);
+            document.scripting_enabled = live_doc.scripting_enabled;
+            ScriptSettings::for_frame(live_doc.scripting_enabled, initial.initialization.sandbox.as_deref())
+        } else {
+            key.scripts
+        };
         let history_response = match source {
             Source::History(entry) => entry.response.clone(),
             _ => Arc::new(child_history::Response {
@@ -240,7 +293,7 @@ impl Child {
             }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
-        let security_url = if key.scripts.opaque_origin {
+        let security_url = if scripts.opaque_origin {
             "about:blank".to_owned()
         } else if let Some(initiator) = &key.blank_initiator {
             if initiator.allow_local_files { "file:///" } else { "about:blank" }.to_owned()
@@ -250,7 +303,14 @@ impl Child {
             committed_url.clone()
         };
         let parent_origin = agent.as_ref().map(|engine| engine.origin().clone());
-        let runtime = if key.scripts.enabled || agent.is_some() {
+        let (adopted_realm, initial_window) = match initial {
+            Some(InitialFrame { document, .. }) if adopt_initial => (Some(document), None),
+            Some(initial) => (None, Some(initial)),
+            None => (None, None),
+        };
+        let runtime = if let Some(document) = adopted_realm {
+            Some(ScriptRuntime::Shared(document))
+        } else if scripts.enabled || agent.is_some() {
             let loader_origin = security_url.clone();
             let loader: Loader = Rc::new(move |url| {
                 if !embedded::allowed_from(&loader_origin, url) {
@@ -262,30 +322,40 @@ impl Child {
                     .then_some(response.body)
             });
             if let Some(engine) = agent.as_deref_mut() {
+                let window = window.or_else(|| initial_window.as_ref()
+                    .and_then(|initial| initial.document.window_proxy().cloned()));
                 let realm = if let Some(initiator) = &key.blank_initiator {
                     engine.create_window_document_realm_with_initiator(
-                        document.clone(), Some(loader), key.scripts.opaque_origin, initiator, window,
+                        document.clone(), Some(loader), scripts.opaque_origin, initiator, window,
                     )
                 } else {
                     let parent_origin = inherited_origin.then(|| engine.origin().clone());
                     engine.create_window_document_realm(
-                        document.clone(), Some(loader), key.scripts.opaque_origin, parent_origin.as_ref(), window,
+                        document.clone(), Some(loader), scripts.opaque_origin, parent_origin.as_ref(), window,
                     )
                 };
                 realm.ok().map(ScriptRuntime::Shared)
             } else {
-                JsEngine::for_embedded_document(document.clone(), Some(loader), key.scripts.opaque_origin)
+                JsEngine::for_embedded_document(document.clone(), Some(loader), scripts.opaque_origin)
                     .ok().map(|engine| ScriptRuntime::Independent(Box::new(engine)))
             }
         } else {
             None
         };
+        if let (Some(engine), Some(ScriptRuntime::Shared(realm)), Some(connection)) =
+            (agent.as_deref_mut(), runtime.as_ref(), key.frame_connection)
+        {
+            if engine.host.doc.borrow().frame_connection_epoch(node) == connection {
+                engine.set_frame_document(node, Some(realm));
+            }
+        }
+        drop(initial_window);
         let events = child_events::State::default();
         let mut static_refresh = DeclarativeRefresh::default();
         let mut image_cache = HashMap::new();
         let document = if let Some(mut runtime) = runtime {
             runtime.with_engine(agent, |engine| {
-                events.script_actions.attach(engine, key.scripts.forms_allowed, key.scripts.link_policy);
+                events.script_actions.attach(engine, scripts.forms_allowed, scripts.link_policy);
                 let stylesheet_page = security_url.clone();
                 engine.set_stylesheet_loader(Rc::new(move |url| {
                     crate::fetch_for_page(&stylesheet_page, url).and_then(donnatella_render::stylesheet_response_body)
@@ -297,21 +367,25 @@ impl Child {
                         .zip(donnatella_net::Url::parse(&committed_url).ok())
                         .is_some_and(|(parent, child)| parent.same_http_origin(&child))
                 };
-                engine.set_picker_same_origin(!key.scripts.opaque_origin && same_origin);
-                let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
+                engine.set_picker_same_origin(!scripts.opaque_origin && same_origin);
+                let _ = engine.set_child_history_position(&history, scripts.opaque_origin);
                 engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
-                engine.enable_declarative_refresh_with_meta(refresh_header.as_deref(), key.scripts.meta_refresh_allowed);
+                engine.enable_declarative_refresh_with_meta(refresh_header.as_deref(), scripts.meta_refresh_allowed);
                 let image_viewport = image_viewport(viewport, dpr);
                 if images.is_some() {
                     engine.enable_lazy_image_loading(image_viewport);
                 }
-                let _ = engine.run_document_scripts();
-                let _ = engine.pump_jobs();
-                let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
+                if !adopt_initial {
+                    let _ = engine.run_document_scripts();
+                    let _ = engine.pump_jobs();
+                    let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
+                }
                 let _ = engine.pump_jobs();
                 pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
                 let _ = engine.pump_stylesheet_tasks();
-                let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
+                if !adopt_initial {
+                    let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
+                }
                 engine.finish_initial_image_loading();
                 pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
                 let _ = engine.pump_jobs();
@@ -322,7 +396,7 @@ impl Child {
             if let Some(header) = refresh_header.as_deref() {
                 static_refresh.observe_header(&document, header);
             }
-            if key.scripts.meta_refresh_allowed {
+            if scripts.meta_refresh_allowed {
                 static_refresh.observe_document(&document);
             }
             static_refresh.document_loaded();
@@ -330,6 +404,7 @@ impl Child {
         };
         Some(Self {
             key,
+            scripts,
             source: markup,
             history_response,
             document,
@@ -634,7 +709,7 @@ impl ChildDocuments {
             }
             if !change.new_document {
                 let _ = engine
-                    .set_child_history_position(&change.position, child.key.scripts.opaque_origin);
+                    .set_child_history_position(&change.position, child.scripts.opaque_origin);
             }
             if change.traversal {
                 let _ = engine.dispatch_popstate();
@@ -695,7 +770,8 @@ impl ChildDocuments {
         let images = self.image_client.as_ref();
         let blank_initiator = match source {
             Source::History(entry) => entry.response.blank_initiator.clone(),
-            Source::Blank { .. } => history.and_then(|history| history.blank_initiator.clone()),
+            Source::Blank { initiator, .. } => initiator.cloned()
+                .or_else(|| history.and_then(|history| history.blank_initiator.clone())),
             Source::Object(source) if source.document.url.as_deref().is_some_and(embedded::is_about_blank) => {
                 history.and_then(|history| history.blank_initiator.clone())
             }
@@ -720,7 +796,7 @@ impl ChildDocuments {
             let window = same_connection.then(|| self.document_realm(node))
                 .flatten().and_then(DocumentRealm::window_proxy).cloned();
             let child = Child::new(
-                key, source, margins, viewport, fetch, history_position, images, dpr, agent.as_deref_mut(), window,
+                node, key, source, margins, viewport, fetch, history_position, images, dpr, agent.as_deref_mut(), window,
             )?;
             self.slots.insert(node, child);
         }
@@ -729,6 +805,27 @@ impl ChildDocuments {
             child, viewport, margins, fetch, load, images, dpr,
             self.viewport_offsets.get(&node), self.visible_images.get(&node), agent,
         )
+    }
+
+    /// A deferred or failed navigation keeps its current document. If it
+    /// has never been painted, bring the initial blank realm to the worker.
+    pub(crate) fn render_frame_fallback(
+        &mut self, node: NodeId, epoch: u64, connection: u64,
+        parent: &Document, base: &str, viewport: [u32; 2], margins: (Option<&str>, Option<&str>),
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        mut agent: Option<&mut JsEngine>,
+    ) -> Option<EmbeddedDocument> {
+        self.paint_current(node, connection, viewport, margins, fetch, load, agent.as_deref_mut())
+            .or_else(|| {
+                let agent = agent?;
+                self.render_with_agent(
+                    node, epoch, Some(connection), Source::InitialBlank { inherited_base: base },
+                    parent.url.as_deref().unwrap_or("about:blank"), Some(parent.character_encoding),
+                    ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox")),
+                    viewport, margins, fetch, load, Some(agent),
+                )
+            })
     }
 
     /// A deferred replacement leaves the current document alive and painted.
@@ -840,7 +937,7 @@ impl ChildDocuments {
             load,
             &mut child.nested_responses,
             &mut child.nested_iframes,
-            child.key.scripts.enabled && images.is_some(),
+            child.scripts.enabled && images.is_some(),
         )?;
         let completions = child.nested_iframes.take_completed();
         child.document.with_engine(agent, |engine| {

@@ -27,6 +27,34 @@ pub struct SubtreeTransfer {
     pub nodes: BTreeMap<NodeId, NodeId>,
 }
 
+/// Settings captured when an HTML frame or iframe first connects to a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameInitialization {
+    pub node: NodeId,
+    pub connection_epoch: u64,
+    pub src: Option<String>,
+    pub srcdoc: Option<String>,
+    pub sandbox: Option<String>,
+    /// The first HTML base href observed at connection, before URL resolution.
+    pub base_href: Option<String>,
+    /// The document or inherited base used when resolving the authored href.
+    pub fallback_base_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FrameConnection {
+    epoch: u64,
+    initialization: FrameInitializationState,
+}
+
+#[derive(Clone, Debug, Default)]
+enum FrameInitializationState {
+    #[default]
+    Unrecorded,
+    Pending(FrameInitialization),
+    Taken,
+}
+
 /// A DOM document. Owns every node in a flat arena; all access goes through
 /// `NodeId` handles.
 #[derive(Debug, Clone)]
@@ -37,7 +65,7 @@ pub struct Document {
     activated_object_declarations: BTreeSet<NodeId>,
     object_nodes: BTreeSet<NodeId>,
     object_resource_revisions: BTreeMap<NodeId, u64>,
-    frame_connection_epochs: BTreeMap<NodeId, u64>,
+    frame_connections: BTreeMap<NodeId, FrameConnection>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
@@ -119,7 +147,7 @@ impl Document {
             activated_object_declarations: BTreeSet::new(),
             object_nodes: BTreeSet::new(),
             object_resource_revisions: BTreeMap::new(),
-            frame_connection_epochs: BTreeMap::new(),
+            frame_connections: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
@@ -275,7 +303,7 @@ impl Document {
 
     /// Connection generation of an HTML frame or iframe, independent of navigation.
     pub fn frame_connection_epoch(&self, node: NodeId) -> u64 {
-        self.frame_connection_epochs.get(&node).copied().unwrap_or_default()
+        self.frame_connections.get(&node).map_or(0, |connection| connection.epoch)
     }
 
     /// Connection generation of an iframe.
@@ -287,6 +315,62 @@ impl Document {
     pub fn is_frame_element(&self, node: NodeId) -> bool {
         self.is_live_node(node) && self.element_namespace(node) == Some(&Namespace::Html)
             && matches!(self.element_name(node), Some("frame" | "iframe"))
+    }
+
+    /// Complete parser-created frame records after the document URL is assigned.
+    pub fn bootstrap_frame_initializations(&mut self) {
+        let fallback = self.inherited_base_url.as_ref().or(self.url.as_ref());
+        let mut unrecorded = Vec::new();
+        for (&node, connection) in &mut self.frame_connections {
+            match &mut connection.initialization {
+                FrameInitializationState::Unrecorded => unrecorded.push(node),
+                FrameInitializationState::Pending(initialization) => {
+                    if initialization.fallback_base_url.is_none() {
+                        initialization.fallback_base_url = fallback.cloned();
+                    }
+                }
+                FrameInitializationState::Taken => {}
+            }
+        }
+        for node in unrecorded {
+            self.record_frame_initialization(node);
+        }
+    }
+
+    /// Claim the initialization for the current connection once.
+    pub fn take_frame_initialization(&mut self, node: NodeId) -> Option<FrameInitialization> {
+        let connection = self.frame_connections.get_mut(&node)?;
+        if matches!(connection.initialization, FrameInitializationState::Pending(_)) {
+            let state = std::mem::replace(&mut connection.initialization, FrameInitializationState::Taken);
+            if let FrameInitializationState::Pending(initialization) = state {
+                return Some(initialization);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn record_frame_initialization(&mut self, node: NodeId) {
+        let Some(connection) = self.frame_connections.get(&node) else { return };
+        if !matches!(connection.initialization, FrameInitializationState::Unrecorded) || !self.is_connected(node) {
+            return;
+        }
+        let iframe = self.is_html_element(node, "iframe");
+        let initialization = FrameInitialization {
+            node,
+            connection_epoch: connection.epoch,
+            src: self.content_attribute(node, "src").map(str::to_owned),
+            srcdoc: iframe
+                .then(|| self.content_attribute(node, "srcdoc").map(str::to_owned))
+                .flatten(),
+            sandbox: iframe
+                .then(|| self.content_attribute(node, "sandbox").map(str::to_owned))
+                .flatten(),
+            base_href: self.get_elements_by_tag_name("base").into_iter()
+                .filter(|&base| self.is_html_element(base, "base"))
+                .find_map(|base| self.content_attribute(base, "href").map(str::to_owned)),
+            fallback_base_url: self.inherited_base_url.clone().or_else(|| self.url.clone()),
+        };
+        self.frame_connections.get_mut(&node).unwrap().initialization = FrameInitializationState::Pending(initialization);
     }
 
     /// Whether the script has been prepared already or was parsed inert.
@@ -324,7 +408,7 @@ impl Document {
             self.object_nodes.insert(id);
         }
         if self.is_frame_element(id) {
-            self.frame_connection_epochs.insert(id, 0);
+            self.frame_connections.insert(id, FrameConnection::default());
         }
         if self.is_html_element(id, "selectedcontent") {
             self.selectedcontent_nodes.insert(id);
@@ -429,17 +513,18 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
-            if (!self.object_nodes.is_empty() || !self.frame_connection_epochs.is_empty())
+            if (!self.object_nodes.is_empty() || !self.frame_connections.is_empty())
                 && self.is_connected(child)
             {
                 let objects: Vec<_> = self.object_nodes.iter().copied()
                     .filter(|&node| self.is_shadow_including_descendant(node, child)).collect();
                 for object in objects { self.bump_object_resource_revision(object); }
-                let frames: Vec<_> = self.frame_connection_epochs.keys().copied()
+                let frames: Vec<_> = self.frame_connections.keys().copied()
                     .filter(|&node| self.is_shadow_including_descendant(node, child)).collect();
                 for frame in frames {
-                    let epoch = self.frame_connection_epochs.get_mut(&frame).unwrap();
-                    *epoch = epoch.wrapping_add(1);
+                    let connection = self.frame_connections.get_mut(&frame).unwrap();
+                    connection.epoch = connection.epoch.wrapping_add(1);
+                    connection.initialization = FrameInitializationState::Unrecorded;
                 }
             }
             self.record_text_track_change(p, child, false);
@@ -953,8 +1038,8 @@ impl Document {
             if let Some(revision) = source.object_resource_revisions.remove(&id) {
                 self.object_resource_revisions.insert(mapped, revision);
             }
-            if source.frame_connection_epochs.remove(&id).is_some() {
-                self.frame_connection_epochs.insert(mapped, 0);
+            if source.frame_connections.remove(&id).is_some() {
+                self.frame_connections.insert(mapped, FrameConnection::default());
             }
             if let Some(revision) = source.commandfor_revisions.remove(&id) {
                 self.commandfor_revisions.insert(mapped, revision);

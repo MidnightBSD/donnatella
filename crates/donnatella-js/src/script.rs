@@ -285,7 +285,7 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
     };
     let current = expose_current.then(|| host.node_identity(node));
     let previous = host.current_script.replace(current);
-    let success = match script.kind {
+    let success = crate::bindings::in_document_realm(host, ctx, |ctx| match script.kind {
         Kind::Classic => {
             if let Err(error) = ctx.eval(Source::from_bytes(&code).with_path(Path::new(&url))) {
                 report_error(host, ctx, &error);
@@ -293,7 +293,7 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
             true
         }
         Kind::Module => eval_module(host, &code, &url, ctx).is_ok(),
-    };
+    });
     host.current_script.replace(previous);
     if external || script.kind == Kind::Module {
         notify(host, node, if success { "load" } else { "error" }, ctx)?;
