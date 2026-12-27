@@ -1451,9 +1451,12 @@ objects. Missing MIME types can use response type or local HTML/XHTML suffixes.
 An isolated Xvfb check verified a green SVG object, a blue HTML document object,
 and visible fallback for an invalid image. A separate video-only WebM check
 verified object playback and pause with GStreamer enabled; audio output was not
-tested. Object documents currently use width/height attributes (or 300×150)
-for their rendering viewport, even if CSS changes the painted object size.
-Pointer coordinates scale from the painted box to the child viewport. Links
+tested. An object document's viewport follows the used CSS size of its box.
+Its width/height attributes, or 300×150 defaults, still supply sizing hints
+to the parent layout. The browser resolves child media queries after that
+layout. An isolated GTK fixture changed an object's width through CSS,
+verified that its child switched media queries, and followed a child link
+at the new coordinates. Links
 in embedded documents navigate within the object by default and can target
 the parent or another named inline child. Parent links and controls remain
 interactive alongside inline objects and iframes. An isolated GTK/Xvfb test

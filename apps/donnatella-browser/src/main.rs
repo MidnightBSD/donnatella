@@ -1804,7 +1804,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }).collect();
         let embedded::ObjectResources {
             images: object_images,
-            documents: object_documents,
+            documents: mut object_documents,
         } = embedded::load_object_resources(
             &doc,
             &|u| {
@@ -1820,11 +1820,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     body: response.body,
                 })
             },
-            &|u| donnatella_render::fetch_paint_resource(&image_client, u),
             &iframe_urls,
             &posted_responses,
         );
-        let loaded_objects = object_images.keys().copied().collect();
+        let loaded_objects = object_images.keys().chain(object_documents.keys()).copied().collect();
         images.extend(object_images);
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
             (node, donnatella_render::Image {
@@ -1853,6 +1852,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         );
         let mut element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
         element_sizes.retain(|&node, _| !doc.is_html_element(node, "video"));
+        element_sizes.extend(object_documents.iter().map(|(&node, child)| (node, child.natural_size)));
         element_sizes.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
         let (tree, markers) = donnatella_render::layout_with_embedded_objects(
             &doc,
@@ -1883,13 +1883,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &child_epochs,
             &mut children,
         );
-        child_documents.extend(object_documents);
         let mut child_slots = Vec::new();
         let mut child_content = Vec::new();
-        if !child_documents.is_empty() {
+        if !child_documents.is_empty() || !object_documents.is_empty() {
             for node in doc.get_elements_by_tag_name("*") {
-                let Some(child) = child_documents.remove(&node) else { continue };
+                let iframe = child_documents.remove(&node);
+                let object = object_documents.remove(&node);
+                if iframe.is_none() && object.is_none() { continue; }
                 let Some(bounds) = embedded_box_bounds(&tree.root, node) else { continue };
+                let Some(child) = iframe.or_else(|| object?.render(
+                    [bounds[2].ceil() as u32, bounds[3].ceil() as u32],
+                    &|u| donnatella_render::fetch_paint_resource(&image_client, u),
+                )) else { continue };
                 let slot = frames::FrameSlot {
                     node,
                     name: doc.get_attribute(node, "name").map(str::to_owned),
