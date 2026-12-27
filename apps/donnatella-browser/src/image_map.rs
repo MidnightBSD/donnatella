@@ -1,5 +1,5 @@
 //! Image map association, geometry and activation.
-use donnatella_dom::{Document, NodeId};
+use donnatella_dom::{Document, NodeId, parse_html_float_list};
 use donnatella_layout::{BoxKind, BoxNode, Visibility};
 use donnatella_net::Url;
 
@@ -14,27 +14,14 @@ pub(crate) fn hit<'a>(
     image: NodeId,
     point: (f64, f64),
     rect: (f64, f64, f64, f64),
-    natural: Option<(f64, f64)>,
 ) -> Option<MapHit<'a>> {
     let map = image_map(doc, image)?;
-    if rect.2 <= 0.0 || rect.3 <= 0.0 {
-        return None;
-    }
-    let (nw, nh) = intrinsic_size(rect, natural);
-    let (x, y) = (
-        (point.0 - rect.0) * nw / rect.2,
-        (point.1 - rect.1) * nh / rect.3,
-    );
-    if x < 0.0 || y < 0.0 || x > nw || y > nh {
+    let (x, y) = (point.0 - rect.0, point.1 - rect.1);
+    if rect.2 <= 0.0 || rect.3 <= 0.0 || x < 0.0 || y < 0.0 || x >= rect.2 || y >= rect.3 {
         return None;
     }
     for area in map_areas(doc, map) {
-        if contains(
-            doc.get_attribute(area, "shape").unwrap_or("rect"),
-            doc.get_attribute(area, "coords").unwrap_or(""),
-            x,
-            y,
-        ) {
+        if area_shape(doc, area).is_some_and(|shape| shape.contains(x, y)) {
             return Some(match doc.get_attribute(area, "href") {
                 Some(href) => MapHit::Link { area, href },
                 None => MapHit::NoLink,
@@ -125,58 +112,19 @@ pub(crate) fn paint_focus(surface: &cairo::ImageSurface, bounds: Rect) -> Result
     cr.stroke()
 }
 
-fn intrinsic_size(rect: Rect, natural: Option<(f64, f64)>) -> (f64, f64) {
-    natural
-        .filter(|&(w, h)| w > 0.0 && h > 0.0)
-        .unwrap_or((rect.2, rect.3))
-}
-
 type Rect = (f64, f64, f64, f64);
 
-pub(crate) fn focus_bounds(
-    doc: &Document,
-    area: NodeId,
-    rect: Rect,
-    natural: Option<(f64, f64)>,
-) -> Option<Rect> {
-    let shape = doc
-        .get_attribute(area, "shape")
-        .unwrap_or("rect")
-        .to_ascii_lowercase();
-    let (nw, nh) = intrinsic_size(rect, natural);
-    let (left, top, right, bottom) = if shape == "default" {
-        (0.0, 0.0, nw, nh)
-    } else {
-        let points = points(doc.get_attribute(area, "coords").unwrap_or(""))?;
-        match (shape.as_str(), points.as_slice()) {
-            ("rect" | "rectangle", &[x1, y1, x2, y2]) => {
-                (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2))
-            }
-            ("circle" | "circ", &[x, y, r]) if r >= 0.0 => (x - r, y - r, x + r, y + r),
-            ("poly" | "polygon", points) if points.len() >= 6 && points.len() % 2 == 0 => {
-                let mut bounds = (points[0], points[1], points[0], points[1]);
-                for pair in points.chunks_exact(2) {
-                    bounds = (
-                        bounds.0.min(pair[0]),
-                        bounds.1.min(pair[1]),
-                        bounds.2.max(pair[0]),
-                        bounds.3.max(pair[1]),
-                    );
-                }
-                bounds
-            }
-            _ => return None,
-        }
-    };
-    let left = left.clamp(0.0, nw);
-    let top = top.clamp(0.0, nh);
-    let right = right.clamp(0.0, nw);
-    let bottom = bottom.clamp(0.0, nh);
+pub(crate) fn focus_bounds(doc: &Document, area: NodeId, rect: Rect) -> Option<Rect> {
+    let (left, top, right, bottom) = area_shape(doc, area)?.bounds(rect.2, rect.3);
+    let left = left.clamp(0.0, rect.2);
+    let top = top.clamp(0.0, rect.3);
+    let right = right.clamp(0.0, rect.2);
+    let bottom = bottom.clamp(0.0, rect.3);
     (right > left && bottom > top).then_some((
-        rect.0 + left * rect.2 / nw,
-        rect.1 + top * rect.3 / nh,
-        (right - left) * rect.2 / nw,
-        (bottom - top) * rect.3 / nh,
+        rect.0 + left,
+        rect.1 + top,
+        right - left,
+        bottom - top,
     ))
 }
 
@@ -194,60 +142,129 @@ pub(crate) fn server_suffix(
     Some(format!("?{x},{y}"))
 }
 
-fn points(coords: &str) -> Option<Vec<f64>> {
-    coords
-        .split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .filter(|v| !v.is_empty())
-        .map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()))
-        .collect()
+enum AreaShape {
+    Default,
+    Rectangle {
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    },
+    Circle {
+        x: f64,
+        y: f64,
+        radius: f64,
+    },
+    Polygon(Vec<(f64, f64)>),
 }
 
-fn contains(shape: &str, coords: &str, x: f64, y: f64) -> bool {
-    if shape.eq_ignore_ascii_case("default") {
-        return true;
+fn area_shape(doc: &Document, area: NodeId) -> Option<AreaShape> {
+    AreaShape::parse(
+        doc.content_attribute(area, "shape").unwrap_or("rect"),
+        doc.content_attribute(area, "coords").unwrap_or(""),
+    )
+}
+
+impl AreaShape {
+    fn parse(shape: &str, coords: &str) -> Option<Self> {
+        let mut coords = parse_html_float_list(coords);
+        match shape.to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "circle" | "circ" => {
+                let (x, y, radius) = (coords.next()?, coords.next()?, coords.next()?);
+                (radius > 0.0).then_some(Self::Circle { x, y, radius })
+            }
+            "poly" | "polygon" => {
+                let mut vertices = Vec::new();
+                while let (Some(x), Some(y)) = (coords.next(), coords.next()) {
+                    vertices.push((x, y));
+                }
+                (vertices.len() >= 3).then_some(Self::Polygon(vertices))
+            }
+            _ => {
+                let (x1, y1, x2, y2) = (
+                    coords.next()?,
+                    coords.next()?,
+                    coords.next()?,
+                    coords.next()?,
+                );
+                (x1 != x2 && y1 != y2).then_some(Self::Rectangle {
+                    left: x1.min(x2),
+                    top: y1.min(y2),
+                    right: x1.max(x2),
+                    bottom: y1.max(y2),
+                })
+            }
+        }
     }
-    let Some(p) = points(coords) else {
-        return false;
-    };
-    if shape.eq_ignore_ascii_case("rect") || shape.eq_ignore_ascii_case("rectangle") {
-        p.len() == 4
-            && x >= p[0].min(p[2])
-            && x <= p[0].max(p[2])
-            && y >= p[1].min(p[3])
-            && y <= p[1].max(p[3])
-    } else if shape.eq_ignore_ascii_case("circle") || shape.eq_ignore_ascii_case("circ") {
-        p.len() == 3 && p[2] >= 0.0 && (x - p[0]).hypot(y - p[1]) <= p[2]
-    } else if shape.eq_ignore_ascii_case("poly") || shape.eq_ignore_ascii_case("polygon") {
-        if p.len() < 6 || p.len() % 2 != 0 {
-            return false;
-        }
-        let mut inside = false;
-        let mut j = p.len() - 2;
-        for i in (0..p.len()).step_by(2) {
-            let (x1, y1, x2, y2) = (p[j], p[j + 1], p[i], p[i + 1]);
-            let cross = (x - x1) * (y2 - y1) - (y - y1) * (x2 - x1);
-            if cross.abs() < 1e-9
-                && x >= x1.min(x2)
-                && x <= x1.max(x2)
-                && y >= y1.min(y2)
-                && y <= y1.max(y2)
-            {
-                return true;
+
+    fn bounds(&self, width: f64, height: f64) -> (f64, f64, f64, f64) {
+        match *self {
+            Self::Default => (0.0, 0.0, width, height),
+            Self::Rectangle {
+                left,
+                top,
+                right,
+                bottom,
+            } => (left, top, right, bottom),
+            Self::Circle { x, y, radius } => (x - radius, y - radius, x + radius, y + radius),
+            Self::Polygon(ref vertices) => {
+                let (x, y) = vertices[0];
+                vertices
+                    .iter()
+                    .skip(1)
+                    .fold((x, y, x, y), |(left, top, right, bottom), &(x, y)| {
+                        (left.min(x), top.min(y), right.max(x), bottom.max(y))
+                    })
             }
-            if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
-                inside = !inside;
-            }
-            j = i;
         }
-        inside
-    } else {
-        false
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        match *self {
+            Self::Default => true,
+            Self::Rectangle {
+                left,
+                top,
+                right,
+                bottom,
+            } => x >= left && x <= right && y >= top && y <= bottom,
+            Self::Circle {
+                x: cx,
+                y: cy,
+                radius,
+            } => (x - cx).hypot(y - cy) <= radius,
+            Self::Polygon(ref vertices) => {
+                let mut inside = false;
+                let (mut x1, mut y1) = vertices[vertices.len() - 1];
+                for &(x2, y2) in vertices {
+                    let cross = (x - x1) * (y2 - y1) - (y - y1) * (x2 - x1);
+                    if cross.abs() < 1e-9
+                        && x >= x1.min(x2)
+                        && x <= x1.max(x2)
+                        && y >= y1.min(y2)
+                        && y <= y1.max(y2)
+                    {
+                        return true;
+                    }
+                    if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+                        inside = !inside;
+                    }
+                    (x1, y1) = (x2, y2);
+                }
+                inside
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contains(shape: &str, coords: &str, x: f64, y: f64) -> bool {
+        AreaShape::parse(shape, coords).is_some_and(|shape| shape.contains(x, y))
+    }
     #[test]
     fn shapes_and_invalid_coordinates() {
         assert!(contains("rect", "10,20,40,50", 10., 50.));
@@ -258,19 +275,56 @@ mod tests {
         assert!(!contains("rect", "0,0,bad,5", 0., 0.));
     }
     #[test]
-    fn map_lookup_scaling_order_and_nohref() {
+    fn coordinates_follow_html_list_and_shape_rules() {
+        for coords in [
+            ";2;2;10;10;",
+            ",,2;,;2,;,10 \t\r\n10;;",
+            "2%,2in,10cm,1e1",
+            "2a2b20c20,2,10,10",
+            ".4,.4,10,10",
+            "10,10,2,2,90",
+        ] {
+            assert!(contains("invalid shape", coords, 3., 3.), "{coords:?}");
+            assert!(!contains("invalid shape", coords, 11., 9.), "{coords:?}");
+        }
+        for coords in [
+            "2,,10,10",
+            "2,2,10,",
+            "2\u{b}2\u{b}10\u{b}10",
+            "2\u{2000}2\u{2000}10\u{2000}10",
+        ] {
+            assert!(!contains("rect", coords, 3., 3.), "{coords:?}");
+        }
+        assert!(contains("circ", "20,40,10,99", 29., 40.));
+        assert!(!contains("circle", "20,40,0", 20., 40.));
+        assert!(contains(
+            "polygon",
+            "100,100,120,100,100,120,300,",
+            101.,
+            119.
+        ));
+        assert!(!contains(
+            "polygon",
+            "100,100,120,100,100,120,300,",
+            118.,
+            118.
+        ));
+    }
+
+    #[test]
+    fn map_lookup_displayed_coordinates_order_and_nohref() {
         let doc = donnatella_html::parse(
             "<map name='nav'><area shape=rect coords='0,0,50,50'><area shape=default href='last'></map><img usemap='#nav'>",
         );
         let img = doc.get_elements_by_tag_name("img")[0];
         let rect = (10., 20., 200., 200.);
+        assert_eq!(hit(&doc, img, (59., 69.), rect), Some(MapHit::NoLink));
         assert_eq!(
-            hit(&doc, img, (60., 70.), rect, Some((100., 100.))),
-            Some(MapHit::NoLink)
-        );
-        assert_eq!(
-            hit(&doc, img, (160., 170.), rect, Some((100., 100.))),
-            Some(MapHit::Link { area: doc.get_elements_by_tag_name("area")[1], href: "last" })
+            hit(&doc, img, (61., 71.), rect),
+            Some(MapHit::Link {
+                area: doc.get_elements_by_tag_name("area")[1],
+                href: "last"
+            })
         );
     }
     #[test]
@@ -296,14 +350,13 @@ mod tests {
         assert_eq!(area_href(&doc, image, disabled), None);
         assert_eq!(area_href(&doc, image, rect), Some("rectangle"));
         let displayed = (10., 20., 200., 100.);
-        let intrinsic = Some((100., 50.));
         assert_eq!(
-            focus_bounds(&doc, rect, displayed, intrinsic),
-            Some((10., 40., 100., 80.))
+            focus_bounds(&doc, rect, displayed),
+            Some((10., 30., 50., 60.))
         );
         assert_eq!(
-            focus_bounds(&doc, circle, displayed, intrinsic),
-            Some((140., 50., 40., 40.))
+            focus_bounds(&doc, circle, displayed),
+            Some((75., 35., 20., 20.))
         );
     }
 
@@ -337,8 +390,11 @@ mod tests {
         let doc = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><body><map name='m'><area shape='circle' coords='10,10,10' href='next'/></map><img usemap='#m'/></body></html>").unwrap();
         let img = doc.get_elements_by_tag_name("img")[0];
         assert_eq!(
-            hit(&doc, img, (10., 10.), (0., 0., 30., 30.), None),
-            Some(MapHit::Link { area: doc.get_elements_by_tag_name("area")[0], href: "next" })
+            hit(&doc, img, (10., 10.), (0., 0., 30., 30.)),
+            Some(MapHit::Link {
+                area: doc.get_elements_by_tag_name("area")[0],
+                href: "next"
+            })
         );
     }
 
@@ -350,8 +406,11 @@ mod tests {
         );
         let img = doc.get_elements_by_tag_name("img")[0];
         assert_eq!(
-            hit(&doc, img, (10., 10.), (0., 0., 30., 30.), None),
-            Some(MapHit::Link { area: doc.get_elements_by_tag_name("area")[0], href: "next" })
+            hit(&doc, img, (10., 10.), (0., 0., 30., 30.)),
+            Some(MapHit::Link {
+                area: doc.get_elements_by_tag_name("area")[0],
+                href: "next"
+            })
         );
     }
 }

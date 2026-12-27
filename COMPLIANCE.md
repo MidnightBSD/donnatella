@@ -2256,8 +2256,11 @@ matched 23. Both new matches cover border gaps.
 
 The browser resolves an HTML or XHTML image's fragment-only `usemap` against
 `map name` and navigates or previews the first matching `area` on click or
-hover. Rectangle, circle, polygon and default areas use intrinsic image
-coordinates scaled to the painted image. Areas without `href` block links.
+hover. Rectangle, circle, polygon and default areas use CSS-pixel coordinates
+relative to the displayed image. The coordinate parser accepts HTML list
+delimiters and numeric prefixes. Missing and invalid shapes default to
+rectangles, and excess coordinates are discarded according to the shape.
+Areas without `href` block links.
 Tab and Shift+Tab visit linked areas at their rendered image's position in
 sequential focus order, with positive `tabindex` values taking priority.
 Each image using a shared map gets its own focus stops. Enter follows the
@@ -2273,6 +2276,10 @@ Tests cover area association, focus bounds on scaled images, modal scope, and
 server-side coordinates and URL suffixes. An isolated GTK/Xvfb run verified
 forward and reverse focus order, Enter navigation to both areas, and a loopback
 request ending in `?item=5?23,17` from a click at `(23, 17)` on the server map.
+The native hit-testing runner passed all 49 cases and 372 point checks from
+pinned WPT `area-coords.html` and `area-shape.html`. The GTK smoke test also
+verified a fallback rectangle, rejection of a vertical-tab separator,
+and navigation after CSS resized an image.
 
 ## Framesets and fallback
 

@@ -43,7 +43,7 @@ pub use directionality::Directionality;
 pub use fragment::IndicatedPart;
 pub use forms::FormFile;
 pub use gauge::{Meter, MeterRegion, Progress};
-pub use microsyntax::parse_html_integer;
+pub use microsyntax::{parse_html_float_list, parse_html_integer};
 pub use node::{Attribute, Namespace, Node, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
 pub use serialize::{debug_tree, is_void, serialize_document, serialize_fragment, serialize_node};
 pub use shadow::{ShadowMode, ShadowOptions, ShadowRoot};
