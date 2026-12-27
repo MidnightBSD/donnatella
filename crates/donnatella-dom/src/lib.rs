@@ -24,6 +24,7 @@ mod dialog;
 mod directionality;
 pub mod document;
 mod forms;
+mod focus;
 mod fragment;
 mod gauge;
 mod interactive;

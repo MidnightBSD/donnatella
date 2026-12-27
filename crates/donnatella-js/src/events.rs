@@ -227,24 +227,13 @@ fn composed_path(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<J
     Ok(JsArray::from_iter(result, ctx).into())
 }
 
-fn retarget(doc: &Document, mut target: NodeId, receiver: Option<NodeId>) -> NodeId {
-    loop {
-        let root = doc.tree_root(target);
-        let Some(host) = doc.shadow_host(root) else { return target };
-        if receiver.is_some_and(|node| doc.is_shadow_including_descendant(node, root)) {
-            return target;
-        }
-        target = host;
-    }
-}
-
 pub(crate) fn retarget_event_value(
     value: JsValue, receiver: &JsValue, ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let Some(source) = node_location(&value, ctx) else { return Ok(value) };
     let receiver = node_location(receiver, ctx)
         .filter(|node| Rc::ptr_eq(&source.host, &node.host)).map(|node| node.node);
-    let adjusted = retarget(&source.host.doc.borrow(), source.node, receiver);
+    let adjusted = source.host.doc.borrow().retarget_node(source.node, receiver);
     if adjusted == source.node { Ok(value) } else { target_object(ctx, &source.host, adjusted) }
 }
 
@@ -266,7 +255,7 @@ fn event_path(
     let mut related_node = None;
     if let Some(location) = node_location(&related_value, ctx) {
         if original == WINDOW_TARGET || !Rc::ptr_eq(host, &location.host) {
-            let adjusted = retarget(&location.host.doc.borrow(), location.node, None);
+            let adjusted = location.host.doc.borrow().retarget_node(location.node, None);
             related_value = target_object(ctx, &location.host, adjusted)?;
         } else {
             related_node = Some(location.node);
@@ -287,7 +276,7 @@ fn event_path(
     let doc = host.doc.borrow();
     let has_shadows = doc.has_shadow_roots();
     let adjust_related = |receiver| related_node.map(|related| {
-        if has_shadows { retarget(&doc, related, receiver) } else { related }
+        if has_shadows { doc.retarget_node(related, receiver) } else { related }
     });
     let mut related = adjust_related(Some(original));
     if related == Some(original) && related_node != related {
@@ -308,7 +297,7 @@ fn event_path(
             (composed || node != original_root).then(|| doc.shadow_host(node)).flatten()
         });
         let Some(parent) = parent else { break };
-        let adjusted = if has_shadows { retarget(&doc, target, Some(parent)) } else { target };
+        let adjusted = if has_shadows { doc.retarget_node(target, Some(parent)) } else { target };
         let parent_related = adjust_related(Some(parent));
         at_target = target != adjusted;
         if at_target {

@@ -223,8 +223,8 @@ impl FormState {
         });
         if self.focus.as_deref().and_then(|path| path_to_node(doc, path))
             .is_some_and(|node| {
-                doc.is_in_subtree(node, dialog)
-                    || map_image.is_some_and(|image| doc.is_in_subtree(image, dialog))
+                doc.is_shadow_including_descendant(node, dialog)
+                    || map_image.is_some_and(|image| doc.is_shadow_including_descendant(image, dialog))
             })
         {
             self.focus = None;
@@ -246,16 +246,10 @@ impl FormState {
         if current.is_some() {
             return current;
         }
-        doc.active_modal_dialog()?;
-        let mut controls = doc.style_order().into_iter().filter(|&node| {
-            labelable(doc, node) && !is_disabled(doc, node) && disclosure_visible(doc, node)
-        });
-        let first = controls.next()?;
-        if doc.has_attribute(first, "autofocus") {
-            Some(first)
-        } else {
-            controls.find(|&node| doc.has_attribute(node, "autofocus")).or(Some(first))
-        }
+        let modal = doc.active_modal_dialog()?;
+        doc.style_order().into_iter().find(|&node| {
+            doc.has_attribute(node, "focused") && disclosure_visible(doc, node) && !is_disabled(doc, node)
+        }).or_else(|| doc.dialog_focus_target(modal, &|_| true).filter(|&node| node != modal))
     }
 
     pub fn map_area_image(&self, doc: &Document, area: NodeId) -> Option<NodeId> {

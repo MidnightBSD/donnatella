@@ -236,6 +236,29 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             Attribute::WRITABLE | Attribute::CONFIGURABLE,
         )?;
     }
+    for attribute in ["autofocus", "inert"] {
+        let getter = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(
+            move |this, _, ctx| {
+                let cap = super::element_cap(this, ctx).ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLElement receiver"))?;
+                let present = cap.host.doc.borrow().has_attribute(cap.node, attribute);
+                Ok(present.into())
+            },
+        )).name(js_string!(format!("get {attribute}"))).build();
+        let setter = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(
+            move |this, args, ctx| {
+                let cap = super::element_cap(this, ctx).ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLElement receiver"))?;
+                let mut doc = cap.host.doc.borrow_mut();
+                if args.first().is_some_and(JsValue::to_boolean) {
+                    doc.set_attribute(cap.node, attribute, "");
+                } else {
+                    doc.remove_attribute(cap.node, attribute);
+                }
+                cap.host.mark_dirty();
+                Ok(JsValue::undefined())
+            },
+        )).name(js_string!(format!("set {attribute}"))).length(1).build();
+        super::define_accessor(&html_element_proto, attribute, getter.into(), Some(setter.into()), ctx)?;
+    }
     let remove = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, args, ctx| {
         let cap = super::element_cap(this, ctx)
             .filter(|cap| cap.host.doc.borrow().is_element(cap.node))

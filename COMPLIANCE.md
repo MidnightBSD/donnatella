@@ -1678,7 +1678,20 @@ matched 23. Both new matches cover border gaps.
   transitions, and dialog form boundaries. The harness used explicit ID
   lookups, equivalent child insertion calls, and isolated dialog test cases.
   The five failures depend on `DOMParser`, `MutationObserver`, or popover
-  behavior. Script-facing dialog focus delegation remains open.
+  behavior.
+- `show()` and `showModal()` run autofocus and focus delegation through
+  eligible descendants and nested `delegatesFocus` hosts. Document and
+  shadow-root `activeElement` expose the focused element at the appropriate
+  tree boundary. Focus events carry a retargeted `relatedTarget`. Dialog
+  closure restores earlier focus when appropriate, including when the
+  current control is slotted into the dialog. When there is no previous
+  element, the rendering update clears focus left in the closed dialog.
+  All 63 focused WPT cases passed at revision `078ddfbdf` across six
+  fixtures, using explicit ID lookups, equivalent child insertion and
+  replacement calls, and one frame of the headless harness for focus fixup.
+  GTK verified autofocus, Enter activation, focus restoration to the
+  opener, and subsequent form submission in the main document and in a
+  same-origin iframe.
 - Named and manual slots now queue trusted `slotchange` events for assignment
   changes and edits to active fallback children. Events coalesce per slot
   before microtask delivery, bubble within the event path, and support

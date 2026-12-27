@@ -123,6 +123,17 @@ impl DomHost {
         boxes
     }
 
+    pub(crate) fn focus_styles(&self, doc: &Document) -> BTreeMap<NodeId, donnatella_css::ComputedStyle> {
+        let geometry = self.geometry.borrow();
+        let viewport = ImageViewport {
+            width: geometry.width,
+            height: Some(geometry.height),
+            device_pixel_ratio: 1.0,
+        };
+        let css = self.stylesheets(doc, &geometry, viewport);
+        donnatella_layout::style_document_full_vh(doc, &css, Some(viewport.width), viewport.height).0
+    }
+
     pub(crate) fn computed_cascaded_value(&self, node: NodeId, name: &str, initial: &str) -> Option<String> {
         self.element_boxes();
         let geometry = self.geometry.borrow();

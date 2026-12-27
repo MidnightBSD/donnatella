@@ -25,6 +25,7 @@ pub mod host;
 mod style;
 mod geometry;
 mod events;
+mod focus;
 mod hashchange;
 mod history_state;
 mod popstate;
@@ -619,6 +620,7 @@ impl JsEngine {
     /// Run one snapshot's animation callbacks. Calls registered by these
     /// callbacks stay queued for the next frame.
     pub fn pump_animation_frame(&mut self) -> JsResult<()> {
+        focus::fixup_focus(&self.host, &mut self.ctx)?;
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
         self.pump_resize_observers()?;
@@ -784,6 +786,12 @@ impl JsEngine {
 
     /// Run queued promise reactions, even if no timer is due.
     pub fn pump_jobs(&mut self) -> JsResult<()> {
+        self.ctx.run_jobs()
+    }
+
+    /// Update the DOM focus after an explicit focus change in the front end.
+    pub fn set_native_focus(&mut self, node: Option<NodeId>) -> JsResult<()> {
+        focus::change_focus(&self.host, node, &mut self.ctx)?;
         self.ctx.run_jobs()
     }
 

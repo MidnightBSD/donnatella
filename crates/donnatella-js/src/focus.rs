@@ -1,0 +1,135 @@
+//! Focus changes and dialog focus restoration in a browsing context.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use boa_engine::{Context, JsResult};
+use donnatella_css::ComputedStyle;
+use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
+
+use crate::{bindings, host::DomHost};
+
+pub(crate) fn active_element(host: &DomHost, root: NodeId) -> Option<NodeId> {
+    let doc = host.doc.borrow();
+    let focused = host.focused.get().filter(|&node| doc.is_live_node(node) && doc.is_connected(node));
+    let candidate = doc.retarget_node(focused.unwrap_or(DOCUMENT_NODE), Some(root));
+    if doc.tree_root(candidate) != root {
+        return None;
+    }
+    if candidate == DOCUMENT_NODE {
+        doc.body().or_else(|| doc.document_element())
+    } else {
+        Some(candidate)
+    }
+}
+
+pub(crate) fn focus_element(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult<()> {
+    let candidate = {
+        let doc = host.doc.borrow();
+        if !doc.focus_allowed(node) {
+            return Ok(());
+        }
+        let styles = host.focus_styles(&doc);
+        let visible = |node| visible_for_focus(&doc, &styles, node);
+        if doc.shadow_root(node).is_some_and(|root| root.options.delegates_focus) {
+            host.focused.get().filter(|&focused| doc.is_shadow_including_descendant(focused, node))
+                .or_else(|| doc.focus_delegate(node, &visible))
+        } else {
+            (doc.is_focusable(node) && visible(node)).then_some(node)
+        }
+    };
+    if candidate.is_some() {
+        change_focus(host, candidate, ctx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn dialog_opened(host: &Rc<DomHost>, dialog: NodeId, ctx: &mut Context) -> JsResult<()> {
+    let previous = host.focused.get();
+    {
+        let doc = host.doc.borrow();
+        let mut before = host.focus_before_dialog.borrow_mut();
+        before.retain(|&node, _| doc.has_attribute(node, "open") && doc.is_connected(node));
+        before.insert(dialog, previous);
+    }
+    let target = {
+        let doc = host.doc.borrow();
+        let styles = host.focus_styles(&doc);
+        doc.dialog_focus_target(dialog, &|node| visible_for_focus(&doc, &styles, node))
+    };
+    if target.is_some() || host.doc.borrow().is_modal_dialog(dialog) {
+        change_focus(host, target, ctx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn dialog_closed(
+    host: &Rc<DomHost>, dialog: NodeId, was_modal: bool, ctx: &mut Context,
+) -> JsResult<()> {
+    let restored = host.focus_before_dialog.borrow_mut().remove(&dialog).flatten();
+    let focus_was_inside = host.focused.get().is_some_and(|focused| {
+        let doc = host.doc.borrow();
+        std::iter::successors(Some(focused), |&node| doc.flat_parent(node))
+            .any(|node| node == dialog)
+    });
+    if was_modal || focus_was_inside {
+        let restored = restored.filter(|&node| {
+            let doc = host.doc.borrow();
+            doc.focus_allowed(node) && visible_for_focus(&doc, &host.focus_styles(&doc), node)
+        });
+        if restored.is_some() {
+            change_focus(host, restored, ctx)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn fixup_focus(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
+    if host.focused.get().is_some_and(|node| !host.doc.borrow().focus_allowed(node)) {
+        change_focus(host, None, ctx)?;
+    }
+    Ok(())
+}
+
+fn visible_for_focus(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>, node: NodeId) -> bool {
+    let Some(style) = styles.get(&node) else { return false };
+    !matches!(style.get("visibility"), Some("hidden" | "collapse"))
+        && style.get("display") != Some("contents")
+        && std::iter::successors(Some(node), |&node| doc.flat_parent(node))
+            .all(|node| styles.get(&node).and_then(|style| style.get("display")) != Some("none"))
+}
+
+pub(crate) fn change_focus(
+    host: &Rc<DomHost>, target: Option<NodeId>, ctx: &mut Context,
+) -> JsResult<()> {
+    let target = target.filter(|&node| host.doc.borrow().focus_allowed(node));
+    let prior = host.focused.get();
+    if target == prior {
+        return Ok(());
+    }
+    let sequence = host.focus_sequence.get().wrapping_add(1);
+    host.focus_sequence.set(sequence);
+    host.focused.set(None);
+    if let Some(prior) = prior.filter(|&node| host.doc.borrow().is_live_node(node)) {
+        host.doc.borrow_mut().remove_attribute(prior, "focused");
+        host.mark_dirty();
+        bindings::fire_focus_event(host, prior, target, "blur", ctx)?;
+        if host.focus_sequence.get() != sequence {
+            return Ok(());
+        }
+        bindings::fire_focus_event(host, prior, target, "focusout", ctx)?;
+    }
+    if host.focus_sequence.get() != sequence {
+        return Ok(());
+    }
+    if let Some(node) = target.filter(|&node| host.doc.borrow().focus_allowed(node)) {
+        host.focused.set(Some(node));
+        host.doc.borrow_mut().set_attribute(node, "focused", "");
+        host.mark_dirty();
+        bindings::fire_focus_event(host, node, prior, "focus", ctx)?;
+        if host.focus_sequence.get() == sequence {
+            bindings::fire_focus_event(host, node, prior, "focusin", ctx)?;
+        }
+    }
+    Ok(())
+}

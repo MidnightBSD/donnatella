@@ -3274,3 +3274,88 @@ fn connected_shadow_dialog_dispatches_native_toggle_and_close_events() {
     assert!(engine.eval("log.join(',') === 'closed-open,toggle-open,open-closed,toggle-closed,ok'")
         .unwrap().to_boolean());
 }
+
+#[test]
+fn dialog_focus_reaches_nested_delegates_and_restores_the_opener() {
+    let mut engine = engine_with(r#"
+        <button id=opener>Open</button>
+        <dialog id=dialog><div id=outer></div><button>Fallback</button></dialog>
+        <button id=outside>Outside</button>
+    "#);
+    let ok = engine.eval(r#"
+        const opener = document.getElementById('opener');
+        const outside = document.getElementById('outside');
+        const dialog = document.getElementById('dialog');
+        const outer = document.getElementById('outer');
+        const first = outer.attachShadow({mode:'open', delegatesFocus:true});
+        first.innerHTML = '<div id="inner"></div>';
+        const inner = first.getElementById('inner');
+        const second = inner.attachShadow({mode:'closed', delegatesFocus:true});
+        second.innerHTML = '<style>.hidden { visibility:hidden }</style>' +
+            '<button autofocus class="hidden">Hidden</button>' +
+            '<button autofocus disabled>Disabled</button>' +
+            '<button id="delegate" tabindex="-1" autofocus>Confirm</button>';
+        const delegate = second.getElementById('delegate');
+        let incoming;
+        document.addEventListener('focusin', event => {
+            if (event.target === outer) incoming = event;
+        });
+        opener.focus();
+        dialog.showModal();
+        const focused = document.activeElement === outer && first.activeElement === inner &&
+            second.activeElement === delegate && incoming instanceof FocusEvent &&
+            incoming.isTrusted && incoming.composed && incoming.relatedTarget === opener;
+        dialog.close();
+        const restored = document.activeElement === opener && first.activeElement === null;
+        dialog.show();
+        outside.focus();
+        dialog.close();
+        focused && restored && document.activeElement === outside
+    "#).unwrap();
+    assert!(ok.to_boolean());
+}
+
+#[test]
+fn native_focus_changes_expose_related_targets_at_shadow_boundaries() {
+    let mut engine = engine_with("<button id=outside>Outside</button><div id=host></div>");
+    engine.eval(r#"
+        const outside = document.getElementById('outside');
+        const host = document.getElementById('host');
+        const root = host.attachShadow({mode:'open'});
+        root.innerHTML = '<input id="one"><input id="two">';
+        const one = root.getElementById('one'), two = root.getElementById('two');
+        const seen = [];
+        root.addEventListener('focusin', event => {
+            seen.push(event.relatedTarget === outside ? 'entry' : event.relatedTarget.id);
+        });
+        host.addEventListener('focusin', event => seen.push(event.target === host ? 'host' : 'leak'));
+    "#).unwrap();
+    let (outside, one, two) = {
+        let doc = engine.host.doc.borrow();
+        let root = doc.shadow_root(doc.get_element_by_id("host").unwrap()).unwrap().node;
+        (
+            doc.get_element_by_id("outside").unwrap(),
+            doc.get_element_by_id_in_tree(root, "one").unwrap(),
+            doc.get_element_by_id_in_tree(root, "two").unwrap(),
+        )
+    };
+    for node in [outside, one, two] {
+        engine.set_native_focus(Some(node)).unwrap();
+    }
+    assert!(engine.eval("seen.join(',') === 'entry,host,one' && document.activeElement === host && root.activeElement === two")
+        .unwrap().to_boolean());
+}
+
+#[test]
+fn closing_a_dialog_without_a_previous_focus_waits_for_rendering_fixup() {
+    let mut engine = engine_with("<dialog><input autofocus></dialog>");
+    assert!(engine.eval(r#"
+        const dialog = document.querySelector('dialog');
+        const input = dialog.querySelector('input');
+        dialog.showModal();
+        dialog.close();
+        document.activeElement === input
+    "#).unwrap().to_boolean());
+    engine.pump_animation_frame().unwrap();
+    assert!(engine.eval("document.activeElement === document.body").unwrap().to_boolean());
+}

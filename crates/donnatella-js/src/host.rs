@@ -106,6 +106,9 @@ pub struct DomHost {
     /// The focused element, if any (`element.focus()` / `document.activeElement`).
     #[unsafe_ignore_trace]
     pub(crate) focused: Cell<Option<NodeId>>,
+    pub(crate) focus_sequence: Cell<u64>,
+    #[unsafe_ignore_trace]
+    pub(crate) focus_before_dialog: RefCell<HashMap<NodeId, Option<NodeId>>>,
     pub(crate) animation_frames: GcRefCell<Vec<(u64, JsValue)>>,
     #[unsafe_ignore_trace]
     pub(crate) time_origin: Instant,
@@ -212,6 +215,8 @@ impl DomHost {
             timers: RefCell::new(Vec::new()),
             next_timer: Cell::new(1),
             focused: Cell::new(None),
+            focus_sequence: Cell::new(0),
+            focus_before_dialog: RefCell::new(HashMap::new()),
             animation_frames: GcRefCell::new(Vec::new()),
             time_origin: Instant::now(),
             dirty: Cell::new(false),

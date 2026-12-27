@@ -3979,7 +3979,9 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
 fn offer_child_key(page: &Rc<RefCell<PageState>>, source: frames::Focus, key: gtk4::gdk::Key) -> bool {
     offer_child_interaction(page, source, |state, frame| {
         if !state.child_was_presented(frame) { return None; }
-        let node = state.focused_node(source.node())?;
+        let node = state.focused_node(source.node())
+            .filter(|&node| frame.document.dialog_allows_interaction(node))
+            .or_else(|| FormState::default().focus_target(&frame.document))?;
         Some(child_events::Action::Key { node, key, range_start: frame.range_start(node) })
     })
 }

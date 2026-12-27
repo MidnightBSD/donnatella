@@ -62,6 +62,14 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
         object.define_property_or_throw(js_string!("getHTML"),
             PropertyDescriptor::builder().value(get_html).writable(true).enumerable(true).configurable(true).build(), ctx)?;
     }
+    let active_element = NativeFunction::from_fn_ptr(|this, _, ctx| {
+        let (cap, _) = root_receiver(this, ctx)?;
+        match crate::focus::active_element(&cap.host, cap.node) {
+            Some(node) => node_to_js(&cap.host, node, ctx),
+            None => Ok(JsValue::null()),
+        }
+    });
+    install_getter(&root, "activeElement", active_element, ctx)?;
     let get = NativeFunction::from_fn_ptr(|this, _, ctx| {
         let cap = element_receiver(this, ctx)?;
         let root = cap.host.doc.borrow().shadow_root(cap.node)

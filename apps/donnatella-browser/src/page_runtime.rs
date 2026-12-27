@@ -177,10 +177,12 @@ impl LiveForms {
         }
 
         let mut events: Vec<(NodeId, UiEvent)> = Vec::new();
+        let native_focus;
         let mut committed_value_events: Vec<(NodeId, UiEvent)> = Vec::new();
         {
             let mut doc = engine.host.doc.borrow_mut();
             let new_focus = forms.focus_target(&doc);
+            native_focus = (self.applied.focus != forms.focus).then_some(new_focus);
 
             // fields the user reset go back to what the page had
             for path in self.applied.values.keys().filter(|path| !forms.values.contains_key(*path)) {
@@ -274,12 +276,6 @@ impl LiveForms {
                     if self.values.get(&path).is_some_and(|before| *before != value_of(&doc, node)) {
                         events.push((node, UiEvent::notification("change")));
                     }
-                    events.push((node, UiEvent { kind: "blur", bubbles: false, cancelable: false }));
-                    events.push((node, UiEvent::notification("focusout")));
-                }
-                if let Some(node) = new_focus {
-                    events.push((node, UiEvent { kind: "focus", bubbles: false, cancelable: false }));
-                    events.push((node, UiEvent::notification("focusin")));
                 }
             }
             delta.apply(&mut doc);
@@ -294,7 +290,13 @@ impl LiveForms {
             }
         }
         self.applied = forms.clone();
-        for (node, event) in events.into_iter().chain(committed_value_events) {
+        for (node, event) in events {
+            let _ = engine.dispatch_ui_event(node, event);
+        }
+        if let Some(node) = native_focus {
+            let _ = engine.set_native_focus(node);
+        }
+        for (node, event) in committed_value_events {
             let _ = engine.dispatch_ui_event(node, event);
         }
     }

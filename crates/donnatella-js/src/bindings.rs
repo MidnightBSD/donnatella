@@ -16,7 +16,7 @@ mod picker;
 mod selection;
 mod shadow;
 mod ui_events;
-pub(crate) use ui_events::RelatedEvent;
+pub(crate) use ui_events::{RelatedEvent, fire_focus_event};
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -1957,6 +1957,7 @@ fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue
             .map_err(|message| crate::dom_exception::new_error("InvalidStateError", message, ctx))?;
     }
     cap.host.mark_dirty();
+    crate::focus::dialog_opened(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
 
@@ -2019,10 +2020,12 @@ pub(crate) fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Contex
     }
     crate::toggle_event::fire(&cap.host, cap.node, "beforetoggle", true, false, false, ctx)?;
     let cap = cap.capture().resolved();
+    let was_modal = cap.host.doc.borrow().is_modal_dialog(cap.node);
     if !cap.host.doc.borrow_mut().close_dialog(cap.node, result) {
         return Ok(false);
     }
     cap.host.mark_dirty();
+    crate::focus::dialog_closed(&cap.host, cap.node, was_modal, ctx)?;
     let callback = NativeFunction::from_copy_closure_with_captures(
         |_, _, cap: &ElementCapture, ctx| {
             let cap = cap.resolved();
@@ -3654,12 +3657,8 @@ fn doc_create_event(_t: &JsValue, _args: &[JsValue], _cap: &Cap, ctx: &mut Conte
 }
 
 fn doc_get_active_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if let Some(node) = cap.host.focused.get() {
-        return node_to_js(&cap.host, node, ctx);
-    }
-    // No focus system focus yet: browsers report <body> as the active element.
-    match cap.host.doc.borrow().body() {
-        Some(b) => node_to_js(&cap.host, b, ctx),
+    match crate::focus::active_element(&cap.host, DOCUMENT_NODE) {
+        Some(node) => node_to_js(&cap.host, node, ctx),
         None => Ok(JsValue::null()),
     }
 }
@@ -3669,18 +3668,15 @@ fn doc_has_focus(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Context) -
 }
 
 fn el_focus(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    cap.host.focused.set(Some(cap.node));
-    crate::dispatch_event(ctx, &cap.host, cap.node, "focus")?;
-    crate::dispatch_event(ctx, &cap.host, cap.node, "focusin")?;
+    crate::focus::focus_element(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
 
 fn el_blur(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if cap.host.focused.get() == Some(cap.node) {
-        cap.host.focused.set(None);
+    let root = cap.host.doc.borrow().tree_root(cap.node);
+    if crate::focus::active_element(&cap.host, root) == Some(cap.node) {
+        crate::focus::change_focus(&cap.host, None, ctx)?;
     }
-    crate::dispatch_event(ctx, &cap.host, cap.node, "blur")?;
-    crate::dispatch_event(ctx, &cap.host, cap.node, "focusout")?;
     Ok(JsValue::undefined())
 }
 
