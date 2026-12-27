@@ -1282,9 +1282,13 @@ importance and specificity, with each track's file rules following the
 document's rules in source order. Supported declarations include foreground
 and background colors, font family, normal or bold weight, italics, and
 underline, overline, and line-through. WebVTT file styles do not load CSS
-imports or resources. Cue-region selectors, timestamp-sensitive selectors,
-cascade layers, ruby positioning, animated region scrolling, and other
-WebVTT CSS properties remain open.
+imports or resources. Document and file cue selectors support `:past` and
+`:future` based on the timestamps before and after each node in cue-tree
+order. Captions restyle during playback and after seeking in either
+direction. Timestamp-dependent selectors ignore font declarations as the
+WebVTT cascade requires. Cue-region selectors, style animations and
+transitions, cascade layers, ruby positioning, animated region scrolling,
+and other WebVTT CSS properties remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1355,8 +1359,10 @@ position alignment, and region anchors. A separate video-only GTK pixel
 check verified built-in colors and file-scoped cue selectors on two
 tracks and confirmed that a CSS import issued no request. A video-only GTK
 check also verified linked document CSS, video selector scoping, screen
-media queries, and an inline style update while paused. Full WPT visual
-reftests still have media and cue rendering gaps. Shared `EventTarget`
+media queries, and an inline style update while paused. A video-only GTK
+check using the WPT class-object cue fixture verified timestamp colors
+after forward and backward seeks and during uninterrupted playback. Full
+WPT visual reftests still have media and cue rendering gaps. Shared `EventTarget`
 prototype support and streaming manifests remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)

@@ -1,13 +1,15 @@
 //! Compute caption text runs from WebVTT markup and cue styles.
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use donnatella_css::{
     matches_screen_media, matches_selector, normalize_family_list, parse_color,
-    parse_selector_list, parse_stylesheet, tokens_to_string, AtRuleBlock, Color, Declaration,
-    PseudoElement, PseudoState, Rule, Selector, Specificity, Token,
+    parse_selector_list, parse_stylesheet, tokens_to_string, AtRuleBlock, Color, CueTiming,
+    Declaration, PseudoElement, PseudoState, Rule, Selector, Specificity, Token,
 };
 use donnatella_dom::{Document, NodeId, NodeKind};
+
+use super::CueTimestampPhase;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CueStyleSheet(Vec<CueRule>);
@@ -23,6 +25,7 @@ struct CueSelector {
     video: Option<Selector>,
     target: Target,
     specificity: Specificity,
+    timed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,6 +134,7 @@ impl CueStyleSheet {
                                     video: None,
                                     target: selector.target.clone(),
                                     specificity: selector.specificity,
+                                    timed: selector.timed,
                                 })
                             })
                             .collect();
@@ -178,26 +182,41 @@ impl CueStyleSheet {
         }
     }
 
-    fn apply(sheets: &[&Self], doc: &Document, root: NodeId, node: NodeId, style: &mut TextStyle) {
-        let state = PseudoState::default();
+    fn apply(
+        sheets: &[&Self],
+        doc: &Document,
+        root: NodeId,
+        node: NodeId,
+        state: &PseudoState<'_>,
+        style: &mut TextStyle,
+    ) {
         let mut cascade = Vec::new();
         for rule in sheets.iter().flat_map(|sheet| &sheet.0) {
-            let specificity = rule
+            let mut specificity = None;
+            let mut font_specificity = None;
+            for selector in rule
                 .selectors
                 .iter()
                 .filter(|selector| match &selector.target {
                     Target::Root => node == root,
-                    Target::Node(selector) => matches_selector(doc, node, selector, &state),
+                    Target::Node(selector) => matches_selector(doc, node, selector, state),
                 })
-                .map(|selector| selector.specificity)
-                .max();
-            if let Some(specificity) = specificity {
-                cascade.extend(
-                    rule.declarations
-                        .iter()
-                        .map(|(important, value)| ((*important, specificity), value)),
-                );
+            {
+                let rank = Some(selector.specificity);
+                specificity = specificity.max(rank);
+                if !selector.timed {
+                    font_specificity = font_specificity.max(rank);
+                }
             }
+            cascade.extend(rule.declarations.iter().filter_map(|(important, value)| {
+                let rank = match value {
+                    Property::Bold(_) | Property::Italic(_) | Property::Family(_) => {
+                        font_specificity
+                    }
+                    _ => specificity,
+                }?;
+                Some(((*important, rank), value))
+            }));
         }
         // Stable sorting preserves declaration and rule order at equal priority.
         cascade.sort_by_key(|(priority, _)| *priority);
@@ -247,10 +266,12 @@ fn cue_selectors(tokens: &[Token], document: bool) -> Option<Vec<CueSelector>> {
         {
             return None;
         }
+        let timed = matches!(&target, Target::Node(selector) if selector.uses_cue_timing());
         cues.push(CueSelector {
             video: document.then_some(selector),
             target,
             specificity,
+            timed,
         });
     }
     Some(cues)
@@ -357,9 +378,58 @@ fn builtin_color(name: &str) -> Option<Color> {
     Some(Color { r, g, b, a: 1.0 })
 }
 
-pub(super) fn paint_text(text: &str, id: &str, sheets: &[&CueStyleSheet]) -> StyledText {
+fn cue_timings(
+    doc: &Document,
+    root: NodeId,
+    phase: CueTimestampPhase,
+) -> HashMap<NodeId, CueTiming> {
+    let mut timings: HashMap<NodeId, CueTiming> = HashMap::new();
+    if phase == CueTimestampPhase::default() {
+        return timings;
+    }
+    let mut seen = 0;
+    let mut stack = vec![(root, false)];
+    while let Some((node, leaving)) = stack.pop() {
+        if leaving {
+            // Timestamps inside the node's subtree are not entirely after it.
+            timings.get_mut(&node).expect("visited cue element").past =
+                phase.last_past.is_some_and(|ordinal| ordinal >= seen);
+            continue;
+        }
+        match doc.kind(node) {
+            NodeKind::Element { .. } => {
+                timings.insert(
+                    node,
+                    CueTiming {
+                        past: false,
+                        future: phase.first_future.is_some_and(|ordinal| ordinal < seen),
+                    },
+                );
+                stack.push((node, true));
+                stack.extend(doc.children(node).iter().rev().map(|&child| (child, false)));
+            }
+            NodeKind::ProcessingInstruction { target, .. } if target == "timestamp" => {
+                seen += 1;
+            }
+            _ => {}
+        }
+    }
+    timings
+}
+
+pub(super) fn paint_text(
+    text: &str,
+    id: &str,
+    sheets: &[&CueStyleSheet],
+    phase: CueTimestampPhase,
+) -> StyledText {
     let mut doc = Document::new();
     let root = donnatella_html::webvtt::cue_style_tree(&mut doc, id, text);
+    let timings = cue_timings(&doc, root, phase);
+    let state = PseudoState {
+        cue_timing: Some(&timings),
+        ..PseudoState::default()
+    };
     let mut output = StyledText::default();
     let mut stack = vec![(root, TextStyle::default())];
     let mut whitespace = false;
@@ -383,7 +453,7 @@ pub(super) fn paint_text(text: &str, id: &str, sheets: &[&CueStyleSheet]) -> Sty
                         }
                     }
                 }
-                CueStyleSheet::apply(sheets, &doc, root, node, &mut style);
+                CueStyleSheet::apply(sheets, &doc, root, node, &state, &mut style);
                 stack.extend(
                     doc.children(node)
                         .iter()
@@ -426,6 +496,71 @@ pub(super) fn paint_text(text: &str, id: &str, sheets: &[&CueStyleSheet]) -> Sty
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paint_text(text: &str, id: &str, sheets: &[&CueStyleSheet]) -> StyledText {
+        super::paint_text(text, id, sheets, CueTimestampPhase::default())
+    }
+
+    #[test]
+    fn timestamps_style_nested_nodes_and_respect_timed_property_restrictions() {
+        let text = "<00:00.000><c.before><b>early</b><00:02.000><i>middle</i></c> \
+                    <00:04.000><c.after><i>late</i></c>";
+        let mut sheet = CueStyleSheet::default();
+        sheet.append(
+            "::cue(:past) { color: red; font-weight: normal; font-style: normal; }
+             ::cue(:future) { color: lime; }
+             ::cue(.before:past i) { background-color: cyan; }
+             ::cue(i), ::cue(.after:future i:future) { font-style: normal; }
+             ::cue(.after i) { font-style: italic; }
+             ::cue(b:not(:is(:future)):past) { color: blue; }",
+        );
+        let render =
+            |seconds| super::paint_text(text, "", &[&sheet], CueTimestampPhase::at(text, seconds));
+        let style_at = |caption: &StyledText, needle: &str| {
+            let offset = caption.text.find(needle).unwrap();
+            caption
+                .runs
+                .iter()
+                .find(|run| run.bytes.contains(&offset))
+                .unwrap()
+                .style
+                .clone()
+        };
+        let frame = render(1.0);
+        assert_eq!(style_at(&frame, "early").foreground, Color::WHITE);
+        assert_eq!(
+            style_at(&frame, "middle").foreground,
+            builtin_color("lime").unwrap()
+        );
+        assert!(style_at(&frame, "late").italic);
+        let frame = render(2.0);
+        assert_eq!(style_at(&frame, "middle").foreground, Color::WHITE);
+        assert_eq!(style_at(&frame, "early").foreground, Color::WHITE);
+        let frame = render(3.0);
+        let early = style_at(&frame, "early");
+        assert_eq!(early.foreground, builtin_color("blue").unwrap());
+        assert!(early.bold);
+        assert_eq!(
+            style_at(&frame, "middle").background,
+            TextStyle::default().background
+        );
+        let frame = render(5.0);
+        let middle = style_at(&frame, "middle");
+        assert_eq!(middle.foreground, builtin_color("red").unwrap());
+        assert_eq!(middle.background, builtin_color("cyan").unwrap());
+        assert_eq!(style_at(&frame, "late").foreground, Color::WHITE);
+        assert_eq!(
+            CueTimestampPhase::at(text, 2.1),
+            CueTimestampPhase::at(text, 3.9)
+        );
+        assert_ne!(
+            CueTimestampPhase::at(text, 2.0),
+            CueTimestampPhase::at(text, 2.1)
+        );
+        assert!(
+            parse_selector_list(&donnatella_css::Tokenizer::tokenize("div:not(:past)")).is_err()
+        );
+    }
 
     #[test]
     fn page_rules_match_their_video_and_cascade_with_track_styles() {

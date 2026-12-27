@@ -68,32 +68,61 @@ pub fn cue_style_tree(doc: &mut Document, id: &str, input: &str) -> NodeId {
     root
 }
 
-fn parse_cue_text(doc: &mut Document, fragment: NodeId, mut input: &str, styling: bool) {
-    let mut stack = vec![("", fragment)];
-    while !input.is_empty() {
-        let (tag, remaining) = if let Some(rest) = input.strip_prefix('<') {
-            rest.split_once('>').unwrap_or((rest, ""))
+enum CueToken<'a> {
+    Text(&'a str),
+    Tag(&'a str),
+    Timestamp(u64),
+}
+
+fn cue_tokens(mut input: &str) -> impl Iterator<Item = CueToken<'_>> {
+    std::iter::from_fn(move || {
+        if input.is_empty() {
+            None
+        } else if let Some(rest) = input.strip_prefix('<') {
+            let (tag, remaining) = rest.split_once('>').unwrap_or((rest, ""));
+            input = remaining;
+            Some(timestamp(tag).map_or(CueToken::Tag(tag), CueToken::Timestamp))
         } else {
             let end = input.find('<').unwrap_or(input.len());
-            let text = Tokenizer::decode_character_references(&input[..end]);
-            let node = doc.create_text(&text);
-            doc.append_child(stack.last().expect("fragment").1, node);
-            input = &input[end..];
-            continue;
+            let (text, remaining) = input.split_at(end);
+            input = remaining;
+            Some(CueToken::Text(text))
+        }
+    })
+}
+
+/// Return valid cue-text timestamps in document order, including nested ones.
+pub fn cue_timestamps(input: &str) -> impl Iterator<Item = u64> + '_ {
+    cue_tokens(input).filter_map(|token| match token {
+        CueToken::Timestamp(ms) => Some(ms),
+        _ => None,
+    })
+}
+
+fn parse_cue_text(doc: &mut Document, fragment: NodeId, input: &str, styling: bool) {
+    let mut stack = vec![("", fragment)];
+    for token in cue_tokens(input) {
+        let tag = match token {
+            CueToken::Tag(tag) => tag,
+            CueToken::Text(text) => {
+                let text = Tokenizer::decode_character_references(text);
+                let node = doc.create_text(&text);
+                doc.append_child(stack.last().expect("fragment").1, node);
+                continue;
+            }
+            CueToken::Timestamp(ms) => {
+                let node =
+                    doc.create_processing_instruction("timestamp", &normalized_timestamp(ms));
+                doc.append_child(stack.last().expect("fragment").1, node);
+                continue;
+            }
         };
-        input = remaining;
         let &(open, parent) = stack.last().expect("fragment");
         if let Some(end) = tag.strip_prefix('/') {
             if !open.is_empty() && end == open {
                 stack.pop();
             } else if end == "ruby" && open == "rt" {
                 stack.truncate(stack.len() - 2);
-            }
-        } else if tag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            if let Some(ms) = timestamp(tag) {
-                let node =
-                    doc.create_processing_instruction("timestamp", &normalized_timestamp(ms));
-                doc.append_child(parent, node);
             }
         } else {
             let divider = tag.find(tag_space).unwrap_or(tag.len());

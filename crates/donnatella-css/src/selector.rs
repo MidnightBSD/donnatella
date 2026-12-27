@@ -12,6 +12,8 @@
 //! `::after`, `::first-line`, `::first-letter` — parsed, matched as the
 //! originating element for now).
 
+use std::collections::HashMap;
+
 use crate::tokenizer::Token;
 use donnatella_dom::{Document, NodeId, NodeKind};
 
@@ -96,6 +98,8 @@ pub enum PseudoClass {
     OutOfRange,
     Disabled,
     Enabled,
+    CuePast,
+    CueFuture,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,6 +126,17 @@ impl Selector {
     /// The pseudo-element of the rightmost compound, if any.
     pub fn pseudo_element(&self) -> Option<&PseudoElement> {
         self.compounds.last().and_then(|c| c.pseudo_element.as_ref())
+    }
+
+    /// Whether formatting restrictions for a timestamp-dependent cue rule apply.
+    pub fn uses_cue_timing(&self) -> bool {
+        self.compounds.iter().flat_map(|compound| &compound.pseudo_classes).any(|pseudo| match pseudo {
+            PseudoClass::CuePast | PseudoClass::CueFuture => true,
+            PseudoClass::Is(selectors) | PseudoClass::Where(selectors) | PseudoClass::Not(selectors) => {
+                selectors.iter().any(Self::uses_cue_timing)
+            }
+            _ => false,
+        })
     }
 }
 
@@ -170,6 +185,7 @@ pub struct SelectorError(pub String);
 struct SelParser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    cue_context: bool,
 }
 
 impl<'a> SelParser<'a> {
@@ -195,7 +211,11 @@ impl<'a> SelParser<'a> {
 
 /// Parse a selector list from prelude tokens.
 pub fn parse_selector_list(tokens: &[Token]) -> Result<Vec<Selector>, SelectorError> {
-    let mut p = SelParser { tokens, pos: 0 };
+    parse_selectors(tokens, false)
+}
+
+fn parse_selectors(tokens: &[Token], cue_context: bool) -> Result<Vec<Selector>, SelectorError> {
+    let mut p = SelParser { tokens, pos: 0, cue_context };
     let mut sels = Vec::new();
     loop {
         p.skip_ws();
@@ -512,7 +532,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
                 _ => Err(SelectorError("invalid :dir() argument".into())),
             },
             "not" | "is" | "where" => {
-                let sels = parse_selector_list(&args)?;
+                let sels = parse_selectors(&args, p.cue_context)?;
                 if sels.iter().any(|selector| selector.pseudo_element() == Some(&PseudoElement::Cue)) {
                     return Err(SelectorError("::cue is not allowed in a pseudo-class argument".into()));
                 }
@@ -553,6 +573,8 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "out-of-range" => PseudoClass::OutOfRange,
         "disabled" => PseudoClass::Disabled,
         "enabled" => PseudoClass::Enabled,
+        "past" if p.cue_context => PseudoClass::CuePast,
+        "future" if p.cue_context => PseudoClass::CueFuture,
         other => return Err(SelectorError(format!("unknown pseudo-class :{}", other))),
     })
 }
@@ -575,7 +597,7 @@ fn parse_cue_argument(p: &mut SelParser) -> Result<Selector, SelectorError> {
         match token {
             Token::Function(_) | Token::Delim('(') => depth += 1,
             Token::Delim(')') if depth == 0 => {
-                let mut selectors = parse_selector_list(&p.tokens[start..p.pos - 1])?;
+                let mut selectors = parse_selectors(&p.tokens[start..p.pos - 1], true)?;
                 if selectors.len() == 1 && selectors[0].compounds.iter().all(|compound| {
                     compound.pseudo_element.is_none() && compound.slotted.is_none()
                 }) {
@@ -603,9 +625,9 @@ fn consume_function_args(p: &mut SelParser) -> Vec<Token> {
                 }
                 args.push(Token::Delim(')'));
             }
-            Some(Token::Delim('(')) => {
+            Some(t @ (Token::Delim('(') | Token::Function(_))) => {
                 depth += 1;
-                args.push(Token::Delim('('));
+                args.push(t.clone());
             }
             Some(t) => args.push(t.clone()),
         }
@@ -702,17 +724,25 @@ impl Compound {
 
 // ---- matching ---------------------------------------------------------------
 
+/// Timestamp-relative state of one WebVTT node.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CueTiming {
+    pub past: bool,
+    pub future: bool,
+}
+
 /// Dynamic pseudo-class state supplied at match time.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct PseudoState {
+pub struct PseudoState<'a> {
     pub hover: bool,
     pub active: bool,
     pub focus: bool,
     pub visited: bool,
+    pub cue_timing: Option<&'a HashMap<NodeId, CueTiming>>,
 }
 
 /// Does `selector` match element `el` in `doc`?
-pub fn matches_selector(doc: &Document, el: NodeId, sel: &Selector, state: &PseudoState) -> bool {
+pub fn matches_selector(doc: &Document, el: NodeId, sel: &Selector, state: &PseudoState<'_>) -> bool {
     if !matches!(doc.kind(el), NodeKind::Element { .. }) {
         return false;
     }
@@ -727,7 +757,7 @@ struct ShadowScope {
 }
 
 pub(crate) fn matches_scoped_selector(
-    doc: &Document, el: NodeId, sel: &Selector, state: &PseudoState, root: NodeId,
+    doc: &Document, el: NodeId, sel: &Selector, state: &PseudoState<'_>, root: NodeId,
 ) -> bool {
     let Some(host) = doc.shadow_host(root) else { return false };
     let last = sel.compounds.len() - 1;
@@ -738,7 +768,7 @@ pub(crate) fn matches_scoped_selector(
 }
 
 fn match_from(
-    doc: &Document, mut el: NodeId, sel: &Selector, idx: usize, state: &PseudoState, scope: Option<ShadowScope>,
+    doc: &Document, mut el: NodeId, sel: &Selector, idx: usize, state: &PseudoState<'_>, scope: Option<ShadowScope>,
 ) -> bool {
     let compound = &sel.compounds[idx];
     if let Some(argument) = &compound.slotted {
@@ -845,7 +875,7 @@ fn type_index(doc: &Document, el: NodeId) -> (i32, i32) {
     }
 }
 
-fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState, scope: Option<ShadowScope>) -> bool {
+fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState<'_>, scope: Option<ShadowScope>) -> bool {
     if c.pseudo_element == Some(PseudoElement::Cue) {
         return false;
     }
@@ -908,8 +938,10 @@ fn match_attr(doc: &Document, el: NodeId, a: &AttrSelector) -> bool {
     }
 }
 
-fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoState, scope: Option<ShadowScope>) -> bool {
+fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoState<'_>, scope: Option<ShadowScope>) -> bool {
     match pc {
+        PseudoClass::CuePast => state.cue_timing.and_then(|timings| timings.get(&el)).is_some_and(|timing| timing.past),
+        PseudoClass::CueFuture => state.cue_timing.and_then(|timings| timings.get(&el)).is_some_and(|timing| timing.future),
         PseudoClass::FirstChild => sibling_elements(doc, el).next().is_none_or(|node| node == el),
         PseudoClass::LastChild => sibling_elements(doc, el).next_back().is_none_or(|node| node == el),
         PseudoClass::OnlyChild => sibling_elements(doc, el).nth(1).is_none(),
@@ -990,7 +1022,7 @@ pub fn selector_list_matches(
     doc: &Document,
     el: NodeId,
     sels: &[Selector],
-    state: &PseudoState,
+    state: &PseudoState<'_>,
 ) -> bool {
     sels.iter().any(|s| matches_selector(doc, el, s, state))
 }

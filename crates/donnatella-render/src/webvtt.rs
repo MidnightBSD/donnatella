@@ -30,12 +30,35 @@ pub struct CaptionFrame {
     pub document_styles: Arc<CueStyleSheet>,
 }
 
+/// Ordinals of the timestamps that bound the past and future cue nodes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CueTimestampPhase {
+    last_past: Option<usize>,
+    first_future: Option<usize>,
+}
+
+impl CueTimestampPhase {
+    pub fn at(text: &str, seconds: f64) -> Self {
+        let mut phase = Self::default();
+        for (index, timestamp) in donnatella_html::webvtt::cue_timestamps(text).enumerate() {
+            let time = timestamp as f64 / 1000.0;
+            if time < seconds {
+                phase.last_past = Some(index);
+            } else if time > seconds && phase.first_future.is_none() {
+                phase.first_future = Some(index);
+            }
+        }
+        phase
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Caption {
     pub id: String,
     pub text: String,
     pub settings: CueSettings,
     pub styles: Arc<CueStyleSheet>,
+    pub phase: CueTimestampPhase,
     /// Index into the frame's regions. Equal-valued but distinct regions
     /// retain separate entries.
     pub region: Option<usize>,
@@ -46,6 +69,7 @@ impl PartialEq for Caption {
         self.id == other.id
             && self.text == other.text
             && self.settings == other.settings
+            && self.phase == other.phase
             && self.region == other.region
             && (Arc::ptr_eq(&self.styles, &other.styles) || self.styles == other.styles)
     }
@@ -53,7 +77,7 @@ impl PartialEq for Caption {
 
 impl Caption {
     pub fn styled_text(&self, document_styles: &CueStyleSheet) -> StyledText {
-        style::paint_text(&self.text, &self.id, &[document_styles, &self.styles])
+        style::paint_text(&self.text, &self.id, &[document_styles, &self.styles], self.phase)
     }
 }
 
@@ -179,7 +203,7 @@ pub fn active_text(cues: &[Cue], position_ms: u64) -> String {
     cues.iter()
         .take_while(|cue| cue.start <= position_ms)
         .filter(|cue| position_ms < cue.end)
-        .map(|cue| style::paint_text(&cue.text, &cue.id, &[]).text)
+        .map(|cue| style::paint_text(&cue.text, &cue.id, &[], CueTimestampPhase::default()).text)
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")

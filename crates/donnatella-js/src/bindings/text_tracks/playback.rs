@@ -6,7 +6,7 @@ use std::{
 };
 
 use donnatella_dom::{NodeId, TextTrackMode};
-use donnatella_render::webvtt::{Caption, CaptionFrame};
+use donnatella_render::webvtt::{Caption, CaptionFrame, CueTimestampPhase};
 
 use crate::DomHost;
 
@@ -257,6 +257,13 @@ pub(crate) fn caption_frame(
     if !host.doc.borrow().is_html_element(media, "video") {
         return Ok(frame);
     }
+    let seconds = ctx
+        .get_data::<Clock>()
+        .expect("playback state")
+        .0
+        .borrow()
+        .get(&media)
+        .map(|playback| playback.sample.seconds);
     let list = media_list_for(ElCap::new(host.clone(), media), ctx)?;
     let target = list_target(&list.into(), ctx)?;
     let mut regions = HashMap::new();
@@ -293,10 +300,15 @@ pub(crate) fn caption_frame(
                     index
                 })
             });
+            let text = cue.text.borrow().to_std_string_lossy();
+            let phase = seconds.map_or_else(CueTimestampPhase::default, |seconds| {
+                CueTimestampPhase::at(&text, seconds)
+            });
             frame.cues.push(Caption {
                 id: cue.id.borrow().to_std_string_lossy(),
                 styles: track.styles.borrow().clone(),
-                text: cue.text.borrow().to_std_string_lossy(),
+                text,
+                phase,
                 settings: *cue.settings.borrow(),
                 region,
             });
