@@ -3184,7 +3184,14 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     // The attributes of replaced elements still using attr_size are hints.
     let spec_w = css_w.or(attr_w.filter(|_| !b.props.width_auto));
     let spec_h = css_h.or(attr_h.filter(|_| !b.props.height_auto));
-    let fallback = if b.props.size_containment { (0.0, 0.0) } else { (300.0, 150.0) };
+    let fallback = if b.props.size_containment {
+        let [width, height] = b.props.contain_intrinsic_size.map(|size| {
+            size.map_or(0.0, |length| l.resolve_len(&length, &b.props, None).max(0.0))
+        });
+        (width, height)
+    } else {
+        (300.0, 150.0)
+    };
     let (natural_w, natural_h) = natural_size.unwrap_or(fallback);
     let mut w = spec_w
         .or_else(|| Some(spec_h? / aspect?))

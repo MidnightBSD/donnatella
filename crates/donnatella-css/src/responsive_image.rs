@@ -126,23 +126,7 @@ fn source_length(tokens: &[Token], viewport: ImageViewport) -> Option<f64> {
     length.is_finite().then_some(length)
 }
 
-fn calc_size(tokens: &[Token], viewport: ImageViewport) -> Option<f64> {
-    let mut tokens = tokens
-        .iter()
-        .filter(|token| !matches!(token, Token::WhiteSpace));
-    let mut sum = source_length(std::slice::from_ref(tokens.next()?), viewport)?;
-    while let Some(operator) = tokens.next() {
-        let term = source_length(std::slice::from_ref(tokens.next()?), viewport)?;
-        match operator {
-            Token::Delim('+') => sum += term,
-            Token::Delim('-') => sum -= term,
-            _ => return None,
-        }
-    }
-    Some(sum)
-}
-
-fn source_size(sizes: Option<&str>, viewport: ImageViewport) -> f64 {
+fn source_size(sizes: Option<&str>, viewport: ImageViewport, auto_width: Option<f64>) -> f64 {
     let tokens = Tokenizer::tokenize(sizes.unwrap_or(""));
     let mut start = 0;
     let mut depth = 0usize;
@@ -157,7 +141,7 @@ fn source_size(sizes: Option<&str>, viewport: ImageViewport) -> f64 {
             Token::Delim(',') if depth == 0 => {
                 let group = &tokens[start..index];
                 start = index + 1;
-                if let Some(size) = matching_size(group, viewport) {
+                if let Some(size) = matching_size(group, viewport, auto_width) {
                     return size;
                 }
             }
@@ -167,12 +151,17 @@ fn source_size(sizes: Option<&str>, viewport: ImageViewport) -> f64 {
     viewport.width
 }
 
-fn matching_size(group: &[Token], viewport: ImageViewport) -> Option<f64> {
+fn matching_size(group: &[Token], viewport: ImageViewport, auto_width: Option<f64>) -> Option<f64> {
     let end = group
         .iter()
         .rposition(|t| !matches!(t, Token::WhiteSpace))?
         + 1;
     let group = &group[..end];
+    if matches!(group.last(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("auto"))
+        && group[..end - 1].iter().all(|token| matches!(token, Token::WhiteSpace))
+    {
+        return auto_width;
+    }
     let (condition, value) = match group.last()? {
         Token::Delim(')') => {
             let mut depth = 1;
@@ -195,7 +184,9 @@ fn matching_size(group: &[Token], viewport: ImageViewport) -> Option<f64> {
             }
             (
                 &group[..start],
-                calc_size(&group[start + 1..end - 1], viewport)?,
+                crate::parse::additive_length(&group[start + 1..end - 1], |token| {
+                    source_length(std::slice::from_ref(token), viewport)
+                })?,
             )
         }
         _ => (
@@ -298,6 +289,26 @@ pub fn select_image_candidate(
     node: NodeId,
     viewport: ImageViewport,
 ) -> Option<(&str, f64)> {
+    select_image_candidate_with_width(doc, node, viewport, None)
+}
+
+/// The image's own attributes determine eligibility, even when a picture
+/// source supplies the candidate list and sizes.
+pub fn allows_auto_sizes(doc: &Document, node: NodeId) -> bool {
+    doc.is_html_element(node, "img")
+        && doc.get_attribute(node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+        && doc.get_attribute(node, "sizes").is_some_and(|value| {
+            value.split(',').next().is_some_and(|first| first.eq_ignore_ascii_case("auto"))
+        })
+}
+
+/// Select a candidate using the last measured content width for bare auto.
+pub fn select_image_candidate_with_width(
+    doc: &Document,
+    node: NodeId,
+    viewport: ImageViewport,
+    auto_width: Option<f64>,
+) -> Option<(&str, f64)> {
     let (candidates, sizes) = picture_source(doc, node, viewport.width, viewport.height)
         .map(|source| (source.candidates, source.sizes))
         .unwrap_or_else(|| {
@@ -323,7 +334,8 @@ pub fn select_image_candidate(
             }
             (candidates, doc.get_attribute(node, "sizes"))
         });
-    let size = source_size(sizes, viewport);
+    let auto_width = auto_width.filter(|_| allows_auto_sizes(doc, node));
+    let size = source_size(sizes, viewport, auto_width);
     let target = viewport.device_pixel_ratio;
     let compare = |a: f64, b: f64| match (a >= target, b >= target) {
         (true, true) => a.total_cmp(&b),

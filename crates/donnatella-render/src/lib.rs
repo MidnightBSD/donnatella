@@ -35,7 +35,8 @@ mod table_border;
 mod responsive_image;
 mod stylesheet;
 pub use stylesheet::{AuthorSheet, author_sheet, author_sheets, collect_author_css, stylesheet_response_body};
-pub use responsive_image::{ImageViewport, SelectedImage, resolve_document_base, select_image_sources, select_image_requests, select_video_posters};
+pub use responsive_image::{ImageViewport, SelectedImage, auto_image_widths, has_auto_sized_images, resolve_document_base,
+    select_image_sources, select_image_requests, select_images_for_layout, select_sized_image_requests, select_video_posters};
 pub mod webfont;
 pub mod fontdecode;
 

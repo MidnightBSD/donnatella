@@ -5,7 +5,7 @@ mod ruby;
 
 use crate::counter_style::CounterStyles;
 use donnatella_css::logical::PhysicalSide;
-use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Tokenizer};
+use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Token, Tokenizer};
 use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind, TemporalInputKind, DOCUMENT_NODE};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -706,6 +706,7 @@ pub struct ResolvedProps {
     /// Preferred aspect ratio of replaced content.
     pub aspect_ratio: Option<donnatella_css::AspectRatio>,
     pub size_containment: bool,
+    pub contain_intrinsic_size: [Option<Length>; 2],
     pub margin: [Length; 4],      // top right bottom left
     pub padding: [Length; 4],
     pub border_width: [Length; 4],
@@ -837,6 +838,7 @@ impl Default for ResolvedProps {
             height_auto: false,
             aspect_ratio: None,
             size_containment: false,
+            contain_intrinsic_size: [None; 2],
             margin: [Length::Px(0.0); 4],
             padding: [Length::Px(0.0); 4],
             border_width: [Length::Px(0.0); 4],
@@ -1876,6 +1878,19 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .and_then(|value| donnatella_css::parse_aspect_ratio(&Tokenizer::tokenize(value)));
     p.size_containment = get("contain").is_some_and(|value| value.split_ascii_whitespace()
         .any(|keyword| keyword.eq_ignore_ascii_case("size") || keyword.eq_ignore_ascii_case("strict")));
+    if let Some(value) = get("contain-intrinsic-size") {
+        let tokens = Tokenizer::tokenize(value);
+        let mut dimensions = tokens.iter().filter(|token| !matches!(token, Token::WhiteSpace));
+        let intrinsic = |token: &Token| parse_length_raw(std::slice::from_ref(token))
+            .filter(|length| !matches!(length, Length::Auto | Length::Percent(_)));
+        if let Some(first) = dimensions.next() {
+            let width = intrinsic(first);
+            let height = dimensions.next().map_or(width, intrinsic);
+            if dimensions.next().is_none() {
+                p.contain_intrinsic_size = [width, height];
+            }
+        }
+    }
     p.margin = length4(style, "margin");
     p.padding = length4(style, "padding");
     // `border` shorthand first, then border-width/style/color longhands

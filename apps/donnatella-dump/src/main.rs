@@ -262,8 +262,14 @@ fn main() -> ExitCode {
                 }
             }
         }
+        // Register fonts before measuring the content width for sizes=auto.
+        let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
+            fetch_for_page(&page_url, u).map(|r| r.body)
+        });
+        eprintln!("[{} webfonts installed]", nfonts);
+        let metrics = donnatella_render::PangoMetrics::new();
         // fetch + decode <img> resources (http(s), file, data: URIs)
-        let sources = donnatella_render::select_image_sources(&doc, viewport);
+        let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
         let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         images.extend(canvas_bitmaps.into_iter().map(|(node, bitmap)| {
@@ -277,13 +283,6 @@ fn main() -> ExitCode {
             images.entry(el).or_insert(img);
         }
         eprintln!("[{} images decoded]", images.len());
-        // @font-face webfonts: download + register with fontconfig before
-        // creating the pango metrics so the fresh fontmap sees them
-        let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
-            fetch_for_page(&page_url, u).map(|r| r.body)
-        });
-        eprintln!("[{} webfonts installed]", nfonts);
-        let metrics = donnatella_render::PangoMetrics::new();
         let posters = donnatella_render::load_selected_images(
             &donnatella_render::select_video_posters(&doc), &image_loader,
         );

@@ -153,8 +153,35 @@ pub fn parse_length_raw(tokens: &[Token]) -> Option<Length> {
             _ => return None,
         }),
         [Token::Ident(id)] if id.eq_ignore_ascii_case("auto") => Some(Length::Auto),
+        [Token::Function(name), terms @ .., Token::Delim(')')] if name.eq_ignore_ascii_case("calc") => {
+            additive_length(terms, |token| {
+                let length = parse_length_raw(std::slice::from_ref(token))?;
+                match length {
+                    Length::Px(_) | Length::Pt(_) | Length::Pc(_) | Length::In(_)
+                    | Length::Cm(_) | Length::Mm(_) => Some(length.to_px(0.0, 0.0, None)),
+                    _ => None,
+                }
+            }).map(Length::Px)
+        }
         _ => None,
     }
+}
+
+pub(crate) fn additive_length(
+    terms: &[Token],
+    length: impl Fn(&Token) -> Option<f64>,
+) -> Option<f64> {
+    let mut tokens = terms.iter().filter(|token| !matches!(token, Token::WhiteSpace));
+    let mut sum = length(tokens.next()?)?;
+    while let Some(operator) = tokens.next() {
+        let term = length(tokens.next()?)?;
+        match operator {
+            Token::Delim('+') => sum += term,
+            Token::Delim('-') => sum -= term,
+            _ => return None,
+        }
+    }
+    sum.is_finite().then_some(sum)
 }
 
 /// Parse a CSS color for sRGB painting, including functional and system colors.

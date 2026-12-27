@@ -99,6 +99,7 @@ pub struct JsEngine {
     pub ctx: Context,
     pub host: Rc<DomHost>,
     lazy_images: Option<image_loading::LazyImages>,
+    auto_image_widths: std::collections::HashMap<NodeId, f64>,
     completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
 }
 
@@ -152,7 +153,7 @@ impl JsEngine {
         observers::install(&host, &mut ctx)?;
         matrix::install(&mut ctx)?;
         bindings::schedule_dom_updates(&host, &mut ctx);
-        Ok(JsEngine { ctx, host, lazy_images: None, completed_stylesheets: Default::default() })
+        Ok(JsEngine { ctx, host, lazy_images: None, auto_image_widths: Default::default(), completed_stylesheets: Default::default() })
     }
 
     /// Set the viewport that scripts measure the page against (800x600 by
@@ -751,13 +752,32 @@ impl JsEngine {
         viewport: donnatella_render::ImageViewport,
         load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
     ) -> JsResult<()> {
+        let mut metrics = None;
         for _ in 0..50 {
             self.ctx.run_jobs()?;
             let (selected, document_url) = {
                 let doc = self.host.doc.borrow();
                 let nodes: Vec<_> = self.host.script_images.borrow().iter().copied().collect();
-                let mut selected = donnatella_render::select_image_requests(&doc, viewport, &nodes);
                 let requests = self.host.image_requests.borrow();
+                self.auto_image_widths.retain(|&node, _| {
+                    // Disconnecting an image preserves an already selected
+                    // request until a mutation clears it.
+                    (doc.is_connected(node) || requests.contains_key(&node))
+                        && donnatella_css::allows_auto_sizes(&doc, node)
+                });
+                if donnatella_render::has_auto_sized_images(&doc) {
+                    let css = self.author_stylesheets(&doc, viewport);
+                    let sizes = requests.iter().filter_map(|(&id, request)| {
+                        Some((id, request.natural_size?))
+                    }).collect();
+                    let metrics = metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
+                    self.auto_image_widths.extend(donnatella_render::auto_image_widths(
+                        &doc, &css, viewport, metrics, &sizes,
+                    ));
+                }
+                let mut selected = donnatella_render::select_sized_image_requests(
+                    &doc, viewport, &nodes, &self.auto_image_widths,
+                );
                 if let Some(lazy) = &mut self.lazy_images {
                     lazy.filter_requests(&doc, &mut selected, &requests);
                 }
@@ -779,6 +799,15 @@ impl JsEngine {
             }
         }
         Ok(())
+    }
+
+    /// Match paint selection to the same source sizes used by image tasks.
+    pub fn selected_images(
+        &self,
+        doc: &Document,
+        viewport: donnatella_render::ImageViewport,
+    ) -> std::collections::HashMap<NodeId, donnatella_render::SelectedImage> {
+        donnatella_render::select_sized_image_requests(doc, viewport, &[], &self.auto_image_widths)
     }
 
     /// Install the current image requests and deliver newly completed image events.

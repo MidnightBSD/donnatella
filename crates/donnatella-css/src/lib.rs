@@ -25,7 +25,7 @@ mod color_space;
 pub use color_input::{color_input_attribute_changed, color_input_color, color_input_value, sanitize_color_input_value, serialize_color_input};
 mod presentational;
 mod responsive_image;
-pub use responsive_image::{ImageViewport, select_image_candidate};
+pub use responsive_image::{ImageViewport, allows_auto_sizes, select_image_candidate, select_image_candidate_with_width};
 pub mod parse;
 pub mod parser;
 pub mod selector;

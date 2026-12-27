@@ -1260,9 +1260,28 @@ Seventeen checks from eight pinned WPT fixtures at `078ddfbdf` passed in GTK
 with a loopback HTTP server and a local testharness shim. A GTK smoke test
 also scrolled to a pending picture, verified the new source and painted
 pixels, and observed no request for the superseded source. Lazy loading
-inside child documents and nested scrolling elements, `sizes="auto"`,
-and the full asynchronous request lifecycle remain open. The headless
-renderer loads images eagerly for static output.
+inside child documents and nested scrolling elements and the full
+asynchronous request lifecycle remain open. The headless renderer loads
+images eagerly for static output.
+
+Lazy images that allow `sizes="auto"` use their laid-out content width
+for width-descriptor candidates. The image keeps size containment with
+a default intrinsic placeholder of 300 × 150 CSS pixels. A selected
+picture source can specify its own sizes list or inherit the image's
+list when omitted. Eager images and invalid auto entries use the next
+valid size or the default viewport width. CSS width and markup changes
+can select a new candidate. The dump and static embedded paint paths
+also measure auto sizes. Resuming a previously selected request while
+the image is hidden or disconnected, and tentative two-dimensional
+selection using object-fit and height descriptors, remain open.
+
+Four adapted rendering fixtures at `078ddfbdf` matched their references
+pixel for pixel in the dump, including a width change after the initial
+load. The adaptations supplied local assets and looked up elements
+explicitly by ID. In GTK, 91 checks passed across the core selection,
+parsing and dynamic-attribute fixtures with a local testharness shim.
+The unrendered-image fixture had five passes, three selection failures
+and seven checks without results.
 
 A direct selection check used all 236 cases from the pinned WPT
 [srcset parsing fixture](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/semantics/embedded-content/the-img-element/srcset/parse-a-srcset-attribute.html).

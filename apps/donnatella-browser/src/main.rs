@@ -2305,7 +2305,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         }
 
-        let mut sources = donnatella_render::select_image_sources(&doc, viewport);
+        let mut sources = engine.selected_images(&doc, viewport);
         let mut deferred = engine.deferred_images(&doc, &sources);
         sources.retain(|node, _| !deferred.contains_key(node));
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);

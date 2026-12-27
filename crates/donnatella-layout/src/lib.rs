@@ -79,6 +79,10 @@ th { font-weight: bold; text-align: center }
 col { display: table-column }
 colgroup { display: table-column-group }
 head, title, script, style, meta, link, base, basefont, template, source, datalist, param { display: none }
+img[sizes="auto" i], img[sizes^="auto," i] {
+    contain: size !important;
+    contain-intrinsic-size: 300px 150px;
+}
 li { display: list-item }
 ol { list-style-type: decimal }
 ul, menu, dir { list-style-type: disc }

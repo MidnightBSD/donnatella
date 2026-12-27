@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use donnatella_dom::{Document, NodeId};
 use donnatella_render::{
     Image, ImageViewport, SelectedImage, image_intrinsic_sizes, load_selected_images,
-    select_image_sources,
+    select_image_sources, select_images_for_layout,
 };
 
 fn page(html: &str) -> Document {
@@ -124,4 +124,50 @@ fn data_url_commas_and_invalid_descriptors_follow_the_candidate_boundaries() {
             .url
             .ends_with("/good.png")
     );
+}
+
+#[test]
+fn auto_sizes_use_layout_and_the_selected_picture_sizes_list() {
+    let doc = page(
+        "<div style='width: 80px'>
+           <img id=percent loading=lazy sizes=auto style='width: 50%'
+                srcset='small.png 50w, medium.png 300w, large.png 1000w'>
+           <img id=default loading=lazy sizes=AUTO
+                srcset='small.png 50w, medium.png 300w, large.png 1000w'>
+           <img id=calc loading=lazy sizes=auto style='width: calc(25px + 20px - 5px)'
+                srcset='small.png 50w, medium.png 300w, large.png 1000w'>
+           <img id=override loading=lazy sizes=auto style='contain-intrinsic-size: 40px 10px'
+                srcset='small.png 50w, medium.png 300w, large.png 1000w'>
+           <img id=eager sizes='auto, 10px' width=300
+                srcset='small.png 50w, medium.png 300w, large.png 1000w'>
+           <img id=hidden loading=lazy sizes='auto, 300px' width=10 style='display: none'
+                srcset='small.png 50w, medium.png 300w, large.png 1000w'>
+           <picture>
+             <source sizes='(min-width: 0px) auto, 300px'
+                     srcset='small.png 50w, medium.png 300w, large.png 1000w'>
+             <img id=invalid loading=lazy sizes=auto width=10>
+           </picture>
+           <picture>
+             <source srcset='small.png 50w, medium.png 300w, large.png 1000w'>
+             <img id=omitted loading=lazy sizes=auto width=10>
+           </picture>
+         </div>",
+    );
+    let sources = select_images_for_layout(
+        &doc, "", viewport(800.0, 1.0), &donnatella_layout::MockMetrics,
+    );
+    for (id, expected, density) in [
+        ("percent", "/small.png", 1.25),
+        ("default", "/medium.png", 1.0),
+        ("calc", "/small.png", 1.25),
+        ("override", "/small.png", 1.25),
+        ("eager", "/small.png", 5.0),
+        ("hidden", "/medium.png", 1.0),
+        ("invalid", "/medium.png", 1.0),
+        ("omitted", "/small.png", 5.0),
+    ] {
+        let source = &sources[&image(&doc, id)];
+        assert!(source.url.ends_with(expected), "{id}: {}", source.url);
+        assert_eq!(source.density, density, "{id}");
+    }
 }

@@ -362,7 +362,8 @@ fn paint_embedded_document_bounded(
     let css = css.unwrap_or_else(|| donnatella_render::collect_author_css(&doc, viewport, &|url| {
         safe_load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     }));
-    let sources = donnatella_render::select_image_sources(&doc, viewport);
+    let metrics = PangoMetrics::new();
+    let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
     let images = donnatella_render::load_selected_images(&sources, &|url| {
         safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes))
     });
@@ -377,7 +378,6 @@ fn paint_embedded_document_bounded(
         images.entry(node).or_insert(image);
     }
 
-    let metrics = PangoMetrics::new();
     let posters = donnatella_render::load_selected_images(
         &donnatella_render::select_video_posters(&doc),
         &|url| safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes)),

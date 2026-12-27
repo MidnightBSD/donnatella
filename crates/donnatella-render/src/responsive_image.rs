@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 pub use donnatella_css::ImageViewport;
-use donnatella_css::select_image_candidate;
+use donnatella_css::{allows_auto_sizes, select_image_candidate_with_width};
 use donnatella_dom::{Document, Namespace, NodeId};
+use donnatella_layout::{BoxKind, BoxNode, FontMetrics, Layout};
 use donnatella_net::Url;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +54,16 @@ pub fn select_image_requests(
     viewport: ImageViewport,
     script_images: &[NodeId],
 ) -> HashMap<NodeId, SelectedImage> {
+    select_sized_image_requests(doc, viewport, script_images, &HashMap::new())
+}
+
+/// Resolve the source list with content widths measured by layout.
+pub fn select_sized_image_requests(
+    doc: &Document,
+    viewport: ImageViewport,
+    script_images: &[NodeId],
+    auto_widths: &HashMap<NodeId, f64>,
+) -> HashMap<NodeId, SelectedImage> {
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = resolve_document_base(doc, document_url.as_ref());
     let mut sources = HashMap::new();
@@ -63,7 +74,7 @@ pub fn select_image_requests(
         .chain(script_images.iter().copied())
     {
         let candidate = if is_html(doc, node, "img") {
-            select_image_candidate(doc, node, viewport)
+            select_image_candidate_with_width(doc, node, viewport, auto_widths.get(&node).copied())
         } else if doc.is_input_type(node, "image") {
             doc.get_attribute(node, "src").map(str::trim).filter(|src| !src.is_empty())
                 .map(|src| (src, 1.0))
@@ -94,6 +105,58 @@ pub fn select_image_requests(
         }
     }
     sources
+}
+
+/// Measure auto-sized images without fetching their candidates. Size
+/// containment keeps the measurement independent of the chosen bitmap.
+pub fn auto_image_widths(
+    doc: &Document,
+    css: &str,
+    viewport: ImageViewport,
+    metrics: &dyn FontMetrics,
+    natural_sizes: &HashMap<NodeId, (u32, u32)>,
+) -> HashMap<NodeId, f64> {
+    fn collect(doc: &Document, node: &BoxNode, widths: &mut HashMap<NodeId, f64>) {
+        if node.kind == BoxKind::Replaced {
+            if let Some(id) = node.element.filter(|&id| allows_auto_sizes(doc, id)) {
+                widths.insert(id, node.width);
+            }
+        }
+        for child in &node.children {
+            collect(doc, child, widths);
+        }
+    }
+    let page = donnatella_layout::style_page(doc, css, Some(viewport.width), viewport.height);
+    let sizes = donnatella_layout::box_tree::ImageSizes {
+        replaced: natural_sizes,
+        unavailable: &Default::default(),
+        markers: &Default::default(),
+        objects: &Default::default(),
+    };
+    let mut tree = page.build_box_tree(doc, sizes);
+    Layout::new(metrics).run_with_viewport(&mut tree, viewport.width, viewport.height);
+    let mut widths = HashMap::new();
+    collect(doc, &tree.root, &mut widths);
+    widths
+}
+
+pub fn has_auto_sized_images(doc: &Document) -> bool {
+    doc.shadow_including_elements().into_iter().any(|node| allows_auto_sizes(doc, node))
+}
+
+/// Select images in a static document that can load them without a viewport
+/// intersection. The supplied author CSS is already resolved by the caller.
+pub fn select_images_for_layout(
+    doc: &Document,
+    css: &str,
+    viewport: ImageViewport,
+    metrics: &dyn FontMetrics,
+) -> HashMap<NodeId, SelectedImage> {
+    if !has_auto_sized_images(doc) {
+        return select_image_sources(doc, viewport);
+    }
+    let widths = auto_image_widths(doc, css, viewport, metrics, &HashMap::new());
+    select_sized_image_requests(doc, viewport, &[], &widths)
 }
 
 /// Resolve the first HTML base href, or keep the caller's fallback URL.
