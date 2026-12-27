@@ -1309,6 +1309,9 @@ fn display_of(style: &ComputedStyle) -> Display {
         (Some("block"), Some("table"), None) | (Some("table"), Some("block"), None) => {
             return Display::Table;
         }
+        (Some("block"), Some("ruby"), None) | (Some("ruby"), Some("block"), None) => {
+            return Display::Block;
+        }
         (Some(value), None, None) => value,
         _ => return Display::Inline,
     };
@@ -2455,7 +2458,9 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             }
         }
     }
-    if let Some(body) = doc.body().or_else(|| doc.document_element()) {
+    let document_element = doc.document_element();
+    let ruby_root = document_element.filter(|node| styles.get(node).is_some_and(ruby::is_container));
+    if let Some(body) = ruby_root.or_else(|| doc.body()).or(document_element) {
         // the body (or root element) box itself
         if let Some(style) = styles.get(&body) {
             let mut b = BoxNode::new(
@@ -2482,7 +2487,10 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                 }
             }
             children.extend(build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles, &legacy_basefonts, author_font_size, false, false));
-            b.children = fixup_children(children, display_of(style), &b.props);
+            if ruby::is_container(style) {
+                children = ruby::segments(doc, body, children, &b.props, styles);
+            }
+            b.children = fixup_children(children, b.props.display, &b.props);
             root.children = vec![b];
         }
     }
@@ -3312,9 +3320,6 @@ fn build_children_with(
                 }
                 if has_children {
                     b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles, legacy_basefonts, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some());
-                    if style.get("display") == Some("ruby") {
-                        b.children = ruby::segments(doc, child, b.children, &b.props, styles);
-                    }
                 }
                 // Group generated and ordinary inline children together in
                 // their document order, including the initial inside marker.
@@ -3326,6 +3331,9 @@ fn build_children_with(
                 }
                 if let Some(marker) = inside_marker {
                     b.children.insert(0, marker);
+                }
+                if has_children && ruby::is_container(&style) {
+                    b.children = ruby::segments(doc, child, b.children, &b.props, styles);
                 }
                 if fieldset && matches!(b.props.display, Display::Block | Display::InlineBlock | Display::ListItem) {
                     let legend = take_rendered_legend(doc, child, &mut b.children);

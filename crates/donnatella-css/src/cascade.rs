@@ -16,7 +16,59 @@ use crate::tokenizer::{Token, Tokenizer};
 use crate::values::{tokens_to_string, AtRuleBlock, ComponentValue, Declaration, Rule, Stylesheet};
 use donnatella_dom::{Document, Namespace, NodeId};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn ruby_display(display: &str) -> Option<&'static str> {
+    let mut words = display.split_ascii_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("ruby"), None, None)
+        | (Some("inline"), Some("ruby"), None)
+        | (Some("ruby"), Some("inline"), None) => Some("ruby"),
+        (Some("block"), Some("ruby"), None)
+        | (Some("ruby"), Some("block"), None) => Some("block ruby"),
+        (Some("ruby-base"), None, None) => Some("ruby-base"),
+        (Some("ruby-text"), None, None) => Some("ruby-text"),
+        (Some("ruby-base-container"), None, None) => Some("ruby-base-container"),
+        (Some("ruby-text-container"), None, None) => Some("ruby-text-container"),
+        _ => None,
+    }
+}
+
+/// Apply ruby-related box type transformations to the computed value of display.
+/// Returns true when an inlinified inline-flow box passes the transformation on.
+fn resolve_ruby_display(style: &mut ComputedStyle, parent: Option<&str>, inlinify: bool, root: bool) -> bool {
+    let specified = style.get("display").unwrap_or("inline").to_ascii_lowercase();
+    let ruby = ruby_display(&specified);
+    if ruby.is_none() && !inlinify {
+        return false;
+    }
+    let out_of_flow = matches!(style.get("position"), Some("absolute" | "fixed"))
+        || matches!(style.get("float"), Some("left" | "right" | "inline-start" | "inline-end"));
+    let blockify = out_of_flow || root || matches!(
+        parent,
+        Some("flex" | "inline-flex" | "grid" | "inline-grid"
+             | "block flex" | "inline flex" | "block grid" | "inline grid")
+    );
+    let display = match ruby {
+        Some("ruby" | "block ruby") if blockify => "block ruby",
+        Some("block ruby") if inlinify => "ruby",
+        Some("ruby-base" | "ruby-text" | "ruby-base-container" | "ruby-text-container") if blockify => "block",
+        Some(ruby) => ruby,
+        None if blockify => return false,
+        None => match specified.as_str() {
+            "block" | "flow-root" | "block flow" | "block flow-root" => "inline-block",
+            "table" | "block table" => "inline-table",
+            "flex" | "block flex" => "inline-flex",
+            "grid" | "block grid" => "inline-grid",
+            "inline" | "inline flow" => return true,
+            _ => return false,
+        },
+    };
+    if style.get("display") != Some(display) {
+        style.props.insert("display".into(), display.into());
+    }
+    false
+}
 
 /// A resolved style for one element: property name -> CSS text value.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -268,6 +320,7 @@ impl StyleEngine {
         BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle>,
     ) {
         let mut out: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
+        let mut ruby_inline_flows = BTreeSet::new();
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
         let state = PseudoState::default();
         let shadow_dom = doc.has_shadow_roots();
@@ -401,6 +454,16 @@ impl StyleEngine {
             }
             resolve_variables(&mut cs.props, parent_style);
             resolve_inherited_keywords(&mut cs, parent_style);
+            let box_parent = std::iter::successors(parent, |&parent| {
+                if shadow_dom { doc.flat_parent(parent).or_else(|| doc.parent(parent)) }
+                else { doc.parent(parent) }
+            }).find(|parent| out.get(parent).and_then(|style| style.get("display")) != Some("contents"));
+            let parent_display = box_parent.and_then(|parent| out.get(&parent)).and_then(|style| style.get("display"));
+            let inlinify = parent_display.and_then(ruby_display).is_some()
+                || box_parent.is_some_and(|parent| ruby_inline_flows.contains(&parent));
+            if resolve_ruby_display(&mut cs, parent_display, inlinify, doc.document_element() == Some(el)) {
+                ruby_inline_flows.insert(el);
+            }
             apply_logical_box_properties(&mut cs, &matched, parent_style);
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
@@ -482,6 +545,12 @@ impl StyleEngine {
                 }
                 resolve_variables(&mut pcs.props, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
+                let parent_display = element_style.and_then(|style| style.get("display"));
+                resolve_ruby_display(
+                    &mut pcs, parent_display,
+                    parent_display.and_then(ruby_display).is_some() || ruby_inline_flows.contains(&el),
+                    false,
+                );
                 apply_logical_box_properties(&mut pcs, &ms, element_style);
                 compute_font_size(&mut pcs, element_style, root_px);
                 if let Some(el_cs) = element_style {

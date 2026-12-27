@@ -1050,13 +1050,22 @@ Per-column annotations and spanning annotations share the same widths and
 can appear on either side of the base. GTK smoke testing verified pixel
 placement, a trusted click on the spanning annotation, and form submission.
 
-At WPT revision `078ddfbdf5`, 44 of 141 CSS Ruby reftest comparisons pass,
-up from 43. `nested-ruby-pairing-001` now matches pixel-for-pixel, and
-`ruby-span-001` still matches. `rbc-rtc-basic-001` improved from 1,772 to
-1,060 differing pixels and still exceeds its 328-pixel tolerance.
-Explicit partial spans, annotation overhang, vertical writing, and the
-full ruby alignment and decoration model remain open.
-[CSS Ruby annotation pairing](https://drafts.csswg.org/css-ruby-1/#ruby-pairing).
+`display: block ruby` uses a block box for sizing and decoration while
+keeping inline ruby pairing and wrapping inside. The computed display
+also blockifies ruby roots, grid and flex items, floats, and positioned
+ruby boxes. In-flow block content inside ruby bases and annotations is
+inlinified. GTK verified the block's painted edges, computed display,
+centered annotations, a trusted click, and form submission.
+
+At WPT revision `078ddfbdf5`, 48 of 141 CSS Ruby reftest comparisons pass,
+up from 44, with no regressions. `nested-ruby-pairing-001` and
+`ruby-span-001` still match. With scripts enabled, the first four
+`block-ruby` fixtures and both XHTML root fixtures match pixel-for-pixel.
+`block-ruby-005` still differs in its inline overflow examples, and
+`rbc-rtc-basic-001` remains above its pixel tolerance. Explicit partial
+spans, annotation overhang, vertical writing, and the full alignment and
+decoration model remain open.
+[CSS Ruby layout](https://drafts.csswg.org/css-ruby-1/#ruby-layout).
 
 ## HTML disclosure elements
 

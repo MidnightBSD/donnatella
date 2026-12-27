@@ -2117,6 +2117,44 @@ fn block_replaced_objects_start_separate_lines() {
 }
 
 #[test]
+fn block_ruby_keeps_block_edges_and_wraps_inline_ruby_columns() {
+    let doc = donnatella_html::parse(
+        "<span>before</span><ruby id=r><rb>AB</rb><rt>one</rt><rb>CD</rb><rt>two</rt></ruby><span>after</span>",
+    );
+    let ruby = doc.get_element_by_id("r").unwrap();
+    let tree = build_and_layout(
+        &doc,
+        "body { margin: 0 } #r { display: block ruby; width: 30px; padding: 4px; border: 2px solid }",
+        300.0,
+        &MockMetrics,
+    );
+    let b = find(&tree.root, &|b| b.element == Some(ruby) && b.kind == BoxKind::Block).unwrap();
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    let (one, first, two, second) = (text("one"), text("AB"), text("two"), text("CD"));
+    assert!((b.width - 42.0).abs() < 0.01);
+    assert!(b.y >= text("before").y + text("before").height);
+    assert!(text("after").y >= b.y + b.height);
+    assert!(one.y < first.y && first.y < two.y && two.y < second.y);
+    assert!((first.x - second.x).abs() < 0.01 && first.x >= b.x + 6.0);
+}
+
+#[test]
+fn ruby_inlinifies_a_block_descendant_without_losing_its_dimensions() {
+    let doc = donnatella_html::parse("<ruby><rb>AB</rb><rt><span><div id=annotation>note</div></span></rt></ruby>");
+    let annotation = doc.get_element_by_id("annotation").unwrap();
+    let tree = build_and_layout(
+        &doc, "body { margin: 0 } #annotation { width: 44px; height: 20px; background: green }",
+        200.0, &MockMetrics,
+    );
+    let cell = find(&tree.root, &|b| b.element == Some(annotation) && b.kind == BoxKind::InlineBlock).unwrap();
+    let base = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "AB").unwrap();
+    assert!((cell.width - 44.0).abs() < 0.01);
+    assert!((cell.height - 20.0).abs() < 0.01);
+    assert!(cell.y + cell.height <= base.y + 0.01);
+    assert!((base.x + base.width / 2.0 - cell.x - cell.width / 2.0).abs() < 0.01);
+}
+
+#[test]
 fn ruby_pairs_annotations_and_aligns_bases_with_neighboring_text() {
     let tree = layout(
         "<p>Lead <ruby>AB<rp>(<rt>read<rp>) <rb>CD<rt>say</ruby> tail</p>",

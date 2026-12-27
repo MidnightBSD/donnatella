@@ -3537,3 +3537,20 @@ fn xml_serializer_supports_html_fragments_and_programmatic_xml_documents() {
     "##).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn computed_display_reports_ruby_box_type_transformations() {
+    let mut e = engine_with(r#"
+      <div style="display: grid"><ruby id=griditem>X<rt>x</rt></ruby></div>
+      <ruby id=ordered style="display: ruby block">X<rt>x</rt></ruby>
+      <ruby id=outer>X<rt><span><div id=annotation>y</div></span></rt>
+        <span id=inner style="display:block ruby">Y</span></ruby>
+      <ruby id=floated style="float:left">X<rt>x</rt></ruby>
+    "#);
+    let result = e.eval(r#"
+      const ids = ['griditem','ordered','outer','inner','annotation','floated'];
+      ids.map(id => getComputedStyle(document.getElementById(id)).display).join(',') ===
+        'block ruby,block ruby,ruby,ruby,inline-block,block ruby';
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

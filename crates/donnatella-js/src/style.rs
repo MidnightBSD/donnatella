@@ -209,6 +209,15 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     if name == "display" && cap.host.doc.borrow().hides_noscript(cap.node) {
         return "none".to_string();
     }
+    if name == "display" {
+        if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "inline") {
+            if matches!(value.as_str(), "ruby" | "block ruby" | "ruby-base" | "ruby-text" |
+                "ruby-base-container" | "ruby-text-container")
+            {
+                return value;
+            }
+        }
+    }
     if name == "transform" {
         // Per spec getComputedStyle returns the resolved matrix, not the
         // specified function list.

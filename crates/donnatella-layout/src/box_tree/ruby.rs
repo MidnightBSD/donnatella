@@ -8,6 +8,13 @@ use donnatella_css::ComputedStyle;
 use donnatella_dom::{Document, NodeId};
 use std::collections::BTreeMap;
 
+pub(super) fn is_container(style: &ComputedStyle) -> bool {
+    let mut words = style.get("display").unwrap_or("").split_ascii_whitespace();
+    matches!((words.next(), words.next(), words.next()),
+        (Some("ruby"), None | Some("block" | "inline"), None)
+        | (Some("block" | "inline"), Some("ruby"), None))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Base,
