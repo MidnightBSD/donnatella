@@ -1,6 +1,6 @@
 //! Form association and HTML output state shared by DOM bindings and the browser.
 
-use crate::{DOCUMENT_NODE, Document, Namespace, NodeId};
+use crate::{Document, Namespace, NodeId};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,11 +214,11 @@ impl Document {
         self.set_attribute(input, "checked", "checked");
     }
 
-    fn form_by_id(&self, id: &str) -> Option<NodeId> {
+    fn form_by_id(&self, root: NodeId, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
         }
-        self.get_element_by_id(id)
+        self.get_element_by_id_in_tree(root, id)
             .filter(|&node| self.is_html_element(node, "form"))
     }
 
@@ -259,7 +259,7 @@ impl Document {
         }
         let mut owners = std::mem::take(&mut self.parser_form_owners);
         owners.retain(|&control, form| {
-            self.is_in_subtree(control, subtree) == self.is_in_subtree(*form, subtree)
+            self.is_shadow_including_descendant(control, subtree) == self.is_shadow_including_descendant(*form, subtree)
         });
         self.parser_form_owners = owners;
     }
@@ -270,9 +270,8 @@ impl Document {
         if self.form_associated_name(control).is_none() {
             return None;
         }
-        let connected =
-            self.has_attribute(control, "form") && self.tree_root(control) == DOCUMENT_NODE;
-        self.form_owner_with(control, connected, |id| self.form_by_id(id))
+        let connected = self.has_attribute(control, "form") && self.is_connected(control);
+        self.form_owner_with(control, connected, |id| self.form_by_id(self.tree_root(control), id))
     }
 
     /// Listed controls in tree order, including controls outside the form subtree.
@@ -286,10 +285,10 @@ impl Document {
 
     pub fn associated_form_elements(&self, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let root = self.tree_root(form);
-        let connected = root == DOCUMENT_NODE;
+        let connected = self.is_connected(form);
         let id = self
             .get_attribute(form, "id")
-            .filter(|id| connected && self.form_by_id(id) == Some(form));
+            .filter(|id| connected && self.form_by_id(root, id) == Some(form));
         let mut pending = vec![root];
         std::iter::from_fn(move || {
             while let Some(node) = pending.pop() {

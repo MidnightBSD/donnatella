@@ -2991,3 +2991,54 @@ fn parser_form_owners_and_named_properties_follow_tree_changes() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn declarative_shadow_root_preserves_tree_boundaries_and_slot_assignments() {
+    let mut engine = engine_with(r#"
+        <div id=host>
+            <template shadowrootmode=open shadowrootclonable shadowrootserializable>
+                <span id=inside>Shadow</span><slot name=label></slot>
+            </template>
+            <b id=light slot=label>Light</b>
+        </div>
+        <div id=closed><template shadowrootmode=closed><b>Private</b></template></div>
+    "#);
+    let result = engine.eval(r#"
+        const host = document.getElementById('host');
+        const light = document.getElementById('light');
+        const root = host.shadowRoot;
+        const inside = root.getElementById('inside');
+        const slot = root.querySelector('slot');
+        if (!(root instanceof ShadowRoot) || !(root instanceof DocumentFragment) ||
+            root.host !== host || root.mode !== 'open' || !root.serializable ||
+            host.querySelector('template') || document.getElementById('inside') ||
+            !inside.isConnected || inside.getRootNode() !== root ||
+            inside.getRootNode({composed: true}) !== document)
+            throw Error('declarative shadow tree boundary');
+        if (light.assignedSlot !== slot || slot.assignedNodes()[0] !== light)
+            throw Error('assigned light child');
+        const clone = host.cloneNode(false);
+        if (clone.shadowRoot === root || !clone.shadowRoot.getElementById('inside') ||
+            clone.shadowRoot.querySelector('slot').assignedNodes().length)
+            throw Error('clonable root on a shallow host clone');
+        if (host.innerHTML.includes('Shadow') || host.getHTML().includes('Shadow') ||
+            !host.getHTML({serializableShadowRoots: true}).includes('shadowrootmode="open"') ||
+            !host.getHTML({shadowRoots: new Set([root])}).includes('Shadow'))
+            throw Error('explicit shadow serialization');
+        if (document.getElementById('closed').shadowRoot !== null)
+            throw Error('closed root exposure');
+        const wrapper = document.createElement('p');
+        wrapper.innerHTML = '<div><template shadowrootmode=open><p>Child</p></template></div>';
+        if (wrapper.firstChild.shadowRoot || !wrapper.querySelector('template'))
+            throw Error('innerHTML must leave the template intact');
+        wrapper.setHTMLUnsafe(wrapper.innerHTML);
+        if (wrapper.firstChild.shadowRoot.querySelector('p').textContent !== 'Child')
+            throw Error('opted-in fragment');
+        const moved = root.getElementById('inside');
+        document.body.moveBefore(moved, null);
+        if (moved.getRootNode() !== document || root.getElementById('inside'))
+            throw Error('same-document move across a shadow boundary');
+        host.attachShadow({mode: 'open'}) === root && !root.firstChild && light.assignedSlot === null
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

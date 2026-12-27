@@ -14,6 +14,7 @@ mod textarea;
 mod input_numeric;
 mod picker;
 mod selection;
+mod shadow;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -268,7 +269,9 @@ fn move_before(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     } else {
         let mut doc = parent.host.doc.borrow_mut();
         if reference.as_ref().is_some_and(|other| !Rc::ptr_eq(&other.host, &parent.host)) {
-            if doc.tree_root(parent.node) != doc.tree_root(node.node) || doc.is_in_subtree(parent.node, node.node) {
+            if doc.shadow_including_root(parent.node) != doc.shadow_including_root(node.node)
+                || doc.is_shadow_including_descendant(parent.node, node.node)
+            {
                 Err(donnatella_dom::MoveError::HierarchyRequest)
             } else {
                 Err(donnatella_dom::MoveError::NotFound)
@@ -306,7 +309,7 @@ fn install_is_connected(object: &JsObject, ctx: &mut Context) -> JsResult2<()> {
     let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, _, ctx| {
         let location = node_location(this, ctx)
             .ok_or_else(|| JsNativeError::typ().with_message("Invalid Node receiver"))?;
-        let connected = location.host.doc.borrow().is_in_subtree(location.node, DOCUMENT_NODE);
+        let connected = location.host.doc.borrow().is_connected(location.node);
         Ok(connected.into())
     })).name(js_string!("get isConnected")).build();
     object.define_property_or_throw(
@@ -549,7 +552,15 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_labelable(node) || doc.is_html_element(node, "input"),
         )
     };
-    let prototype = if is_image {
+    let is_fragment = host.doc.borrow().is_document_fragment(node);
+    let prototype = if is_fragment {
+        let prototypes = ctx.get_data::<shadow::Prototypes>().expect("fragment prototypes");
+        Some(if host.doc.borrow().shadow_host(node).is_some() {
+            prototypes.root.clone()
+        } else {
+            prototypes.fragment.clone()
+        })
+    } else if is_image {
         host.script_images.borrow_mut().insert(node);
         ctx.get_data::<ImagePrototype>().map(|prototype| prototype.0.clone())
     } else {
@@ -572,6 +583,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             identity: cap.identity.clone(),
         },
     );
+    if matches!(host.doc.borrow().kind(node), NodeKind::Text { .. }) {
+        shadow::install_text_slot_getter(&obj, ctx)?;
+    }
     // Reflect content attributes as live JS accessors (hreflang, rel, ...),
     // so scripts can read/write them without getAttribute. Defined before
     // the method chain below so real accessors (id, title, ...) win, and
@@ -692,6 +706,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("parentElement", el_get_parent_element, None)?;
         accessor("childNodes", el_get_child_nodes, None)?;
         accessor("children", el_get_children, None)?;
+        accessor("childElementCount", el_get_child_element_count, None)?;
         accessor("firstChild", el_get_first_child, None)?;
         accessor("lastChild", el_get_last_child, None)?;
         accessor("firstElementChild", el_get_first_element_child, None)?;
@@ -913,6 +928,7 @@ fn el_append_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Contex
         .get(0)
         .and_then(|value| js_to_node_in(value, &cap.host, ctx))
         .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("appendChild: argument is not a node")))?;
+    ensure_preinsert(cap, child, ctx)?;
     cap.host.doc.borrow_mut().append_child(cap.node, child);
     cap.host.mark_dirty();
     Ok(args[0].clone())
@@ -933,6 +949,7 @@ fn el_insert_before(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
         .get(0)
         .and_then(|value| js_to_node_in(value, &cap.host, ctx))
         .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("insertBefore: bad node")))?;
+    ensure_preinsert(cap, child, ctx)?;
     let reference = match args.get(1) {
         Some(value) if !value.is_null() && !value.is_undefined() => Some(js_to_node_in(value, &cap.host, ctx)
             .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("insertBefore: bad reference node")))?),
@@ -941,6 +958,16 @@ fn el_insert_before(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
     cap.host.doc.borrow_mut().insert_before(cap.node, child, reference);
     cap.host.mark_dirty();
     Ok(args[0].clone())
+}
+
+fn ensure_preinsert(cap: &ElCap, child: NodeId, ctx: &mut Context) -> JsResult2<()> {
+    let doc = cap.host.doc.borrow();
+    if doc.shadow_host(child).is_some() || doc.is_shadow_including_descendant(cap.node, child) {
+        return Err(crate::dom_exception::new_error(
+            "HierarchyRequestError", "Cannot insert this node into the requested parent", ctx,
+        ));
+    }
+    Ok(())
 }
 
 fn listener_once(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<bool> {
@@ -1159,15 +1186,21 @@ fn el_get_inner_html(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 
 fn el_set_inner_html(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let html = arg_string(args, 0, ctx)?;
-    let nodes = {
-        let mut doc = cap.host.doc.borrow_mut();
-        doc.remove_children(cap.node);
-        let ctx_name = doc.element_name(cap.node).unwrap_or("div").to_string();
-        donnatella_html::parse_fragment_into(&mut doc, cap.node, &ctx_name, &html)
-    };
-    let _ = nodes;
-    cap.host.mark_dirty();
+    replace_inner_html(cap, &html, false);
     Ok(JsValue::undefined())
+}
+
+fn replace_inner_html(cap: &ElCap, html: &str, allow_shadow_roots: bool) {
+    let mut doc = cap.host.doc.borrow_mut();
+    doc.remove_children(cap.node);
+    let context = doc.shadow_host(cap.node).unwrap_or(cap.node);
+    let name = doc.element_name(context).unwrap_or("div").to_owned();
+    if allow_shadow_roots {
+        donnatella_html::parse_fragment_with_shadow_roots(&mut doc, cap.node, &name, html);
+    } else {
+        donnatella_html::parse_fragment_into(&mut doc, cap.node, &name, html);
+    }
+    cap.host.mark_dirty();
 }
 
 fn el_get_template_content(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1308,6 +1341,12 @@ fn el_get_children(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context)
     Ok(JsValue::from(arr))
 }
 
+fn el_get_child_element_count(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let count = doc.children(cap.node).iter().filter(|&&child| doc.is_element(child)).count();
+    Ok((count as u32).into())
+}
+
 fn el_get_first_element_child(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let first = element_children(&cap.host.doc.borrow(), cap.node).into_iter().next();
     match first {
@@ -1378,6 +1417,9 @@ fn el_get_outer_html(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 }
 
 fn el_clone_node(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.host.doc.borrow().shadow_host(cap.node).is_some() {
+        return Err(crate::dom_exception::new_error("NotSupportedError", "A ShadowRoot cannot be cloned directly", ctx));
+    }
     let deep = args.get(0).map(|v| v.to_boolean()).unwrap_or(false);
     let n = cap.host.doc.borrow_mut().clone_node(cap.node, deep);
     cap.host.mark_dirty();
@@ -2233,6 +2275,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         ("childNodes", el_get_child_nodes as ElementGetter),
         ("firstChild", el_get_first_child),
         ("lastChild", el_get_last_child),
+        ("childElementCount", el_get_child_element_count),
     ] {
         let get = nf(element_native(get, &root), ctx);
         define_accessor(&document, name, get, None, ctx)?;
@@ -2736,6 +2779,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     // constants) and their prototype chain are installed by metadata::install.
     metadata::install(ctx, host.doc.borrow().legacy_html_compatibility)?;
     crate::dom_exception::install(ctx)?;
+    shadow::install(&cap, &document, ctx)?;
     table::install_collection_interface(ctx)?;
     table::install_query_list_prototype(ctx)?;
     crate::canvas::install_gradient(ctx)?;
@@ -3223,6 +3267,9 @@ fn doc_import_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) 
     let source = source_identity.location();
     let source_host = source.host;
     let source_node = source.node;
+    if source_host.doc.borrow().shadow_host(source_node).is_some() {
+        return Err(crate::dom_exception::new_error("NotSupportedError", "A ShadowRoot cannot be imported directly", ctx));
+    }
     let node = if Rc::ptr_eq(&source_host, &cap.host) {
         cap.host.doc.borrow_mut().clone_node(source_node, deep)
     } else {
@@ -3358,7 +3405,7 @@ fn doc_append_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context)
         return Err(crate::dom_exception::new_error("WrongDocumentError", "The child belongs to another document", ctx));
     }
     let mut doc = cap.host.doc.borrow_mut();
-    if !doc.can_append_document_child(child.node) {
+    if doc.shadow_host(child.node).is_some() || !doc.can_append_document_child(child.node) {
         return Err(crate::dom_exception::new_error("HierarchyRequestError", "Invalid document child sequence", ctx));
     }
     doc.append_child(DOCUMENT_NODE, child.node);

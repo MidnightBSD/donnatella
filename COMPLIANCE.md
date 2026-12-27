@@ -1622,9 +1622,23 @@ matched 23. Both new matches cover border gaps.
   remain valid until the element changes forms. Named properties can shadow
   built-ins such as `submit` and `reset`. The headless WPT run at revision
   `078ddfbdf` passed all 21 named-property cases across three fixtures and 24 of 28
-  `form-owner-after-move.html` cases after adapting the append helper. The four
-  remaining cases require Shadow DOM. GTK verified submission and reset for
+  `form-owner-after-move.html` cases after adapting the append helper. All 28
+  cases now pass with shadow-tree moves enabled. GTK verified submission and reset for
   table-associated controls in the main document and a same-origin iframe.
+- HTML5 document parsing attaches declarative roots from
+  `<template shadowrootmode>`. `setHTMLUnsafe()` enables the same behavior
+  for opted-in fragments. Ordinary `innerHTML` retains the template.
+  Open roots are exposed through `shadowRoot`, closed roots retain their
+  boundary, and same-mode `attachShadow()` can claim an existing declarative
+  root. Named and manual slot assignment, clonable roots, and opt-in
+  `getHTML()` serialization are available through the DOM. The headless
+  harness passed 799 cases across eight declarative Shadow DOM fixtures at
+  WPT revision `078ddfbdf`, with explicit ID lookups and cleanup adaptations.
+  Three cases depend on unavailable DOMParser, Range fragment parsing, or
+  custom-element APIs. The opt-in fixture also has asynchronous cases the
+  harness did not run. GTK verified DOM access in the main document and its
+  same-origin iframe. Layout and paint of shadow trees, scoped styles, and
+  event retargeting remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

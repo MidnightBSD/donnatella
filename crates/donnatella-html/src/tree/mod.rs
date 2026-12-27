@@ -13,7 +13,8 @@ mod formatting;
 pub mod table;
 
 use crate::tokenizer::{Token, Tokenizer};
-use donnatella_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
+use donnatella_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, ShadowMode, ShadowOptions, DOCUMENT_NODE};
+use std::collections::BTreeMap;
 
 /// Which HTML flavour to parse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +212,8 @@ fn document_builder(input: &str, parser_mode: ParserMode, scripting: bool) -> Tr
         template_modes: Vec::new(),
         parser_mode,
         fragment: false,
+        allow_declarative_shadow_roots: parser_mode == ParserMode::Html5,
+        redirected_templates: BTreeMap::new(),
         select_fragment: false,
         seen_doctype: bool::default(),
     }
@@ -262,6 +265,26 @@ pub fn parse_fragment_into(
     context_name: &str,
     input: &str,
 ) -> Vec<NodeId> {
+    parse_fragment(doc, parent, context_name, input, false)
+}
+
+/// Parse an explicitly opted-in HTML fragment, as used by setHTMLUnsafe.
+pub fn parse_fragment_with_shadow_roots(
+    doc: &mut Document,
+    parent: NodeId,
+    context_name: &str,
+    input: &str,
+) -> Vec<NodeId> {
+    parse_fragment(doc, parent, context_name, input, true)
+}
+
+fn parse_fragment(
+    doc: &mut Document,
+    parent: NodeId,
+    context_name: &str,
+    input: &str,
+    allow_declarative_shadow_roots: bool,
+) -> Vec<NodeId> {
     let was_parsing = doc.begin_selectedcontent_parsing();
     let first_parsed_node = doc.node_count();
     let context = doc.create_element(context_name, Namespace::Html);
@@ -286,6 +309,8 @@ pub fn parse_fragment_into(
         template_modes: if in_template { vec![InsertionMode::InTemplate] } else { Vec::new() },
         parser_mode: ParserMode::Html5,
         fragment: true,
+        allow_declarative_shadow_roots,
+        redirected_templates: BTreeMap::new(),
         select_fragment: context_name == "select",
         seen_doctype: true,
     };
@@ -318,6 +343,8 @@ pub struct TreeBuilder {
     pub template_modes: Vec<InsertionMode>,
     pub parser_mode: ParserMode,
     fragment: bool,
+    allow_declarative_shadow_roots: bool,
+    redirected_templates: BTreeMap<NodeId, NodeId>,
     select_fragment: bool,
     pub seen_doctype: bool,
 }
@@ -392,21 +419,24 @@ impl TreeBuilder {
 
     /// "has an element in scope" per the spec's default scope.
     pub fn in_scope(&self, targets: &[&str]) -> bool {
-        self.in_scope_with_boundaries(targets, &[])
+        self.in_scope_with_boundaries(&self.stack, targets, &[])
     }
 
     /// Button scope adds a button boundary when the button is not the target.
     pub fn in_button_scope(&self, target: &str) -> bool {
-        self.in_scope_with_boundaries(&[target], &["button"])
+        // The fragment context directs insertion but is not an open real
+        // paragraph or button that the fragment can close.
+        let stack = self.stack.get(usize::from(self.fragment)..).unwrap_or(&[]);
+        self.in_scope_with_boundaries(stack, &[target], &["button"])
     }
 
     /// List item scope stops at an enclosing ordered or unordered list.
     pub fn in_list_item_scope(&self, target: &str) -> bool {
-        self.in_scope_with_boundaries(&[target], &["ol", "ul"])
+        self.in_scope_with_boundaries(&self.stack, &[target], &["ol", "ul"])
     }
 
-    fn in_scope_with_boundaries(&self, targets: &[&str], extra_boundaries: &[&str]) -> bool {
-        for &id in self.stack.iter().rev() {
+    fn in_scope_with_boundaries(&self, stack: &[NodeId], targets: &[&str], extra_boundaries: &[&str]) -> bool {
+        for &id in stack.iter().rev() {
             if self.is_html_element(id) {
                 let name = self.doc.element_name(id).unwrap_or("");
                 if targets.contains(&name) {
@@ -584,18 +614,22 @@ impl TreeBuilder {
             if let Some(index) = boundary {
                 let node = self.stack[index];
                 if self.doc.is_html_element(node, "template") {
-                    return (self.doc.child_container(node), None);
+                    return (self.insertion_target(node), None);
                 }
                 if let Some(parent) = self.doc.parent(node) {
-                    return (self.doc.child_container(parent), Some(node));
+                    return (self.insertion_target(parent), Some(node));
                 }
                 let parent = index.checked_sub(1).map_or(node, |index| self.stack[index]);
-                return (self.doc.child_container(parent), None);
+                return (self.insertion_target(parent), None);
             }
             let root = self.stack.first().copied().unwrap_or(DOCUMENT_NODE);
-            return (self.doc.child_container(root), None);
+            return (self.insertion_target(root), None);
         }
-        (self.doc.child_container(parent), None)
+        (self.insertion_target(parent), None)
+    }
+
+    fn insertion_target(&self, node: NodeId) -> NodeId {
+        self.redirected_templates.get(&node).copied().unwrap_or_else(|| self.doc.child_container(node))
     }
 
     pub fn insert_node(&mut self, id: NodeId) {
@@ -887,11 +921,40 @@ impl TreeBuilder {
     }
 
     fn start_template(&mut self, attributes: &[(String, String)]) {
-        let node = self.insert_element("template", attributes);
+        let node = self.make_element("template", Namespace::Html, attributes);
+        if let Some(root) = self.attach_declarative_shadow(node) {
+            self.redirected_templates.insert(node, root);
+        } else {
+            self.insert_node(node);
+        }
+        self.stack.push(node);
         self.afe.push(AfeEntry { node, marker: true });
         self.template_modes.push(InsertionMode::InTemplate);
         self.frameset_ok = false;
         self.mode = InsertionMode::InTemplate;
+    }
+
+    fn attach_declarative_shadow(&mut self, template: NodeId) -> Option<NodeId> {
+        let host = self.current_node()?;
+        if !self.allow_declarative_shadow_roots || self.stack.first() == Some(&host) {
+            return None;
+        }
+        let mode = self.doc.get_attribute(template, "shadowrootmode")?;
+        let mode = if mode.eq_ignore_ascii_case("open") {
+            ShadowMode::Open
+        } else if mode.eq_ignore_ascii_case("closed") {
+            ShadowMode::Closed
+        } else {
+            return None;
+        };
+        self.doc.attach_shadow(host, ShadowOptions {
+            mode,
+            delegates_focus: self.doc.has_attribute(template, "shadowrootdelegatesfocus"),
+            clonable: self.doc.has_attribute(template, "shadowrootclonable"),
+            serializable: self.doc.has_attribute(template, "shadowrootserializable"),
+            manual_slot_assignment: self.doc.get_attribute(template, "shadowrootslotassignment")
+                .is_some_and(|value| value.eq_ignore_ascii_case("manual")),
+        }, true)
     }
 
     fn end_template(&mut self) {
@@ -903,6 +966,7 @@ impl TreeBuilder {
             return;
         }
         let template = self.stack[index];
+        self.redirected_templates.remove(&template);
         self.stack.truncate(index);
         if let Some(marker) = self.afe.iter().rposition(|entry| entry.marker && entry.node == template) {
             self.afe.truncate(marker);

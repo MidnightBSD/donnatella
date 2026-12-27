@@ -1,6 +1,6 @@
 //! HTML serialization and a human-readable debug tree dump.
 
-use crate::document::Document;
+use crate::{Document, ShadowMode};
 use crate::node::*;
 use std::fmt::Write as _;
 
@@ -50,11 +50,28 @@ pub fn serialize_document(doc: &Document) -> String {
 
 /// Serialize a single node and its subtree as HTML.
 pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
+    serialize_node_with_shadow(doc, id, out, ShadowSerialization { serializable: false, roots: &[] });
+}
+
+/// Serialize children with the shadow roots requested by getHTML.
+pub fn serialize_fragment(doc: &Document, id: NodeId, serializable: bool, roots: &[NodeId]) -> String {
+    let mut output = String::new();
+    serialize_children(doc, id, &mut output, ShadowSerialization { serializable, roots });
+    output
+}
+
+#[derive(Clone, Copy)]
+struct ShadowSerialization<'a> {
+    serializable: bool,
+    roots: &'a [NodeId],
+}
+
+fn serialize_node_with_shadow(doc: &Document, id: NodeId, out: &mut String, options: ShadowSerialization<'_>) {
     match doc.kind(id) {
         NodeKind::Transferred => {}
         NodeKind::Document => {
             for &c in doc.children(id) {
-                serialize_node(doc, c, out);
+                serialize_node_with_shadow(doc, c, out, options);
             }
         }
         NodeKind::Doctype {
@@ -82,9 +99,7 @@ pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
             ..
         } => {
             if doc.is_document_fragment(id) {
-                for &c in doc.children(id) {
-                    serialize_node(doc, c, out);
-                }
+                serialize_children(doc, id, out, options);
                 return;
             }
             out.push('<');
@@ -105,20 +120,7 @@ pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
             if is_void(name) {
                 return;
             }
-            let raw = RAW_TEXT_ELEMENTS.contains(&name.to_ascii_lowercase().as_str());
-            let children = doc
-                .template_content(id)
-                .map(|content| doc.children(content))
-                .unwrap_or_else(|| doc.children(id));
-            for &c in children {
-                if raw {
-                    if let NodeKind::Text { data } = doc.kind(c) {
-                        out.push_str(data);
-                        continue;
-                    }
-                }
-                serialize_node(doc, c, out);
-            }
+            serialize_children(doc, id, out, options);
             out.push_str("</");
             if let Some(prefix) = prefix { out.push_str(prefix); out.push(':'); }
             out.push_str(name);
@@ -131,6 +133,39 @@ pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
         NodeKind::ProcessingInstruction { target, data } => {
             let _ = write!(out, "<?{} {}>", target, data);
         }
+    }
+}
+
+fn serialize_children(doc: &Document, id: NodeId, out: &mut String, options: ShadowSerialization<'_>) {
+    if let Some(root) = doc.shadow_root(id).filter(|root| {
+        (options.serializable && root.options.serializable) || options.roots.contains(&root.node)
+    }) {
+        let shadow = root.options;
+        let mode = if shadow.mode == ShadowMode::Open { "open" } else { "closed" };
+        let _ = write!(out, "<template shadowrootmode=\"{mode}\"");
+        for (enabled, attribute) in [
+            (shadow.delegates_focus, " shadowrootdelegatesfocus=\"\""),
+            (shadow.serializable, " shadowrootserializable=\"\""),
+            (shadow.manual_slot_assignment, " shadowrootslotassignment=\"manual\""),
+            (shadow.clonable, " shadowrootclonable=\"\""),
+        ] {
+            if enabled {
+                out.push_str(attribute);
+            }
+        }
+        out.push('>');
+        serialize_children(doc, root.node, out, options);
+        out.push_str("</template>");
+    }
+    let raw = doc.element_name(id).is_some_and(|name| RAW_TEXT_ELEMENTS.contains(&name.to_ascii_lowercase().as_str()));
+    for &child in doc.children(doc.child_container(id)) {
+        if raw {
+            if let NodeKind::Text { data } = doc.kind(child) {
+                out.push_str(data);
+                continue;
+            }
+        }
+        serialize_node_with_shadow(doc, child, out, options);
     }
 }
 

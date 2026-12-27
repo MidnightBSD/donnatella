@@ -59,6 +59,8 @@ pub(super) enum Interface {
     Select,
     Option,
     SelectedContent,
+    Template,
+    Slot,
     Textarea,
 }
 
@@ -118,6 +120,8 @@ impl Interface {
             "select" => Some(Self::Select),
             "option" => Some(Self::Option),
             "selectedcontent" => Some(Self::SelectedContent),
+            "template" => Some(Self::Template),
+            "slot" => Some(Self::Slot),
             "textarea" => Some(Self::Textarea),
             _ => None,
         }
@@ -339,6 +343,14 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             disabled, ("defaultSelected", "selected", Boolean),
         ][..]),
         (Interface::SelectedContent, "HTMLSelectedContentElement", &[][..]),
+        (Interface::Template, "HTMLTemplateElement", &[
+            ("shadowRootMode", "shadowrootmode", Enumerated(&["open", "closed"], "")),
+            ("shadowRootDelegatesFocus", "shadowrootdelegatesfocus", Boolean),
+            ("shadowRootClonable", "shadowrootclonable", Boolean),
+            ("shadowRootSerializable", "shadowrootserializable", Boolean),
+            ("shadowRootSlotAssignment", "shadowrootslotassignment", Enumerated(&["manual", "named"], "named")),
+        ][..]),
+        (Interface::Slot, "HTMLSlotElement", &[name][..]),
         (Interface::Textarea, "HTMLTextAreaElement", &[
             name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),
         ][..]),

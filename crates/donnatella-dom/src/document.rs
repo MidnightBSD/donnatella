@@ -9,6 +9,7 @@ pub enum TransferError {
     InvalidRoot,
     DocumentNode,
     OwnedTemplateContent,
+    OwnedShadowRoot,
     InvalidTopology,
     Capacity,
 }
@@ -35,6 +36,9 @@ pub struct Document {
     legacy_xhtml_transitional: bool,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
+    pub(crate) shadow_roots: BTreeMap<NodeId, crate::ShadowRoot>,
+    pub(crate) shadow_hosts: BTreeMap<NodeId, NodeId>,
+    pub(crate) manual_slot_nodes: BTreeMap<NodeId, Vec<NodeId>>,
     disabled_style_elements: std::collections::BTreeSet<NodeId>,
     pub(crate) pending_toggle_tasks: VecDeque<(NodeId, bool, bool)>,
     pub(crate) open_dialogs: Vec<NodeId>,
@@ -93,6 +97,9 @@ impl Document {
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
             template_contents: BTreeMap::new(),
+            shadow_roots: BTreeMap::new(),
+            shadow_hosts: BTreeMap::new(),
+            manual_slot_nodes: BTreeMap::new(),
             disabled_style_elements: std::collections::BTreeSet::new(),
             pending_toggle_tasks: VecDeque::new(),
             open_dialogs: Vec::new(),
@@ -427,8 +434,8 @@ impl Document {
     pub fn move_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) -> Result<(), MoveError> {
         if !self.is_live_node(parent) || !self.is_live_node(child)
             || !(parent == DOCUMENT_NODE || self.is_element(parent) || self.is_document_fragment(parent))
-            || self.tree_root(parent) != self.tree_root(child)
-            || self.is_in_subtree(parent, child)
+            || self.shadow_including_root(parent) != self.shadow_including_root(child)
+            || self.is_shadow_including_descendant(parent, child)
         {
             return Err(MoveError::HierarchyRequest);
         }
@@ -542,6 +549,15 @@ impl Document {
                 }
             }
         }
+        if let Some(shadow) = self.shadow_root(id).filter(|shadow| shadow.options.clonable) {
+            let root = self.attach_shadow(nid, shadow.options, shadow.declarative).expect("cloned shadow host");
+            for child in self.children(shadow.node).to_vec() {
+                if include(self, child) {
+                    let copied = self.clone_node_filtering(child, true, include);
+                    self.append_child(root, copied);
+                }
+            }
+        }
         if let Some(value) = self.clone_textarea_value(id, deep) {
             self.textarea_values.insert(nid, value);
         }
@@ -579,6 +595,13 @@ impl Document {
                 }
             }
         }
+        if let Some(shadow) = source.shadow_root(id).filter(|shadow| shadow.options.clonable) {
+            let root = self.attach_shadow(copy, shadow.options, shadow.declarative).expect("imported shadow host");
+            for &child in source.children(shadow.node) {
+                let imported = self.import_node(source, child, true);
+                self.append_child(root, imported);
+            }
+        }
         if let Some(value) = source.clone_textarea_value(id, deep) {
             self.textarea_values.insert(copy, value);
         }
@@ -598,7 +621,7 @@ impl Document {
     ///
     /// All validation and fallible vector reservations precede mutation. The
     /// returned mapping includes every ordinary descendant and each owned
-    /// template content fragment. Old slots become non-reusable tombstones;
+    /// template content fragment and shadow root. Old slots become non-reusable tombstones;
     /// IDs of all unaffected source and destination nodes stay unchanged.
     /// JavaScript wrappers and host-owned state must be migrated separately.
     pub fn transfer_subtree_from(
@@ -614,6 +637,9 @@ impl Document {
         }
         if source.template_contents.values().any(|&id| id == root) {
             return Err(TransferError::OwnedTemplateContent);
+        }
+        if source.shadow_host(root).is_some() {
+            return Err(TransferError::OwnedShadowRoot);
         }
         if let Some(parent) = root_node.parent {
             let parent = source.arena.get(parent as usize).ok_or(TransferError::InvalidTopology)?;
@@ -636,7 +662,9 @@ impl Document {
                 if child_node.parent != Some(id) { return Err(TransferError::InvalidTopology); }
                 pending.push(child);
             }
-            if let Some(&content) = source.template_contents.get(&id) {
+            for content in [source.template_content(id), source.shadow_root(id).map(|shadow| shadow.node)]
+                .into_iter().flatten()
+            {
                 let content_node = source.arena.get(content as usize).ok_or(TransferError::InvalidTopology)?;
                 if content_node.parent.is_some() || !source.is_document_fragment(content) {
                     return Err(TransferError::InvalidTopology);
@@ -683,6 +711,15 @@ impl Document {
             if let Some(content) = source.template_contents.remove(&id) {
                 self.template_contents.insert(mapped, nodes[&content]);
             }
+            if let Some(mut shadow) = source.shadow_roots.remove(&id) {
+                source.shadow_hosts.remove(&shadow.node);
+                shadow.node = nodes[&shadow.node];
+                self.shadow_hosts.insert(shadow.node, mapped);
+                self.shadow_roots.insert(mapped, shadow);
+            }
+            if let Some(assigned) = source.manual_slot_nodes.remove(&id) {
+                self.manual_slot_nodes.insert(mapped, assigned.into_iter().filter_map(|node| nodes.get(&node).copied()).collect());
+            }
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
             if let Some(value) = source.textarea_values.remove(&id) { self.textarea_values.insert(mapped, value); }
             if let Some(value) = source.live_input_values.remove(&id) { self.live_input_values.insert(mapped, value); }
@@ -697,6 +734,9 @@ impl Document {
             if let Some(value) = source.dialog_return_values.remove(&id) { self.dialog_return_values.insert(mapped, value); }
         }
         source.open_dialogs.retain(|id| !seen.contains(id));
+        for assigned in source.manual_slot_nodes.values_mut() {
+            assigned.retain(|node| !seen.contains(node));
+        }
         source.modal_dialogs.retain(|id| !seen.contains(id));
         if source.fragment_target.is_some_and(|id| seen.contains(&id)) { source.fragment_target = None; }
         source.pending_toggle_tasks.retain(|&(id, old, new)| {

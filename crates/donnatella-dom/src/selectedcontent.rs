@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{DOCUMENT_NODE, Document, Namespace, NodeId};
+use crate::{Document, Namespace, NodeId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Snapshot {
@@ -32,7 +32,7 @@ impl Document {
         let owners: BTreeSet<_> = self.selectedcontent_nodes.iter().copied()
             .filter(|&target| target as usize >= first_parsed_node)
             .filter_map(|target| self.selectedcontent_owner(target))
-            .filter(|&owner| owner as usize >= first_parsed_node || self.is_in_subtree(owner, DOCUMENT_NODE))
+            .filter(|&owner| owner as usize >= first_parsed_node || self.is_connected(owner))
             .collect();
         if self.is_html_element(root, "select") && !owners.contains(&root) {
             self.selectedcontent_options_inserted(root);
@@ -75,7 +75,7 @@ impl Document {
 
     pub(crate) fn selectedcontent_subtrees_inserted(&mut self, roots: &[NodeId], option_owner: Option<NodeId>) {
         if self.parsing_selectedcontent || self.selectedcontent_nodes.is_empty()
-            || !roots.first().is_some_and(|&root| self.is_in_subtree(root, DOCUMENT_NODE))
+            || !roots.first().is_some_and(|&root| self.is_connected(root))
         {
             return;
         }
@@ -91,7 +91,7 @@ impl Document {
     }
 
     pub(crate) fn selectedcontent_options_inserted(&mut self, select: NodeId) {
-        if self.is_in_subtree(select, DOCUMENT_NODE) {
+        if self.is_connected(select) {
             if self.has_attribute(select, "multiple") {
                 self.queue_selectedcontent_update(select);
             } else {
@@ -128,7 +128,7 @@ impl Document {
     pub(crate) fn queue_selectedcontent_update(&mut self, select: NodeId) {
         if !self.parsing_selectedcontent && !self.selectedcontent_nodes.is_empty()
             && !self.selectedcontent_updates.contains(&select)
-            && self.is_in_subtree(select, DOCUMENT_NODE)
+            && self.is_connected(select)
             && !self.selectedcontent_targets(select).is_empty()
         {
             self.selectedcontent_updates.insert(select);
