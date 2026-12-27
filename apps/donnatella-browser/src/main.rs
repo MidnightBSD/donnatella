@@ -1969,9 +1969,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 let object = object_documents.remove(&node);
                 if iframe.is_none() && object.is_none() { continue; }
                 let Some(bounds) = embedded_box_bounds(&tree.root, node) else { continue };
-                let Some(child) = iframe.or_else(|| object?.render(
+                let Some(child) = iframe.or_else(|| object?.render_with_fetch(
                     node, doc.url.as_deref().unwrap_or("about:blank"),
                     [bounds[2].ceil() as u32, bounds[3].ceil() as u32],
+                    &|u| fetch_url(u).map(|response| embedded::EmbeddedResponse {
+                        url: response.final_url.to_string(),
+                        content_type: response.header("content-type").unwrap_or("text/html").into(),
+                        body: response.body,
+                    }),
                     &|u| donnatella_render::fetch_paint_resource(&image_client, u),
                     &mut children,
                 )) else { continue };

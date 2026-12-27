@@ -63,6 +63,15 @@ pub(crate) struct EmbeddedResponse {
     pub(crate) body: Vec<u8>,
 }
 
+const MAX_NESTED_EMBED_DEPTH: usize = 8;
+const MAX_NESTED_EMBED_DOCUMENTS: usize = 128;
+const MAX_NESTED_EMBED_PIXELS: usize = 16 * 1024 * 1024;
+
+struct NestedBudget {
+    remaining: usize,
+    pixels: usize,
+}
+
 /// Parse, style, lay out, and paint one embedded HTML or XHTML document.
 /// Relative resources resolve against `base_url`, and layout uses the child
 /// browsing context's viewport dimensions rather than the parent viewport.
@@ -87,9 +96,16 @@ pub(crate) fn render_embedded_document_with_frame_margins(
     margin_height: Option<&str>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
+    let fetch = |url: &str| {
+        load(url).map(|body| EmbeddedResponse {
+            url: url.to_owned(),
+            content_type: "text/html".to_owned(),
+            body,
+        })
+    };
     render_embedded_document_with_base(
         source, base_url, base_url, base_url, content_type, [width, height], true,
-        (margin_width, margin_height), load,
+        (margin_width, margin_height), &fetch, load,
     )
 }
 
@@ -102,10 +118,11 @@ fn render_embedded_document_with_base(
     [width, height]: [u32; 2],
     scripting: bool,
     (margin_width, margin_height): (Option<&str>, Option<&str>),
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
-    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, load)
+    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, fetch, load)
 }
 
 pub(crate) fn parse_embedded_document(
@@ -142,7 +159,23 @@ pub(crate) fn paint_embedded_document(
     [width, height]: [u32; 2],
     security_url: &str,
     scroll_url: &str,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<EmbeddedDocument> {
+    let mut budget = NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS };
+    paint_embedded_document_bounded(doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, scroll_url, fetch, load, MAX_NESTED_EMBED_DEPTH, &mut budget)
+}
+
+fn paint_embedded_document_bounded(
+    doc: Document,
+    source: Arc<str>,
+    [width, height]: [u32; 2],
+    security_url: &str,
+    scroll_url: &str,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    depth: usize,
+    budget: &mut NestedBudget,
 ) -> Option<EmbeddedDocument> {
     let document_url = doc.url.clone().unwrap_or_default();
     let effective_base = document_base_url(&doc);
@@ -225,7 +258,7 @@ pub(crate) fn paint_embedded_document(
         &natural,
         &|url| safe_load(url),
     );
-    let paint = ChildPaint {
+    let mut paint = ChildPaint {
         viewport: [width, height],
         extent: ChildPaint::extent(&tree),
         images,
@@ -237,6 +270,9 @@ pub(crate) fn paint_embedded_document(
     let y = scroll_url.split_once('#')
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
     let offset = paint.constrain([0.0, y]);
+    if depth > 0 && budget.remaining > 0 {
+        load_nested_iframes(&mut paint.images, &doc, &tree, &effective_base, security_url, fetch, load, depth, budget);
+    }
     let image = paint.render(&tree, offset, &metrics)?;
     Some(EmbeddedDocument {
         url: document_url,
@@ -250,6 +286,51 @@ pub(crate) fn paint_embedded_document(
         runtime: None,
         history_entry: None,
     })
+}
+
+fn load_nested_iframes(
+    images: &mut HashMap<NodeId, Image>,
+    parent: &Document,
+    tree: &BoxTree,
+    parent_base: &str,
+    security_url: &str,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    depth: usize,
+    budget: &mut NestedBudget,
+) {
+    for node in parent.get_elements_by_tag_name("iframe") {
+        if !parent.is_html_element(node, "iframe") || budget.remaining == 0 { continue; }
+        let Some(bounds) = nested_iframe_bounds(&tree.root, node) else { continue };
+        let viewport = [bounds[2].ceil().clamp(1.0, 4096.0) as u32, bounds[3].ceil().clamp(1.0, 4096.0) as u32];
+        let pixels = viewport[0] as usize * viewport[1] as usize;
+        if pixels > budget.pixels { continue; }
+
+        let (child, child_source) = if let Some(markup) = parent.get_attribute(node, "srcdoc") {
+            (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), parent_base, "text/html", false, (None, None)), Arc::<str>::from(markup))
+        } else {
+            let Some(src) = parent.get_attribute(node, "src").filter(|src| !src.is_empty()) else { continue };
+            let resolved = donnatella_net::Url::parse(parent_base).and_then(|base| base.join(src)).map(|url| url.to_string()).unwrap_or_else(|_| src.to_owned());
+            if !allowed_from(security_url, &resolved) { continue; }
+            let Some(response) = fetch(&resolved) else { continue };
+            if !allowed_from(security_url, &response.url) { continue; }
+            let markup = String::from_utf8_lossy(&response.body).into_owned();
+            (parse_embedded_document(&markup, &response.url, &response.url, &response.content_type, false, (None, None)), Arc::<str>::from(markup))
+        };
+
+        budget.remaining -= 1;
+        budget.pixels -= pixels;
+        let child_scroll_url = child.url.clone().unwrap_or_default();
+        let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, security_url, &child_scroll_url, fetch, load, depth - 1, budget) else { continue };
+        images.insert(node, child.image);
+    }
+}
+
+fn nested_iframe_bounds(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<[f64; 4]> {
+    if root.element == Some(node) && root.kind == donnatella_layout::BoxKind::Replaced {
+        return Some([root.x, root.y, root.width, root.height]);
+    }
+    root.children.iter().find_map(|child| nested_iframe_bounds(child, node))
 }
 
 /// Retained layout resources for repainting a child without loading it again.
@@ -450,6 +531,18 @@ impl ObjectDocument {
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
         children: &mut crate::child_runtime::ChildDocuments,
     ) -> Option<EmbeddedDocument> {
+        self.render_with_fetch(node, parent_url, viewport, &|_| None, load, children)
+    }
+
+    pub(crate) fn render_with_fetch(
+        self,
+        node: NodeId,
+        parent_url: &str,
+        viewport: [u32; 2],
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        children: &mut crate::child_runtime::ChildDocuments,
+    ) -> Option<EmbeddedDocument> {
         use crate::child_runtime::{ScriptSettings, Source};
         let (epoch, source, document) = match &self.source {
             ObjectDocumentSource::Loaded(source) => {
@@ -462,7 +555,7 @@ impl ObjectDocument {
         let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false };
         children.render(
             node, epoch, source, parent_url,
-            scripts, viewport, (None, None), &|_| None, load,
+            scripts, viewport, (None, None), fetch, load,
         )
     }
 }
@@ -820,6 +913,62 @@ mod tests {
     }
 
     #[test]
+    fn embedded_documents_paint_nested_iframes_in_their_viewports() {
+        let calls = std::cell::Cell::new(0);
+        let frame = render_embedded_document(
+            "<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='/nested' width='40' height='30'></iframe>",
+            "https://example.test/parent", "text/html", 80, 50,
+            &|url| {
+                calls.set(calls.get() + 1);
+                assert_eq!(url, "https://example.test/nested");
+                Some(b"<style>html,body{margin:0;background:#ff0000}</style><p>nested</p>".to_vec())
+            },
+        ).expect("parent embedded document renders");
+        assert_eq!(calls.get(), 1);
+        let pixel = (10 * frame.image.width as usize + 10) * 4;
+        assert_eq!(&frame.image.rgba[pixel..pixel + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn nested_iframe_loading_is_bounded_and_respects_file_boundary() {
+        let calls = std::cell::Cell::new(0);
+        let frame = render_embedded_document(
+            "<iframe src='/loop' width='12' height='12'></iframe>",
+            "https://example.test/parent", "text/html", 30, 30,
+            &|url| {
+                calls.set(calls.get() + 1);
+                assert_eq!(url, "https://example.test/loop");
+                Some(b"<iframe src='/loop' width='12' height='12'></iframe>".to_vec())
+            },
+        ).expect("bounded parent render completes");
+        assert!(calls.get() <= MAX_NESTED_EMBED_DEPTH);
+        assert_eq!((frame.image.width, frame.image.height), (30, 30));
+        let forbidden = std::cell::Cell::new(false);
+        let _ = render_embedded_document(
+            "<iframe src='file:///etc/passwd' width='20' height='20'></iframe>",
+            "https://example.test/parent", "text/html", 30, 30,
+            &|_| { forbidden.set(true); None },
+        ).expect("remote parent still paints");
+        assert!(!forbidden.get());
+    }
+
+    #[test]
+    fn nested_iframe_paint_obeys_ancestor_overflow_clips() {
+        let frame = render_embedded_document(
+            "<style>html,body{margin:0}iframe{display:block;border:0}</style><div style='width:10px;height:10px;overflow:hidden'><iframe src='/nested' width='40' height='30'></iframe></div>",
+            "https://example.test/parent", "text/html", 60, 50,
+            &|url| {
+                assert_eq!(url, "https://example.test/nested");
+                Some(b"<style>html,body{margin:0;background:#ff0000}</style>".to_vec())
+            },
+        ).expect("clipped parent renders");
+        let visible = (5 * frame.image.width as usize + 5) * 4;
+        let clipped = (20 * frame.image.width as usize + 20) * 4;
+        assert_eq!(&frame.image.rgba[visible..visible + 4], &[255, 0, 0, 255]);
+        assert_ne!(&frame.image.rgba[clipped..clipped + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
     fn iframe_src_is_resolved_against_parent_document_url() {
         let mut parent = donnatella_html::parse("<iframe src='child.html'></iframe>");
         parent.url = Some("https://example.test/dir/page.html".into());
@@ -1119,5 +1268,29 @@ mod object_tests {
         assert_eq!(child.natural_size, (50, 30));
         let image = child.render(1, "https://example.test/page", [80, 40], &|_| None, &mut Default::default()).unwrap().image;
         assert_eq!((image.width, image.height), (80, 40));
+    }
+
+    #[test]
+    fn object_child_document_paints_its_nested_iframe() {
+        let mut parent = donnatella_html::parse(
+            "<object id='embedded' type='text/html' data='object.html' width='80' height='50'></object>",
+        );
+        parent.set_url(Some("https://example.test/page".into()));
+        let objects = load_object_fixture(&parent, &|url| Some(EmbeddedResponse {
+            url: url.to_owned(), content_type: "text/html".into(),
+            body: b"<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='nested.html' width='40' height='30'></iframe>".to_vec(),
+        }), &HashMap::new(), &HashMap::new());
+        let object = parent.get_element_by_id("embedded").unwrap();
+        let child = objects.documents.into_values().next().unwrap();
+        let rendered = child.render_with_fetch(
+            object, "https://example.test/page", [80, 50],
+            &|url| {
+                assert_eq!(url, "https://example.test/nested.html");
+                Some(EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
+            },
+            &|_| None, &mut Default::default(),
+        ).expect("object document renders");
+        let pixel = (10 * rendered.image.width as usize + 10) * 4;
+        assert_eq!(&rendered.image.rgba[pixel..pixel + 4], &[0, 0, 255, 255]);
     }
 }

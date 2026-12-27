@@ -1781,6 +1781,15 @@ The pinned `object-constraint-validation.html` and
 shim. An isolated GTK test verified that assigning `object.data` loaded a
 child document and that its links still navigated. Child-document DOM and
 window access, `getSVGDocument()`, and obsolete plugin execution remain open.
+Embedded child documents also paint descendant `iframe` documents, including
+iframes inside HTML object documents. Nested rendering is bounded to eight
+levels, 128 descendant documents, and 16 million descendant pixels per
+top-level embedded document; failed or blocked child loads leave the iframe's
+blank fallback. Nested frame images are clipped to each child viewport.
+Interaction still routes only through the first-level child document, so
+links and controls inside a nested iframe do not yet have their own browsing
+context routing. Scripts in nested contexts are disabled until that deeper
+context can retain an independent runtime and history identity.
 [HTML embedded elements](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).
 
 ### Top-level fragment navigation

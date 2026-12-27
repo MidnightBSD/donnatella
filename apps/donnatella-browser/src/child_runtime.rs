@@ -492,6 +492,7 @@ impl ChildDocuments {
             viewport,
             &security_url,
             &child.committed_url,
+            fetch,
             load,
         )?;
         if child.document.engine().is_some() {
