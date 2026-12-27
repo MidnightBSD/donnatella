@@ -2263,18 +2263,35 @@ fn object_preserves_fallback_children_and_embed_dimensions() {
 #[test]
 fn only_successfully_loaded_objects_replace_their_fallback() {
     use std::collections::{HashMap, HashSet};
-    let doc = donnatella_html::parse("<object id='ok' width='80' height='40'>not visible</object><object id='bad'>visible fallback</object>");
-    let ok = doc.get_element_by_id("ok").unwrap();
+    let doc = donnatella_html::parse(
+        "<object id='image' width='80' height='40'>image fallback</object>\
+         <object id='document' width='80' height='40'>document fallback</object>\
+         <object id='bad'>visible fallback</object>",
+    );
+    let image = doc.get_element_by_id("image").unwrap();
+    let document = doc.get_element_by_id("document").unwrap();
     let bad = doc.get_element_by_id("bad").unwrap();
-    let natural = HashMap::from([(ok, (160, 80)), (bad, (1, 1))]);
-    let objects = HashSet::from([ok]);
+    let natural = HashMap::from([(image, (160, 80)), (document, (160, 80)), (bad, (1, 1))]);
+    let objects = HashSet::from([image, document]);
     let markers = HashMap::new();
-    let page = donnatella_layout::style_page(&doc, "", Some(400.0), None);
-    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &natural, markers: &markers, unavailable: &Default::default(), objects: &objects });
+    let css = "#image { border: 2px solid; padding: 3px 4px }";
+    let page = donnatella_layout::style_page(&doc, css, Some(400.0), None);
+    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes {
+        replaced: &natural,
+        markers: &markers,
+        unavailable: &Default::default(),
+        objects: &objects,
+        object_images: &HashSet::from([image]),
+    });
     donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 400.0, None);
-    let success = find(&tree.root, &|b| b.element == Some(ok) && b.kind == BoxKind::Replaced).unwrap();
-    assert_eq!((success.width, success.height), (80.0, 40.0));
+    let image_box = find(&tree.root, &|b| b.element == Some(image) && b.kind == BoxKind::Replaced).unwrap();
+    assert_eq!((image_box.width, image_box.height), (92.0, 50.0));
+    assert_eq!(image_box.image_content_rect(), Some([image_box.x + 6.0, image_box.y + 5.0, 80.0, 40.0]));
+    let document_box = find(&tree.root, &|b| b.element == Some(document) && b.kind == BoxKind::Replaced).unwrap();
+    assert_eq!((document_box.width, document_box.height), (80.0, 40.0));
+    assert_eq!(document_box.image_content_rect(), None);
     let failure = find(&tree.root, &|b| b.element == Some(bad) && b.kind == BoxKind::InlineBlock).unwrap();
+    assert_eq!(failure.image_content_rect(), None);
     assert!(find(failure, &|b| b.text.contains("fallback")).is_some());
 }
 
@@ -2288,7 +2305,7 @@ fn block_replaced_objects_start_separate_lines() {
     let objects = HashSet::from([one, two]);
     let markers = HashMap::new();
     let page = donnatella_layout::style_page(&doc, "object { display:block }", Some(400.0), None);
-    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &sizes, markers: &markers, unavailable: &Default::default(), objects: &objects });
+    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &sizes, markers: &markers, unavailable: &Default::default(), objects: &objects, object_images: &Default::default() });
     donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 400.0, None);
     let first = find(&tree.root, &|b| b.element == Some(one) && b.kind == BoxKind::Replaced).unwrap();
     let second = find(&tree.root, &|b| b.element == Some(two) && b.kind == BoxKind::Replaced).unwrap();

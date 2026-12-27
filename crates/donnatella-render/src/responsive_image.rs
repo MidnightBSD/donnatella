@@ -132,6 +132,7 @@ pub fn auto_image_widths(
         unavailable: &Default::default(),
         markers: &Default::default(),
         objects: &Default::default(),
+        object_images: &Default::default(),
     };
     let mut tree = page.build_box_tree(doc, sizes);
     Layout::new(metrics).run_with_viewport(&mut tree, viewport.width, viewport.height);

@@ -794,7 +794,7 @@ pub struct ResolvedProps {
     pub height_auto: bool,
     /// Preferred aspect ratio of replaced content.
     pub aspect_ratio: Option<donnatella_css::AspectRatio>,
-    /// Physical content insets for a normal HTML image, resolved in layout.
+    /// Physical content insets for an HTML image or image-backed object.
     pub image_insets: Option<[f64; 4]>,
     pub size_containment: bool,
     pub contain_intrinsic_size: [Option<Length>; 2],
@@ -1365,7 +1365,7 @@ impl BoxNode {
         self.props.overflow.map(|mode| mode != Overflow::Visible)
     }
 
-    /// Content rectangle of a normal HTML image, excluding border and padding.
+    /// Painted image rectangle, excluding border and padding.
     pub fn image_content_rect(&self) -> Option<[f64; 4]> {
         let [top, right, bottom, left] = self.props.image_insets?;
         Some([
@@ -2709,6 +2709,8 @@ pub struct ImageSizes<'a> {
     pub unavailable: &'a std::collections::HashSet<NodeId>,
     pub markers: &'a std::collections::HashMap<NodeId, MarkerImageSize>,
     pub objects: &'a std::collections::HashSet<NodeId>,
+    /// The successfully loaded objects whose content is an image.
+    pub object_images: &'a std::collections::HashSet<NodeId>,
 }
 
 /// Full version: also generates `:before`/`:after` pseudo-element boxes from
@@ -2724,6 +2726,7 @@ pub fn build_box_tree_full(
         unavailable: &std::collections::HashSet::new(),
         markers: &std::collections::HashMap::new(),
         objects: &std::collections::HashSet::new(),
+        object_images: &std::collections::HashSet::new(),
     })
 }
 
@@ -3636,6 +3639,9 @@ fn build_children_with(
                 }
                 if loaded_object {
                     b.natural_size = images.replaced.get(&child).map(|&(w, h)| (f64::from(w), f64::from(h)));
+                    if images.object_images.contains(&child) {
+                        b.props.image_insets = Some([0.0; 4]);
+                    }
                 }
                 if b.kind == BoxKind::Replaced
                     && (doc.is_html_element(child, "video") || doc.is_html_element(child, "audio"))

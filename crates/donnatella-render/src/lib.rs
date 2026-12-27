@@ -1353,7 +1353,7 @@ pub fn layout_with_responsive_images(
     unavailable: &std::collections::HashSet<donnatella_dom::NodeId>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
-    layout_with_embedded_objects(doc, css, width, viewport_height, metrics, element_sizes, unavailable, &std::collections::HashSet::new(), loader)
+    layout_with_embedded_objects(doc, css, width, viewport_height, metrics, element_sizes, unavailable, &std::collections::HashSet::new(), &std::collections::HashSet::new(), loader)
 }
 
 /// Lay out with the objects whose resources were successfully decoded.
@@ -1366,10 +1366,11 @@ pub fn layout_with_embedded_objects(
     element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
     unavailable: &std::collections::HashSet<donnatella_dom::NodeId>,
     objects: &std::collections::HashSet<donnatella_dom::NodeId>,
+    object_images: &std::collections::HashSet<donnatella_dom::NodeId>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
     let page = donnatella_layout::style_page(doc, css, Some(width), viewport_height);
-    layout_styled_page(doc, &page, width, viewport_height, metrics, element_sizes, unavailable, objects, loader)
+    layout_styled_page(doc, &page, width, viewport_height, metrics, element_sizes, unavailable, objects, object_images, loader)
 }
 
 /// Lay out an already styled page using the same resource sizing as the renderer.
@@ -1382,6 +1383,7 @@ pub fn layout_styled_page(
     element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
     unavailable: &std::collections::HashSet<donnatella_dom::NodeId>,
     objects: &std::collections::HashSet<donnatella_dom::NodeId>,
+    object_images: &std::collections::HashSet<donnatella_dom::NodeId>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
     let markers = image::collect_marker_images(doc, &page.elements, loader);
@@ -1391,6 +1393,7 @@ pub fn layout_styled_page(
         unavailable,
         markers: &marker_sizes,
         objects,
+        object_images,
     };
     let mut tree = page.build_box_tree(doc, sizes);
     donnatella_layout::Layout::new(metrics).run_with_viewport(&mut tree, width, viewport_height);

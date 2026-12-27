@@ -613,6 +613,7 @@ impl ChildPaint {
             unavailable: &self.unavailable,
             markers: &markers,
             objects: &Default::default(),
+            object_images: &Default::default(),
         });
         donnatella_layout::Layout::new(metrics).run_with_viewport(&mut tree, width, Some(height));
         donnatella_layout::apply_scroll_offsets(&mut tree, &self.element_scroll);

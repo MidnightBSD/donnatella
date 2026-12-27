@@ -322,6 +322,7 @@ impl DomHost {
             &sizes,
             &unavailable,
             &HashSet::new(),
+            &HashSet::new(),
             &|_| None,
         );
         let mut boxes = element_boxes(&doc, &tree);

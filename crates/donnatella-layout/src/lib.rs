@@ -270,6 +270,7 @@ pub fn build_and_layout_with_images_vh(
         unavailable: &std::collections::HashSet::new(),
         markers: &std::collections::HashMap::new(),
         objects: &std::collections::HashSet::new(),
+        object_images: &std::collections::HashSet::new(),
     });
     Layout::new(metrics).run_with_viewport(&mut tree, viewport_width, viewport_height);
     tree

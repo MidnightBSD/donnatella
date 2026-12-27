@@ -20,9 +20,9 @@ pub(crate) fn hit<'a>(
     if rect.2 <= 0.0 || rect.3 <= 0.0 || x < 0.0 || y < 0.0 || x >= rect.2 || y >= rect.3 {
         return None;
     }
-    for area in map_areas(doc, map) {
+    for area in map_regions(doc, map) {
         if area_shape(doc, area).is_some_and(|shape| shape.contains(x, y)) {
-            return Some(match doc.get_attribute(area, "href") {
+            return Some(match region_href(doc, area) {
                 Some(href) => MapHit::Link { area, href },
                 None => MapHit::NoLink,
             });
@@ -31,8 +31,18 @@ pub(crate) fn hit<'a>(
     None
 }
 
+fn legacy_map(doc: &Document) -> bool {
+    doc.legacy_html_compatibility || doc.content_type == Some("application/xhtml+xml")
+}
+
+pub(crate) fn has_map(doc: &Document, image: NodeId) -> bool {
+    doc.has_attribute(image, "usemap")
+        && (doc.is_html_element(image, "img")
+            || legacy_map(doc) && doc.is_html_element(image, "object"))
+}
+
 fn image_map(doc: &Document, image: NodeId) -> Option<NodeId> {
-    if !doc.is_html_element(image, "img") {
+    if !has_map(doc, image) {
         return None;
     }
     let name = doc.get_attribute(image, "usemap")?.strip_prefix('#')?;
@@ -46,31 +56,48 @@ fn image_map(doc: &Document, image: NodeId) -> Option<NodeId> {
         })
 }
 
-fn area_map(doc: &Document, area: NodeId) -> Option<NodeId> {
-    if !doc.is_html_element(area, "area") {
-        return None;
-    }
+fn containing_map(doc: &Document, area: NodeId) -> Option<NodeId> {
     std::iter::successors(doc.parent(area), |&node| doc.parent(node))
         .find(|&node| doc.is_html_element(node, "map"))
 }
 
-fn map_areas(doc: &Document, map: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    doc.get_elements_by_tag_name("area")
+fn region_tag(doc: &Document, map: NodeId) -> &'static str {
+    // HTML 4 uses the anchors in block content when the map mixes the
+    // block-content and area forms.
+    if legacy_map(doc) && doc.children(map).iter().any(|&node| {
+        doc.is_element(node) && !doc.is_html_element(node, "area")
+    }) {
+        "a"
+    } else {
+        "area"
+    }
+}
+
+fn map_regions(doc: &Document, map: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let tag = region_tag(doc, map);
+    doc.get_elements_by_tag_name(tag)
         .into_iter()
-        .filter(move |&area| area_map(doc, area) == Some(map))
+        .filter(move |&area| doc.is_html_element(area, tag) && containing_map(doc, area) == Some(map))
+}
+
+fn region_href(doc: &Document, area: NodeId) -> Option<&str> {
+    if legacy_map(doc) && doc.is_html_element(area, "area") && doc.has_attribute(area, "nohref") {
+        return None;
+    }
+    doc.get_attribute(area, "href")
 }
 
 pub(crate) fn links(doc: &Document, image: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     image_map(doc, image)
         .into_iter()
-        .flat_map(move |map| map_areas(doc, map))
-        .filter(|&area| doc.has_attribute(area, "href"))
+        .flat_map(move |map| map_regions(doc, map))
+        .filter(|&area| region_href(doc, area).is_some())
 }
 
 pub(crate) fn area_href(doc: &Document, image: NodeId, area: NodeId) -> Option<&str> {
     let map = image_map(doc, image)?;
-    if area_map(doc, area) == Some(map) {
-        doc.get_attribute(area, "href")
+    if doc.is_html_element(area, region_tag(doc, map)) && containing_map(doc, area) == Some(map) {
+        region_href(doc, area)
     } else {
         None
     }
@@ -82,7 +109,13 @@ pub(crate) fn allows_focus(doc: &Document, image: NodeId) -> bool {
             .any(|node| doc.has_attribute(node, "inert"))
 }
 
-pub(crate) fn image_box(root: &BoxNode, image: NodeId) -> Option<&BoxNode> {
+pub(crate) fn image_box<'a>(doc: &Document, root: &'a BoxNode, image: NodeId) -> Option<&'a BoxNode> {
+    let image_box = replaced_box(root, image)?;
+    (doc.is_html_element(image, "img") || image_box.image_content_rect().is_some())
+        .then_some(image_box)
+}
+
+fn replaced_box(root: &BoxNode, image: NodeId) -> Option<&BoxNode> {
     if root.element == Some(image) && root.kind == BoxKind::Replaced {
         return (root.props.visibility == Visibility::Visible
             && root.width > 0.0
@@ -91,7 +124,7 @@ pub(crate) fn image_box(root: &BoxNode, image: NodeId) -> Option<&BoxNode> {
     }
     root.children
         .iter()
-        .find_map(|child| image_box(child, image))
+        .find_map(|child| replaced_box(child, image))
 }
 
 pub(crate) fn link_url(doc: &Document, href: &str) -> String {
@@ -412,5 +445,75 @@ mod tests {
                 href: "next"
             })
         );
+    }
+
+    #[test]
+    fn only_decoded_object_images_have_map_geometry() {
+        use donnatella_layout::{Layout, MockMetrics, box_tree::ImageSizes, style_page};
+        use std::collections::{HashMap, HashSet};
+
+        let doc = donnatella_html::parse_document(
+            "<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01//EN'>
+            <object id='image' data='nav.png' usemap='#nav'></object>
+            <object id='document' data='page.html' usemap='#nav'></object>
+            <object id='fallback' data='missing.png' usemap='#nav'>Alternate text</object>
+            <map name='nav'><area id='link' shape='rect' coords='0,0,20,20' href='next'></map>",
+        );
+        let image = doc.get_element_by_id("image").unwrap();
+        let document = doc.get_element_by_id("document").unwrap();
+        let fallback = doc.get_element_by_id("fallback").unwrap();
+        let link = doc.get_element_by_id("link").unwrap();
+        let width = 400.;
+        let page = style_page(&doc, "#image { padding: 4px; border: 3px solid }", Some(width), None);
+        let mut tree = page.build_box_tree(&doc, ImageSizes {
+            replaced: &HashMap::from([(image, (40, 40)), (document, (40, 40))]),
+            unavailable: &HashSet::new(),
+            markers: &HashMap::new(),
+            objects: &HashSet::from([image, document]),
+            object_images: &HashSet::from([image]),
+        });
+        Layout::new(&MockMetrics).run(&mut tree, width);
+
+        let image_box = image_box(&doc, &tree.root, image).unwrap();
+        let rect = crate::image_rect(image_box);
+        assert_eq!(rect, (image_box.x + 7., image_box.y + 7., 40., 40.));
+        assert_eq!(hit(&doc, image, (image_box.x + 4., image_box.y + 4.), rect), None);
+        assert_eq!(
+            hit(&doc, image, (rect.0 + 5., rect.1 + 5.), rect),
+            Some(MapHit::Link { area: link, href: "next" })
+        );
+        assert!(super::image_box(&doc, &tree.root, document).is_none());
+        assert!(super::image_box(&doc, &tree.root, fallback).is_none());
+
+        let mut forms = crate::form_state::FormState::default();
+        forms.focus_map_area(&doc, link, image);
+        assert_eq!(forms.focus_target(&doc), Some(link));
+        assert_eq!(forms.map_area_image(&doc, link), Some(image));
+        assert_eq!(crate::focus_rects(&forms, &doc, &tree), [(rect.0, rect.1, 20., 20.)]);
+    }
+
+    #[test]
+    fn legacy_shaped_anchors_define_object_map_regions() {
+        let markup = "
+            <object id='image' usemap='#nav'>
+                <map name='nav'>
+                    <area shape='default' href='ignored'>
+                    <p><a shape='circle' coords='10,10,5'>Inactive</a>
+                    <a id='link' shape='rect' coords='0,0,30,30' href='next'>Next</a></p>
+                </map>
+            </object>";
+        let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+        let image = doc.get_element_by_id("image").unwrap();
+        let link = doc.get_element_by_id("link").unwrap();
+        let rect = (0., 0., 40., 40.);
+        assert_eq!(hit(&doc, image, (10., 10.), rect), Some(MapHit::NoLink));
+        assert_eq!(hit(&doc, image, (4., 4.), rect), Some(MapHit::Link { area: link, href: "next" }));
+        assert_eq!(hit(&doc, image, (35., 35.), rect), None);
+        assert_eq!(links(&doc, image).collect::<Vec<_>>(), [link]);
+        assert_eq!(area_href(&doc, image, link), Some("next"));
+
+        let modern = donnatella_html::parse(markup);
+        let object = modern.get_element_by_id("image").unwrap();
+        assert!(!has_map(&modern, object));
     }
 }

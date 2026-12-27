@@ -2540,6 +2540,23 @@ existing optional GStreamer audio/video path remains separate. Relative URLs
 honor the parent base URL, and network pages cannot load local files through
 objects. Missing MIME types can use response type or local HTML/XHTML suffixes.
 
+In top-level HTML 4 and XHTML documents, an image-backed object can use a
+same-document `usemap` fragment. Pointer hit testing, link previews and
+keyboard activation use the painted image rectangle, inside borders and
+padding. A map can define regions using `area` or shaped links inside block
+content, including in an object's fallback subtree. The fallback text links
+are available when the object image fails to load. Ordinary HTML5 documents
+ignore `usemap` on `object`, as expected by the pinned WPT fixture
+`the-object-element/usemap-casing.html`.
+[HTML 4.01 client-side image maps](https://www.w3.org/TR/html401/struct/objects.html#h-13.6.1).
+
+An isolated GTK test verified hover previews, border exclusion, click and
+keyboard navigation, shaped links, and failure fallback in HTML 4.01 and
+XHTML 1.0 Transitional. The test also verified navigation inside an HTML
+document object and that a map click on an HTML5 object left the page in
+place. Map routing in embedded documents and pointer event targets for
+individual regions remain open.
+
 An isolated Xvfb check verified a green SVG object, a blue HTML document object,
 and visible fallback for an invalid image. A separate video-only WebM check
 verified object playback and pause with GStreamer enabled; audio output was not

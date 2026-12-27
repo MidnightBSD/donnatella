@@ -2481,6 +2481,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &child_history,
             &mut object_cache,
         );
+        let object_image_nodes = object_images.keys().copied().collect();
         let loaded_objects = object_images.keys().chain(object_documents.keys()).copied().collect();
         images.extend(object_images);
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
@@ -2524,6 +2525,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &element_sizes,
             &unavailable,
             &loaded_objects,
+            &object_image_nodes,
             &|u| resource(u),
         );
         let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &engine.element_scroll_offsets());
@@ -2719,7 +2721,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
 fn focus_rects(forms: &FormState, doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<frame_scroll::Rect> {
     let Some(focused) = forms.focus_target(doc) else { return Vec::new() };
     if let Some(image) = forms.map_area_image(doc, focused) {
-        return image_map::image_box(&tree.root, image).and_then(|image_box| {
+        return image_map::image_box(doc, &tree.root, image).and_then(|image_box| {
             image_map::focus_bounds(doc, focused, image_rect(image_box))
         }).into_iter().collect();
     }
@@ -3483,10 +3485,15 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
                     || doc.is_html_element(node, "details") && doc.details_summary(node).is_none()
                 {
                     controls.push((node, None));
-                } else if doc.is_html_element(node, "img") && image_map::allows_focus(doc, node) {
-                    if let Some(image_box) = tree.as_ref().and_then(|tree| image_map::image_box(&tree.root, node)) {
+                } else if image_map::has_map(doc, node) && image_map::allows_focus(doc, node) {
+                    if let Some(image_box) = tree.as_ref().and_then(|tree| image_map::image_box(doc, &tree.root, node)) {
                         controls.extend(image_map::links(doc, node)
-                            .filter(|&area| image_map::focus_bounds(doc, area, image_rect(image_box)).is_some())
+                            .filter(|&area| {
+                                let text_link = links.contains_key(&area)
+                                    && disclosure_visible(doc, area)
+                                    && doc.dialog_allows_interaction(area);
+                                !text_link && image_map::focus_bounds(doc, area, image_rect(image_box)).is_some()
+                            })
                             .map(|area| (area, Some(node))));
                     }
                 }
@@ -3509,6 +3516,11 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
             let target = controls.get(next).map(|entry| entry.2);
             let frame = target.and_then(|(node, _)| frame_at(node));
             let rect = frame.map(|(_, rect)| rect)
+                .or_else(|| {
+                    let (area, image) = target?;
+                    let image_box = image_map::image_box(doc, &tree.as_ref()?.root, image?)?;
+                    image_map::focus_bounds(doc, area, image_rect(image_box))
+                })
                 .or_else(|| target.and_then(|(node, _)| links.get(&node)?.first().copied()));
             (target, frame.map(|(focus, _)| focus), rect, previous_control.is_some())
         };
@@ -3634,17 +3646,17 @@ fn image_rect(node: &donnatella_layout::BoxNode) -> (f64, f64, f64, f64) {
     node.image_content_rect().map_or_else(|| box_rect(node), |[x, y, width, height]| (x, y, width, height))
 }
 
-fn with_image_box<T>(page: &Rc<RefCell<PageState>>, node: NodeId, action: impl FnOnce(&donnatella_layout::BoxNode) -> T) -> Option<T> {
+fn with_image_box<T>(page: &Rc<RefCell<PageState>>, doc: &Document, node: NodeId, action: impl FnOnce(&donnatella_layout::BoxNode) -> T) -> Option<T> {
     let slot = page.borrow().tree.clone();
     let guard = slot.lock().unwrap();
-    image_map::image_box(&guard.as_ref()?.root, node).map(action)
+    image_map::image_box(doc, &guard.as_ref()?.root, node).map(action)
 }
 
 fn image_map_hit<'a>(page: &Rc<RefCell<PageState>>, doc: &'a Document, node: NodeId, x: f64, y: f64) -> Option<image_map::MapHit<'a>> {
-    if !doc.is_html_element(node, "img") || !doc.has_attribute(node, "usemap") {
+    if !image_map::has_map(doc, node) {
         return None;
     }
-    with_image_box(page, node, |b| image_map::hit(doc, node, (x, y), image_rect(b))).flatten()
+    with_image_box(page, doc, node, |b| image_map::hit(doc, node, (x, y), image_rect(b))).flatten()
 }
 
 enum ControlAction {
@@ -3858,16 +3870,16 @@ fn activate_focused_control(tab: &Tab, path: &[usize], entry: &Entry, status: &L
 fn activate_focused_default(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
     let action = with_document(&tab.page, |doc| {
         let node = path_to_node(doc, path)?;
-        if link_focus::is_link(doc, node) {
-            let href = doc.get_attribute(node, "href")?;
-            return Some((link_action(doc, node, image_map::link_url(doc, href)), None));
-        }
-        if doc.is_html_element(node, "area") {
-            let image = tab.page.borrow().forms.map_area_image(doc, node)?;
-            with_image_box(&tab.page, image, |b| image_map::focus_bounds(doc, node, image_rect(b))).flatten()?;
+        let image = tab.page.borrow().forms.map_area_image(doc, node);
+        if let Some(image) = image {
+            with_image_box(&tab.page, doc, image, |b| image_map::focus_bounds(doc, node, image_rect(b))).flatten()?;
             let href = image_map::area_href(doc, image, node)?;
             let url = image_map::link_url(doc, href);
             return Some((link_action(doc, node, url), None));
+        }
+        if link_focus::is_link(doc, node) {
+            let href = doc.get_attribute(node, "href")?;
+            return Some((link_action(doc, node, image_map::link_url(doc, href)), None));
         }
         let rect = control_rect(&tab.page, node);
         let mut state = tab.page.borrow_mut();
@@ -5658,7 +5670,7 @@ fn click_default(
             if let Some(href) = doc.get_attribute(link, "href") {
                 let mut url = image_map::link_url(doc, href);
                 if doc.is_html_element(link, "a") && doc.is_html_element(hit, "img") && doc.has_attribute(hit, "ismap") {
-                    if let Some(suffix) = with_image_box(page, hit, |b| image_map::server_suffix(doc, hit, (x, y), image_rect(b))).flatten() {
+                    if let Some(suffix) = with_image_box(page, doc, hit, |b| image_map::server_suffix(doc, hit, (x, y), image_rect(b))).flatten() {
                         url.push_str(&suffix);
                     }
                 }
