@@ -125,7 +125,7 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
 }
 
 fn visible_target(doc: &Document, node: NodeId) -> bool {
-    (node as usize) < doc.node_count() && doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+    doc.is_live_node(node) && doc.is_connected(node)
         && disclosure_visible(doc, node)
 }
 
@@ -258,7 +258,7 @@ impl LiveForms {
                 }
             }
             for (&node, files) in &delta.files {
-                if (node as usize) < doc.node_count() && doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+                if doc.is_live_node(node) && doc.is_connected(node)
                     && doc.is_input_type(node, "file") && !is_disabled(&doc, node)
                 {
                     doc.set_selected_files(node, files.clone());

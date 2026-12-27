@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use donnatella_css::logical::PhysicalSide;
-use donnatella_dom::{DOCUMENT_NODE, Document, NodeId, TemporalInputKind};
+use donnatella_dom::{Document, NodeId, TemporalInputKind};
 use donnatella_js::{JsEngine, UiEvent};
 use gtk4::gdk::Key;
 
@@ -394,8 +394,7 @@ impl State {
 }
 
 fn interactive(doc: &Document, node: NodeId) -> bool {
-    (node as usize) < doc.node_count()
-        && doc.is_in_subtree(node, DOCUMENT_NODE)
+    doc.is_live_node(node) && doc.is_connected(node)
         && crate::form_state::disclosure_visible(doc, node)
         && doc.dialog_allows_interaction(node)
 }

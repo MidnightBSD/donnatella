@@ -9,14 +9,25 @@ use crate::forms::{form_owner, is_disabled, options, UploadedFile};
 
 pub(crate) type NodePath = Vec<usize>;
 
+// Child indices describe the DOM route. A shadow root is reached through its
+// host rather than a light-tree child position.
+const SHADOW_ROOT_STEP: usize = usize::MAX;
+
 pub(crate) fn node_path(doc: &Document, mut node: NodeId) -> NodePath {
     let mut path = Vec::new();
-    while let Some(parent) = doc.parent(node) {
-        let Some(index) = doc.children(parent).iter().position(|&child| child == node) else {
+    loop {
+        if let Some(host) = doc.shadow_host(node) {
+            path.push(SHADOW_ROOT_STEP);
+            node = host;
+        } else if let Some(parent) = doc.parent(node) {
+            let Some(index) = doc.children(parent).iter().position(|&child| child == node) else {
+                break;
+            };
+            path.push(index);
+            node = parent;
+        } else {
             break;
-        };
-        path.push(index);
-        node = parent;
+        }
     }
     path.reverse();
     path
@@ -25,7 +36,11 @@ pub(crate) fn node_path(doc: &Document, mut node: NodeId) -> NodePath {
 pub(crate) fn path_to_node(doc: &Document, path: &[usize]) -> Option<NodeId> {
     let mut node = DOCUMENT_NODE;
     for &index in path {
-        node = *doc.children(node).get(index)?;
+        node = if index == SHADOW_ROOT_STEP {
+            doc.shadow_root(node)?.node
+        } else {
+            *doc.children(node).get(index)?
+        };
     }
     Some(node)
 }
@@ -93,7 +108,7 @@ pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
     if !doc.dialog_allows_interaction(node) {
         return false;
     }
-    while let Some(parent) = doc.parent(node) {
+    while let Some(parent) = doc.flat_parent(node) {
         if doc.is_html_element(parent, "details") && !doc.has_attribute(parent, "open")
             && doc.details_summary(parent) != Some(node)
         {
@@ -106,7 +121,7 @@ pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
         }
         node = parent;
     }
-    true
+    node == DOCUMENT_NODE
 }
 
 pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
@@ -114,8 +129,7 @@ pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
 }
 
 pub(crate) fn temporal_picker_allowed(doc: &Document, node: NodeId) -> bool {
-    (node as usize) < doc.node_count()
-        && doc.is_in_subtree(node, DOCUMENT_NODE)
+    doc.is_live_node(node) && doc.is_connected(node)
         && doc.temporal_input_kind(node).is_some()
         && disclosure_visible(doc, node)
         && !is_disabled(doc, node)
@@ -314,7 +328,7 @@ impl FormState {
     }
 
     pub(crate) fn choose_color(&mut self, doc: &mut Document, node: NodeId, color: donnatella_css::Color) -> bool {
-        if (node as usize) >= doc.node_count() || !doc.is_in_subtree(node, DOCUMENT_NODE)
+        if !doc.is_live_node(node) || !doc.is_connected(node)
             || !disclosure_visible(doc, node) || is_disabled(doc, node)
         {
             return false;
@@ -621,6 +635,27 @@ mod tests {
 #[cfg(test)]
 mod disclosure_tests {
     use super::*;
+
+    #[test]
+    fn input_paths_and_visibility_cross_closed_shadow_roots() {
+        let html = "<dialog id=d><div id=host><template shadowrootmode=closed>
+            <input id=inside><slot name=shown></slot></template>
+            <input id=slotted slot=shown><input id=unassigned></div></dialog>";
+        let mut doc = donnatella_html::parse(html);
+        doc.show_dialog(doc.get_element_by_id("d").unwrap(), true).unwrap();
+        let host = doc.get_element_by_id("host").unwrap();
+        let root = doc.shadow_root(host).unwrap().node;
+        let inside = doc.get_element_by_id_in_tree(root, "inside").unwrap();
+        let slotted = doc.get_element_by_id("slotted").unwrap();
+        let unassigned = doc.get_element_by_id("unassigned").unwrap();
+
+        assert!(disclosure_visible(&doc, inside));
+        assert!(disclosure_visible(&doc, slotted));
+        assert!(!disclosure_visible(&doc, unassigned));
+        let path = node_path(&doc, inside);
+        let rebuilt = donnatella_html::parse(html);
+        assert_eq!(rebuilt.get_attribute(path_to_node(&rebuilt, &path).unwrap(), "id"), Some("inside"));
+    }
 
     #[test]
     fn rapid_disclosure_activations_coalesce_until_acknowledged() {

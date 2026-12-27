@@ -1649,8 +1649,19 @@ matched 23. Both new matches cover border gaps.
   and 8 of 23, respectively.
   Both newly failing reassignment fixtures pass with explicit ID lookups in
   place of the unsupported named window globals. Linked shadow stylesheets,
-  shadow stylesheet imports, `:host-context()`, `::part()`, and event
-  retargeting remain open.
+  shadow stylesheet imports, `:host-context()`, and `::part()` remain open.
+- Script-created events and browser input use shadow-aware propagation with
+  capture and bubble phases, slot traversal, host retargeting, and filtered
+  `composedPath()` for closed roots. The path is fixed for a dispatch even
+  when a listener moves its target. GTK verified trusted clicks inside closed
+  roots in both a top-level document and a same-origin iframe, with form
+  submission after the click. A focused harness at WPT revision `078ddfbdf`
+  passed 69 of 83 event cases across nine fixtures with explicit ID lookups
+  and equivalent `appendChild` calls where required. All 14 failures depend
+  on unavailable `MouseEvent` or `FocusEvent` constructors. Related-target
+  retargeting, `slotchange` dispatch, and integration of specialized events
+  such as `ToggleEvent` remain open. The 92 shadow reftests retained the same
+  29 passes.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

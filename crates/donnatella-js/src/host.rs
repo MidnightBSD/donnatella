@@ -20,6 +20,19 @@ pub type Loader = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 /// The front end captures a form's data and destination from the live DOM.
 pub type FormSubmitHandler = Rc<dyn Fn(&Document, NodeId, Option<NodeId>)>;
 
+#[derive(Trace, Finalize)]
+struct EventListener {
+    #[unsafe_ignore_trace]
+    id: u64,
+    #[unsafe_ignore_trace]
+    node: NodeId,
+    #[unsafe_ignore_trace]
+    kind: String,
+    callback: JsValue,
+    capture: bool,
+    once: bool,
+}
+
 /// One registered `MediaQueryList` (see `observers.rs`). Listeners are
 /// traced so the GC keeps them alive.
 #[derive(Clone, Trace, Finalize)]
@@ -83,7 +96,9 @@ pub struct DomHost {
     node_identities: RefCell<HashMap<NodeId, Weak<crate::bindings::NodeIdentity>>>,
     /// (node, event type, listener) triples — a Vec in a GcRefCell so the GC can
     /// trace the listener `JsValue`s.
-    pub listeners: GcRefCell<Vec<(NodeId, String, JsValue, bool)>>,
+    listeners: GcRefCell<Vec<EventListener>>,
+    #[unsafe_ignore_trace]
+    next_listener: Cell<u64>,
     /// (id, deadline, callback, repeat_ms) — `repeat_ms` Some = setInterval.
     #[unsafe_ignore_trace]
     pub timers: RefCell<Vec<(u64, Instant, JsValue, Option<u64>)>>,
@@ -192,6 +207,7 @@ impl DomHost {
             doc: Rc::new(RefCell::new(doc)),
             node_identities: RefCell::new(HashMap::new()),
             listeners: GcRefCell::new(Vec::new()),
+            next_listener: Cell::new(0),
             timers: RefCell::new(Vec::new()),
             next_timer: Cell::new(1),
             focused: Cell::new(None),
@@ -255,26 +271,48 @@ impl DomHost {
         self.layout_stale.set(true);
     }
 
-    pub fn add_listener(&self, node: NodeId, ty: &str, f: JsValue, once: bool) {
-        let mut listeners = self.listeners.borrow_mut();
-        if !listeners.iter().any(|(n, t, x, _)| *n == node && t == ty && same_value(x, &f)) {
-            listeners.push((node, ty.to_string(), f, once));
+    pub(crate) fn add_listener(&self, node: NodeId, kind: &str, callback: JsValue, capture: bool, once: bool) {
+        if !callback.is_object() {
+            return;
         }
+        let mut listeners = self.listeners.borrow_mut();
+        if listeners.iter().any(|entry| {
+            entry.node == node && entry.kind == kind && entry.capture == capture
+                && same_value(&entry.callback, &callback)
+        }) {
+            return;
+        }
+        let id = self.next_listener.get();
+        self.next_listener.set(id + 1);
+        listeners.push(EventListener { id, node, kind: kind.into(), callback, capture, once });
         self.mark_dirty();
     }
 
-    pub fn remove_listener(&self, node: NodeId, ty: &str, f: &JsValue) {
-        self.listeners
-            .borrow_mut()
-            .retain(|(n, t, x, _)| !(*n == node && t == ty && same_value(x, f)));
+    pub(crate) fn remove_listener(&self, node: NodeId, kind: &str, callback: &JsValue, capture: bool) {
+        self.listeners.borrow_mut().retain(|entry| {
+            !(entry.node == node && entry.kind == kind && entry.capture == capture
+                && same_value(&entry.callback, callback))
+        });
     }
 
-    pub fn listeners_for(&self, node: NodeId, ty: &str) -> Vec<JsValue> {
+    pub(crate) fn listener_ids(&self, node: NodeId, kind: &str, capture: Option<bool>) -> Vec<u64> {
+        self.listeners.borrow().iter().filter(|entry| {
+            entry.node == node && entry.kind == kind && capture.is_none_or(|value| entry.capture == value)
+        }).map(|entry| entry.id).collect()
+    }
+
+    pub(crate) fn take_listener(&self, id: u64) -> Option<JsValue> {
         let mut listeners = self.listeners.borrow_mut();
-        let found = listeners.iter().filter(|(n, t, _, _)| *n == node && t == ty)
-            .map(|(_, _, f, _)| f.clone()).collect();
-        listeners.retain(|(n, t, _, once)| !(*n == node && t == ty && *once));
-        found
+        let index = listeners.iter().position(|entry| entry.id == id)?;
+        if listeners[index].once {
+            Some(listeners.remove(index).callback.clone())
+        } else {
+            Some(listeners[index].callback.clone())
+        }
+    }
+
+    pub fn listeners_for(&self, node: NodeId, kind: &str) -> Vec<JsValue> {
+        self.listener_ids(node, kind, None).into_iter().filter_map(|id| self.take_listener(id)).collect()
     }
 
     pub(crate) fn element_handler(&self, node: NodeId, event: &str) -> JsValue {

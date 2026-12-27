@@ -879,6 +879,7 @@ pub fn dispatch_event(
     if node != DOCUMENT_NODE {
         listeners.extend(host.listeners_for(DOCUMENT_NODE, ty));
     }
+    listeners.extend(host.listeners_for(hashchange::WINDOW_TARGET, ty));
     call_event_listeners(ctx, host, node, ty, listeners)?;
     if node == DOCUMENT_NODE && ty == "load" {
         call_window_onload(ctx, host)?;
@@ -908,11 +909,8 @@ fn call_window_onload(ctx: &mut Context, host: &Rc<DomHost>) -> JsResult<()> {
 }
 
 /// Dispatch a script-created event object (`dispatchEvent(event)`). Sets
-/// `target`/`currentTarget`, calls the listeners registered for the event's
-/// type on `node` and the document, and returns whether the event was not
-/// canceled (the spec's dispatchEvent return value). `window` selects the
-/// global object as the target (window.dispatchEvent) instead of the node's
-/// wrapper.
+/// its propagation path and returns whether its default action is allowed.
+/// `window` starts dispatch at the realm's global object.
 pub fn dispatch_event_object(
     ctx: &mut Context,
     host: &Rc<DomHost>,
@@ -920,37 +918,8 @@ pub fn dispatch_event_object(
     event: &JsObject,
     window: bool,
 ) -> JsResult<bool> {
-    let ty = event
-        .get(js_string!("type"), ctx)?
-        .to_string(ctx)?
-        .to_std_string_escaped();
-    let target = if window {
-        JsValue::from(ctx.global_object())
-    } else if node == DOCUMENT_NODE {
-        // Use the cached document wrapper so `e.target === document` holds.
-        match &*host.document_obj.borrow() {
-            Some(d) => JsValue::from(d.clone()),
-            None => JsValue::from(bindings::document_object(host, ctx)?),
-        }
-    } else {
-        JsValue::from(bindings::element_obj(host, node, ctx)?)
-    };
-    event.set(js_string!("target"), target.clone(), true, ctx)?;
-    let mut listeners = host.listeners_for(node, &ty);
-    if node != DOCUMENT_NODE {
-        listeners.extend(host.listeners_for(DOCUMENT_NODE, &ty));
-    }
-    for f in listeners {
-        event.set(js_string!("currentTarget"), target.clone(), true, ctx)?;
-        if let Some(c) = f.as_callable() {
-            // one failing listener must not stop the others (browser behavior)
-            if let Err(e) = c.call(&target, &[JsValue::from(event.clone())], ctx) {
-                report_error(host, ctx, &e);
-            }
-        }
-    }
-    event.set(js_string!("currentTarget"), JsValue::null(), true, ctx)?;
-    Ok(!event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
+    let target = if window { hashchange::WINDOW_TARGET } else { node };
+    events::dispatch_object(ctx, host, target, event)
 }
 
 /// Dispatch a cancelable click, returning whether its default was prevented.
@@ -963,42 +932,9 @@ pub(crate) fn dispatch_cancelable_event(
     ctx: &mut Context,
     host: &Rc<DomHost>,
     node: NodeId,
-    ty: &str,
+    ty: &'static str,
 ) -> JsResult<bool> {
-    use boa_engine::{object::FunctionObjectBuilder, NativeFunction};
-    let path = events::propagation_path(host, node, true);
-    let target = events::target_object(ctx, host, node)?;
-    let event = boa_engine::JsObject::with_null_proto();
-    event.create_data_property_or_throw(js_string!("type"), js_string!(ty), ctx)?;
-    event.create_data_property_or_throw(js_string!("target"), target.clone(), ctx)?;
-    event.create_data_property_or_throw(js_string!("cancelable"), true, ctx)?;
-    event.create_data_property_or_throw(js_string!("bubbles"), true, ctx)?;
-    event.create_data_property_or_throw(js_string!("defaultPrevented"), false, ctx)?;
-    let prevent = NativeFunction::from_copy_closure(|this, _, ctx| {
-        if let Some(event) = this.as_object() {
-            event.set(js_string!("defaultPrevented"), true, true, ctx)?;
-        }
-        Ok(JsValue::undefined())
-    });
-    let prevent = FunctionObjectBuilder::new(ctx.realm(), prevent).build();
-    event.create_data_property_or_throw(js_string!("preventDefault"), prevent, ctx)?;
-    for identity in path {
-        let location = identity.location();
-        let (host, id) = (&location.host, location.node);
-        let receiver = events::target_object(ctx, host, id)?;
-        event.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
-        let mut listeners = host.listeners_for(id, ty);
-        listeners.push(host.element_handler(id, ty));
-        for listener in listeners {
-            if let Some(callback) = listener.as_callable() {
-                if let Err(error) = callback.call(&receiver, &[JsValue::from(event.clone())], ctx) {
-                    report_error(host, ctx, &error);
-                }
-            }
-        }
-    }
-    event.set(js_string!("currentTarget"), JsValue::null(), true, ctx)?;
-    Ok(event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
+    events::dispatch_with_trust(ctx, host, node, UiEvent::cancelable(ty), events::EventDetail::None, false)
 }
 
 fn call_event_listeners(

@@ -970,6 +970,13 @@ fn ensure_preinsert(cap: &ElCap, child: NodeId, ctx: &mut Context) -> JsResult2<
     Ok(())
 }
 
+fn listener_capture(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<bool> {
+    match options.and_then(JsValue::as_object) {
+        Some(options) => Ok(options.get(js_string!("capture"), ctx)?.to_boolean()),
+        None => Ok(options.is_some_and(JsValue::to_boolean)),
+    }
+}
+
 fn listener_once(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<bool> {
     match options.and_then(JsValue::as_object) {
         Some(options) => Ok(options.get(js_string!("once"), ctx)?.to_boolean()),
@@ -980,8 +987,9 @@ fn listener_once(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<bool
 fn el_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
+        let capture = listener_capture(args.get(2), ctx)?;
         let once = listener_once(args.get(2), ctx)?;
-        cap.host.add_listener(cap.node, &ty, f.clone(), once);
+        cap.host.add_listener(cap.node, &ty, f.clone(), capture, once);
     }
     Ok(JsValue::undefined())
 }
@@ -989,7 +997,7 @@ fn el_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut 
 fn el_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        cap.host.remove_listener(cap.node, &ty, f);
+        cap.host.remove_listener(cap.node, &ty, f, listener_capture(args.get(2), ctx)?);
     }
     Ok(JsValue::undefined())
 }
@@ -2906,24 +2914,34 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
                 .build(),
             ctx,
         )?;
+        if name == "Event" {
+            for (name, phase) in [("NONE", 0), ("CAPTURING_PHASE", 1), ("AT_TARGET", 2), ("BUBBLING_PHASE", 3)] {
+                let key = js_string!(name);
+                let descriptor = PropertyDescriptor::builder().value(phase).enumerable(true).build();
+                function.define_property_or_throw(key.clone(), descriptor.clone(), ctx)?;
+                proto.define_property_or_throw(key, descriptor, ctx)?;
+            }
+        }
         ctx.register_global_property(
             js_string!(name),
             JsValue::from(function),
             Attribute::WRITABLE | Attribute::CONFIGURABLE,
         )?;
     }
+    crate::events::install_methods(&event_proto, ctx)?;
     ctx.insert_data(EventPrototypes { event: event_proto, custom: custom_proto });
     Ok(())
 }
 
-/// Read `{bubbles, cancelable}` from a constructor's options argument.
-fn event_options(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<(bool, bool)> {
+/// Read the common EventInit options in Web IDL dictionary order.
+fn event_options(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<(bool, bool, bool)> {
     let Some(obj) = options.and_then(JsValue::as_object) else {
-        return Ok((false, false));
+        return Ok((false, false, false));
     };
     let bubbles = obj.get(js_string!("bubbles"), ctx)?.to_boolean();
     let cancelable = obj.get(js_string!("cancelable"), ctx)?.to_boolean();
-    Ok((bubbles, cancelable))
+    let composed = obj.get(js_string!("composed"), ctx)?.to_boolean();
+    Ok((bubbles, cancelable, composed))
 }
 
 /// Shared `Event`/`CustomEvent` instance construction.
@@ -2934,6 +2952,7 @@ fn build_event_object(
     ty: &str,
     bubbles: bool,
     cancelable: bool,
+    composed: bool,
     detail: JsValue,
 ) -> JsResult2<JsValue> {
     let proto = ctx.get_data::<EventPrototypes>().map(|p| {
@@ -2949,7 +2968,7 @@ fn build_event_object(
     ev.create_data_property_or_throw(js_string!("type"), JsValue::from(JsString::from(ty)), ctx)?;
     ev.create_data_property_or_throw(js_string!("bubbles"), JsValue::from(bubbles), ctx)?;
     ev.create_data_property_or_throw(js_string!("cancelable"), JsValue::from(cancelable), ctx)?;
-    ev.create_data_property_or_throw(js_string!("composed"), JsValue::from(false), ctx)?;
+    ev.create_data_property_or_throw(js_string!("composed"), JsValue::from(composed), ctx)?;
     ev.create_data_property_or_throw(js_string!("defaultPrevented"), JsValue::from(false), ctx)?;
     ev.create_data_property_or_throw(js_string!("target"), JsValue::null(), ctx)?;
     ev.create_data_property_or_throw(js_string!("currentTarget"), JsValue::null(), ctx)?;
@@ -2978,8 +2997,7 @@ fn build_event_object(
         }),
         ctx,
     );
-    ev.create_data_property_or_throw(js_string!("stopPropagation"), stop.clone(), ctx)?;
-    ev.create_data_property_or_throw(js_string!("stopImmediatePropagation"), stop, ctx)?;
+    ev.create_data_property_or_throw(js_string!("stopPropagation"), stop, ctx)?;
     ev.create_data_property_or_throw(
         js_string!("initEvent"),
         nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
@@ -2993,18 +3011,18 @@ fn build_event_object(
 
 fn event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
-    let (bubbles, cancelable) = event_options(args.get(1), ctx)?;
-    build_event_object(ctx, cap, false, &ty, bubbles, cancelable, JsValue::undefined())
+    let (bubbles, cancelable, composed) = event_options(args.get(1), ctx)?;
+    build_event_object(ctx, cap, false, &ty, bubbles, cancelable, composed, JsValue::undefined())
 }
 
 fn custom_event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
-    let (bubbles, cancelable) = event_options(args.get(1), ctx)?;
+    let (bubbles, cancelable, composed) = event_options(args.get(1), ctx)?;
     let detail = match args.get(1).and_then(JsValue::as_object) {
         Some(options) => options.get(js_string!("detail"), ctx)?,
         None => JsValue::null(),
     };
-    build_event_object(ctx, cap, true, &ty, bubbles, cancelable, detail)
+    build_event_object(ctx, cap, true, &ty, bubbles, cancelable, composed, detail)
 }
 
 fn raf(_t: &JsValue, args: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3368,15 +3386,16 @@ fn window_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mu
     add_event_listener(args, cap, ctx, true)
 }
 
-fn listener_target(window: bool, kind: &str) -> NodeId {
-    if window && matches!(kind, "hashchange" | "popstate") { crate::hashchange::WINDOW_TARGET } else { DOCUMENT_NODE }
+fn listener_target(window: bool) -> NodeId {
+    if window { crate::hashchange::WINDOW_TARGET } else { DOCUMENT_NODE }
 }
 
 fn add_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
+        let capture = listener_capture(args.get(2), ctx)?;
         let once = listener_once(args.get(2), ctx)?;
-        cap.host.add_listener(listener_target(window, &ty), &ty, f.clone(), once);
+        cap.host.add_listener(listener_target(window), &ty, f.clone(), capture, once);
     }
     Ok(JsValue::undefined())
 }
@@ -3574,7 +3593,7 @@ fn window_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: 
 fn remove_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        cap.host.remove_listener(listener_target(window, &ty), &ty, f);
+        cap.host.remove_listener(listener_target(window), &ty, f, listener_capture(args.get(2), ctx)?);
     }
     Ok(JsValue::undefined())
 }

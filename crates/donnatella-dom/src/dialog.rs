@@ -73,8 +73,10 @@ impl Document {
 
     /// The top modal makes the rest of the document inert.
     pub fn dialog_allows_interaction(&self, node: NodeId) -> bool {
-        self.active_modal_dialog()
-            .is_none_or(|dialog| self.is_in_subtree(node, dialog))
+        self.active_modal_dialog().is_none_or(|dialog| {
+            self.is_live_node(node) && std::iter::successors(Some(node), |&node| self.flat_parent(node))
+                .any(|ancestor| ancestor == dialog)
+        })
     }
 
     pub fn can_show_dialog(&self, node: NodeId, modal: bool) -> Result<bool, &'static str> {

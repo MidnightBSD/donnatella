@@ -3042,3 +3042,67 @@ fn declarative_shadow_root_preserves_tree_boundaries_and_slot_assignments() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn shadow_events_follow_slots_and_hide_closed_root_entries() {
+    let mut engine = engine_with("<div id=host><button id=light></button></div>");
+    let ok = engine.eval(r#"
+        const host = document.getElementById('host');
+        const light = document.getElementById('light');
+        const root = host.attachShadow({mode: 'closed'});
+        root.innerHTML = '<slot></slot><button id="internal"></button>';
+        const slot = root.querySelector('slot');
+        const internal = root.getElementById('internal');
+        const visits = [];
+        const label = node => node === root ? 'root' : node === window ? 'window' : node.id || node.nodeName;
+        for (const node of [host, root, slot, light, internal, window]) {
+            for (const capture of [true, false]) {
+                node.addEventListener('probe', event => {
+                    visits.push([label(event.currentTarget), label(event.target), event.eventPhase,
+                        event.composedPath().slice(0, 3).map(label).join('/')].join(':'));
+                }, capture);
+            }
+        }
+        const inRoot = new Event('probe', {composed: true});
+        internal.dispatchEvent(inRoot);
+        const fromInternal = visits.splice(0).join(',');
+        const fromLight = new CustomEvent('probe', {bubbles: true});
+        light.dispatchEvent(fromLight);
+        const slotted = visits.splice(0).join(',');
+        const privateEvent = new Event('probe', {bubbles: true});
+        internal.dispatchEvent(privateEvent);
+        fromInternal === 'window:host:1:host/BODY/HTML,host:host:2:host/BODY/HTML,root:internal:1:internal/root/host,internal:internal:2:internal/root/host,internal:internal:2:internal/root/host,host:host:2:host/BODY/HTML' &&
+        slotted === 'window:light:1:light/host/BODY,host:light:1:light/host/BODY,root:light:1:light/SLOT/root,SLOT:light:1:light/SLOT/root,light:light:2:light/host/BODY,light:light:2:light/host/BODY,SLOT:light:3:light/SLOT/root,root:light:3:light/SLOT/root,host:light:3:light/host/BODY,window:light:3:light/host/BODY' &&
+        visits.join(',') === 'root:internal:1:internal/root,internal:internal:2:internal/root,internal:internal:2:internal/root,root:internal:3:internal/root' &&
+        inRoot.target === host && inRoot.currentTarget === null && inRoot.eventPhase === 0 &&
+        inRoot.composedPath().length === 0 && privateEvent.target === null
+    "#).unwrap();
+    assert!(ok.to_boolean());
+}
+
+#[test]
+fn shadow_event_path_survives_mutation_and_rejects_recursive_dispatch() {
+    let mut engine = engine_with("<div id=host></div>");
+    let ok = engine.eval(r#"
+        const host = document.getElementById('host');
+        const root = host.attachShadow({mode:'open'});
+        root.innerHTML = '<button id="inner"></button>';
+        const inner = root.getElementById('inner');
+        const seen = [];
+        function skipped() { seen.push('removed'); }
+        root.addEventListener('click', skipped, true);
+        root.removeEventListener('click', skipped, {capture:true});
+        root.addEventListener('click', {
+            handleEvent(e) {
+                try { inner.dispatchEvent(e); } catch (error) { seen.push(error.name); }
+                document.body.appendChild(inner);
+                seen.push(e.composedPath().includes(root));
+            }
+        }, {capture:true, once:true});
+        host.addEventListener('click', e => seen.push(e.target === host && e.composedPath()[0] === inner));
+        inner.click();
+        inner.click();
+        seen.join(',') === 'InvalidStateError,true,true'
+    "#).unwrap();
+    assert!(ok.to_boolean());
+}
