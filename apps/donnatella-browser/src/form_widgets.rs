@@ -330,8 +330,8 @@ pub(crate) fn choose_files(
             };
             let (bytes, _) = match file.load_contents_future().await {
                 Ok(contents) => contents,
-                Err(_) => {
-                    callback(Err(format!("Could not read {name}.")));
+                Err(error) => {
+                    callback(Err(format!("Could not read {name}. {}", error.message())));
                     return;
                 }
             };

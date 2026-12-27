@@ -127,7 +127,9 @@ pub(super) fn reset_form(cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
     let canceled = crate::dispatch_cancelable_event(ctx, &cap.host, cap.node, "reset");
     cap.host.resetting_forms.borrow_mut().remove(&cap.node);
     if !canceled? {
-        cap.host.doc.borrow_mut().reset_form_outputs(cap.node);
+        let mut doc = cap.host.doc.borrow_mut();
+        doc.reset_form_outputs(cap.node);
+        doc.reset_form_files(cap.node);
         cap.host.mark_dirty();
     }
     Ok(())

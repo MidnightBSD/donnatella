@@ -1722,7 +1722,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         eprintln!("[donnatella] render tab={} phase=js css_bytes={}", tab_id, css.len());
         let submissions = Rc::new(ScriptSubmissions::default());
-        submissions.set_files(&request.forms);
         submissions.attach(&engine, true);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
         engine.set_requester(donnatella_js::network_requester(store()));
@@ -1804,7 +1803,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation)) => {
-                        submissions.set_files(&forms);
                         live.apply(&mut engine, &forms);
                         let canceled = page_runtime::activate(&mut engine, &activation);
                         let _ = engine.pump_timers();
@@ -1857,7 +1855,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         shown = seq;
         repaint = false;
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
-        submissions.set_files(&forms);
         live.apply(&mut engine, &forms);
         if size != (width, vh) {
             size = (width, vh);
@@ -2368,11 +2365,14 @@ fn submit_form(
     form: NodeId,
     submitter: Option<Submitter>,
 ) -> ControlAction {
-    // Scripted contexts validate before dispatching the submit event. A
-    // static child has no runtime to dispatch events or check constraints.
-    if !doc.scripting_enabled && !doc.form_submission_skips_validation(form, submitter.map(|button| button.node)) {
-        state.apply(doc);
-        if doc.form_controls(form).any(|node| doc.control_validation_fails(node)) {
+    state.apply(doc);
+    // Scripted contexts already applied file selections and validated before
+    // dispatching the submit event.
+    if !doc.scripting_enabled {
+        state.apply_selected_files(doc);
+        if !doc.form_submission_skips_validation(form, submitter.map(|button| button.node))
+            && doc.form_controls(form).any(|node| doc.control_validation_fails(node))
+        {
             return ControlAction::None;
         }
     }
@@ -2383,8 +2383,7 @@ fn submit_form(
             ControlAction::None
         };
     }
-    state.apply(doc);
-    submission_navigation(doc, form, submitter, false, &state.files)
+    submission_navigation(doc, form, submitter, false)
 }
 
 fn submission_navigation(
@@ -2392,13 +2391,12 @@ fn submission_navigation(
     form: NodeId,
     submitter: Option<Submitter>,
     allow_disabled_submitter: bool,
-    files: &HashMap<NodePath, Arc<[forms::UploadedFile]>>,
 ) -> ControlAction {
     if forms::exposes_password(doc, form, submitter) {
         return ControlAction::Blocked(PASSWORD_BLOCKED);
     }
     build_submission_with_files(doc, form, submitter, allow_disabled_submitter, |node| {
-        files.get(&node_path(doc, node)).map(|files| files.as_ref())
+        Some(doc.selected_files(node))
     }).map_or(ControlAction::None, |request| {
         let target = forms::submission_target(doc, form, submitter);
         navigation_action(doc, request, target)
@@ -2809,7 +2807,7 @@ enum ControlAction {
     Navigate { request: Submission, target: Option<String> },
     Refresh,
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
-    Upload { node: NodeId, path: NodePath, multiple: bool, accept: Option<String> },
+    Upload { node: NodeId, multiple: bool, accept: Option<String> },
     /// The submission was refused; the text says why.
     Blocked(&'static str),
 }
@@ -2843,7 +2841,6 @@ fn activate_control(
     } else if tag == "input" && ty == "file" {
         return ControlAction::Upload {
             node,
-            path: node_path(doc, node),
             multiple: doc.has_attribute(node, "multiple"),
             accept: doc.get_attribute(node, "accept").map(str::to_owned),
         };
@@ -2892,7 +2889,7 @@ fn perform_control_action(
                 rerender_page(&page);
             });
         }
-        ControlAction::Upload { path, multiple, accept, .. } => {
+        ControlAction::Upload { node, multiple, accept } => {
             let seq = page.borrow().navigation_seq;
             let page = Rc::downgrade(page);
             let status = status.clone();
@@ -2901,9 +2898,17 @@ fn perform_control_action(
                 if page.borrow().navigation_seq != seq {
                     return;
                 }
+                if !with_document(&page, |doc| {
+                    (node as usize) < doc.node_count()
+                        && doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+                        && doc.is_input_type(node, "file")
+                        && !is_disabled(doc, node)
+                }).unwrap_or(false) {
+                    return;
+                }
                 match result {
                     Ok(files) => {
-                        page.borrow_mut().forms.files.insert(path, files.into());
+                        page.borrow_mut().forms.files.insert(node, files.into());
                         rerender_page(&page);
                     }
                     Err(message) => status.set_label(&message),
@@ -3844,7 +3849,7 @@ fn choose_child_files(
             let state = page.borrow();
             let mut frames = state.child_frames(source).lock().unwrap();
             let Some(frame) = frames.child_mut(source.node()) else { return; };
-            frame.forms.files.insert(node_path(&frame.document, node), files);
+            frame.forms.files.insert(node, files);
         }
         repaint_child_controls(&page, &view, source);
     });

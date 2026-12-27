@@ -1217,6 +1217,9 @@ impl FrameContent {
         metrics: &donnatella_render::PangoMetrics,
     ) -> Option<FormPaint> {
         self.forms.apply(&mut doc);
+        if !self.scripted {
+            self.forms.apply_selected_files(&mut doc);
+        }
         self.forms.apply_output_resets(&mut doc);
         let tree = self.paint.layout(&doc, metrics);
         let extent = crate::embedded::ChildPaint::extent(&tree);

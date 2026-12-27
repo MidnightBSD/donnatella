@@ -1336,7 +1336,14 @@ matched 23. Both new matches cover border gaps.
   type and range fixtures. Native submission and the validity selectors
   use the same supported constraints. `:in-range` and `:out-of-range`
   reflect supported bounds, including a time range that wraps at midnight.
-  Pattern, step, and file checks remain open.
+  Required file inputs use the files chosen by the user. A markup
+  `value` cannot satisfy the constraint. The selected files supply the
+  multipart entries and the first basename appears under `C:\fakepath\`
+  in the input's script-visible value. Form reset and assignment of an
+  empty value clear the selection. GTK smoke tests verified required-file
+  blocking and the subsequent multipart payload in top-level and
+  sandboxed iframe forms. The `FileList` interface and pattern and step
+  checks remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

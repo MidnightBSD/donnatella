@@ -111,7 +111,6 @@ impl State {
                     suggest = edited;
                     effect
                 };
-                self.submissions.set_files(&self.forms);
                 self.live.apply_child(engine, &self.forms);
                 if interactive(&engine.host.doc.borrow(), node) {
                     let _ =
@@ -131,24 +130,9 @@ impl State {
                 Effect::None
             }
             Action::Files { node, files } => {
-                let mut doc = engine.host.doc.borrow_mut();
-                let accepted = interactive(&doc, node)
-                    && doc.is_html_element(node, "input")
-                    && input_type(&doc, node) == "file"
-                    && !is_disabled(&doc, node);
-                if accepted {
-                    if let Some(file) = files.first() {
-                        doc.set_attribute(node, "value", &file.name);
-                    } else {
-                        doc.remove_attribute(node, "value");
-                    }
-                    self.forms.files.insert(node_path(&doc, node), files);
-                    self.submissions.set_files(&self.forms);
-                }
-                drop(doc);
-                if accepted {
-                    let _ = engine.dispatch_ui_event(node, UiEvent::notification("input"));
-                    let _ = engine.dispatch_ui_event(node, UiEvent::notification("change"));
+                let doc = engine.host.doc.borrow();
+                if interactive(&doc, node) && doc.is_input_type(node, "file") && !is_disabled(&doc, node) {
+                    self.forms.files.insert(node, files);
                 }
                 Effect::None
             }
@@ -161,7 +145,6 @@ impl State {
             }
             Action::Key { .. } => Effect::None,
         };
-        self.submissions.set_files(&self.forms);
         self.live.apply_child(engine, &self.forms);
         // A scripted child paints the live DOM after the close event. Applying
         // the close request again to that snapshot would hide a dialog that an
@@ -372,6 +355,57 @@ fn key_value(key: Key) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_files_validate_submit_and_clear_in_a_scripted_child() {
+        let mut doc = donnatella_html::parse(
+            "<form id=f method=post action='/upload' enctype='multipart/form-data'>\
+             <input type=file id=file name=upload required value='markup.txt'></form>",
+        );
+        doc.set_url(Some("https://example.test/child".to_owned()));
+        let file = doc.get_element_by_id("file").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        state.submissions.attach(&engine, true);
+        engine.eval(r#"
+            var file = document.getElementById('file'), form = file.form, changes = [];
+            file.addEventListener('input', () => changes.push(file.value));
+            file.addEventListener('change', () => changes.push(form.checkValidity()));
+            form.requestSubmit();
+            if (!file.validity.valueMissing || file.value !== '') throw Error('markup is not a selection');
+        "#).unwrap();
+        assert!(state.submissions.take().is_none());
+
+        for name in ["first.txt", "second.txt"] {
+            let result = state.interact(&mut engine, Action::Files {
+                node: file,
+                files: Arc::from([UploadedFile {
+                    name: name.to_owned(),
+                    content_type: "text/plain".to_owned(),
+                    bytes: b"fixture contents".to_vec(),
+                }]),
+            });
+            assert_eq!(result.document.selected_files(file)[0].name, name);
+            engine.eval("form.requestSubmit()").unwrap();
+            let Some(crate::ControlAction::Navigate { request: crate::forms::Submission::Post { body, .. }, .. }) =
+                state.submissions.take() else { panic!("selected file should permit submission"); };
+            let body = String::from_utf8(body).unwrap();
+            assert!(body.contains(&format!("filename=\"{name}\"")) && body.contains("fixture contents"));
+        }
+        assert!(engine.eval(r#"
+            changes.join('|') === 'C:\\fakepath\\first.txt|true|C:\\fakepath\\second.txt|true'
+        "#).unwrap().to_boolean());
+        engine.eval(r#"
+            form.reset();
+            try { file.value = 'forged.txt'; throw Error('assignment succeeded'); }
+            catch (error) { if (error.name !== 'InvalidStateError') throw error; }
+            form.requestSubmit();
+            if (!file.validity.valueMissing || file.value !== '') throw Error('reset did not clear selection');
+        "#).unwrap();
+        state.interact(&mut engine, Action::Focus(None));
+        assert!(engine.host.doc.borrow().selected_files(file).is_empty());
+        assert!(state.submissions.take().is_none());
+    }
 
     #[test]
     fn a_dialog_reopened_by_its_close_handler_stays_visible_in_child_snapshots() {

@@ -10,14 +10,13 @@ use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 
 use crate::form_state::{disclosure_visible, hit_control, node_path, path_to_node, FormState, NodePath};
-use crate::forms::{UploadedFile, form_owner, is_disabled, is_submit_button, options};
+use crate::forms::{form_owner, is_disabled, is_submit_button, options};
 use crate::{ControlAction, submission_navigation};
 
 /// Browser glue for capturing a scripted submission before the script can
 /// change the form again. Only the pending navigation leaves the worker.
 #[derive(Default)]
 pub(crate) struct ScriptSubmissions {
-    files: RefCell<HashMap<NodePath, Arc<[UploadedFile]>>>,
     pending: RefCell<Option<ControlAction>>,
 }
 
@@ -25,17 +24,12 @@ impl ScriptSubmissions {
     pub(crate) fn attach(self: &Rc<Self>, engine: &JsEngine, allowed: bool) {
         let state = self.clone();
         engine.set_form_submitter(allowed, Rc::new(move |doc, form, button| {
-            let files = state.files.borrow();
             let submitter = button.map(|node| crate::forms::Submitter { node, image_coordinates: (0, 0) });
-            let action = submission_navigation(doc, form, submitter, true, &files);
+            let action = submission_navigation(doc, form, submitter, true);
             if !matches!(action, ControlAction::None) {
                 *state.pending.borrow_mut() = Some(action);
             }
         }));
-    }
-
-    pub(crate) fn set_files(&self, forms: &FormState) {
-        self.files.borrow_mut().clone_from(&forms.files);
     }
 
     pub(crate) fn take(&self) -> Option<ControlAction> {
@@ -176,12 +170,15 @@ impl LiveForms {
                     set_flag(&mut doc, option, "selected", selected);
                 }
             }
+            for &node in self.applied.files.keys().filter(|node| !forms.files.contains_key(*node)) {
+                doc.clear_selected_files(node);
+            }
 
             let mut delta = forms.clone();
             delta.values.retain(|path, value| self.applied.values.get(path) != Some(value));
             delta.checked.retain(|path, checked| self.applied.checked.get(path) != Some(checked));
             delta.selections.retain(|path, chosen| self.applied.selections.get(path) != Some(chosen));
-            delta.files.retain(|path, _| !self.applied.files.contains_key(path));
+            delta.files.retain(|node, files| !self.applied.files.get(node).is_some_and(|old| Arc::ptr_eq(old, files)));
             delta.closed_dialogs.clear();
             delta.disclosure_open.retain(|path, open| self.applied.disclosure_open.get(path) != Some(open));
 
@@ -209,6 +206,15 @@ impl LiveForms {
                         .map(|option| (option.node, doc.has_attribute(option.node, "selected")))
                         .collect();
                     self.selections.entry(path.clone()).or_insert(before);
+                    events.push((node, UiEvent::notification("input")));
+                    events.push((node, UiEvent::notification("change")));
+                }
+            }
+            for (&node, files) in &delta.files {
+                if (node as usize) < doc.node_count() && doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+                    && doc.is_input_type(node, "file") && !is_disabled(&doc, node)
+                {
+                    doc.set_selected_files(node, files.clone());
                     events.push((node, UiEvent::notification("input")));
                     events.push((node, UiEvent::notification("change")));
                 }

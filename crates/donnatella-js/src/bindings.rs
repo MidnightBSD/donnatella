@@ -1371,6 +1371,11 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
             .unwrap_or_else(|| doc.text_content(cap.node).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
         return Ok(JsValue::from(JsString::from(value)));
     }
+    if doc.is_input_type(cap.node, "file") {
+        let value = doc.selected_files(cap.node).first()
+            .map_or_else(String::new, |file| format!("C:\\fakepath\\{}", file.name));
+        return Ok(JsString::from(value).into());
+    }
     let default = if doc.is_input_type(cap.node, "radio") || doc.is_input_type(cap.node, "checkbox") { "on" } else { "" };
     Ok(JsString::from(doc.get_attribute(cap.node, "value").unwrap_or(default)).into())
 }
@@ -1383,6 +1388,14 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
     let mut doc = cap.host.doc.borrow_mut();
     if doc.is_html_element(cap.node, "textarea") {
         doc.set_text_content(cap.node, &v);
+    } else if doc.is_input_type(cap.node, "file") {
+        if !v.is_empty() {
+            let error = JsNativeError::error()
+                .with_message("File input values can only be set to the empty string").into_opaque(ctx);
+            error.set(js_string!("name"), js_string!("InvalidStateError"), true, ctx)?;
+            return Err(JsError::from_opaque(JsValue::from(error)));
+        }
+        doc.clear_selected_files(cap.node);
     } else {
         doc.set_attribute(cap.node, "value", &v);
     }

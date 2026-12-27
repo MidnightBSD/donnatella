@@ -175,10 +175,11 @@ impl Document {
             Some("textarea") => !self.has_attribute(control, "readonly") && !self.form_control_disabled(control)
                 && self.text_content(control).is_empty(),
             Some("input") if self.is_input_type(control, "checkbox") => !self.has_attribute(control, "checked"),
+            Some("input") if self.is_input_type(control, "file") => self.selected_files(control).is_empty(),
             Some("input") => {
                 let kind = self.get_attribute(control, "type").unwrap_or_default().to_ascii_lowercase();
                 if self.has_attribute(control, "readonly") || self.form_control_disabled(control) || matches!(kind.as_str(),
-                    "hidden" | "button" | "reset" | "submit" | "image" | "color" | "range" | "file") {
+                    "hidden" | "button" | "reset" | "submit" | "image" | "color" | "range") {
                     return false;
                 }
                 let value = self.get_attribute(control, "value").unwrap_or_default();

@@ -1,6 +1,14 @@
 //! Form association and HTML output state shared by DOM bindings and the browser.
 
 use crate::{DOCUMENT_NODE, Document, Namespace, NodeId};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormFile {
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct OutputState {
@@ -8,6 +16,31 @@ pub(crate) struct OutputState {
 }
 
 impl Document {
+    /// Selected files originate in the browser's file chooser.
+    pub fn selected_files(&self, input: NodeId) -> &[FormFile] {
+        self.selected_files.get(&input).map_or(&[], |files| files.as_ref())
+    }
+
+    pub fn set_selected_files(&mut self, input: NodeId, files: Arc<[FormFile]>) {
+        if !files.is_empty() && self.is_input_type(input, "file") {
+            self.selected_files.insert(input, files);
+        } else {
+            self.clear_selected_files(input);
+        }
+    }
+
+    pub fn clear_selected_files(&mut self, input: NodeId) {
+        self.selected_files.remove(&input);
+    }
+
+    pub fn reset_form_files(&mut self, form: NodeId) {
+        let controls: Vec<_> = self.selected_files.keys().copied()
+            .filter(|&input| self.form_owner(input) == Some(form)).collect();
+        for input in controls {
+            self.clear_selected_files(input);
+        }
+    }
+
     /// Whether this HTML element can be associated with a label.
     pub fn is_labelable(&self, node: NodeId) -> bool {
         if self.element_namespace(node) != Some(&Namespace::Html) {

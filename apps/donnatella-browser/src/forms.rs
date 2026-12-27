@@ -33,14 +33,7 @@ pub(crate) struct Submitter {
     pub(crate) image_coordinates: (u32, u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UploadedFile {
-    pub(crate) name: String,
-    pub(crate) content_type: String,
-    pub(crate) bytes: Vec<u8>,
-}
-
-pub(crate) use donnatella_dom::SelectOption;
+pub(crate) use donnatella_dom::{FormFile as UploadedFile, SelectOption};
 
 fn html_name(doc: &Document, node: NodeId) -> Option<&str> {
     match doc.kind(node) {

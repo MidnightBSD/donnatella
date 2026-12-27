@@ -136,7 +136,7 @@ pub(crate) struct FormState {
     pub(crate) closed_dialogs: HashMap<NodePath, DialogClose>,
     dialog_close_sequence: u64,
     pub(crate) selections: HashMap<NodePath, HashSet<NodePath>>,
-    pub files: HashMap<NodePath, Arc<[UploadedFile]>>,
+    pub files: HashMap<NodeId, Arc<[UploadedFile]>>,
 }
 
 impl FormState {
@@ -343,7 +343,8 @@ impl FormState {
         self.values.retain(|path, _| keep(path));
         self.checked.retain(|path, _| keep(path));
         self.selections.retain(|path, _| keep(path));
-        self.files.retain(|path, _| keep(path));
+        self.files.retain(|&node, _| (node as usize) < doc.node_count()
+            && form_owner(doc, node) != Some(form));
         self.output_resets.retain(|path, _| keep(path));
         self.output_resets.extend(doc.form_controls(form)
             .filter(|&node| doc.is_html_element(node, "output"))
@@ -361,6 +362,14 @@ impl FormState {
     pub fn apply(&self, doc: &mut Document) {
         self.apply_disclosures(doc);
         self.apply_other_controls(doc);
+    }
+
+    pub(crate) fn apply_selected_files(&self, doc: &mut Document) {
+        for (&node, files) in &self.files {
+            if (node as usize) < doc.node_count() {
+                doc.set_selected_files(node, files.clone());
+            }
+        }
     }
 
     pub(crate) fn apply_disclosures(&self, doc: &mut Document) {
@@ -419,11 +428,6 @@ impl FormState {
                     let active = selected.contains(&node_path(doc, choice.node));
                     set_boolean(doc, choice.node, "selected", active);
                 }
-            }
-        }
-        for (path, files) in &self.files {
-            if let (Some(node), Some(file)) = (path_to_node(doc, path), files.first()) {
-                doc.set_attribute(node, "value", &file.name);
             }
         }
         if let Some(node) = self.focus_target(doc) {

@@ -34,6 +34,7 @@ pub struct Document {
     pub(crate) modal_dialogs: Vec<NodeId>,
     pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
     pub(crate) custom_form_errors: BTreeMap<NodeId, String>,
+    pub(crate) selected_files: BTreeMap<NodeId, std::sync::Arc<[crate::FormFile]>>,
     pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
     /// Whether this document was parsed as XML rather than HTML.
@@ -78,6 +79,7 @@ impl Document {
             modal_dialogs: Vec::new(),
             output_states: BTreeMap::new(),
             custom_form_errors: BTreeMap::new(),
+            selected_files: BTreeMap::new(),
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
             is_xml: false,
@@ -421,6 +423,7 @@ impl Document {
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
             if let Some(state) = source.output_states.remove(&id) { self.output_states.insert(mapped, state); }
             if let Some(message) = source.custom_form_errors.remove(&id) { self.custom_form_errors.insert(mapped, message); }
+            if let Some(files) = source.selected_files.remove(&id) { self.selected_files.insert(mapped, files); }
             if let Some(value) = source.dialog_return_values.remove(&id) { self.dialog_return_values.insert(mapped, value); }
         }
         source.open_dialogs.retain(|id| !seen.contains(id));
@@ -558,6 +561,9 @@ impl Document {
         } else if name_lc == "name" {
             self.enforce_details_group(id, false);
         }
+        if name_lc == "type" && !self.is_input_type(id, "file") {
+            self.selected_files.remove(&id);
+        }
         replaced
     }
 
@@ -571,6 +577,9 @@ impl Document {
                 }
                 if name_lc == "open" && self.is_html_element(id, "dialog") {
                     self.forget_open_dialog(id);
+                }
+                if name_lc == "type" {
+                    self.selected_files.remove(&id);
                 }
                 return true;
             }

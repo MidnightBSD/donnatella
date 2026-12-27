@@ -2463,7 +2463,11 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
                     };
                     (ControlKind::Button, doc.get_attribute(node, "value").unwrap_or(fallback).to_owned())
                 }
-                "file" => (ControlKind::Button, "Choose file".to_owned()),
+                "file" => {
+                    let label = doc.selected_files(node).first()
+                        .map_or_else(|| "Choose file".to_owned(), |file| file.name.clone());
+                    (ControlKind::Button, label)
+                }
                 "image" => (ControlKind::Text, value.to_owned()),
                 _ => (ControlKind::Field { size: 20 }, value.to_owned()),
             }

@@ -36,6 +36,7 @@ pub use document::{Document, SubtreeTransfer, TransferError};
 pub use dialog::DialogCloseMode;
 pub use directionality::Directionality;
 pub use fragment::IndicatedPart;
+pub use forms::FormFile;
 pub use gauge::{Meter, MeterRegion, Progress};
 pub use microsyntax::parse_html_integer;
 pub use node::{Attribute, Namespace, Node, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
