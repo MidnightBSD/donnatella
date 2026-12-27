@@ -2792,3 +2792,46 @@ fn select_and_option_values_track_live_selection_and_reset_to_current_markup() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn select_collection_mutations_preserve_option_order_and_element_identity() {
+    let mut engine = engine_with(r#"
+        <select id=s><optgroup id=g><option id=a>A</option><option id=b>B</option></optgroup></select>
+    "#);
+    let result = engine.eval(r#"
+        const [s, g, a, b] = ['s', 'g', 'a', 'b'].map(id => document.getElementById(id));
+        const options = s.options;
+        if (!(s instanceof HTMLSelectElement) || !(options instanceof HTMLOptionsCollection) ||
+            !document.body.contains(s) || s.type !== 'select-one' || s.namedItem('b') !== b)
+            throw Error('select wrapper');
+        b.selected = true;
+        s.add(b, a);
+        if (s[0] !== b || s.selectedIndex !== 0 || b.parentNode !== g) throw Error('reorder selected option');
+        s.selectedIndex = -1;
+        s.add(a, b);
+        if (s.selectedIndex !== -1) throw Error('reorder without a selection');
+        s.length = 4;
+        if (options.length !== 4 || options[2].parentNode !== s || s.value !== 'A') throw Error('length growth');
+        const c = new Option('C', 'c');
+        options[1] = c;
+        if (s.item(1) !== c || c.parentNode !== g || b.parentNode !== null) throw Error('replace in optgroup');
+        const d = new Option('D', 'd');
+        s[5] = d;
+        if (s[5] !== d || s.length !== 6 || s[4].value !== '') throw Error('indexed growth');
+        s[1] = null;
+        if (c.parentNode !== null || s[0] !== a) throw Error('indexed deletion');
+        options.length = 1;
+        if (s.length !== 1 || s.firstElementChild !== g) throw Error('length truncation');
+        try {
+            s.add(c, d);
+            throw Error('accepted a detached reference');
+        } catch (error) {
+            if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error;
+        }
+        s.remove(0);
+        if (s.length !== 0 || s.parentNode !== document.body || g.parentNode !== s) throw Error('remove option');
+        s.remove();
+        s.parentNode === null && document.getElementById('s') === null
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

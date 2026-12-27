@@ -257,7 +257,7 @@ fn intersection_observer_ctor(
     if let Some(options) = args.get(1).and_then(|o| o.as_object()) {
         let root_value = options.get(js_string!("root"), ctx)?;
         if !root_value.is_null_or_undefined() {
-            root = js_to_node_in(&root_value, &cap.host);
+            root = js_to_node_in(&root_value, &cap.host, ctx);
         }
         let margin = options.get(js_string!("rootMargin"), ctx)?;
         if let Some(s) = margin.as_string() {
@@ -347,7 +347,7 @@ fn io_method(
     match *name {
         "observe" => {
             if let Some(target) = args.first().and_then(|v| v.as_object()) {
-                if js_to_node_in(&JsValue::from(target.clone()), &cap.host).is_some()
+                if js_to_node_in(&JsValue::from(target.clone()), &cap.host, ctx).is_some()
                     && !entry.targets.iter().any(|t| JsObject::equals(t, &target))
                 {
                     entry.targets.push(target);
@@ -425,7 +425,7 @@ fn ro_method(
     match *name {
         "observe" => {
             if let Some(target) = args.first().and_then(|v| v.as_object()) {
-                if js_to_node_in(&JsValue::from(target.clone()), &cap.host).is_some()
+                if js_to_node_in(&JsValue::from(target.clone()), &cap.host, ctx).is_some()
                     && !entry.targets.iter().any(|t| JsObject::equals(t, &target))
                 {
                     entry.targets.push(target);
@@ -579,6 +579,6 @@ pub(crate) fn intersection_entry_object(
 }
 
 /// Look up an observed target's NodeId.
-pub(crate) fn target_node(host: &Rc<DomHost>, target: &JsObject) -> Option<NodeId> {
-    js_to_node_in(&JsValue::from(target.clone()), host)
+pub(crate) fn target_node(host: &Rc<DomHost>, target: &JsObject, ctx: &mut Context) -> Option<NodeId> {
+    js_to_node_in(&JsValue::from(target.clone()), host, ctx)
 }

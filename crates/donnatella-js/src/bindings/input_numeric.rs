@@ -11,7 +11,7 @@ use super::{
 pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
     for (name, down) in [("stepUp", false), ("stepDown", true)] {
         let method = NativeFunction::from_copy_closure(move |this, args, ctx| {
-            let (host, node) = receiver(this, Interface::Input)?;
+            let (host, node) = receiver(this, Interface::Input, ctx)?;
             let count = match args.first() {
                 Some(arg) if !arg.is_undefined() => arg.to_i32(ctx)?,
                 _ => 1,
@@ -45,13 +45,13 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
         )?;
     }
 
-    let get = NativeFunction::from_fn_ptr(|this, _, _| {
-        let (host, node) = receiver(this, Interface::Input)?;
+    let get = NativeFunction::from_fn_ptr(|this, _, ctx| {
+        let (host, node) = receiver(this, Interface::Input, ctx)?;
         let value = host.doc.borrow().numeric_input_as_number(node);
         Ok(value.unwrap_or(f64::NAN).into())
     });
     let set = NativeFunction::from_fn_ptr(|this, args, ctx| {
-        let (host, node) = receiver(this, Interface::Input)?;
+        let (host, node) = receiver(this, Interface::Input, ctx)?;
         let number = args.first().cloned().unwrap_or_default().to_number(ctx)?;
         if number.is_infinite() {
             return Err(JsNativeError::typ()
@@ -75,7 +75,7 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
     install_accessor(prototype, "valueAsNumber", get, set, ctx)?;
 
     let get = NativeFunction::from_fn_ptr(|this, _, ctx| {
-        let (host, node) = receiver(this, Interface::Input)?;
+        let (host, node) = receiver(this, Interface::Input, ctx)?;
         let millis = host.doc.borrow().input_date_millis(node);
         let Some(millis) = millis else {
             return Ok(JsValue::null());
@@ -84,7 +84,7 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
         Ok(date.construct(&[(millis as f64).into()], None, ctx)?.into())
     });
     let set = NativeFunction::from_fn_ptr(|this, args, ctx| {
-        let (host, node) = receiver(this, Interface::Input)?;
+        let (host, node) = receiver(this, Interface::Input, ctx)?;
         if !host.doc.borrow().has_date_input_value(node) {
             return Err(crate::dom_exception::new_error(
                 "InvalidStateError",

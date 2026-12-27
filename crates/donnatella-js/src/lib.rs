@@ -438,7 +438,7 @@ impl JsEngine {
                 let mut notifications = Vec::new();
                 let mut new_last = entry.last.clone();
                 for target in &entry.targets {
-                    let Some(node) = observers::target_node(&self.host, target) else {
+                    let Some(node) = observers::target_node(&self.host, target, &mut self.ctx) else {
                         continue;
                     };
                     let (bounding, intersection) = match boxes.get(&node) {
@@ -554,7 +554,7 @@ impl JsEngine {
                 let mut notifications = Vec::new();
                 let mut new_last = entry.last.clone();
                 for target in &entry.targets {
-                    let Some(node) = observers::target_node(&self.host, target) else {
+                    let Some(node) = observers::target_node(&self.host, target, &mut self.ctx) else {
                         continue;
                     };
                     let (w, h) = boxes

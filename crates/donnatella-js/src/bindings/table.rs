@@ -242,6 +242,7 @@ enum Collection {
     Bodies,
     DatalistOptions,
     SelectOptions,
+    SelectElement,
     SelectedOptions,
     Labels,
     Forms,
@@ -271,6 +272,10 @@ fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
 impl Collection {
     fn is_node_list(&self) -> bool {
         matches!(self, Self::Labels | Self::NamedFormControls(_))
+    }
+
+    fn writable_indices(&self) -> bool {
+        matches!(self, Self::SelectOptions | Self::SelectElement)
     }
 
     fn members(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
@@ -311,7 +316,7 @@ impl Collection {
                 .filter(|&node| html_name(doc, node) == Some("option"))
                 .collect();
         }
-        if matches!(self, Self::SelectOptions) {
+        if self.writable_indices() {
             return doc.select_option_nodes(root);
         }
         if matches!(self, Self::SelectedOptions) {
@@ -362,6 +367,14 @@ struct CollectionBinding {
 }
 
 impl CollectionBinding {
+    fn for_target(target: &JsObject) -> Self {
+        if let Some(collection) = target.downcast_ref::<Self>() {
+            return collection.clone();
+        }
+        let data = target.downcast_ref::<ElementData>().expect("select proxy data");
+        Self { cap: ElCap::from_data(&data).capture(), kind: Collection::SelectElement }
+    }
+
     fn members(&self) -> Vec<NodeId> {
         let cap = self.cap.resolved();
         let members = self.kind.members(&cap.host.doc.borrow(), cap.node);
@@ -369,7 +382,7 @@ impl CollectionBinding {
     }
 
     fn named(&self, name: &str, allow_radio_list: bool) -> Option<CollectionProperty> {
-        if name.is_empty() || self.kind.is_node_list() {
+        if name.is_empty() || self.kind.is_node_list() || (allow_radio_list && matches!(self.kind, Collection::SelectElement)) {
             return None;
         }
         let cap = self.cap.resolved();
@@ -414,6 +427,7 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
     let node_list_prototype = install_collection_prototype(ctx, "NodeList", true)?;
     let form_collection_prototype = install_collection_subclass(ctx, "HTMLFormControlsCollection", "HTMLCollection", &prototype)?;
     let options_prototype = install_collection_subclass(ctx, "HTMLOptionsCollection", "HTMLCollection", &prototype)?;
+    super::selection::install_collection_mutators(&options_prototype, true, ctx)?;
     let radio_list_prototype = install_collection_subclass(ctx, "RadioNodeList", "NodeList", &node_list_prototype)?;
     let named = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(form_collection_named_item))
         .name(js_string!("namedItem")).length(1).build();
@@ -558,14 +572,14 @@ fn collection_receiver(this: &JsValue, node_list: bool, ctx: &mut Context) -> Js
     let object = this.as_object().ok_or_else(error)?;
     let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
     let target = instances.get(&object, ctx)?.as_object().ok_or_else(error)?;
-    let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data").clone();
+    let data = target.downcast_ref::<CollectionBinding>().ok_or_else(error)?.clone();
     if data.kind.is_node_list() != node_list {
         return Err(error().into());
     }
     Ok(data)
 }
 
-fn options_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<ElCap> {
+pub(super) fn options_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<ElCap> {
     let data = collection_receiver(this, false, ctx)?;
     if !matches!(data.kind, Collection::SelectOptions) {
         return Err(JsNativeError::typ().with_message("Invalid HTMLOptionsCollection receiver").into());
@@ -700,6 +714,10 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
         _ => &interface.prototype,
     };
     let target = JsObject::from_proto_and_data(prototype.clone(), data);
+    Ok(indexed_proxy(target, ctx)?.into())
+}
+
+pub(super) fn indexed_proxy(target: JsObject, ctx: &mut Context) -> JsResult2<JsObject> {
     let proxy: JsObject = JsProxy::builder(target.clone())
         .get(collection_get)
         .has(collection_has)
@@ -712,7 +730,12 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
         .build(ctx)?.into();
     let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
     instances.set(&proxy, target.into(), ctx)?;
-    Ok(proxy.into())
+    Ok(proxy)
+}
+
+pub(super) fn indexed_proxy_target(proxy: &JsObject, ctx: &mut Context) -> Option<JsObject> {
+    let instances = ctx.get_data::<CollectionInterface>()?.instances.clone();
+    instances.get(proxy, ctx).ok()?.as_object()
 }
 
 fn collection_prevent_extensions(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
@@ -732,7 +755,7 @@ fn collection_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     let target = args[0].as_object().expect("collection proxy target");
     let key = args[1].to_property_key(ctx)?;
     if let PropertyKey::Index(index) = key {
-        let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
+        let data = CollectionBinding::for_target(&target);
         if let Some(node) = data.members().get(index.get() as usize).copied() {
             return data.value(Some(CollectionProperty::Node(node)), JsValue::undefined(), ctx);
         }
@@ -740,9 +763,7 @@ fn collection_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     if target.has_property(key.clone(), ctx)? {
         return reflect_call("get", &args[..3], ctx);
     }
-    let data = target
-        .downcast_ref::<CollectionBinding>()
-        .expect("collection proxy data");
+    let data = CollectionBinding::for_target(&target);
     let node = match key {
         PropertyKey::Index(index) => data.members().get(index.get() as usize).copied().map(CollectionProperty::Node),
         PropertyKey::String(name) => data.named(&name.to_std_string_escaped(), true),
@@ -757,9 +778,7 @@ fn collection_has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     if target.has_property(key.clone(), ctx)? {
         return Ok(true.into());
     }
-    let data = target
-        .downcast_ref::<CollectionBinding>()
-        .expect("collection proxy data");
+    let data = CollectionBinding::for_target(&target);
     let present = match key {
         PropertyKey::Index(index) => (index.get() as usize) < data.members().len(),
         PropertyKey::String(name) => data.named(&name.to_std_string_escaped(), true).is_some(),
@@ -770,7 +789,7 @@ fn collection_has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
 
 fn collection_virtual(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsResult2<Option<CollectionProperty>> {
     if !matches!(key, PropertyKey::Index(_)) && target.has_property(key.clone(), ctx)? { return Ok(None); }
-    let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
+    let data = CollectionBinding::for_target(target);
     Ok(match key {
         PropertyKey::Index(index) => data.members().get(index.get() as usize).copied().map(CollectionProperty::Node),
         PropertyKey::String(name) => data.named(&name.to_std_string_escaped(), true),
@@ -780,13 +799,13 @@ fn collection_virtual(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -
 
 fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
-    let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
+    let data = CollectionBinding::for_target(&target);
     let cap = data.cap.resolved();
     let doc = cap.host.doc.borrow();
     let members = data.kind.members(&doc, cap.node);
     let mut keys: Vec<JsValue> = (0..members.len()).map(|i| JsString::from(i.to_string()).into()).collect();
     let mut names = Vec::<String>::new();
-    for node in members.into_iter().filter(|_| !data.kind.is_node_list()) {
+    for node in members.into_iter().filter(|_| !data.kind.is_node_list() && !matches!(data.kind, Collection::SelectElement)) {
         for (attribute, allowed) in [("id", true), ("name", doc.element_namespace(node) == Some(&Namespace::Html))] {
             if allowed {
                 if let Some(name) = doc.get_attribute(node, attribute).filter(|s| !s.is_empty()) {
@@ -817,11 +836,12 @@ fn collection_descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
     let target = args[0].as_object().expect("collection proxy target");
     let key = args[1].to_property_key(ctx)?;
     if let Some(property) = collection_virtual(&target, &key, ctx)? {
-        let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data").clone();
+        let data = CollectionBinding::for_target(&target);
         let value = data.value(Some(property), JsValue::undefined(), ctx)?;
         let descriptor = JsObject::with_object_proto(ctx.intrinsics());
         descriptor.create_data_property_or_throw(js_string!("value"), value, ctx)?;
-        descriptor.create_data_property_or_throw(js_string!("writable"), false, ctx)?;
+        let writable = data.kind.writable_indices() && matches!(key, PropertyKey::Index(_));
+        descriptor.create_data_property_or_throw(js_string!("writable"), writable, ctx)?;
         descriptor.create_data_property_or_throw(js_string!("enumerable"), matches!(key, PropertyKey::Index(_)), ctx)?;
         descriptor.create_data_property_or_throw(js_string!("configurable"), true, ctx)?;
         return Ok(descriptor.into());
@@ -832,8 +852,35 @@ fn collection_descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
 fn collection_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
     let key = args[1].to_property_key(ctx)?;
-    if matches!(key, PropertyKey::Index(_)) || collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
+    if let PropertyKey::Index(index) = key {
+        let data = CollectionBinding::for_target(&target);
+        if !data.kind.writable_indices() {
+            return Ok(false.into());
+        }
+        let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
+        let receiver = args[3].as_object().map(|receiver| instances.get(&receiver, ctx)).transpose()?;
+        if receiver.and_then(|value| value.as_object()) != Some(target) {
+            return reflect_call("set", &args[..4], ctx);
+        }
+        super::selection::set_indexed_option(&data.cap.resolved(), index.get() as usize, &args[2], ctx)?;
+        return Ok(true.into());
+    }
+    if collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
     reflect_call("set", &args[..4], ctx)
+}
+
+pub(super) fn select_lookup(
+    this: &JsValue, args: &[JsValue], named: bool, ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let (host, node) = super::metadata::receiver(this, super::metadata::Interface::Select, ctx)?;
+    let data = CollectionBinding { cap: ElCap::new(host, node).capture(), kind: Collection::SelectElement };
+    if named {
+        required_argument(args)?;
+        let name = arg_string(args, 0, ctx)?;
+        data.value(data.named(&name, false), JsValue::null(), ctx)
+    } else {
+        collection_item(args, &data, ctx)
+    }
 }
 fn collection_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
@@ -844,7 +891,23 @@ fn collection_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
 fn collection_define(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
     let key = args[1].to_property_key(ctx)?;
-    if matches!(key, PropertyKey::Index(_)) || collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
+    if let PropertyKey::Index(index) = key {
+        let data = CollectionBinding::for_target(&target);
+        if !data.kind.writable_indices() {
+            return Ok(false.into());
+        }
+        let descriptor = args[2].as_object().expect("proxy descriptor");
+        if descriptor.has_own_property(js_string!("get"), ctx)?
+            || descriptor.has_own_property(js_string!("set"), ctx)?
+            || descriptor.get(js_string!("configurable"), ctx)?.as_boolean() == Some(false)
+        {
+            return Ok(false.into());
+        }
+        let value = descriptor.get(js_string!("value"), ctx)?;
+        super::selection::set_indexed_option(&data.cap.resolved(), index.get() as usize, &value, ctx)?;
+        return Ok(true.into());
+    }
+    if collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
     reflect_call("defineProperty", &args[..3], ctx)
 }
 
@@ -901,7 +964,7 @@ fn cell_index(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsRes
     ))
 }
 
-fn required_argument(args: &[JsValue]) -> JsResult2<&JsValue> {
+pub(super) fn required_argument(args: &[JsValue]) -> JsResult2<&JsValue> {
     args.first()
         .ok_or_else(|| JsNativeError::typ().with_message("missing argument").into())
 }

@@ -24,8 +24,8 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
         ("rows", Property::Dimension("rows", 2)),
         ("cols", Property::Dimension("cols", 20)),
     ] {
-        let get = NativeFunction::from_copy_closure(move |this, _, _| {
-            let (host, node) = receiver(this, Interface::Textarea)?;
+        let get = NativeFunction::from_copy_closure(move |this, _, ctx| {
+            let (host, node) = receiver(this, Interface::Textarea, ctx)?;
             let doc = host.doc.borrow();
             Ok(match property {
                 Property::Value => JsString::from(doc.textarea_value(node)).into(),
@@ -48,7 +48,7 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
             .configurable(true);
         if !matches!(property, Property::Type | Property::TextLength) {
             let set = NativeFunction::from_copy_closure(move |this, args, ctx| {
-                let (host, node) = receiver(this, Interface::Textarea)?;
+                let (host, node) = receiver(this, Interface::Textarea, ctx)?;
                 let value = args.first().cloned().unwrap_or_default();
                 match property {
                     Property::Value | Property::DefaultValue => {

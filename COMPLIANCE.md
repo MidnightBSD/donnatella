@@ -1567,9 +1567,15 @@ matched 23. Both new matches cover border gaps.
   All 39 cases across seven WPT fixtures at revision `078ddfbdf` passed with
   the headless harness. One mutation fixture used `appendChild` in place of
   `Element.append`. GTK smoke tests verified choice, event dispatch, and
-  reset in the main document and a same-origin iframe. Options collection
-  length and indexed writes, select collection mutators, and customizable
-  select rendering remain open.
+  reset in the main document and a same-origin iframe.
+- Both `select` and `select.options` support live indexed reads and writes,
+  mutable length, `item`, `namedItem`, `add`, and `remove`. Indexed
+  replacement keeps the option's parent group. Moving an option within the
+  same list preserves selection, and growing a list leaves existing groups
+  intact. All 29 cases across seven additional WPT fixtures at revision
+  `078ddfbdf` passed with the headless harness. One fixture used
+  `getElementById` in place of implicit window named properties.
+  Cross-document option adoption and customizable select rendering remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

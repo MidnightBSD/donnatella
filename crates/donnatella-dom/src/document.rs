@@ -248,7 +248,7 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
-            if let Some(pos) = self.arena[p as usize].children.iter().position(|&c| c == child) {
+            if let Some(pos) = self.arena[p as usize].children.iter().rposition(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
                 self.textarea_children_changed(p);
             }
@@ -278,6 +278,43 @@ impl Document {
         children
     }
 
+    /// Grow or truncate the option list without adding or removing groups.
+    pub fn resize_select_options(&mut self, select: NodeId, length: usize) {
+        const MAX_AUTOMATIC_OPTIONS: usize = 100_000;
+        let options = self.select_option_nodes(select);
+        match length.cmp(&options.len()) {
+            std::cmp::Ordering::Greater if length <= MAX_AUTOMATIC_OPTIONS => {
+                for _ in options.len()..length {
+                    let option = self.create_element("option", Namespace::Html);
+                    self.arena[option as usize].parent = Some(select);
+                    self.arena[select as usize].children.push(option);
+                }
+            }
+            std::cmp::Ordering::Less => {
+                for &option in options[length..].iter().rev() {
+                    self.detach_node(option, false);
+                }
+            }
+            _ => return,
+        }
+        self.normalize_select(select);
+    }
+
+    /// Replace an option in its own parent, which can be an option group.
+    pub fn replace_select_option(&mut self, select: NodeId, old: NodeId, option: NodeId) {
+        if old == option {
+            return;
+        }
+        let parent = self.parent(old).expect("a select option has a parent");
+        let next = match self.next_sibling(old) {
+            Some(node) if node == option => self.next_sibling(node),
+            next => next,
+        };
+        self.detach_node(old, false);
+        self.insert_before(parent, option, next);
+        self.normalize_select(select);
+    }
+
     /// Append `child` to `parent`. Returns `child`.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> NodeId {
         assert!(self.is_live_node(parent) && self.is_live_node(child), "cannot insert an invalid or transferred node");
@@ -289,12 +326,17 @@ impl Document {
             }
             return child;
         }
-        self.detach(child);
+        let old_select = self.select_affected_by_option_subtree(child);
+        self.detach_node(child, false);
         self.arena[child as usize].parent = Some(parent);
         self.arena[parent as usize].children.push(child);
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
-        if let Some(select) = self.select_affected_by_option_subtree(child) {
+        let new_select = self.select_affected_by_option_subtree(child);
+        if let Some(select) = old_select.filter(|select| Some(*select) != new_select) {
+            self.normalize_select(select);
+        }
+        if let Some(select) = new_select.filter(|select| Some(*select) != old_select) {
             // Appending an unselected option does not affect a first option
             // whose selectedness is already set.
             let first_stays_selected = select == parent && self.is_html_element(child, "option")
@@ -321,7 +363,11 @@ impl Document {
             }
             return;
         }
-        self.detach(child);
+        if ref_node == Some(child) && self.parent(child) == Some(parent) {
+            return;
+        }
+        let old_select = self.select_affected_by_option_subtree(child);
+        self.detach_node(child, false);
         self.arena[child as usize].parent = Some(parent);
         let children = &mut self.arena[parent as usize].children;
         match ref_node.and_then(|r| children.iter().position(|&c| c == r)) {
@@ -330,7 +376,11 @@ impl Document {
         }
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
-        if let Some(select) = self.select_affected_by_option_subtree(child) {
+        let new_select = self.select_affected_by_option_subtree(child);
+        if let Some(select) = old_select.filter(|select| Some(*select) != new_select) {
+            self.normalize_select(select);
+        }
+        if let Some(select) = new_select.filter(|select| Some(*select) != old_select) {
             self.normalize_select(select);
         }
     }

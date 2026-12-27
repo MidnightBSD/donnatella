@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 pub(super) fn install(prototype: &JsObject, interface: Interface, ctx: &mut Context) -> JsResult2<()> {
     let method = NativeFunction::from_copy_closure(move |this, _, ctx| {
-        let (host, node) = receiver(this, interface)?;
+        let (host, node) = receiver(this, interface, ctx)?;
         let select = interface == Interface::Select;
         let (mutable, exempt, supports_picker) = {
             let doc = host.doc.borrow();

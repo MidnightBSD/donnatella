@@ -25,7 +25,7 @@ use boa_engine::gc::{Finalize, Trace};
 use boa_engine::native_function::NativeFunction;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
-use boa_engine::property::{Attribute, PropertyDescriptor};
+use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
 use boa_engine::{js_string, Context, JsData, JsError, JsNativeError, JsString, JsValue};
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind, DOCUMENT_NODE};
 
@@ -228,12 +228,19 @@ fn node_to_js(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<
     Ok(JsValue::from(element_obj(host, node, ctx)?))
 }
 
-pub(crate) fn js_to_node_in(v: &JsValue, host: &Rc<DomHost>) -> Option<NodeId> {
-    v.as_object()
-        .and_then(|o| o.downcast_ref::<ElementData>().and_then(|data| {
-            let location = data.identity.location();
-            Rc::ptr_eq(&location.host, host).then_some(location.node)
-        }))
+pub(crate) fn element_cap(value: &JsValue, ctx: &mut Context) -> Option<ElCap> {
+    let object = value.as_object()?;
+    if let Some(data) = object.downcast_ref::<ElementData>() {
+        return Some(ElCap::from_data(&data));
+    }
+    let target = table::indexed_proxy_target(&object, ctx)?;
+    let data = target.downcast_ref::<ElementData>()?;
+    Some(ElCap::from_data(&data))
+}
+
+pub(crate) fn js_to_node_in(v: &JsValue, host: &Rc<DomHost>, ctx: &mut Context) -> Option<NodeId> {
+    let cap = element_cap(v, ctx)?;
+    Rc::ptr_eq(&cap.host, host).then_some(cap.node)
 }
 
 // Each cached wrapper owns its identity, so the address remains unique for
@@ -455,6 +462,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
                     continue;
                 }
                 let prop = js_property_name(&attr.name);
+                if is_select && matches!(PropertyKey::from(JsString::from(prop.as_str())), PropertyKey::Index(_)) {
+                    continue;
+                }
                 let _ = define_reflected_accessor(&obj, host, node, &attr.name, &prop, ctx);
             }
         }
@@ -494,7 +504,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("cloneNode", el_clone_node)?;
         add("compareDocumentPosition", el_compare_document_position)?;
         add("contains", el_contains)?;
-        add("remove", el_remove)?;
+        if !host.doc.borrow().is_element(node) {
+            add("remove", el_remove)?;
+        }
         add("getBoundingClientRect", geometry::bounding_client_rect)?;
         add("getClientRects", geometry::client_rects)?;
         add("focus", el_focus)?;
@@ -684,7 +696,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if metadata == Some(metadata::Interface::Fieldset) {
             accessor("type", el_get_fieldset_type, None)?;
-        } else if !is_textarea && !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
+        } else if !is_textarea && !is_select && !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
             | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button
             | metadata::Interface::Link | metadata::Interface::Style)) {
             accessor("type", el_get_type, Some(el_set_type))?;
@@ -724,6 +736,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     if is_select {
         table::install_select_collections(&obj, &cap, ctx)?;
     }
+    let obj = if is_select { table::indexed_proxy(obj, ctx)? } else { obj };
     if !ctx.has_data::<StableNodes>() {
         ctx.insert_data(StableNodes::default());
     }
@@ -781,33 +794,33 @@ fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
     Ok(JsValue::undefined())
 }
 
-fn el_append_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+fn el_append_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let child = args
         .get(0)
-        .and_then(|value| js_to_node_in(value, &cap.host))
+        .and_then(|value| js_to_node_in(value, &cap.host, ctx))
         .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("appendChild: argument is not a node")))?;
     cap.host.doc.borrow_mut().append_child(cap.node, child);
     cap.host.mark_dirty();
     Ok(args[0].clone())
 }
 
-fn el_remove_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+fn el_remove_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let child = args
         .get(0)
-        .and_then(|value| js_to_node_in(value, &cap.host))
+        .and_then(|value| js_to_node_in(value, &cap.host, ctx))
         .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("removeChild: argument is not a node")))?;
     cap.host.doc.borrow_mut().remove_child(cap.node, child);
     cap.host.mark_dirty();
     Ok(args[0].clone())
 }
 
-fn el_insert_before(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+fn el_insert_before(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let child = args
         .get(0)
-        .and_then(|value| js_to_node_in(value, &cap.host))
+        .and_then(|value| js_to_node_in(value, &cap.host, ctx))
         .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("insertBefore: bad node")))?;
     let reference = match args.get(1) {
-        Some(value) if !value.is_null() && !value.is_undefined() => Some(js_to_node_in(value, &cap.host)
+        Some(value) if !value.is_null() && !value.is_undefined() => Some(js_to_node_in(value, &cap.host, ctx)
             .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("insertBefore: bad reference node")))?),
         _ => None,
     };
@@ -1258,8 +1271,8 @@ fn el_clone_node(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context)
 
 /// DOM DocumentPosition bits: PRECEDING=2, FOLLOWING=4, CONTAINS=8,
 /// CONTAINED_BY=16, DISCONNECTED=1.
-fn el_compare_document_position(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let other = args.get(0).and_then(|value| js_to_node_in(value, &cap.host));
+fn el_compare_document_position(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let other = args.get(0).and_then(|value| js_to_node_in(value, &cap.host, ctx));
     let doc = cap.host.doc.borrow();
     let a = cap.node;
     let result = match other {
@@ -1286,8 +1299,8 @@ fn el_compare_document_position(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ct
     Ok(JsValue::from(result))
 }
 
-fn el_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let other = args.get(0).and_then(|value| js_to_node_in(value, &cap.host));
+fn el_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let other = args.get(0).and_then(|value| js_to_node_in(value, &cap.host, ctx));
     let doc = cap.host.doc.borrow();
     let r = match other {
         Some(b) => b == cap.node || is_descendant(&doc, b, cap.node),
@@ -1675,9 +1688,8 @@ fn el_form_submit(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) ->
 
 fn el_form_request_submit(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let submitter = if let Some(argument) = args.first().filter(|value| !value.is_null_or_undefined()) {
-        let button = argument.as_object().and_then(|object| {
-            object.downcast_ref::<ElementData>().map(|data| data.identity.location())
-        }).ok_or_else(|| JsNativeError::typ().with_message("requestSubmit requires a submit button"))?;
+        let button = element_cap(argument, ctx)
+            .ok_or_else(|| JsNativeError::typ().with_message("requestSubmit requires a submit button"))?;
         let document = button.host.doc.borrow();
         if !document.is_submit_button(button.node) {
             return Err(JsNativeError::typ().with_message("requestSubmit requires a submit button").into());
@@ -2818,9 +2830,7 @@ fn cancel_raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 }
 
 fn get_computed_style(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let element = args.first().and_then(JsValue::as_object).and_then(|object| {
-        object.downcast_ref::<ElementData>().map(|data| ElCap::from_data(&data))
-    });
+    let element = args.first().and_then(|value| element_cap(value, ctx));
     match element {
         Some(element) => crate::style::computed(element, ctx),
         None => Ok(JsValue::from(JsObject::with_null_proto())),
@@ -3043,10 +3053,9 @@ fn doc_import_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) 
         error.set(js_string!("code"), 9, true, ctx)?;
         return Err(JsError::from_opaque(error.into()));
     }
-    let source = object.downcast_ref::<ElementData>()
+    let source = element_cap(&args[0], ctx)
         .ok_or_else(|| JsNativeError::typ().with_message("importNode requires a Node"))?;
     let source_identity = source.identity.clone();
-    drop(source);
     let deep = match args.get(1) {
         None => false,
         Some(value) if value.is_undefined() => false,
@@ -3187,7 +3196,7 @@ fn document_child_argument(args: &[JsValue], ctx: &mut Context) -> JsResult2<Nod
     if object.is::<DocumentData>() {
         return Err(crate::dom_exception::new_error("HierarchyRequestError", "A document cannot be a child", ctx));
     }
-    let node = object.downcast_ref::<ElementData>()
+    let node = element_cap(&args[0], ctx)
         .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
     Ok(node.identity.location())
 }
@@ -3224,8 +3233,7 @@ fn doc_remove_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context)
 
 fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let replacement = match args.first().filter(|value| !value.is_null_or_undefined()) {
-        Some(value) => Some(value.as_object().and_then(|object| object.downcast_ref::<ElementData>()
-            .map(|data| data.identity.location()))
+        Some(value) => Some(element_cap(value, ctx)
             .filter(|location| location.host.doc.borrow().element_namespace(location.node) == Some(&Namespace::Html))
             .ok_or_else(|| JsNativeError::typ().with_message("document.body requires an HTMLElement"))?),
         None => None,

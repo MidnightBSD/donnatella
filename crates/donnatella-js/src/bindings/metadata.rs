@@ -1,7 +1,7 @@
 use boa_engine::symbol::JsSymbol;
 
 use super::{
-    Attribute, Context, Document, ElCap, ElementData, Finalize, FunctionObjectBuilder, JsData,
+    Attribute, Context, Document, ElCap, Finalize, FunctionObjectBuilder, JsData,
     JsNativeError, JsObject, JsResult2, JsString, JsValue, Namespace, NativeFunction, NodeId,
     PropertyDescriptor, Trace, invalidate_image_request, js_string, reflect_url, token_list,
 };
@@ -230,6 +230,14 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             Attribute::WRITABLE | Attribute::CONFIGURABLE,
         )?;
     }
+    let remove = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, args, ctx| {
+        let cap = super::element_cap(this, ctx)
+            .filter(|cap| cap.host.doc.borrow().is_element(cap.node))
+            .ok_or_else(|| JsNativeError::typ().with_message("Invalid Element receiver"))?;
+        super::el_remove(this, args, &cap, ctx)
+    })).name(js_string!("remove")).build();
+    element_proto.define_property_or_throw(js_string!("remove"),
+        PropertyDescriptor::builder().value(remove).writable(true).enumerable(true).configurable(true).build(), ctx)?;
     ctx.insert_data(DomPrototypes {
         node: node_proto,
         element: element_proto,
@@ -552,7 +560,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         )?;
         for &(property, attribute, reflection) in attributes {
             let getter = NativeFunction::from_copy_closure(move |this, _, ctx| {
-                let (host, node) = receiver(this, interface)?;
+                let (host, node) = receiver(this, interface, ctx)?;
                 if let TokenList(attribute) = reflection {
                     return token_list::cached(&ElCap::new(host, node), attribute, ctx).map(Into::into);
                 }
@@ -597,7 +605,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                 }
             });
             let setter = NativeFunction::from_copy_closure(move |this, args, ctx| {
-                let (host, node) = receiver(this, interface)?;
+                let (host, node) = receiver(this, interface, ctx)?;
                 if matches!(reflection, TokenList(_)) {
                     let tokens = this.as_object().expect("validated element receiver")
                         .get(js_string!(property), ctx)?;
@@ -680,28 +688,28 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     Ok(())
 }
 
-fn title_text(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
-    let (host, node) = receiver(this, Interface::Title)?;
+fn title_text(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let (host, node) = receiver(this, Interface::Title, ctx)?;
     let text = host.doc.borrow().child_text_content(node);
     Ok(JsString::from(text).into())
 }
 
 fn set_title_text(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let (host, node) = receiver(this, Interface::Title)?;
+    let (host, node) = receiver(this, Interface::Title, ctx)?;
     let text = args.first().unwrap_or(&JsValue::undefined()).to_string(ctx)?.to_std_string_escaped();
     host.doc.borrow_mut().set_text_content(node, &text);
     host.mark_dirty();
     Ok(JsValue::undefined())
 }
 
-fn style_disabled(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
-    let (host, node) = receiver(this, Interface::Style)?;
+fn style_disabled(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let (host, node) = receiver(this, Interface::Style, ctx)?;
     let disabled = host.doc.borrow().style_element_disabled(node);
     Ok(disabled.into())
 }
 
-fn set_style_disabled(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
-    let (host, node) = receiver(this, Interface::Style)?;
+fn set_style_disabled(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let (host, node) = receiver(this, Interface::Style, ctx)?;
     let disabled = args.first().is_some_and(JsValue::to_boolean);
     host.doc.borrow_mut().set_style_element_disabled(node, disabled);
     host.mark_dirty();
@@ -728,15 +736,13 @@ fn parse_unsigned(value: &str) -> Option<i32> {
 pub(super) fn receiver(
     this: &JsValue,
     interface: Interface,
+    ctx: &mut Context,
 ) -> JsResult2<(std::rc::Rc<crate::DomHost>, NodeId)> {
-    if let Some(object) = this.as_object() {
-        if let Some(data) = object.downcast_ref::<ElementData>() {
-            let location = data.identity.location();
-            let actual = Interface::for_element(&location.host.doc.borrow(), location.node);
-            if actual == Some(interface) || (interface == Interface::Media
-                && matches!(actual, Some(Interface::Audio | Interface::Video))) {
-                return Ok((location.host, location.node));
-            }
+    if let Some(cap) = super::element_cap(this, ctx) {
+        let actual = Interface::for_element(&cap.host.doc.borrow(), cap.node);
+        if actual == Some(interface) || (interface == Interface::Media
+            && matches!(actual, Some(Interface::Audio | Interface::Video))) {
+            return Ok((cap.host.clone(), cap.node));
         }
     }
     Err(JsNativeError::typ()
