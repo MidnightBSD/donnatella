@@ -230,44 +230,14 @@ fn main() -> ExitCode {
     }
 
     if let Some(png) = render {
-        // Author CSS: inline <style> + <link rel=stylesheet> + --css file.
-        // Each sheet's @imports are expanded against *that sheet's* URL.
-        let join = |base: &str, u: &str| -> String {
-            donnatella_net::Url::parse(base)
-                .and_then(|b| b.join(u))
-                .map(|u| u.to_string())
-                .unwrap_or_else(|_| u.to_string())
-        };
         let page_url = doc.url.clone().unwrap_or_default();
-        let loader = |u: &str| fetch_for_page(&page_url, u).map(|r| String::from_utf8_lossy(&r.body).into_owned());
-        let mut css = String::new();
-        for &style_el in &doc.get_elements_by_tag_name("style") {
-            let text = doc.text_content(style_el);
-            css.push_str(&donnatella_css::expand_imports(&text, &page_url, &join, &loader));
-            css.push('\n');
-        }
-        // <link rel="stylesheet"> (rel is a space-separated token list),
-        // resolved against --url; data: URIs work via donnatella-net
-        for &l in &doc.get_elements_by_tag_name("link") {
-            let is_sheet = doc
-                .get_attribute(l, "rel")
-                .map(|r| r.split_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")))
-                .unwrap_or(false);
-            if !is_sheet {
-                continue;
+        let mut css = donnatella_render::collect_author_css(&doc, viewport, &|url| {
+            let response = fetch_for_page(&page_url, url).filter(|response| (200..300).contains(&response.status));
+            if response.is_none() {
+                eprintln!("[css fetch {url} failed]");
             }
-            if let Some(href) = doc.get_attribute(l, "href") {
-                let abs = join(&page_url, href);
-                match fetch_for_page(&page_url, &abs) {
-                    Some(r) => {
-                        let text = String::from_utf8_lossy(&r.body).into_owned();
-                        css.push_str(&donnatella_css::expand_imports(&text, &abs, &join, &loader));
-                        css.push('\n');
-                    }
-                    None => eprintln!("[css fetch {} failed]", abs),
-                }
-            }
-        }
+            response.map(|response| String::from_utf8_lossy(&response.body).into_owned())
+        });
         if let Some(f) = css_file {
             match std::fs::read_to_string(&f) {
                 Ok(s) => css.push_str(&s),

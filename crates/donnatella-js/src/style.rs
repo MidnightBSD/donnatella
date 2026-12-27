@@ -182,6 +182,11 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 }
 
 fn computed_value(cap: &ElCap, name: &str) -> String {
+    if name == "color" {
+        if let Some(value) = cap.host.computed_color(cap.node) {
+            return value;
+        }
+    }
     if name == "display" && cap.host.doc.borrow().hides_noscript(cap.node) {
         return "none".to_string();
     }

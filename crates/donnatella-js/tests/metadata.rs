@@ -259,3 +259,48 @@ fn standalone_svg_title_uses_a_direct_svg_child_and_preserves_other_titles() {
         if (shown.firstChild !== null || document.title !== '') throw Error('clear SVG title');
     "#).unwrap();
 }
+
+#[test]
+fn stylesheet_elements_use_document_order_and_live_media_and_disabled_state() {
+    let mut doc = donnatella_html::parse(
+        "<base href='/styles/'><style>#box{width:40px}</style>\
+         <link id=external rel=stylesheet href=external.css media=print>\
+         <style id=inline>#box{width:100px}</style>\
+         <style type=text/plain>#box{width:1px}</style>\
+         <link rel=stylesheet disabled href=disabled.css>\
+         <div id=box></div>",
+    );
+    doc.set_url(Some("https://example.test/document".into()));
+    let fetched = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let requests = fetched.clone();
+    let mut engine = JsEngine::with_loader(doc, Some(std::rc::Rc::new(move |url| {
+        requests.borrow_mut().push(url.to_owned());
+        Some(b"#box{width:70px}".to_vec())
+    }))).unwrap();
+    engine.eval(r#"
+        const box = document.getElementById('box');
+        const external = document.getElementById('external');
+        const inline = document.getElementById('inline');
+        function width(value) { if (getComputedStyle(box).width !== value) throw Error('expected ' + value); }
+        if (!(external instanceof HTMLLinkElement) || !(inline instanceof HTMLStyleElement) ||
+            external.relList !== external.relList || !external.relList.supports('stylesheet')) throw Error('interfaces');
+        width('100px');
+        external.media = 'all';
+        width('100px');
+        inline.disabled = true;
+        if (inline.hasAttribute('disabled')) throw Error('style.disabled should not reflect an attribute');
+        width('70px');
+        external.disabled = true;
+        width('40px');
+        external.disabled = false;
+        width('70px');
+        inline.disabled = false;
+        inline.media = 'print';
+        width('70px');
+        inline.media = '(min-width: 700px)';
+        width('100px');
+    "#).unwrap();
+    engine.set_viewport(600.0, Some(600.0));
+    assert_eq!(engine.eval("getComputedStyle(box).width").unwrap().as_string().unwrap().to_std_string_lossy(), "70px");
+    assert_eq!(*fetched.borrow(), ["https://example.test/styles/external.css"]);
+}

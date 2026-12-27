@@ -29,6 +29,16 @@ pub(super) const MEDIA_CONTROLS: Metadata = Metadata {
     supported: Some(&["nodownload", "nofullscreen", "noremoteplayback"]),
 };
 
+pub(super) const LINK_REL: Metadata = Metadata {
+    name: "rel",
+    supported: Some(&["alternate", "icon", "stylesheet"]),
+};
+
+pub(super) const LINK_SIZES: Metadata = Metadata {
+    name: "sizes",
+    supported: None,
+};
+
 pub(super) const IFRAME_SANDBOX: Metadata = Metadata {
     name: "sandbox",
     supported: Some(&[

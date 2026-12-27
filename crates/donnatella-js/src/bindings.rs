@@ -642,10 +642,11 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if has_open && !is_dialog {
             accessor("ontoggle", el_get_toggle, Some(el_set_toggle))?;
         }
-        if !matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset)) {
+        if !matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset
+            | metadata::Interface::Link | metadata::Interface::Style)) {
             accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
         }
-        if metadata != Some(metadata::Interface::Base) {
+        if !matches!(metadata, Some(metadata::Interface::Base | metadata::Interface::Link)) {
             accessor("href", el_get_href, Some(el_set_href))?;
         }
         if !matches!(metadata, Some(metadata::Interface::Embed | metadata::Interface::IFrame | metadata::Interface::Frame
@@ -675,7 +676,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if metadata == Some(metadata::Interface::Fieldset) {
             accessor("type", el_get_fieldset_type, None)?;
         } else if !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
-            | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button)) {
+            | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button
+            | metadata::Interface::Link | metadata::Interface::Style)) {
             accessor("type", el_get_type, Some(el_set_type))?;
         }
         if host.doc.borrow().template_content(node).is_some() {

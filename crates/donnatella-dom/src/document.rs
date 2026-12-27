@@ -29,6 +29,7 @@ pub struct Document {
     legacy_xhtml_transitional: bool,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
+    disabled_style_elements: std::collections::BTreeSet<NodeId>,
     pub(crate) pending_details_toggles: Vec<(NodeId, bool, bool)>,
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
@@ -74,6 +75,7 @@ impl Document {
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
             template_contents: BTreeMap::new(),
+            disabled_style_elements: std::collections::BTreeSet::new(),
             pending_details_toggles: Vec::new(),
             open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
@@ -234,6 +236,9 @@ impl Document {
             if let Some(pos) = self.arena[p as usize].children.iter().position(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
             }
+            let mut disabled = std::mem::take(&mut self.disabled_style_elements);
+            disabled.retain(|&style| !self.is_in_subtree(style, child));
+            self.disabled_style_elements = disabled;
         }
         self.arena[child as usize].parent = None;
         self.remove_detached_dialogs();
@@ -283,11 +288,10 @@ impl Document {
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Option<NodeId> {
         assert!(self.is_live_node(parent) && self.is_live_node(child), "cannot remove an invalid or transferred node");
         let parent = self.child_container(parent);
-        let children = &mut self.arena[parent as usize].children;
-        let pos = children.iter().position(|&c| c == child)?;
-        children.remove(pos);
-        self.arena[child as usize].parent = None;
-        self.remove_detached_dialogs();
+        if self.parent(child) != Some(parent) {
+            return None;
+        }
+        self.detach(child);
         Some(child)
     }
 
@@ -564,7 +568,32 @@ impl Document {
         if name_lc == "type" && !self.is_input_type(id, "file") {
             self.selected_files.remove(&id);
         }
+        if name_lc == "type" && !self.is_css_style_element(id) {
+            self.disabled_style_elements.remove(&id);
+        }
         replaced
+    }
+
+    pub fn accepts_css_type(&self, node: NodeId) -> bool {
+        self.get_attribute(node, "type").is_none_or(|value| value.is_empty() || value.eq_ignore_ascii_case("text/css"))
+    }
+
+    pub fn is_css_style_element(&self, node: NodeId) -> bool {
+        self.element_name(node) == Some("style")
+            && matches!(self.element_namespace(node), Some(Namespace::Html | Namespace::Svg))
+            && self.accepts_css_type(node)
+    }
+
+    pub fn style_element_disabled(&self, node: NodeId) -> bool {
+        self.disabled_style_elements.contains(&node)
+    }
+
+    pub fn set_style_element_disabled(&mut self, node: NodeId, disabled: bool) {
+        if disabled && self.is_css_style_element(node) && self.is_in_subtree(node, DOCUMENT_NODE) {
+            self.disabled_style_elements.insert(node);
+        } else {
+            self.disabled_style_elements.remove(&node);
+        }
     }
 
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {

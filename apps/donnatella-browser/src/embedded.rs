@@ -280,51 +280,14 @@ fn paint_embedded_document_bounded(
     let resource_allowed = |url: &str| allowed_from(security_url, url);
     let safe_load = |url: &str| resource_allowed(url).then(|| load(url)).flatten();
 
-    let join = |base: &str, relative: &str| {
-        donnatella_net::Url::parse(base)
-            .and_then(|base| base.join(relative))
-            .map(|url| url.to_string())
-            .unwrap_or_else(|_| relative.to_owned())
-    };
-    let load_text = |url: &str| {
-        safe_load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-    };
-    let mut css = String::new();
-    for &style in &doc.get_elements_by_tag_name("style") {
-        css.push_str(&donnatella_css::expand_imports(
-            &doc.text_content(style),
-            &effective_base,
-            &join,
-            &load_text,
-        ));
-        css.push('\n');
-    }
-    for &link in &doc.get_elements_by_tag_name("link") {
-        let stylesheet = doc
-            .get_attribute(link, "rel")
-            .is_some_and(|rel| rel.split_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet")));
-        if !stylesheet {
-            continue;
-        }
-        let Some(href) = doc.get_attribute(link, "href") else { continue };
-        let stylesheet_url = join(&effective_base, href);
-        if let Some(bytes) = safe_load(&stylesheet_url) {
-            let text = String::from_utf8_lossy(&bytes);
-            css.push_str(&donnatella_css::expand_imports(
-                &text,
-                &stylesheet_url,
-                &join,
-                &load_text,
-            ));
-            css.push('\n');
-        }
-    }
-
     let viewport = donnatella_render::ImageViewport {
         width: f64::from(width),
         height: Some(f64::from(height)),
         device_pixel_ratio: 1.0,
     };
+    let css = donnatella_render::collect_author_css(&doc, viewport, &|url| {
+        safe_load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    });
     let sources = donnatella_render::select_image_sources(&doc, viewport);
     let images = donnatella_render::load_selected_images(&sources, &|url| {
         safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes))

@@ -898,6 +898,27 @@ direct-child behavior, and a GTK smoke test confirmed that the visible
 tab caption uses the normalized HTML title when an SVG title comes first
 in tree order.
 
+## Stylesheet elements
+
+`<style>` and `<link rel=stylesheet>` enter the cascade in document
+order. The same selection rules apply to desktop rendering, headless
+rendering, embedded documents, and script layout queries. Sheet selection
+honors the screen media query and CSS type. Linked sheets resolve against
+the document base, and each import resolves against its containing sheet.
+The desktop worker reuses fetched sheet text after a media change.
+
+`HTMLStyleElement.disabled` tracks the inline sheet state.
+`HTMLLinkElement.disabled` reflects the content attribute. Both affect
+rendering and `getComputedStyle()`. Linked elements expose live
+`relList` and `sizes` token lists. CSSOM sheet objects, stylesheet
+load events, and alternate stylesheet selection remain open.
+
+At WPT `078ddfbdf`, the five assertions in the selected style disabled,
+media, and link relList fixtures passed under a headless assertion harness.
+The linked stylesheet media reftest matched its reference. A GTK smoke
+test toggled a linked sheet and disabled an inline sheet, verified the
+painted result, and observed one request each for the sheet and its import.
+
 ## Basic HTML text elements
 
 Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically

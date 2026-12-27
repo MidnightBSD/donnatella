@@ -1678,51 +1678,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         eprintln!("[donnatella] render tab={} phase=parsed", tab_id);
 
-        // author CSS: inline <style> + <link rel=stylesheet>; cached per page
-        // (after @import expansion) so resize re-renders don't re-download.
-        // Each sheet's @imports resolve against that sheet's own URL.
-        let css = {
-            let cached = css_cache.lock().unwrap().clone();
-            if !cached.is_empty() {
-                cached
-            } else {
-                let join = |base: &str, u: &str| -> String {
-                    donnatella_net::Url::parse(base)
-                        .and_then(|b| b.join(u))
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|_| u.to_string())
-                };
-                let loader = |u: &str| fetch_for_page(&url, u).map(|r| String::from_utf8_lossy(&r.body).into_owned());
-                let mut css = String::new();
-                for &s in &doc.get_elements_by_tag_name("style") {
-                    let text = doc.text_content(s);
-                    css.push_str(&donnatella_css::expand_imports(&text, &url, &join, &loader));
-                    css.push('\n');
-                }
-                for &l in &doc.get_elements_by_tag_name("link") {
-                    if doc
-                        .get_attribute(l, "rel")
-                        .map(|r| r.split_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")))
-                        .unwrap_or(false)
-                    {
-                        if let Some(href) = doc.get_attribute(l, "href") {
-                            let abs = join(&url, href);
-                            match fetch_for_page(&url, &abs) {
-                                Some(r) => {
-                                    let text = String::from_utf8_lossy(&r.body).into_owned();
-                                    css.push_str(&donnatella_css::expand_imports(&text, &abs, &join, &loader));
-                                    css.push('\n');
-                                }
-                                None => eprintln!("[donnatella] css fetch {} failed", abs),
-                            }
-                        }
-                    }
-                }
-                *css_cache.lock().unwrap() = css.clone();
-                css
-            }
-        };
-
         // ECMAScript; external scripts are cached per page as well
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
@@ -1754,7 +1709,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 return;
             }
         };
-        eprintln!("[donnatella] render tab={} phase=js css_bytes={}", tab_id, css.len());
+        eprintln!("[donnatella] render tab={} phase=js", tab_id);
+        let stylesheet_page_url = url.clone();
+        engine.set_stylesheet_loader(Rc::new(move |url| {
+            let response = fetch_for_page(&stylesheet_page_url, url)
+                .filter(|response| (200..300).contains(&response.status));
+            if response.is_none() {
+                eprintln!("[donnatella] css fetch {url} failed");
+            }
+            response.map(|response| response.body)
+        }));
         let submissions = Rc::new(ScriptSubmissions::default());
         submissions.attach(&engine, true);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
@@ -1808,7 +1772,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 .or_insert_with(|| fetch_for_page(&url, u).map(|r| r.body))
                 .clone()
         };
-        let mut fonts_installed = false;
+        let mut installed_fonts = Vec::new();
         let mut pending = Some(request);
         let mut size = (width, vh);
         let mut shown = seq;
@@ -1913,6 +1877,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let script_values = live.script_values(&engine.host.doc.borrow());
         let mut doc = engine.host.doc.borrow().clone();
         forms.apply_output_resets(&mut doc);
+        let css = engine.author_stylesheets(&doc, viewport);
+        css_cache.lock().unwrap().clone_from(&css);
         let same_inline_source = |node| inline_sources.get(&node).is_some_and(|source| source.matches(&doc, node));
         iframe_urls.retain(|&node, _| same_inline_source(node));
         child_offsets.retain(|&node, _| same_inline_source(node));
@@ -1978,11 +1944,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         eprintln!("[donnatella] render tab={} images={}", tab_id, images.len());
         // @font-face webfonts: download + register with fontconfig *before*
         // creating the pango metrics so the fresh fontmap sees them
-        if !std::mem::replace(&mut fonts_installed, true) {
+        let fonts = donnatella_css::collect_font_faces(&css);
+        if fonts != installed_fonts {
             let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
                 resource(u)
             });
             eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
+            installed_fonts = fonts;
         }
         let metrics = donnatella_render::PangoMetrics::new();
         let posters = donnatella_render::load_selected_images(

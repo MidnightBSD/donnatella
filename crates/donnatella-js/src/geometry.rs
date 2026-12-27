@@ -2,9 +2,11 @@
 //! and friends. The page is laid out when a script asks, and the result is
 //! reused until the DOM changes.
 
-use crate::host::DomHost;
+use crate::host::{DomHost, Loader};
 use donnatella_dom::{Document, NodeId};
 use donnatella_layout::box_tree::{BoxKind, BoxNode, BoxTree, Display, Position};
+use donnatella_render::ImageViewport;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -54,8 +56,9 @@ pub(crate) struct Geometry {
     pub width: f64,
     pub height: f64,
     metrics: Option<donnatella_render::PangoMetrics>,
-    /// Fetched and `@import`-expanded linked stylesheets, by URL.
-    sheets: HashMap<String, String>,
+    stylesheet_loader: Option<Loader>,
+    /// Original stylesheet responses, reused when viewport or sheet state changes.
+    sheets: RefCell<HashMap<String, Option<String>>>,
     cache: Option<Boxes>,
     styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     spent: Duration,
@@ -67,11 +70,27 @@ impl Default for Geometry {
             width: 800.0,
             height: 600.0,
             metrics: None,
-            sheets: HashMap::new(),
+            stylesheet_loader: None,
+            sheets: RefCell::default(),
             cache: None,
             styles: BTreeMap::new(),
             spent: Duration::ZERO,
         }
+    }
+}
+
+impl crate::JsEngine {
+    pub fn set_stylesheet_loader(&self, loader: Loader) {
+        let allow_files = self.host.doc.borrow().url.as_deref().is_none_or(crate::is_file_url);
+        let mut geometry = self.host.geometry.borrow_mut();
+        geometry.stylesheet_loader = Some(crate::confine_to_origin_kind(allow_files, loader));
+        geometry.sheets.get_mut().clear();
+        geometry.cache = None;
+    }
+
+    /// Use the same resource cache for the rendered page and script measurements.
+    pub fn author_stylesheets(&self, document: &Document, viewport: ImageViewport) -> String {
+        self.host.stylesheets(document, &self.host.geometry.borrow(), viewport)
     }
 }
 
@@ -112,6 +131,21 @@ impl DomHost {
         Some(style.get(name).unwrap_or(initial).to_owned())
     }
 
+    pub(crate) fn computed_color(&self, node: NodeId) -> Option<String> {
+        self.element_boxes();
+        let geometry = self.geometry.borrow();
+        let style = geometry.styles.get(&node)?;
+        let color = style.get("color")
+            .and_then(|value| donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(value)))
+            .unwrap_or(donnatella_css::Color::BLACK);
+        let donnatella_css::Color { r, g, b, a } = color;
+        Some(if a == 1.0 {
+            format!("rgb({r}, {g}, {b})")
+        } else {
+            format!("rgba({r}, {g}, {b}, {a})")
+        })
+    }
+
     /// The computed `transform` value for `getComputedStyle`: per spec the
     /// resolved matrix string (`matrix(a, b, c, d, e, f)`), or `none`.
     /// em lengths resolve against the default font size (the computed font
@@ -150,7 +184,11 @@ impl DomHost {
 
     fn measure(&self, geometry: &mut Geometry) -> HashMap<NodeId, ElementBox> {
         let doc = self.doc.borrow();
-        let css = self.stylesheets(&doc, &mut geometry.sheets);
+        let css = self.stylesheets(&doc, geometry, ImageViewport {
+            width: geometry.width,
+            height: Some(geometry.height),
+            device_pixel_ratio: 1.0,
+        });
         let sizes: HashMap<NodeId, (u32, u32)> = self
             .image_requests
             .borrow()
@@ -176,43 +214,14 @@ impl DomHost {
     }
 
     /// The document's author CSS: `<style>` elements and linked sheets.
-    fn stylesheets(&self, doc: &Document, cache: &mut HashMap<String, String>) -> String {
-        let base = doc.url.clone().unwrap_or_default();
-        let join = |base: &str, url: &str| {
-            donnatella_net::Url::parse(base)
-                .and_then(|base| base.join(url))
-                .map(|url| url.to_string())
-                .unwrap_or_else(|_| url.to_string())
-        };
-        let load = |url: &str| {
-            let bytes = (self.loader.as_ref()?)(url)?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        };
-        let mut css = String::new();
-        let mut elements = doc.get_elements_by_tag_name("style");
-        elements.extend(doc.get_elements_by_tag_name("link"));
-        for element in elements {
-            if doc.element_name(element) == Some("style") {
-                let text = doc.text_content(element);
-                css.push_str(&donnatella_css::expand_imports(&text, &base, &join, &load));
-            } else {
-                let is_sheet = doc.get_attribute(element, "rel").is_some_and(|rel| {
-                    rel.split_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet"))
-                });
-                let Some(href) = doc.get_attribute(element, "href").filter(|_| is_sheet) else {
-                    continue;
-                };
-                let url = join(&base, href);
-                let sheet = cache.entry(url.clone()).or_insert_with(|| {
-                    load(&url)
-                        .map(|text| donnatella_css::expand_imports(&text, &url, &join, &load))
-                        .unwrap_or_default()
-                });
-                css.push_str(sheet);
-            }
-            css.push('\n');
-        }
-        css
+    fn stylesheets(&self, doc: &Document, geometry: &Geometry, viewport: ImageViewport) -> String {
+        let loader = geometry.stylesheet_loader.as_ref().or(self.loader.as_ref());
+        donnatella_render::collect_author_css(doc, viewport, &|url| {
+            geometry.sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
+                let bytes = loader?(url)?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }).clone()
+        })
     }
 }
 

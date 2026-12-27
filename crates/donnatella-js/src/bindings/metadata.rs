@@ -13,6 +13,8 @@ pub(super) enum Interface {
     Body,
     Title,
     Meta,
+    Link,
+    Style,
     Base,
     Embed,
     Object,
@@ -67,6 +69,8 @@ impl Interface {
             "body" => Some(Self::Body),
             "title" => Some(Self::Title),
             "meta" => Some(Self::Meta),
+            "link" => Some(Self::Link),
+            "style" => Some(Self::Style),
             "base" => Some(Self::Base),
             "embed" => Some(Self::Embed),
             "object" => Some(Self::Object),
@@ -235,6 +239,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     let cite = ("cite", "cite", UsvUrl);
     let value = ("value", "value", DomString);
     let media_type = ("type", "type", DomString);
+    let media = ("media", "media", DomString);
     let name = ("name", "name", DomString);
     let align = ("align", "align", DomString);
     let width = ("width", "width", DomString);
@@ -274,8 +279,16 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         (Interface::Title, "HTMLTitleElement", &[][..]),
         (Interface::Meta, "HTMLMetaElement", &[
             name, ("httpEquiv", "http-equiv", DomString), ("content", "content", DomString),
-            ("media", "media", DomString), ("scheme", "scheme", DomString),
+            media, ("scheme", "scheme", DomString),
         ][..]),
+        (Interface::Link, "HTMLLinkElement", &[
+            ("href", "href", UsvUrl), ("rel", "rel", DomString), media, media_type, disabled,
+            ("relList", "rel", TokenList(token_list::LINK_REL)),
+            ("sizes", "sizes", TokenList(token_list::LINK_SIZES)),
+            ("hreflang", "hreflang", DomString), ("target", "target", DomString),
+            ("charset", "charset", DomString), ("rev", "rev", DomString),
+        ][..]),
+        (Interface::Style, "HTMLStyleElement", &[media, media_type][..]),
         (Interface::Form, "HTMLFormElement", &[
             name, ("acceptCharset", "accept-charset", DomString), ("action", "action", FormActionUrl),
             ("autocomplete", "autocomplete", Enumerated(&["on", "off"], "on")),
@@ -601,13 +614,18 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                 ctx,
             )?;
         }
-        if interface == Interface::Title {
-            let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(title_text))
-                .name(js_string!("get text")).build();
-            let set = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set_title_text))
-                .name(js_string!("set text")).length(1).build();
+        let own_state = match interface {
+            Interface::Title => Some(("text", NativeFunction::from_fn_ptr(title_text), NativeFunction::from_fn_ptr(set_title_text))),
+            Interface::Style => Some(("disabled", NativeFunction::from_fn_ptr(style_disabled), NativeFunction::from_fn_ptr(set_style_disabled))),
+            _ => None,
+        };
+        if let Some((property, get, set)) = own_state {
+            let get = FunctionObjectBuilder::new(ctx.realm(), get)
+                .name(js_string!(format!("get {property}"))).build();
+            let set = FunctionObjectBuilder::new(ctx.realm(), set)
+                .name(js_string!(format!("set {property}"))).length(1).build();
             prototype.define_property_or_throw(
-                js_string!("text"),
+                js_string!(property),
                 PropertyDescriptor::builder().get(get).set(set).enumerable(true).configurable(true).build(),
                 ctx,
             )?;
@@ -632,6 +650,20 @@ fn set_title_text(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
     let (host, node) = receiver(this, Interface::Title)?;
     let text = args.first().unwrap_or(&JsValue::undefined()).to_string(ctx)?.to_std_string_escaped();
     host.doc.borrow_mut().set_text_content(node, &text);
+    host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn style_disabled(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
+    let (host, node) = receiver(this, Interface::Style)?;
+    let disabled = host.doc.borrow().style_element_disabled(node);
+    Ok(disabled.into())
+}
+
+fn set_style_disabled(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
+    let (host, node) = receiver(this, Interface::Style)?;
+    let disabled = args.first().is_some_and(JsValue::to_boolean);
+    host.doc.borrow_mut().set_style_element_disabled(node, disabled);
     host.mark_dirty();
     Ok(JsValue::undefined())
 }

@@ -32,6 +32,8 @@ pub mod image;
 pub mod svg;
 mod table_border;
 mod responsive_image;
+mod stylesheet;
+pub use stylesheet::collect_author_css;
 pub use responsive_image::{ImageViewport, SelectedImage, resolve_document_base, select_image_sources, select_image_requests, select_video_posters};
 pub mod webfont;
 pub mod fontdecode;
