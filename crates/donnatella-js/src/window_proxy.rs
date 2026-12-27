@@ -5,25 +5,28 @@ mod location;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use boa_engine::context::{intrinsics::Intrinsics, HostHooks};
+use boa_engine::context::{HostHooks, intrinsics::Intrinsics};
 use boa_engine::gc::{Finalize, GcRefCell, Trace};
-use boa_engine::object::builtins::{JsArray, JsProxy};
 use boa_engine::object::FunctionObjectBuilder;
+use boa_engine::object::builtins::{JsArray, JsProxy};
 use boa_engine::property::{Attribute, PropertyDescriptor};
+use boa_engine::realm::Realm;
 use boa_engine::symbol::JsSymbol;
 use boa_engine::{
-    js_string, Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction,
+    Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, js_string,
 };
 use donnatella_dom::NodeId;
 
 use crate::{
+    DomHost, Origin,
     bindings::child_document::Container,
     dom_exception,
     origin::{caller_origin, caller_realm},
-    DomHost, Origin,
 };
 
-const CROSS_ORIGIN_KEYS: &[&str] = &["window", "self", "frames", "closed", "location"];
+const CROSS_ORIGIN_KEYS: &[&str] = &[
+    "window", "self", "frames", "closed", "location", "parent", "top",
+];
 
 #[derive(Default)]
 pub(crate) struct WindowHooks {
@@ -57,11 +60,22 @@ struct WindowTarget {
     window: GcRefCell<Option<Window>>,
     proxy: GcRefCell<Option<JsObject>>,
     reflect: Reflection,
-    owner_origin: Origin,
     #[unsafe_ignore_trace]
-    owner: Weak<DomHost>,
+    owner: Option<WindowOwner>,
     #[unsafe_ignore_trace]
-    frame_connection: Cell<Option<(NodeId, u64)>>,
+    container: Cell<Option<(NodeId, Container)>>,
+    ancestor_getters: GcRefCell<Option<AncestorGetters>>,
+}
+
+struct WindowOwner {
+    host: Weak<DomHost>,
+    origin: Origin,
+}
+
+#[derive(Trace, Finalize)]
+struct AncestorGetters {
+    parent: JsObject,
+    top: JsObject,
 }
 
 #[derive(Clone, Trace, Finalize)]
@@ -73,14 +87,57 @@ struct Window {
 
 impl WindowTarget {
     fn connected(&self) -> bool {
-        self.frame_connection.get().is_none_or(|(node, epoch)| {
-            self.owner.upgrade().is_some_and(|owner| {
-                owner
-                    .doc
-                    .try_borrow()
-                    .is_ok_and(|doc| Container::Frame(epoch).is_current(&doc, node))
+        let Some(owner) = &self.owner else {
+            return true;
+        };
+        let Some(host) = owner.host.upgrade() else {
+            return false;
+        };
+        if !host.has_browsing_context.get() {
+            return false;
+        }
+        let valid = self.container.get().is_none_or(|(node, container)| {
+            host.doc.try_borrow().is_ok_and(|doc| match container {
+                Container::Frame(_) => container.is_current(&doc, node),
+                Container::Object(_) => {
+                    doc.is_live_node(node)
+                        && doc.is_connected(node)
+                        && doc.is_html_element(node, "object")
+                }
             })
-        })
+        });
+        valid
+            && crate::bindings::document_realm(&host)
+                .and_then(|realm| WindowProxy::in_realm(&realm))
+                .zip(crate::bindings::stored_document_global(&host))
+                .is_some_and(|(parent, global)| parent.is_current_global(&global))
+    }
+
+    fn parent_proxy(&self) -> Option<WindowProxy> {
+        let owner = self.owner.as_ref()?.host.upgrade()?;
+        let realm = crate::bindings::document_realm(&owner)?;
+        WindowProxy::in_realm(&realm)
+    }
+
+    fn ancestor(&self, top: bool) -> JsValue {
+        if self.current_window().is_none() {
+            return JsValue::null();
+        }
+        let Some(mut parent) = self.parent_proxy() else {
+            return self
+                .proxy
+                .borrow()
+                .as_ref()
+                .map_or_else(JsValue::null, |proxy| proxy.clone().into());
+        };
+        if top {
+            loop {
+                let next = parent.target.borrow().data().parent_proxy();
+                let Some(next) = next else { break };
+                parent = next;
+            }
+        }
+        parent.object().into()
     }
 
     fn current_window(&self) -> Option<Window> {
@@ -128,12 +185,27 @@ impl Reflection {
 }
 
 impl WindowProxy {
-    pub(crate) fn new(
+    pub(crate) fn new_root(reflect: Reflection, ctx: &mut Context) -> JsResult<Self> {
+        Self::new(reflect, None, ctx)
+    }
+
+    pub(crate) fn new_child(
         reflect: Reflection,
         owner: &Rc<DomHost>,
         owner_origin: Origin,
         ctx: &mut Context,
     ) -> JsResult<Self> {
+        Self::new(
+            reflect,
+            Some(WindowOwner {
+                host: Rc::downgrade(owner),
+                origin: owner_origin,
+            }),
+            ctx,
+        )
+    }
+
+    fn new(reflect: Reflection, owner: Option<WindowOwner>, ctx: &mut Context) -> JsResult<Self> {
         // Leave the ECMAScript proxy target empty and extensible. Its native
         // data owns the current Window without publishing it as a property.
         let target = JsObject::from_proto_and_data(
@@ -142,9 +214,9 @@ impl WindowProxy {
                 window: GcRefCell::new(None),
                 proxy: GcRefCell::new(None),
                 reflect,
-                owner_origin,
-                owner: Rc::downgrade(owner),
-                frame_connection: Cell::new(None),
+                owner,
+                container: Cell::new(None),
+                ancestor_getters: GcRefCell::new(None),
             },
         )
         .downcast::<WindowTarget>()
@@ -162,7 +234,26 @@ impl WindowProxy {
             .prevent_extensions(|_, _, _| Ok(false.into()))
             .build(ctx)?
             .into();
+        let ancestor_getter = |name, top| {
+            FunctionObjectBuilder::new(
+                ctx.realm(),
+                NativeFunction::from_copy_closure_with_captures(
+                    |_, _, (target, top): &(JsObject<WindowTarget>, bool), _| {
+                        Ok(target.borrow().data().ancestor(*top))
+                    },
+                    (target.clone(), top),
+                ),
+            )
+            .name(js_string!(name))
+            .build()
+            .into()
+        };
+        let getters = AncestorGetters {
+            parent: ancestor_getter("get parent", false),
+            top: ancestor_getter("get top", true),
+        };
         *target.borrow().data().proxy.borrow_mut() = Some(object.clone());
+        *target.borrow().data().ancestor_getters.borrow_mut() = Some(getters);
         Ok(Self { target, object })
     }
 
@@ -170,22 +261,82 @@ impl WindowProxy {
         self.object.clone()
     }
 
+    pub(crate) fn in_realm(realm: &Realm) -> Option<Self> {
+        realm.host_defined().get::<Self>().cloned()
+    }
+
     pub(crate) fn belongs_to(&self, host: &Rc<DomHost>) -> bool {
         let target = self.target.borrow();
         let state = target.data();
-        state.owner.as_ptr() == Rc::as_ptr(host) && state.connected()
+        state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.host.as_ptr() == Rc::as_ptr(host))
+            && state.connected()
     }
 
-    pub(crate) fn bind_frame(&self, node: NodeId, epoch: u64) -> bool {
+    pub(crate) fn bind_container(&self, node: NodeId, container: Container) -> bool {
         let target = self.target.borrow();
-        let connection = &target.data().frame_connection;
-        match connection.get() {
-            Some(existing) => existing == (node, epoch),
-            None => {
-                connection.set(Some((node, epoch)));
+        let link = &target.data().container;
+        match (link.get(), container) {
+            (Some((existing, Container::Frame(a))), Container::Frame(b)) => {
+                existing == node && a == b
+            }
+            (Some((existing, Container::Object(_))), Container::Object(_)) if existing == node => {
+                link.set(Some((node, container)));
                 true
             }
+            (None, _) => {
+                link.set(Some((node, container)));
+                true
+            }
+            _ => false,
         }
+    }
+
+    pub(crate) fn is_current_global(&self, global: &JsObject) -> bool {
+        self.target
+            .borrow()
+            .data()
+            .current_window()
+            .is_some_and(|window| &window.global == global)
+    }
+
+    pub(crate) fn ancestor(&self, top: bool) -> JsValue {
+        self.target.borrow().data().ancestor(top)
+    }
+
+    pub(crate) fn embedding_element(&self, ctx: &Context) -> Option<(Rc<DomHost>, NodeId)> {
+        let target = self.target.borrow();
+        let target = target.data();
+        let owner = target.owner.as_ref()?;
+        if !caller_origin(ctx).is_some_and(|origin| origin.same_origin(&owner.origin))
+            || target.current_window().is_none()
+        {
+            return None;
+        }
+        Some((owner.host.upgrade()?, target.container.get()?.0))
+    }
+
+    pub(crate) fn is_top_level(&self) -> bool {
+        self.target.borrow().data().owner.is_none()
+    }
+
+    pub(crate) fn owner_host(&self) -> Option<Rc<DomHost>> {
+        self.target.borrow().data().owner.as_ref()?.host.upgrade()
+    }
+
+    pub(crate) fn has_ancestor(&self, ancestor: &DomHost) -> bool {
+        let mut next = self.owner_host();
+        while let Some(host) = next {
+            if std::ptr::eq(host.as_ref(), ancestor) {
+                return true;
+            }
+            next = crate::bindings::document_realm(&host)
+                .and_then(|realm| Self::in_realm(&realm))
+                .and_then(|proxy| proxy.owner_host());
+        }
+        false
     }
 
     pub(crate) fn attach(&self, global: JsObject, origin: Origin) {
@@ -199,9 +350,14 @@ impl WindowProxy {
     pub(crate) fn install_location(&self, host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
         let (owner, origin) = {
             let target = self.target.borrow();
-            (
-                target.data().owner.clone(),
-                target.data().owner_origin.clone(),
+            target.data().owner.as_ref().map_or_else(
+                || {
+                    (
+                        Weak::new(),
+                        crate::origin::caller_origin(ctx).unwrap_or_else(Origin::opaque),
+                    )
+                },
+                |owner| (owner.host.clone(), owner.origin.clone()),
             )
         };
         let location = location::Location::new(owner, origin, host, ctx)?;
@@ -221,10 +377,8 @@ impl WindowProxy {
 }
 
 pub(crate) fn global_this(ctx: &Context) -> JsObject {
-    ctx.realm()
-        .host_defined()
-        .get::<WindowProxy>()
-        .map(WindowProxy::object)
+    WindowProxy::in_realm(ctx.realm())
+        .map(|window| window.object())
         .unwrap_or_else(|| ctx.global_object())
 }
 
@@ -297,7 +451,7 @@ fn same_origin_window(target: &JsObject<WindowTarget>, ctx: &Context) -> Option<
         .filter(|window| origin.same_origin(&window.origin))
 }
 
-fn security_error(ctx: &mut Context) -> JsError {
+pub(crate) fn security_error(ctx: &mut Context) -> JsError {
     let realm = caller_realm(ctx);
     let previous = if &realm != ctx.realm() {
         Some(ctx.enter_realm(realm))
@@ -330,6 +484,8 @@ fn cross_origin_value(target: &JsObject<WindowTarget>, key: &JsValue) -> Option<
     match key.as_string()?.to_std_string_escaped().as_str() {
         "window" | "self" | "frames" => state.proxy.borrow().clone().map(Into::into),
         "closed" => Some(state.current_window().is_none().into()),
+        "parent" => Some(state.ancestor(false)),
+        "top" => Some(state.ancestor(true)),
         "location" => state
             .current_window()
             .and_then(|window| window.location.clone())
@@ -430,6 +586,19 @@ fn descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             .ok_or_else(|| security_error(ctx))?;
         descriptor.create_data_property_or_throw(js_string!("get"), location.read.clone(), ctx)?;
         descriptor.create_data_property_or_throw(js_string!("set"), location.write.clone(), ctx)?;
+    } else if args[1] == js_string!("parent").into() || args[1] == js_string!("top").into() {
+        let parent = args[1] == js_string!("parent").into();
+        let getter = {
+            let target = target.borrow();
+            let getters = target.data().ancestor_getters.borrow();
+            let getters = getters.as_ref().expect("ancestor getters installed");
+            if parent {
+                getters.parent.clone()
+            } else {
+                getters.top.clone()
+            }
+        };
+        descriptor.create_data_property_or_throw(js_string!("get"), getter, ctx)?;
     } else {
         let value = cross_origin_value(&target, &args[1]).ok_or_else(|| security_error(ctx))?;
         descriptor.create_data_property_or_throw(js_string!("value"), value, ctx)?;

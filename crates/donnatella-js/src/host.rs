@@ -93,6 +93,39 @@ pub struct ImageRequest {
     pub origin_clean: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum NavigationSandbox {
+    #[default]
+    Unrestricted,
+    Restricted { top: bool, top_with_activation: bool },
+}
+
+impl NavigationSandbox {
+    pub(crate) fn restrict(self, top: bool, top_with_activation: bool) -> Self {
+        let (parent_top, parent_with_activation) = match self {
+            Self::Unrestricted => (true, true),
+            Self::Restricted { top, top_with_activation } => (top, top || top_with_activation),
+        };
+        Self::Restricted {
+            top: parent_top && top,
+            top_with_activation: parent_with_activation && (top || top_with_activation),
+        }
+    }
+
+    pub(crate) fn permits(self, source: &DomHost, destination: &DomHost) -> bool {
+        let Self::Restricted { top, top_with_activation } = self else { return true };
+        if std::ptr::eq(source, destination) {
+            return true;
+        }
+        let Some(proxy) = crate::bindings::document_realm(destination)
+            .and_then(|realm| crate::WindowProxy::in_realm(&realm)) else { return false };
+        if proxy.is_top_level() {
+            return top || top_with_activation && source.has_transient_activation();
+        }
+        proxy.has_ancestor(source)
+    }
+}
+
 /// State shared between the JS context and the Rust DOM. Stored in an `Rc`
 /// and also reachable from the GC heap as `JsData`, so GC-traced fields
 /// (listeners) are traced normally.
@@ -166,6 +199,8 @@ pub struct DomHost {
     pub(crate) opaque_origin: Cell<bool>,
     #[unsafe_ignore_trace]
     pub(crate) allow_local_files: Cell<bool>,
+    #[unsafe_ignore_trace]
+    pub(crate) navigation_sandbox: Cell<NavigationSandbox>,
     #[unsafe_ignore_trace]
     pub(crate) track_loads: crate::bindings::text_tracks::loading::TrackLoads,
     pub(crate) playback: crate::bindings::media_playback::Playback,
@@ -370,6 +405,7 @@ impl DomHost {
             retired: Cell::new(false),
             opaque_origin: Cell::new(false),
             allow_local_files: Cell::new(false),
+            navigation_sandbox: Cell::default(),
             track_loads: Default::default(),
             playback: Default::default(),
             forms_allowed: Cell::new(true),

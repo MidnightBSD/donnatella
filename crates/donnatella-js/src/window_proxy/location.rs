@@ -1,11 +1,11 @@
-//! Write-only cross-origin Location capabilities for an object child.
+//! Restricted Location properties for cross-origin WindowProxy access.
 
 use std::rc::{Rc, Weak};
 
 use boa_engine::gc::{Finalize, Trace};
-use boa_engine::object::builtins::{JsArray, JsProxy};
 use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::{js_string, Context, JsData, JsObject, JsResult, JsValue, NativeFunction};
+use boa_engine::object::builtins::{JsArray, JsProxy};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, NativeFunction, js_string};
 use donnatella_net::Url;
 
 use crate::{DomHost, NavigationInitiator, NavigationRequest, Origin};
@@ -128,6 +128,15 @@ fn navigate(
         .upgrade()
         .filter(|host| host.has_browsing_context.get())
         .ok_or_else(|| security_error(ctx))?;
+    let source = crate::caller_navigation_host(ctx).unwrap_or_else(|| owner.clone());
+    if crate::bindings::document_global(&source).is_none()
+        || !source
+            .navigation_sandbox
+            .get()
+            .permits(&source, &destination)
+    {
+        return Err(security_error(ctx));
+    }
     let initiator = NavigationInitiator::capture(ctx)
         .unwrap_or_else(|| NavigationInitiator::from_host(&owner, navigation.owner_origin.clone()));
     let base = Url::parse(&initiator.base_url).ok();

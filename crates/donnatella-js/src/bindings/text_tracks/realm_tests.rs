@@ -1,39 +1,37 @@
-use std::rc::Rc;
+use boa_engine::{JsValue, js_string, property::Attribute};
 
-use boa_engine::{JsValue, Source, js_string, property::Attribute, realm::Realm};
-
-use crate::{DomHost, JsEngine, bindings};
+use crate::{DocumentRealm, JsEngine};
 
 use super::{list_events, playback};
 
-fn two_media_realms() -> (JsEngine, Rc<DomHost>, Realm) {
+fn two_media_realms() -> (JsEngine, DocumentRealm) {
     let markup = "<video id='media'></video>";
-    let mut engine = JsEngine::new(donnatella_html::parse(markup)).unwrap();
-    let host = DomHost::new(donnatella_html::parse(markup));
-    let realm = engine.ctx.create_realm().unwrap();
-    let parent = engine.ctx.enter_realm(realm.clone());
-    let doc = bindings::install(&host, false, &mut engine.ctx).unwrap();
-    engine.ctx.enter_realm(parent);
+    let mut parent = donnatella_html::parse(markup);
+    parent.set_url(Some("https://example.test/parent".into()));
+    let mut child = donnatella_html::parse(markup);
+    child.set_url(Some("https://example.test/child".into()));
+    let mut engine = JsEngine::new(parent).unwrap();
+    let child = engine
+        .create_document_realm(child, None, false, None)
+        .unwrap();
+    let document = child.host().document_obj.borrow().as_ref().unwrap().clone();
     engine
         .ctx
-        .register_global_property(js_string!("childDocument"), doc, Attribute::READONLY)
+        .register_global_property(js_string!("childDocument"), document, Attribute::READONLY)
         .unwrap();
-    (engine, host, realm)
+    (engine, child)
 }
 
-fn eval_child(engine: &mut JsEngine, realm: &Realm, source: &str) -> JsValue {
-    let parent = engine.ctx.enter_realm(realm.clone());
-    let result = engine.ctx.eval(Source::from_bytes(source));
-    engine.ctx.enter_realm(parent);
-    result.unwrap()
+fn eval_child(engine: &mut JsEngine, realm: &mut DocumentRealm, source: &str) -> JsValue {
+    engine.with_document(realm, |engine| engine.eval(source).unwrap())
 }
 
 #[test]
 fn queued_track_events_follow_an_adopted_media_element() {
-    let (mut engine, _child, realm) = two_media_realms();
+    let (mut engine, mut realm) = two_media_realms();
     eval_child(
         &mut engine,
-        &realm,
+        &mut realm,
         r#"
         var video = document.getElementById('media'), list = video.textTracks, seen = [];
         list.addEventListener('addtrack', event => {
@@ -60,14 +58,15 @@ fn queued_track_events_follow_an_adopted_media_element() {
     let host = engine.host.clone();
     assert_eq!(list_events::pump(&host, &mut engine.ctx).unwrap(), 1);
     assert_eq!(
-        eval_child(&mut engine, &realm, "seen.length === 1 && seen[0]").as_boolean(),
+        eval_child(&mut engine, &mut realm, "seen.length === 1 && seen[0]").as_boolean(),
         Some(true)
     );
 }
 
 #[test]
 fn realm_playback_clocks_do_not_collide_or_clear_adopted_track_cues() {
-    let (mut engine, child, realm) = two_media_realms();
+    let (mut engine, mut realm) = two_media_realms();
+    let child = realm.host().clone();
     let host = engine.host.clone();
     let parent_media = host.doc.borrow().get_element_by_id("media").unwrap();
     let child_media = child.doc.borrow().get_element_by_id("media").unwrap();
@@ -78,7 +77,7 @@ fn realm_playback_clocks_do_not_collide_or_clear_adopted_track_cues() {
         caption.addCue(new VTTCue(0, 2, 'sample'));
     "#;
     engine.eval(script).unwrap();
-    eval_child(&mut engine, &realm, script);
+    eval_child(&mut engine, &mut realm, script);
 
     let sample = |node, seconds| {
         Some(playback::Sample {
@@ -125,7 +124,7 @@ fn realm_playback_clocks_do_not_collide_or_clear_adopted_track_cues() {
         1
     );
     assert_eq!(
-        eval_child(&mut engine, &realm, "caption.activeCues.length === 1").as_boolean(),
+        eval_child(&mut engine, &mut realm, "caption.activeCues.length === 1").as_boolean(),
         Some(true)
     );
 }

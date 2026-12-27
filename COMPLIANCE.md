@@ -2646,10 +2646,11 @@ navigation. A cross-origin caller can use the window aliases and read
 throw `SecurityError`. Image representations and fallback have no child
 window.
 
-The current Boa proxy keeps reflected property descriptors configurable and
-rejects explicitly non-configurable definitions on the proxy. Ancestor
-and indexed window access, window messaging, and cross-origin focus,
-blur, and close remain open.
+The top-level document and embedded documents use WindowProxy for global
+`this`, `window`, and `globalThis`. The current Boa proxy keeps reflected
+property descriptors configurable and rejects explicitly non-configurable
+definitions on the proxy. Indexed window access, window messaging, and
+cross-origin focus, blur, and close remain open.
 [HTML WindowProxy internal methods](https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-windowproxy-exotic-object).
 
 GTK passed all four pinned `object-events.html` subtests at revision
@@ -2926,9 +2927,19 @@ the element closes the old proxy. Same-origin parents can access the live
 document, and sandboxed or cross-origin documents follow the iframe's
 origin policy. Blank and `srcdoc` documents inherit the embedding base
 and use their own `about:` URLs. SVG document access requires an
-`image/svg+xml` response. Frame hierarchy APIs, live navigation for
-nested embedded documents, and `javascript:` frame source navigation
-remain open. SVG document access through `embed` also remains open.
+`image/svg+xml` response. Live navigation for nested embedded documents
+and `javascript:` frame source navigation remain open. SVG document access
+through `embed` also remains open.
+
+Frame and iframe scripts get the ancestor WindowProxy from `parent` and
+`top`. A same-origin caller also gets the embedding element through
+`frameElement`. A foreign child can refer to its ancestors, while reads of
+foreign documents and other restricted properties throw `SecurityError`.
+Window relationships follow the connected context and clear on
+disconnection. Scripted Location writes from a same-origin sandboxed
+child follow its top-navigation and activation permissions. Location
+writes from a cross-origin child to an ancestor remain open.
+[HTML Standard window relationships](https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-parent).
 
 Connected `frame` and `iframe` elements expose their initial blank
 document synchronously. It uses the base URL and sandbox policy captured
@@ -2939,10 +2950,12 @@ request. A failed first fetch leaves the initial blank realm active.
 
 GTK smoke tests exercised parser-created and dynamically inserted frames,
 detached getters, retained edits, and sandbox and base changes after
-insertion. The pinned iframe load-maturity fixture at `078ddfbdf5`
-reached the delayed child and passed the parent-side URL checks under a
-loopback adapter. The child still raised an error calling its parent
-during parsing, so the full fixture remains open.
+insertion. The pinned iframe load-maturity assertions at `078ddfbdf5`
+passed in GTK, including the child script's callback to its parent
+during parsing. The adapter used a delayed HTTP response in place of
+WPT's streamed trickle response and reported child parser errors
+separately. A GTK hierarchy smoke test checked same-origin, cross-port,
+and nested initial-frame relationships.
 [HTML Standard initial browsing context](https://html.spec.whatwg.org/multipage/document-sequences.html#creating-browsing-contexts).
 
 Four assertions from two pinned WPT fixtures at `078ddfbdf5` passed in

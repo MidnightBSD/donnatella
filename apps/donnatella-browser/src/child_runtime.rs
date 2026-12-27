@@ -355,6 +355,9 @@ impl Child {
         let mut image_cache = HashMap::new();
         let document = if let Some(mut runtime) = runtime {
             runtime.with_engine(agent, |engine| {
+                if let crate::page_runtime::LinkPolicy::Sandboxed { top, top_with_activation, .. } = scripts.link_policy {
+                    engine.set_navigation_sandbox(top, top_with_activation);
+                }
                 events.script_actions.attach(engine, scripts.forms_allowed, scripts.link_policy);
                 let stylesheet_page = security_url.clone();
                 engine.set_stylesheet_loader(Rc::new(move |url| {

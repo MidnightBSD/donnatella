@@ -274,25 +274,45 @@ pub struct ElementData {
 struct DocumentData {
     cap: Cap,
     realm: boa_engine::realm::Realm,
-    window: Option<JsObject>,
+    global: Option<JsObject>,
 }
 
-pub(crate) fn document_window(host: &DomHost) -> Option<JsObject> {
+pub(crate) fn document_realm(host: &DomHost) -> Option<boa_engine::realm::Realm> {
+    let document = host.document_obj.borrow();
+    let data = document.as_ref()?.downcast_ref::<DocumentData>()?;
+    Some(data.realm.clone())
+}
+
+pub(crate) fn stored_document_global(host: &DomHost) -> Option<JsObject> {
     if !host.has_browsing_context.get() {
         return None;
     }
     let document = host.document_obj.borrow();
     let data = document.as_ref()?.downcast_ref::<DocumentData>()?;
-    data.window.clone()
+    data.global.clone()
+}
+
+pub(crate) fn document_global(host: &DomHost) -> Option<JsObject> {
+    let global = stored_document_global(host)?;
+    document_realm(host).and_then(|realm| crate::WindowProxy::in_realm(&realm))
+        .is_none_or(|proxy| proxy.is_current_global(&global))
+        .then_some(global)
+}
+
+fn document_window_proxy(host: &DomHost) -> Option<crate::WindowProxy> {
+    document_global(host)?;
+    crate::WindowProxy::in_realm(&document_realm(host)?)
+}
+
+pub(crate) fn document_window(host: &DomHost) -> Option<JsObject> {
+    document_window_proxy(host).map(|proxy| proxy.object()).or_else(|| document_global(host))
 }
 
 pub(crate) fn in_document_realm<T>(
     host: &DomHost, ctx: &mut Context, action: impl FnOnce(&mut Context) -> T,
 ) -> T {
-    let realm = host.document_obj.borrow().as_ref()
-        .and_then(|document| document.downcast_ref::<DocumentData>())
-        .map(|document| document.realm.clone());
-    let previous = realm.filter(|realm| realm != ctx.realm()).map(|realm| ctx.enter_realm(realm));
+    let previous = document_realm(host).filter(|realm| realm != ctx.realm())
+        .map(|realm| ctx.enter_realm(realm));
     let result = action(ctx);
     if let Some(previous) = previous {
         ctx.enter_realm(previous);
@@ -2691,7 +2711,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
     let document = JsObject::from_proto_and_data(prototype, DocumentData {
         cap: cap.clone(),
         realm: ctx.realm().clone(),
-        window: host.has_browsing_context.get().then(|| crate::window_proxy::global_this(ctx)),
+        global: host.has_browsing_context.get().then(|| ctx.global_object()),
     });
     install_parent_node_methods(&document, ctx)?;
     install_is_connected(&document, ctx)?;
@@ -3086,9 +3106,10 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         )?;
     }
 
-    for name in ["self", "top", "parent", "frames"] {
+    for name in ["self", "frames"] {
         ctx.register_global_property(js_string!(name), window.clone(), Attribute::all())?;
     }
+    install_window_relationships(&global, &cap, ctx)?;
 
     // navigator / screen / history
     let navigator = JsObject::with_null_proto();
@@ -3134,8 +3155,8 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     history.define_property_or_throw(js_string!("state"),
         PropertyDescriptor::builder().get(nf(state, ctx)).enumerable(true).configurable(true).build(), ctx)?;
     for (name, function) in [
-        ("back", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, _| history_traverse(cap, -1), cap.clone())),
-        ("forward", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, _| history_traverse(cap, 1), cap.clone())),
+        ("back", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, ctx| history_traverse(cap, -1, ctx), cap.clone())),
+        ("forward", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, ctx| history_traverse(cap, 1, ctx), cap.clone())),
         ("go", NativeFunction::from_copy_closure_with_captures(history_go, cap.clone())),
         ("pushState", NativeFunction::from_copy_closure_with_captures(history_push_state, cap.clone())),
         ("replaceState", NativeFunction::from_copy_closure_with_captures(history_replace_state, cap.clone())),
@@ -3728,6 +3749,51 @@ fn alert(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResu
     Ok(JsValue::undefined())
 }
 
+fn install_window_relationships(global: &JsObject, cap: &Cap, ctx: &mut Context) -> JsResult2<()> {
+    type Getter = fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>;
+    for (name, getter) in [
+        ("parent", window_parent as Getter),
+        ("top", window_top),
+        ("frameElement", window_frame_element),
+    ] {
+        let get = nf(NativeFunction::from_copy_closure_with_captures(getter, cap.clone()), ctx);
+        let mut descriptor = PropertyDescriptor::builder().get(get)
+            .configurable(name != "top").enumerable(true);
+        if name == "parent" {
+            let set = nf(NativeFunction::from_copy_closure_with_captures(
+                replace_window_parent, cap.clone(),
+            ), ctx);
+            descriptor = descriptor.set(set);
+        }
+        global.define_property_or_throw(js_string!(name), descriptor.build(), ctx)?;
+    }
+    Ok(())
+}
+
+fn window_parent(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(document_window_proxy(&cap.host).map_or_else(JsValue::null, |window| window.ancestor(false)))
+}
+
+fn window_top(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(document_window_proxy(&cap.host).map_or_else(JsValue::null, |window| window.ancestor(true)))
+}
+
+fn window_frame_element(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let Some((owner, node)) = document_window_proxy(&cap.host)
+        .and_then(|window| window.embedding_element(ctx)) else {
+        return Ok(JsValue::null());
+    };
+    // A wrapper obtained by this getter must use the embedding realm's prototypes.
+    in_document_realm(&owner, ctx, |ctx| node_to_js(&owner, node, ctx))
+}
+
+fn replace_window_parent(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if let Some(global) = document_global(&cap.host) {
+        global.create_data_property_or_throw(js_string!("parent"), args.first().cloned().unwrap_or_default(), ctx)?;
+    }
+    Ok(JsValue::undefined())
+}
+
 fn loc_get_href(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
     Ok(JsValue::from(JsString::from(doc.url.as_deref().unwrap_or_default())))
@@ -3745,8 +3811,24 @@ fn loc_replace(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
     queue_location_load(args, cap, true, ctx)
 }
 
+fn allow_location_navigation(host: &DomHost, ctx: &mut Context) -> JsResult2<()> {
+    let Some(source) = crate::caller_navigation_host(ctx) else {
+        return Err(crate::window_proxy::security_error(ctx));
+    };
+    let target_origin = document_realm(host).and_then(|realm| realm.host_defined().get::<crate::Origin>().cloned());
+    if document_global(&source).is_none()
+        || document_global(host).is_none()
+        || !crate::origin::caller_origin(ctx).zip(target_origin).is_some_and(|(source, target)| source.same_origin(&target))
+        || !source.navigation_sandbox.get().permits(&source, host)
+    {
+        return Err(crate::window_proxy::security_error(ctx));
+    }
+    Ok(())
+}
+
 fn queue_location_load(args: &[JsValue], cap: &Cap, replace: bool, ctx: &mut Context) -> JsResult2<JsValue> {
     let url = arg_string(args, 0, ctx)?;
+    allow_location_navigation(&cap.host, ctx)?;
     *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load {
         url, replace, initiator: crate::NavigationInitiator::capture(ctx),
     });
@@ -3755,11 +3837,12 @@ fn queue_location_load(args: &[JsValue], cap: &Cap, replace: bool, ctx: &mut Con
 
 fn history_go(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let delta = args.first().map(|value| value.to_i32(ctx)).transpose()?.unwrap_or(0);
-    history_traverse(cap, delta)
+    history_traverse(cap, delta, ctx)
 }
 
-fn history_traverse(cap: &Cap, delta: i32) -> JsResult2<JsValue> {
+fn history_traverse(cap: &Cap, delta: i32, ctx: &mut Context) -> JsResult2<JsValue> {
     if delta != 0 && cap.host.child_history_length.get().is_some() {
+        allow_location_navigation(&cap.host, ctx)?;
         *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Traverse(delta));
     }
     Ok(JsValue::undefined())
@@ -4572,7 +4655,7 @@ fn doc_get_default_view(_t: &JsValue, _a: &[JsValue], cap: &Cap, _: &mut Context
 }
 
 fn doc_get_location(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    document_window(&cap.host).map_or_else(|| Ok(JsValue::null()), |window| window.get(js_string!("location"), ctx))
+    document_global(&cap.host).map_or_else(|| Ok(JsValue::null()), |global| global.get(js_string!("location"), ctx))
 }
 
 fn doc_get_current_script(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -4622,6 +4705,7 @@ fn loc_get_hash(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> 
 fn loc_set_hash(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let undefined = JsValue::undefined();
     let value = args.first().unwrap_or(&undefined).to_string(ctx)?.to_std_string_lossy();
+    allow_location_navigation(&cap.host, ctx)?;
     let raw = value.strip_prefix('#').unwrap_or(&value);
     let mut fragment = String::new();
     for byte in raw.bytes() {

@@ -121,6 +121,10 @@ pub struct NavigationInitiator {
 #[derive(Trace, Finalize, JsData)]
 struct NavigationHost(#[unsafe_ignore_trace] Weak<DomHost>);
 
+fn caller_navigation_host(ctx: &Context) -> Option<Rc<DomHost>> {
+    origin::caller_realm(ctx).host_defined().get::<NavigationHost>()?.0.upgrade()
+}
+
 impl NavigationInitiator {
     fn capture(ctx: &Context) -> Option<Self> {
         let realm = origin::caller_realm(ctx);
@@ -157,8 +161,10 @@ pub struct JsEngine {
 
 impl Drop for JsEngine {
     fn drop(&mut self) {
-        let pending = std::mem::take(&mut *self.host.initial_frames.borrow_mut());
-        drop(pending);
+        if let Some(window) = WindowProxy::in_realm(self.ctx.realm()) {
+            window.detach(&self.ctx.global_object());
+        }
+        self.host.retire();
     }
 }
 
@@ -208,7 +214,10 @@ impl JsEngine {
             reflection: window_proxy::Reflection::new(&mut ctx)?,
         });
         let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);
+        let window = WindowProxy::new_root(agent.reflection.clone(), &mut ctx)?;
+        agent.enter_window_realm(&window, &origin, &mut ctx)?;
         let host = Self::install_document(doc, loader, store, opaque_origin, None, &origin, &agent, &mut ctx)?;
+        window.install_location(&host, &mut ctx)?;
         Ok(JsEngine {
             ctx,
             host,
@@ -937,6 +946,14 @@ impl JsEngine {
         self.host.allow_local_files.get()
     }
 
+    /// Apply the iframe's sandbox policy before executing its scripts.
+    pub fn set_navigation_sandbox(&self, top: bool, top_with_activation: bool) {
+        let inherited = WindowProxy::in_realm(self.ctx.realm())
+            .and_then(|window| window.owner_host())
+            .map_or_else(Default::default, |host| host.navigation_sandbox.get());
+        self.host.navigation_sandbox.set(inherited.restrict(top, top_with_activation));
+    }
+
     pub fn set_picker_same_origin(&self, same_origin: bool) {
         self.host.picker_same_origin.set(same_origin);
     }
@@ -1162,7 +1179,10 @@ fn call_window_onload(ctx: &mut Context, host: &Rc<DomHost>) -> JsResult<()> {
     let Some(window) = bindings::document_window(host) else {
         return Ok(());
     };
-    let mut handler = window.get(js_string!("onload"), ctx)?;
+    let Some(global) = bindings::document_global(host) else {
+        return Ok(());
+    };
+    let mut handler = global.get(js_string!("onload"), ctx)?;
     if handler.is_undefined() {
         let body = host.doc.borrow().body();
         if let Some(body) = body {

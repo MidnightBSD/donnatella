@@ -670,9 +670,9 @@ mod tests {
     fn repeated_dialog_submissions_dispatch_close_even_with_the_same_value() {
         let mut page = engine(
             "<dialog id=d><form method=dialog><button value=ok>OK</button></form></dialog>",
-            "var d = document.getElementById('d'), closed = []; d.showModal();
-             d.addEventListener('close', e => closed.push(e.target.returnValue));
-             d.addEventListener('cancel', () => closed.push('cancel'));",
+            "var d = document.getElementById('d'), closeEvents = []; d.showModal();
+             d.addEventListener('close', e => closeEvents.push(e.target.returnValue));
+             d.addEventListener('cancel', () => closeEvents.push('cancel'));",
         );
         let dialog = page.host.doc.borrow().get_element_by_id("d").unwrap();
         let mut forms = FormState::default();
@@ -687,7 +687,7 @@ mod tests {
             live.apply(&mut page, &forms);
             assert!(page.host.doc.borrow().has_attribute(dialog, "open"));
         }
-        assert_eq!(text(&mut page, "closed.join()"), "ok,ok");
+        assert_eq!(text(&mut page, "closeEvents.join()"), "ok,ok");
     }
 
     #[test]
