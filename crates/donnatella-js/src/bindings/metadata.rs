@@ -3,7 +3,7 @@ use boa_engine::symbol::JsSymbol;
 use super::{
     Attribute, Context, Document, ElCap, ElementData, Finalize, FunctionObjectBuilder, JsData,
     JsNativeError, JsObject, JsResult2, JsString, JsValue, Namespace, NativeFunction, NodeId,
-    PropertyDescriptor, Trace, js_string, reflect_url, token_list,
+    PropertyDescriptor, Trace, invalidate_image_request, js_string, reflect_url, token_list,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,6 +38,11 @@ pub(super) enum Interface {
     TableSection,
     TableRow,
     TableCell,
+    Media,
+    Audio,
+    Video,
+    Source,
+    Track,
 }
 
 impl Interface {
@@ -76,6 +81,10 @@ impl Interface {
             "thead" | "tbody" | "tfoot" => Some(Self::TableSection),
             "tr" => Some(Self::TableRow),
             "td" | "th" => Some(Self::TableCell),
+            "audio" => Some(Self::Audio),
+            "video" => Some(Self::Video),
+            "source" => Some(Self::Source),
+            "track" => Some(Self::Track),
             _ => None,
         }
     }
@@ -87,7 +96,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 30]);
+struct Prototypes([JsObject; Interface::Track as usize + 1]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -100,6 +109,12 @@ enum Reflection {
     Signed(i32),
     NullAsEmptyString,
     Enumerated(&'static [&'static str], &'static str),
+    EnumeratedDefaults {
+        keywords: &'static [&'static str],
+        missing: Option<&'static str>,
+        empty: &'static str,
+        invalid: &'static str,
+    },
     TokenList(token_list::Metadata),
 }
 
@@ -186,9 +201,12 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         element: element_proto,
         html_element: html_element_proto.clone(),
     });
-    let prototypes = std::array::from_fn(|_| {
+    let prototypes: [JsObject; Interface::Track as usize + 1] = std::array::from_fn(|_| {
         JsObject::from_proto_and_data(html_element_proto.clone(), OrdinaryObject)
     });
+    for interface in [Interface::Audio, Interface::Video] {
+        prototypes[interface as usize].set_prototype(Some(prototypes[Interface::Media as usize].clone()));
+    }
     let date_time = ("dateTime", "datetime", DomString);
     let cite = ("cite", "cite", UsvUrl);
     let value = ("value", "value", DomString);
@@ -208,7 +226,36 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     let ch_off = ("chOff", "charoff", DomString);
     let valign = ("vAlign", "valign", DomString);
     let bg_color = ("bgColor", "bgcolor", NullAsEmptyString);
+    let mut media_constructor = None;
     for (interface, name, attributes) in [
+        (Interface::Media, "HTMLMediaElement", &[
+            src, ("autoplay", "autoplay", Boolean), ("loop", "loop", Boolean),
+            ("controls", "controls", Boolean), ("defaultMuted", "muted", Boolean),
+            ("controlsList", "controlslist", TokenList(token_list::MEDIA_CONTROLS)),
+            ("loading", "loading", Enumerated(&["eager", "lazy"], "eager")),
+            ("preload", "preload", EnumeratedDefaults {
+                keywords: &["none", "metadata", "auto"], missing: Some("metadata"), empty: "auto", invalid: "metadata",
+            }),
+            ("crossOrigin", "crossorigin", EnumeratedDefaults {
+                keywords: &["anonymous", "use-credentials"], missing: None, empty: "anonymous", invalid: "anonymous",
+            }),
+        ][..]),
+        (Interface::Audio, "HTMLAudioElement", &[][..]),
+        (Interface::Video, "HTMLVideoElement", &[
+            ("width", "width", Unsigned), ("height", "height", Unsigned),
+            ("poster", "poster", UsvUrl), ("playsInline", "playsinline", Boolean),
+        ][..]),
+        (Interface::Source, "HTMLSourceElement", &[
+            src, media_type, ("srcset", "srcset", DomString), ("sizes", "sizes", DomString),
+            ("media", "media", DomString), ("width", "width", Unsigned), ("height", "height", Unsigned),
+        ][..]),
+        (Interface::Track, "HTMLTrackElement", &[
+            src, ("kind", "kind", EnumeratedDefaults {
+                keywords: &["subtitles", "captions", "descriptions", "chapters", "metadata"],
+                missing: Some("subtitles"), empty: "metadata", invalid: "metadata",
+            }),
+            ("srclang", "srclang", DomString), ("label", "label", DomString), ("default", "default", Boolean),
+        ][..]),
         (Interface::Table, "HTMLTableElement", &[
             align, ("border", "border", DomString), ("frame", "frame", DomString),
             ("rules", "rules", DomString), ("summary", "summary", DomString), width,
@@ -356,6 +403,13 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         .name(name.clone())
         .constructor(true)
         .build();
+        match interface {
+            Interface::Media => media_constructor = Some(constructor.clone()),
+            Interface::Audio | Interface::Video => {
+                constructor.set_prototype(media_constructor.clone().map(Into::into));
+            }
+            _ => {}
+        }
         constructor.define_property_or_throw(
             js_string!("prototype"),
             PropertyDescriptor::builder()
@@ -406,6 +460,15 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                         }).unwrap_or(fallback);
                         Ok(JsString::from(keyword).into())
                     }
+                    EnumeratedDefaults { keywords, missing, empty, invalid } => {
+                        let keyword = match value {
+                            None => missing,
+                            Some("") => Some(empty),
+                            Some(value) => Some(keywords.iter().copied()
+                                .find(|keyword| keyword.eq_ignore_ascii_case(value)).unwrap_or(invalid)),
+                        };
+                        Ok(keyword.map_or_else(JsValue::null, |value| JsString::from(value).into()))
+                    }
                 }
             });
             let setter = NativeFunction::from_copy_closure(move |this, args, ctx| {
@@ -430,12 +493,16 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                     Signed(_) => Some(input.to_i32(ctx)?.to_string()),
                     UsvUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
                     NullAsEmptyString if input.is_null() => Some(String::new()),
+                    EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),
                 };
                 if let Some(value) = value {
                     host.doc.borrow_mut().set_attribute(node, attribute, &value);
                 } else {
                     host.doc.borrow_mut().remove_attribute(node, attribute);
+                }
+                if interface == Interface::Source {
+                    invalidate_image_request(&ElCap::new(host.clone(), node), attribute);
                 }
                 host.mark_dirty();
                 Ok(JsValue::undefined())
@@ -492,8 +559,9 @@ fn receiver(
     if let Some(object) = this.as_object() {
         if let Some(data) = object.downcast_ref::<ElementData>() {
             let location = data.identity.location();
-            let matches = Interface::for_element(&location.host.doc.borrow(), location.node) == Some(interface);
-            if matches {
+            let actual = Interface::for_element(&location.host.doc.borrow(), location.node);
+            if actual == Some(interface) || (interface == Interface::Media
+                && matches!(actual, Some(Interface::Audio | Interface::Video))) {
                 return Ok((location.host, location.node));
             }
         }

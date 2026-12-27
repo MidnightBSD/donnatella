@@ -249,7 +249,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     let part = table::part(&host.doc.borrow(), node);
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let (
-        is_dialog, has_open, is_image, is_source, is_canvas, is_progress, is_meter, is_video,
+        is_dialog, has_open, is_image, is_canvas, is_progress, is_meter,
         is_output, is_form, is_label, is_input, is_datalist, is_option, is_select,
     ) = {
         let doc = host.doc.borrow();
@@ -258,11 +258,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             is_dialog,
             is_dialog || doc.is_html_element(node, "details"),
             doc.is_html_element(node, "img"),
-            doc.is_html_element(node, "source"),
             doc.is_html_element(node, "canvas"),
             doc.is_html_element(node, "progress"),
             doc.is_html_element(node, "meter"),
-            doc.is_html_element(node, "video"),
             doc.is_html_element(node, "output"),
             doc.is_html_element(node, "form"),
             doc.is_html_element(node, "label"),
@@ -462,20 +460,13 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if metadata != Some(metadata::Interface::Base) {
             accessor("href", el_get_href, Some(el_set_href))?;
         }
-        if !matches!(metadata, Some(metadata::Interface::Embed | metadata::Interface::IFrame | metadata::Interface::Frame)) {
+        if !matches!(metadata, Some(metadata::Interface::Embed | metadata::Interface::IFrame | metadata::Interface::Frame
+            | metadata::Interface::Audio | metadata::Interface::Video | metadata::Interface::Source | metadata::Interface::Track)) {
             accessor("src", el_get_src, Some(el_set_src))?;
         }
-        if is_video {
-            accessor("poster", el_get_poster, Some(el_set_poster))?;
-        }
-        if is_image || is_source {
+        if is_image {
             accessor("srcset", el_get_srcset, Some(el_set_srcset))?;
             accessor("sizes", el_get_sizes, Some(el_set_sizes))?;
-        }
-        if is_source {
-            accessor("media", el_get_media, Some(el_set_media))?;
-        }
-        if is_image {
             accessor("currentSrc", el_get_current_src, None)?;
             accessor("complete", el_get_complete, None)?;
             accessor("width", el_get_image_width, Some(el_set_image_width))?;
@@ -492,7 +483,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if is_form {
             accessor("onreset", output::get_reset_handler, Some(output::set_reset_handler))?;
         }
-        if !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList | metadata::Interface::ListItem)) {
+        if !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
+            | metadata::Interface::ListItem | metadata::Interface::Source)) {
             accessor("type", el_get_type, Some(el_set_type))?;
         }
         if host.doc.borrow().template_content(node).is_some() {
@@ -1271,10 +1263,6 @@ fn el_get_will_validate(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Co
     Ok((!barred_by_datalist && !doc.has_attribute(cap.node, "disabled")).into())
 }
 
-fn el_get_poster(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    reflect_url(&cap.host.doc.borrow(), cap.node, "poster")
-}
-
 fn base_uri(doc: &Document) -> JsValue {
     let fallback = doc.inherited_base_url.as_deref().or(doc.url.as_deref()).unwrap_or("about:blank");
     let parsed = donnatella_net::Url::parse(fallback).ok();
@@ -1315,10 +1303,6 @@ fn reflect_url(doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsVal
             }
         });
     Ok(JsString::from(url).into())
-}
-
-fn el_set_poster(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    el_set_attr_string("poster", args, cap, ctx)
 }
 
 fn el_set_attr_string(
@@ -1482,14 +1466,6 @@ fn el_get_sizes(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsR
 
 fn el_set_sizes(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     el_set_attr_string("sizes", a, cap, ctx)
-}
-
-fn el_get_media(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    el_get_attr(t, a, cap, "media")
-}
-
-fn el_set_media(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    el_set_attr_string("media", a, cap, ctx)
 }
 
 fn invalidate_image_request(cap: &ElCap, attr: &str) {

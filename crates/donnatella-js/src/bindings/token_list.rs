@@ -24,6 +24,11 @@ pub(super) const OUTPUT_FOR: Metadata = Metadata {
     supported: None,
 };
 
+pub(super) const MEDIA_CONTROLS: Metadata = Metadata {
+    name: "controlslist",
+    supported: Some(&["nodownload", "nofullscreen", "noremoteplayback"]),
+};
+
 pub(super) const IFRAME_SANDBOX: Metadata = Metadata {
     name: "sandbox",
     supported: Some(&[

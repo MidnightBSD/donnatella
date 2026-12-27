@@ -1060,8 +1060,17 @@ track selection, cue styling, and text-track DOM APIs are open.
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
 after their cue ended. Both file and loopback HTTP fixtures passed.
-Streaming manifests, parallel playback, seeking controls,
-autoplay, and the `HTMLMediaElement` JS interface are still open.
+
+Scripts can identify the audio, video, source, and track DOM interfaces and
+read or write their reflected content attributes. Audio and video share the
+`HTMLMediaElement` prototype, including `src`, `preload`, `crossOrigin`,
+`controls`, `defaultMuted`, and the live `controlsList`. Video adds poster
+and dimension reflection. Track adds kind, language, label, and default-track
+reflection. Scripted playback, runtime media state, autoplay, streaming
+manifests, parallel playback, and seeking controls remain open.
+Four source and preload reflection assertions passed from WPT `078ddfbdf`
+under a headless assertion shim.
+[HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).
 

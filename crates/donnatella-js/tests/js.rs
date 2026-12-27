@@ -372,6 +372,58 @@ fn bubbling_keeps_original_ancestors_when_a_listener_moves_the_target() {
 }
 
 #[test]
+fn media_source_and_track_interfaces_reflect_content_attributes() {
+    let mut e = engine_with("<!doctype html><base href='https://example.test/assets/'><audio id='a' controls preload='NONE'><source id='s' src='song.ogg'></audio><video id='v' poster='cover.png' width='320' playsinline><track id='t' kind='CAPTIONS' src='captions.vtt' srclang='en' label='English' default></video>");
+    e.eval(r#"
+        var a = document.getElementById('a'), v = document.getElementById('v');
+        var s = document.getElementById('s'), t = document.getElementById('t');
+        function check(ok, name) { if (!ok) throw new Error(name); }
+        check(a instanceof HTMLAudioElement && v instanceof HTMLVideoElement &&
+              a instanceof HTMLMediaElement && v instanceof HTMLMediaElement && v instanceof HTMLElement,
+              'media prototypes');
+        check(Object.getPrototypeOf(HTMLVideoElement) === HTMLMediaElement &&
+              s instanceof HTMLSourceElement && t instanceof HTMLTrackElement, 'constructor inheritance');
+        check(a.src === '' && s.src === 'https://example.test/assets/song.ogg', 'source fallback and URL');
+        check(v.poster === 'https://example.test/assets/cover.png' && v.width === 320 && v.playsInline,
+              'video reflection');
+        check(t.kind === 'captions' && t.src === 'https://example.test/assets/captions.vtt' &&
+              t.srclang === 'en' && t.label === 'English' && t.default, 'track reflection');
+        check(a.controls && a.preload === 'none' && v.preload === 'metadata', 'media defaults');
+        a.preload = '';
+        check(a.preload === 'auto' && a.getAttribute('preload') === '', 'empty preload');
+        a.preload = 'invalid';
+        check(a.preload === 'metadata', 'invalid preload');
+        check(v.crossOrigin === null, 'missing CORS mode');
+        v.crossOrigin = 'USE-CREDENTIALS';
+        check(v.crossOrigin === 'use-credentials' && v.getAttribute('crossorigin') === 'USE-CREDENTIALS', 'credentialled CORS');
+        v.crossOrigin = 'unknown';
+        check(v.crossOrigin === 'anonymous', 'invalid CORS mode');
+        v.crossOrigin = undefined;
+        check(v.crossOrigin === null && !v.hasAttribute('crossorigin'), 'clear CORS mode');
+        v.defaultMuted = true; v.loop = true; v.autoplay = true; v.loading = 'LAZY';
+        check(v.hasAttribute('muted') && v.hasAttribute('loop') && v.hasAttribute('autoplay') && v.loading === 'lazy',
+              'shared media settings');
+        var list = v.controlsList;
+        list.add('nodownload');
+        check(list === v.controlsList && v.getAttribute('controlslist') === 'nodownload', 'live controls list');
+        a.src = '../media.ogg'; v.poster = 'updated.png'; v.height = 180;
+        check(a.src === 'https://example.test/media.ogg' && a.getAttribute('src') === '../media.ogg' &&
+              v.poster === 'https://example.test/assets/updated.png' && v.getAttribute('height') === '180', 'URL and dimension setters');
+        t.removeAttribute('kind');
+        check(t.kind === 'subtitles', 'missing track kind');
+        t.kind = 'bogus'; t.default = false;
+        check(t.kind === 'metadata' && !t.hasAttribute('default'), 'invalid kind and default removal');
+        s.media = '(width <= 500px)'; s.type = 'audio/ogg'; s.srcset = 'small.png 1x'; s.sizes = '50vw';
+        check(s.getAttribute('media') === s.media && s.type === 'audio/ogg' &&
+              s.srcset === 'small.png 1x' && s.sizes === '50vw', 'source attributes');
+        var getter = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src').get;
+        var branded = false;
+        try { getter.call(s); } catch (error) { branded = error instanceof TypeError; }
+        check(branded, 'media accessor receiver');
+    "#).unwrap();
+}
+
+#[test]
 fn responsive_image_properties_reflect_the_current_request_and_load_once() {
     let mut e = engine_with("<picture><source id=source><img id=art></picture>");
     e.eval(
