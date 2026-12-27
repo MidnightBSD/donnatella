@@ -67,6 +67,13 @@ pub struct DomHost {
     pub(crate) navigated_to: RefCell<Option<crate::NavigationRequest>>,
     #[unsafe_ignore_trace]
     pub(crate) child_history_length: Cell<Option<usize>>,
+    #[unsafe_ignore_trace]
+    pub(crate) child_history_index: Cell<usize>,
+    #[unsafe_ignore_trace]
+    pub(crate) opaque_child_history: Cell<bool>,
+    pub(crate) child_history_state: GcRefCell<JsValue>,
+    #[unsafe_ignore_trace]
+    pub(crate) history_edits: RefCell<Vec<crate::HistoryEdit>>,
     /// The JS `document` object, stored during `bindings::install` so element
     /// `ownerDocument` and `defaultView` can reference it.
     pub document_obj: GcRefCell<Option<JsObject>>,
@@ -116,6 +123,10 @@ impl DomHost {
             element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
             child_history_length: Cell::new(None),
+            child_history_index: Cell::new(0),
+            opaque_child_history: Cell::new(false),
+            child_history_state: GcRefCell::new(JsValue::null()),
+            history_edits: RefCell::new(Vec::new()),
             document_obj: GcRefCell::new(None),
             current_script: Cell::new(None),
             requester: RefCell::new(None),

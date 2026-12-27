@@ -204,19 +204,29 @@ pub(crate) fn dispatch(
         },
         ctx,
     )?;
-    let mut listeners = host.listeners_for(WINDOW_TARGET, "hashchange");
-    listeners.push(host.element_handler(WINDOW_TARGET, "hashchange"));
-    for listener in listeners {
-        if let Some(callback) = listener.as_callable() {
-            if let Err(error) = callback.call(&window, &[event.clone().into()], ctx) {
-                host.push_console("error", format!("Uncaught {error}"));
-            }
-        }
-    }
+    dispatch_window(ctx, host, &window, &event.clone().into(), "hashchange");
     event
         .downcast_ref::<HashChangeEvent>()
         .expect("HashChangeEvent")
         .dispatching
         .set(false);
     ctx.run_jobs()
+}
+
+pub(crate) fn dispatch_window(
+    ctx: &mut Context,
+    host: &Rc<DomHost>,
+    window: &JsValue,
+    event: &JsValue,
+    kind: &str,
+) {
+    let mut listeners = host.listeners_for(WINDOW_TARGET, kind);
+    listeners.push(host.element_handler(WINDOW_TARGET, kind));
+    for listener in listeners {
+        if let Some(callback) = listener.as_callable() {
+            if let Err(error) = callback.call(window, std::slice::from_ref(event), ctx) {
+                host.push_console("error", format!("Uncaught {error}"));
+            }
+        }
+    }
 }

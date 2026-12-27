@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{JsEngine, NavigationRequest, UiEvent};
+use donnatella_js::{HistoryEdit, HistoryPosition, JsEngine, NavigationRequest, UiEvent};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
 use crate::{child_events, child_history};
@@ -98,7 +98,12 @@ impl ChildDocument {
 pub(crate) struct Navigation {
     pub(crate) node: NodeId,
     pub(crate) token: Arc<()>,
-    pub(crate) request: NavigationRequest,
+    pub(crate) output: HistoryOutput,
+}
+
+pub(crate) struct HistoryOutput {
+    pub(crate) edits: Vec<HistoryEdit>,
+    pub(crate) request: Option<NavigationRequest>,
 }
 
 impl Child {
@@ -108,7 +113,7 @@ impl Child {
         margins: (Option<&str>, Option<&str>),
         viewport: [u32; 2],
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
-        history_length: usize,
+        history: HistoryPosition,
     ) -> Option<Self> {
         let (document, markup) = if let Source::History(entry) = source {
             if !embedded::allowed_from(&key.parent_url, &entry.url) {
@@ -198,7 +203,7 @@ impl Child {
             })
             .flatten();
         let document = if let Some(mut engine) = engine {
-            engine.set_child_history_length(history_length);
+            let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
             engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
             let _ = engine.run_document_scripts();
             let _ = engine.pump_jobs();
@@ -235,6 +240,20 @@ impl Child {
             doc.url.as_deref()?
         };
         embedded::allowed_from(security_url, url).then_some(request)
+    }
+
+    fn take_history_output(&mut self) -> HistoryOutput {
+        let edits = self
+            .document
+            .engine()
+            .map_or_else(Vec::new, JsEngine::take_history_edits);
+        if let Some(edit) = edits.last() {
+            self.committed_url = edit.url.clone();
+        }
+        HistoryOutput {
+            edits,
+            request: self.take_navigation(),
+        }
     }
 
     fn snapshot(&mut self, viewport: [u32; 2], margins: (Option<&str>, Option<&str>)) -> Document {
@@ -336,63 +355,73 @@ impl ChildDocuments {
         source: NodeId,
         token: &Arc<()>,
         action: child_events::Action,
-    ) -> Option<(child_events::Result, Option<NavigationRequest>)> {
+    ) -> Option<(child_events::Result, HistoryOutput)> {
         let child = self.slots.get_mut(&source)?;
         if !Arc::ptr_eq(&child.token, token) {
             return None;
         }
         let engine = child.document.engine_mut()?;
         let result = child.events.interact(engine, action);
-        Some((result, child.take_navigation()))
+        Some((result, child.take_history_output()))
     }
 
     pub(crate) fn take_navigations(
-        &self,
+        &mut self,
         mut accepted: impl FnMut(NodeId, &Arc<()>) -> bool,
     ) -> Vec<Navigation> {
         self.slots
-            .iter()
+            .iter_mut()
             .filter_map(|(&node, child)| {
                 if !accepted(node, &child.token) {
                     return None;
                 }
-                Some(Navigation {
+                let output = child.take_history_output();
+                (output.request.is_some() || !output.edits.is_empty()).then(|| Navigation {
                     node,
                     token: child.token.clone(),
-                    request: child.take_navigation()?,
+                    output,
                 })
             })
             .collect()
     }
 
-    /// Deliver the fragment change acknowledged by the UI, still on the
-    /// original document. The view may have repainted before this task ran.
     pub(crate) fn commit_fragment(
         &mut self,
         node: NodeId,
         token: &Arc<()>,
-        url: String,
-        length: usize,
+        change: child_history::Commit,
     ) -> bool {
         let Some(child) = self.slots.get_mut(&node) else {
             return false;
         };
         if !Arc::ptr_eq(&child.token, token)
-            || !crate::fragment::same_document(&child.committed_url, &url)
+            || !change.traversal && child.committed_url == change.url
         {
             return false;
         }
         let Some(engine) = child.document.engine_mut() else {
             return false;
         };
-        engine.set_child_history_length(length);
-        let old_url = std::mem::replace(&mut child.committed_url, url);
+        let old_url = std::mem::replace(&mut child.committed_url, change.url);
         let new_url = &child.committed_url;
-        engine.host.doc.borrow_mut().set_url(Some(new_url.clone()));
-        if fragment(&old_url) == fragment(new_url) {
-            return false;
+        if !change.new_document {
+            let mut doc = engine.host.doc.borrow_mut();
+            if change.update_fragment_target {
+                doc.set_url(Some(new_url.clone()));
+            } else {
+                doc.url = Some(new_url.clone());
+            }
         }
-        let _ = engine.dispatch_hashchange(&old_url, new_url);
+        if !change.new_document {
+            let _ = engine
+                .set_child_history_position(&change.position, child.key.scripts.opaque_origin);
+        }
+        if change.traversal {
+            let _ = engine.dispatch_popstate();
+        }
+        if !change.new_document && fragment(&old_url) != fragment(new_url) {
+            let _ = engine.dispatch_hashchange(&old_url, new_url);
+        }
         report(engine);
         engine.take_dirty()
     }
@@ -410,7 +439,13 @@ impl ChildDocuments {
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Option<EmbeddedDocument> {
         let history = self.history.get(&node);
-        let history_length = history.map_or(1, |history| history.length);
+        let history_position = history.map_or_else(
+            || HistoryPosition {
+                length: 1,
+                ..Default::default()
+            },
+            |history| history.position.clone(),
+        );
         let source = history
             .and_then(|history| history.restored.as_ref())
             .map_or(source, Source::History);
@@ -430,7 +465,8 @@ impl ChildDocuments {
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let Some(child) = Child::new(key, source, margins, viewport, fetch, history_length)
+                let Some(child) =
+                    Child::new(key, source, margins, viewport, fetch, history_position)
                 else {
                     entry.remove();
                     return None;
@@ -444,17 +480,20 @@ impl ChildDocuments {
                 margins,
                 viewport,
                 fetch,
-                history_length,
+                history_position,
             )?),
         };
-        if let Some(engine) = child.document.engine() {
-            engine.set_child_history_length(history_length);
-        }
         let document = child.snapshot(viewport, margins);
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
-        let mut snapshot =
-            embedded::paint_embedded_document(document, body, viewport, &security_url, load)?;
+        let mut snapshot = embedded::paint_embedded_document(
+            document,
+            body,
+            viewport,
+            &security_url,
+            &child.committed_url,
+            load,
+        )?;
         if child.document.engine().is_some() {
             snapshot.runtime = Some(child_events::Snapshot {
                 token: child.token.clone(),
@@ -465,6 +504,7 @@ impl ChildDocuments {
         snapshot.history_entry = Some(child_history::Entry {
             response: child.history_response.clone(),
             url: child.committed_url.clone(),
+            state: None,
         });
         Some(snapshot)
     }
@@ -511,16 +551,27 @@ mod tests {
                 .unwrap();
             snapshot.runtime.unwrap().token
         };
+        let fragment_commit = || child_history::Commit {
+            url: "https://example.test/child#next".into(),
+            position: HistoryPosition {
+                length: 2,
+                index: 1,
+                state: None,
+            },
+            new_document: false,
+            traversal: false,
+            update_fragment_target: true,
+        };
         let token = render(&mut children, 0);
         assert!(children.take_navigations(|_, _| false).is_empty());
         let pending =
             children.take_navigations(|node, current| node == 1 && Arc::ptr_eq(current, &token));
         assert_eq!(
-            pending[0].request,
-            NavigationRequest::Load {
+            pending[0].output.request,
+            Some(NavigationRequest::Load {
                 url: "https://example.test/child#next".into(),
                 replace: false
-            }
+            })
         );
         assert!(children.take_navigations(|_, _| true).is_empty());
 
@@ -532,8 +583,8 @@ mod tests {
             .engine_mut()
             .unwrap();
         assert!(engine.eval("seen.length === 0").unwrap().to_boolean());
-        children.commit_fragment(1, &token, "https://example.test/child#next".into(), 2);
-        children.commit_fragment(1, &token, "https://example.test/child#next".into(), 2);
+        children.commit_fragment(1, &token, fragment_commit());
+        children.commit_fragment(1, &token, fragment_commit());
         let engine = children
             .slots
             .get_mut(&1)
@@ -547,7 +598,7 @@ mod tests {
             .unwrap().to_boolean());
         let replacement = render(&mut children, 1);
         assert!(!Arc::ptr_eq(&replacement, &token));
-        children.commit_fragment(1, &token, "https://example.test/child#next".into(), 2);
+        children.commit_fragment(1, &token, fragment_commit());
         let engine = children
             .slots
             .get_mut(&1)

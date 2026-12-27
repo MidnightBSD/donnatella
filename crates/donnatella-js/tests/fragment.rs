@@ -129,3 +129,42 @@ fn child_history_queues_traversal_and_distinguishes_assign_from_replace() {
         assert_eq!(engine.take_navigation_request(), Some(request));
     }
 }
+
+#[test]
+fn child_history_state_is_cloned_without_json_and_rejects_foreign_urls() {
+    use donnatella_js::HistoryPosition;
+
+    let mut document = donnatella_html::parse("<p id=mark>child</p>");
+    document.set_url(Some("https://example.test/frame".into()));
+    let mut engine = JsEngine::new(document).unwrap();
+    engine.set_child_history_position(&HistoryPosition { length: 1, ..Default::default() }, false).unwrap();
+    assert!(engine.eval(r#"
+        const shared = {x: 1};
+        const data = {a: shared, b: shared, array: [undefined,,3], bigint: 9n, number: NaN, zero: -0};
+        data.self = data;
+        history.pushState(data, "", "/alias#fake");
+        shared.x = 77;
+        const copy = history.state;
+        copy.a === copy.b && copy.a.x === 1 && copy.self === copy &&
+        copy.array.length === 3 && 0 in copy.array && !(1 in copy.array) &&
+        copy.bigint === 9n && Number.isNaN(copy.number) && Object.is(copy.zero, -0) &&
+        history.length === 2 && location.pathname === '/alias'
+    "#).unwrap().to_boolean());
+
+    assert!(engine.eval(r#"
+        let failures = [];
+        for (const [state, url] of [[()=>{}, ""], [document.body, ""], [{}, "https://other.test/"]]) {
+            try { history.replaceState(state, "", url); } catch (err) { failures.push(err.name); }
+        }
+        failures.join() === 'DataCloneError,DataCloneError,SecurityError' &&
+        history.length === 2 && history.state.a.x === 1 && location.pathname === '/alias'
+    "#).unwrap().to_boolean());
+
+    let edits = engine.take_history_edits();
+    assert_eq!(edits.len(), 1);
+    engine.eval("copy.a.x = 88; let seen; onpopstate = event => seen = event").unwrap();
+    engine.set_child_history_position(&HistoryPosition { length: 2, index: 1, state: Some(edits[0].state.clone()) }, false).unwrap();
+    engine.dispatch_popstate().unwrap();
+    assert!(engine.eval("seen instanceof PopStateEvent && seen.isTrusted && seen.target === window &&
+        seen.state === history.state && seen.state.a.x === 1").unwrap().to_boolean());
+}

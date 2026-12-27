@@ -741,6 +741,7 @@ pub(crate) struct FrameState {
     focused_element: Option<ChildElementFocus>,
     pending_fragments: HashMap<NodeId, PendingFragment>,
     pub history: crate::child_history::Histories,
+    rendered_history: HashMap<NodeId, (Arc<()>, crate::child_history::Commit)>,
 }
 
 pub(crate) struct PendingFragment {
@@ -842,8 +843,8 @@ impl FrameState {
     /// scene. Defer until that scene is presented if the parent is resizing.
     pub(crate) fn queue_fragment(&mut self, node: NodeId, url: &str, update: crate::child_history::Update) -> bool {
         let Some(frame) = self.child(node) else { return false };
-        if (!url.contains('#') && !matches!(update, crate::child_history::Update::Traverse(_)))
-            || !frame.document.url.as_deref().is_some_and(|current| crate::fragment::same_document(current, url))
+        if !matches!(update, crate::child_history::Update::Traverse(_))
+            && (!url.contains('#') || !frame.document.url.as_deref().is_some_and(|current| crate::fragment::same_document(current, url)))
         {
             return false;
         }
@@ -859,12 +860,42 @@ impl FrameState {
     }
 
     pub(crate) fn install_fragment(&mut self, node: NodeId, document: Document, paint: FormPaint) {
+        let url = document.url.clone();
+        let base = crate::embedded::document_base_url(&document);
         if let Some(focus) = self.focused_element.as_mut().filter(|focus| focus.frame == node) {
-            focus.url = document.url.clone();
+            focus.url = url;
+            focus.base_url = base.clone();
         }
         if let Some(frame) = self.child_mut(node) {
+            frame.base_url = base;
             frame.document = document;
             frame.install_form_paint(paint);
+        }
+    }
+
+    pub(crate) fn publish_history(&mut self, children: &[FrameContent]) {
+        for (node, token, change) in self.history.publish(&self.inline_posts, children) {
+            self.rendered_history.insert(node, (token, change));
+        }
+        self.rendered_history.retain(|node, (token, _)| children.iter()
+            .any(|frame| frame.slot.node == *node && Arc::ptr_eq(&frame.document_token, token)));
+    }
+
+    pub(crate) fn take_rendered_history(&mut self) -> HashMap<NodeId, (Arc<()>, crate::child_history::Commit)> {
+        if self.presented != self.generation { return HashMap::new(); }
+        std::mem::take(&mut self.rendered_history)
+    }
+
+    pub(crate) fn apply_history_edits(&mut self, node: NodeId, edits: Vec<donnatella_js::HistoryEdit>) {
+        let Some(url) = edits.last().map(|edit| edit.url.clone()) else { return };
+        for edit in edits { self.history.edit(node, edit); }
+        let Some(frame) = self.child_mut(node) else { return };
+        frame.document.url = Some(url.clone());
+        frame.base_url = crate::embedded::document_base_url(&frame.document);
+        let base = frame.base_url.clone();
+        if let Some(focus) = self.focused_element.as_mut().filter(|focus| focus.frame == node) {
+            focus.url = Some(url);
+            focus.base_url = base;
         }
     }
 
@@ -1020,7 +1051,7 @@ impl FrameState {
     pub(crate) fn scroll_offsets(&self) -> crate::frame_scroll::Offsets {
         self.content.iter().filter_map(|frame| {
             if self.reset_on_render.contains(&frame.slot.node) { return None; }
-            Some((frame.slot.node, (frame.document.url.clone(), frame.offset)))
+            Some((frame.slot.node, (frame.document.url.clone(), frame.document_token.clone(), frame.offset)))
         }).collect()
     }
 
@@ -1106,8 +1137,17 @@ impl FrameContent {
         self.paint_document(self.document.clone(), None, metrics)
     }
 
+    #[cfg(test)]
     pub(crate) fn paint_fragment(&self, url: String, metrics: &donnatella_render::PangoMetrics) -> Option<(Document, FormPaint)> {
+        self.paint_history_url(url, true, metrics)
+    }
+
+    pub(crate) fn paint_history_url(&self, url: String, update_fragment_target: bool, metrics: &donnatella_render::PangoMetrics) -> Option<(Document, FormPaint)> {
         let mut document = self.document.clone();
+        if !update_fragment_target {
+            document.url = Some(url);
+            return Some((document.clone(), self.paint_document(document, None, metrics)?));
+        }
         document.set_url(Some(url));
         let fragment = document.url.as_deref()?.split_once('#').map_or("", |(_, fragment)| fragment);
         let paint = self.paint_document(document.clone(), Some(fragment), metrics)?;

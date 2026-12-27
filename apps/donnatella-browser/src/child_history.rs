@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use donnatella_dom::{Document, NodeId};
+use donnatella_js::{HistoryEdit, HistoryPosition, HistoryState};
 
 use crate::frames::{FrameContent, InlinePosts, InlineTarget};
 
@@ -25,13 +26,22 @@ pub(crate) struct Response {
 pub(crate) struct Entry {
     pub response: Arc<Response>,
     pub url: String,
+    pub state: Option<HistoryState>,
 }
 
 #[derive(Clone)]
 pub(crate) struct RenderHistory {
     pub host: InlineTarget,
     pub restored: Option<Entry>,
-    pub length: usize,
+    pub position: HistoryPosition,
+}
+
+pub(crate) struct Commit {
+    pub url: String,
+    pub position: HistoryPosition,
+    pub traversal: bool,
+    pub new_document: bool,
+    pub update_fragment_target: bool,
 }
 
 struct Timeline {
@@ -43,6 +53,14 @@ struct Timeline {
 }
 
 impl Timeline {
+    fn position(&self) -> HistoryPosition {
+        HistoryPosition {
+            length: self.entries.len(),
+            index: self.current,
+            state: self.entries[self.current].state.clone(),
+        }
+    }
+
     fn update(&mut self, entry: Entry, update: Update) {
         match update {
             Update::Push => {
@@ -62,7 +80,12 @@ pub(crate) struct Histories {
 }
 
 impl Histories {
-    pub fn publish(&mut self, targets: &InlinePosts, children: &[FrameContent]) {
+    pub fn publish(
+        &mut self,
+        targets: &InlinePosts,
+        children: &[FrameContent],
+    ) -> Vec<(NodeId, Arc<()>, Commit)> {
+        let mut commits = Vec::new();
         self.slots
             .retain(|node, timeline| targets.target(*node) == Some(&timeline.host));
         for frame in children {
@@ -76,6 +99,19 @@ impl Histories {
             if let Some(timeline) = self.slots.get_mut(&node) {
                 if let Some(update) = timeline.pending.take() {
                     timeline.update(entry.clone(), update);
+                    if matches!(update, Update::Traverse(_)) {
+                        commits.push((
+                            node,
+                            frame.document_token.clone(),
+                            Commit {
+                                url: entry.url.clone(),
+                                position: timeline.position(),
+                                traversal: true,
+                                new_document: true,
+                                update_fragment_target: false,
+                            },
+                        ));
+                    }
                 }
             } else {
                 self.slots.insert(
@@ -90,6 +126,7 @@ impl Histories {
                 );
             }
         }
+        commits
     }
 
     pub fn begin_document(&mut self, node: NodeId, update: Update, restored: Option<Entry>) {
@@ -110,6 +147,7 @@ impl Histories {
         let entry = Entry {
             response: current.response.clone(),
             url,
+            state: None,
         };
         timeline.update(entry, update);
     }
@@ -125,26 +163,62 @@ impl Histories {
         Some((index, destination.clone(), same_response))
     }
 
-    pub fn length(&self, node: NodeId) -> usize {
-        self.slots
-            .get(&node)
-            .map_or(1, |timeline| timeline.entries.len())
+    pub fn position(&self, node: NodeId) -> HistoryPosition {
+        self.slots.get(&node).map_or_else(
+            || HistoryPosition {
+                length: 1,
+                ..Default::default()
+            },
+            Timeline::position,
+        )
+    }
+
+    pub fn edit(&mut self, node: NodeId, edit: HistoryEdit) {
+        let Some(timeline) = self.slots.get_mut(&node) else {
+            return;
+        };
+        let entry = Entry {
+            response: timeline.entries[timeline.current].response.clone(),
+            url: edit.url,
+            state: Some(edit.state),
+        };
+        timeline.update(
+            entry,
+            if edit.replace {
+                Update::Replace
+            } else {
+                Update::Push
+            },
+        );
     }
 
     pub fn render_snapshot(&self) -> HashMap<NodeId, RenderHistory> {
         self.slots
             .iter()
             .map(|(&node, timeline)| {
-                let length = match timeline.pending {
-                    Some(Update::Push) => timeline.current + 2,
-                    _ => timeline.entries.len(),
+                let position = match timeline.pending {
+                    Some(Update::Push) => HistoryPosition {
+                        length: timeline.current + 2,
+                        index: timeline.current + 1,
+                        state: None,
+                    },
+                    Some(Update::Replace) => HistoryPosition {
+                        state: None,
+                        ..timeline.position()
+                    },
+                    Some(Update::Traverse(index)) => HistoryPosition {
+                        index,
+                        length: timeline.entries.len(),
+                        state: timeline.entries[index].state.clone(),
+                    },
+                    None => timeline.position(),
                 };
                 (
                     node,
                     RenderHistory {
                         host: timeline.host.clone(),
                         restored: timeline.restored.clone(),
-                        length,
+                        position,
                     },
                 )
             })

@@ -105,7 +105,7 @@ fn render_embedded_document_with_base(
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
-    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, load)
+    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, load)
 }
 
 pub(crate) fn parse_embedded_document(
@@ -141,6 +141,7 @@ pub(crate) fn paint_embedded_document(
     source: Arc<str>,
     [width, height]: [u32; 2],
     security_url: &str,
+    scroll_url: &str,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     let document_url = doc.url.clone().unwrap_or_default();
@@ -233,7 +234,7 @@ pub(crate) fn paint_embedded_document(
         css,
         natural,
     };
-    let y = document_url.split_once('#')
+    let y = scroll_url.split_once('#')
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
     let offset = paint.constrain([0.0, y]);
     let image = paint.render(&tree, offset, &metrics)?;
@@ -1076,11 +1077,15 @@ mod object_tests {
         let entry = child_history::Entry {
             response: Arc::new(child_history::Response { document, markup: Arc::from(markup) }),
             url: format!("{url}#receipt"),
+            state: None,
         };
         let history = HashMap::from([(node, child_history::RenderHistory {
             host: crate::frames::InlineTarget::from_document(&parent, node).unwrap(),
             restored: Some(entry),
-            length: 2,
+            position: donnatella_js::HistoryPosition {
+                length: 2,
+                ..Default::default()
+            },
         })]);
         let mut cache = ObjectDocumentCache::default();
         let mut resources = load_object_resources(

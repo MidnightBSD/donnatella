@@ -135,8 +135,8 @@ enum InboxMsg {
     Rerender { tab_id: usize, navigation: u64 },
     /// A page's handlers have run for the user's action.
     Activated { tab_id: usize, navigation: u64, activation: Activation, canceled: bool },
-    ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, location: Option<donnatella_js::NavigationRequest> },
-    ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, request: donnatella_js::NavigationRequest },
+    ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
+    ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
@@ -856,20 +856,23 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
-                    InboxMsg::ChildNavigate { tab_id, navigation, target, request } => {
+                    InboxMsg::ChildNavigate { tab_id, navigation, target, output } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         if let Some(tab) = tab {
-                            navigate_scripted_child(&tab.page, &target, request);
+                            apply_scripted_child_edits(&tab.page, &target, output.edits);
+                            if let Some(request) = output.request {
+                                navigate_scripted_child(&tab.page, &target, request);
+                            }
                         }
                     }
-                    InboxMsg::ChildInteraction { tab_id, navigation, target, result, location } => {
+                    InboxMsg::ChildInteraction { tab_id, navigation, target, result, output } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         if let Some(tab) = tab {
-                            finish_child_interaction(&tab, target, result, location, &url_entry, &status);
+                            finish_child_interaction(&tab, target, result, output, &url_entry, &status);
                         }
                     }
                     InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
@@ -1483,7 +1486,7 @@ struct RenderRequest {
 enum PageCmd {
     Render(RenderRequest),
     FragmentUrl(String),
-    ChildFragmentUrl(NodeId, Arc<()>, String),
+    ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation),
     ChildInteraction(child_events::Target, child_events::Action),
@@ -1580,7 +1583,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             loop {
                 render_frameset(tab_id, request.seq, &doc, request.width, request.vh, &url,
                     &frame_state, &dom_slot, &tree_slot, &mut children);
-                report_child_navigations(tab_id, navigation, &doc, &frame_state, &children, frames::Focus::Frameset);
+                report_child_navigations(tab_id, navigation, &doc, &frame_state, &mut children, frames::Focus::Frameset);
                 let mut repaint = false;
                 loop {
                     let wait = children.next_timer_delay().map(|delay| delay.max(Duration::from_millis(10)));
@@ -1591,9 +1594,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     match command {
                         Ok(PageCmd::Render(next)) => { request = next; break; }
                         Ok(PageCmd::FragmentUrl(url)) => doc.set_url(Some(url)),
-                        Ok(PageCmd::ChildFragmentUrl(node, token, url)) => {
+                        Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
                             let dirty = commit_child_fragment(tab_id, navigation, &doc, &frame_state, &mut children,
-                                frames::Focus::Frameset(node), token, url);
+                                frames::Focus::Frameset(node), token, change);
                             if dirty && !repaint {
                                 repaint = true;
                                 inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
@@ -1605,7 +1608,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         }
                         Err(RecvTimeoutError::Timeout) => {
                             let dirty = children.pump_timers();
-                            report_child_navigations(tab_id, navigation, &doc, &frame_state, &children, frames::Focus::Frameset);
+                            report_child_navigations(tab_id, navigation, &doc, &frame_state, &mut children, frames::Focus::Frameset);
                             if dirty && !repaint {
                                 repaint = true;
                                 inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
@@ -1780,9 +1783,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         engine.host.doc.borrow_mut().set_url(Some(url));
                         continue;
                     }
-                    Ok(PageCmd::ChildFragmentUrl(node, token, url)) => {
+                    Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
                         repaint |= commit_child_fragment(tab_id, navigation, &engine.host.doc.borrow(), &iframe_state,
-                            &mut children, frames::Focus::Inline(node), token, url);
+                            &mut children, frames::Focus::Inline(node), token, change);
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation)) => {
@@ -1806,7 +1809,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         report(&mut engine, tab_id, navigation);
                         repaint |= engine.take_dirty() | children.pump_timers();
                         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
-                            &iframe_state, &children, frames::Focus::Inline);
+                            &iframe_state, &mut children, frames::Focus::Inline);
                         if repaint && asked.elapsed() >= Duration::from_millis(250) {
                             repaint = false;
                             asked = Instant::now();
@@ -2037,8 +2040,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
             state.inline_posts.update_targets(&doc, &child_slots);
             state.update_inline_sources(&doc, &child_slots);
-            let frame_state = &mut *state;
-            frame_state.history.publish(&frame_state.inline_posts, &child_content);
+            state.publish_history(&child_content);
             state.slots = child_slots;
             state.reset_on_render.clear();
             state.scene = (!child_content.is_empty()).then_some(scene);
@@ -2063,7 +2065,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             script_values,
         });
         report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
-            &iframe_state, &children, frames::Focus::Inline);
+            &iframe_state, &mut children, frames::Focus::Inline);
         }
     });
 }
@@ -2100,8 +2102,8 @@ fn dispatch_child_interaction(
     {
         return;
     }
-    if let Some((result, location)) = children.interact(node, &target.token, action) {
-        inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, location });
+    if let Some((result, output)) = children.interact(node, &target.token, action) {
+        inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
     }
 }
 
@@ -2113,19 +2115,18 @@ fn commit_child_fragment(
     children: &mut child_runtime::ChildDocuments,
     source: frames::Focus,
     token: Arc<()>,
-    url: String,
+    change: child_history::Commit,
 ) -> bool {
     let node = source.node();
-    let length = {
+    {
         let state = state.lock().unwrap();
         if !state.has_child_document(node, &token)
             || !state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
         {
             return false;
         }
-        state.history.length(node)
-    };
-    let dirty = children.commit_fragment(node, &token, url, length);
+    }
+    let dirty = children.commit_fragment(node, &token, change);
     let make_source = match source {
         frames::Focus::Frameset(_) => frames::Focus::Frameset as fn(NodeId) -> frames::Focus,
         frames::Focus::Inline(_) => frames::Focus::Inline,
@@ -2139,7 +2140,7 @@ fn report_child_navigations(
     navigation: u64,
     parent: &Document,
     state: &Mutex<frames::FrameState>,
-    children: &child_runtime::ChildDocuments,
+    children: &mut child_runtime::ChildDocuments,
     source: fn(NodeId) -> frames::Focus,
 ) {
     let state = state.lock().unwrap();
@@ -2155,7 +2156,7 @@ fn report_child_navigations(
     for child in pending {
         let Some(host) = state.inline_posts.target(child.node).cloned() else { continue };
         let target = child_events::Target { source: source(child.node), host, token: child.token };
-        inbox.push(InboxMsg::ChildNavigate { tab_id, navigation, target, request: child.request });
+        inbox.push(InboxMsg::ChildNavigate { tab_id, navigation, target, output: child.output });
     }
 }
 
@@ -2240,8 +2241,7 @@ fn render_frameset(
         let mut state = state.lock().unwrap();
         if state.generation != seq { return; }
         state.inline_posts.update_targets(doc, &slots);
-        let frame_state = &mut *state;
-        frame_state.history.publish(&frame_state.inline_posts, &content);
+        state.publish_history(&content);
         state.slots = slots;
         state.dividers = dividers;
         state.reset_on_render.clear();
@@ -3005,6 +3005,18 @@ fn navigate_child_get(
     ChildGet::Document
 }
 
+fn apply_scripted_child_edits(page: &Rc<RefCell<PageState>>, target: &child_events::Target, edits: Vec<donnatella_js::HistoryEdit>) {
+    let node = target.source.node();
+    if edits.is_empty() || !with_document(page, |doc| target.host.resolve(doc) == Some(node)).unwrap_or(false) {
+        return;
+    }
+    let page = page.borrow();
+    let mut state = page.child_frames(target.source).lock().unwrap();
+    if state.has_child_document(node, &target.token) {
+        state.apply_history_edits(node, edits);
+    }
+}
+
 fn navigate_scripted_child(
     page: &Rc<RefCell<PageState>>,
     target: &child_events::Target,
@@ -3371,13 +3383,18 @@ fn present_child_fragments(tab: &Tab) {
     };
     for state in [frames, iframes] {
         let mut committed = Vec::new();
-        let surfaces = frame_scroll::repaint_fragments(&mut state.lock().unwrap(), |node, token, url| {
-            committed.push((node, token, url));
-        });
+        let surfaces = {
+            let mut state = state.lock().unwrap();
+            committed.extend(state.take_rendered_history().into_iter()
+                .map(|(node, (token, change))| (node, token, change)));
+            frame_scroll::repaint_fragments(&mut state, |node, token, change| {
+                committed.push((node, token, change));
+            })
+        };
         show_frame_repaint(&tab.webview, surfaces);
         if let Some(worker) = &worker {
-            for (node, token, url) in committed {
-                let _ = worker.send(PageCmd::ChildFragmentUrl(node, token, url));
+            for (node, token, change) in committed {
+                let _ = worker.send(PageCmd::ChildFragmentUrl(node, token, change));
             }
         }
     }
@@ -3511,7 +3528,7 @@ fn finish_child_interaction(
     tab: &Tab,
     target: child_events::Target,
     result: child_events::Result,
-    location: Option<donnatella_js::NavigationRequest>,
+    output: child_runtime::HistoryOutput,
     entry: &Entry,
     status: &Label,
 ) {
@@ -3523,6 +3540,8 @@ fn finish_child_interaction(
     }).unwrap_or(false) {
         return;
     }
+    let edited_history = !output.edits.is_empty();
+    apply_scripted_child_edits(&tab.page, &target, output.edits);
     let link = {
         let page = tab.page.borrow();
         let mut state = page.child_frames(source).lock().unwrap();
@@ -3532,7 +3551,7 @@ fn finish_child_interaction(
         let Some(frame) = state.child_mut(node) else { return; };
         if result.revision >= frame.revision {
             let mut document = result.document;
-            if frame.document.url.as_deref().zip(document.url.as_deref())
+            if !edited_history && frame.document.url.as_deref().zip(document.url.as_deref())
                 .is_some_and(|(current, worker)| fragment::same_document(current, worker))
             {
                 document.set_url(frame.document.url.clone());
@@ -3556,7 +3575,7 @@ fn finish_child_interaction(
             _ => None,
         }
     };
-    if let Some(request) = location {
+    if let Some(request) = output.request {
         match navigate_scripted_child(&tab.page, &target, request) {
             ChildGet::Fragment => {
                 if result.dirty { rerender_page(&tab.page); }

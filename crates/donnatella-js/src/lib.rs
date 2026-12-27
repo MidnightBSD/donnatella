@@ -25,6 +25,8 @@ mod style;
 mod geometry;
 mod events;
 mod hashchange;
+mod history_state;
+mod popstate;
 pub mod module_loader;
 mod xhr;
 
@@ -38,6 +40,7 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
 pub use host::{DomHost, ImageRequest, Loader};
+pub use history_state::{HistoryEdit, HistoryPosition, HistoryState};
 pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
 
 /// Keep a page that did not come from disk from loading local files through
@@ -334,6 +337,11 @@ impl JsEngine {
         dispatch_event(&mut self.ctx, &self.host, node, ty)
     }
 
+    /// Dispatch a trusted traversal event to this realm's window.
+    pub fn dispatch_popstate(&mut self) -> JsResult<()> {
+        popstate::dispatch(&mut self.ctx, &self.host)
+    }
+
     /// Dispatch a trusted fragment change to this realm's window.
     pub fn dispatch_hashchange(&mut self, old_url: &str, new_url: &str) -> JsResult<()> {
         hashchange::dispatch(&mut self.ctx, &self.host, old_url, new_url)
@@ -450,9 +458,25 @@ impl JsEngine {
         Ok(canceled)
     }
 
+    /// Bind this runtime to an active child history entry.
+    pub fn set_child_history_position(&mut self, position: &HistoryPosition, opaque_origin: bool) -> JsResult<()> {
+        self.host.child_history_length.set(Some(position.length));
+        self.host.child_history_index.set(position.index);
+        self.host.opaque_child_history.set(opaque_origin);
+        *self.host.child_history_state.borrow_mut() = match &position.state {
+            Some(state) => state.deserialize(&mut self.ctx)?,
+            None => JsValue::null(),
+        };
+        Ok(())
+    }
+
     /// Enable child-local traversal and set the committed history length.
     pub fn set_child_history_length(&self, length: usize) {
         self.host.child_history_length.set(Some(length));
+    }
+
+    pub fn take_history_edits(&self) -> Vec<HistoryEdit> {
+        std::mem::take(&mut *self.host.history_edits.borrow_mut())
     }
 
     /// A location navigation for callers that do not expose child history.

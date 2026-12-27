@@ -1443,9 +1443,24 @@ including a POST receipt, and restores the recorded fragment. Isolated GTK
 fixtures verified forward truncation, independent sibling history, and
 returning to a POST receipt after a GET with no request replay. Arbitrary
 scroll positions and live script or form state are not restored across
-documents. Child `pushState()`, `replaceState()`, `popstate`, and reload
-remain open. Child storage and network APIs, cross-frame window access,
-and nested browsing contexts remain open.
+documents.
+
+In frames, iframes, and HTML document objects, `history.state`,
+`pushState()`, and `replaceState()` expose the current serialized state and
+update the child URL without loading a new document, scrolling, or firing a
+fragment event. State supports
+primitives, ordinary objects, sparse arrays, shared references, and
+cycles. Unsupported values such as DOM nodes, functions, and collection
+or binary objects raise `DataCloneError`. HTTP(S) URL rewrites must
+stay same-origin. An opaque sandbox can change its own fragment but
+cannot rewrite the path. A committed traversal delivers a trusted
+`popstate` event with the activated state before any `hashchange`.
+Cross-document restoration makes the stored state available to the
+child's initial scripts. Isolated GTK fixtures exercised clone isolation,
+synchronous edits to the state and URL, event order, and state restoration
+on a POST receipt without repeating the request. Child reload, storage
+and network APIs, cross-frame window access, and nested browsing contexts
+remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open
@@ -1748,8 +1763,8 @@ retained child document's CSS `:target` and scroll the child viewport.
 Initial child URLs with fragments scroll after layout. Empty fragments return
 to the top. The viewport and target styles survive relayout of the same
 response and reset when its source changes. Child contexts retain the
-existing sandbox navigation rules. Child history and fragment events remain
-open.
+existing sandbox navigation rules. Frames, iframes, and HTML document
+objects use the child history and fragment events described above.
 
 An isolated GTK fixture verified pointer and keyboard activation, initial
 iframe fragments, sandboxed `srcdoc`, HTML4 frames and HTML objects. Iframe

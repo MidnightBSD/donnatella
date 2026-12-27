@@ -10,7 +10,7 @@ use gtk4::cairo::{self, ImageSurface};
 
 use crate::frames::{DividerAxis, FrameContent, FrameDivider, FrameState};
 
-pub(crate) type Offsets = HashMap<NodeId, (Option<String>, [f64; 2])>;
+pub(crate) type Offsets = HashMap<NodeId, (Option<String>, Arc<()>, [f64; 2])>;
 pub(crate) type Rect = (f64, f64, f64, f64);
 
 #[derive(Clone, Copy)]
@@ -432,7 +432,7 @@ pub(crate) fn repaint(
 /// original response stays in the child navigation cache.
 pub(crate) fn repaint_fragments(
     state: &mut FrameState,
-    mut committed: impl FnMut(NodeId, Arc<()>, String),
+    mut committed: impl FnMut(NodeId, Arc<()>, crate::child_history::Commit),
 ) -> Option<(ImageSurface, Option<ImageSurface>)> {
     let pending = state.take_fragments();
     if pending.is_empty() {
@@ -444,7 +444,14 @@ pub(crate) fn repaint_fragments(
         if !state.child_document_is_current(node, &token) {
             continue;
         }
-        let Some((document, paint)) = state.child(node).and_then(|frame| frame.paint_fragment(url.clone(), &metrics)) else {
+        let traversal = matches!(update, crate::child_history::Update::Traverse(_));
+        let Some((document, paint, update_fragment_target)) = state.child(node).and_then(|frame| {
+            let old = frame.document.url.as_deref().and_then(|url| url.split_once('#').map(|(_, hash)| hash));
+            let new = url.split_once('#').map(|(_, hash)| hash);
+            let update_fragment_target = !traversal || old != new;
+            let (document, paint) = frame.paint_history_url(url.clone(), update_fragment_target, &metrics)?;
+            Some((document, paint, update_fragment_target))
+        }) else {
             continue;
         };
         let scene = state.scene.as_ref()?;
@@ -452,7 +459,11 @@ pub(crate) fn repaint_fragments(
             Ok(surfaces) => {
                 state.install_fragment(node, document, paint);
                 state.history.commit_fragment(node, url.clone(), update);
-                committed(node, token, url);
+                let change = crate::child_history::Commit {
+                    url, position: state.history.position(node), traversal,
+                    new_document: false, update_fragment_target,
+                };
+                committed(node, token, change);
                 painted = Some(surfaces);
             }
             Err(error) => eprintln!("[donnatella] child fragment paint error: {error}"),
@@ -466,8 +477,8 @@ pub(crate) fn restore(
     offsets: &Offsets,
     metrics: &PangoMetrics,
 ) {
-    let Some((url, offset)) = offsets.get(&frame.slot.node) else { return };
-    if *url == frame.document.url {
+    let Some((url, token, offset)) = offsets.get(&frame.slot.node) else { return };
+    if *url == frame.document.url || Arc::ptr_eq(token, &frame.document_token) {
         move_to(frame, *offset, metrics);
     }
 }

@@ -1763,12 +1763,17 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     );
     history.define_property_or_throw(js_string!("length"),
         PropertyDescriptor::builder().get(nf(length, ctx)).enumerable(true).configurable(true).build(), ctx)?;
+    let state = NativeFunction::from_copy_closure_with_captures(
+        |_, _, cap: &Cap, _| Ok(cap.host.child_history_state.borrow().clone()), cap.clone(),
+    );
+    history.define_property_or_throw(js_string!("state"),
+        PropertyDescriptor::builder().get(nf(state, ctx)).enumerable(true).configurable(true).build(), ctx)?;
     for (name, function) in [
         ("back", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, _| history_traverse(cap, -1), cap.clone())),
         ("forward", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, _| history_traverse(cap, 1), cap.clone())),
         ("go", NativeFunction::from_copy_closure_with_captures(history_go, cap.clone())),
-        ("pushState", NativeFunction::from_fn_ptr(noop_fn)),
-        ("replaceState", NativeFunction::from_fn_ptr(noop_fn)),
+        ("pushState", NativeFunction::from_copy_closure_with_captures(history_push_state, cap.clone())),
+        ("replaceState", NativeFunction::from_copy_closure_with_captures(history_replace_state, cap.clone())),
     ] {
         history.create_data_property_or_throw(js_string!(name), nf(function, ctx), ctx)?;
     }
@@ -1797,24 +1802,29 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         NativeFunction::from_copy_closure_with_captures(doc_dispatch_event, cap.clone()),
     )?;
 
-    global.define_property_or_throw(
-        js_string!("onhashchange"),
-        PropertyDescriptor::builder()
-            .get(nf(NativeFunction::from_copy_closure_with_captures(
-                |_, _, cap: &Cap, _| Ok(cap.host.element_handler(crate::hashchange::WINDOW_TARGET, "hashchange")),
-                cap.clone(),
-            ), ctx))
-            .set(nf(NativeFunction::from_copy_closure_with_captures(
-                |_, args, cap: &Cap, _| {
-                    cap.host.set_element_handler(crate::hashchange::WINDOW_TARGET, "hashchange",
-                        args.first().cloned().unwrap_or_else(JsValue::null));
-                    Ok(JsValue::undefined())
-                },
-                cap.clone(),
-            ), ctx))
-            .enumerable(true).configurable(true).build(),
-        ctx,
-    )?;
+    for (name, kind) in [("onhashchange", "hashchange"), ("onpopstate", "popstate")] {
+        let capture = (cap.clone(), kind);
+        global.define_property_or_throw(
+            js_string!(name),
+            PropertyDescriptor::builder()
+                .get(nf(NativeFunction::from_copy_closure_with_captures(
+                    |_, _, (cap, kind): &(Cap, &'static str), _| {
+                        Ok(cap.host.element_handler(crate::hashchange::WINDOW_TARGET, kind))
+                    },
+                    capture.clone(),
+                ), ctx))
+                .set(nf(NativeFunction::from_copy_closure_with_captures(
+                    |_, args, (cap, kind): &(Cap, &'static str), _| {
+                        cap.host.set_element_handler(crate::hashchange::WINDOW_TARGET, kind,
+                            args.first().cloned().unwrap_or_else(JsValue::null));
+                        Ok(JsValue::undefined())
+                    },
+                    capture,
+                ), ctx))
+                .enumerable(true).configurable(true).build(),
+            ctx,
+        )?;
+    }
 
     // getComputedStyle: measured box values, else the inline style
     ctx.register_global_callable(
@@ -1906,6 +1916,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     ctx.register_global_callable(js_string!("Event"), 1, NativeFunction::from_fn_ptr(event_ctor))?;
     crate::toggle_event::install(ctx)?;
     crate::hashchange::install(ctx)?;
+    crate::popstate::install(ctx)?;
 
     Ok(document)
 }
@@ -2060,6 +2071,66 @@ fn history_traverse(cap: &Cap, delta: i32) -> JsResult2<JsValue> {
     Ok(JsValue::undefined())
 }
 
+fn history_push_state(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    history_edit(args, cap, ctx, false)
+}
+
+fn history_replace_state(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    history_edit(args, cap, ctx, true)
+}
+
+fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -> JsResult2<JsValue> {
+    if cap.host.child_history_length.get().is_none() {
+        return Ok(JsValue::undefined());
+    }
+    if args.len() < 2 {
+        return Err(JsNativeError::typ().with_message("History state requires a value and title").into());
+    }
+    let _ = args[1].to_string(ctx)?;
+    let url = args.get(2).filter(|value| !value.is_null_or_undefined())
+        .map(|value| value.to_string(ctx).map(|url| url.to_std_string_lossy())).transpose()?;
+    let state = crate::HistoryState::serialize(&args[0], ctx)?;
+    let cloned = state.deserialize(ctx)?;
+    let url = {
+        let mut doc = cap.host.doc.borrow_mut();
+        let current = doc.url.as_deref().unwrap_or("about:blank");
+        let candidate = url.as_deref().filter(|url| !url.is_empty()).map(|url| {
+            let current = donnatella_net::Url::parse(current).ok()?;
+            let base = donnatella_render::resolve_document_base(&doc, Some(&current));
+            let candidate = donnatella_net::Url::parse_with_base(url, base.as_ref()).ok()?;
+            let same_web_origin = !cap.host.opaque_child_history.get() && current.same_http_origin(&candidate);
+            let same_resource = {
+                let mut current = current;
+                let mut candidate = candidate.clone();
+                current.fragment = None;
+                candidate.fragment = None;
+                current == candidate
+            };
+            (same_web_origin || same_resource).then_some(candidate.to_string())
+        });
+        let url = match candidate {
+            None => current.to_owned(),
+            Some(Some(url)) => url,
+            Some(None) => {
+                drop(doc);
+                return Err(crate::history_state::named_error("SecurityError",
+                    "The history URL cannot change this document's origin", ctx));
+            }
+        };
+        // State edits do not scroll or select a different :target.
+        doc.url = Some(url.clone());
+        url
+    };
+    if !replace {
+        let index = cap.host.child_history_index.get() + 1;
+        cap.host.child_history_index.set(index);
+        cap.host.child_history_length.set(Some(index + 1));
+    }
+    *cap.host.child_history_state.borrow_mut() = cloned;
+    cap.host.history_edits.borrow_mut().push(crate::HistoryEdit { url, state, replace });
+    Ok(JsValue::undefined())
+}
+
 fn doc_get_element_by_id(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let id = arg_string(args, 0, ctx)?;
     let node = cap.host.doc.borrow().get_element_by_id(&id);
@@ -2183,7 +2254,7 @@ fn window_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mu
 }
 
 fn listener_target(window: bool, kind: &str) -> NodeId {
-    if window && kind == "hashchange" { crate::hashchange::WINDOW_TARGET } else { DOCUMENT_NODE }
+    if window && matches!(kind, "hashchange" | "popstate") { crate::hashchange::WINDOW_TARGET } else { DOCUMENT_NODE }
 }
 
 fn add_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
