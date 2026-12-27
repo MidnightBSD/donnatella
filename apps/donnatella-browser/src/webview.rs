@@ -20,6 +20,7 @@ pub struct PageState {
     pub history: Vec<String>,
     pub history_pos: usize,
     pub(crate) loading_document: bool,
+    pub(crate) download_pending: bool,
     pub(crate) pending_fragment_scroll: Option<crate::FragmentScroll>,
     pub html: String,
     pub character_encoding: &'static str,

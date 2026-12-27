@@ -16,6 +16,8 @@ mod blink;
 mod bookmarks;
 mod datalist;
 mod devtools;
+mod download_filename;
+mod downloads;
 mod child_runtime;
 mod child_events;
 mod child_history;
@@ -98,6 +100,7 @@ enum InboxMsg {
         seq: u64,
         message: String,
     },
+    DownloadReady { tab_id: usize, result: Result<downloads::Ready, &'static str> },
     FaviconLoaded {
         tab_id: usize,
         navigation: u64,
@@ -921,6 +924,27 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
+                    InboxMsg::DownloadReady { tab_id, result } => {
+                        let tab = tabs.borrow().iter().find(|tab| tab.id == tab_id).cloned();
+                        if let Some(tab) = tab {
+                            match result {
+                                Ok(download) => {
+                                    let label = status.clone();
+                                    let page = Rc::downgrade(&tab.page);
+                                    download.prompt(&tab.webview, move |message| {
+                                        if let Some(page) = page.upgrade() {
+                                            page.borrow_mut().download_pending = false;
+                                            label.set_label(message);
+                                        }
+                                    });
+                                }
+                                Err(message) => {
+                                    tab.page.borrow_mut().download_pending = false;
+                                    status.set_label(message);
+                                }
+                            }
+                        }
+                    }
                     InboxMsg::ScriptAction { tab_id, navigation, action } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
@@ -1284,6 +1308,7 @@ fn make_tab(
         history: Vec::new(),
         history_pos: 0,
         loading_document: false,
+        download_pending: false,
         pending_fragment_scroll: None,
         html: String::new(),
         character_encoding: "UTF-8",
@@ -3622,6 +3647,7 @@ enum ControlAction {
     None,
     Navigate { request: Submission, target: Option<String> },
     FollowLink(page_runtime::ScriptedLink),
+    Download(downloads::Request),
     Refresh,
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
     Suggestions { node: NodeId },
@@ -3732,6 +3758,7 @@ fn perform_control_action(
         ControlAction::FollowLink(link) => {
             follow_target(page, Submission::Get { url: link.url }, link.target, entry, status);
         }
+        ControlAction::Download(download) => begin_download(page, download, status),
         ControlAction::Refresh => rerender_page(page),
         ControlAction::Select { node, path, choices, multiple } => {
             let (x, y) = control_rect(page, node)
@@ -4086,7 +4113,26 @@ fn step_select(doc: &mut Document, forms: &mut FormState, select: NodeId, forwar
 }
 
 fn link_action(doc: &Document, node: NodeId, url: String) -> ControlAction {
+    if let Some(download) = downloads::Request::from_link(doc, node, &url) {
+        return ControlAction::Download(download);
+    }
     navigation_action(doc, Submission::Get { url }, frames::link_target(doc, node))
+}
+
+fn begin_download(page: &Rc<RefCell<PageState>>, download: downloads::Request, status: &Label) {
+    let tab_id = {
+        let mut page = page.borrow_mut();
+        if page.download_pending {
+            return;
+        }
+        page.download_pending = true;
+        page.tab_id
+    };
+    status.set_label("Retrieving download…");
+    spawn_worker(move || {
+        let result = download.fetch();
+        inbox().lock().unwrap().push(InboxMsg::DownloadReady { tab_id, result });
+    });
 }
 
 fn navigation_action(doc: &Document, request: Submission, target: Option<&str>) -> ControlAction {
@@ -4277,7 +4323,7 @@ fn inline_child_link(
     hit: NodeId,
     x: f64,
     y: f64,
-) -> Option<Option<(frames::Target, String)>> {
+) -> Option<Option<frames::FrameLink>> {
     let state = page.borrow().iframe_frames.clone();
     let action = state.lock().unwrap().inline_link_at(hit, x, y)?;
     with_document(page, |doc| doc.dialog_allows_interaction(hit))
@@ -4728,24 +4774,30 @@ fn set_frame_focus(page: &Rc<RefCell<PageState>>, widget: &WebView, focus: Optio
 fn follow_child_link(
     page: &Rc<RefCell<PageState>>,
     source: frames::Focus,
-    (target, url): (frames::Target, String),
+    link: frames::FrameLink,
     entry: &Entry,
     status: &Label,
 ) -> bool {
-    if let frames::Focus::Inline(node) = source {
-        let Some(policy) = with_document(page, |doc| {
-            let sandbox = if doc.is_html_element(node, "iframe") {
-                doc.content_attribute(node, "sandbox")
-            } else {
-                None
-            };
-            page_runtime::LinkPolicy::from_sandbox(sandbox)
-        }) else { return false };
-        if !policy.permits(node, &target, true) {
-            return false;
+    let Some((policy, opaque_origin)) = with_document(page, |doc| {
+        let sandbox = doc.is_html_element(source.node(), "iframe")
+            .then(|| doc.content_attribute(source.node(), "sandbox"))
+            .flatten();
+        let opaque_origin = sandbox.is_some_and(|tokens| !tokens.split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("allow-same-origin")));
+        (page_runtime::LinkPolicy::from_sandbox(sandbox), opaque_origin)
+    }) else { return false };
+
+    if let Some(mut download) = link.download {
+        if policy.allows_downloads() {
+            download.opaque_origin = opaque_origin;
+            begin_download(page, download, status);
         }
+        return false;
     }
-    navigate_child_link(page, source, target, url, entry, status)
+    if !policy.permits(source.node(), &link.target, true) {
+        return false;
+    }
+    navigate_child_link(page, source, link.target, link.url, entry, status)
 }
 
 fn navigate_child_link(
@@ -5198,6 +5250,10 @@ fn perform_child_control_action(
             };
             show_datalist_for_target(page, widget, target, None);
         }
+        ControlAction::Download(download) => {
+            begin_download(page, download, status);
+            return false;
+        }
         ControlAction::FollowLink(link) => {
             let destination = {
                 let page = page.borrow();
@@ -5649,7 +5705,7 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64
         else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
     };
     if let Some(action) = frame_action {
-        if let Some((_, url)) = action { status.set_label(&format!("→ {}", url)); }
+        if let Some(link) = action { status.set_label(&format!("→ {}", link.url)); }
         return;
     }
     let hit = {
@@ -5661,7 +5717,7 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64
     };
     let Some(hit) = hit else { return };
     if let Some(action) = inline_child_link(page, hit, x, y) {
-        if let Some((_, url)) = action { status.set_label(&format!("→ {}", url)); }
+        if let Some(link) = action { status.set_label(&format!("→ {}", link.url)); }
         return;
     }
     let doc = {

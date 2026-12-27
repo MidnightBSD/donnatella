@@ -53,6 +53,42 @@ fn http11_chunked_over_tcp() {
 }
 
 #[test]
+fn response_body_limit_applies_before_http1_allocation() {
+    let client = Client { max_response_bytes: Some(5), ..Default::default() };
+    for reply in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+        "HTTP/1.0 200 OK\r\n\r\nabcdef",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3fffffff\r\n",
+    ] {
+        let url = spawn_http1_server(reply);
+        assert!(matches!(fetch_with(&client, &url), Err(Error::ResponseTooLarge)), "{reply}");
+    }
+    let url = spawn_http1_server("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde");
+    assert_eq!(fetch_with(&client, &url).unwrap().body, b"abcde");
+    assert!(matches!(fetch_with(&client, "data:,abcdef"), Err(Error::ResponseTooLarge)));
+}
+
+#[test]
+fn response_body_limit_applies_to_decompressed_bytes() {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&[b'x'; 4096]).unwrap();
+    let body = gzip.finish().unwrap();
+    assert!(body.len() < 256);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        capture_request(&mut stream);
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    let client = Client { max_response_bytes: Some(256), ..Default::default() };
+    assert!(matches!(fetch_with(&client, &url), Err(Error::ResponseTooLarge)));
+    server.join().unwrap();
+}
+
+#[test]
 fn http10_over_tcp() {
     let base = spawn_http1_server("HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n1.0!");
     let resp = fetch_with_version(&base, Version::Http10).unwrap();
@@ -688,6 +724,8 @@ fn data_uri_plain() {
     assert_eq!(r.status, 200);
     assert_eq!(r.text(), "hello world");
     assert_eq!(r.header("content-type"), Some("text/plain"));
+    let binary = donnatella_net::fetch("data:application/octet-stream,%00%80%ff").unwrap();
+    assert_eq!(binary.body, [0, 128, 255]);
 }
 
 #[test]
@@ -697,6 +735,8 @@ fn data_uri_base64() {
     assert_eq!(r.status, 200);
     assert_eq!(r.body.len(), 70);
     assert_eq!(&r.body[..4], b"\x89PNG");
+    let escaped = donnatella_net::fetch("data:application/octet-stream;base64,%2F%2B4%3D").unwrap();
+    assert_eq!(escaped.body, [255, 238]);
 }
 
 #[test]
@@ -806,6 +846,30 @@ fn referer_is_trimmed_for_other_origins_and_dropped_on_downgrade() {
         }
     }
     donnatella_net::set_thread_referer(None);
+}
+
+#[test]
+fn explicit_referrer_policy_is_applied_per_origin() {
+    use donnatella_net::ReferrerPolicy;
+    for (policy, expected) in [
+        (ReferrerPolicy::SameOrigin, None),
+        (ReferrerPolicy::Origin, Some("https://example.test/")),
+        (ReferrerPolicy::StrictOrigin, None),
+        (ReferrerPolicy::UnsafeUrl, Some("https://example.test/dir/page?q=1")),
+    ] {
+        let (base, rx) = spawn_capture_server();
+        let client = Client {
+            referer: Some("https://user:password@example.test/dir/page?q=1#fragment".into()),
+            referrer_policy: policy,
+            ..Default::default()
+        };
+        fetch_with(&client, &base).unwrap();
+        let head = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        match expected {
+            Some(value) => assert!(head.contains(&format!("Referer: {value}\r\n")), "{head}"),
+            None => assert!(!head.contains("Referer:"), "{head}"),
+        }
+    }
 }
 
 #[test]

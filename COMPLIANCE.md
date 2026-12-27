@@ -2623,7 +2623,6 @@ against the live document base. Assigning a writable URL component updates
 the link's content attribute, which browser link activation then uses.
 Anchors expose `text`, and both interfaces expose a live `relList`. The
 `HTMLMapElement.areas` collection tracks descendant areas in tree order.
-Link download behavior remains open.
 
 Scripts can access the legacy `HTMLDivElement.align` and
 `HTMLPreElement.width` reflections. A `div align` attribute supplies a
@@ -2656,8 +2655,8 @@ handlers, including `onclick`, have run. Cancellation stops the default
 action. Detached anchors in an active document can follow links. Areas must
 be connected, and elements in inactive documents cannot navigate. Native
 and scripted links share target routing while sandboxed scripts retain the
-permissions of the child document that issued the request. Download actions,
-`javascript:` URL handling, and scripted targets in deeper nested contexts
+permissions of the child document that issued the request.
+`javascript:` URL handling and scripted targets in deeper nested contexts
 remain open.
 
 An isolated GTK fixture exercised the active-document scenarios from pinned
@@ -2671,6 +2670,27 @@ A sandbox that explicitly allows escaping popups opened a new tab.
 The isolated GTK test followed a default `_blank` link, opened and reused a
 named tab, and navigated a named iframe from its parent page.
 [HTML base target rules](https://html.spec.whatwg.org/multipage/semantics.html#the-base-element).
+
+### Link downloads
+
+HTML and XHTML anchors and areas with `download` open a Save As dialog
+after a successful fetch. Pointer, keyboard, and scripted activation share
+the same download handling, including the iframe sandbox's `allow-downloads`
+rule. The page and history stay in place on success, failure, or cancellation.
+HTTP downloads can only follow HTTP(S) redirects. A cross-origin response
+or redirect chain needs an explicit attachment disposition. The server's
+filename can override the attribute, and the suggested name is sanitized
+before it reaches the dialog. The link's `referrerpolicy` and `noreferrer`
+settings apply to the request.
+
+Downloads are buffered up to 64 MiB for both the encoded and decoded body.
+Streaming, resuming, blob URLs, and attachment handling on links without
+`download` remain open. Isolated GTK tests saved binary HTTP and `data:`
+payloads, verified the filename and cancellation, and exercised iframe and
+cross-origin policies. The loopback smoke tests adapted the pinned WPT
+404 and redirect-to-`javascript:` cases and verified that the page stayed
+in place. Network tests covered length, chunked, and gzip limits.
+[HTML hyperlink downloads](https://html.spec.whatwg.org/multipage/links.html#downloading-resources).
 
 ### Keyboard navigation for links
 

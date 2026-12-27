@@ -150,11 +150,16 @@ impl<S: Read> BufferedStream<S> {
     }
 
     pub fn read_to_end(&mut self) -> io::Result<Vec<u8>> {
+        self.read_to_end_limited(None)
+    }
+
+    fn read_to_end_limited(&mut self, limit: Option<usize>) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         loop {
             if self.fill()? == 0 {
                 break;
             }
+            check_body_size(out.len().saturating_add(self.buf.len() - self.pos), limit)?;
             out.extend_from_slice(&self.buf[self.pos..]);
             self.pos = self.buf.len();
         }
@@ -177,7 +182,7 @@ impl<S: Read + Write> BufferedStream<S> {
 
 /// Send one request and read one response on `stream`.
 pub fn send<S: Read + Write>(stream: S, req: &Request, host: &str) -> io::Result<Response> {
-    send_with_body(stream, req, host, &req.body)
+    send_with_body(stream, req, host, &req.body, None)
 }
 
 /// Send a request with a borrowed body to avoid copying large payloads.
@@ -186,6 +191,7 @@ pub(crate) fn send_with_body<S: Read + Write>(
     req: &Request,
     host: &str,
     body: &[u8],
+    limit: Option<usize>,
 ) -> io::Result<Response> {
     let breaks_line = |s: &str| s.contains(['\r', '\n', '\0']);
     if breaks_line(&req.method)
@@ -248,7 +254,7 @@ pub(crate) fn send_with_body<S: Read + Write>(
 
     // --- read response ---
     if req.version == Version::Http09 {
-        let body = bs.read_to_end()?;
+        let body = bs.read_to_end_limited(limit)?;
         return Ok(Response {
             version: Version::Http09,
             status: 200,
@@ -293,7 +299,7 @@ pub(crate) fn send_with_body<S: Read + Write>(
     let body = if req.method.eq_ignore_ascii_case("HEAD") || matches!(status, 101 | 204 | 304) {
         Vec::new()
     } else {
-        read_body(&mut bs, version, &headers)?
+        read_body(&mut bs, &headers, limit)?
     };
     Ok(Response {
         version,
@@ -343,28 +349,35 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+pub(crate) fn check_body_size(size: usize, limit: Option<usize>) -> io::Result<()> {
+    if limit.is_some_and(|max| size > max) {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "response body exceeds the requested limit"));
+    }
+    Ok(())
+}
+
 fn read_body<S: Read>(
     bs: &mut BufferedStream<S>,
-    version: Version,
     headers: &[(String, String)],
+    limit: Option<usize>,
 ) -> io::Result<Vec<u8>> {
     let te = header(headers, "transfer-encoding").unwrap_or("");
     if te.to_ascii_lowercase().contains("chunked") {
-        return read_chunked(bs);
+        return read_chunked(bs, limit);
     }
     if let Some(cl) = header(headers, "content-length") {
         let n: usize = cl.trim().parse().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, format!("bad content-length {:?}", cl))
         })?;
+        check_body_size(n, limit)?;
         return bs.read_exact(n);
     }
     // No length: read until EOF. For 1.1 without length and without chunked,
     // the server must close; we sent Connection: close.
-    let _ = version;
-    bs.read_to_end()
+    bs.read_to_end_limited(limit)
 }
 
-fn read_chunked<S: Read>(bs: &mut BufferedStream<S>) -> io::Result<Vec<u8>> {
+fn read_chunked<S: Read>(bs: &mut BufferedStream<S>, limit: Option<usize>) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let size_line = bs.read_line()?;
@@ -385,6 +398,7 @@ fn read_chunked<S: Read>(bs: &mut BufferedStream<S>) -> io::Result<Vec<u8>> {
             }
             break;
         }
+        check_body_size(out.len().saturating_add(size), limit)?;
         let chunk = bs.read_exact(size)?;
         out.extend_from_slice(&chunk);
         let crlf = bs.read_exact(2)?;

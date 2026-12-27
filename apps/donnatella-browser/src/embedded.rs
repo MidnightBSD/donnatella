@@ -1459,7 +1459,7 @@ mod tests {
         }).collect::<Vec<_>>();
         assert_eq!(
             crate::frames::link_at(&slots, &content, 10.0, 10.0),
-            Some((crate::frames::Target::Frame(right), "https://example.test/docs/next.html".into())),
+            Some(crate::frames::FrameLink { target: crate::frames::Target::Frame(right), url: "https://example.test/docs/next.html".into(), download: None }),
         );
     }
 }
@@ -1568,7 +1568,7 @@ mod object_tests {
         let parent_link = doc.get_element_by_id("parent").unwrap();
         assert_eq!(state.inline_link_at(parent_link, 39.0, 52.0), None);
         assert_eq!(state.inline_link_at(child, 210.0, 110.0), Some(None));
-        let Some(Some((Target::Frame(target), url))) = state.inline_link_at(child, 39.0, 42.0) else {
+        let Some(Some(crate::frames::FrameLink { target: Target::Frame(target), url, download: None })) = state.inline_link_at(child, 39.0, 42.0) else {
             panic!("expected the child link at its resolved viewport coordinates");
         };
         assert_eq!(target, child);

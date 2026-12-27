@@ -84,7 +84,9 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
         let mut body = Vec::new();
         while let Some(chunk) = body_stream.next().await {
             let chunk = chunk.map_err(|e| Error::H2(e.to_string()))?;
+            crate::http1::check_body_size(body.len().saturating_add(chunk.len()), client.max_response_bytes)?;
             body.extend_from_slice(&chunk);
+            body_stream.flow_control().release_capacity(chunk.len()).map_err(|e| Error::H2(e.to_string()))?;
         }
         Ok::<_, Error>((status, headers, body))
     };
@@ -98,7 +100,7 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
         _ = drive => Err(Error::H2("connection closed before response".into())),
     };
     let (status, headers, body) = work_res?;
-    let body = crate::client::decode_content(&headers, body);
+    let body = crate::client::decode_content(&headers, body, client.max_response_bytes)?;
 
     Ok(FetchResponse {
         final_url: url,

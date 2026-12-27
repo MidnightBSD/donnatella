@@ -23,9 +23,39 @@ use crate::error::{Error, Result};
 use crate::http1::{self, Version};
 use crate::url::Url;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferrerPolicy {
+    NoReferrer,
+    NoReferrerWhenDowngrade,
+    SameOrigin,
+    Origin,
+    StrictOrigin,
+    OriginWhenCrossOrigin,
+    #[default]
+    StrictOriginWhenCrossOrigin,
+    UnsafeUrl,
+}
+
+impl ReferrerPolicy {
+    pub fn from_attribute(value: &str) -> Self {
+        match value.to_ascii_lowercase().as_str() {
+            "no-referrer" => Self::NoReferrer,
+            "no-referrer-when-downgrade" => Self::NoReferrerWhenDowngrade,
+            "same-origin" => Self::SameOrigin,
+            "origin" => Self::Origin,
+            "strict-origin" => Self::StrictOrigin,
+            "origin-when-cross-origin" => Self::OriginWhenCrossOrigin,
+            "unsafe-url" => Self::UnsafeUrl,
+            _ => Self::StrictOriginWhenCrossOrigin,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
     pub max_redirects: usize,
+    /// Optional cap on both transferred and decoded response body bytes.
+    pub max_response_bytes: Option<usize>,
     pub user_agent: String,
     pub timeout: Option<Duration>,
     /// For plain http://, attempt HTTP/2 cleartext with prior knowledge.
@@ -38,6 +68,7 @@ pub struct Client {
     /// Explicit `Referer` for requests made with this client. When None,
     /// the thread referer set with [`set_thread_referer`] is used.
     pub referer: Option<String>,
+    pub referrer_policy: ReferrerPolicy,
     /// Serialized request origin for CORS requests.
     pub origin: Option<String>,
     /// Optional cancellation shared by the requests in one fetch.
@@ -55,12 +86,14 @@ impl Default for Client {
     fn default() -> Self {
         Client {
             max_redirects: 10,
+            max_response_bytes: None,
             user_agent: crate::user_agent(),
             timeout: Some(Duration::from_secs(30)),
             h2c_prior_knowledge: false,
             forced_version: None,
             cookies: None,
             referer: None,
+            referrer_policy: ReferrerPolicy::default(),
             origin: None,
             cancellation: None,
             accept: None,
@@ -95,19 +128,24 @@ pub(crate) fn effective_referer(client: &Client) -> Option<String> {
         .or_else(|| THREAD_REFERER.with(|r| r.borrow().clone()))
 }
 
-/// The `Referer` to send to `dest`, following the browsers' default policy,
-/// `strict-origin-when-cross-origin`: the page address (without credentials or
-/// fragment) to its own origin, only the origin elsewhere, and nothing when
-/// going from HTTPS to HTTP.
+/// Apply the request's referrer policy separately to every destination.
 pub(crate) fn referer_for(client: &Client, dest: &Url) -> Option<String> {
+    use ReferrerPolicy::*;
     let page = Url::parse(&effective_referer(client)?).ok()?;
     if !matches!(page.scheme(), "http" | "https") {
         return None;
     }
-    if page.scheme() == "https" && dest.scheme() != "https" {
-        return None;
-    }
-    let path = if page.same_http_origin(dest) { page.request_target() } else { "/".to_string() };
+    let same_origin = page.same_http_origin(dest);
+    let downgrade = page.scheme() == "https" && dest.scheme() != "https";
+    let origin_only = match client.referrer_policy {
+        NoReferrer => return None,
+        SameOrigin if !same_origin => return None,
+        NoReferrerWhenDowngrade | StrictOrigin | StrictOriginWhenCrossOrigin if downgrade => return None,
+        Origin | StrictOrigin => true,
+        OriginWhenCrossOrigin | StrictOriginWhenCrossOrigin => !same_origin,
+        _ => false,
+    };
+    let path = if origin_only { "/".to_owned() } else { page.request_target() };
     Some(format!("{}://{}{}", page.scheme(), page.authority(), path))
 }
 
@@ -204,12 +242,12 @@ pub fn request_same_origin(
         let authority = current.authority();
         let response = if current.scheme() == "https" {
             let stream = tls_connect(&current, client, &[b"http/1.1"])?;
-            http1::send_with_body(stream, &req, &authority, body)?
+            http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
         } else {
             let stream = connect_http(&current, client)?;
-            http1::send_with_body(stream, &req, &authority, body)?
+            http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
         };
-        let response = into_fetch(response, current.clone(), current.scheme());
+        let response = into_fetch(response, current.clone(), client.max_response_bytes)?;
         if let Some(store) = &client.cookies {
             for (k, v) in &response.headers {
                 if k.eq_ignore_ascii_case("set-cookie") {
@@ -291,15 +329,15 @@ fn request_with(
 
 fn fetch_once(client: &Client, url: &Url) -> Result<FetchResponse> {
     match url.scheme() {
-        "file" => fetch_file(url),
-        "data" => fetch_data(url),
+        "file" => fetch_file(url, client.max_response_bytes),
+        "data" => fetch_data(url, client.max_response_bytes),
         "http" | "https" => fetch_http(client, url),
         other => Err(Error::UnsupportedScheme(other.to_string())),
     }
 }
 
 /// `data:[<mediatype>][;base64],<payload>` (RFC 2397).
-fn fetch_data(url: &Url) -> Result<FetchResponse> {
+fn fetch_data(url: &Url, limit: Option<usize>) -> Result<FetchResponse> {
     // Reconstruct the raw data: URL from the parsed Url: scheme + path holds
     // everything after "data:" (the parser keeps the opaque part in `path`
     // for non-special schemes).
@@ -311,11 +349,16 @@ fn fetch_data(url: &Url) -> Result<FetchResponse> {
         Some((m, flag)) if flag.eq_ignore_ascii_case("base64") => (true, m),
         _ => (meta.eq_ignore_ascii_case("base64"), if meta.eq_ignore_ascii_case("base64") { "" } else { meta }),
     };
+    let wire_limit = if is_base64 { limit.map(|n| n.div_ceil(3).saturating_mul(4)) } else { limit };
+    let payload = percent_decode(payload, wire_limit)?;
     let body = if is_base64 {
-        base64_decode(payload).ok_or_else(|| Error::UnsupportedScheme("data: bad base64".into()))?
+        std::str::from_utf8(&payload).ok()
+            .and_then(base64_decode)
+            .ok_or_else(|| Error::UnsupportedScheme("data: bad base64".into()))?
     } else {
-        percent_decode(payload).into_bytes()
+        payload
     };
+    http1::check_body_size(body.len(), limit)?;
     Ok(FetchResponse {
         final_url: url.clone(),
         crossed_origin: false,
@@ -360,14 +403,16 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn fetch_file(url: &Url) -> Result<FetchResponse> {
-    let path = percent_decode(&url.path);
-    let body = std::fs::read(&path).map_err(|e| {
+fn fetch_file(url: &Url, limit: Option<usize>) -> Result<FetchResponse> {
+    let bytes = percent_decode(&url.path, None)?;
+    let path = String::from_utf8_lossy(&bytes);
+    let file = std::fs::File::open(path.as_ref()).map_err(|e| {
         Error::Io(std::io::Error::new(
             e.kind(),
             format!("{}: {}", path, e),
         ))
     })?;
+    let body = read_limited(file, limit)?;
     Ok(FetchResponse {
         final_url: url.clone(),
         crossed_origin: false,
@@ -379,11 +424,12 @@ fn fetch_file(url: &Url) -> Result<FetchResponse> {
     })
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str, limit: Option<usize>) -> Result<Vec<u8>> {
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(limit.unwrap_or(usize::MAX)));
     let mut i = 0;
     while i < bytes.len() {
+        http1::check_body_size(out.len().saturating_add(1), limit)?;
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
             if let Ok(v) = u8::from_str_radix(hex, 16) {
@@ -395,7 +441,7 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Ok(out)
 }
 
 fn connect_http(url: &Url, client: &Client) -> Result<TcpStream> {
@@ -503,18 +549,19 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
                 url.clone(),
             ) {
                 Ok(resp) => return Ok(resp),
+                Err(Error::ResponseTooLarge) => return Err(Error::ResponseTooLarge),
                 Err(e) => {
                     // Some servers reset h2 streams (or our h2 use trips them);
                     // retry the request once over HTTP/1.1 on a fresh connection.
                     eprintln!("[donnatella-net] h2 fetch failed ({}), retrying over HTTP/1.1", e);
                     let fallback = tls_connect(url, client, &[b"http/1.1"])?;
-                    let resp = http1::send(fallback, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority)?;
-                    return Ok(into_fetch(resp, url.clone(), "https"));
+                    let resp = http1::send_with_body(fallback, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority, &[], client.max_response_bytes)?;
+                    return into_fetch(resp, url.clone(), client.max_response_bytes);
                 }
             }
         }
-        let resp = http1::send(tls_stream, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority)?;
-        return Ok(into_fetch(resp, url.clone(), "https"));
+        let resp = http1::send_with_body(tls_stream, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority, &[], client.max_response_bytes)?;
+        return into_fetch(resp, url.clone(), client.max_response_bytes);
     }
 
     let stream = connect_http(url, client)?;
@@ -531,8 +578,8 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
             url.clone(),
         );
     }
-    let resp = http1::send(stream, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority)?;
-    Ok(into_fetch(resp, url.clone(), "http"))
+    let resp = http1::send_with_body(stream, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority, &[], client.max_response_bytes)?;
+    into_fetch(resp, url.clone(), client.max_response_bytes)
 }
 
 fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResponse> {
@@ -563,12 +610,12 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
         // Select HTTP/1.1 before sending anything so we can transmit the
         // body once through the existing HTTP/1.x path.
         let stream = tls_connect(url, client, &[b"http/1.1"])?;
-        http1::send_with_body(stream, &req, &authority, post.body)?
+        http1::send_with_body(stream, &req, &authority, post.body, client.max_response_bytes)?
     } else {
         let stream = connect_http(url, client)?;
-        http1::send_with_body(stream, &req, &authority, post.body)?
+        http1::send_with_body(stream, &req, &authority, post.body, client.max_response_bytes)?
     };
-    Ok(into_fetch(resp, url.clone(), url.scheme()))
+    into_fetch(resp, url.clone(), client.max_response_bytes)
 }
 
 fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &Client, cookie: Option<&str>) -> http1::Request {
@@ -603,41 +650,53 @@ fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &C
 /// occasionally send gzip even when it was not requested; handing the
 /// compressed bytes to callers would corrupt CSS, fonts and images.
 /// Unknown encodings are passed through unchanged.
-pub(crate) fn decode_content(headers: &[(String, String)], body: Vec<u8>) -> Vec<u8> {
-    use std::io::Read;
+pub(crate) fn decode_content(
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    limit: Option<usize>,
+) -> Result<Vec<u8>> {
     let encoding = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
         .map(|(_, v)| v.trim().to_ascii_lowercase());
-    let mut decoded = Vec::new();
-    match encoding.as_deref() {
-        Some("gzip") | Some("x-gzip") => {
-            if flate2::read::GzDecoder::new(body.as_slice()).read_to_end(&mut decoded).is_ok() {
-                return decoded;
-            }
-        }
+    let decoded = match encoding.as_deref() {
+        Some("gzip") | Some("x-gzip") => read_limited(flate2::read::GzDecoder::new(body.as_slice()), limit),
         Some("deflate") => {
-            // deflate is ambiguous: zlib wrapper (RFC 1950) or raw (RFC 1951).
-            if flate2::read::ZlibDecoder::new(body.as_slice()).read_to_end(&mut decoded).is_ok()
-                || flate2::read::DeflateDecoder::new(body.as_slice()).read_to_end(&mut decoded).is_ok()
-            {
-                return decoded;
+            // Deflate is ambiguous: zlib wrapper (RFC 1950) or raw (RFC 1951).
+            match read_limited(flate2::read::ZlibDecoder::new(body.as_slice()), limit) {
+                Err(Error::Io(_)) => read_limited(flate2::read::DeflateDecoder::new(body.as_slice()), limit),
+                other => other,
             }
         }
-        _ => {}
+        _ => return Ok(body),
+    };
+    match decoded {
+        Err(Error::Io(_)) => Ok(body),
+        other => other,
     }
-    body
 }
 
-fn into_fetch(r: http1::Response, url: Url, _scheme: &str) -> FetchResponse {
-    FetchResponse {
+fn into_fetch(r: http1::Response, url: Url, limit: Option<usize>) -> Result<FetchResponse> {
+    let body = decode_content(&r.headers, r.body, limit)?;
+    Ok(FetchResponse {
         final_url: url,
         crossed_origin: false,
         status: r.status,
         reason: r.reason,
         version: r.version.as_str().to_string(),
-        headers: r.headers.clone(),
-        body: decode_content(&r.headers, r.body),
+        headers: r.headers,
+        body,
+    })
+}
+
+fn read_limited(reader: impl Read, limit: Option<usize>) -> Result<Vec<u8>> {
+    match limit {
+        Some(max) => {
+            let body = read_all(reader.take((max as u64).saturating_add(1)))?;
+            http1::check_body_size(body.len(), limit)?;
+            Ok(body)
+        }
+        None => Ok(read_all(reader)?),
     }
 }
 

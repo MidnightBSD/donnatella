@@ -787,9 +787,16 @@ impl Focus {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FrameLink {
+    pub(crate) target: Target,
+    pub(crate) url: String,
+    pub(crate) download: Option<crate::downloads::Request>,
+}
+
 /// A hyperlink activation inside a child frame. Coordinates are in the
 /// enclosing viewport; the hit test runs in child viewport coordinates.
-pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y: f64) -> Option<(Target, String)> {
+pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y: f64) -> Option<FrameLink> {
     let content = contents.iter().find(|frame| {
         frame.contains(x, y)
     })?;
@@ -1037,7 +1044,7 @@ impl FrameState {
         }).collect()
     }
 
-    pub(crate) fn focused_link_action(&self, node: NodeId) -> Option<(Target, String)> {
+    pub(crate) fn focused_link_action(&self, node: NodeId) -> Option<FrameLink> {
         if self.presented != self.generation {
             return None;
         }
@@ -1068,7 +1075,7 @@ impl FrameState {
     }
 
     /// Only a child that owns the parent hit can intercept normal page input.
-    pub(crate) fn inline_link_at(&self, hit: NodeId, x: f64, y: f64) -> Option<Option<(Target, String)>> {
+    pub(crate) fn inline_link_at(&self, hit: NodeId, x: f64, y: f64) -> Option<Option<FrameLink>> {
         let content = self.content.iter().find(|frame| frame.slot.node == hit)?;
         Some(content.link_at(&self.slots, x, y))
     }
@@ -1310,11 +1317,11 @@ impl FrameContent {
         }
     }
 
-    fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<(Target, String)> {
+    fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<FrameLink> {
         self.link_from_hit(slots, self.hit_at(x, y)?)
     }
 
-    pub(crate) fn link_from_hit(&self, slots: &[FrameSlot], node: NodeId) -> Option<(Target, String)> {
+    pub(crate) fn link_from_hit(&self, slots: &[FrameSlot], node: NodeId) -> Option<FrameLink> {
         self.resolve_link(slots, self.link_node(node)?)
     }
 
@@ -1331,7 +1338,7 @@ impl FrameContent {
         Some(node)
     }
 
-    fn resolve_link(&self, slots: &[FrameSlot], node: NodeId) -> Option<(Target, String)> {
+    fn resolve_link(&self, slots: &[FrameSlot], node: NodeId) -> Option<FrameLink> {
         let doc = &self.document;
         let href = doc.get_attribute(node, "href")?;
         let name = link_target(doc, node);
@@ -1340,7 +1347,8 @@ impl FrameContent {
         let destination = base.join(href).ok()?;
         if destination.scheme() == "file" && document_url.scheme() != "file" { return None; }
         let url = destination.to_string();
-        Some((target(slots, self.slot.node, name), url))
+        let download = crate::downloads::Request::from_link(doc, node, &url);
+        Some(FrameLink { target: target(slots, self.slot.node, name), url, download })
     }
 }
 
@@ -1544,14 +1552,14 @@ mod navigation_tests {
         ).unwrap().into_frame(slot.clone());
         let mut state = FrameState { slots: vec![slot], content: vec![child], ..Default::default() };
         state.advance_element_focus(1, false).unwrap();
-        assert_eq!(state.focused_link_action(1), Some((Target::Frame(1), "https://example.test/base/first".into())));
+        assert_eq!(state.focused_link_action(1), Some(FrameLink { target: Target::Frame(1), url: "https://example.test/base/first".into(), download: None }));
         let (_, before) = state.focus_rects(1).unwrap();
         state.content[0].offset = [5.0, 10.0];
         let (_, after) = state.focus_rects(1).unwrap();
         assert_eq!(after[0][0], before[0][0] - 10.0);
         assert_eq!(after[0][1], before[0][1] - 20.0);
         state.advance_element_focus(1, false).unwrap();
-        assert_eq!(state.focused_link_action(1), Some((Target::Frame(1), "https://example.test/base/normal".into())));
+        assert_eq!(state.focused_link_action(1), Some(FrameLink { target: Target::Frame(1), url: "https://example.test/base/normal".into(), download: None }));
         assert!(state.advance_element_focus(1, false).is_none());
         state.advance_element_focus(1, true).unwrap();
         assert!(state.advance_element_focus(1, true).is_none());
@@ -1596,7 +1604,7 @@ mod navigation_tests {
                 "https://example.test/a/start.html", "text/html", 200, 200, &|_| None,
             ).unwrap().into_frame(slots[0].clone()),
         ];
-        assert_eq!(link_at(&slots, &content, 10., 10.), Some((Target::Frame(slots[1].node), "https://example.test/assets/next.html".into())));
+        assert_eq!(link_at(&slots, &content, 10., 10.), Some(FrameLink { target: Target::Frame(slots[1].node), url: "https://example.test/assets/next.html".into(), download: None }));
         assert_eq!(link_at(&slots, &content, 410., 10.), None);
     }
 }

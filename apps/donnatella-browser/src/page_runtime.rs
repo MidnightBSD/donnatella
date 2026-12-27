@@ -20,7 +20,7 @@ use crate::{ControlAction, submission_navigation_from_entries};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkPolicy {
     Unrestricted,
-    Sandboxed { top: bool, top_with_activation: bool, escaping_popups: bool },
+    Sandboxed { top: bool, top_with_activation: bool, escaping_popups: bool, downloads: bool },
 }
 
 impl LinkPolicy {
@@ -31,11 +31,16 @@ impl LinkPolicy {
             top: allows("allow-top-navigation"),
             top_with_activation: allows("allow-top-navigation-by-user-activation"),
             escaping_popups: allows("allow-popups") && allows("allow-popups-to-escape-sandbox"),
+            downloads: allows("allow-downloads"),
         }
     }
 
+    pub(crate) fn allows_downloads(self) -> bool {
+        matches!(self, Self::Unrestricted | Self::Sandboxed { downloads: true, .. })
+    }
+
     pub(crate) fn permits(self, source: NodeId, target: &crate::frames::Target, user_activation: bool) -> bool {
-        let Self::Sandboxed { top, top_with_activation, escaping_popups } = self else { return true };
+        let Self::Sandboxed { top, top_with_activation, escaping_popups, .. } = self else { return true };
         match target {
             crate::frames::Target::Frame(node) => *node == source,
             crate::frames::Target::Top => top || (top_with_activation && user_activation),
@@ -83,7 +88,14 @@ impl ScriptActions {
         let state = self.clone();
         engine.set_link_activation_handler(Rc::new(move |doc, node, user_activation, opaque_origin| {
             if let Some(link) = scripted_link(doc, node, user_activation, opaque_origin, link_policy) {
-                *state.pending.borrow_mut() = Some(ControlAction::FollowLink(link));
+                let action = if let Some(mut download) = crate::downloads::Request::from_link(doc, node, &link.url) {
+                    if !link_policy.allows_downloads() { return; }
+                    download.opaque_origin = opaque_origin;
+                    ControlAction::Download(download)
+                } else {
+                    ControlAction::FollowLink(link)
+                };
+                *state.pending.borrow_mut() = Some(action);
             }
         }));
     }
@@ -508,6 +520,22 @@ mod tests {
         page.eval("detached.href = '/detached'; detached.click()").unwrap();
         let Some(ControlAction::FollowLink(link)) = actions.take() else { panic!("missing detached anchor activation") };
         assert_eq!(link.url, "https://example.test/detached");
+    }
+
+    #[test]
+    fn scripted_downloads_respect_sandbox_and_click_cancellation() {
+        let html = "<map><area id=area href='/file' download='map.txt'></map>";
+        let actions = Rc::new(ScriptActions::default());
+        let mut page = engine(html, "");
+        actions.attach(&page, false, LinkPolicy::from_sandbox(Some("allow-scripts")));
+        page.eval("document.getElementById('area').click()").unwrap();
+        assert!(actions.take().is_none());
+
+        actions.attach(&page, false, LinkPolicy::from_sandbox(Some("allow-scripts allow-downloads")));
+        page.eval("document.getElementById('area').click()").unwrap();
+        assert!(matches!(actions.take(), Some(ControlAction::Download(_))));
+        page.eval("const a = document.getElementById('area'); a.onclick = () => false; a.click()").unwrap();
+        assert!(actions.take().is_none());
     }
 
     #[test]

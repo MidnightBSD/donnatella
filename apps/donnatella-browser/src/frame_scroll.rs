@@ -616,7 +616,7 @@ mod tests {
         state.content.push(frame);
         assert_eq!(
             state.inline_link_at(1, 100.0, 70.0),
-            Some(Some((frames::Target::Frame(1), "https://example.test/next".into()))),
+            Some(Some(frames::FrameLink { target: frames::Target::Frame(1), url: "https://example.test/next".into(), download: None })),
         );
         assert_eq!(state.inline_link_at(1, 100.0, 110.0), Some(None));
         state.content[0].scrolling = false;
