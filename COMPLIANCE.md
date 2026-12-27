@@ -790,6 +790,13 @@ events and scripted `ToggleEvent` dispatch capture their original propagation
 path, including when a listener moves the target during dispatch.
 Cross-document adoption remains pending in `NODE_IDENTITY_PLAN.md`.
 
+The core DOM can move a checked subtree between document arenas into a
+detached destination subtree, returning an old-to-new node ID mapping. It
+preserves descendants, template contents, attributes and DOM-owned node state,
+cleans source references and never reuses transferred IDs. This core primitive
+is not exposed to JavaScript; adoption still requires atomic wrapper and host
+state migration.
+
 `document.importNode` copies elements, text, comments, and fragments into the
 destination document. The core copy operation also preserves document type
 and processing instruction data; their JavaScript exposure remains limited. Deep

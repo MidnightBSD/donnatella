@@ -51,6 +51,7 @@ pub fn serialize_document(doc: &Document) -> String {
 /// Serialize a single node and its subtree as HTML.
 pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
     match doc.kind(id) {
+        NodeKind::Transferred => {}
         NodeKind::Document => {
             for &c in doc.children(id) {
                 serialize_node(doc, c, out);
@@ -145,6 +146,7 @@ pub fn debug_tree(doc: &Document) -> String {
 fn debug_node(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
     let indent = "  ".repeat(depth);
     match doc.kind(id) {
+        NodeKind::Transferred => {}
         NodeKind::Document => {
             let _ = writeln!(out, "{indent}#document");
         }

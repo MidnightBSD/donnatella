@@ -3,6 +3,23 @@
 use crate::node::*;
 use std::collections::BTreeMap;
 
+/// Failure detected before a cross-document subtree transfer changes either tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferError {
+    InvalidRoot,
+    DocumentNode,
+    OwnedTemplateContent,
+    InvalidTopology,
+    Capacity,
+}
+
+/// The destination root and complete old-to-new ID mapping, including template contents.
+#[derive(Debug)]
+pub struct SubtreeTransfer {
+    pub root: NodeId,
+    pub nodes: BTreeMap<NodeId, NodeId>,
+}
+
 /// A DOM document. Owns every node in a flat arena; all access goes through
 /// `NodeId` handles.
 #[derive(Debug, Clone)]
@@ -110,6 +127,11 @@ impl Document {
         self.arena.len()
     }
 
+    /// Whether this ID identifies a node still owned by this document.
+    pub fn is_live_node(&self, id: NodeId) -> bool {
+        self.arena.get(id as usize).is_some_and(|node| !matches!(node.kind, NodeKind::Transferred))
+    }
+
     // ---- node creation (detached until inserted) ---------------------------
 
     fn alloc(&mut self, kind: NodeKind) -> NodeId {
@@ -205,6 +227,7 @@ impl Document {
 
     /// Detach `child` from its current parent, if any.
     pub fn detach(&mut self, child: NodeId) {
+        assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         if let Some(p) = self.arena[child as usize].parent {
             if let Some(pos) = self.arena[p as usize].children.iter().position(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
@@ -216,6 +239,7 @@ impl Document {
 
     /// Append `child` to `parent`. Returns `child`.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> NodeId {
+        assert!(self.is_live_node(parent) && self.is_live_node(child), "cannot insert an invalid or transferred node");
         let parent = self.child_container(parent);
         if self.is_document_fragment(child) {
             let children = self.children(child).to_vec();
@@ -234,6 +258,8 @@ impl Document {
     /// Insert `child` into `parent` before `ref_node` (or append if `ref_node`
     /// is None or not a child of `parent`).
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, ref_node: Option<NodeId>) {
+        assert!(self.is_live_node(parent) && self.is_live_node(child) && ref_node.is_none_or(|id| self.is_live_node(id)),
+            "cannot insert using an invalid or transferred node");
         let parent = self.child_container(parent);
         if self.is_document_fragment(child) {
             let children = self.children(child).to_vec();
@@ -253,6 +279,7 @@ impl Document {
     }
 
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Option<NodeId> {
+        assert!(self.is_live_node(parent) && self.is_live_node(child), "cannot remove an invalid or transferred node");
         let parent = self.child_container(parent);
         let children = &mut self.arena[parent as usize].children;
         let pos = children.iter().position(|&c| c == child)?;
@@ -264,6 +291,7 @@ impl Document {
 
     /// Deep-clone `id` (detached). With `deep`, recursively clones children.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        assert!(self.is_live_node(id), "cannot clone an invalid or transferred node");
         let kind = self.arena[id as usize].kind.clone();
         let nid = self.alloc(kind.clone());
         if matches!(kind, NodeKind::Element { name, namespace: Namespace::Html, .. } if name.eq_ignore_ascii_case("template")) {
@@ -292,6 +320,7 @@ impl Document {
     /// Copy a node from another document into this document's arena.
     /// The returned node is detached and all copied descendants belong here.
     pub fn import_node(&mut self, source: &Document, id: NodeId, deep: bool) -> NodeId {
+        assert!(source.is_live_node(id), "cannot import an invalid or transferred node");
         let copy = self.alloc(source.kind(id).clone());
         if source.template_content(id).is_some() {
             let content = self.create_document_fragment();
@@ -311,6 +340,99 @@ impl Document {
             }
         }
         copy
+    }
+
+    /// Move a source subtree into this arena as a detached destination subtree.
+    ///
+    /// All validation and fallible vector reservations precede mutation. The
+    /// returned mapping includes every ordinary descendant and each owned
+    /// template content fragment. Old slots become non-reusable tombstones;
+    /// IDs of all unaffected source and destination nodes stay unchanged.
+    /// JavaScript wrappers and host-owned state must be migrated separately.
+    pub fn transfer_subtree_from(
+        &mut self,
+        source: &mut Document,
+        root: NodeId,
+    ) -> Result<SubtreeTransfer, TransferError> {
+        let Some(root_node) = source.arena.get(root as usize) else { return Err(TransferError::InvalidRoot) };
+        match root_node.kind {
+            NodeKind::Transferred => return Err(TransferError::InvalidRoot),
+            NodeKind::Document => return Err(TransferError::DocumentNode),
+            _ => {}
+        }
+        if source.template_contents.values().any(|&id| id == root) {
+            return Err(TransferError::OwnedTemplateContent);
+        }
+        if let Some(parent) = root_node.parent {
+            let parent = source.arena.get(parent as usize).ok_or(TransferError::InvalidTopology)?;
+            if matches!(parent.kind, NodeKind::Transferred) || parent.children.iter().filter(|&&id| id == root).count() != 1 {
+                return Err(TransferError::InvalidTopology);
+            }
+        }
+        let mut ids = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) { return Err(TransferError::InvalidTopology); }
+            let node = source.arena.get(id as usize).ok_or(TransferError::InvalidTopology)?;
+            if matches!(node.kind, NodeKind::Transferred | NodeKind::Document) {
+                return Err(TransferError::InvalidTopology);
+            }
+            ids.push(id);
+            for &child in node.children.iter().rev() {
+                let child_node = source.arena.get(child as usize).ok_or(TransferError::InvalidTopology)?;
+                if child_node.parent != Some(id) { return Err(TransferError::InvalidTopology); }
+                pending.push(child);
+            }
+            if let Some(&content) = source.template_contents.get(&id) {
+                let content_node = source.arena.get(content as usize).ok_or(TransferError::InvalidTopology)?;
+                if content_node.parent.is_some() || !source.is_document_fragment(content) {
+                    return Err(TransferError::InvalidTopology);
+                }
+                pending.push(content);
+            }
+        }
+        if root_node.parent.is_some_and(|parent| seen.contains(&parent)) {
+            return Err(TransferError::InvalidTopology);
+        }
+        let last = self.arena.len().checked_add(ids.len()).and_then(|n| n.checked_sub(1)).ok_or(TransferError::Capacity)?;
+        u32::try_from(last).map_err(|_| TransferError::Capacity)?;
+        self.arena.try_reserve(ids.len()).map_err(|_| TransferError::Capacity)?;
+        let pending_count = source.pending_details_toggles.iter().filter(|(node, _, _)| seen.contains(node)).count();
+        self.pending_details_toggles.try_reserve(pending_count).map_err(|_| TransferError::Capacity)?;
+        let nodes: BTreeMap<NodeId, NodeId> = ids.iter().enumerate()
+            .map(|(index, &id)| (id, (self.arena.len() + index) as NodeId)).collect();
+        let new_root = nodes[&root];
+
+        source.detach(root);
+        for &id in &ids {
+            let mut node = std::mem::replace(&mut source.arena[id as usize], Node {
+                kind: NodeKind::Transferred, parent: None, children: Vec::new(),
+            });
+            node.parent = if id == root { None } else { node.parent.map(|parent| nodes[&parent]) };
+            for child in &mut node.children { *child = nodes[child]; }
+            self.arena.push(node);
+        }
+        for &id in &ids {
+            let mapped = nodes[&id];
+            if let Some(content) = source.template_contents.remove(&id) {
+                self.template_contents.insert(mapped, nodes[&content]);
+            }
+            if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
+            if let Some(state) = source.output_states.remove(&id) { self.output_states.insert(mapped, state); }
+            if source.custom_form_errors.remove(&id) { self.custom_form_errors.insert(mapped); }
+            if let Some(value) = source.dialog_return_values.remove(&id) { self.dialog_return_values.insert(mapped, value); }
+        }
+        source.open_dialogs.retain(|id| !seen.contains(id));
+        source.modal_dialogs.retain(|id| !seen.contains(id));
+        if source.fragment_target.is_some_and(|id| seen.contains(&id)) { source.fragment_target = None; }
+        source.pending_details_toggles.retain(|&(id, old, new)| {
+            if let Some(&mapped) = nodes.get(&id) {
+                self.pending_details_toggles.push((mapped, old, new));
+                false
+            } else { true }
+        });
+        Ok(SubtreeTransfer { root: new_root, nodes })
     }
 
     /// Depth-first document order of all nodes reachable from the document

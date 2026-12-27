@@ -55,6 +55,8 @@ pub struct Attribute {
 /// The kind (and kind-specific payload) of a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeKind {
+    /// An arena slot whose node has moved to another document. IDs are never reused.
+    Transferred,
     Document,
     Doctype {
         name: String,

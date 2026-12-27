@@ -238,6 +238,9 @@ struct ImagePrototype(JsObject);
 
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
+    if !host.doc.borrow().is_live_node(node) {
+        return Err(JsNativeError::typ().with_message("Node is not owned by this document").into());
+    }
     let cap = ElCap::new(host.clone(), node);
     let key = Rc::as_ptr(&cap.identity) as usize;
     if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
@@ -872,6 +875,7 @@ fn el_get_style(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) ->
 
 fn node_type_of(doc: &Document, id: NodeId) -> i64 {
     match doc.kind(id) {
+        NodeKind::Transferred => 0,
         NodeKind::Document => 9,
         NodeKind::Doctype { .. } => 10,
         NodeKind::Element { name, .. } if name == "#document-fragment" => 11,
@@ -884,6 +888,7 @@ fn node_type_of(doc: &Document, id: NodeId) -> i64 {
 
 fn node_name_of(doc: &Document, id: NodeId) -> String {
     match doc.kind(id) {
+        NodeKind::Transferred => "#transferred".to_string(),
         NodeKind::Document => "#document".to_string(),
         NodeKind::Doctype { name, .. } => name.clone(),
         NodeKind::Element { name, prefix, namespace, .. } => {

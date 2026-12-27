@@ -31,7 +31,7 @@ mod microsyntax;
 pub mod node;
 pub mod serialize;
 
-pub use document::Document;
+pub use document::{Document, SubtreeTransfer, TransferError};
 pub use dialog::DialogCloseMode;
 pub use directionality::Directionality;
 pub use fragment::IndicatedPart;

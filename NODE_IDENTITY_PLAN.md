@@ -26,15 +26,17 @@ The migration has five stages.
    reentrancy during argument conversion. Eliminate any remaining stored
    host/ID snapshots that can outlive a call. Tests must exercise previously
    obtained methods and collections as well as fresh lookups.
-2. Provide a destination-arena subtree transfer that maps every old node ID
-   to a new one, including template contents, attributes and descendants.
-   Validate hierarchy and reserve all required destination state before
-   mutating either document. Source and destination observers and dirty flags
-   must be updated only after a successful transfer.
+2. The core DOM provides a checked cross-arena transfer to a detached
+   destination subtree, including an old-to-new mapping for template
+   contents and descendants. Source slots become non-reusable tombstones;
+   DOM-owned per-node state is migrated or cleaned up. The operation checks
+   topology and reserves its destination vectors before mutation. Integrate
+   it into a larger transaction with destination insertion, wrapper/cache
+   updates, host state, observer notifications and dirty flags; no JavaScript
+   API may call the core transfer on its own yet.
 3. Atomically update identity locations and the per-host identity indexes for
    the whole subtree. The wrapper cache follows the identity automatically.
-   Keep source and destination wrappers
-   stable across repeated moves. Separate JS contexts, including iframe
+   Keep wrappers stable across repeated moves. Separate JS contexts, including iframe
    runtimes, need an explicit cross-realm object and security design.
 4. Migrate per-node listener and event-handler state, live collection roots,
    form/control state, image and canvas state, queued tasks and observer

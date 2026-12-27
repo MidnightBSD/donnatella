@@ -95,6 +95,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 fn label_for(doc: &Document, node: NodeId) -> String {
     match doc.kind(node) {
+        NodeKind::Transferred => "#transferred".to_string(),
         NodeKind::Document => "#document".to_string(),
         NodeKind::Doctype { name, .. } => format!("<!DOCTYPE {}>", name),
         NodeKind::Element { name, attributes, .. } => {
@@ -159,6 +160,7 @@ fn format_node_details(
 ) -> String {
     let mut out = String::new();
     match doc.kind(node) {
+        NodeKind::Transferred => out.push_str("#transferred\n"),
         NodeKind::Element { name, attributes, .. } => {
             out.push_str(&format!("<{}>\n", name));
             for a in attributes {
