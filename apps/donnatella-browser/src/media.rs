@@ -235,8 +235,8 @@ pub(crate) struct Player {
     position: Option<gst::ClockTime>,
     caption_source: Option<captions::Source>,
     pending_captions: Option<captions::Fetch>,
-    captions: Vec<captions::Cue>,
-    caption_text: String,
+    captions: Vec<captions::DisplayCue>,
+    active_captions: Vec<usize>,
 }
 
 impl Player {
@@ -286,7 +286,7 @@ impl Player {
             caption_source: None,
             pending_captions: None,
             captions: Vec::new(),
-            caption_text: String::new(),
+            active_captions: Vec::new(),
         };
         player.toggle()?;
         player.set_caption_source(request.caption_source.clone());
@@ -298,7 +298,7 @@ impl Player {
             return;
         }
         self.pending_captions = None;
-        self.caption_text.clear();
+        self.active_captions.clear();
         self.captions.clear();
         self.caption_source = selected.clone();
         self.pending_captions = selected.map(captions::Fetch::start);
@@ -333,21 +333,22 @@ impl Player {
         if self.kind == Kind::Audio || self.texture.is_some() {
             snapshot.append_color(&gdk::RGBA::BLACK, &bounds);
         }
+        let mut viewport = captions::Rect { x, y, width, height };
         if let Some(texture) = &self.texture {
             let natural_width = texture.width() as f32;
             let natural_height = texture.height() as f32;
             let scale = (width / natural_width).min(height / natural_height);
             let draw_width = natural_width * scale;
             let draw_height = natural_height * scale;
-            snapshot.append_texture(
-                texture,
-                &graphene::Rect::new(
-                    x + (width - draw_width) / 2.0,
-                    y + (height - draw_height) / 2.0,
-                    draw_width,
-                    draw_height,
-                ),
-            );
+            viewport = captions::Rect {
+                x: x + (width - draw_width) / 2.0,
+                y: y + (height - draw_height) / 2.0,
+                width: draw_width,
+                height: draw_height,
+            };
+            snapshot.append_texture(texture, &graphene::Rect::new(
+                viewport.x, viewport.y, viewport.width, viewport.height,
+            ));
         }
         let bar = if self.kind == Kind::Audio {
             height
@@ -355,31 +356,10 @@ impl Player {
             height.min(28.0)
         };
         let top = y + height - bar;
-        if !self.caption_text.is_empty() && width > 24.0 && top > y + 8.0 {
-            let layout = widget.create_pango_layout(Some(&self.caption_text));
-            let font_size = (height / 12.0).clamp(11.0, 24.0);
-            let mut font = gtk4::pango::FontDescription::from_string("Sans");
-            font.set_absolute_size(f64::from(font_size) * f64::from(gtk4::pango::SCALE));
-            layout.set_font_description(Some(&font));
-            layout.set_width(((width - 24.0) * gtk4::pango::SCALE as f32) as i32);
-            layout.set_height(-3);
-            layout.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            layout.set_alignment(gtk4::pango::Alignment::Center);
-            layout.set_wrap(gtk4::pango::WrapMode::WordChar);
-            let (_, logical) = layout.pixel_extents();
-            let layout_x = x + 12.0;
-            let text_left = layout_x + logical.x() as f32;
-            let text_width = logical.width() as f32;
-            let text_height = logical.height() as f32;
-            let text_top = (top - text_height - 8.0).max(y);
-            snapshot.append_color(
-                &gdk::RGBA::new(0.0, 0.0, 0.0, 0.8),
-                &graphene::Rect::new(text_left - 6.0, text_top - 2.0, text_width + 12.0, text_height + 4.0),
-            );
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(layout_x, text_top - logical.y() as f32));
-            snapshot.append_layout(&layout, &gdk::RGBA::WHITE);
-            snapshot.restore();
+        if self.kind == Kind::Video {
+            captions::paint(snapshot, widget, viewport,
+                captions::Rect { x, y: top, width, height: bar },
+                &self.captions, &self.active_captions);
         }
         snapshot.append_color(
             &gdk::RGBA::new(0.12, 0.12, 0.12, 0.82),
@@ -438,7 +418,7 @@ impl Player {
         if let Some(receiver) = &self.pending_captions {
             match receiver.try_recv() {
                 Ok(cues) => {
-                    self.captions = cues.unwrap_or_default();
+                    self.captions = cues.unwrap_or_default().into_iter().map(captions::DisplayCue::prepare).collect();
                     self.pending_captions = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.pending_captions = None,
@@ -446,16 +426,14 @@ impl Player {
             }
         }
         self.position = self.pipeline.query_position::<gst::ClockTime>().or(self.position);
-        if !self.captions.is_empty() {
-            let text = if self.ended {
-                String::new()
-            } else {
-                self.position.map_or_else(String::new, |time| captions::active_text(&self.captions, time.mseconds()))
-            };
-            if text != self.caption_text {
-                self.caption_text = text;
-                redraw = true;
-            }
+        let active = if self.ended {
+            Vec::new()
+        } else {
+            self.position.map_or_else(Vec::new, |time| captions::active(&self.captions, time.mseconds()))
+        };
+        if self.active_captions != active {
+            self.active_captions = active;
+            redraw = true;
         }
         Ok(redraw)
     }

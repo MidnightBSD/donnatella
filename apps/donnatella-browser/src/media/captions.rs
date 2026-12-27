@@ -1,12 +1,64 @@
 //! Default subtitle and caption tracks for HTML video.
 
+mod paint;
+mod placement;
+
+use gtk4::prelude::*;
+pub(super) use placement::Rect;
+
 use donnatella_dom::{Document, NodeId};
 use std::sync::mpsc;
 
 use donnatella_net::{Client, RequestCancellation};
 use donnatella_render::webvtt;
 
-pub(super) use webvtt::{Cue, Source, active_text};
+pub(super) use webvtt::{Cue, Source};
+
+pub(super) struct DisplayCue {
+    cue: Cue,
+    text: String,
+}
+
+impl DisplayCue {
+    pub(super) fn prepare(cue: Cue) -> Self {
+        let text = cue
+            .display_text()
+            .split('\n')
+            .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self { cue, text }
+    }
+}
+
+pub(super) fn active(cues: &[DisplayCue], time_ms: u64) -> Vec<usize> {
+    cues.iter()
+        .enumerate()
+        .take_while(|(_, cue)| cue.cue.start <= time_ms)
+        .filter(|(_, cue)| time_ms < cue.cue.end && !cue.text.trim().is_empty())
+        .map(|(index, _)| index)
+        .collect()
+}
+
+pub(super) fn paint(
+    snapshot: &gtk4::Snapshot,
+    widget: &impl IsA<gtk4::Widget>,
+    viewport: Rect,
+    controls: Rect,
+    cues: &[DisplayCue],
+    active: &[usize],
+) {
+    if active.is_empty() {
+        return;
+    }
+    paint::captions(
+        snapshot,
+        widget,
+        viewport,
+        controls,
+        active.iter().filter_map(|&index| cues.get(index)),
+    );
+}
 
 pub(super) fn default_track(doc: &Document, video: NodeId) -> Option<Source> {
     let track = doc.showing_caption_track(video)?;
@@ -30,7 +82,10 @@ impl Fetch {
         crate::spawn_worker(move || {
             let _ = sender.send(webvtt::fetch(&source, client));
         });
-        Self { receiver, cancellation }
+        Self {
+            receiver,
+            cancellation,
+        }
     }
 
     pub(super) fn try_recv(&self) -> Result<Option<Vec<Cue>>, mpsc::TryRecvError> {
@@ -47,7 +102,7 @@ impl Drop for Fetch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use webvtt::parse;
+    use webvtt::{active_text, parse};
 
     #[test]
     fn parses_vtt_and_returns_overlapping_cues_only_within_their_times() {

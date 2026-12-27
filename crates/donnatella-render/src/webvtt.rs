@@ -130,11 +130,17 @@ pub fn fetch(source: &Source, client: Client) -> Option<Vec<Cue>> {
     parse(&response.body)
 }
 
+impl Cue {
+    pub fn display_text(&self) -> String {
+        cue_text(&self.text)
+    }
+}
+
 pub fn active_text(cues: &[Cue], position_ms: u64) -> String {
     cues.iter()
         .take_while(|cue| cue.start <= position_ms)
         .filter(|cue| position_ms < cue.end)
-        .map(|cue| cue_text(&cue.text))
+        .map(Cue::display_text)
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")

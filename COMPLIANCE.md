@@ -1226,9 +1226,13 @@ cookies once a cross-origin hop starts. Credentialed CORS requires an
 explicit allowed origin and `Access-Control-Allow-Credentials: true`.
 The track loader currently limits cookies to the initiator's same-site
 requests while the cookie jar lacks `SameSite=None` handling. Local
-track files are available to local documents. Captions follow the playback
-clock and use plain text with wrapping and overlap handling. Multiple
-caption overlays and cue styling remain open.
+track files are available to local documents. The player places each
+active cue relative to the displayed video, including its letterbox offset.
+It uses the cue's line, position, size, alignment, and writing direction,
+and places region cues using the region's anchors, width, and line count.
+Caption placement accounts for other cue boxes and the native control bar.
+Captions use plain text. Cue styling, animated region scrolling, and display
+of multiple showing tracks remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1289,8 +1293,13 @@ closed its active connection, dispatched `error` before the replacement
 `load`, and skipped an intermediate URL set in the same script task.
 A GTK smoke test with a video-only WebM verified live cue membership,
 notifications from parsed and programmatic tracks, `pauseOnExit`, and
-manual resume. Visual cue and region layout and shared `EventTarget`
-prototype support remain open. Scripted playback, media timing events
+manual resume. A video-only GTK pixel check verified an absolute
+top-left cue, a percentage-positioned cue, an anchored region, and both
+vertical directions within the displayed picture. Geometry tests cover
+cue collision, control-bar avoidance, line and position alignment,
+and region anchors. The WPT visual reftests requiring scripted playback
+or `::cue` styling remain open, along with shared `EventTarget`
+prototype support. Scripted playback, media timing events
 such as `timeupdate`, autoplay, streaming manifests, parallel playback,
 and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
