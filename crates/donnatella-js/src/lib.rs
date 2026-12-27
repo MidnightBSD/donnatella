@@ -782,6 +782,17 @@ impl JsEngine {
     ) -> JsResult<usize> {
         let requests: std::collections::HashMap<_, _> = requests.into_iter().collect();
         let previous = self.host.image_requests.replace(requests);
+        let dimensions_changed = {
+            let current = self.host.image_requests.borrow();
+            current.iter().any(|(node, request)| {
+                request.natural_size != previous.get(node).and_then(|old| old.natural_size)
+            }) || previous.iter().any(|(node, request)| {
+                request.natural_size.is_some() && !current.contains_key(node)
+            })
+        };
+        if dimensions_changed {
+            self.host.layout_stale.set(true);
+        }
         let mut events: Vec<_> = self.host.image_requests.borrow().iter()
             .filter(|(node, request)| previous.get(node).is_none_or(|old| {
                 old.url != request.url || old.natural_size.is_some() != request.natural_size.is_some()

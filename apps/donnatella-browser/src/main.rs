@@ -1276,7 +1276,6 @@ fn make_tab(
         css_cache: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
         js_cache: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         img_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        pending_width: Cell::new(None),
         resize_scheduled: Cell::new(false),
         render_seq: Cell::new(0),
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
@@ -1348,60 +1347,42 @@ fn make_tab(
         }
     }));
 
-    // re-render (debounced) when the widget width changes, e.g. on fullscreen
-    webview.set_resize_handler(Box::new({
+    // The scroll adjustments report the visible viewport even when overflow
+    // keeps the WebView's own allocation larger than it.
+    let viewport_changed = {
         let page = page.clone();
-        // track the visible viewport height (scrolled window allocation) so
-        // percentage heights (height: 100%) and fixed containing blocks
-        // resolve against the real viewport, not the full page
-        let scrolled_h = scrolled.clone();
-        let scrolled_w = scrolled.clone();
-        move |width| {
-            // render at the *visible* viewport width, not the webview's own
-            // (possibly overflowed) allocation — otherwise horizontal overflow
-            // would feed back into the layout width
-            let w = {
-                let sw = scrolled_w.width();
-                if sw > 0 { sw as f64 } else { width as f64 }
-            };
-            if w <= 0.0 {
+        let scrolled = scrolled.downgrade();
+        move |_: &gtk4::Adjustment| {
+            let Some(viewport) = scrolled.upgrade() else { return };
+            let width = viewport.hadjustment().page_size();
+            let height = viewport.vadjustment().page_size();
+            let p = page.borrow();
+            let height_changed = height > 0.0 && (p.viewport_height.replace(height) - height).abs() > 2.0;
+            if width <= 0.0 || (p.html.is_empty() && p.refresh_header.is_none())
+                || (!height_changed && (width - p.last_width.get()).abs() <= 2.0)
+                || p.resize_scheduled.replace(true)
+            {
                 return;
             }
-            {
-                let p = page.borrow();
-                let h = scrolled_h.height();
-                if h > 0 {
-                    p.viewport_height.set(f64::from(h));
-                }
-                if p.html.is_empty() || (w - p.last_width.get()).abs() <= 2.0 {
-                    return;
-                }
-                p.pending_width.set(Some(w));
-                if p.resize_scheduled.get() {
-                    return;
-                }
-                p.resize_scheduled.set(true);
-            }
-            let page2 = page.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
-                let w = {
-                    let p = page2.borrow();
+            let page = page.clone();
+            let scrolled = scrolled.clone();
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                let tab_id = {
+                    let p = page.borrow();
                     p.resize_scheduled.set(false);
-                    match p.pending_width.take() {
-                        Some(w) if (w - p.last_width.get()).abs() > 2.0 => {
-                            p.last_width.set(w);
-                            Some(w)
-                        }
-                        _ => None,
-                    }
+                    p.tab_id
                 };
-                if let Some(w) = w {
-                    let tab_id = page2.borrow().tab_id;
-                    render_page(tab_id, &page2, w, None);
+                let Some(viewport) = scrolled.upgrade() else { return };
+                let width = viewport.hadjustment().page_size();
+                if width > 0.0 {
+                    page.borrow().last_width.set(width);
+                    render_page(tab_id, &page, width, None);
                 }
             });
         }
-    }));
+    };
+    scrolled.hadjustment().connect_page_size_notify(viewport_changed.clone());
+    scrolled.vadjustment().connect_page_size_notify(viewport_changed);
 
     let tab_label = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     let icon = gtk4::Image::new();

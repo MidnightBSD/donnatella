@@ -99,3 +99,27 @@ fn range_track_uses_the_live_snapped_value_and_direction() {
     let range = control(&tree.root).unwrap();
     assert_eq!((range.width, range.height), (15.0, 70.0));
 }
+
+#[test]
+fn selected_picture_source_supplies_a_single_set_of_dimension_hints() {
+    let picture = "
+        <picture>
+            <source srcset=ignored.gif type=image/unsupported width=100 height=100>
+            <source srcset=narrow.gif media='(max-width: 400px)' width=999 height=999>
+            <source srcset=wide.gif width=60 height=30>
+            <img src=fallback.gif width=200 height=100>
+        </picture>";
+    assert_eq!(image_size("", picture), (60.0, 30.0));
+    assert_eq!(image_size("img { inline-size: 100px; height: auto }", picture), (100.0, 50.0));
+    assert_eq!(image_size("img { width: 100px; height: auto; aspect-ratio: 4 / 1 }", picture), (100.0, 25.0));
+
+    let picture = "<picture><source srcset=wide.gif width='75%' height='50%'>
+        <img src=fallback.gif width=200 height=100></picture>";
+    assert_eq!(image_size("img { contain: size }", picture), (150.0, 0.0));
+    assert_eq!(image_size("div { height: 80px }", picture), (150.0, 40.0));
+
+    let picture = "<picture><source srcset=wide.gif width=60><img width=200 height=40></picture>";
+    assert_eq!(image_size("img { contain: size }", picture), (60.0, 0.0));
+    let picture = "<picture><source srcset=wide.gif><img width=200 height=40></picture>";
+    assert_eq!(image_size("", picture), (200.0, 40.0));
+}

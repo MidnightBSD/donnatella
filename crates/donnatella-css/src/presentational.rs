@@ -4,7 +4,9 @@ use donnatella_dom::{Document, Namespace, NodeId};
 
 use crate::{Color, colors::NAMED_COLORS, tokenizer::{Token, Tokenizer}, values::Declaration};
 
-pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
+pub(crate) fn for_element(
+    doc: &Document, node: NodeId, viewport_width: f64, viewport_height: Option<f64>,
+) -> Vec<Declaration> {
     if doc.element_namespace(node) != Some(&Namespace::Html) {
         return Vec::new();
     }
@@ -17,6 +19,10 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
             return color.map_or_else(Vec::new, |color| vec![Declaration {
                 name: "color".into(), value: vec![color_token(color)], important: false,
             }]);
+        }
+        Some("img") => {
+            let source = crate::responsive_image::image_dimension_source(doc, node, viewport_width, viewport_height);
+            return image_dimensions(doc, source);
         }
         Some("iframe") => return iframe_frameborder(doc, node),
         Some("font") => return font_hints(doc, node),
@@ -39,6 +45,30 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+fn image_dimensions(doc: &Document, source: NodeId) -> Vec<Declaration> {
+    let mut hints = Vec::new();
+    let width_height = ["width", "height"].map(|name| {
+        let value = doc.get_attribute(source, name).and_then(dimension)?;
+        let pixels = match value {
+            Token::Dimension(pixels, _) => Some(pixels),
+            _ => None,
+        };
+        hints.push(Declaration { name: name.into(), value: vec![value], important: false });
+        pixels
+    });
+    if let [Some(width), Some(height)] = width_height {
+        hints.push(Declaration {
+            name: "aspect-ratio".into(),
+            value: vec![
+                Token::Ident("auto".into()), Token::Number(width), Token::WhiteSpace,
+                Token::Delim('/'), Token::WhiteSpace, Token::Number(height),
+            ],
+            important: false,
+        });
+    }
+    hints
 }
 
 fn iframe_frameborder(doc: &Document, node: NodeId) -> Vec<Declaration> {
@@ -296,7 +326,7 @@ mod frameborder_tests {
     fn hints(input: &str) -> Vec<Declaration> {
         let doc = donnatella_html::parse(input);
         let iframe = doc.get_elements_by_tag_name("iframe")[0];
-        for_element(&doc, iframe)
+        for_element(&doc, iframe, 800.0, None)
     }
 
     #[test]

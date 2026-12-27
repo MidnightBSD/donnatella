@@ -694,15 +694,16 @@ fn media_source_and_track_interfaces_reflect_content_attributes() {
 
 #[test]
 fn responsive_image_properties_reflect_the_current_request_and_load_once() {
-    let mut e = engine_with("<picture><source id=source><img id=art></picture>");
+    let mut e = engine_with("<style>img { width: 100px; height: auto }</style><picture><source id=source width=120 height=120><img id=art></picture>");
     e.eval(
         "var image = document.getElementById('art');
          document.getElementById('source').srcset = 'wide.png 2x';
          image.sizes = '200px';
+         var reservedHeight = image.offsetHeight;
          var fields = '';
          var documentLoads = 0;
          document.addEventListener('load', () => documentLoads++);
-         image.onload = function() { fields += this.currentSrc + ' ' + this.naturalWidth; };",
+         image.onload = function() { fields += this.currentSrc + ' ' + this.naturalWidth + ' ' + this.offsetHeight; };",
     ).unwrap();
     let node = e.host.doc.borrow().get_element_by_id("art").unwrap();
     for _ in 0..2 {
@@ -713,9 +714,9 @@ fn responsive_image_properties_reflect_the_current_request_and_load_once() {
             origin_clean: false,
         })]).unwrap();
     }
-    let value = e.eval("fields + ' ' + documentLoads + ' ' + image.sizes").unwrap();
+    let value = e.eval("fields + ' ' + documentLoads + ' ' + image.sizes + ' ' + reservedHeight").unwrap();
     assert_eq!(value.to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
-               "https://example.test/wide.png 200 0 200px");
+               "https://example.test/wide.png 200 50 0 200px 100");
     let doc = e.host.doc.borrow();
     let source = doc.get_element_by_id("source").unwrap();
     assert_eq!(doc.get_attribute(source, "srcset"), Some("wide.png 2x"));

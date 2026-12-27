@@ -1218,8 +1218,29 @@ JavaScript sees `currentSrc`, `naturalWidth` and `naturalHeight` on the
 selected request during the page's image load phase. The headless dump
 accepts `--device-pixel-ratio` for selection tests. Supported source sizes
 include CSS lengths, viewport units, media conditions, and additive
-`calc()` expressions. Lazy-loading deferral, `sizes="auto"`, source-specific
-dimension hints, and the asynchronous request lifecycle remain open.
+`calc()` expressions.
+
+The selected picture source supplies the image's HTML width and height hints
+when it declares either dimension. A source without either attribute uses
+the image's own hints. Absolute width and height supply a provisional
+aspect ratio while the image is pending. Percentage hints supply dimensions
+only. Author CSS can override these hints, and a decoded image supplies its
+natural ratio when the preferred ratio is automatic. A change in source
+attributes or viewport can select a new set of hints. The desktop browser
+observes the visible scroll viewport when resizing, including when a wider
+painted surface still overflows it.
+
+The pinned `picture-aspect-ratio.html` WPT fixture passed all 14 assertions
+and its load guard in the headless harness with loopback images. An XHTML
+fixture verified live source dimension changes and removal. A GTK smoke
+test verified different painted dimensions when resizing across a picture
+media condition and verified dimensions inside an iframe.
+
+Lazy-loading deferral, `sizes="auto"`, and the asynchronous request
+lifecycle remain open. The companion `img-aspect-ratio.html` fixture passed
+34 of 41 checks. The remaining checks cover image-button aspect-ratio hints,
+percentage sizing before decode, and inline alt fallback after a failed
+image request.
 
 A direct selection check used all 236 cases from the pinned WPT
 [srcset parsing fixture](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/semantics/embedded-content/the-img-element/srcset/parse-a-srcset-attribute.html).

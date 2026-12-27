@@ -24,6 +24,8 @@ mod color_input;
 mod color_space;
 pub use color_input::{color_input_attribute_changed, color_input_color, color_input_value, sanitize_color_input_value, serialize_color_input};
 mod presentational;
+mod responsive_image;
+pub use responsive_image::{ImageViewport, select_image_candidate};
 pub mod parse;
 pub mod parser;
 pub mod selector;
@@ -32,6 +34,7 @@ pub mod values;
 
 pub use cascade::{compute_styles, matches_screen_media, parse_ruby_align, ComputedStyle, StyleEngine};
 pub use parse::{
+    AspectRatio, parse_aspect_ratio,
     computed_relative_rgb, expand_box, font_from_props, normalize_family_list, parse_color, parse_font_shorthand, parse_length, parse_length_raw,
     split_shorthand, Color, FontShorthand, FontSpec, Length,
 };

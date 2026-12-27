@@ -5,6 +5,53 @@ use crate::values::tokens_to_string;
 use crate::colors;
 use crate::tokenizer::Token;
 
+/// A preferred ratio, optionally superseded by the replaced object's intrinsic ratio.
+#[derive(Clone, Copy, Debug)]
+pub struct AspectRatio {
+    pub auto: bool,
+    ratio: Option<(f64, f64)>,
+}
+
+impl AspectRatio {
+    pub fn height_over_width(self) -> Option<f64> {
+        let (width, height) = self.ratio?;
+        let ratio = height / width;
+        (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+    }
+}
+
+impl std::fmt::Display for AspectRatio {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.auto, self.ratio) {
+            (true, Some((width, height))) => write!(formatter, "auto {width} / {height}"),
+            (false, Some((width, height))) => write!(formatter, "{width} / {height}"),
+            (_, None) => formatter.write_str("auto"),
+        }
+    }
+}
+
+pub fn parse_aspect_ratio(tokens: &[Token]) -> Option<AspectRatio> {
+    let tokens: Vec<_> = tokens.iter().filter(|token| **token != Token::WhiteSpace).collect();
+    let auto_token = |token: &&Token| matches!(token, Token::Ident(word) if word.eq_ignore_ascii_case("auto"));
+    let (auto, ratio) = if tokens.first().is_some_and(auto_token) {
+        (true, &tokens[1..])
+    } else if tokens.last().is_some_and(auto_token) {
+        (true, &tokens[..tokens.len() - 1])
+    } else {
+        (false, tokens.as_slice())
+    };
+    let valid = |number: f64| number.is_finite() && number >= 0.0;
+    let ratio = match ratio {
+        [] if auto => None,
+        [Token::Number(width)] if valid(*width) => Some((*width, 1.0)),
+        [Token::Number(width), Token::Delim('/'), Token::Number(height)] if valid(*width) && valid(*height) => {
+            Some((*width, *height))
+        }
+        _ => return None,
+    };
+    Some(AspectRatio { auto, ratio })
+}
+
 /// A CSS length with its unit; `Percent` is resolved by the caller against
 /// the relevant base (containing block width for width/margins, font size
 /// for line-height, etc.).

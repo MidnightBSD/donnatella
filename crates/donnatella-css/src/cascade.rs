@@ -95,6 +95,8 @@ pub struct ComputedStyle {
     pub props: BTreeMap<String, String>,
     /// A local author declaration supplies the element's font size.
     pub author_font_size: bool,
+    /// The original pixel dimensions for the image, before author CSS.
+    pub image_attr_size: Option<(f64, f64)>,
 }
 
 impl ComputedStyle {
@@ -370,7 +372,24 @@ impl StyleEngine {
             let depth = depth.filter(|_| scoped_cascade);
             let mut matched: Vec<MatchedDeclaration> = Vec::new();
             let mut pseudo_matched: Vec<(selector::PseudoElement, MatchedDeclaration)> = Vec::new();
-            matched.extend(crate::presentational::for_element(doc, el).into_iter().map(|decl| {
+            let hints = crate::presentational::for_element(
+                doc, el, self.viewport_width.get().unwrap_or(800.0), self.viewport_height.get(),
+            );
+            let image_attr_size = if doc.is_html_element(el, "img") {
+                let pixels = |name| hints.iter().find_map(|hint| {
+                    match hint.value.as_slice() {
+                        [Token::Dimension(value, unit)] if hint.name == name && unit == "px" => Some(*value),
+                        _ => None,
+                    }
+                });
+                match (pixels("width"), pixels("height")) {
+                    (None, None) => None,
+                    (width, height) => Some((width.unwrap_or(0.0), height.unwrap_or(0.0))),
+                }
+            } else {
+                None
+            };
+            matched.extend(hints.into_iter().map(|decl| {
                 MatchedDeclaration {
                     decl,
                     specificity: Specificity::ZERO,
@@ -443,6 +462,7 @@ impl StyleEngine {
             }
             let mut cs = ComputedStyle {
                 props: resolve_winners(&matched),
+                image_attr_size,
                 author_font_size: matched.iter()
                     .filter(|declaration| declaration.decl.name == "font-size")
                     .max_by_key(|declaration| declaration.rank())

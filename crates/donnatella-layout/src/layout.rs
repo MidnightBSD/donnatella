@@ -3153,20 +3153,29 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let attr = |value: f64| (value > 0.0).then_some(value);
     let attr_w = b.attr_size.and_then(|(w, _)| attr(w));
     let attr_h = b.attr_size.and_then(|(_, h)| attr(h));
-    let natural = b.natural_size.filter(|(w, h)| *w > 0.0 && *h > 0.0);
-    // height over width, from the image itself or else from its attributes
-    let aspect = natural.map(|(w, h)| h / w).or_else(|| Some(attr_h? / attr_w?));
-    // The attributes are only hints: an explicit CSS `auto` overrides them.
+    let natural_size = b.natural_size.filter(|_| !b.props.size_containment);
+    let natural_aspect = natural_size.filter(|(w, h)| *w > 0.0 && *h > 0.0).map(|(w, h)| h / w);
+    let aspect = match b.props.aspect_ratio {
+        Some(preferred) if preferred.auto => natural_aspect.or_else(|| preferred.height_over_width()),
+        Some(preferred) => preferred.height_over_width().or(natural_aspect),
+        None => natural_aspect.or_else(|| Some(attr_h? / attr_w?)),
+    };
+    // The attributes of replaced elements still using attr_size are hints.
     let spec_w = css_w.or(attr_w.filter(|_| !b.props.width_auto));
     let spec_h = css_h.or(attr_h.filter(|_| !b.props.height_auto));
-    let natural_w = b.natural_size.map_or(300.0, |(w, _)| w);
-    let natural_h = b.natural_size.map_or(150.0, |(_, h)| h);
+    let fallback = if b.props.size_containment { (0.0, 0.0) } else { (300.0, 150.0) };
+    let (natural_w, natural_h) = natural_size.unwrap_or(fallback);
     let mut w = spec_w
         .or_else(|| Some(spec_h? / aspect?))
         .unwrap_or(natural_w);
     let mut h = spec_h
         .or_else(|| Some(spec_w? * aspect?))
         .unwrap_or(natural_h);
+    if spec_w.is_none() && spec_h.is_none() && b.props.aspect_ratio.is_some() {
+        if let Some(ratio) = aspect {
+            h = w * ratio;
+        }
+    }
 
     // min/max constraints; an unspecified other side keeps the aspect ratio
     let max_w = limit(b.props.max_width, width_base).unwrap_or(f64::INFINITY);

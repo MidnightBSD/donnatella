@@ -703,6 +703,9 @@ pub struct ResolvedProps {
     /// `width: auto` or `height: auto` was specified.
     pub width_auto: bool,
     pub height_auto: bool,
+    /// Preferred aspect ratio of replaced content.
+    pub aspect_ratio: Option<donnatella_css::AspectRatio>,
+    pub size_containment: bool,
     pub margin: [Length; 4],      // top right bottom left
     pub padding: [Length; 4],
     pub border_width: [Length; 4],
@@ -832,6 +835,8 @@ impl Default for ResolvedProps {
             height: None,
             width_auto: false,
             height_auto: false,
+            aspect_ratio: None,
+            size_containment: false,
             margin: [Length::Px(0.0); 4],
             padding: [Length::Px(0.0); 4],
             border_width: [Length::Px(0.0); 4],
@@ -1838,6 +1843,10 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.height_auto = height == Some(Length::Auto);
     p.width = width.filter(|width| *width != Length::Auto);
     p.height = height.filter(|height| *height != Length::Auto);
+    p.aspect_ratio = get("aspect-ratio")
+        .and_then(|value| donnatella_css::parse_aspect_ratio(&Tokenizer::tokenize(value)));
+    p.size_containment = get("contain").is_some_and(|value| value.split_ascii_whitespace()
+        .any(|keyword| keyword.eq_ignore_ascii_case("size") || keyword.eq_ignore_ascii_case("strict")));
     p.margin = length4(style, "margin");
     p.padding = length4(style, "padding");
     // `border` shorthand first, then border-width/style/color longhands
@@ -3275,15 +3284,7 @@ fn build_children_with(
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
                     }
-                    let aw = doc
-                        .get_attribute(child, "width")
-                        .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok());
-                    let ah = doc
-                        .get_attribute(child, "height")
-                        .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok());
-                    if aw.is_some() || ah.is_some() {
-                        b.attr_size = Some((aw.unwrap_or(0.0), ah.unwrap_or(0.0)));
-                    }
+                    b.attr_size = style.image_attr_size;
                     if let Some(alt) = doc.get_attribute(child, "alt") {
                         if !alt.is_empty() {
                             b.alt_text = Some(alt.to_string());

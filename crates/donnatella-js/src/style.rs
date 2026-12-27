@@ -240,6 +240,11 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
             return value;
         }
     }
+    if name == "aspect-ratio" {
+        return cap.host.computed_cascaded_value(cap.node, name, "auto")
+            .and_then(|value| donnatella_css::parse_aspect_ratio(&donnatella_css::Tokenizer::tokenize(&value)))
+            .map_or_else(|| "auto".into(), |ratio| ratio.to_string());
+    }
     if name == "ruby-align" {
         return cap.host.computed_cascaded_value(cap.node, name, "space-around")
             .unwrap_or_else(|| "space-around".into());
@@ -247,6 +252,11 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     let Some(rect) = cap.host.element_boxes().get(&cap.node).copied() else {
         if name == "display" {
             if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "inline") {
+                return value;
+            }
+        }
+        if matches!(name, "width" | "height") {
+            if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "auto") {
                 return value;
             }
         }

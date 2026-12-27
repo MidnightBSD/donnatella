@@ -40,8 +40,6 @@ pub struct PageState {
     /// Decoded images (resolved URL -> image, None = failed), cached.
     pub img_cache: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, Option<donnatella_render::DecodedImageResource>>>>,
-    /// Width waiting for the debounced resize re-render.
-    pub pending_width: Cell<Option<f64>>,
     pub resize_scheduled: Cell<bool>,
     /// Monotonic render generation; stale worker results are dropped.
     pub render_seq: Cell<u64>,
@@ -100,7 +98,6 @@ pub struct WebViewImp {
     pub content_width: Cell<i32>,
     pub page: RefCell<Option<Rc<RefCell<PageState>>>>,
     pub url: Cell<String>,
-    pub resize_handler: RefCell<Option<Box<dyn Fn(i32)>>>,
     /// Click handler (widget coordinates), set by the app for link/form nav.
     pub click_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
     /// Pointer-release handler in widget coordinates.
@@ -122,7 +119,6 @@ impl Default for WebViewImp {
             content_width: Cell::new(0),
             page: RefCell::new(None),
             url: Cell::new(String::new()),
-            resize_handler: RefCell::new(None),
             click_handler: RefCell::new(None),
             release_handler: RefCell::new(None),
             motion_handler: RefCell::new(None),
@@ -168,11 +164,6 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
-            if let Some(h) = &*self.resize_handler.borrow() {
-                if width > 0 {
-                    h(width);
-                }
-            }
             self.parent_size_allocate(width, height, baseline);
             for table in self.table_widgets.borrow().iter() {
                 table.allocate();
@@ -379,11 +370,6 @@ impl WebView {
             frame.hidden = hidden;
             self.queue_draw();
         }
-    }
-
-    /// Called (on the UI thread) whenever the allocated width changes.
-    pub fn set_resize_handler(&self, f: Box<dyn Fn(i32)>) {
-        *self.imp().resize_handler.borrow_mut() = Some(f);
     }
 
     pub fn set_page(&self, page: Rc<RefCell<PageState>>) {
