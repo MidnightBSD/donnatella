@@ -862,7 +862,32 @@ pub fn dispatch_event(
     if node != DOCUMENT_NODE {
         listeners.extend(host.listeners_for(DOCUMENT_NODE, ty));
     }
-    call_event_listeners(ctx, host, node, ty, listeners)
+    call_event_listeners(ctx, host, node, ty, listeners)?;
+    if node == DOCUMENT_NODE && ty == "load" {
+        call_window_onload(ctx, host)?;
+    }
+    Ok(())
+}
+
+/// Run `window.onload`, or `<body onload>` when no script has assigned it.
+fn call_window_onload(ctx: &mut Context, host: &Rc<DomHost>) -> JsResult<()> {
+    let window = ctx.global_object();
+    let mut handler = window.get(js_string!("onload"), ctx)?;
+    if handler.is_undefined() {
+        let body = host.doc.borrow().body();
+        if let Some(body) = body {
+            handler = events::attribute_handler(ctx, host, body, "load");
+        }
+    }
+    let Some(callback) = handler.as_callable() else { return Ok(()) };
+    let event = boa_engine::JsObject::with_null_proto();
+    event.create_data_property_or_throw(js_string!("type"), js_string!("load"), ctx)?;
+    let target = events::target_object(ctx, host, DOCUMENT_NODE)?;
+    event.create_data_property_or_throw(js_string!("target"), target, ctx)?;
+    if let Err(error) = callback.call(&window.into(), &[event.into()], ctx) {
+        report_error(host, ctx, &error);
+    }
+    Ok(())
 }
 
 /// Dispatch a script-created event object (`dispatchEvent(event)`). Sets

@@ -2359,3 +2359,19 @@ fn active_element_tracks_focus_and_blur() {
         "BODY"
     );
 }
+
+#[test]
+fn load_runs_window_onload_or_the_body_attribute() {
+    for (html, expected) in [
+        ("<script>var ran = ''; window.onload = function (e) { ran += e.type + (this === window) }</script>", "loadtrue"),
+        ("<script>var ran = ''; function onload() { ran += 'declared' }</script>", "declared"),
+        ("<script>var ran = ''</script><body onload=\"ran += 'body'\">", "body"),
+        ("<script>var ran = ''; window.onload = () => ran += 'script'</script><body onload=\"ran += 'body'\">", "script"),
+    ] {
+        let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse(html)).unwrap();
+        engine.run_document_scripts().unwrap();
+        engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load").unwrap();
+        let ran = engine.eval("ran").unwrap();
+        assert_eq!(ran.as_string().unwrap().to_std_string_escaped(), expected, "{html}");
+    }
+}

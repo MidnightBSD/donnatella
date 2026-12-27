@@ -207,15 +207,14 @@ password field is refused with a status message.
 Each page has a thread that keeps its script engine and live document until
 the tab navigates away. Clicks and form submits reach `addEventListener`,
 `on…` property and attribute handlers, bubble to the document, and can be
-canceled. Typing raises `input`/`keyup`, then `change` on leaving the field.
+canceled. `window.onload`, or `<body onload>`, runs when the page loads. Typing raises `input`/`keyup`, then `change` on leaving the field.
 Timers keep running; script changes repaint at most four times a second.
 `XMLHttpRequest` is asynchronous and limited to the page's own origin,
 redirects included.
 
 Deviations: `keydown`/`keypress` and mouse movement events are not raised and
 keys cannot be canceled; a checkbox toggles after its `click` handlers run;
-`fetch`, synchronous XHR, cross-origin requests (CORS) and `form.submit()`
-are not supported; a script that never returns stops its page responding.
+`fetch`, synchronous XHR and cross-origin requests (CORS) are not supported; a script that never returns stops its page responding.
 `donnatella-dump` still runs scripts once and has no `XMLHttpRequest` network.
 
 `HttpOnly` cookies are sent to the server only: scripts cannot read them,

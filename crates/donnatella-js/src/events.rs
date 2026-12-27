@@ -153,7 +153,7 @@ pub(crate) fn target_object(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId)
 }
 
 /// Compile an `on…="…"` content attribute.
-fn attribute_handler(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId, kind: &str) -> JsValue {
+pub(crate) fn attribute_handler(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId, kind: &str) -> JsValue {
     let code = {
         let doc = host.doc.borrow();
         doc.scripting_enabled
