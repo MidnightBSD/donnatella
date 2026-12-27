@@ -1096,6 +1096,7 @@ fn make_tab(
         frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         frame_focus: None,
         iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
+        scrollbar_drag: None,
         forms: FormState::default(),
         datalist: None,
         navigation_seq: 0,
@@ -1127,7 +1128,22 @@ fn make_tab(
     webview.set_motion_handler(Box::new({
         let page = page.clone();
         let status = status.clone();
-        move |x, y| handle_motion(&page, x, y, &status)
+        let widget = webview.downgrade();
+        move |x, y| {
+            if let Some(widget) = widget.upgrade() {
+                handle_motion(&page, &widget, x, y, &status);
+            }
+        }
+    }));
+    webview.set_release_handler(Box::new({
+        let page = page.clone();
+        let widget = webview.downgrade();
+        move || {
+            page.borrow_mut().scrollbar_drag = None;
+            if let Some(widget) = widget.upgrade() {
+                widget.set_cursor_from_name(None);
+            }
+        }
     }));
 
     // re-render (debounced) when the widget width changes, e.g. on fullscreen
@@ -1939,6 +1955,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 child_slots.push(slot.clone());
                 let mut frame = child.into_frame(slot);
                 frame.scrolling = scrolling_enabled(&doc, node);
+                frame.scrollbars_always = scrolling_always(&doc, node);
                 frame.restore_forms(&child_forms, &metrics);
                 frame_scroll::restore(&mut frame, &child_offsets, &metrics);
                 child_content.push(frame);
@@ -2115,6 +2132,10 @@ fn report_child_navigations(
     }
 }
 
+fn scrolling_always(doc: &Document, node: NodeId) -> bool {
+    doc.get_attribute(node, "scrolling").is_some_and(|value| value.eq_ignore_ascii_case("yes"))
+}
+
 /// Render each frame into its own viewport and composite the child bitmaps.
 fn render_frameset(
     tab_id: usize, seq: u64, doc: &Document, width: f64, height: f64, base_url: &str,
@@ -2177,6 +2198,7 @@ fn render_frameset(
         if let Some(child) = child {
             let mut frame = child.into_frame(slot.clone());
             frame.scrolling = scrolling_enabled(doc, slot.node);
+            frame.scrollbars_always = scrolling_always(doc, slot.node);
             frame.restore_forms(&forms, &metrics);
             frame_scroll::restore(&mut frame, &offsets, &metrics);
             content.push(frame);
@@ -3066,6 +3088,98 @@ fn scroll_child(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
     show_frame_repaint(widget, surfaces)
 }
 
+fn child_scrollbar_at(
+    page: &Rc<RefCell<PageState>>,
+    x: f64,
+    y: f64,
+) -> Option<(frames::Focus, u64, frame_scroll::ScrollbarHit)> {
+    let (frames, iframes) = {
+        let page = page.borrow();
+        (page.frames.clone(), page.iframe_frames.clone())
+    };
+    {
+        let state = frames.lock().unwrap();
+        if !state.slots.is_empty() {
+            if let Some(hit) = frame_scroll::scrollbar_hit(&state, x, y) {
+                return Some((frames::Focus::Frameset(hit.node), state.generation, hit));
+            }
+        }
+    }
+    let state = iframes.lock().unwrap();
+    let hit = frame_scroll::scrollbar_hit(&state, x, y)?;
+    Some((frames::Focus::Inline(hit.node), state.generation, hit))
+}
+
+fn begin_child_scrollbar_action(
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    x: f64,
+    y: f64,
+) -> bool {
+    let Some((focus, generation, hit)) = child_scrollbar_at(page, x, y) else { return false };
+    if focus.element_name() == "frame" || with_document(page, |doc| doc.is_html_element(focus.node(), "iframe")).unwrap_or(false) {
+        set_frame_focus(page, widget, Some(focus));
+    }
+    match hit.part {
+        frame_scroll::ScrollbarPart::Thumb { grab_offset } => {
+            page.borrow_mut().scrollbar_drag = Some(frame_scroll::ScrollbarDrag {
+                focus,
+                node: hit.node,
+                generation,
+                axis: hit.axis,
+                grab_offset,
+            });
+            widget.set_cursor_from_name(Some("grabbing"));
+        }
+        frame_scroll::ScrollbarPart::Track { target } => {
+            let surfaces = {
+                let page_ref = page.borrow();
+                let mut state = page_ref.child_frames(focus).lock().unwrap();
+                if state.presented != generation || state.generation != generation {
+                    None
+                } else {
+                    frame_scroll::repaint(&mut state, hit.node, frame_scroll::Motion::To(target))
+                }
+            };
+            show_frame_repaint(widget, surfaces);
+        }
+    }
+    true
+}
+
+fn drag_child_scrollbar(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64) -> bool {
+    let Some(drag) = page.borrow().scrollbar_drag else { return false };
+    let (valid, surfaces) = {
+        let page_ref = page.borrow();
+        let mut state = page_ref.child_frames(drag.focus).lock().unwrap();
+        if state.presented != drag.generation || state.generation != drag.generation
+            || state.child(drag.node).is_none()
+        {
+            (false, None)
+        } else {
+            let target = frame_scroll::dragged_offset(
+                state.child(drag.node).expect("validated child"),
+                drag.axis,
+                drag.grab_offset,
+                x,
+                y,
+            );
+            (true, frame_scroll::repaint(
+                &mut state,
+                drag.node,
+                frame_scroll::Motion::To(target),
+            ))
+        }
+    };
+    if !valid {
+        page.borrow_mut().scrollbar_drag = None;
+        widget.set_cursor_from_name(None);
+        return false;
+    }
+    show_frame_repaint(widget, surfaces);
+    true
+}
+
 fn focused_frame(page: &Rc<RefCell<PageState>>) -> Option<frames::Focus> {
     let focus = {
         let page = page.borrow();
@@ -3623,6 +3737,10 @@ fn handle_click(
     status: &Label,
 ) {
     close_datalist(page);
+    page.borrow_mut().scrollbar_drag = None;
+    if begin_child_scrollbar_action(page, widget, x, y) {
+        return;
+    }
     let frame_action = {
         let state = page.borrow().frames.clone();
         let state = state.lock().unwrap();
@@ -3757,7 +3875,15 @@ fn click_default(
 }
 
 /// Hover: show the link target in the status bar.
-fn handle_motion(page: &Rc<RefCell<PageState>>, x: f64, y: f64, status: &Label) {
+fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, status: &Label) {
+    if drag_child_scrollbar(page, widget, x, y) {
+        return;
+    }
+    if let Some((_, _, hit)) = child_scrollbar_at(page, x, y) {
+        widget.set_cursor_from_name(Some(hit.axis.cursor()));
+        return;
+    }
+    widget.set_cursor_from_name(None);
     let frame_action = {
         let state = page.borrow().frames.clone();
         let state = state.lock().unwrap();

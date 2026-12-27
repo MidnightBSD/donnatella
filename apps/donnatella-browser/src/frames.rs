@@ -270,6 +270,7 @@ pub(crate) struct FrameContent {
     pub paint: crate::embedded::ChildPaint,
     pub offset: [f64; 2],
     pub scrolling: bool,
+    pub scrollbars_always: bool,
     pub targets: Vec<ChildFocusTarget>,
     pub forms: FormState,
     pub source: Arc<str>,
@@ -763,6 +764,10 @@ impl FrameContent {
     pub(crate) fn hit_at(&self, x: f64, y: f64) -> Option<NodeId> {
         let [cx, cy] = self.child_position(x, y)?;
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
+    }
+
+    pub(crate) fn extent(&self) -> [f64; 2] {
+        self.paint.content_extent()
     }
 
     pub(crate) fn control_anchor(&self, node: NodeId) -> Option<[f64; 4]> {

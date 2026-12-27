@@ -16,6 +16,7 @@ pub(crate) type Rect = (f64, f64, f64, f64);
 #[derive(Clone, Copy)]
 pub(crate) enum Motion {
     By([f64; 2]),
+    To([f64; 2]),
     Page(f64),
     Start,
     End,
@@ -42,6 +43,7 @@ impl Motion {
     pub(crate) fn target(self, [x, y]: [f64; 2], [viewport_width, viewport_height]: [f64; 2]) -> [f64; 2] {
         match self {
             Self::By([dx, dy]) => [x + dx, y + dy],
+            Self::To(target) => target,
             Self::Page(direction) => [x, y + direction * (viewport_height * 0.9).max(40.0)],
             Self::Start => [x, 0.0],
             Self::End => [x, f64::MAX],
@@ -54,6 +56,196 @@ impl Motion {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollbarAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl ScrollbarAxis {
+    pub(crate) fn cursor(self) -> &'static str {
+        match self {
+            Self::Horizontal => "ew-resize",
+            Self::Vertical => "ns-resize",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScrollbarPart {
+    Thumb { grab_offset: f64 },
+    Track { target: [f64; 2] },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrollbarHit {
+    pub node: NodeId,
+    pub axis: ScrollbarAxis,
+    pub part: ScrollbarPart,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrollbarDrag {
+    pub focus: crate::frames::Focus,
+    pub node: NodeId,
+    pub generation: u64,
+    pub axis: ScrollbarAxis,
+    pub grab_offset: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ScrollbarGeometry {
+    axis: ScrollbarAxis,
+    track: Rect,
+    thumb: Rect,
+    max_offset: f64,
+    current_offset: f64,
+    viewport: f64,
+}
+
+fn scrollbar_geometries(frame: &FrameContent) -> Vec<ScrollbarGeometry> {
+    if !frame.scrolling {
+        return Vec::new();
+    }
+    let [left, top, width, height] = frame.slot.bounds;
+    if width <= 0.0 || height <= 0.0 || frame.image.width == 0 || frame.image.height == 0 {
+        return Vec::new();
+    }
+    let extent = frame.extent();
+    let viewport = [f64::from(frame.image.width), f64::from(frame.image.height)];
+    let max_offset = [
+        (extent[0] - viewport[0]).max(0.0),
+        (extent[1] - viewport[1]).max(0.0),
+    ];
+    let show_x = frame.scrollbars_always || max_offset[0] > 0.0;
+    let show_y = frame.scrollbars_always || max_offset[1] > 0.0;
+    if !show_x && !show_y {
+        return Vec::new();
+    }
+    let thickness = 8.0_f64.min(width.min(height) / 2.0).max(1.0);
+    let mut result = Vec::with_capacity(2);
+    let mut add = |axis: ScrollbarAxis, track: Rect, extent: f64, viewport: f64, maximum: f64, offset: f64| {
+        let track_length = match axis {
+            ScrollbarAxis::Horizontal => track.2,
+            ScrollbarAxis::Vertical => track.3,
+        };
+        if track_length <= 0.0 || viewport <= 0.0 {
+            return;
+        }
+        let thumb_length = if extent <= 0.0 {
+            track_length
+        } else {
+            (track_length * viewport / extent).clamp(16.0_f64.min(track_length), track_length)
+        };
+        let travel = (track_length - thumb_length).max(0.0);
+        let position = if maximum > 0.0 { offset / maximum * travel } else { 0.0 };
+        let thumb = match axis {
+            ScrollbarAxis::Horizontal => (track.0 + position, track.1, thumb_length, track.3),
+            ScrollbarAxis::Vertical => (track.0, track.1 + position, track.2, thumb_length),
+        };
+        result.push(ScrollbarGeometry {
+            axis,
+            track,
+            thumb,
+            max_offset: maximum,
+            current_offset: offset,
+            viewport,
+        });
+    };
+    if show_x {
+        add(
+            ScrollbarAxis::Horizontal,
+            (left, top + height - thickness, width - if show_y { thickness } else { 0.0 }, thickness),
+            extent[0], viewport[0], max_offset[0], frame.offset[0],
+        );
+    }
+    if show_y {
+        add(
+            ScrollbarAxis::Vertical,
+            (left + width - thickness, top, thickness, height - if show_x { thickness } else { 0.0 }),
+            extent[1], viewport[1], max_offset[1], frame.offset[1],
+        );
+    }
+    result
+}
+
+fn contains(rect: Rect, x: f64, y: f64) -> bool {
+    x >= rect.0 && y >= rect.1 && x < rect.0 + rect.2 && y < rect.1 + rect.3
+}
+
+pub(crate) fn scrollbar_hit(state: &FrameState, x: f64, y: f64) -> Option<ScrollbarHit> {
+    if state.presented != state.generation {
+        return None;
+    }
+    for frame in &state.content {
+        for bar in scrollbar_geometries(frame) {
+            if !contains(bar.track, x, y) {
+                continue;
+            }
+            let coordinate = match bar.axis {
+                ScrollbarAxis::Horizontal => x,
+                ScrollbarAxis::Vertical => y,
+            };
+            let start = match bar.axis {
+                ScrollbarAxis::Horizontal => bar.thumb.0,
+                ScrollbarAxis::Vertical => bar.thumb.1,
+            };
+            let part = if contains(bar.thumb, x, y) {
+                ScrollbarPart::Thumb { grab_offset: coordinate - start }
+            } else {
+                let direction = if coordinate < start { -1.0 } else { 1.0 };
+                let mut target = [0.0, 0.0];
+                target[0] = frame.offset[0];
+                target[1] = frame.offset[1];
+                let index = usize::from(bar.axis == ScrollbarAxis::Vertical);
+                target[index] = (bar.current_offset + direction * bar.viewport * 0.9)
+                    .clamp(0.0, bar.max_offset);
+                ScrollbarPart::Track { target }
+            };
+            return Some(ScrollbarHit { node: frame.slot.node, axis: bar.axis, part });
+        }
+    }
+    None
+}
+
+pub(crate) fn dragged_offset(
+    frame: &FrameContent,
+    axis: ScrollbarAxis,
+    grab_offset: f64,
+    x: f64,
+    y: f64,
+) -> [f64; 2] {
+    let mut target = frame.offset;
+    let Some(bar) = scrollbar_geometries(frame).into_iter().find(|bar| bar.axis == axis) else {
+        return target;
+    };
+    let coordinate = match axis {
+        ScrollbarAxis::Horizontal => x,
+        ScrollbarAxis::Vertical => y,
+    };
+    let track_start = match axis {
+        ScrollbarAxis::Horizontal => bar.track.0,
+        ScrollbarAxis::Vertical => bar.track.1,
+    };
+    let track_length = match axis {
+        ScrollbarAxis::Horizontal => bar.track.2,
+        ScrollbarAxis::Vertical => bar.track.3,
+    };
+    let thumb_length = match axis {
+        ScrollbarAxis::Horizontal => bar.thumb.2,
+        ScrollbarAxis::Vertical => bar.thumb.3,
+    };
+    let travel = (track_length - thumb_length).max(0.0);
+    let fraction = if travel > 0.0 {
+        ((coordinate - track_start - grab_offset) / travel).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let index = usize::from(axis == ScrollbarAxis::Vertical);
+    target[index] = fraction * bar.max_offset;
+    target
 }
 
 pub(crate) struct Scene {
@@ -106,8 +298,15 @@ impl Scene {
                 Ok(surface)
             };
             let visible = paint(&page.tree, &page.focus)?;
+            paint_scrollbars(&visible, children)?;
             let hidden = page.blink.as_ref().and_then(|tree| match paint(tree, &page.blink_focus) {
-                Ok(surface) => Some(surface),
+                Ok(surface) => match paint_scrollbars(&surface, children) {
+                    Ok(()) => Some(surface),
+                    Err(error) => {
+                        eprintln!("[donnatella] blink scrollbar paint error: {error}");
+                        None
+                    }
+                },
                 Err(error) => {
                     eprintln!("[donnatella] blink render error: {error}");
                     None
@@ -126,8 +325,48 @@ impl Scene {
                 .map_or(&child.image, |(_, image)| image);
             donnatella_render::paint_image(&cr, image, x, y, width, height);
         }
+        paint_scrollbars(&surface, children)?;
         Ok((surface, None))
     }
+}
+
+fn paint_scrollbars(surface: &ImageSurface, children: &[FrameContent]) -> Result<(), cairo::Error> {
+    let cr = cairo::Context::new(surface)?;
+    for frame in children {
+        for bar in scrollbar_geometries(frame) {
+            let (tx, ty, tw, th) = bar.track;
+            rounded_rect(&cr, tx, ty, tw, th, th.min(tw) / 2.0);
+            cr.set_source_rgba(0.76, 0.78, 0.81, 0.78);
+            cr.fill_preserve()?;
+            cr.set_source_rgba(0.18, 0.20, 0.23, 0.35);
+            cr.set_line_width(0.6);
+            cr.stroke()?;
+
+            let (x, y, width, height) = bar.thumb;
+            rounded_rect(&cr, x + 1.0, y + 1.0, (width - 2.0).max(1.0), (height - 2.0).max(1.0), th.min(tw) / 2.0);
+            cr.set_source_rgba(0.28, 0.31, 0.35, 0.82);
+            cr.fill_preserve()?;
+            cr.set_source_rgba(0.12, 0.14, 0.17, 0.5);
+            cr.set_line_width(0.6);
+            cr.stroke()?;
+        }
+    }
+    surface.flush();
+    Ok(())
+}
+
+fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
+    let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
+    if radius == 0.0 {
+        cr.rectangle(x, y, width, height);
+        return;
+    }
+    cr.new_path();
+    cr.arc(x + width - radius, y + radius, radius, -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(x + width - radius, y + height - radius, radius, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(x + radius, y + height - radius, radius, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    cr.arc(x + radius, y + radius, radius, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+    cr.close_path();
 }
 
 /// Repaint the selected frame and its parent page as one transaction so hit
@@ -272,5 +511,73 @@ mod tests {
         state.content[0].scrolling = false;
         assert!(destination(&state.content[0], Motion::By([0.0, -20.0])).is_none());
         assert!(destination(&state.content[0], Motion::Start).is_none());
+    }
+
+    #[test]
+    fn scrollbar_visibility_tracks_overflow_and_legacy_scrolling_modes() {
+        let child = embedded::render_embedded_document(
+            "<style>html,body{margin:0}div{width:160px;height:100px}</style><div></div>",
+            "https://example.test/frame", "text/html", 80, 40, &|_| None,
+        )
+        .unwrap();
+        let slot = frames::FrameSlot {
+            node: 1,
+            name: None,
+            src: None,
+            bounds: [20.0, 30.0, 160.0, 80.0],
+        };
+        let frame = child.into_frame(slot.clone());
+        let bars = scrollbar_geometries(&frame);
+        assert_eq!(bars.len(), 2, "auto shows only overflowing axes");
+
+        let vertical = bars.iter().find(|bar| bar.axis == ScrollbarAxis::Vertical).unwrap();
+        let mut state = FrameState::default();
+        state.generation = 3;
+        state.presented = 3;
+        state.slots.push(slot);
+        state.content.push(frame);
+        let hit = scrollbar_hit(
+            &state,
+            vertical.thumb.0 + vertical.thumb.2 / 2.0,
+            vertical.thumb.1 + vertical.thumb.3 / 2.0,
+        )
+        .unwrap();
+        assert!(matches!(hit.part, ScrollbarPart::Thumb { .. }));
+        let dragged = dragged_offset(
+            &state.content[0],
+            ScrollbarAxis::Vertical,
+            2.0,
+            vertical.track.0 + vertical.track.2 / 2.0,
+            vertical.track.1 + vertical.track.3,
+        );
+        assert!(dragged[1] > 0.0);
+        let horizontal = bars
+            .iter()
+            .find(|bar| bar.axis == ScrollbarAxis::Horizontal)
+            .unwrap();
+        let dragged = dragged_offset(
+            &state.content[0],
+            ScrollbarAxis::Horizontal,
+            2.0,
+            horizontal.track.0 + horizontal.track.2,
+            horizontal.track.1 + horizontal.track.3 / 2.0,
+        );
+        assert!(dragged[0] > 0.0);
+
+        let no_overflow = embedded::render_embedded_document(
+            "<p>short</p>", "https://example.test/frame", "text/html", 80, 40, &|_| None,
+        )
+        .unwrap()
+        .into_frame(frames::FrameSlot {
+            node: 2,
+            name: None,
+            src: None,
+            bounds: [20.0, 30.0, 160.0, 80.0],
+        });
+        let mut always = no_overflow;
+        always.scrollbars_always = true;
+        assert_eq!(scrollbar_geometries(&always).len(), 2, "scrolling=yes keeps both bars visible");
+        always.scrolling = false;
+        assert!(scrollbar_geometries(&always).is_empty(), "scrolling=no hides bars");
     }
 }

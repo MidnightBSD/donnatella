@@ -57,6 +57,7 @@ pub struct PageState {
     pub(crate) navigation_seq: u64,
     /// Child browsing contexts created by ordinary `<iframe>` elements.
     pub(crate) iframe_frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
+    pub(crate) scrollbar_drag: Option<crate::frame_scroll::ScrollbarDrag>,
 
 }
 
@@ -97,6 +98,8 @@ pub struct WebViewImp {
     pub resize_handler: RefCell<Option<Box<dyn Fn(i32)>>>,
     /// Click handler (widget coordinates), set by the app for link/form nav.
     pub click_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
+    /// Pointer-release handler, used to finish child scrollbar drags.
+    pub release_handler: RefCell<Option<Box<dyn Fn()>>>,
     /// Pointer-motion handler (widget coordinates), set for hover previews.
     pub motion_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
 }
@@ -118,6 +121,7 @@ impl Default for WebViewImp {
             url: Cell::new(String::new()),
             resize_handler: RefCell::new(None),
             click_handler: RefCell::new(None),
+            release_handler: RefCell::new(None),
             motion_handler: RefCell::new(None),
         }
     }
@@ -252,6 +256,14 @@ impl WebView {
                     }
                 }
             });
+            let weak = obj.downgrade();
+            click.connect_released(move |_, _, _, _| {
+                if let Some(w) = weak.upgrade() {
+                    if let Some(handler) = &*w.imp().release_handler.borrow() {
+                        handler();
+                    }
+                }
+            });
             obj.add_controller(click);
         }
         {
@@ -272,6 +284,10 @@ impl WebView {
     /// Called when the user clicks at widget coordinates `(x, y)`.
     pub fn set_click_handler(&self, f: Box<dyn Fn(f64, f64)>) {
         *self.imp().click_handler.borrow_mut() = Some(f);
+    }
+
+    pub fn set_release_handler(&self, f: Box<dyn Fn()>) {
+        *self.imp().release_handler.borrow_mut() = Some(f);
     }
 
     /// Called when the pointer moves to widget coordinates `(x, y)`.

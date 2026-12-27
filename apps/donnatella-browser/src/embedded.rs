@@ -46,6 +46,7 @@ impl EmbeddedDocument {
             paint: self.paint,
             offset: self.offset,
             scrolling: true,
+            scrollbars_always: false,
         }
     }
 }
@@ -257,6 +258,10 @@ pub(crate) struct ChildPaint {
 }
 
 impl ChildPaint {
+    pub(crate) fn content_extent(&self) -> [f64; 2] {
+        self.extent
+    }
+
     pub(crate) fn layout(&self, doc: &Document, metrics: &PangoMetrics) -> BoxTree {
         let [width, height] = self.viewport.map(f64::from);
         let styles = donnatella_layout::style_page(doc, &self.css, Some(width), Some(height));

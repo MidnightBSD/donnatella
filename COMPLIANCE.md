@@ -1447,6 +1447,13 @@ fixture verified child tabindex ordering, scrolling to reveal links, named
 frame targets, parent modal focus, sandboxed popup rejection, and link
 activation from a cached POST receipt after resize.
 
+Child viewports draw overlay scrollbars on overflowing axes by default and for
+`scrolling=auto`; `scrolling=yes` keeps both axes visible and `scrolling=no`
+hides the bars and disables child scrolling. GTK/Xvfb verified scrollbar
+visibility for all three modes, vertical thumb dragging, and track paging.
+Wheel and keyboard scrolling continue to use the same child offsets and
+handoff behavior.
+
 ## Legacy applet fallback
 
 `applet` displays its authored fallback and preserves child links and other
