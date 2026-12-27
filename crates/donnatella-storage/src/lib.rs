@@ -110,6 +110,10 @@ pub struct CookieInfo {
 
 /// Parse a `Set-Cookie` header value (also usable for `document.cookie=`).
 fn parse_set_cookie(header: &str) -> Option<Cookie> {
+    // A line break here would add headers to later requests.
+    if header.trim().chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
     let mut parts = header.split(';');
     let first = parts.next()?.trim();
     let (name, value) = first.split_once('=')?;
@@ -368,8 +372,15 @@ impl Store {
 
     /// Store a `Set-Cookie` header received from `url`.
     pub fn store_set_cookie(&self, url: &str, header: &str) {
-        let Some((scheme, host, _, path)) = split_url(url) else { return };
+        self.write_cookie(url, header, false);
+    }
+
+    fn write_cookie(&self, url: &str, header: &str, from_script: bool) {
+        let Some((_, host, _, path)) = split_url(url) else { return };
         let Some(mut c) = parse_set_cookie(header) else { return };
+        if from_script && c.http_only {
+            return;
+        }
         if c.domain.is_empty() {
             c.domain = host.clone();
             c.host_only = true;
@@ -379,18 +390,22 @@ impl Store {
         if c.path.is_empty() {
             c.path = default_path(&path);
         }
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO cookies
+        // One statement, so no HttpOnly cookie can arrive between the check
+        // and a script's write, even from another process.
+        let _ = self.conn.lock().unwrap().execute(
+            "INSERT INTO cookies
              (name, value, domain, path, expires, host_only, secure, http_only, created)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (name, domain, path) DO UPDATE SET
+               value = ?2, expires = ?5, host_only = ?6, secure = ?7,
+               http_only = ?8, created = ?9
+             WHERE NOT ?10 OR cookies.http_only = 0 OR cookies.expires <= ?9",
             rusqlite::params![
                 c.name, c.value, c.domain, c.path, c.expires,
                 c.host_only as i64, c.secure as i64, c.http_only as i64, c.created,
+                from_script,
             ],
         );
-        drop(conn);
-        let _ = scheme;
     }
 
     fn load_cookies(&self, url: &str) -> Vec<Cookie> {
@@ -483,23 +498,7 @@ impl Store {
     /// `document.cookie = ...` setter. Scripts may not create an HttpOnly
     /// cookie, nor replace or delete one the server set.
     pub fn document_cookie_set(&self, url: &str, value: &str) {
-        let Some((_, host, _, path)) = split_url(url) else { return };
-        let Some(c) = parse_set_cookie(value) else { return };
-        if c.http_only {
-            return;
-        }
-        let domain = if c.domain.is_empty() { host } else { c.domain };
-        let path = if c.path.is_empty() { default_path(&path) } else { c.path };
-        let protected = self.conn.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM cookies WHERE name=?1 AND domain=?2 AND path=?3
-             AND http_only != 0 AND (expires IS NULL OR expires > ?4)",
-            rusqlite::params![c.name, domain, path, now_secs()],
-            |row| row.get::<_, i64>(0),
-        );
-        // refuse when the check itself fails
-        if matches!(protected, Ok(0)) {
-            self.store_set_cookie(url, value);
-        }
+        self.write_cookie(url, value, true);
     }
 
     fn into_info(c: Cookie) -> CookieInfo {
@@ -942,5 +941,16 @@ mod devtools_tests {
         }
         s.document_cookie_set(url, "theme=dark; Path=/");
         assert_eq!(s.document_cookie_get(url), "theme=dark");
+    }
+
+    #[test]
+    fn cookies_with_control_characters_are_refused() {
+        let s = Store::in_memory().unwrap();
+        let url = "https://example.com/";
+        for bad in ["a=b\r\nX-Injected: 1", "a\nb=c", "a=b; Path=/\r\nX: 1", "a=b\0c"] {
+            s.document_cookie_set(url, bad);
+            s.store_set_cookie(url, bad);
+            assert_eq!(s.cookie_header(url), None, "{bad:?}");
+        }
     }
 }

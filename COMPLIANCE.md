@@ -220,6 +220,8 @@ are not supported; a script that never returns stops its page responding.
 
 `HttpOnly` cookies are sent to the server only: scripts cannot read them,
 replace or delete them through `document.cookie`, or see `Set-Cookie` headers.
+Cookies containing control characters are refused. There is no public suffix
+list yet, so a `Domain` such as `co.uk` is accepted.
 
 ## Known deviations (phase 3 scope)
 

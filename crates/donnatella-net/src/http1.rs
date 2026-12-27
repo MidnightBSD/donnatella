@@ -187,6 +187,14 @@ pub(crate) fn send_with_body<S: Read + Write>(
     host: &str,
     body: &[u8],
 ) -> io::Result<Response> {
+    let breaks_line = |s: &str| s.contains(['\r', '\n', '\0']);
+    if breaks_line(&req.method)
+        || breaks_line(&req.target)
+        || breaks_line(host)
+        || req.headers.iter().any(|(k, v)| breaks_line(k) || breaks_line(v))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "line break in request head"));
+    }
     let mut bs = BufferedStream::new(stream);
 
     // --- write request line + headers ---

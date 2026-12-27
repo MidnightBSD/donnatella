@@ -809,6 +809,17 @@ fn referer_is_trimmed_for_other_origins_and_dropped_on_downgrade() {
 }
 
 #[test]
+fn refuses_to_send_a_header_containing_a_line_break() {
+    let (base, rx) = spawn_capture_server();
+    let client = Client {
+        accept: Some("text/html\r\nX-Injected: 1".to_string()),
+        ..Default::default()
+    };
+    assert!(fetch_with(&client, &base).is_err());
+    assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default().contains("X-Injected"));
+}
+
+#[test]
 fn post_sends_origin_from_page_url() {
     donnatella_net::set_thread_referer(Some("https://example.com:8443/dir/page".to_string()));
     let (base, rx) = spawn_capture_server();
