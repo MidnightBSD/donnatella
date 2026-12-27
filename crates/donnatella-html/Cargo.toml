@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 donnatella-dom = { path = "../donnatella-dom" }
+encoding_rs = "0.8"

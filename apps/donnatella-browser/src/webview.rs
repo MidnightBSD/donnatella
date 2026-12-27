@@ -24,6 +24,7 @@ pub struct PageState {
     pub(crate) loading_document: bool,
     pub(crate) pending_fragment_scroll: Option<crate::FragmentScroll>,
     pub html: String,
+    pub character_encoding: &'static str,
     pub content_type: String,
     pub last_width: std::cell::Cell<f64>,
     /// Visible viewport height (scrolled-window allocation); used to

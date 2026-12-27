@@ -82,6 +82,7 @@ enum InboxMsg {
         history: HistoryAction,
         url: String,
         html: String,
+        character_encoding: &'static str,
         content_type: String,
     },
     LoadError {
@@ -713,6 +714,7 @@ fn build_ui(app: &Application) {
                         history,
                         url,
                         html,
+                        character_encoding,
                         content_type,
                     } => {
                         eprintln!("[donnatella] inbox Loaded tab={} url={} bytes={} ctype={}", tab_id, url, html.len(), content_type);
@@ -726,6 +728,7 @@ fn build_ui(app: &Application) {
                                 p.url = url.clone();
                                 p.title.clear();
                                 p.html = html;
+                                p.character_encoding = character_encoding;
                                 p.content_type = content_type;
                                 p.loading_document = false;
                                 p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
@@ -1112,6 +1115,7 @@ fn make_tab(
         loading_document: false,
         pending_fragment_scroll: None,
         html: String::new(),
+        character_encoding: "UTF-8",
         content_type: String::new(),
         last_width: Cell::new(0.0),
         viewport_height: Cell::new(0.0),
@@ -1371,6 +1375,7 @@ fn load_request_with_history(
                 let html = if url == "about:home" { HOME_HTML } else { "<html><body></body></html>" };
                 inbox().lock().unwrap().push(InboxMsg::Loaded {
                     tab_id, seq, requested_url, history, url, html: html.into(), content_type: "text/html".into(),
+                    character_encoding: "UTF-8",
                 });
                 return;
             }
@@ -1385,14 +1390,20 @@ fn load_request_with_history(
                 }
             }
         };
+        let url = response.final_url.to_string();
+        let content_type = response.header("content-type").unwrap_or("text/html");
+        let decoded = donnatella_html::decode_markup(
+            &response.body, content_type, content_type.to_ascii_lowercase().contains("xml") || url.ends_with(".xhtml"), None,
+        );
         inbox().lock().unwrap().push(InboxMsg::Loaded {
             tab_id,
             seq,
             requested_url,
             history,
-            url: response.final_url.to_string(),
-            html: String::from_utf8_lossy(&response.body).into_owned(),
-            content_type: response.header("content-type").unwrap_or("text/html").into(),
+            url,
+            html: decoded.text,
+            character_encoding: decoded.encoding,
+            content_type: content_type.into(),
         });
     });
 }
@@ -1582,11 +1593,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
     }
     let (sender, receiver) = channel();
-    let (url, html, ctype, navigation) = {
+    let (url, html, ctype, character_encoding, navigation) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
-        (p.url.clone(), p.html.clone(), p.content_type.clone(), navigation)
+        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, navigation)
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
@@ -1604,7 +1615,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             donnatella_net::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
         }));
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
-        let mut is_xml = ctype.contains("xml")
+        let mut is_xml = ctype.to_ascii_lowercase().contains("xml")
             || url.ends_with(".xhtml")
             || html.trim_start().starts_with("<?xml");
         let mut doc = if is_xml {
@@ -1619,6 +1630,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         } else {
             donnatella_html::parse_document(&html)
         };
+        doc.character_encoding = character_encoding;
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         let mut children = child_runtime::ChildDocuments::default();
@@ -2255,7 +2267,7 @@ fn render_frameset(
         };
         let epoch = epochs.get(&slot.node).copied().unwrap_or_default();
         let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true };
-        let child = children.render(slot.node, epoch, source, base_url, scripts,
+        let child = children.render(slot.node, epoch, source, base_url, Some(doc.character_encoding), scripts,
             viewport, margins, &fetch, &load,
         ).or_else(|| embedded::render_embedded_document_with_frame_margins(
             "<!doctype html><html><body></body></html>", base_url, "text/html",

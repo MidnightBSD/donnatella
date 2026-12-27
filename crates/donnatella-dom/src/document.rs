@@ -40,6 +40,7 @@ pub struct Document {
     pub quirks_mode: QuirksMode,
     /// Whether this document was parsed as XML rather than HTML.
     pub is_xml: bool,
+    pub character_encoding: &'static str,
     /// Enable legacy behavior for HTML4 and XHTML 1.0 Transitional/Frameset documents.
     pub legacy_html_compatibility: bool,
     /// Margin attributes on a frame or iframe containing this document.
@@ -85,6 +86,7 @@ impl Document {
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
             is_xml: false,
+            character_encoding: "UTF-8",
             legacy_html_compatibility: false,
             container_frame_margin_width: None,
             container_frame_margin_height: None,

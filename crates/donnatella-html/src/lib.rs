@@ -15,10 +15,12 @@
 //! * XHTML is handled by the sibling crate `donnatella-xml`.
 
 pub mod entities;
+mod encoding;
 pub mod tokenizer;
 pub mod tree;
 
 pub use tokenizer::{Token, Tokenizer};
+pub use encoding::{DecodedMarkup, decode_markup};
 pub use tree::{
     parse, parse_document, parse_document_with_scripting, parse_fragment_into, parse_with_mode,
     parse_with_scripting, ParserMode,

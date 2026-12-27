@@ -124,15 +124,15 @@ fn main() -> ExitCode {
     };
 
     let input = if path == "-" {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         use std::io::Read;
-        if std::io::stdin().read_to_string(&mut buf).is_err() {
+        if std::io::stdin().read_to_end(&mut buf).is_err() {
             eprintln!("error: failed to read stdin");
             return ExitCode::from(1);
         }
         buf
     } else {
-        match std::fs::read_to_string(&path) {
+        match std::fs::read(&path) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("error: cannot read {}: {}", path, e);
@@ -140,6 +140,8 @@ fn main() -> ExitCode {
             }
         }
     };
+    let decoded = donnatella_html::decode_markup(&input, "", matches!(mode.as_str(), "xhtml" | "xml"), None);
+    let input = decoded.text;
 
     let mut doc: Document = match mode.as_str() {
         "html5" => donnatella_html::parse_with_scripting(&input, donnatella_html::ParserMode::Html5, scripting),
@@ -156,6 +158,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    doc.character_encoding = decoded.encoding;
     doc.set_url(url);
     // Subresource fetches (stylesheets, fonts, images, scripts) carry the
     // page URL as Referer; several CDNs refuse font/CSS requests without

@@ -126,6 +126,18 @@ pub(crate) struct EmbeddedResponse {
     pub(crate) body: Vec<u8>,
 }
 
+impl EmbeddedResponse {
+    pub(crate) fn decode_markup(&self, media_type: &str, parent: Option<(&str, &str)>) -> donnatella_html::DecodedMarkup {
+        let xml = media_type.to_ascii_lowercase().contains("xml") || self.url.ends_with(".xhtml");
+        let inherited = parent.and_then(|(parent_url, encoding)| {
+            let parent = donnatella_net::Url::parse(parent_url).ok()?;
+            let child = donnatella_net::Url::parse(&self.url).ok()?;
+            parent.same_http_origin(&child).then_some(encoding)
+        });
+        donnatella_html::decode_markup(&self.body, &self.content_type, xml, inherited)
+    }
+}
+
 const MAX_NESTED_EMBED_DEPTH: usize = 8;
 const MAX_NESTED_EMBED_DOCUMENTS: usize = 128;
 const MAX_NESTED_EMBED_PIXELS: usize = 16 * 1024 * 1024;
@@ -230,7 +242,7 @@ pub(crate) fn parse_embedded_document(
     (margin_width, margin_height): (Option<&str>, Option<&str>),
 ) -> Document {
     let parse_html = || donnatella_html::parse_document_with_scripting(source, scripting);
-    let mut doc = if content_type.contains("xml")
+    let mut doc = if content_type.to_ascii_lowercase().contains("xml")
         || document_url.ends_with(".xhtml")
         || source.trim_start().starts_with("<?xml")
     {
@@ -387,8 +399,12 @@ fn load_nested_iframes(
             if fetched {
                 nested_responses.insert(resolved, response.clone());
             }
-            let markup = String::from_utf8_lossy(&response.body).into_owned();
-            (parse_embedded_document(&markup, &response.url, &response.url, &response.content_type, false, (None, None)), Arc::<str>::from(markup), response.url.clone())
+            let decoded = response.decode_markup(&response.content_type, None);
+            let mut document = parse_embedded_document(
+                &decoded.text, &response.url, &response.url, &response.content_type, false, (None, None),
+            );
+            document.character_encoding = decoded.encoding;
+            (document, Arc::<str>::from(decoded.text), response.url.clone())
         };
 
         budget.remaining -= 1;
@@ -553,7 +569,7 @@ pub(crate) fn load_iframe_documents(
                 Source::Blank
             };
             let child = children.render(
-                node, epochs.get(&node).copied().unwrap_or_default(), source, parent_url,
+                node, epochs.get(&node).copied().unwrap_or_default(), source, parent_url, Some(parent.character_encoding),
                 scripts, viewport, container_margins, fetch, load,
             )?;
             Some((node, child))
@@ -633,7 +649,7 @@ impl ObjectDocument {
         };
         let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true };
         children.render(
-            node, epoch, source, parent_url,
+            node, epoch, source, parent_url, None,
             scripts, viewport, (None, None), fetch, load,
         )
     }
@@ -737,14 +753,15 @@ pub(crate) fn load_object_resources(
         let kind = if !declared.is_empty() { declared }
             else if !response_type.is_empty() { response_type.as_str() } else { inferred };
         if is_object_document(kind) || (navigated && kind.is_empty()) {
-            let source = String::from_utf8_lossy(&response.body);
-            if kind == "application/xhtml+xml" && donnatella_xml::parse(&source).is_err() {
+            let decoded = response.decode_markup(kind, Some((base_url, parent.character_encoding)));
+            if kind == "application/xhtml+xml" && donnatella_xml::parse(&decoded.text).is_err() {
                 continue;
             }
-            let document = parse_embedded_document(&source, &response.url, &response.url, kind, request.scripting, (None, None));
+            let mut document = parse_embedded_document(&decoded.text, &response.url, &response.url, kind, request.scripting, (None, None));
+            document.character_encoding = decoded.encoding;
             let revision = cache.next_revision;
             cache.next_revision += 1;
-            let source = Arc::new(ObjectSource { revision, document, markup: Arc::from(source.as_ref()) });
+            let source = Arc::new(ObjectSource { revision, document, markup: Arc::from(decoded.text) });
             cache.entries.insert(node, (request, source.clone()));
             resources.documents.insert(node, ObjectDocument {
                 source: ObjectDocumentSource::Loaded(source),

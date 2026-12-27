@@ -60,6 +60,7 @@ struct ChildKey {
     source: SourceKey,
     scripts: ScriptSettings,
     parent_url: String,
+    parent_encoding: Option<&'static str>,
 }
 
 struct Child {
@@ -141,33 +142,39 @@ impl Child {
                 Source::Posted(response) => Some(response),
                 _ => None,
             };
-            let (markup, url, base, content_type): (Arc<str>, _, _, _) =
+            let (markup, url, base, content_type, encoding): (Arc<str>, _, _, _, _) =
                 if let Some(response) = response {
                     if !embedded::allowed_from(parent, &response.url) {
                         return None;
                     }
+                    let parent_encoding = key.parent_encoding
+                        .filter(|_| !key.scripts.opaque_origin)
+                        .map(|encoding| (parent, encoding));
+                    let decoded = response.decode_markup(&response.content_type, parent_encoding);
                     (
-                        Arc::from(String::from_utf8_lossy(&response.body).as_ref()),
+                        Arc::from(decoded.text),
                         response.url.as_str(),
                         response.url.as_str(),
                         response.content_type.as_str(),
+                        decoded.encoding,
                     )
                 } else if let Source::Inline {
                     markup,
                     inherited_base,
                 } = source
                 {
-                    (Arc::from(markup), parent, inherited_base, "text/html")
+                    (Arc::from(markup), parent, inherited_base, "text/html", "UTF-8")
                 } else {
                     (
                         Arc::from("<!doctype html><html><body></body></html>"),
                         "about:blank",
                         "about:blank",
                         "text/html",
+                        "UTF-8",
                     )
                 };
 
-            let document = embedded::parse_embedded_document(
+            let mut document = embedded::parse_embedded_document(
                 &markup,
                 url,
                 base,
@@ -175,6 +182,7 @@ impl Child {
                 key.scripts.enabled,
                 margins,
             );
+            document.character_encoding = encoding;
             (document, markup)
         };
         let history_response = match source {
@@ -439,6 +447,7 @@ impl ChildDocuments {
         epoch: u64,
         source: Source<'_>,
         parent_url: &str,
+        parent_encoding: Option<&'static str>,
         scripts: ScriptSettings,
         viewport: [u32; 2],
         margins: (Option<&str>, Option<&str>),
@@ -461,6 +470,7 @@ impl ChildDocuments {
             epoch,
             source: SourceKey::from(&source),
             scripts,
+            parent_encoding,
             parent_url: parent_url
                 .split('#')
                 .next()
@@ -552,6 +562,7 @@ mod tests {
                     epoch,
                     Source::Url(request),
                     "https://example.test/parent",
+                    None,
                     scripting,
                     [120, 80],
                     (None, None),
@@ -646,6 +657,7 @@ mod tests {
                     epoch,
                     Source::Url("https://example.test/frame"),
                     "https://example.test/parent",
+                    None,
                     ScriptSettings {
                         enabled: scripting,
                         opaque_origin: false,
@@ -690,6 +702,7 @@ mod tests {
                 epoch,
                 Source::Inline { markup, inherited_base: "https://example.test/" },
                 "https://example.test/parent",
+                None,
                 ScriptSettings { enabled: false, opaque_origin: false, forms_allowed: true },
                 [120, 80],
                 (None, None),

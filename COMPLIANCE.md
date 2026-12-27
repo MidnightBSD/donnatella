@@ -885,8 +885,7 @@ element or creates one in the HTML head or SVG root. Detached documents
 created with `createHTMLDocument(title)` honor the initial title.
 
 `HTMLMetaElement` reflects `name`, `httpEquiv`, `content`, `media`,
-and the legacy `scheme`. This covers the element interface. Charset
-sniffing and processing of metadata directives such as refresh still need
+and the legacy `scheme`. Metadata directives such as refresh still need
 work.
 
 At WPT `078ddfbdf`, all 77 assertions from eight HTML and XHTML document
@@ -896,6 +895,25 @@ metadata reflection suite. A standalone SVG regression exercised the
 direct-child behavior, and a GTK smoke test confirmed that the visible
 tab caption uses the normalized HTML title when an SVG title comes first
 in tree order.
+
+## Document character encoding
+
+Desktop navigations, embedded documents, and the headless CLI decode markup
+before parsing. A byte-order mark takes precedence over the HTTP charset.
+HTML also recognizes a `meta charset` or legacy `http-equiv=Content-Type`
+declaration starting in the first 1024 bytes. Same-origin first-level frames
+and HTML objects can inherit an ASCII-compatible encoding from their parent.
+Unlabelled input uses UTF-8 when valid and otherwise falls back to Windows-1252
+for HTML. XML accepts an encoding declaration or a UTF-16 byte signature and
+defaults to UTF-8. `document.characterSet`, `charset`, and `inputEncoding`
+report the selected encoding.
+
+All eight pinned WPT meta charset assertions and nine of eleven selected
+charset reftests passed. GTK smoke tests covered
+HTTP charset precedence, a UTF-16 BOM, iframe inheritance, and an object's
+legacy meta declaration. Local HTML4 and XHTML fixtures verified decoded
+text and the reported charset. Parser-time encoding changes, including some
+late declarations and declarations with character references, remain open.
 
 ## Stylesheet elements
 

@@ -2103,6 +2103,8 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("domain", doc_get_domain, None)?;
         accessor("referrer", doc_get_referrer, None)?;
         accessor("characterSet", doc_get_charset, None)?;
+        accessor("charset", doc_get_charset, None)?;
+        accessor("inputEncoding", doc_get_charset, None)?;
         accessor("defaultView", doc_get_default_view, None)?;
         accessor("location", doc_get_location, None)?;
         accessor("currentScript", doc_get_current_script, None)?;
@@ -3550,8 +3552,8 @@ fn doc_get_referrer(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Context
     Ok(JsValue::from(JsString::default()))
 }
 
-fn doc_get_charset(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(JsValue::from(JsString::from("UTF-8")))
+fn doc_get_charset(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsString::from(cap.host.doc.borrow().character_encoding).into())
 }
 
 fn doc_get_default_view(_t: &JsValue, _a: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
