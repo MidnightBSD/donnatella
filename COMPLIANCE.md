@@ -1645,7 +1645,8 @@ matched 23. Both new matches cover border gaps.
   its slot. GTK smoke testing verified scoped pixels and an image fetched
   from inside a declarative shadow root, followed by a live form submission.
   With scripts enabled at WPT revision `078ddfbdf`, 22 of 69 `css/css-shadow`
-  and 7 of 23 `shadow-dom` reftests passed, up from 8 and 8 respectively.
+  and 7 of 23 `shadow-dom` reftests passed. The baseline passed 8 of 69
+  and 8 of 23, respectively.
   Both newly failing reassignment fixtures pass with explicit ID lookups in
   place of the unsupported named window globals. Linked shadow stylesheets,
   shadow stylesheet imports, `:host-context()`, `::part()`, and event
