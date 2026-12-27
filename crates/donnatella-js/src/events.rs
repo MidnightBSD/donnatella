@@ -427,12 +427,16 @@ fn invoke_path(
             set_related(event, step.related.clone());
             let phase = if step.at_target { 2 } else if capture { 1 } else { 3 };
             set_invocation(event, receiver.clone(), phase, ctx)?;
-            let location = step.identity.as_ref().map(|identity| identity.location());
-            let (host, id) = location.as_ref().map_or((host, WINDOW_TARGET), |location| (&location.host, location.node));
-            for listener in host.listener_ids(id, kind, Some(capture)) {
+            let location = || step.identity.as_ref().map(|identity| identity.location());
+            let initial = location();
+            let (initial_host, initial_node) = initial.as_ref()
+                .map_or((host, WINDOW_TARGET), |location| (&location.host, location.node));
+            for listener in initial_host.listener_ids(initial_node, kind, Some(capture)) {
                 if active_events(ctx).0.borrow().last().is_some_and(|entry| entry.stop_immediately) {
                     break;
                 }
+                let current = location();
+                let host = current.as_ref().map_or(host, |location| &location.host);
                 let Some(listener) = host.take_listener(listener) else { continue };
                 let result = if let Some(callback) = listener.as_callable() {
                     callback.call(&receiver, &[event.clone().into()], ctx)
@@ -449,6 +453,8 @@ fn invoke_path(
                     crate::report_error(host, ctx, &error);
                 }
             }
+            let current = location();
+            let (host, id) = current.as_ref().map_or((host, WINDOW_TARGET), |location| (&location.host, location.node));
             if capture || id == DOCUMENT_NODE || id == WINDOW_TARGET
                 || active_events(ctx).0.borrow().last().is_some_and(|entry| entry.stop_immediately)
             {

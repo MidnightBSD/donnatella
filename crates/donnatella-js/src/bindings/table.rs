@@ -171,21 +171,23 @@ fn set_table_child(args: &[JsValue], cap: &ElCap, ctx: &mut Context, tag: &str) 
     let object = value.as_object().ok_or_else(|| JsNativeError::typ().with_message("Expected a table element"))?;
     let data = object.downcast_ref::<ElementData>().ok_or_else(|| JsNativeError::typ().with_message("Expected a table element"))?;
     let location = data.identity.location();
-    if !std::rc::Rc::ptr_eq(&location.host, &cap.host) {
-        return Err(JsNativeError::typ().with_message("Cross-document adoption is not supported").into());
+    {
+        let doc = location.host.doc.borrow();
+        let name = html_name(&doc, location.node);
+        let right_interface = if tag == "caption" { name == Some("caption") }
+            else { matches!(name, Some("thead" | "tbody" | "tfoot")) };
+        if !right_interface { return Err(JsNativeError::typ().with_message("Expected a table element").into()); }
+        if name != Some(tag) { return hierarchy_error(ctx); }
+        if std::rc::Rc::ptr_eq(&location.host, &cap.host) && doc.is_shadow_including_descendant(cap.node, location.node) {
+            return hierarchy_error(ctx);
+        }
     }
-    let child = location.node;
+    let child = if std::rc::Rc::ptr_eq(&location.host, &cap.host) {
+        location.node
+    } else {
+        super::adopt_subtree(&cap.host, location, ctx)?
+    };
     let mut doc = cap.host.doc.borrow_mut();
-    let name = html_name(&doc, child);
-    let right_interface = if tag == "caption" { name == Some("caption") }
-        else { matches!(name, Some("thead" | "tbody" | "tfoot")) };
-    if !right_interface { return Err(JsNativeError::typ().with_message("Expected a table element").into()); }
-    if name != Some(tag) { drop(doc); return hierarchy_error(ctx); }
-    let mut ancestor = Some(cap.node);
-    while let Some(node) = ancestor {
-        if node == child { drop(doc); return hierarchy_error(ctx); }
-        ancestor = doc.parent(node);
-    }
     if let Some(old) = table_child(&doc, cap.node, tag) {
         if old != child { doc.remove_child(cap.node, old); }
     }

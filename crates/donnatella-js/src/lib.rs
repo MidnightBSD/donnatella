@@ -424,13 +424,14 @@ impl JsEngine {
                 let Some(entry) = observers.get(i) else {
                     continue;
                 };
-                let root_rect = match entry.root {
-                    Some(node) => boxes.get(&node).map(|b| observers::Rect {
-                        x: b.x,
-                        y: b.y,
-                        w: b.width,
-                        h: b.height,
-                    }),
+                let root_rect = match &entry.root {
+                    Some(root) => {
+                        let location = root.location();
+                        if !Rc::ptr_eq(&self.host, &location.host) { continue; }
+                        boxes.get(&location.node).map(|b| observers::Rect {
+                            x: b.x, y: b.y, w: b.width, h: b.height,
+                        })
+                    }
                     None => Some(observers::Rect {
                         x: 0.0,
                         y: 0.0,

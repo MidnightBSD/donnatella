@@ -57,7 +57,7 @@ pub struct ElCap {
 }
 
 /// Stable JS node identity, separate from its current document and arena ID.
-/// Relocation stays disabled until every consumer resolves this location.
+/// Arena transfers reindex the same identity in the destination host.
 pub(crate) struct NodeIdentity {
     location: RefCell<NodeLocation>,
 }
@@ -71,6 +71,9 @@ pub(crate) struct NodeLocation {
 impl NodeIdentity {
     pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
         Self { location: RefCell::new(NodeLocation { host, node }) }
+    }
+    pub(crate) fn relocate(&self, host: Rc<DomHost>, node: NodeId) {
+        *self.location.borrow_mut() = NodeLocation { host, node };
     }
     pub(crate) fn location(&self) -> NodeLocation {
         self.location.borrow().clone()
@@ -86,6 +89,11 @@ impl ElCap {
         let location = data.identity.location();
         Self { host: location.host, node: location.node, identity: data.identity.clone() }
     }
+    pub(crate) fn current(&self) -> Self {
+        let location = self.identity.location();
+        Self { host: location.host, node: location.node, identity: self.identity.clone() }
+    }
+
     pub(crate) fn capture(&self) -> ElementCapture {
         ElementCapture { identity: self.identity.clone() }
     }
@@ -110,7 +118,7 @@ pub(crate) fn element_native(method: ElementGetter, cap: &ElCap) -> NativeFuncti
         move |this, args, cap: &ElementCapture, ctx| {
             let cap = cap.resolved();
             let result = method(this, args, &cap, ctx);
-            schedule_dom_updates(&cap.host, ctx);
+            schedule_dom_updates(&cap.current().host, ctx);
             result
         },
         cap.capture(),
@@ -198,9 +206,8 @@ mod identity_tests {
 
     #[test]
     fn retained_receivers_resolve_the_identity_location_at_use_time() {
-        // This redirects isolated test identities between pre-existing nodes.
-        // It is not adoption: cache rekeying and document state migration are
-        // deliberately left to a future atomic transfer implementation.
+        // Redirect isolated test identities between pre-existing nodes to
+        // exercise retained receivers independently of arena transfer.
         let mut engine = crate::JsEngine::new(donnatella_html::parse("<table><tr id='source'><td id='old'>old</td></tr></table><iframe id='frame' sandbox='allow-forms'></iframe>")).unwrap();
         engine.eval(r#"
             var other = document.implementation.createHTMLDocument('other');
@@ -895,6 +902,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
 
 fn el_get_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
+    let cap = &cap.current();
     let doc = cap.host.doc.borrow();
     Ok(match doc.get_attribute(cap.node, &name) {
         Some(v) => JsValue::from(JsString::from(v)),
@@ -905,6 +913,7 @@ fn el_get_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
 fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
     let value = arg_string(args, 1, ctx)?;
+    let cap = &cap.current();
     {
         let mut doc = cap.host.doc.borrow_mut();
         doc.set_attribute(cap.node, &name, &value);
@@ -928,11 +937,14 @@ fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
 
 fn el_has_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
-    Ok(JsValue::from(cap.host.doc.borrow().has_attribute(cap.node, &name)))
+    let cap = &cap.current();
+    let exists = cap.host.doc.borrow().has_attribute(cap.node, &name);
+    Ok(JsValue::from(exists))
 }
 
 fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
+    let cap = &cap.current();
     if cap.host.doc.borrow_mut().remove_attribute(cap.node, &name) {
         if let Some(kind) = name.to_ascii_lowercase().strip_prefix("on") {
             cap.host.clear_element_handler(cap.node, kind);
@@ -946,50 +958,121 @@ fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
 }
 
 fn el_append_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let child = args
-        .get(0)
-        .and_then(|value| js_to_node_in(value, &cap.host, ctx))
-        .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("appendChild: argument is not a node")))?;
-    ensure_preinsert(cap, child, ctx)?;
-    cap.host.doc.borrow_mut().append_child(cap.node, child);
-    cap.host.mark_dirty();
-    Ok(args[0].clone())
+    insert_node(args, cap, None, ctx)
 }
 
 fn el_remove_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let child = args
-        .get(0)
-        .and_then(|value| js_to_node_in(value, &cap.host, ctx))
-        .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("removeChild: argument is not a node")))?;
-    cap.host.doc.borrow_mut().remove_child(cap.node, child);
+    let child = args.first().and_then(|arg| node_location(arg, ctx))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
+    if !Rc::ptr_eq(&child.host, &cap.host) || child.node == DOCUMENT_NODE
+        || cap.host.doc.borrow_mut().remove_child(cap.node, child.node).is_none()
+    {
+        return Err(crate::dom_exception::new_error("NotFoundError", "The node is not a child of the parent", ctx));
+    }
     cap.host.mark_dirty();
     Ok(args[0].clone())
 }
 
 fn el_insert_before(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let child = args
-        .get(0)
-        .and_then(|value| js_to_node_in(value, &cap.host, ctx))
-        .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("insertBefore: bad node")))?;
-    ensure_preinsert(cap, child, ctx)?;
-    let reference = match args.get(1) {
-        Some(value) if !value.is_null() && !value.is_undefined() => Some(js_to_node_in(value, &cap.host, ctx)
-            .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("insertBefore: bad reference node")))?),
-        _ => None,
+    if args.len() < 2 {
+        return Err(JsNativeError::typ().with_message("insertBefore requires two arguments").into());
+    }
+    let reference = if args[1].is_null_or_undefined() {
+        None
+    } else {
+        Some(node_location(&args[1], ctx)
+            .ok_or_else(|| JsNativeError::typ().with_message("Expected a reference Node"))?)
     };
-    cap.host.doc.borrow_mut().insert_before(cap.node, child, reference);
-    cap.host.mark_dirty();
+    insert_node(args, cap, reference, ctx)
+}
+
+fn insert_node(
+    args: &[JsValue], parent: &ElCap, reference: Option<NodeLocation>, ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let child = args.first().and_then(|arg| node_location(arg, ctx))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
+    let reference = {
+        let doc = parent.host.doc.borrow();
+        let source = child.host.doc.borrow();
+        let same_document = Rc::ptr_eq(&child.host, &parent.host);
+        let hierarchy_error = |ctx: &mut Context| crate::dom_exception::new_error(
+            "HierarchyRequestError", "Cannot insert this node into the requested parent", ctx,
+        );
+        if !(parent.node == DOCUMENT_NODE || doc.is_element(parent.node))
+            || child.node == DOCUMENT_NODE
+            || (same_document && doc.is_host_including_descendant(doc.child_container(parent.node), child.node))
+        {
+            return Err(hierarchy_error(ctx));
+        }
+        if reference.as_ref().is_some_and(|reference| {
+            !Rc::ptr_eq(&reference.host, &parent.host)
+                || doc.parent(reference.node) != Some(doc.child_container(parent.node))
+        }) {
+            return Err(crate::dom_exception::new_error("NotFoundError", "Reference is not a child of the parent", ctx));
+        }
+        let reference = reference.map(|reference| reference.node);
+        if parent.node == DOCUMENT_NODE {
+            if !doc.can_insert_document_child((!same_document).then_some(&*source), child.node, reference) {
+                return Err(hierarchy_error(ctx));
+            }
+        } else if matches!(source.kind(child.node), NodeKind::Doctype { .. }) {
+            return Err(hierarchy_error(ctx));
+        }
+        reference
+    };
+    let node = if Rc::ptr_eq(&child.host, &parent.host) {
+        child.node
+    } else {
+        let is_fragment = {
+            let source = child.host.doc.borrow();
+            let fragment = source.is_document_fragment(child.node);
+            if fragment && source.children(child.node).is_empty() { return Ok(args[0].clone()); }
+            fragment
+        };
+        transfer_nodes(&parent.host, child, is_fragment, ctx)?
+    };
+    let mut doc = parent.host.doc.borrow_mut();
+    if reference.is_none() {
+        doc.append_child(parent.node, node);
+    } else {
+        doc.insert_before(parent.node, node, reference);
+    }
+    drop(doc);
+    parent.host.mark_dirty();
+    schedule_dom_updates(&parent.host, ctx);
     Ok(args[0].clone())
 }
 
-fn ensure_preinsert(cap: &ElCap, child: NodeId, ctx: &mut Context) -> JsResult2<()> {
-    let doc = cap.host.doc.borrow();
-    if doc.shadow_host(child).is_some() || doc.is_shadow_including_descendant(cap.node, child) {
-        return Err(crate::dom_exception::new_error(
-            "HierarchyRequestError", "Cannot insert this node into the requested parent", ctx,
-        ));
+fn adopt_subtree(host: &Rc<DomHost>, child: NodeLocation, ctx: &mut Context) -> JsResult2<NodeId> {
+    if Rc::ptr_eq(&child.host, host) {
+        host.doc.borrow_mut().detach(child.node);
+        host.mark_dirty();
+        return Ok(child.node);
     }
-    Ok(())
+    transfer_nodes(host, child, false, ctx)
+}
+
+fn transfer_nodes(
+    host: &Rc<DomHost>, child: NodeLocation, fragment_children: bool, ctx: &mut Context,
+) -> JsResult2<NodeId> {
+    let result = {
+        let mut destination = host.doc.borrow_mut();
+        let mut source = child.host.doc.borrow_mut();
+        if fragment_children {
+            destination.transfer_fragment_children_from(&mut source, child.node)
+        } else {
+            destination.transfer_subtree_from(&mut source, child.node)
+        }
+    };
+    let transfer = result.map_err(|_| {
+        crate::dom_exception::new_error("HierarchyRequestError", "Cannot transfer this node", ctx)
+    })?;
+    host.receive_nodes(&child.host, &transfer.nodes);
+    child.host.mark_dirty();
+    host.mark_dirty();
+    schedule_dom_updates(&child.host, ctx);
+    schedule_dom_updates(host, ctx);
+    Ok(transfer.root)
 }
 
 fn listener_capture(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<bool> {
@@ -1148,6 +1231,7 @@ fn el_get_id(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> J
 
 fn el_set_id(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let v = arg_string(args, 0, ctx)?;
+    let cap = &cap.current();
     cap.host.doc.borrow_mut().set_attribute(cap.node, "id", &v);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
@@ -1162,6 +1246,7 @@ fn el_get_class_name(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 
 fn el_set_class_name(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let v = arg_string(args, 0, ctx)?;
+    let cap = &cap.current();
     cap.host.doc.borrow_mut().set_attribute(cap.node, "class", &v);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
@@ -1202,6 +1287,7 @@ fn el_set_text_content(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
         Some(value) if value.is_null() => String::new(),
         _ => arg_string(args, 0, ctx)?,
     };
+    let cap = &cap.current();
     cap.host.doc.borrow_mut().set_text_content(cap.node, &v);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
@@ -1219,6 +1305,7 @@ fn el_get_inner_html(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 
 fn el_set_inner_html(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let html = arg_string(args, 0, ctx)?;
+    let cap = &cap.current();
     replace_inner_html(cap, &html, false);
     Ok(JsValue::undefined())
 }
@@ -1377,6 +1464,7 @@ fn el_set_node_value(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
 
 fn el_set_character_data(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let data = arg_string(args, 0, ctx)?;
+    let cap = &cap.current();
     cap.host.doc.borrow_mut().set_text_content(cap.node, &data);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
@@ -1877,6 +1965,7 @@ fn el_set_attr_string(
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
     let v = arg_string(args, 0, ctx)?;
+    let cap = &cap.current();
     cap.host.doc.borrow_mut().set_attribute(cap.node, attr, &v);
     invalidate_image_request(cap, attr);
     cap.host.mark_dirty();
@@ -2370,11 +2459,13 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("createElement", doc_create_element)?;
         add("createElementNS", doc_create_element_ns)?;
         add("importNode", doc_import_node)?;
+        add("adoptNode", doc_adopt_node)?;
         add("createTextNode", doc_create_text_node)?;
         add("createComment", doc_create_comment)?;
         add("createCDATASection", doc_create_cdata)?;
         add("createDocumentFragment", doc_create_document_fragment)?;
         add("appendChild", doc_append_child)?;
+        add("insertBefore", doc_insert_before)?;
         add("removeChild", doc_remove_child)?;
         add("querySelector", doc_query_selector)?;
         add("querySelectorAll", doc_query_selector_all)?;
@@ -3353,6 +3444,20 @@ fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
     node_to_js(&cap.host, n, ctx)
 }
 
+fn doc_adopt_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let child = args.first().and_then(|arg| node_location(arg, ctx))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
+    if child.node == DOCUMENT_NODE {
+        return Err(crate::dom_exception::new_error("NotSupportedError", "A document cannot be adopted", ctx));
+    }
+    if child.host.doc.borrow().shadow_host(child.node).is_some() {
+        return Err(crate::dom_exception::new_error("HierarchyRequestError", "A ShadowRoot cannot be adopted directly", ctx));
+    }
+    adopt_subtree(&cap.host, child, ctx)?;
+    schedule_dom_updates(&cap.host, ctx);
+    Ok(args[0].clone())
+}
+
 fn doc_import_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let object = args.first().and_then(JsValue::as_object)
         .ok_or_else(|| JsNativeError::typ().with_message("importNode requires a Node"))?;
@@ -3521,18 +3626,11 @@ fn document_child_argument(args: &[JsValue], ctx: &mut Context) -> JsResult2<Nod
 }
 
 fn doc_append_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let child = document_child_argument(args, ctx)?;
-    if !Rc::ptr_eq(&child.host, &cap.host) {
-        return Err(crate::dom_exception::new_error("WrongDocumentError", "The child belongs to another document", ctx));
-    }
-    let mut doc = cap.host.doc.borrow_mut();
-    if doc.shadow_host(child.node).is_some() || !doc.can_append_document_child(child.node) {
-        return Err(crate::dom_exception::new_error("HierarchyRequestError", "Invalid document child sequence", ctx));
-    }
-    doc.append_child(DOCUMENT_NODE, child.node);
-    drop(doc);
-    cap.host.mark_dirty();
-    Ok(args[0].clone())
+    insert_node(args, &ElCap::new(cap.host.clone(), DOCUMENT_NODE), None, ctx)
+}
+
+fn doc_insert_before(this: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_insert_before(this, args, &ElCap::new(cap.host.clone(), DOCUMENT_NODE), ctx)
 }
 
 fn doc_remove_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3563,18 +3661,22 @@ fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
     }) else {
         return Err(crate::dom_exception::new_error("HierarchyRequestError", "Expected a body or frameset", ctx));
     };
-    let mut doc = cap.host.doc.borrow_mut();
-    let Some(root) = doc.document_element() else {
-        return Err(crate::dom_exception::new_error("HierarchyRequestError", "The document has no root element", ctx));
+    let (root, old) = {
+        let doc = cap.host.doc.borrow();
+        let Some(root) = doc.document_element() else {
+            return Err(crate::dom_exception::new_error("HierarchyRequestError", "The document has no root element", ctx));
+        };
+        if Rc::ptr_eq(&replacement.host, &cap.host) && doc.is_shadow_including_descendant(root, replacement.node) {
+            return Err(crate::dom_exception::new_error("HierarchyRequestError", "Cannot use an ancestor as the body", ctx));
+        }
+        (root, doc.body())
     };
-    if !Rc::ptr_eq(&replacement.host, &cap.host) {
-        return Err(crate::dom_exception::new_error("WrongDocumentError", "The body belongs to another document", ctx));
-    }
-    let replacement = replacement.node;
-    if doc.is_in_subtree(root, replacement) {
-        return Err(crate::dom_exception::new_error("HierarchyRequestError", "Cannot use an ancestor as the body", ctx));
-    }
-    let old = doc.body();
+    let replacement = if Rc::ptr_eq(&replacement.host, &cap.host) {
+        replacement.node
+    } else {
+        adopt_subtree(&cap.host, replacement.identity.location(), ctx)?
+    };
+    let mut doc = cap.host.doc.borrow_mut();
     if old == Some(replacement) {
         return Ok(JsValue::undefined());
     }

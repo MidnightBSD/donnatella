@@ -48,7 +48,7 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
             .configurable(true);
         if !matches!(property, Property::Type | Property::TextLength) {
             let set = NativeFunction::from_copy_closure(move |this, args, ctx| {
-                let (host, node) = receiver(this, Interface::Textarea, ctx)?;
+                receiver(this, Interface::Textarea, ctx)?;
                 let value = args.first().cloned().unwrap_or_default();
                 match property {
                     Property::Value | Property::DefaultValue => {
@@ -57,6 +57,7 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
                         } else {
                             value.to_string(ctx)?.to_std_string_escaped()
                         };
+                        let (host, node) = receiver(this, Interface::Textarea, ctx)?;
                         let mut doc = host.doc.borrow_mut();
                         if matches!(property, Property::Value) {
                             doc.set_textarea_value(node, &text);
@@ -78,12 +79,14 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
                         } else {
                             value
                         };
+                        let (host, node) = receiver(this, Interface::Textarea, ctx)?;
                         host.doc
                             .borrow_mut()
                             .set_attribute(node, attribute, &value.to_string());
                     }
                     _ => unreachable!("read-only textarea property"),
                 }
+                let (host, _) = receiver(this, Interface::Textarea, ctx)?;
                 host.mark_dirty();
                 Ok(JsValue::undefined())
             });

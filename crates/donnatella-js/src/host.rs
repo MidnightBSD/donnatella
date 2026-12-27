@@ -2,7 +2,7 @@
 //! listeners, timers, the dirty flag, and the external-resource loader.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
@@ -51,7 +51,7 @@ pub(crate) struct IntersectionObserverEntry {
     pub observer: JsObject,
     pub callback: JsValue,
     #[unsafe_ignore_trace]
-    pub root: Option<NodeId>,
+    pub root: Option<Rc<crate::bindings::NodeIdentity>>,
     #[unsafe_ignore_trace]
     pub root_margin: [f64; 4],
     #[unsafe_ignore_trace]
@@ -100,8 +100,6 @@ pub struct DomHost {
     /// (node, event type, listener) triples — a Vec in a GcRefCell so the GC can
     /// trace the listener `JsValue`s.
     listeners: GcRefCell<Vec<EventListener>>,
-    #[unsafe_ignore_trace]
-    next_listener: Cell<u64>,
     /// (id, deadline, callback, repeat_ms) — `repeat_ms` Some = setInterval.
     #[unsafe_ignore_trace]
     pub timers: RefCell<Vec<(u64, Instant, JsValue, Option<u64>)>>,
@@ -201,6 +199,78 @@ impl DomHost {
         identity
     }
 
+    /// Reindex the JS state after a checked arena transfer, before running JS again.
+    pub(crate) fn receive_nodes(
+        self: &Rc<Self>, source: &Self, nodes: &BTreeMap<NodeId, NodeId>,
+    ) {
+        let mut from = source.node_identities.borrow_mut();
+        let mut to = self.node_identities.borrow_mut();
+        for (&old, &new) in nodes {
+            if let Some(identity) = from.remove(&old).and_then(|identity| identity.upgrade()) {
+                identity.relocate(self.clone(), new);
+                to.insert(new, Rc::downgrade(&identity));
+            }
+        }
+        source.listeners.borrow_mut().retain_mut(|listener| {
+            if let Some(&node) = nodes.get(&listener.node) {
+                self.listeners.borrow_mut().push(EventListener {
+                    id: listener.id,
+                    node,
+                    kind: std::mem::take(&mut listener.kind),
+                    callback: listener.callback.clone(),
+                    capture: listener.capture,
+                    once: listener.once,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        source.element_handlers.borrow_mut().retain_mut(|(node, event, handler)| {
+            if let Some(&new) = nodes.get(node) {
+                self.element_handlers.borrow_mut().push((new, std::mem::take(event), handler.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        source.canvas_contexts.borrow_mut().retain(|(node, context)| {
+            if let Some(&new) = nodes.get(node) {
+                self.canvas_contexts.borrow_mut().push((new, context.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (&old, &new) in nodes {
+            if let Some(canvas) = source.canvases.borrow_mut().remove(&old) {
+                self.canvases.borrow_mut().insert(new, canvas);
+            }
+            if source.script_images.borrow_mut().remove(&old) {
+                self.script_images.borrow_mut().insert(new);
+            }
+            source.image_requests.borrow_mut().remove(&old);
+        }
+        for entry in source.intersection_observers.borrow_mut().iter_mut() {
+            entry.last.retain(|node, _| !nodes.contains_key(node));
+        }
+        for entry in source.resize_observers.borrow_mut().iter_mut() {
+            entry.last.retain(|node, _| !nodes.contains_key(node));
+        }
+        // Document-local focus and picker requests cannot follow a detached subtree.
+        if source.focused.get().is_some_and(|node| nodes.contains_key(&node)) {
+            source.focused.set(None);
+            source.focus_sequence.set(source.focus_sequence.get() + 1);
+        }
+        source.focus_before_dialog.borrow_mut().retain(|dialog, previous| {
+            if previous.is_some_and(|node| nodes.contains_key(&node)) { *previous = None; }
+            !nodes.contains_key(dialog)
+        });
+        if source.picker_request.get().is_some_and(|node| nodes.contains_key(&node)) {
+            source.picker_request.set(None);
+        }
+    }
+
     pub(crate) fn register_detached_document(&self, document: &Rc<DomHost>) {
         let mut documents = self.detached_documents.borrow_mut();
         documents.retain(|document| document.strong_count() != 0);
@@ -231,7 +301,6 @@ impl DomHost {
             node_identities: RefCell::new(HashMap::new()),
             detached_documents: RefCell::default(),
             listeners: GcRefCell::new(Vec::new()),
-            next_listener: Cell::new(0),
             timers: RefCell::new(Vec::new()),
             next_timer: Cell::new(1),
             focused: Cell::new(None),
@@ -309,8 +378,10 @@ impl DomHost {
         }) {
             return;
         }
-        let id = self.next_listener.get();
-        self.next_listener.set(id + 1);
+        thread_local! {
+            static NEXT_LISTENER: Cell<u64> = const { Cell::new(0) };
+        }
+        let id = NEXT_LISTENER.with(|next| next.replace(next.get() + 1));
         listeners.push(EventListener { id, node, kind: kind.into(), callback, capture, once });
         self.mark_dirty();
     }

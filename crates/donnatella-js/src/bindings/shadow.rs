@@ -194,10 +194,12 @@ fn attach_shadow(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
 }
 
 fn get_root_node(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let location = node_location(this, ctx)
+    let initial = node_location(this, ctx)
         .ok_or_else(|| JsNativeError::typ().with_message("Invalid Node receiver"))?;
+    let identity = initial.host.node_identity(initial.node);
     let composed = dictionary(args, 0)?.map(|init| init.get(js_string!("composed"), ctx)).transpose()?
         .is_some_and(|value| value.to_boolean());
+    let location = identity.location();
     let doc = location.host.doc.borrow();
     let node = if composed { doc.shadow_including_root(location.node) } else { doc.tree_root(location.node) };
     drop(doc);
@@ -223,6 +225,7 @@ fn set_html_unsafe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
             return Err(JsNativeError::typ().with_message("HTML sanitizer options are unsupported").into());
         }
     }
+    let cap = cap.current();
     super::replace_inner_html(&cap, &html, true);
     super::schedule_dom_updates(&cap.host, ctx);
     Ok(JsValue::undefined())

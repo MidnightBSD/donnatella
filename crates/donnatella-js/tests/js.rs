@@ -1375,19 +1375,71 @@ fn foreign_document_nodes_cannot_alias_local_nodes_by_arena_index() {
         const local = document.getElementById('local'), container = document.getElementById('container');
         const localRows = local.rows, sourceRows = source.rows;
         const foreignCaption = source.createCaption();
-        let errors = 0;
-        for (const f of [() => local.appendChild(row), () => local.insertBefore(row, null),
-                         () => container.insertBefore(local, row), () => container.removeChild(row),
-                         () => { local.caption = foreignCaption; }]) {
-          try { f(); } catch (e) { if (e instanceof TypeError) errors++; }
+        let errors = [];
+        for (const f of [() => container.insertBefore(local, row), () => container.removeChild(row),
+                         () => document.appendChild(source), () => row.appendChild(source)]) {
+          try { f(); } catch (e) { errors.push(e.name); }
         }
-        return errors === 5 && !local.contains(row) && (local.compareDocumentPosition(row) & 1) === 1 &&
-          local.parentNode === container && localRows.length === 1 && localRows[0].id === 'local-row' &&
-          sourceRows.length === 1 && sourceRows[0] === row && row.parentNode === body &&
-          source.caption === foreignCaption && local.caption === null &&
-          row.ownerDocument === foreign && cell.textContent === 'foreign' &&
-          getComputedStyle(cell).color === 'red';
+        if (errors.join(',') !== 'NotFoundError,NotFoundError,HierarchyRequestError,HierarchyRequestError' ||
+            !foreignCaption.parentNode || sourceRows[0] !== row || row.ownerDocument !== foreign ||
+            local.contains(row) || !(local.compareDocumentPosition(row) & 1)) return false;
+        const style = cell.style, write = cell.setAttribute, cells = row.cells;
+        let events = [];
+        row.addEventListener('probe', () => {
+          events.push('move');
+          foreign.adoptNode(row);
+        }, {once: true});
+        row.addEventListener('probe', () => events.push('second'));
+        cell.marker = 42;
+        if (local.tBodies[0].insertBefore(row, localRows[0]) !== row ||
+            sourceRows.length !== 0 || localRows[0] !== row || cells[0] !== cell ||
+            cell.ownerDocument !== document || style.color !== 'red' || cell.marker !== 42) return false;
+        write('id', 'moved-cell');
+        row.dispatchEvent(new Event('probe'));
+        if (events.join(',') !== 'move,second' || row.parentNode !== null ||
+            cell.ownerDocument !== foreign || localRows.length !== 1 ||
+            cell.id !== 'moved-cell' || getComputedStyle(cell).color !== 'red') return false;
+        body.appendChild(row);
+        local.caption = foreignCaption;
+        return local.caption === foreignCaption && source.caption === null &&
+          foreignCaption.ownerDocument === document && sourceRows[0] === row &&
+          cells[0] === cell && cell.textContent === 'foreign';
       })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn adoption_preserves_template_shadow_and_fragment_identity() {
+    let mut e = engine_with("<main></main>");
+    let result = e.eval(r#"
+      const xml = new DOMParser().parseFromString('<p:root xmlns:p="urn:test"/>', 'text/xml');
+      const root = xml.documentElement;
+      const host = document.createElement('div');
+      const shadow = host.attachShadow({mode: 'open'});
+      const template = document.createElement('template');
+      template.innerHTML = '<input value="initial">';
+      const content = template.content, input = content.firstElementChild;
+      input.value = 'edited';
+      shadow.appendChild(template);
+      let rejected;
+      try { xml.adoptNode(shadow); } catch (e) { rejected = e.name; }
+      const frag = document.createDocumentFragment();
+      frag.appendChild(host);
+      if (root.appendChild(frag) !== frag) throw Error('fragment identity');
+      const moved = rejected === 'HierarchyRequestError' && !frag.firstChild &&
+        frag.ownerDocument === document && root.firstChild === host && host.shadowRoot === shadow &&
+        shadow.ownerDocument === xml && template.content === content &&
+        input.ownerDocument === xml && input.value === 'edited';
+      const explicit = xml.createDocumentFragment();
+      if (document.adoptNode(explicit) !== explicit || explicit.ownerDocument !== document)
+        throw Error('explicit fragment adoption');
+      document.querySelector('main').appendChild(root);
+      const title = document.createElement('title');
+      title.innerHTML = {toString() { xml.adoptNode(title); return 'changed'; }};
+      if (title.ownerDocument !== xml || title.textContent !== 'changed') throw Error('reentrant setter');
+      moved && !xml.documentElement && root.prefix === 'p' && root.namespaceURI === 'urn:test' &&
+        input.ownerDocument === document && content.firstElementChild === input;
     "#).unwrap();
     assert!(result.to_boolean());
 }

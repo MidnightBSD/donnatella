@@ -1,53 +1,30 @@
 # Node identity and cross-document moves
 
-The JavaScript bindings currently use per-document arena IDs. An element
-wrapper, its captured methods, collections, event listeners, form state and
-render state can all retain the document and ID that existed when they were
-created. Those IDs are not unique across documents. Consequently the browser
-must not implement adoption by copying a subtree and returning a new wrapper,
-or by passing a foreign ID to the destination arena.
+JavaScript elements share a canonical `NodeIdentity` across their wrappers,
+retained operations, and live collections. Its location points to the
+document host and arena ID. Checked transfers reindex that identity in the
+destination host. Source slots become non-reusable tombstones. The original
+JavaScript object, its expandos, listeners, event handlers, and descendant
+wrappers retain their identity across repeated moves.
 
-Each `(host, node ID)` has a canonical weakly cached `NodeIdentity`, shared
-by the wrapper and retained element operations. Its location is represented
-separately from the identity. Element wrappers no longer store host and ID
-snapshots; retained element methods, table collections, token lists, style
-objects and canvas context bindings resolve the identity when used. Wrapper
-and token-list cache keys use the stable identity. Native event dispatch and
-scripted toggle event dispatch capture the propagation path before callbacks
-and resolve each path node when visited. An internal test redirects identities
-between existing nodes solely to verify those receivers; it is not adoption.
-Changing a location remains unavailable to web content, and cross-document
-insertion remains rejected.
+Adoption and pre-insertion work across documents exposed by the same script
+context. The engine validates the destination before transferring nodes.
+Implicit fragment insertion leaves its wrapper in the original document.
+Owned shadow roots and template children follow a moved host. Form and
+canvas state follow the moved nodes. The source clears focus and picker
+requests for detached nodes and the destination reevaluates image requests.
+An in-flight event keeps its original path and finds the current registration
+of each listener when invoking it. Common setters recheck node locations
+after converting arguments that can execute JavaScript.
 
-The migration has five stages.
+Detached XML and HTML documents created through `DOMParser` exercise this
+path, as do table caption, head and foot assignment and `document.body`
+replacement. `importNode()` copies nodes and their attributes separately.
 
-1. Finish resolving shared identities at every remaining boundary, including
-   event targets, observers and asynchronous tasks, and handle script
-   reentrancy during argument conversion. Eliminate any remaining stored
-   host/ID snapshots that can outlive a call. Tests must exercise previously
-   obtained methods and collections as well as fresh lookups.
-2. The core DOM provides a checked cross-arena transfer to a detached
-   destination subtree, including an old-to-new mapping for template
-   contents and descendants. Source slots become non-reusable tombstones;
-   DOM-owned per-node state is migrated or cleaned up. The operation checks
-   topology and reserves its destination vectors before mutation. Integrate
-   it into a larger transaction with destination insertion, wrapper/cache
-   updates, host state, observer notifications and dirty flags; no JavaScript
-   API may call the core transfer on its own yet.
-3. Atomically update identity locations and the per-host identity indexes for
-   the whole subtree. The wrapper cache follows the identity automatically.
-   Keep wrappers stable across repeated moves. Separate JS contexts, including iframe
-   runtimes, need an explicit cross-realm object and security design.
-4. Migrate per-node listener and event-handler state, live collection roots,
-   form/control state, image and canvas state, queued tasks and observer
-   registrations. Preserve listeners and expandos, update `ownerDocument`,
-   and ensure old-document collections immediately lose moved descendants.
-   Decide how in-flight work is cancelled or retargeted rather than leaving
-   it bound to a stale arena ID.
-5. Enable DOM pre-insertion and `adoptNode` using the shared transaction, then
-   enable table caption/head/foot assignment. Verify same-document and
-   cross-document insertion, rejected cycles, detached trees, repeated moves,
-   namespaced nodes, templates, events, collections and the pinned WPT cases.
-
-`importNode` remains a separate copy operation and must not be used as an
-implementation of these moves.
+Remaining work includes documents and wrappers across independent iframe
+script contexts, the dedicated document for template content, attribute
+node wrappers, custom-element adoption reactions, and cross-document
+observation behavior. Additional checks should cover argument conversion
+and event-driven moves in the remaining bindings, adoption through select
+collection APIs, and WPT cases that depend on missing DOM constructors and
+methods.

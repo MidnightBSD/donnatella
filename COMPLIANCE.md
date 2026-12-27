@@ -786,35 +786,30 @@ of the table element's collection and mutation operations on its prototypes
 remains open. Table
 caption, head, and foot properties support creation, replacement and
 deletion, and `createTBody()` inserts after the last direct body. These
-operations preserve live collections and reject cyclic insertion; moving
-nodes across different documents is not implemented. Foreign-document nodes
-are rejected by generic insertion and removal operations rather than being
-mistaken for local nodes with the same arena index; cross-document containment
-and document-position comparisons treat them as disconnected. Under a minimal WPT
-assertion shim, all 17 synchronous caption tests, 15 body tests, 3 head
-tests and 2 foot tests pass. The asynchronous cross-document caption test
-was not run.
+operations preserve live collections and reject cyclic insertion. Caption,
+head and foot assignment adopt nodes from another document in the same
+script context. Under a minimal WPT assertion shim, all 17 synchronous
+caption tests, 15 body tests, 3 head tests and 2 foot tests pass. The
+asynchronous iframe caption test requires iframe DOM access.
 
 `document.createElementNS` validates DOM names and namespace constraints;
 elements expose `localName`, `namespaceURI`, and `prefix`. XHTML and foreign
 element prefixes are retained in the DOM and serialization. All 182 pinned
 `Document-createElementNS.js` cases pass for HTML, XML, and XHTML documents
-under a focused assertion shim. Cross-document node adoption remains unsupported.
+under a focused assertion shim.
 
-JavaScript node wrappers and element operation captures now share a stable,
-weakly cached identity object. Retained element methods, style views, token
-lists, table collections and canvas bindings resolve its current location.
-The wrapper cache uses that stable identity as its key. Native bubbling
-events and scripted `ToggleEvent` dispatch capture their original propagation
-path, including when a listener moves the target during dispatch.
-Cross-document adoption remains pending in `NODE_IDENTITY_PLAN.md`.
-
-The core DOM can move a checked subtree between document arenas into a
-detached destination subtree, returning an old-to-new node ID mapping. It
-preserves descendants, template contents, attributes and DOM-owned node state,
-cleans source references and never reuses transferred IDs. This core primitive
-is not exposed to JavaScript; adoption still requires atomic wrapper and host
-state migration.
+JavaScript node wrappers and retained operations share a stable identity
+across arena transfers. `Document.adoptNode()`, `appendChild()` and
+`insertBefore()` preserve wrappers, descendants, listeners, reflected
+properties and control state when moving a subtree between documents in
+the same script context. Implicit fragment insertion moves only the children.
+Pre-insertion checks reject cycles, invalid reference nodes and invalid
+document child sequences before moving anything. Event dispatch retains the
+original propagation path even when a listener adopts its current target.
+The pinned adoption tests for ordinary fragments and shadow roots pass with
+`document.createTextNode()` substituted for the missing `Text` constructor.
+Separate template content documents, Attr node wrappers and cross-realm
+iframe adoption remain open. See `NODE_IDENTITY_PLAN.md` for related gaps.
 
 `document.importNode` copies elements, text, comments, and fragments into the
 destination document. The core copy operation also preserves document type
@@ -823,8 +818,8 @@ copies include independently owned template content, attributes and namespace
 prefixes; copied nodes do not retain listeners. Importing a document is
 rejected. Four pinned WPT shallow/deep import cases pass under an assertion
 shim; the attribute-node and doctype WPT cases need currently unavailable
-attribute-node and doctype creation APIs. Attribute-node imports, scoped custom
-element registries, and cross-document adoption remain unsupported.
+attribute-node and doctype creation APIs. Attribute-node imports and scoped custom
+element registries remain unsupported.
 
 ### Table accessibility
 
@@ -870,10 +865,10 @@ The HTML root, head, and body expose `HTMLHtmlElement`, `HTMLHeadElement`,
 and `HTMLBodyElement` in HTML 4, HTML5, and XHTML. `document.head` and
 `document.body` follow changes to the root's direct HTML children, with
 framesets eligible for `document.body`. Scripts can replace the body or
-frameset within the same document. The document also supports checked
-same-document child appends and removals. Invalid document mutations
-throw `DOMException` objects with the corresponding names and codes.
-Cross-document adoption through these setters and methods remains open.
+frameset, including with a node from another document in the same script
+context. The document also supports checked child appends, insertions and
+removals. Invalid document mutations throw `DOMException` objects with
+the corresponding names and codes.
 
 The body reflects the legacy color and background attributes. Its
 `bgcolor`, `text`, and `background` attributes supply presentation
@@ -1698,12 +1693,12 @@ matched 23. Both new matches cover border gaps.
   preserves namespace bindings, document type identifiers, and CDATA, and
   returns a `parsererror` document for malformed input. Detached documents
   can deliver queued `<details>` toggle events in the calling realm.
-  At WPT revision `078ddfbdf`, the headless assertion harness passed 82 of
-  90 DOMParser cases, all 11 cases in the `<details>` toggle fixture, and
-  the declarative Shadow DOM DOMParser case. Seven remaining failures
-  require cross-document node moves or `adoptNode()`. One requires
-  `XMLSerializer`. The 92 shadow reftests retained 29 passes. GTK verified
-  inert parsing, rendering imported markup, and native form submission.
+  At WPT revision `078ddfbdf`, the headless assertion harness passed 89 of
+  90 DOMParser cases, including all 13 inert-script cases. All 11 cases in
+  the `<details>` toggle fixture and the declarative Shadow DOM DOMParser
+  case also passed. The remaining DOMParser case requires `XMLSerializer`.
+  GTK verified HTML and XML adoption, trusted input on adopted markup, and
+  native form submission in the main document and in a same-origin iframe.
 - Named and manual slots now queue trusted `slotchange` events for assignment
   changes and edits to active fallback children. Events coalesce per slot
   before microtask delivery, bubble within the event path, and support

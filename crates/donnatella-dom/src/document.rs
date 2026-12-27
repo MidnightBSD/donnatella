@@ -646,17 +646,35 @@ impl Document {
         source: &mut Document,
         root: NodeId,
     ) -> Result<SubtreeTransfer, TransferError> {
+        self.transfer_from(source, root, false)
+    }
+
+    /// Move all children of a foreign fragment as one batch, leaving the
+    /// original fragment in its source document.
+    pub fn transfer_fragment_children_from(
+        &mut self, source: &mut Document, fragment: NodeId,
+    ) -> Result<SubtreeTransfer, TransferError> {
+        self.transfer_from(source, fragment, true)
+    }
+
+    fn transfer_from(
+        &mut self, source: &mut Document, root: NodeId, children_only: bool,
+    ) -> Result<SubtreeTransfer, TransferError> {
         let Some(root_node) = source.arena.get(root as usize) else { return Err(TransferError::InvalidRoot) };
         match root_node.kind {
             NodeKind::Transferred => return Err(TransferError::InvalidRoot),
             NodeKind::Document => return Err(TransferError::DocumentNode),
             _ => {}
         }
-        if source.template_contents.values().any(|&id| id == root) {
-            return Err(TransferError::OwnedTemplateContent);
-        }
-        if source.shadow_host(root).is_some() {
-            return Err(TransferError::OwnedShadowRoot);
+        if children_only {
+            if !source.is_document_fragment(root) { return Err(TransferError::InvalidRoot); }
+        } else {
+            if source.template_contents.values().any(|&id| id == root) {
+                return Err(TransferError::OwnedTemplateContent);
+            }
+            if source.shadow_host(root).is_some() {
+                return Err(TransferError::OwnedShadowRoot);
+            }
         }
         if let Some(parent) = root_node.parent {
             let parent = source.arena.get(parent as usize).ok_or(TransferError::InvalidTopology)?;
@@ -666,9 +684,14 @@ impl Document {
         }
         let mut ids = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        let mut pending = vec![root];
+        let mut pending = if children_only {
+            root_node.children.iter().rev().copied().collect()
+        } else {
+            vec![root]
+        };
+        let roots = pending.clone();
         while let Some(id) = pending.pop() {
-            if !seen.insert(id) { return Err(TransferError::InvalidTopology); }
+            if (children_only && id == root) || !seen.insert(id) { return Err(TransferError::InvalidTopology); }
             let node = source.arena.get(id as usize).ok_or(TransferError::InvalidTopology)?;
             if matches!(node.kind, NodeKind::Transferred | NodeKind::Document) {
                 return Err(TransferError::InvalidTopology);
@@ -689,19 +712,26 @@ impl Document {
                 pending.push(content);
             }
         }
-        if root_node.parent.is_some_and(|parent| seen.contains(&parent)) {
+        if roots.iter().any(|&id| {
+            if children_only { source.parent(id) != Some(root) }
+            else { root_node.parent.is_some_and(|parent| seen.contains(&parent)) }
+        }) {
             return Err(TransferError::InvalidTopology);
         }
-        let last = self.arena.len().checked_add(ids.len()).and_then(|n| n.checked_sub(1)).ok_or(TransferError::Capacity)?;
+        let total = ids.len() + usize::from(children_only);
+        let last = self.arena.len().checked_add(total).and_then(|n| n.checked_sub(1)).ok_or(TransferError::Capacity)?;
         u32::try_from(last).map_err(|_| TransferError::Capacity)?;
-        self.arena.try_reserve(ids.len()).map_err(|_| TransferError::Capacity)?;
+        self.arena.try_reserve(total).map_err(|_| TransferError::Capacity)?;
         let pending_count = source.pending_toggle_tasks.iter().filter(|(node, _, _)| seen.contains(node)).count();
         self.pending_toggle_tasks.try_reserve(pending_count).map_err(|_| TransferError::Capacity)?;
+        let start = self.arena.len() + usize::from(children_only);
         let nodes: BTreeMap<NodeId, NodeId> = ids.iter().enumerate()
-            .map(|(index, &id)| (id, (self.arena.len() + index) as NodeId)).collect();
-        let new_root = nodes[&root];
+            .map(|(index, &id)| (id, (start + index) as NodeId)).collect();
+        let new_root = if children_only { self.create_document_fragment() } else { nodes[&root] };
 
-        source.detach(root);
+        for &id in roots.iter().rev() {
+            source.detach(id);
+        }
         for &id in &ids {
             let mut node = std::mem::replace(&mut source.arena[id as usize], Node {
                 kind: NodeKind::Transferred, parent: None, children: Vec::new(),
@@ -709,6 +739,11 @@ impl Document {
             node.parent = if id == root { None } else { node.parent.map(|parent| nodes[&parent]) };
             for child in &mut node.children { *child = nodes[child]; }
             self.arena.push(node);
+        }
+        if children_only {
+            for &id in roots.iter().rev() {
+                self.link_child_before(new_root, nodes[&id], None);
+            }
         }
         for &id in &ids {
             let mapped = nodes[&id];
@@ -1087,17 +1122,42 @@ impl Document {
             .find(|&c| self.is_element(c))
     }
 
-    /// Check the document's child sequence after a same-document append.
-    pub fn can_append_document_child(&self, child: NodeId) -> bool {
-        let appended = if self.is_document_fragment(child) {
-            self.children(child)
+    /// Inclusive ancestry across ordinary children, shadow hosts, and template content hosts.
+    pub fn is_host_including_descendant(&self, mut node: NodeId, ancestor: NodeId) -> bool {
+        loop {
+            if node == ancestor { return true; }
+            let parent = self.parent(node).or_else(|| self.shadow_host(node)).or_else(|| {
+                self.template_contents.iter().find_map(|(&host, &content)| (content == node).then_some(host))
+            });
+            let Some(parent) = parent else { return false };
+            node = parent;
+        }
+    }
+
+    /// Check the document's child sequence before inserting a local or foreign node.
+    pub fn can_insert_document_child(
+        &self, source: Option<&Document>, child: NodeId, reference: Option<NodeId>,
+    ) -> bool {
+        let same_document = source.is_none();
+        let source = source.unwrap_or(self);
+        let inserted = if source.is_document_fragment(child) {
+            source.children(child)
         } else {
             std::slice::from_ref(&child)
         };
+        let children = self.children(DOCUMENT_NODE);
+        let index = reference.map_or(children.len(), |reference| {
+            children.iter().position(|&node| node == reference).expect("validated reference")
+        });
+        let existing = |&node: &NodeId| {
+            (!(same_document && node == child)).then(|| self.kind(node))
+        };
         let mut element = false;
         let mut doctype = false;
-        self.children(DOCUMENT_NODE).iter().copied().filter(|&node| node != child)
-            .chain(appended.iter().copied()).all(|node| match self.kind(node) {
+        children[..index].iter().filter_map(existing)
+            .chain(inserted.iter().map(|&node| source.kind(node)))
+            .chain(children[index..].iter().filter_map(existing))
+            .all(|kind| match kind {
                 NodeKind::Element { .. } if !element => {
                     element = true;
                     true

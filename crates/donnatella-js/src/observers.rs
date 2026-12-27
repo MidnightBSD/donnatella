@@ -257,7 +257,7 @@ fn intersection_observer_ctor(
     if let Some(options) = args.get(1).and_then(|o| o.as_object()) {
         let root_value = options.get(js_string!("root"), ctx)?;
         if !root_value.is_null_or_undefined() {
-            root = js_to_node_in(&root_value, &cap.host, ctx);
+            root = js_to_node_in(&root_value, &cap.host, ctx).map(|node| cap.host.node_identity(node));
         }
         let margin = options.get(js_string!("rootMargin"), ctx)?;
         if let Some(s) = margin.as_string() {
@@ -283,10 +283,11 @@ fn intersection_observer_ctor(
         }
     }
     let observer = observer_object(ctx, "intersection");
-    let root_value = match root {
-        Some(n) => crate::bindings::element_obj(&cap.host, n, ctx)
-            .map(JsValue::from)
-            .unwrap_or(JsValue::null()),
+    let root_value = match &root {
+        Some(identity) => {
+            let location = identity.location();
+            crate::bindings::element_obj(&location.host, location.node, ctx)?.into()
+        }
         None => JsValue::null(),
     };
     observer.create_data_property_or_throw(js_string!("root"), root_value, ctx)?;

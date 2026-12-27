@@ -741,8 +741,9 @@ fn title_text(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsV
 }
 
 fn set_title_text(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let (host, node) = receiver(this, Interface::Title, ctx)?;
+    receiver(this, Interface::Title, ctx)?;
     let text = args.first().unwrap_or(&JsValue::undefined()).to_string(ctx)?.to_std_string_escaped();
+    let (host, node) = receiver(this, Interface::Title, ctx)?;
     host.doc.borrow_mut().set_text_content(node, &text);
     host.mark_dirty();
     Ok(JsValue::undefined())
