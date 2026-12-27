@@ -3106,3 +3106,46 @@ fn shadow_event_path_survives_mutation_and_rejects_recursive_dispatch() {
     "#).unwrap();
     assert!(ok.to_boolean());
 }
+
+#[test]
+fn shadow_related_targets_are_retargeted_and_truncate_dispatch() {
+    let mut engine = engine_with("<div id=first></div><div id=second></div>");
+    let ok = engine.eval(r#"
+        const first = document.getElementById('first');
+        const second = document.getElementById('second');
+        const a = first.attachShadow({mode: 'closed'});
+        const b = second.attachShadow({mode: 'closed'});
+        a.innerHTML = '<button id="firstTarget"></button>';
+        b.innerHTML = '<button id="secondTarget"></button>';
+        const one = a.getElementById('firstTarget');
+        const two = b.getElementById('secondTarget');
+        const seen = [];
+        document.addEventListener('over', event => {
+            seen.push(event.target === first && event.relatedTarget === second && window.event === event);
+        });
+        class Transition extends MouseEvent {}
+        const over = new Transition('over', {
+            bubbles: true, composed: true, relatedTarget: two, shiftKey: true, button: 2
+        });
+        const initialized = over instanceof Transition && over instanceof MouseEvent &&
+            over instanceof UIEvent && over instanceof Event && over.relatedTarget === two &&
+            over.button === 2 && over.getModifierState('Shift') && !over.isTrusted &&
+            Object.getPrototypeOf(MouseEvent) === UIEvent;
+        one.dispatchEvent(over);
+        const retargeted = over.target === first && over.relatedTarget === second && window.event === undefined;
+        two.addEventListener('over', event => seen.push(event.relatedTarget === second && window.event === undefined));
+        two.dispatchEvent(over);
+
+        const wheel = new WheelEvent('wheel', {deltaX: 1.5, deltaMode: WheelEvent.DOM_DELTA_LINE});
+        const focus = new FocusEvent('focusin', {relatedTarget: one});
+        const invalid = (() => {
+            try { new FocusEvent('focus', {relatedTarget: {}}); } catch (error) { return error instanceof TypeError; }
+            return false;
+        })();
+        initialized && retargeted && seen.join(',') === 'true,true' &&
+            over.target === null && over.relatedTarget === null &&
+            wheel instanceof MouseEvent && wheel.deltaX === 1.5 && wheel.deltaMode === 1 &&
+            focus instanceof UIEvent && focus.relatedTarget === one && invalid
+    "#).unwrap();
+    assert!(ok.to_boolean());
+}

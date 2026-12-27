@@ -15,6 +15,8 @@ mod input_numeric;
 mod picker;
 mod selection;
 mod shadow;
+mod ui_events;
+pub(crate) use ui_events::RelatedEvent;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -240,7 +242,7 @@ pub struct ElementData {
 #[derive(Trace, Finalize, JsData)]
 struct DocumentData(Cap);
 
-fn node_location(value: &JsValue, ctx: &mut Context) -> Option<NodeLocation> {
+pub(crate) fn node_location(value: &JsValue, ctx: &mut Context) -> Option<NodeLocation> {
     if let Some(document) = value.as_object().and_then(|object| {
         object.downcast_ref::<DocumentData>().map(|data| data.0.host.clone())
     }) {
@@ -2892,28 +2894,7 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
         .length(length)
         .constructor(true)
         .build();
-        function.define_property_or_throw(
-            js_string!("prototype"),
-            PropertyDescriptor::builder().value(proto.clone()).build(),
-            ctx,
-        )?;
-        proto.define_property_or_throw(
-            js_string!("constructor"),
-            PropertyDescriptor::builder()
-                .value(function.clone())
-                .writable(true)
-                .configurable(true)
-                .build(),
-            ctx,
-        )?;
-        proto.define_property_or_throw(
-            boa_engine::symbol::JsSymbol::to_string_tag(),
-            PropertyDescriptor::builder()
-                .value(js_string!(name))
-                .configurable(true)
-                .build(),
-            ctx,
-        )?;
+        install_event_constructor(name, proto, &function, ctx)?;
         if name == "Event" {
             for (name, phase) in [("NONE", 0), ("CAPTURING_PHASE", 1), ("AT_TARGET", 2), ("BUBBLING_PHASE", 3)] {
                 let key = js_string!(name);
@@ -2922,14 +2903,42 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
                 proto.define_property_or_throw(key, descriptor, ctx)?;
             }
         }
-        ctx.register_global_property(
-            js_string!(name),
-            JsValue::from(function),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE,
-        )?;
     }
     crate::events::install_methods(&event_proto, ctx)?;
+    crate::events::install_window_event(ctx)?;
+    ui_events::install(ctx, cap, &event_proto)?;
     ctx.insert_data(EventPrototypes { event: event_proto, custom: custom_proto });
+    Ok(())
+}
+
+fn install_event_constructor(name: &str, proto: &JsObject, function: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    function.define_property_or_throw(
+        js_string!("prototype"),
+        PropertyDescriptor::builder().value(proto.clone()).build(),
+        ctx,
+    )?;
+    proto.define_property_or_throw(
+        js_string!("constructor"),
+        PropertyDescriptor::builder()
+            .value(function.clone())
+            .writable(true)
+            .configurable(true)
+            .build(),
+        ctx,
+    )?;
+    proto.define_property_or_throw(
+        boa_engine::symbol::JsSymbol::to_string_tag(),
+        PropertyDescriptor::builder()
+            .value(js_string!(name))
+            .configurable(true)
+            .build(),
+        ctx,
+    )?;
+    ctx.register_global_property(
+        js_string!(name),
+        JsValue::from(function.clone()),
+        Attribute::WRITABLE | Attribute::CONFIGURABLE,
+    )?;
     Ok(())
 }
 
@@ -2965,6 +2974,17 @@ fn build_event_object(
         ),
         None => JsObject::with_object_proto(ctx.intrinsics()),
     };
+    initialize_event(&ev, ctx, cap, ty, (bubbles, cancelable, composed))?;
+    if custom {
+        ev.create_data_property_or_throw(js_string!("detail"), detail, ctx)?;
+    }
+    Ok(JsValue::from(ev))
+}
+
+fn initialize_event(
+    ev: &JsObject, ctx: &mut Context, cap: &Cap, ty: &str, options: (bool, bool, bool),
+) -> JsResult2<()> {
+    let (bubbles, cancelable, composed) = options;
     ev.create_data_property_or_throw(js_string!("type"), JsValue::from(JsString::from(ty)), ctx)?;
     ev.create_data_property_or_throw(js_string!("bubbles"), JsValue::from(bubbles), ctx)?;
     ev.create_data_property_or_throw(js_string!("cancelable"), JsValue::from(cancelable), ctx)?;
@@ -3003,10 +3023,9 @@ fn build_event_object(
         nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
         ctx,
     )?;
-    if custom {
-        ev.create_data_property_or_throw(js_string!("detail"), detail, ctx)?;
-    }
-    Ok(JsValue::from(ev))
+    ev.define_property_or_throw(js_string!("isTrusted"),
+        PropertyDescriptor::builder().value(false).enumerable(true).build(), ctx)?;
+    Ok(())
 }
 
 fn event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

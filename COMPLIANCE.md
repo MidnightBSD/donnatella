@@ -1655,13 +1655,19 @@ matched 23. Both new matches cover border gaps.
   `composedPath()` for closed roots. The path is fixed for a dispatch even
   when a listener moves its target. GTK verified trusted clicks inside closed
   roots in both a top-level document and a same-origin iframe, with form
-  submission after the click. A focused harness at WPT revision `078ddfbdf`
-  passed 69 of 83 event cases across nine fixtures with explicit ID lookups
-  and equivalent `appendChild` calls where required. All 14 failures depend
-  on unavailable `MouseEvent` or `FocusEvent` constructors. Related-target
-  retargeting, `slotchange` dispatch, and integration of specialized events
-  such as `ToggleEvent` remain open. The 92 shadow reftests retained the same
-  29 passes.
+  submission after the click. Script-created `UIEvent`, `MouseEvent`,
+  `FocusEvent`, and `WheelEvent` objects use the event hierarchy.
+  `relatedTarget` retargets at each shadow boundary. If both endpoints
+  retarget to the same host, dispatch stops before that host. Legacy
+  `window.event` exposure follows the listener's original tree even if
+  its target moves during dispatch. GTK also verified scripted related-target
+  retargeting followed by a trusted click and form submission.
+  A focused harness at WPT revision `078ddfbdf` passed all 114 event cases
+  across eleven fixtures with explicit ID lookups, equivalent `appendChild`
+  calls, and a synchronous assertion shim. The 92 shadow reftests retained
+  the same 29 passes. Native focus and wheel events still need typed related
+  targets. Legacy UI event initializers, `slotchange` dispatch, and integration
+  of specialized events such as `ToggleEvent` remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

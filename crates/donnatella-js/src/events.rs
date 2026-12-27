@@ -10,7 +10,7 @@ use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsData, JsObject, JsResult, JsString, JsValue, NativeFunction, Source};
 use donnatella_dom::{Document, NodeId, ShadowMode, DOCUMENT_NODE};
 
-use crate::bindings::NodeIdentity;
+use crate::bindings::{NodeIdentity, RelatedEvent, node_location};
 use crate::host::DomHost;
 use crate::hashchange::WINDOW_TARGET;
 
@@ -141,6 +141,7 @@ fn is_composed_ui_event(kind: &str) -> bool {
 #[derive(Clone, Trace, Finalize)]
 struct PathMember {
     receiver: JsValue,
+    in_shadow: bool,
     closed_root: bool,
     closed_slot: bool,
 }
@@ -148,6 +149,7 @@ struct PathMember {
 struct PathStep {
     identity: Option<Rc<NodeIdentity>>,
     target: JsValue,
+    related: JsValue,
     at_target: bool,
 }
 
@@ -173,6 +175,31 @@ pub(crate) fn install_methods(object: &JsObject, ctx: &mut Context) -> JsResult<
             boa_engine::property::PropertyDescriptor::builder()
                 .value(function).writable(true).configurable(true).build(), ctx)?;
     }
+    Ok(())
+}
+
+pub(crate) fn install_window_event(ctx: &mut Context) -> JsResult<()> {
+    let getter = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(
+        |_, _, ctx| {
+            let Some(active) = ctx.get_data::<ActiveEvents>() else { return Ok(JsValue::undefined()) };
+            let events = active.0.borrow();
+            Ok(events.iter().rev().find(|entry| {
+                entry.path.get(entry.current).is_some_and(|member| !member.in_shadow)
+            }).map_or_else(JsValue::undefined, |entry| entry.event.clone().into()))
+        },
+    )).name(js_string!("get event")).build();
+    let setter = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(
+        |this, args, ctx| {
+            if let Some(window) = this.as_object() {
+                window.create_data_property_or_throw(js_string!("event"),
+                    args.first().cloned().unwrap_or_default(), ctx)?;
+            }
+            Ok(JsValue::undefined())
+        },
+    )).name(js_string!("set event")).length(1).build();
+    ctx.global_object().define_property_or_throw(js_string!("event"),
+        boa_engine::property::PropertyDescriptor::builder().get(getter).set(setter)
+            .enumerable(true).configurable(true).build(), ctx)?;
     Ok(())
 }
 
@@ -217,11 +244,11 @@ fn composed_path(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<J
     Ok(JsArray::from_iter(result, ctx).into())
 }
 
-fn retarget(doc: &Document, mut target: NodeId, receiver: NodeId) -> NodeId {
+fn retarget(doc: &Document, mut target: NodeId, receiver: Option<NodeId>) -> NodeId {
     loop {
         let root = doc.tree_root(target);
         let Some(host) = doc.shadow_host(root) else { return target };
-        if doc.is_shadow_including_descendant(receiver, root) {
+        if receiver.is_some_and(|node| doc.is_shadow_including_descendant(node, root)) {
             return target;
         }
         target = host;
@@ -233,55 +260,110 @@ fn is_closed_root(doc: &Document, node: NodeId) -> bool {
         .is_some_and(|root| root.options.mode == ShadowMode::Closed)
 }
 
+struct EventPath {
+    steps: Vec<PathStep>,
+    members: Vec<PathMember>,
+    clear_targets: bool,
+}
+
 fn event_path(
-    host: &Rc<DomHost>, original: NodeId, kind: &str, composed: bool, ctx: &mut Context,
-) -> JsResult<(Vec<PathStep>, Vec<PathMember>, JsValue)> {
+    host: &Rc<DomHost>, original: NodeId, kind: &str, composed: bool, mut related_value: JsValue,
+    ctx: &mut Context,
+) -> JsResult<EventPath> {
+    let mut related_node = None;
+    if let Some(location) = node_location(&related_value, ctx) {
+        if original == WINDOW_TARGET || !Rc::ptr_eq(host, &location.host) {
+            let adjusted = retarget(&location.host.doc.borrow(), location.node, None);
+            related_value = target_object(ctx, &location.host, adjusted)?;
+        } else {
+            related_node = Some(location.node);
+        }
+    }
     if original == WINDOW_TARGET {
         let window = JsValue::from(ctx.global_object());
-        return Ok((
-            vec![PathStep { identity: None, target: window.clone(), at_target: true }],
-            vec![PathMember { receiver: window.clone(), closed_root: false, closed_slot: false }],
-            window,
-        ));
+        return Ok(EventPath {
+            steps: vec![PathStep {
+                identity: None, target: window.clone(), related: related_value, at_target: true,
+            }],
+            members: vec![PathMember { receiver: window, in_shadow: false, closed_root: false, closed_slot: false }],
+            clear_targets: false,
+        });
     }
+
     // Snapshot the route and retargeting before any callbacks can move nodes.
     let doc = host.doc.borrow();
     let has_shadows = doc.has_shadow_roots();
+    let adjust_related = |receiver| related_node.map(|related| {
+        if has_shadows { retarget(&doc, related, receiver) } else { related }
+    });
+    let mut related = adjust_related(Some(original));
+    if related == Some(original) && related_node != related {
+        return Ok(EventPath { steps: Vec::new(), members: Vec::new(), clear_targets: false });
+    }
     let original_root = doc.tree_root(original);
     let mut node = original;
     let mut target = original;
+    let mut last_target_related = related;
     let (mut at_target, mut closed_slot) = (true, false);
     let mut nodes = Vec::new();
     loop {
-        let closed_root = has_shadows && is_closed_root(&doc, node);
-        nodes.push((node, target, at_target, closed_root, closed_slot));
+        let in_shadow = has_shadows && doc.shadow_host(doc.tree_root(node)).is_some();
+        let closed_root = in_shadow && is_closed_root(&doc, node);
+        nodes.push((node, target, related, at_target, in_shadow, closed_root, closed_slot));
         let slot = has_shadows.then(|| doc.assigned_slot(node)).flatten();
         let parent = slot.or_else(|| doc.parent(node)).or_else(|| {
             (composed || node != original_root).then(|| doc.shadow_host(node)).flatten()
         });
         let Some(parent) = parent else { break };
-        let adjusted = if has_shadows { retarget(&doc, target, parent) } else { target };
+        let adjusted = if has_shadows { retarget(&doc, target, Some(parent)) } else { target };
+        let parent_related = adjust_related(Some(parent));
         at_target = target != adjusted;
+        if at_target {
+            // Moving within one shadow tree cannot produce a transition at
+            // its host when both retargeted endpoints are the host.
+            if parent_related == Some(parent) { break; }
+            last_target_related = parent_related;
+        }
+        related = parent_related;
         target = adjusted;
         closed_slot = slot.is_some_and(|slot| is_closed_root(&doc, doc.tree_root(slot)));
         node = parent;
     }
-    let clear_target = has_shadows && doc.shadow_host(doc.tree_root(target)).is_some();
+    let clear_targets = has_shadows && [Some(target), last_target_related].into_iter().flatten()
+        .any(|node| doc.shadow_host(doc.tree_root(node)).is_some());
+    let window_related = adjust_related(None);
     drop(doc);
+
+    let resolve_related = |related: Option<NodeId>, ctx: &mut Context| related.map_or_else(
+        || Ok(related_value.clone()), |node| target_object(ctx, host, node),
+    );
     let mut members = Vec::new();
     let mut steps = Vec::new();
-    for (node, target, at_target, closed_root, closed_slot) in nodes {
-        members.push(PathMember { receiver: target_object(ctx, host, node)?, closed_root, closed_slot });
-        steps.push(PathStep { identity: Some(host.node_identity(node)), target: target_object(ctx, host, target)?, at_target });
+    for (node, target, related, at_target, in_shadow, closed_root, closed_slot) in nodes {
+        members.push(PathMember {
+            receiver: target_object(ctx, host, node)?, in_shadow, closed_root, closed_slot,
+        });
+        steps.push(PathStep {
+            identity: Some(host.node_identity(node)), target: target_object(ctx, host, target)?,
+            related: resolve_related(related, ctx)?, at_target,
+        });
     }
-    let target = steps.last().expect("event path includes its target").target.clone();
     if node == DOCUMENT_NODE && kind != "load" {
         members.push(PathMember {
-            receiver: ctx.global_object().into(), closed_root: false, closed_slot: false,
+            receiver: ctx.global_object().into(), in_shadow: false, closed_root: false, closed_slot: false,
         });
-        steps.push(PathStep { identity: None, target: target.clone(), at_target: false });
+        steps.push(PathStep {
+            identity: None, target: target_object(ctx, host, target)?,
+            related: resolve_related(window_related, ctx)?, at_target: false,
+        });
     }
-    Ok((steps, members, if clear_target { JsValue::null() } else { target }))
+    Ok(EventPath { steps, members, clear_targets })
+}
+
+fn set_related(event: &JsObject, value: JsValue) {
+    if let Some(data) = event.downcast_ref::<RelatedEvent>() {
+        *data.related.borrow_mut() = value;
+    }
 }
 
 pub(crate) fn dispatch_object(
@@ -296,13 +378,21 @@ pub(crate) fn dispatch_object(
     let kind = event.get(js_string!("type"), ctx)?.to_string(ctx)?.to_std_string_escaped();
     let bubbles = event.get(js_string!("bubbles"), ctx)?.to_boolean();
     let composed = event.get(js_string!("composed"), ctx)?.to_boolean();
-    let (steps, path, final_target) = event_path(host, node, &kind, composed, ctx)?;
-    let active = ActiveDispatch { event: event.clone(), path, current: 0, stop_immediately: false };
+    let related = event.downcast_ref::<RelatedEvent>()
+        .map_or_else(JsValue::null, |data| data.related.borrow().clone());
+    let EventPath { steps, members, clear_targets } = event_path(host, node, &kind, composed, related, ctx)?;
+    let active = ActiveDispatch { event: event.clone(), path: members, current: 0, stop_immediately: false };
     active_events(ctx).0.borrow_mut().push(active);
     let result = invoke_path(ctx, host, &steps, event, &kind, bubbles);
     active_events(ctx).0.borrow_mut().pop();
     result?;
-    event.set(js_string!("target"), final_target, true, ctx)?;
+    if clear_targets {
+        event.set(js_string!("target"), JsValue::null(), true, ctx)?;
+        set_related(event, JsValue::null());
+    } else if let Some(step) = steps.iter().rfind(|step| bubbles || step.at_target) {
+        event.set(js_string!("target"), step.target.clone(), true, ctx)?;
+        set_related(event, step.related.clone());
+    }
     event.set(js_string!("currentTarget"), JsValue::null(), true, ctx)?;
     event.set(js_string!("eventPhase"), 0, true, ctx)?;
     event.set(js_string!("cancelBubble"), false, true, ctx)?;
@@ -331,6 +421,7 @@ fn invoke_path(
             };
             event.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
             event.set(js_string!("target"), step.target.clone(), true, ctx)?;
+            set_related(event, step.related.clone());
             let phase = if step.at_target { 2 } else if capture { 1 } else { 3 };
             event.set(js_string!("eventPhase"), phase, true, ctx)?;
             let location = step.identity.as_ref().map(|identity| identity.location());
