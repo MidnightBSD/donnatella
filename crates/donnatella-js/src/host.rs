@@ -141,6 +141,7 @@ pub struct DomHost {
     pub(crate) opaque_origin: Cell<bool>,
     #[unsafe_ignore_trace]
     pub(crate) track_loads: crate::bindings::text_tracks::loading::TrackLoads,
+    pub(crate) playback: crate::bindings::media_playback::Playback,
     #[unsafe_ignore_trace]
     pub(crate) forms_allowed: Cell<bool>,
     #[unsafe_ignore_trace]
@@ -328,6 +329,7 @@ impl DomHost {
             has_browsing_context: Cell::new(false),
             opaque_origin: Cell::new(false),
             track_loads: Default::default(),
+            playback: Default::default(),
             forms_allowed: Cell::new(true),
             form_submitter: RefCell::new(None),
             activation_time: Cell::new(None),

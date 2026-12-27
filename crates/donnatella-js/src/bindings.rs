@@ -6,6 +6,7 @@ mod output;
 mod token_list;
 mod table;
 pub(crate) mod text_tracks;
+pub(crate) mod media_playback;
 mod geometry;
 mod validation;
 mod file_list;
@@ -3102,6 +3103,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     // Event.prototype).
     install_event_interfaces(ctx, &cap)?;
     text_tracks::install(ctx, &cap)?;
+    media_playback::install(ctx)?;
     crate::toggle_event::install(ctx)?;
     crate::hashchange::install(ctx)?;
     crate::popstate::install(ctx)?;

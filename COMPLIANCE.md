@@ -1207,6 +1207,16 @@ request replaced it or the original element or source changed. The browser feeds
 It honors initial `muted` and `loop` attributes. Playback is stopped
 when leaving the page. Only one player per page is active at a time.
 
+In the GTK browser's top-level document, scripts can call `play()` and
+`pause()` on media elements with or without native controls. A play promise
+settles when the native pipeline starts or reports a startup failure.
+Pausing aborts pending play promises, and resuming uses the existing player.
+Scripts can read `paused`, `currentTime`, `duration`, and `ended`. Native
+playback dispatches `durationchange`, `loadedmetadata`, `play`, `playing`,
+`pause`, periodic `timeupdate`, and `ended` events. A video-only GTK check
+covered a failed fetch, a play canceled before fetching, multiple play
+promises for the same request, pause, resume, and end of playback.
+
 The browser and headless renderer show a decoded `poster` before the first
 video frame. Poster URLs resolve through the document base, including script
 updates via `video.poster`. The poster provides intrinsic size until video
@@ -1317,11 +1327,10 @@ position alignment, and region anchors. A separate video-only GTK pixel
 check verified built-in colors and file-scoped cue selectors on two
 tracks and confirmed that a CSS import issued no request. A video-only GTK
 check also verified linked document CSS, video selector scoping, screen
-media queries, and an inline style update while paused. WPT visual reftests
-still depend on scripted playback, and shared `EventTarget` prototype
-support remains open. Scripted playback, media timing events
-such as `timeupdate`, autoplay, streaming manifests, parallel playback,
-and seeking controls remain open.
+media queries, and an inline style update while paused. Full WPT visual
+reftests still need autoplay and other media and cue behavior. Shared
+`EventTarget` prototype support, `currentTime` assignment and seeking
+controls, streaming manifests, and parallel playback remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).

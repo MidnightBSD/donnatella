@@ -20,11 +20,12 @@ pub(crate) struct Request {
     kind: Kind,
     muted: bool,
     looped: bool,
+    pub(crate) controls: bool,
 }
 
 impl Request {
     pub(crate) fn current(&self, doc: &Document) -> Option<Self> {
-        let current = request(doc, self.node)?;
+        let current = resolve_request(doc, self.node)?;
         self.same_resource(&current).then_some(current)
     }
 
@@ -68,6 +69,21 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
     if node != initial && !doc.is_html_element(node, "object") {
         return None;
     }
+    let request = resolve_request(doc, node)?;
+    request.controls.then_some(request)
+}
+
+pub(crate) fn scripted_request(doc: &Document, node: NodeId) -> Option<Request> {
+    if !doc.is_html_element(node, "video") && !doc.is_html_element(node, "audio") {
+        return None;
+    }
+    resolve_request(doc, node)
+}
+
+fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
+    if !doc.is_live_node(node) || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE) {
+        return None;
+    }
     let embedded = doc.is_html_element(node, "object") || doc.is_html_element(node, "embed");
     let kind = if doc.is_html_element(node, "video") {
         Kind::Video
@@ -78,9 +94,6 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
     } else {
         return None;
     };
-    if !embedded && !doc.has_attribute(node, "controls") {
-        return None;
-    }
     let origin = Url::parse(doc.url.as_deref()?).ok()?;
     let base = donnatella_render::resolve_document_base(doc, Some(&origin)).unwrap_or_else(|| origin.clone());
     let source = |value: &str| {
@@ -118,6 +131,7 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
         kind,
         muted: doc.has_attribute(node, "muted"),
         looped: doc.has_attribute(node, "loop"),
+        controls: embedded || doc.has_attribute(node, "controls"),
     })
 }
 
@@ -201,10 +215,17 @@ fn attach_source(source: &AppSrc, bytes: Arc<[u8]>) {
     );
 }
 
+pub(crate) struct PlayResult {
+    pub(crate) node: NodeId,
+    pub(crate) id: u64,
+    pub(crate) result: Result<(), (&'static str, String)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ClockSample {
     pub(crate) request: Arc<Request>,
     pub(crate) seconds: f64,
+    pub(crate) duration: Option<f64>,
     pub(crate) playing: bool,
     pub(crate) ended: bool,
 }
@@ -212,7 +233,7 @@ pub(crate) struct ClockSample {
 impl ClockSample {
     pub(crate) fn same_state(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.request, &other.request) && self.seconds == other.seconds
-            && self.playing == other.playing && self.ended == other.ended
+            && self.duration == other.duration && self.playing == other.playing && self.ended == other.ended
     }
 }
 
@@ -223,6 +244,7 @@ pub(crate) struct Player {
     pub(crate) bounds: [f64; 4],
     pub(crate) texture: Option<gdk::MemoryTexture>,
     pub(crate) playing: bool,
+    pub(crate) controls: bool,
     kind: Kind,
     looped: bool,
     ended: bool,
@@ -270,6 +292,7 @@ impl Player {
             bounds,
             texture: None,
             playing: false,
+            controls: request.controls,
             kind: request.kind,
             looped: request.looped,
             ended: false,
@@ -285,21 +308,28 @@ impl Player {
     }
 
     pub(crate) fn toggle(&mut self) -> Result<(), String> {
-        if self.ended {
+        self.set_playing(!self.playing)
+    }
+
+    pub(crate) fn set_playing(&mut self, playing: bool) -> Result<(), String> {
+        if playing == self.playing {
+            return Ok(());
+        }
+        if playing && self.ended {
             self.pipeline
                 .seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::ZERO)
                 .map_err(|error| error.to_string())?;
             self.ended = false;
         }
-        let next = if self.playing {
-            gst::State::Paused
-        } else {
+        let next = if playing {
             gst::State::Playing
+        } else {
+            gst::State::Paused
         };
         self.pipeline
             .set_state(next)
             .map_err(|error| error.to_string())?;
-        self.playing = !self.playing;
+        self.playing = playing;
         Ok(())
     }
 
@@ -330,7 +360,9 @@ impl Player {
                 viewport.x, viewport.y, viewport.width, viewport.height,
             ));
         }
-        let bar = if self.kind == Kind::Audio {
+        let bar = if !self.controls {
+            0.0
+        } else if self.kind == Kind::Audio {
             height
         } else {
             height.min(28.0)
@@ -340,6 +372,10 @@ impl Player {
             if let Some(captions) = &self.captions {
                 captions.paint(snapshot, widget, viewport, captions::Rect { x, y: top, width, height: bar });
             }
+        }
+        if !self.controls {
+            snapshot.pop();
+            return;
         }
         snapshot.append_color(
             &gdk::RGBA::new(0.12, 0.12, 0.12, 0.82),
@@ -360,8 +396,9 @@ impl Player {
     pub(crate) fn clock(&self) -> Option<ClockSample> {
         self.position.map(|position| ClockSample {
             request: self.request.clone(),
-            seconds: position.nseconds() as f64 / 1_000_000_000.0,
-            playing: self.playing,
+            seconds: position.seconds_f64(),
+            duration: self.pipeline.query_duration::<gst::ClockTime>().map(|time| time.seconds_f64()),
+            playing: self.playing && self.pipeline.current_state() == gst::State::Playing,
             ended: self.ended,
         })
     }

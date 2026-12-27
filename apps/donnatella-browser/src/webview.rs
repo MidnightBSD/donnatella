@@ -95,6 +95,10 @@ pub struct WebViewImp {
     media: RefCell<Option<crate::media::Player>>,
     #[cfg(feature = "media")]
     media_request: RefCell<Option<Arc<crate::media::Request>>>,
+    #[cfg(feature = "media")]
+    pending_play: RefCell<Option<(Arc<crate::media::Request>, u64)>>,
+    #[cfg(feature = "media")]
+    play_results: RefCell<Vec<crate::media::PlayResult>>,
     table_models: RefCell<Vec<Table>>,
     table_widgets: RefCell<Vec<TableWidget>>,
     pub content_height: Cell<i32>,
@@ -121,6 +125,10 @@ impl Default for WebViewImp {
             media: RefCell::new(None),
             #[cfg(feature = "media")]
             media_request: RefCell::new(None),
+            #[cfg(feature = "media")]
+            pending_play: RefCell::new(None),
+            #[cfg(feature = "media")]
+            play_results: RefCell::new(Vec::new()),
             table_models: RefCell::default(),
             table_widgets: RefCell::default(),
             content_height: Cell::new(0),
@@ -394,14 +402,71 @@ impl WebView {
     pub(crate) fn clear_media(&self) {
         self.imp().media.take();
         self.imp().media_request.take();
+        self.imp().pending_play.take();
+        self.imp().play_results.take();
         self.queue_draw();
+    }
+
+    pub(crate) fn begin_script_play(&self, request: &Arc<crate::media::Request>, id: u64) -> bool {
+        self.complete_play_if(|_| true, Err(("AbortError", "Playback was superseded".into())));
+        self.imp().pending_play.replace(Some((request.clone(), id)));
+        let mut media = self.imp().media.borrow_mut();
+        if let Some(player) = media.as_mut().filter(|player| player.request.same_resource(request)) {
+            self.imp().media_request.take();
+            if let Err(error) = player.set_playing(true) {
+                self.fail_play(request, "NotSupportedError", error);
+            }
+            return false;
+        }
+        drop(media);
+        self.begin_media_request(request)
+    }
+
+    pub(crate) fn script_pause(&self, node: donnatella_dom::NodeId) {
+        self.complete_play_if(|request| request.node == node,
+            Err(("AbortError", "Playback was interrupted by pause()".into())));
+        let mut pending = self.imp().media_request.borrow_mut();
+        if pending.as_ref().is_some_and(|request| request.node == node) {
+            pending.take();
+        }
+        if let Some(player) = self.imp().media.borrow_mut().as_mut().filter(|player| player.request.node == node) {
+            if player.set_playing(false).is_ok() {
+                self.queue_draw();
+            }
+        }
+    }
+
+    pub(crate) fn fail_play(&self, request: &crate::media::Request, name: &'static str, message: String) {
+        self.complete_play_if(|pending| pending.same_resource(request), Err((name, message)));
+    }
+
+    fn complete_play_if(
+        &self, matches: impl FnOnce(&crate::media::Request) -> bool,
+        result: Result<(), (&'static str, String)>,
+    ) {
+        let mut pending = self.imp().pending_play.borrow_mut();
+        if pending.as_ref().is_some_and(|(request, _)| matches(request)) {
+            let (request, id) = pending.take().expect("matched pending play");
+            self.imp().play_results.borrow_mut().push(crate::media::PlayResult {
+                node: request.node, id, result,
+            });
+        }
+    }
+
+    pub(crate) fn take_play_results(&self) -> Vec<crate::media::PlayResult> {
+        self.imp().play_results.take()
     }
 
     pub(crate) fn toggle_media(&self, request: &crate::media::Request) -> Result<Option<bool>, String> {
         let mut media = self.imp().media.borrow_mut();
         if let Some(player) = media.as_mut().filter(|player| player.request.same_resource(request)) {
             self.imp().media_request.take();
+            self.complete_play_if(|current| !current.same_resource(request),
+                Err(("AbortError", "Playback was superseded".into())));
             player.toggle()?;
+            if !player.playing {
+                self.fail_play(request, "AbortError", "Playback was paused".into());
+            }
             self.queue_draw();
             Ok(Some(player.playing))
         } else {
@@ -411,9 +476,11 @@ impl WebView {
 
     pub(crate) fn begin_media_request(&self, request: &Arc<crate::media::Request>) -> bool {
         let mut pending = self.imp().media_request.borrow_mut();
-        if pending.as_ref() == Some(request) {
+        if pending.as_ref().is_some_and(|current| current.same_resource(request)) {
             return false;
         }
+        self.complete_play_if(|current| !current.same_resource(request),
+            Err(("AbortError", "Playback was superseded".into())));
         *pending = Some(request.clone());
         true
     }
@@ -440,13 +507,20 @@ impl WebView {
     }
 
     pub(crate) fn sync_media_element(
-        &self, current: impl FnOnce(&crate::media::Request) -> Option<[f64; 4]>,
+        &self, current: impl Fn(&crate::media::Request) -> Option<([f64; 4], bool)>,
     ) {
+        let mut pending = self.imp().media_request.borrow_mut();
+        if let Some(request) = pending.as_ref().filter(|request| current(request).is_none()) {
+            self.fail_play(request, "AbortError", "The media source changed".into());
+            pending.take();
+        }
         let mut media = self.imp().media.borrow_mut();
         if let Some(player) = media.as_mut() {
-            if let Some(bounds) = current(&player.request) {
+            if let Some((bounds, controls)) = current(&player.request) {
                 player.bounds = bounds;
+                player.controls = controls;
             } else {
+                self.fail_play(&player.request, "AbortError", "The media source changed".into());
                 media.take();
             }
             self.queue_draw();
@@ -460,12 +534,17 @@ impl WebView {
             Ok(true) => self.queue_draw(),
             Ok(false) => (),
             Err(error) => {
+                self.fail_play(&player.request, "NotSupportedError", error.clone());
                 media.take();
                 self.queue_draw();
                 return Err(error);
             }
         }
-        Ok(player.clock())
+        let clock = player.clock();
+        if clock.as_ref().is_some_and(|sample| sample.playing || sample.ended) {
+            self.complete_play_if(|request| request.same_resource(&player.request), Ok(()));
+        }
+        Ok(clock)
     }
 
     pub(crate) fn show_captions(

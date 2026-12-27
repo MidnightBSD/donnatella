@@ -45,6 +45,7 @@ use boa_engine::{js_string, Context, JsError, JsResult, JsValue, Module, Source}
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
+pub use bindings::media_playback::{MediaCommand, MediaPosition};
 pub use host::{DomHost, ImageRequest, Loader};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryState};
 pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
@@ -288,6 +289,25 @@ impl JsEngine {
     ) -> JsResult<bool> {
         let sample = position.map(|seconds| bindings::text_tracks::playback::Sample { node, seconds, playing, ended });
         bindings::text_tracks::playback::update(&self.host, sample, &mut self.ctx)
+    }
+
+    /// Connect HTMLMediaElement controls to the embedding browser.
+    pub fn enable_native_media(&self) {
+        self.host.playback.enabled.set(true);
+    }
+
+    pub fn take_media_commands(&self) -> Vec<MediaCommand> {
+        std::mem::take(&mut *self.host.playback.commands.borrow_mut())
+    }
+
+    pub fn finish_media_play(
+        &mut self, node: NodeId, id: u64, result: Result<(), (&str, &str)>,
+    ) -> JsResult<()> {
+        bindings::media_playback::finish(&self.host, node, id, result, &mut self.ctx)
+    }
+
+    pub fn update_media_position(&mut self, node: NodeId, position: Option<MediaPosition>) -> JsResult<()> {
+        bindings::media_playback::update(&self.host, node, position, &mut self.ctx)
     }
 
     /// Snapshot the currently visible WebVTT cues for a native video overlay.

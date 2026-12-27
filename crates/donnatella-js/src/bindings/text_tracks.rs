@@ -220,7 +220,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap) -> JsResult2<()> {
     Ok(())
 }
 
-fn accessor(
+pub(super) fn accessor(
     object: &JsObject,
     name: &str,
     get: NativeFunction,
@@ -240,7 +240,7 @@ fn accessor(
     define_accessor(object, name, get.into(), set, ctx)
 }
 
-fn add_method(
+pub(super) fn add_method(
     prototype: &JsObject,
     name: &str,
     length: usize,
