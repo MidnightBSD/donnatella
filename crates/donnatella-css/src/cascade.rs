@@ -290,6 +290,16 @@ impl StyleEngine {
                 }
             }
             let parent_style = doc.parent(el).and_then(|parent| out.get(&parent));
+            // custom properties inherit by default; the parent's values are
+            // already resolved (elements are processed in tree order)
+            if let Some(parent_cs) = parent_style {
+                for (k, v) in &parent_cs.props {
+                    if k.starts_with("--") {
+                        cs.props.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            resolve_variables(&mut cs.props, parent_style);
             resolve_inherited_keywords(&mut cs, parent_style);
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
@@ -325,6 +335,14 @@ impl StyleEngine {
                 // Markers inherit the item's resolved font and color in
                 // box construction, where relative lengths are already known.
                 if pe == PseudoElement::Marker {
+                    if let Some(el_cs) = out.get(&el) {
+                        for (k, v) in &el_cs.props {
+                            if k.starts_with("--") {
+                                pcs.props.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                        resolve_variables(&mut pcs.props, Some(el_cs));
+                    }
                     resolve_inherited_keywords(&mut pcs, out.get(&el));
                     pcs.props.retain(|name, value| {
                         matches!(
@@ -338,6 +356,7 @@ impl StyleEngine {
                 }
                 if pe == PseudoElement::Backdrop {
                     // The backdrop has no originating-element inheritance.
+                    resolve_variables(&mut pcs.props, None);
                     resolve_inherited_keywords(&mut pcs, None);
                     compute_font_size(&mut pcs, None, root_px);
                     pseudo_out.insert((el, pe), pcs);
@@ -345,6 +364,14 @@ impl StyleEngine {
                 }
                 // pseudo-elements inherit from their originating element
                 let element_style = out.get(&el);
+                if let Some(el_cs) = element_style {
+                    for (k, v) in &el_cs.props {
+                        if k.starts_with("--") {
+                            pcs.props.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+                resolve_variables(&mut pcs.props, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
                 compute_font_size(&mut pcs, element_style, root_px);
                 if let Some(el_cs) = element_style {
@@ -364,6 +391,174 @@ impl StyleEngine {
 impl Default for StyleEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Substitute `var(--name [, fallback])` references in `value` using
+/// `lookup` to resolve custom property names (which returns the fully
+/// substituted value). Returns `None` when a reference cannot be resolved —
+/// the declaration is then invalid at computed-value time (CSS Variables 1).
+fn substitute_vars(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    loop {
+        let Some(pos) = find_var_function(rest) else {
+            out.push_str(rest);
+            return Some(out);
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..]; // skip "var("
+        let bytes = after.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && is_custom_name_char(bytes[i]) {
+            i += 1;
+        }
+        let name = &after[name_start..i];
+        if !name.starts_with("--") {
+            return None; // var() without a custom property name
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut fallback = None;
+        if i < bytes.len() && bytes[i] == b',' {
+            // fallback runs to the matching close paren, nested parens included
+            let fb_start = i + 1;
+            let mut depth = 1usize;
+            let mut j = fb_start;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return None; // unbalanced var()
+            }
+            fallback = Some(after[fb_start..j].trim());
+            i = j;
+        }
+        if i >= bytes.len() || bytes[i] != b')' {
+            return None; // unbalanced var()
+        }
+        let replacement = match lookup(name) {
+            Some(v) => v,
+            None => match fallback {
+                Some(fb) => substitute_vars(fb, lookup)?,
+                None => return None,
+            },
+        };
+        out.push_str(&replacement);
+        rest = &after[i + 1..];
+    }
+}
+
+/// Find `var(` at an identifier boundary (case-insensitive function name).
+fn find_var_function(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"var(")
+            && (i == 0 || !is_custom_name_char(bytes[i - 1]))
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_custom_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') || b >= 0x80
+}
+
+/// Resolve one custom property, following references to other custom
+/// properties. `visiting` detects dependency cycles.
+fn resolve_custom(
+    name: &str,
+    raw: &BTreeMap<String, String>,
+    resolved: &mut BTreeMap<String, String>,
+    visiting: &mut Vec<String>,
+) -> Option<String> {
+    if let Some(v) = resolved.get(name) {
+        return Some(v.clone());
+    }
+    if visiting.iter().any(|n| n == name) {
+        return None; // cyclic dependency: all involved properties are invalid
+    }
+    let raw_value = raw.get(name)?.clone();
+    visiting.push(name.to_string());
+    let mut lookup = |n: &str| resolve_custom(n, raw, resolved, visiting);
+    let result = substitute_vars(&raw_value, &mut lookup);
+    visiting.pop();
+    if let Some(v) = &result {
+        resolved.insert(name.to_string(), v.clone());
+    }
+    result
+}
+
+/// Resolve CSS custom properties (`--*`) and `var()` references in an
+/// element's computed style. Custom properties inherit by default and are
+/// resolved first (they may reference each other); a declaration whose
+/// `var()` cannot be resolved becomes invalid at computed-value time, so it
+/// falls back to the inherited value or is dropped (CSS Variables 1 §3).
+fn resolve_variables(props: &mut BTreeMap<String, String>, parent: Option<&ComputedStyle>) {
+    let has_vars = props.values().any(|v| find_var_function(v).is_some());
+    let raw: BTreeMap<String, String> = props
+        .iter()
+        .filter(|(k, _)| k.starts_with("--"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if raw.is_empty() && !has_vars {
+        return;
+    }
+    let mut resolved: BTreeMap<String, String> = BTreeMap::new();
+    let mut visiting = Vec::new();
+    for name in raw.keys() {
+        resolve_custom(name, &raw, &mut resolved, &mut visiting);
+    }
+    props.retain(|k, _| !k.starts_with("--"));
+    for (k, v) in resolved.iter() {
+        props.insert(k.clone(), v.clone());
+    }
+    let keys: Vec<String> = props.keys().filter(|k| !k.starts_with("--")).cloned().collect();
+    for key in keys {
+        let value = props.get(&key).cloned().unwrap_or_default();
+        if find_var_function(&value).is_none() {
+            continue;
+        }
+        let mut lookup = |n: &str| resolved.get(n).cloned();
+        match substitute_vars(&value, &mut lookup) {
+            Some(v) => {
+                props.insert(key, v);
+            }
+            None => {
+                // invalid at computed-value time: the property becomes unset
+                let inherited = parent
+                    .and_then(|p| p.props.get(&key))
+                    .filter(|_| is_inherited_property(&key))
+                    .cloned();
+                match inherited {
+                    Some(v) => {
+                        props.insert(key, v);
+                    }
+                    None => {
+                        props.remove(&key);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -401,6 +596,14 @@ fn has_origin_rank(name: &str) -> bool {
 }
 
 fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
+    // A var() reference cannot be split into longhands at parse time; keep
+    // the declaration whole. var() is substituted at computed-value time and
+    // consumers read the shorthand directly.
+    if declaration.value.iter().any(|t| {
+        matches!(t, Token::Function(name) if name.eq_ignore_ascii_case("var"))
+    }) {
+        return vec![declaration];
+    }
     if declaration.name == "all"
         && matches!(declaration.value.as_slice(), [Token::Ident(value)] if value.eq_ignore_ascii_case("initial"))
     {

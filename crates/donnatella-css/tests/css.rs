@@ -778,3 +778,80 @@ fn dir_selector_rejects_invalid_arguments() {
     let styles = compute_styles(&doc, "p:dir(auto) { color:red } p:dir(rtl,ltr) { color:red }");
     assert_ne!(styles[&id].get("color"), Some("red"));
 }
+
+// ---- custom properties / var() ----------------------------------------------------
+
+/// Collapse whitespace runs and drop spaces before ')' so assertions do not
+/// depend on the tokenizer's exact spacing.
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").replace(" )", ")")
+}
+
+#[test]
+fn var_substitutes_custom_property() {
+    let d = doc(r#"<p id="x">hi</p>"#);
+    let p = d.get_element_by_id("x").unwrap();
+    let styles = compute_styles(&d, ":root { --main-color: #ff0000 } p { color: var(--main-color) }");
+    assert_eq!(styles[&p].get("color"), Some("#ff0000"));
+}
+
+#[test]
+fn var_fallback_used_when_property_undefined() {
+    let d = doc(r#"<p id="x">hi</p>"#);
+    let p = d.get_element_by_id("x").unwrap();
+    let styles = compute_styles(&d, "p { color: var(--undefined, blue) }");
+    assert_eq!(styles[&p].get("color"), Some("blue"));
+    // nested parens inside the fallback
+    let styles = compute_styles(&d, "p { color: var(--undefined, rgba(0, 0, 0, .8)) }");
+    assert_eq!(norm(styles[&p].get("color").unwrap()), "rgba(0, 0, 0, 0.8)");
+}
+
+#[test]
+fn var_unresolvable_drops_or_inherits_the_declaration() {
+    let d = doc(r#"<div style="color: green"><p id="x">hi</p></div>"#);
+    let p = d.get_element_by_id("x").unwrap();
+    // color is inherited: invalid var() falls back to the inherited value
+    let styles = compute_styles(&d, "p { color: var(--undefined) }");
+    assert_eq!(styles[&p].get("color"), Some("green"));
+    // border-color is not inherited: the declaration is dropped
+    let styles = compute_styles(&d, "p { border-color: var(--undefined) }");
+    assert_eq!(styles[&p].get("border-color"), None);
+}
+
+#[test]
+fn custom_properties_inherit_and_reference_each_other() {
+    let d = doc(r#"<div id="a"><p id="b">hi</p></div>"#);
+    let b = d.get_element_by_id("b").unwrap();
+    let styles = compute_styles(
+        &d,
+        "#a { --one: 10px; --two: calc(var(--one) * 2) } #b { width: var(--two) }",
+    );
+    assert_eq!(norm(styles[&b].get("width").unwrap()), "calc(10px * 2)");
+    assert_eq!(styles[&b].props.get("--one").map(|s| s.as_str()), Some("10px"));
+}
+
+#[test]
+fn custom_property_cycles_are_invalid() {
+    let d = doc(r#"<p id="x">hi</p>"#);
+    let p = d.get_element_by_id("x").unwrap();
+    let styles = compute_styles(&d, "p { --a: var(--b); --b: var(--a); color: var(--a, red) }");
+    // the cycle makes --a unresolvable, so the fallback applies
+    assert_eq!(styles[&p].get("color"), Some("red"));
+}
+
+#[test]
+fn custom_property_names_are_case_sensitive() {
+    let d = doc(r#"<p id="x">hi</p>"#);
+    let p = d.get_element_by_id("x").unwrap();
+    let styles = compute_styles(&d, "p { --Foo: red; --foo: blue; color: var(--Foo); border-color: var(--foo) }");
+    assert_eq!(styles[&p].get("color"), Some("red"));
+    assert_eq!(styles[&p].get("border-color"), Some("blue"));
+}
+
+#[test]
+fn var_works_in_shorthand_and_inline_style() {
+    let d = doc(r#"<p id="x" style="margin: var(--m)">hi</p>"#);
+    let p = d.get_element_by_id("x").unwrap();
+    let styles = compute_styles(&d, ":root { --m: 8px }");
+    assert_eq!(styles[&p].get("margin"), Some("8px"));
+}

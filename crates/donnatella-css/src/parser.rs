@@ -293,7 +293,12 @@ impl Parser {
             return None;
         }
         Some(Declaration {
-            name: name.to_ascii_lowercase(),
+            // custom properties are case-sensitive; everything else is not
+            name: if name.starts_with("--") {
+                name.to_string()
+            } else {
+                name.to_ascii_lowercase()
+            },
             value,
             important,
         })

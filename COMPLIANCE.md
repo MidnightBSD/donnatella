@@ -1837,3 +1837,35 @@ case 13993 to 16056, and the tall-line case 26400 to 33600. These properties
 remain unsupported. Baseline alignment in lines containing replaced elements
 or inline blocks, complete parent-strut behavior, and explicit inline
 vertical alignment remain incomplete.
+
+## Update: CSS custom properties (var()) + image/webfont robustness
+
+`var()` support (CSS Variables 1): custom properties (`--*`) parse with
+case-sensitive names, inherit by default, and are resolved per element in
+`donnatella-css/src/cascade.rs` (`resolve_variables`). References between
+custom properties are followed with cycle detection; `var(--name, fallback)`
+fallbacks nest arbitrarily (parenthesis-balanced). A declaration whose
+`var()` cannot be resolved becomes invalid at computed-value time: it falls
+back to the inherited value for inherited properties, otherwise it is
+dropped. Shorthand expansion is skipped for values containing `var()` (the
+reference cannot be split at parse time; substitution happens later and
+consumers read the shorthand directly). Not yet supported: `@property`
+registration/typed custom properties, var() inside `@media`/`@supports`
+preludes, and animating custom properties.
+
+WPT `css/css-variables` reftests: **125/179 (69%)** at width 800
+(`sh tools/wpt/run_reftests.sh ~/git/wpt ./target/debug/donnatella-dump OUT 800 css/css-variables`).
+
+Real-site fixes found while diagnosing apple.com:
+- `decode_image` falls back to a transparent bitmap of the GIF logical
+  screen size when the `image` crate rejects a GIF — color-table-less 1x1
+  lazy-load placeholders (Apple's `data:image/gif;base64,R0lGODlh...`) now
+  decode; apple.com went from 1 to 52 decoded images.
+- `install_webfonts` validates font magic bytes (sfnt/OTTO/ttcf/wOFF/wOF2)
+  before caching and drops invalid cached files, so CDN 404/"Access Denied"
+  HTML is never registered with fontconfig as a font.
+
+apple.com remains partially rendered: the promo ribbon and section heights
+now resolve via var(), but the global nav (flexbox), hero grid sections,
+CSS `transform` centering, and Apple's lazy-image/reveal scripts
+(`import.meta` syntax errors in boa) are still outstanding.
