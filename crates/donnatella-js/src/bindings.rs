@@ -636,11 +636,12 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("closedBy", el_get_dialog_closed_by, Some(el_set_dialog_closed_by))?;
             accessor("onclose", el_get_dialog_close, Some(el_set_dialog_close))?;
             accessor("oncancel", el_get_dialog_cancel, Some(el_set_dialog_cancel))?;
+            accessor("onbeforetoggle", el_get_before_toggle, Some(el_set_before_toggle))?;
         }
         if has_open {
             accessor("open", el_get_open, Some(el_set_open))?;
         }
-        if has_open && !is_dialog {
+        if has_open {
             accessor("ontoggle", el_get_toggle, Some(el_set_toggle))?;
         }
         if !matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset
@@ -1333,7 +1334,7 @@ fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsR
     if let Some(form) = submit_form {
         let form = ElCap::new(cap.host.clone(), form);
         if !submission_canceled(&form, Some(cap.node), ctx)? {
-            submit_form_default(&form, Some(cap.node), ctx);
+            submit_form_default(&form, Some(cap.node), ctx)?;
         }
         return Ok(JsValue::undefined());
     }
@@ -1367,6 +1368,15 @@ fn el_get_toggle(_t: &JsValue, _args: &[JsValue], cap: &ElCap, _ctx: &mut Contex
 
 fn el_set_toggle(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     cap.host.set_element_handler(cap.node, "toggle", args.first().cloned().unwrap_or_else(JsValue::null));
+    Ok(JsValue::undefined())
+}
+
+fn el_get_before_toggle(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.element_handler(cap.node, "beforetoggle"))
+}
+
+fn el_set_before_toggle(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    cap.host.set_element_handler(cap.node, "beforetoggle", args.first().cloned().unwrap_or_else(JsValue::null));
     Ok(JsValue::undefined())
 }
 
@@ -1630,7 +1640,7 @@ fn el_get_attr(_t: &JsValue, _a: &[JsValue], cap: &ElCap, attr: &str) -> JsResul
 }
 
 fn el_form_submit(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    submit_form_default(cap, None, ctx);
+    submit_form_default(cap, None, ctx)?;
     Ok(JsValue::undefined())
 }
 
@@ -1654,7 +1664,7 @@ fn el_form_request_submit(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut 
         None
     };
     if !submission_canceled(cap, submitter, ctx)? {
-        submit_form_default(cap, submitter, ctx);
+        submit_form_default(cap, submitter, ctx)?;
     }
     Ok(JsValue::undefined())
 }
@@ -1680,9 +1690,9 @@ pub(crate) fn submission_canceled(cap: &ElCap, submitter: Option<NodeId>, ctx: &
     result
 }
 
-fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context) {
+fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context) -> JsResult2<()> {
     if !can_submit_form(cap) {
-        return;
+        return Ok(());
     }
     let doc = cap.host.doc.borrow();
     let method = submitter.and_then(|node| doc.get_attribute(node, "formmethod"))
@@ -1699,18 +1709,38 @@ fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context
         });
         drop(doc);
         if let Some(node) = dialog {
-            close_dialog(&ElCap::new(cap.host.clone(), node), value, ctx);
+            close_dialog(&ElCap::new(cap.host.clone(), node), value, ctx)?;
         }
     } else if let Some(submit) = cap.host.form_submitter.borrow().as_ref() {
         submit(&doc, cap.node, submitter);
     }
+    Ok(())
 }
 
 fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue> {
-    if let Err(message) = cap.host.doc.borrow_mut().show_dialog(cap.node, modal) {
-        let error = JsNativeError::error().with_message(message).into_opaque(ctx);
-        error.set(js_string!("name"), js_string!("InvalidStateError"), true, ctx)?;
-        return Err(JsError::from_opaque(JsValue::from(error)));
+    let can_show = cap.host.doc.borrow().can_show_dialog(cap.node, modal)
+        .map_err(|message| crate::dom_exception::new_error("InvalidStateError", message, ctx))?;
+    if !can_show {
+        return Ok(JsValue::undefined());
+    }
+    if modal && !cap.host.has_browsing_context.get() {
+        return Err(crate::dom_exception::new_error(
+            "InvalidStateError", "A modal dialog requires an active document.", ctx,
+        ));
+    }
+    if !crate::toggle_event::fire(&cap.host, cap.node, "beforetoggle", false, true, true, ctx)? {
+        return Ok(JsValue::undefined());
+    }
+    let cap = cap.capture().resolved();
+    {
+        let mut doc = cap.host.doc.borrow_mut();
+        if doc.has_attribute(cap.node, "open")
+            || modal && (!doc.is_in_subtree(cap.node, DOCUMENT_NODE) || !cap.host.has_browsing_context.get())
+        {
+            return Ok(JsValue::undefined());
+        }
+        doc.show_dialog(cap.node, modal)
+            .map_err(|message| crate::dom_exception::new_error("InvalidStateError", message, ctx))?;
     }
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
@@ -1726,7 +1756,7 @@ fn el_dialog_show_modal(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Conte
 
 fn el_dialog_close(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let result = dialog_result(args, ctx)?;
-    close_dialog(cap, result, ctx);
+    close_dialog(cap, result, ctx)?;
     Ok(JsValue::undefined())
 }
 
@@ -1766,12 +1796,17 @@ pub(crate) fn request_dialog_close(
     if canceled? || !host.doc.borrow().is_in_subtree(node, DOCUMENT_NODE) {
         return Ok(false);
     }
-    Ok(close_dialog(&ElCap::new(host.clone(), node), result, ctx))
+    close_dialog(&ElCap::new(host.clone(), node), result, ctx)
 }
 
-pub(crate) fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Context) -> bool {
+pub(crate) fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Context) -> JsResult2<bool> {
+    if !cap.host.doc.borrow().has_attribute(cap.node, "open") {
+        return Ok(false);
+    }
+    crate::toggle_event::fire(&cap.host, cap.node, "beforetoggle", true, false, false, ctx)?;
+    let cap = cap.capture().resolved();
     if !cap.host.doc.borrow_mut().close_dialog(cap.node, result) {
-        return false;
+        return Ok(false);
     }
     cap.host.mark_dirty();
     let callback = NativeFunction::from_copy_closure_with_captures(
@@ -1785,7 +1820,7 @@ pub(crate) fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Contex
         cap.capture(),
     );
     cap.host.schedule_timer(0, nf(callback, ctx));
-    true
+    Ok(true)
 }
 
 fn el_get_dialog_closed_by(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {

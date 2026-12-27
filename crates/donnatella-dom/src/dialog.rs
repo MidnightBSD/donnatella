@@ -77,13 +77,13 @@ impl Document {
             .is_none_or(|dialog| self.is_in_subtree(node, dialog))
     }
 
-    pub fn show_dialog(&mut self, node: NodeId, modal: bool) -> Result<(), &'static str> {
+    pub fn can_show_dialog(&self, node: NodeId, modal: bool) -> Result<bool, &'static str> {
         if !self.is_html_element(node, "dialog") {
             return Err("The element is not a dialog.");
         }
         if self.has_attribute(node, "open") {
             return if self.is_modal_dialog(node) == modal {
-                Ok(())
+                Ok(false)
             } else {
                 Err("The dialog is already open in the other mode.")
             };
@@ -91,11 +91,19 @@ impl Document {
         if modal && !self.is_in_subtree(node, DOCUMENT_NODE) {
             return Err("A modal dialog must be connected to the document.");
         }
+        Ok(true)
+    }
+
+    pub fn show_dialog(&mut self, node: NodeId, modal: bool) -> Result<(), &'static str> {
+        if !self.can_show_dialog(node, modal)? {
+            return Ok(());
+        }
         self.set_attribute(node, "open", "");
         if modal {
             self.modal_dialogs.retain(|&dialog| dialog != node);
             self.modal_dialogs.push(node);
         }
+        self.queue_toggle_task(node, false, true);
         Ok(())
     }
 
@@ -107,6 +115,7 @@ impl Document {
         if let Some(result) = result {
             self.set_dialog_return_value(node, result);
         }
+        self.queue_toggle_task(node, true, false);
         true
     }
 

@@ -2460,3 +2460,52 @@ fn input_pattern_validation_updates_with_the_attribute_and_value() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn dialog_beforetoggle_is_synchronous_and_toggle_is_coalesced() {
+    let mut engine = engine_with("<dialog id='dialog'></dialog>");
+    let result = engine.eval(r#"
+        const dialog = document.getElementById('dialog');
+        const events = [];
+        dialog.onbeforetoggle = event => {
+            if (!(event instanceof ToggleEvent) || !event.isTrusted ||
+                event.bubbles || event.target !== dialog || event.source !== null)
+                throw Error('beforetoggle event properties');
+            events.push([event.oldState, event.newState, event.cancelable, dialog.open].join(':'));
+            if (events.length === 1 || event.newState === 'closed') event.preventDefault();
+        };
+        dialog.ontoggle = event => {
+            events.push([event.type, event.oldState, event.newState, dialog.open].join(':'));
+        };
+        dialog.onclose = () => events.push('close:' + dialog.returnValue);
+        dialog.showModal();
+        if (dialog.open || events.length !== 1) throw Error('canceled open');
+        dialog.showModal();
+        if (!dialog.open || !dialog.matches(':modal')) throw Error('opened modal');
+        dialog.close('accepted');
+        !dialog.open && events.join(',') ===
+            'closed:open:true:false,closed:open:true:false,open:closed:false:true'
+    "#).unwrap();
+    assert!(result.to_boolean());
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval(
+        "events.slice(3).join(',') === 'toggle:closed:closed:false,close:accepted'",
+    ).unwrap().to_boolean());
+}
+
+#[test]
+fn dialog_show_rechecks_state_and_connection_after_beforetoggle() {
+    let mut engine = engine_with("<dialog id='reentrant'></dialog><dialog id='removed'></dialog>");
+    let result = engine.eval(r#"
+        const reentrant = document.getElementById('reentrant');
+        reentrant.addEventListener('beforetoggle', () => reentrant.show(), {once: true});
+        reentrant.showModal();
+        if (!reentrant.open || reentrant.matches(':modal'))
+            throw Error('inner call changed the open state');
+        const removed = document.getElementById('removed');
+        removed.onbeforetoggle = () => removed.remove();
+        removed.showModal();
+        !removed.open && !removed.matches(':modal') && removed.parentNode === null
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

@@ -1076,6 +1076,9 @@ Closed dialogs are hidden by default. JavaScript can reflect `open` and
 `closedBy`, call `show()`, `showModal()`, `close()`, and `requestClose()`,
 and read or write `returnValue`. A close request dispatches a cancelable
 `cancel` event before closing and queues a `close` event after success.
+Dialog methods fire `beforetoggle` before changing the open state. Opening
+can be canceled. A successful transition queues a non-bubbling `toggle`
+event, coalescing pending changes while retaining the first old state.
 CSS supports `:open` on dialogs and disclosures and `:modal` on modal dialogs.
 
 Modal dialogs paint above ordinary document content in opening order.
@@ -1087,8 +1090,8 @@ press and release at the same dialog depth also requests closure for a
 modal or modeless dialog. An uncanceled `method="dialog"` form submission
 closes the dialog with the submitter's value and queues a `close` event.
 Isolated GTK checks covered repeated submissions with the same value and
-a `close` handler that reopens an iframe dialog. Browser focus restoration,
-the dialog toggle lifecycle, and scroll-aware fixed positioning remain open.
+a `close` handler that reopens an iframe dialog. Browser focus restoration
+and scroll-aware fixed positioning remain open.
 
 The workspace suite covers dialog state, modal layout, backdrop
 stacking, and form activation. Seven pinned WPT dialog render pairs
@@ -1096,9 +1099,12 @@ matched exactly, including the scripted backdrop update made in an
 animation frame. Each document render pumps one frame of callbacks before
 painting. Continuous animation across renders remains open.
 The original `dialog-return-value.html` assertions and three selected
-`requestClose()` WPT cases passed with assertion adapters. Isolated GTK
-checks covered cancellation, pointer drag across a dialog boundary, Escape,
-`closedby="none"`, and an outside click on a modeless dialog.
+`requestClose()` WPT cases passed with assertion adapters. Nine pinned
+toggle cases passed, covering modeless and modal timing, cancellation,
+coalescing, and reentrant transitions. Isolated GTK checks verified the
+event order for Escape and a dialog submit button. Additional checks covered
+cancellation, pointer drag across a dialog boundary, `closedby="none"`,
+and an outside click on a modeless dialog.
 [HTML dialog elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element).
 
 ## Responsive HTML images

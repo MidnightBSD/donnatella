@@ -1,7 +1,7 @@
 //! The `Document`: arena owner plus tree mutation and query API.
 
 use crate::node::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Failure detected before a cross-document subtree transfer changes either tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub struct Document {
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
     disabled_style_elements: std::collections::BTreeSet<NodeId>,
-    pub(crate) pending_details_toggles: Vec<(NodeId, bool, bool)>,
+    pub(crate) pending_toggle_tasks: VecDeque<(NodeId, bool, bool)>,
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
     pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
@@ -77,7 +77,7 @@ impl Document {
             legacy_xhtml_transitional: false,
             template_contents: BTreeMap::new(),
             disabled_style_elements: std::collections::BTreeSet::new(),
-            pending_details_toggles: Vec::new(),
+            pending_toggle_tasks: VecDeque::new(),
             open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
             output_states: BTreeMap::new(),
@@ -406,8 +406,8 @@ impl Document {
         let last = self.arena.len().checked_add(ids.len()).and_then(|n| n.checked_sub(1)).ok_or(TransferError::Capacity)?;
         u32::try_from(last).map_err(|_| TransferError::Capacity)?;
         self.arena.try_reserve(ids.len()).map_err(|_| TransferError::Capacity)?;
-        let pending_count = source.pending_details_toggles.iter().filter(|(node, _, _)| seen.contains(node)).count();
-        self.pending_details_toggles.try_reserve(pending_count).map_err(|_| TransferError::Capacity)?;
+        let pending_count = source.pending_toggle_tasks.iter().filter(|(node, _, _)| seen.contains(node)).count();
+        self.pending_toggle_tasks.try_reserve(pending_count).map_err(|_| TransferError::Capacity)?;
         let nodes: BTreeMap<NodeId, NodeId> = ids.iter().enumerate()
             .map(|(index, &id)| (id, (self.arena.len() + index) as NodeId)).collect();
         let new_root = nodes[&root];
@@ -435,9 +435,9 @@ impl Document {
         source.open_dialogs.retain(|id| !seen.contains(id));
         source.modal_dialogs.retain(|id| !seen.contains(id));
         if source.fragment_target.is_some_and(|id| seen.contains(&id)) { source.fragment_target = None; }
-        source.pending_details_toggles.retain(|&(id, old, new)| {
+        source.pending_toggle_tasks.retain(|&(id, old, new)| {
             if let Some(&mapped) = nodes.get(&id) {
-                self.pending_details_toggles.push((mapped, old, new));
+                self.pending_toggle_tasks.push_back((mapped, old, new));
                 false
             } else { true }
         });

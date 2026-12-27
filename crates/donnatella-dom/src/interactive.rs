@@ -2,14 +2,30 @@ use crate::{Document, Namespace, NodeId};
 
 impl Document {
     pub fn queue_details_toggle(&mut self, node: NodeId, old: bool, new: bool) {
-        let old = self.pending_details_toggles.iter().position(|event| event.0 == node)
-            .map(|index| self.pending_details_toggles.remove(index).1).unwrap_or(old);
-        self.pending_details_toggles.push((node, old, new));
+        self.queue_toggle_task(node, old, new);
     }
 
-    /// Take one task queue snapshot. A later mutation schedules a new task.
+    pub(crate) fn queue_toggle_task(&mut self, node: NodeId, old: bool, new: bool) {
+        let old = self.pending_toggle_tasks.iter().position(|event| event.0 == node)
+            .and_then(|index| self.pending_toggle_tasks.remove(index))
+            .map_or(old, |(_, original, _)| original);
+        self.pending_toggle_tasks.push_back((node, old, new));
+    }
+
+    /// Take disclosure changes for the frontend's retained form state.
     pub fn take_details_toggles(&mut self) -> Vec<(NodeId, bool, bool)> {
-        std::mem::take(&mut self.pending_details_toggles)
+        let (details, rest) = std::mem::take(&mut self.pending_toggle_tasks)
+            .into_iter().partition(|&(node, _, _)| self.is_html_element(node, "details"));
+        self.pending_toggle_tasks = rest;
+        details.into()
+    }
+
+    pub fn pending_toggle_count(&self) -> usize {
+        self.pending_toggle_tasks.len()
+    }
+
+    pub fn pop_toggle_task(&mut self) -> Option<(NodeId, bool, bool)> {
+        self.pending_toggle_tasks.pop_front()
     }
     /// Match a native HTML element, including one in an XHTML document.
     pub fn is_html_element(&self, node: NodeId, name: &str) -> bool {

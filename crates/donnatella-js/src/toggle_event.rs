@@ -31,16 +31,16 @@ pub(crate) struct ToggleEvent {
 }
 
 impl ToggleEvent {
-    pub(crate) fn trusted(old: bool, new: bool, target: JsObject) -> Self {
+    fn trusted(ty: &str, old: bool, new: bool, cancelable: bool) -> Self {
         Self {
-            ty: "toggle".into(),
+            ty: ty.into(),
             old: state(old).into(),
             new: state(new).into(),
             source: JsValue::null(),
-            target: GcRefCell::new(target.into()),
+            target: GcRefCell::new(JsValue::null()),
             current_target: GcRefCell::new(JsValue::null()),
             bubbles: false,
-            cancelable: false,
+            cancelable,
             composed: false,
             trusted: Cell::new(true),
             phase: Cell::new(0),
@@ -53,6 +53,19 @@ impl ToggleEvent {
     pub(crate) fn is_dispatching(&self) -> bool {
         self.phase.get() != 0
     }
+}
+
+pub(crate) fn fire(
+    host: &Rc<DomHost>,
+    node: NodeId,
+    ty: &str,
+    old: bool,
+    new: bool,
+    cancelable: bool,
+    ctx: &mut Context,
+) -> JsResult<bool> {
+    let event = ToggleEvent::from_data(ToggleEvent::trusted(ty, old, new, cancelable), ctx)?;
+    dispatch(host, node, &event, ctx)
 }
 fn state(open: bool) -> &'static str {
     if open {

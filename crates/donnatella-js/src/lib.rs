@@ -273,16 +273,22 @@ impl JsEngine {
         Ok(())
     }
 
-    /// Run queued disclosure and canvas export tasks and due timers.
+    /// Run queued toggle and canvas export tasks and due timers.
     /// Repeating timers (setInterval) are rescheduled.
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
         self.pump_resize_observers()?;
-        let toggles = self.host.doc.borrow_mut().take_details_toggles();
-        let toggle_count = toggles.len();
-        for (node, old, new) in toggles {
-            self.dispatch_toggle_event(node, old, new)?;
+        let pending = self.host.doc.borrow().pending_toggle_count();
+        let mut toggle_count = 0;
+        for _ in 0..pending {
+            let task = self.host.doc.borrow_mut().pop_toggle_task();
+            let Some((node, old, new)) = task else { break };
+            if !self.host.doc.borrow().is_live_node(node) {
+                continue;
+            }
+            toggle_event::fire(&self.host, node, "toggle", old, new, false, &mut self.ctx)?;
+            toggle_count += 1;
             self.ctx.run_jobs()?;
         }
         let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
@@ -331,15 +337,6 @@ impl JsEngine {
             self.ctx.run_jobs()?;
         }
         Ok(n + toggle_count)
-    }
-
-    /// Dispatch a non-bubbling details toggle task with its coalesced states.
-    fn dispatch_toggle_event(&mut self, node: NodeId, old: bool, new: bool) -> JsResult<()> {
-        use boa_engine::class::Class;
-        let target = bindings::element_obj(&self.host, node, &mut self.ctx)?;
-        let event = toggle_event::ToggleEvent::from_data(toggle_event::ToggleEvent::trusted(old, new, target.clone()), &mut self.ctx)?;
-        toggle_event::dispatch(&self.host, node, &event, &mut self.ctx)?;
-        Ok(())
     }
 
     /// Re-evaluate registered MediaQueryLists and fire `change` listeners
@@ -790,7 +787,13 @@ impl JsEngine {
 
     /// Close a dialog through the form's default action and queue its close event.
     pub fn close_submitted_dialog(&mut self, node: NodeId, result: Option<String>) -> bool {
-        bindings::close_dialog(&bindings::ElCap::new(self.host.clone(), node), result, &mut self.ctx)
+        match bindings::close_dialog(&bindings::ElCap::new(self.host.clone(), node), result, &mut self.ctx) {
+            Ok(closed) => closed,
+            Err(error) => {
+                self.report_error(&error);
+                false
+            }
+        }
     }
 
     /// Validate a native submission and report whether its default is prevented.
