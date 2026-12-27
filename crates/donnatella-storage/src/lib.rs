@@ -176,6 +176,12 @@ fn default_path(request_path: &str) -> String {
     }
 }
 
+/// Whether `domain` is a suffix that unrelated sites register names under,
+/// such as `com`, `co.uk` or `github.io`. No cookie may span one.
+fn is_public_suffix(domain: &str) -> bool {
+    psl::suffix_str(domain) == Some(domain)
+}
+
 fn domain_match(host: &str, domain: &str) -> bool {
     if host == domain {
         return true;
@@ -386,6 +392,12 @@ impl Store {
             c.host_only = true;
         } else if !domain_match(&host, &c.domain) {
             return; // server tried to set a cookie for another domain
+        } else if is_public_suffix(&c.domain) {
+            // the suffix's own host keeps the cookie to itself
+            if host != c.domain {
+                return;
+            }
+            c.host_only = true;
         }
         if c.path.is_empty() {
             c.path = default_path(&path);
@@ -448,7 +460,12 @@ impl Store {
                     continue;
                 }
             }
-            let domain_ok = if c.host_only { host == c.domain } else { domain_match(&host, &c.domain) };
+            // cookies stored before the suffix check must not apply either
+            let domain_ok = if c.host_only {
+                host == c.domain
+            } else {
+                domain_match(&host, &c.domain) && !is_public_suffix(&c.domain)
+            };
             if domain_ok && path_match(&path, &c.path) && (!c.secure || scheme == "https") {
                 out.push(c);
             }
@@ -941,6 +958,35 @@ mod devtools_tests {
         }
         s.document_cookie_set(url, "theme=dark; Path=/");
         assert_eq!(s.document_cookie_get(url), "theme=dark");
+    }
+
+    #[test]
+    fn cookies_cannot_span_a_public_suffix() {
+        let s = Store::in_memory().unwrap();
+        // the last two are the punycode form of 公司.cn and of .рф
+        for (host, suffix) in [
+            ("shop.example.com", "com"),
+            ("shop.example.co.uk", "co.uk"),
+            ("alice.github.io", "github.io"),
+            ("shop.internal", "internal"),
+            ("shop.xn--55qx5d.cn", "xn--55qx5d.cn"),
+            ("shop.xn--p1ai", "xn--p1ai"),
+        ] {
+            let url = format!("https://{host}/");
+            s.store_set_cookie(&url, &format!("a=1; Domain={suffix}"));
+            s.document_cookie_set(&url, &format!("b=1; Domain=.{suffix}"));
+            assert_eq!(s.cookie_header(&url), None, "{suffix}");
+        }
+        s.store_set_cookie("https://www.example.co.uk/", "c=1; Domain=example.co.uk");
+        assert_eq!(s.cookie_header("https://example.co.uk/").as_deref(), Some("c=1"));
+    }
+
+    #[test]
+    fn a_public_suffix_host_keeps_its_cookie_to_itself() {
+        let s = Store::in_memory().unwrap();
+        s.store_set_cookie("https://github.io/", "a=1; Domain=github.io");
+        assert_eq!(s.cookie_header("https://github.io/").as_deref(), Some("a=1"));
+        assert_eq!(s.cookie_header("https://alice.github.io/"), None);
     }
 
     #[test]

@@ -165,6 +165,14 @@ pub(crate) fn store() -> std::sync::Arc<donnatella_storage::Store> {
 }
 
 /// Fetch with the shared cookie jar: sends `Cookie`, stores `Set-Cookie`.
+/// Fetch something a page refers to. Only a page from disk may read files.
+fn fetch_for_page(page_url: &str, url: &str) -> Option<donnatella_net::FetchResponse> {
+    if !embedded::allowed_from(page_url, url) {
+        return None;
+    }
+    fetch_url(url)
+}
+
 fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
     let client = donnatella_net::Client {
         cookies: Some(store()),
@@ -1684,7 +1692,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         .map(|u| u.to_string())
                         .unwrap_or_else(|_| u.to_string())
                 };
-                let loader = |u: &str| fetch_url(u).map(|r| String::from_utf8_lossy(&r.body).into_owned());
+                let loader = |u: &str| fetch_for_page(&url, u).map(|r| String::from_utf8_lossy(&r.body).into_owned());
                 let mut css = String::new();
                 for &s in &doc.get_elements_by_tag_name("style") {
                     let text = doc.text_content(s);
@@ -1699,7 +1707,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     {
                         if let Some(href) = doc.get_attribute(l, "href") {
                             let abs = join(&url, href);
-                            match fetch_url(&abs) {
+                            match fetch_for_page(&url, &abs) {
                                 Some(r) => {
                                     let text = String::from_utf8_lossy(&r.body).into_owned();
                                     css.push_str(&donnatella_css::expand_imports(&text, &abs, &join, &loader));
@@ -1797,7 +1805,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let resources = RefCell::new(HashMap::<String, Option<Vec<u8>>>::new());
         let resource = |u: &str| {
             resources.borrow_mut().entry(u.to_owned())
-                .or_insert_with(|| fetch_url(u).map(|r| r.body))
+                .or_insert_with(|| fetch_for_page(&url, u).map(|r| r.body))
                 .clone()
         };
         let mut fonts_installed = false;

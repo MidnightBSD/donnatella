@@ -51,6 +51,16 @@ fn map_url(url: &str) -> String {
     url.to_string()
 }
 
+/// Fetch something the page refers to. Only a page from disk may read files;
+/// without `--url` the page is the local file being rendered.
+fn fetch_for_page(page_url: &str, url: &str) -> Option<donnatella_net::FetchResponse> {
+    let is_file = |u: &str| donnatella_net::Url::parse(u).is_ok_and(|u| u.scheme() == "file");
+    if is_file(url) && !page_url.is_empty() && !is_file(page_url) {
+        return None;
+    }
+    fetch_url(url)
+}
+
 fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
     let url = map_url(url);
     let client = donnatella_net::Client {
@@ -228,9 +238,9 @@ fn main() -> ExitCode {
                 .map(|u| u.to_string())
                 .unwrap_or_else(|_| u.to_string())
         };
-        let loader = |u: &str| fetch_url(u).map(|r| String::from_utf8_lossy(&r.body).into_owned());
-        let mut css = String::new();
         let page_url = doc.url.clone().unwrap_or_default();
+        let loader = |u: &str| fetch_for_page(&page_url, u).map(|r| String::from_utf8_lossy(&r.body).into_owned());
+        let mut css = String::new();
         for &style_el in &doc.get_elements_by_tag_name("style") {
             let text = doc.text_content(style_el);
             css.push_str(&donnatella_css::expand_imports(&text, &page_url, &join, &loader));
@@ -248,7 +258,7 @@ fn main() -> ExitCode {
             }
             if let Some(href) = doc.get_attribute(l, "href") {
                 let abs = join(&page_url, href);
-                match fetch_url(&abs) {
+                match fetch_for_page(&page_url, &abs) {
                     Some(r) => {
                         let text = String::from_utf8_lossy(&r.body).into_owned();
                         css.push_str(&donnatella_css::expand_imports(&text, &abs, &join, &loader));
@@ -276,7 +286,7 @@ fn main() -> ExitCode {
             })
         }));
         for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
-            fetch_url(u).map(|r| r.body)
+            fetch_for_page(&page_url, u).map(|r| r.body)
         }) {
             images.entry(el).or_insert(img);
         }
@@ -284,7 +294,7 @@ fn main() -> ExitCode {
         // @font-face webfonts: download + register with fontconfig before
         // creating the pango metrics so the fresh fontmap sees them
         let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
-            fetch_url(u).map(|r| r.body)
+            fetch_for_page(&page_url, u).map(|r| r.body)
         });
         eprintln!("[{} webfonts installed]", nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
@@ -301,7 +311,7 @@ fn main() -> ExitCode {
             viewport_height.map(f64::from),
             &metrics,
             &element_sizes,
-            &|u| fetch_url(u).map(|r| r.body),
+            &|u| fetch_for_page(&page_url, u).map(|r| r.body),
         );
         // cairo image surfaces max out at 32767px — clamp (bottom is clipped)
         let height = viewport_height

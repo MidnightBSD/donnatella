@@ -220,8 +220,13 @@ are not supported; a script that never returns stops its page responding.
 
 `HttpOnly` cookies are sent to the server only: scripts cannot read them,
 replace or delete them through `document.cookie`, or see `Set-Cookie` headers.
-Cookies containing control characters are refused. There is no public suffix
-list yet, so a `Domain` such as `co.uk` is accepted.
+Only pages loaded from disk may load `file:` stylesheets (including
+`@import`), background images and fonts, as was already true of their scripts,
+images and frames.
+Cookies containing control characters are refused. A `Domain` on the Public
+Suffix List (`com`, `co.uk`, `github.io`) is refused, or limited to that host
+when it is the request host. The list is compiled in by the `psl` crate, so
+updating it takes a `cargo update -p psl` and a rebuild.
 
 ## Known deviations (phase 3 scope)
 
