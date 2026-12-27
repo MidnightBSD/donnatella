@@ -396,11 +396,12 @@ impl JsEngine {
     pub fn take_navigation(&self) -> Option<String> {
         let target = self.host.navigated_to.borrow_mut().take()?;
         // only a local page may send the browser to a local file
-        let document_url = self.host.doc.borrow().url.clone();
-        let target = document_url.as_deref()
-            .and_then(|base| donnatella_net::Url::parse(base).ok()?.join(&target).ok())
+        let doc = self.host.doc.borrow();
+        let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+        let base = donnatella_render::resolve_document_base(&doc, fallback.as_ref());
+        let target = donnatella_net::Url::parse_with_base(&target, base.as_ref())
             .map_or(target, |url| url.to_string());
-        let page_is_local = document_url.as_deref().is_none_or(is_file_url);
+        let page_is_local = doc.url.as_deref().is_none_or(is_file_url);
         (page_is_local || !is_file_url(&target)).then_some(target)
     }
 }

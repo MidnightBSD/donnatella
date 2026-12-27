@@ -424,6 +424,10 @@ impl InlinePosts {
         self.responses.retain(|target, _| target.resolve(doc).is_some());
     }
 
+    pub(crate) fn target(&self, node: NodeId) -> Option<&InlineTarget> {
+        self.targets.get(&node)
+    }
+
     pub(crate) fn start(&mut self, node: NodeId) -> Option<(u64, bool)> {
         let target = self.targets.get(&node)?.clone();
         // Tickets survive resets of frame state during parent navigation.
@@ -916,9 +920,9 @@ mod navigation_tests {
         assert!(!state.queue_fragment(node, "https://example.test/other#end"));
         state.generation = 1;
         assert!(state.queue_fragment(node, target_url));
-        assert!(crate::frame_scroll::repaint_fragments(&mut state).is_none());
+        assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_none());
         state.presented = 1;
-        assert!(crate::frame_scroll::repaint_fragments(&mut state).is_some());
+        assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());
         let child = &state.content[0];
         let indicated = child.document.get_element_by_id("résumé").unwrap();
         assert_eq!(child.document.fragment_target(), Some(indicated));
@@ -936,11 +940,11 @@ mod navigation_tests {
         assert_eq!(recreated.offset[1], 180.0);
 
         assert!(state.queue_fragment(node, "https://example.test/receipt#missing"));
-        assert!(crate::frame_scroll::repaint_fragments(&mut state).is_some());
+        assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());
         assert_eq!(state.content[0].document.fragment_target(), None);
         assert_eq!(state.content[0].offset[1], 180.0);
         assert!(state.queue_fragment(node, "https://example.test/receipt#"));
-        assert!(crate::frame_scroll::repaint_fragments(&mut state).is_some());
+        assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());
         assert_eq!(state.content[0].offset, [0.0; 2]);
     }
 

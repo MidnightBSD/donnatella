@@ -1674,9 +1674,18 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
             .build(),
         ctx,
     )?;
-    ctx.register_global_property(js_string!("location"), JsValue::from(location), Attribute::all())?;
-
     let global = ctx.global_object();
+    let get_location = NativeFunction::from_copy_closure_with_captures(
+        |_, _, location: &JsObject, _| Ok(location.clone().into()), location,
+    );
+    let set_location = NativeFunction::from_copy_closure_with_captures(loc_set_href, cap.clone());
+    global.define_property_or_throw(
+        js_string!("location"),
+        PropertyDescriptor::builder().get(nf(get_location, ctx)).set(nf(set_location, ctx))
+            .enumerable(true).configurable(false).build(),
+        ctx,
+    )?;
+
     ctx.register_global_property(js_string!("window"), JsValue::from(global.clone()), Attribute::all())?;
     for (name, getter) in [
         ("innerWidth", inner_width as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>),

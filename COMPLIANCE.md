@@ -1385,10 +1385,23 @@ Focus, event targets, and deferred native actions are scoped to the child
 response. Isolated GTK fixtures verified cancellation in an iframe and an
 HTML4 frame, and observed script-edited form data in a permitted submission.
 Keyboard events cover routed child keys. Full key release timing, modifier
-metadata, and richer event objects remain open. Child script-driven
-navigation, storage and network APIs, cross-frame window access, nested
-browsing contexts, scrollbars, draggable borders, and frame history remain
-open.
+metadata, and richer event objects remain open.
+
+Scripts in an iframe or legacy frame can assign `window.location` or
+`location.href`, call `location.assign()` or `location.replace()`, and set
+`location.hash`. These requests navigate that child only. Relative URLs
+use its document base. Fragment changes update `:target` and scroll the
+existing response, including POST receipts, without a new request. Native
+child fragment links also update the retained runtime's location. An
+accepted script request takes precedence over a native default from the
+same interaction. Network children cannot navigate to local files, even
+through HTTP redirects. Isolated GTK fixtures verified initial assignment
+in a sandboxed `srcdoc`, deferred navigation in an HTML4 frame, replacement
+after a native fragment, and fragment navigation across resize of a POST
+receipt. Child history and hash-change events remain open, so assign and
+replace use the same navigation path. Child storage and network APIs,
+cross-frame window access, nested browsing contexts, scrollbars, and
+draggable borders remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open

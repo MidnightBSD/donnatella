@@ -134,7 +134,8 @@ enum InboxMsg {
     Rerender { tab_id: usize, navigation: u64 },
     /// A page's handlers have run for the user's action.
     Activated { tab_id: usize, navigation: u64, activation: Activation, canceled: bool },
-    ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result },
+    ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, location: Option<String> },
+    ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, url: String },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
@@ -840,12 +841,20 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
-                    InboxMsg::ChildInteraction { tab_id, navigation, target, result } => {
+                    InboxMsg::ChildNavigate { tab_id, navigation, target, url } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         if let Some(tab) = tab {
-                            finish_child_interaction(&tab, target, result, &url_entry, &status);
+                            navigate_scripted_child(&tab.page, &target, url);
+                        }
+                    }
+                    InboxMsg::ChildInteraction { tab_id, navigation, target, result, location } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        if let Some(tab) = tab {
+                            finish_child_interaction(&tab, target, result, location, &url_entry, &status);
                         }
                     }
                     InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
@@ -1439,6 +1448,7 @@ struct RenderRequest {
 enum PageCmd {
     Render(RenderRequest),
     FragmentUrl(String),
+    ChildFragmentUrl(NodeId, Arc<()>, String),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation),
     ChildInteraction(child_events::Target, child_events::Action),
@@ -1533,6 +1543,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             loop {
                 render_frameset(tab_id, request.seq, &doc, request.width, request.vh, &url,
                     &frame_state, &dom_slot, &tree_slot, &mut children);
+                report_child_navigations(tab_id, navigation, &doc, &frame_state, &children, frames::Focus::Frameset);
                 let mut repaint = false;
                 loop {
                     let wait = children.next_timer_delay().map(|delay| delay.max(Duration::from_millis(10)));
@@ -1543,12 +1554,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     match command {
                         Ok(PageCmd::Render(next)) => { request = next; break; }
                         Ok(PageCmd::FragmentUrl(url)) => doc.set_url(Some(url)),
+                        Ok(PageCmd::ChildFragmentUrl(node, token, url)) => children.commit_fragment(node, &token, url),
                         Ok(PageCmd::Activate(..)) => {}
                         Ok(PageCmd::ChildInteraction(target, action)) => {
                             dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action);
                         }
                         Err(RecvTimeoutError::Timeout) => {
-                            if children.pump_timers() && !repaint {
+                            let dirty = children.pump_timers();
+                            report_child_navigations(tab_id, navigation, &doc, &frame_state, &children, frames::Focus::Frameset);
+                            if dirty && !repaint {
                                 repaint = true;
                                 inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
                             }
@@ -1722,6 +1736,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         engine.host.doc.borrow_mut().set_url(Some(url));
                         continue;
                     }
+                    Ok(PageCmd::ChildFragmentUrl(node, token, url)) => {
+                        children.commit_fragment(node, &token, url);
+                        continue;
+                    }
                     Ok(PageCmd::Activate(forms, activation)) => {
                         live.apply(&mut engine, &forms);
                         let canceled = page_runtime::activate(&mut engine, &activation);
@@ -1742,6 +1760,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let _ = engine.pump_timers_until_quiet(50);
                         report(&mut engine, tab_id, navigation);
                         repaint |= engine.take_dirty() | children.pump_timers();
+                        report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
+                            &iframe_state, &children, frames::Focus::Inline);
                         if repaint && asked.elapsed() >= Duration::from_millis(250) {
                             repaint = false;
                             asked = Instant::now();
@@ -1991,6 +2011,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             disclosure_states,
             script_values,
         });
+        report_child_navigations(tab_id, navigation, &engine.host.doc.borrow(),
+            &iframe_state, &children, frames::Focus::Inline);
         }
     });
 }
@@ -2027,8 +2049,33 @@ fn dispatch_child_interaction(
     {
         return;
     }
-    if let Some(result) = children.interact(node, &target.token, action) {
-        inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result });
+    if let Some((result, location)) = children.interact(node, &target.token, action) {
+        inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, location });
+    }
+}
+
+fn report_child_navigations(
+    tab_id: usize,
+    navigation: u64,
+    parent: &Document,
+    state: &Mutex<frames::FrameState>,
+    children: &child_runtime::ChildDocuments,
+    source: fn(NodeId) -> frames::Focus,
+) {
+    let state = state.lock().unwrap();
+    let pending = children.take_navigations(|node, token| {
+        let source = source(node);
+        source.matches_document(parent) && state.has_child_document(node, token)
+            && state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
+    });
+    if pending.is_empty() {
+        return;
+    }
+    let mut inbox = inbox().lock().unwrap();
+    for child in pending {
+        let Some(host) = state.inline_posts.target(child.node).cloned() else { continue };
+        let target = child_events::Target { source: source(child.node), host, token: child.token };
+        inbox.push(InboxMsg::ChildNavigate { tab_id, navigation, target, url: child.url });
     }
 }
 
@@ -2834,23 +2881,58 @@ fn follow_target(
     }
 }
 
+enum ChildGet {
+    Rejected,
+    Fragment,
+    Document,
+}
+
+/// All child GETs share the existing response and fragment routing. Scripted
+/// requests must still refer to the document that issued the request.
+fn navigate_child_get(
+    page: &Rc<RefCell<PageState>>,
+    target: frames::Focus,
+    url: String,
+    token: Option<&Arc<()>>,
+) -> ChildGet {
+    {
+        let page = page.borrow();
+        let node = target.node();
+        let mut state = page.child_frames(target).lock().unwrap();
+        if token.is_some_and(|token| !state.has_child_document(node, token)) {
+            return ChildGet::Rejected;
+        }
+        if state.queue_fragment(node, &url) {
+            inbox().lock().unwrap().push(InboxMsg::ChildFragments {
+                tab_id: page.tab_id, navigation: page.navigation_seq,
+            });
+            return ChildGet::Fragment;
+        }
+        state.navigate_get(node, url);
+    }
+    rerender_page(page);
+    ChildGet::Document
+}
+
+fn navigate_scripted_child(
+    page: &Rc<RefCell<PageState>>,
+    target: &child_events::Target,
+    url: String,
+) -> ChildGet {
+    // Location belongs to the isolated frame's own browsing context, even
+    // when an authored link or form has a parent or sibling target.
+    if target.host.is_object() || !with_document(page, |doc| {
+        target.host.resolve(doc) == Some(target.source.node())
+    }).unwrap_or(false) {
+        return ChildGet::Rejected;
+    }
+    navigate_child_get(page, target.source, url, Some(&target.token))
+}
+
 fn navigate_child_request(page: &Rc<RefCell<PageState>>, target: frames::Focus, request: Submission, status: &Label) {
     let node = target.node();
     match request {
-        Submission::Get { url } => {
-            {
-                let page = page.borrow();
-                let mut state = page.child_frames(target).lock().unwrap();
-                if state.queue_fragment(node, &url) {
-                    inbox().lock().unwrap().push(InboxMsg::ChildFragments {
-                        tab_id: page.tab_id, navigation: page.navigation_seq,
-                    });
-                    return;
-                }
-                state.navigate_get(node, url);
-            }
-            rerender_page(page);
-        }
+        Submission::Get { url } => { navigate_child_get(page, target, url, None); }
         Submission::Post { url, content_type, body } => {
             let (tab_id, navigation, ticket, is_object) = {
                 let page = page.borrow();
@@ -3012,12 +3094,16 @@ fn scroll_focused_frame(tab: &Tab, focus: frames::Focus, motion: frame_scroll::M
 }
 
 fn present_child_fragments(tab: &Tab) {
-    let (frames, iframes) = {
+    let (frames, iframes, worker) = {
         let page = tab.page.borrow();
-        (page.frames.clone(), page.iframe_frames.clone())
+        (page.frames.clone(), page.iframe_frames.clone(), page.live.as_ref().map(|live| live.sender.clone()))
     };
     for state in [frames, iframes] {
-        let surfaces = frame_scroll::repaint_fragments(&mut state.lock().unwrap());
+        let surfaces = frame_scroll::repaint_fragments(&mut state.lock().unwrap(), |node, token, url| {
+            if let Some(worker) = &worker {
+                let _ = worker.send(PageCmd::ChildFragmentUrl(node, token, url));
+            }
+        });
         show_frame_repaint(&tab.webview, surfaces);
     }
 }
@@ -3150,6 +3236,7 @@ fn finish_child_interaction(
     tab: &Tab,
     target: child_events::Target,
     result: child_events::Result,
+    location: Option<String>,
     entry: &Entry,
     status: &Label,
 ) {
@@ -3194,6 +3281,16 @@ fn finish_child_interaction(
             _ => None,
         }
     };
+    if let Some(url) = location {
+        match navigate_scripted_child(&tab.page, &target, url) {
+            ChildGet::Fragment => {
+                if result.dirty { rerender_page(&tab.page); }
+                return;
+            }
+            ChildGet::Document => return,
+            ChildGet::Rejected => {}
+        }
+    }
     let navigating = match result.effect {
         Effect::Control(action) => perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status),
         Effect::Link(_) => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),

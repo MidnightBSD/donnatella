@@ -87,6 +87,12 @@ impl ChildDocument {
     }
 }
 
+pub(crate) struct Navigation {
+    pub(crate) node: NodeId,
+    pub(crate) token: Arc<()>,
+    pub(crate) url: String,
+}
+
 impl Child {
     fn new(
         key: ChildKey,
@@ -194,6 +200,18 @@ impl Child {
         })
     }
 
+    fn take_navigation(&self) -> Option<String> {
+        let engine = self.document.engine()?;
+        let url = engine.take_navigation()?;
+        let doc = engine.host.doc.borrow();
+        let security_url = if self.key.scripts.opaque_origin {
+            "about:blank"
+        } else {
+            doc.url.as_deref()?
+        };
+        embedded::allowed_from(security_url, &url).then_some(url)
+    }
+
     fn snapshot(&mut self, viewport: [u32; 2], margins: (Option<&str>, Option<&str>)) -> Document {
         let mut document = match &mut self.document {
             ChildDocument::Scripted(engine) => {
@@ -277,13 +295,54 @@ impl ChildDocuments {
         source: NodeId,
         token: &Arc<()>,
         action: child_events::Action,
-    ) -> Option<child_events::Result> {
+    ) -> Option<(child_events::Result, Option<String>)> {
         let child = self.slots.get_mut(&source)?;
         if !Arc::ptr_eq(&child.token, token) {
             return None;
         }
         let engine = child.document.engine_mut()?;
-        Some(child.events.interact(engine, action))
+        let result = child.events.interact(engine, action);
+        Some((result, child.take_navigation()))
+    }
+
+    pub(crate) fn take_navigations(
+        &self,
+        mut accepted: impl FnMut(NodeId, &Arc<()>) -> bool,
+    ) -> Vec<Navigation> {
+        self.slots
+            .iter()
+            .filter_map(|(&node, child)| {
+                if !accepted(node, &child.token) {
+                    return None;
+                }
+                Some(Navigation {
+                    node,
+                    token: child.token.clone(),
+                    url: child.take_navigation()?,
+                })
+            })
+            .collect()
+    }
+
+    /// A native fragment keeps the same runtime and updates its Location.
+    pub(crate) fn commit_fragment(&self, node: NodeId, token: &Arc<()>, url: String) {
+        let Some(child) = self.slots.get(&node) else {
+            return;
+        };
+        if !Arc::ptr_eq(&child.token, token) {
+            return;
+        }
+        let Some(engine) = child.document.engine() else {
+            return;
+        };
+        let mut doc = engine.host.doc.borrow_mut();
+        if doc
+            .url
+            .as_deref()
+            .is_some_and(|current| crate::fragment::same_document(current, &url))
+        {
+            doc.set_url(Some(url));
+        }
     }
 
     pub(crate) fn render(
@@ -346,6 +405,72 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn navigation_waits_for_its_child_and_fragment_commits_use_the_runtime_token() {
+        let mut children = ChildDocuments::default();
+        let scripting = ScriptSettings {
+            enabled: true,
+            opaque_origin: false,
+        };
+        let fetch = |url: &str| {
+            Some(EmbeddedResponse {
+                url: url.to_owned(),
+                content_type: "text/html".to_owned(),
+                body: b"<div id=next></div><script>location.assign('#next')</script>".to_vec(),
+            })
+        };
+        let request = "https://example.test/child";
+        let render = |children: &mut ChildDocuments, epoch| {
+            let snapshot = children
+                .render(
+                    1,
+                    epoch,
+                    Source::Url(request),
+                    "https://example.test/parent",
+                    scripting,
+                    [120, 80],
+                    (None, None),
+                    &fetch,
+                    &|_| None,
+                )
+                .unwrap();
+            snapshot.runtime.unwrap().token
+        };
+        let token = render(&mut children, 0);
+        assert!(children.take_navigations(|_, _| false).is_empty());
+        let pending =
+            children.take_navigations(|node, current| node == 1 && Arc::ptr_eq(current, &token));
+        assert_eq!(pending[0].url, "https://example.test/child#next");
+        assert!(children.take_navigations(|_, _| true).is_empty());
+
+        children.commit_fragment(1, &token, "https://example.test/child#next".into());
+        let old = &children.slots[&1];
+        assert!(
+            old.document
+                .engine()
+                .unwrap()
+                .host
+                .doc
+                .borrow()
+                .fragment_target()
+                .is_some()
+        );
+        let replacement = render(&mut children, 1);
+        assert!(!Arc::ptr_eq(&replacement, &token));
+        children.commit_fragment(1, &token, "https://example.test/child#next".into());
+        assert!(
+            children.slots[&1]
+                .document
+                .engine()
+                .unwrap()
+                .host
+                .doc
+                .borrow()
+                .fragment_target()
+                .is_none()
+        );
+    }
 
     #[test]
     fn runtime_and_fetched_document_survive_resize_but_restart_on_navigation() {
