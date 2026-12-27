@@ -813,13 +813,13 @@ iframe adoption remain open. See `NODE_IDENTITY_PLAN.md` for related gaps.
 
 `document.importNode` copies elements, text, comments, and fragments into the
 destination document. The core copy operation also preserves document type
-and processing instruction data; their JavaScript exposure remains limited. Deep
+and processing instruction data. Deep
 copies include independently owned template content, attributes and namespace
 prefixes; copied nodes do not retain listeners. Importing a document is
 rejected. Four pinned WPT shallow/deep import cases pass under an assertion
-shim; the attribute-node and doctype WPT cases need currently unavailable
-attribute-node and doctype creation APIs. Attribute-node imports and scoped custom
-element registries remain unsupported.
+shim in the earlier import run. Document type and processing instruction
+creation are now available. Attribute-node imports and scoped custom element
+registries remain open.
 
 ### Table accessibility
 
@@ -1693,12 +1693,29 @@ matched 23. Both new matches cover border gaps.
   preserves namespace bindings, document type identifiers, and CDATA, and
   returns a `parsererror` document for malformed input. Detached documents
   can deliver queued `<details>` toggle events in the calling realm.
-  At WPT revision `078ddfbdf`, the headless assertion harness passed 89 of
-  90 DOMParser cases, including all 13 inert-script cases. All 11 cases in
-  the `<details>` toggle fixture and the declarative Shadow DOM DOMParser
-  case also passed. The remaining DOMParser case requires `XMLSerializer`.
-  GTK verified HTML and XML adoption, trusted input on adopted markup, and
-  native form submission in the main document and in a same-origin iframe.
+  At WPT revision `078ddfbdf`, the headless assertion harness passed all
+  90 DOMParser cases, including the document type internal subset case and
+  all 13 inert-script cases. All 11 cases in the `<details>` toggle fixture
+  and the declarative Shadow DOM DOMParser case also passed. GTK verified
+  HTML and XML adoption, trusted input on adopted markup, and native form
+  submission in the main document and in a same-origin iframe.
+- `XMLSerializer.serializeToString()` serializes whole documents and
+  detached subtrees with XML escaping, namespace declarations, template
+  content, CDATA, comments, processing instructions, and doctypes. A
+  serialized subtree gets any namespace declarations it needs from its own
+  DOM names. `setAttributeNS()`, `getAttributeNS()`,
+  `DOMImplementation.createDocument()`, `createDocumentType()`, and
+  `createProcessingInstruction()` support programmatic XML creation.
+  The pinned headless harness passed 25 of 33 HTML fixture cases and 15 of
+  17 XHTML fixture cases. Three more HTML cases pass with equivalent
+  `appendChild()` and `insertBefore()`/`removeChild()` calls. The remaining
+  HTML cases cover Attr nodes and legacy namespace and prefix output.
+  The remaining XHTML cases expect double quotes around IDs that already
+  contain a double quote. The serializer follows the draft's alternate
+  quote rule and avoids generated prefixes that collide with active
+  namespace declarations. GTK verified a detached XML subtree round trip
+  with CDATA and namespaced attributes in both the main document and a
+  same-origin iframe.
 - Named and manual slots now queue trusted `slotchange` events for assignment
   changes and edits to active fallback children. Events coalesce per slot
   before microtask delivery, bubble within the event path, and support

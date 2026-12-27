@@ -19,6 +19,9 @@ use donnatella_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, DOCUMENT
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+mod serialize;
+pub use serialize::serialize;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XmlError {
     pub message: String,
@@ -58,6 +61,12 @@ fn xml_name_start(ch: char) -> bool {
 
 fn xml_name_char(ch: char) -> bool {
     xml_name_start(ch) || matches!(ch, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+}
+
+/// Whether a string matches the XML Name production.
+pub fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(xml_name_start) && chars.all(xml_name_char)
 }
 
 fn ns_from_uri(uri: &str) -> Namespace {

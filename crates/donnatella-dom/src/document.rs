@@ -81,6 +81,13 @@ pub struct Document {
     pub scripting_enabled: bool,
 }
 
+fn attribute_matches_qualified_name(attribute: &Attribute, name: &str, folded: &str) -> bool {
+    match attribute.prefix.as_deref() {
+        Some(prefix) => name.strip_prefix(prefix).and_then(|tail| tail.strip_prefix(':')) == Some(attribute.name.as_str()),
+        None => attribute.name == folded || attribute.name == name,
+    }
+}
+
 impl Default for Document {
     fn default() -> Self {
         Self::new()
@@ -909,7 +916,7 @@ impl Document {
         let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind else {
             return false;
         };
-        let replaced = if let Some(attribute) = attributes.iter_mut().find(|a| a.name == name_lc || a.name == name) {
+        let replaced = if let Some(attribute) = attributes.iter_mut().find(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
             attribute.value = value.to_owned();
             true
         } else {
@@ -921,10 +928,38 @@ impl Document {
             });
             false
         };
+        self.update_null_namespace_attribute(id, &name_lc, replaced);
+        self.finish_slot_assignment_change(slots);
+        replaced
+    }
+
+    /// Set an attribute by expanded name. Replacing one retains its original prefix.
+    pub fn set_attribute_ns(&mut self, id: NodeId, attribute: Attribute) {
+        let name = attribute.name.clone();
+        let slots = attribute.namespace.is_none().then(|| self.snapshot_slot_attribute_change(id, &name));
+        let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind else {
+            return;
+        };
+        let replaced = if let Some(prior) = attributes.iter_mut().find(|prior| {
+            prior.name == name && prior.namespace == attribute.namespace
+        }) {
+            prior.value = attribute.value;
+            true
+        } else {
+            attributes.push(attribute);
+            false
+        };
+        if let Some(slots) = slots {
+            self.update_null_namespace_attribute(id, &name, replaced);
+            self.finish_slot_assignment_change(slots);
+        }
+    }
+
+    fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool) {
         if name_lc == "form" && self.is_listed_form_control(id) {
             self.parser_form_owners.remove(&id);
         }
-        if matches!(name_lc.as_str(), "form" | "id") {
+        if matches!(name_lc, "form" | "id") {
             self.prune_past_form_names();
         }
         if name_lc == "open" && !replaced && self.is_html_element(id, "details") {
@@ -942,7 +977,7 @@ impl Document {
         if name_lc == "type" && !self.has_numeric_input_value(id) && !self.is_input_type(id, "color") {
             self.live_input_values.remove(&id);
         }
-        if matches!(name_lc.as_str(), "type" | "min" | "max" | "step" | "value")
+        if matches!(name_lc, "type" | "min" | "max" | "step" | "value")
             && self.live_input_values.contains_key(&id)
         {
             self.refresh_numeric_range_value(id);
@@ -950,9 +985,7 @@ impl Document {
         if name_lc == "type" && !self.is_css_style_element(id) {
             self.disabled_style_elements.remove(&id);
         }
-        self.selection_attribute_changed(id, &name_lc, !replaced, false);
-        self.finish_slot_assignment_change(slots);
-        replaced
+        self.selection_attribute_changed(id, name_lc, !replaced, false);
     }
 
     pub fn accepts_css_type(&self, node: NodeId) -> bool {
@@ -981,7 +1014,7 @@ impl Document {
         let name_lc = name.to_ascii_lowercase();
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
         if let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind {
-            if let Some(pos) = attributes.iter().position(|a| a.name == name_lc || a.name == name) {
+            if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
                 attributes.remove(pos);
                 if matches!(name_lc.as_str(), "form" | "id") {
                     self.prune_past_form_names();

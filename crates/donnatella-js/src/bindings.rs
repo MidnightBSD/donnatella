@@ -640,6 +640,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         };
         add("getAttribute", el_get_attribute)?;
         add("setAttribute", el_set_attribute)?;
+        add("setAttributeNS", el_set_attribute_ns)?;
+        add("getAttributeNS", el_get_attribute_ns)?;
         add("hasAttribute", el_has_attribute)?;
         add("removeAttribute", el_remove_attribute)?;
         add("appendChild", el_append_child)?;
@@ -933,6 +935,53 @@ fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     invalidate_image_request(cap, &name);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
+}
+
+fn el_set_attribute_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let [namespace, name, value, ..] = args else {
+        return Err(JsNativeError::typ().with_message("setAttributeNS requires three arguments").into());
+    };
+    let namespace = nullable_namespace(namespace, ctx)?;
+    let name = name.to_string(ctx)?.to_std_string_escaped();
+    let value = value.to_string(ctx)?.to_std_string_escaped();
+    let (local, namespace, prefix) = parse_namespace_name(namespace, &name, ctx)?;
+    let namespace = (!namespace.as_str().is_empty()).then_some(namespace);
+    let cap = cap.current();
+    if !cap.host.doc.borrow().is_element(cap.node) || cap.host.doc.borrow().is_document_fragment(cap.node) {
+        return Err(JsNativeError::typ().with_message("setAttributeNS requires an Element").into());
+    }
+    let is_ordinary = namespace.is_none();
+    let mut doc = cap.host.doc.borrow_mut();
+    doc.set_attribute_ns(cap.node, donnatella_dom::Attribute {
+        name: local.into(), prefix, namespace, value,
+    });
+    if is_ordinary {
+        donnatella_css::color_input_attribute_changed(&mut doc, cap.node, local);
+    }
+    drop(doc);
+    if is_ordinary {
+        if let Some(kind) = local.strip_prefix("on") {
+            cap.host.clear_element_handler(cap.node, kind);
+        }
+        crate::canvas::attribute_changed(&cap, local);
+        invalidate_image_request(&cap, local);
+    }
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn el_get_attribute_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let [namespace, local, ..] = args else {
+        return Err(JsNativeError::typ().with_message("getAttributeNS requires two arguments").into());
+    };
+    let namespace = nullable_namespace(namespace, ctx)?;
+    let local = local.to_string(ctx)?.to_std_string_escaped();
+    let cap = cap.current();
+    let doc = cap.host.doc.borrow();
+    let value = doc.attributes(cap.node).into_iter().flatten().find(|attr| {
+        attr.name == local && attr.namespace.as_ref().map_or("", Namespace::as_str) == namespace
+    });
+    Ok(value.map_or_else(JsValue::null, |attr| JsString::from(attr.value.as_str()).into()))
 }
 
 fn el_has_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -2462,6 +2511,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("adoptNode", doc_adopt_node)?;
         add("createTextNode", doc_create_text_node)?;
         add("createComment", doc_create_comment)?;
+        add("createProcessingInstruction", doc_create_processing_instruction)?;
         add("createCDATASection", doc_create_cdata)?;
         add("createDocumentFragment", doc_create_document_fragment)?;
         add("appendChild", doc_append_child)?;
@@ -2524,13 +2574,18 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("scripts", doc_get_scripts, None)?;
         accessor("forms", doc_get_forms, None)?;
 
-        // document.implementation.createHTMLDocument(title)
         let implementation = JsObject::with_null_proto();
-        implementation.create_data_property_or_throw(
-            js_string!("createHTMLDocument"),
-            nf(NativeFunction::from_copy_closure_with_captures(impl_create_html_document, cap.clone()), ctx),
-            ctx,
-        )?;
+        for (name, method) in [
+            ("createHTMLDocument", impl_create_html_document as DocumentMethod),
+            ("createDocument", impl_create_document),
+            ("createDocumentType", impl_create_document_type),
+        ] {
+            implementation.create_data_property_or_throw(
+                js_string!(name),
+                nf(NativeFunction::from_copy_closure_with_captures(method, cap.clone()), ctx),
+                ctx,
+            )?;
+        }
         document.create_data_property_or_throw(
             js_string!("implementation"),
             JsValue::from(implementation),
@@ -2540,6 +2595,65 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
 
     *host.document_obj.borrow_mut() = Some(document.clone());
     Ok(document)
+}
+
+type DocumentMethod = fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>;
+
+fn impl_create_document_type(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let [name, public, system, ..] = args else {
+        return Err(JsNativeError::typ().with_message("createDocumentType requires three arguments").into());
+    };
+    let name = name.to_string(ctx)?.to_std_string_escaped();
+    let public = public.to_string(ctx)?.to_std_string_escaped();
+    let system = system.to_string(ctx)?.to_std_string_escaped();
+    if name.chars().any(|ch| matches!(ch, '\0' | '>' | ' ' | '\t' | '\n' | '\r' | '\x0c')) {
+        return Err(crate::dom_exception::new_error("InvalidCharacterError", "Invalid doctype name", ctx));
+    }
+    let node = cap.host.doc.borrow_mut().create_doctype(
+        &name, (!public.is_empty()).then_some(public), (!system.is_empty()).then_some(system), false,
+    );
+    node_to_js(&cap.host, node, ctx)
+}
+
+fn impl_create_document(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let [namespace, name, ..] = args else {
+        return Err(JsNativeError::typ().with_message("createDocument requires two arguments").into());
+    };
+    let namespace = nullable_namespace(namespace, ctx)?;
+    let name = nullable_namespace(name, ctx)?;
+    let doctype = if let Some(value) = args.get(2).filter(|value| !value.is_null_or_undefined()) {
+        Some(node_location(value, ctx).filter(|node| {
+            matches!(node.host.doc.borrow().kind(node.node), NodeKind::Doctype { .. })
+        }).ok_or_else(|| JsNativeError::typ().with_message("Expected a DocumentType or null"))?)
+    } else {
+        None
+    };
+    let mime = match namespace.as_str() {
+        "http://www.w3.org/1999/xhtml" => "application/xhtml+xml",
+        "http://www.w3.org/2000/svg" => "image/svg+xml",
+        _ => "application/xml",
+    };
+    let mut doc = Document::new();
+    doc.is_xml = true;
+    doc.scripting_enabled = false;
+    doc.content_type = Some(mime);
+    let root = if name.is_empty() { None } else {
+        let (local, namespace, prefix) = parse_namespace_name(namespace, &name, ctx)?;
+        Some(doc.create_element_with_prefix(local, namespace, prefix))
+    };
+    let host = DomHost::new(doc);
+    if let Some(doctype) = doctype {
+        let node = adopt_subtree(&host, doctype, ctx)?;
+        host.doc.borrow_mut().append_child(DOCUMENT_NODE, node);
+    }
+    if let Some(root) = root {
+        host.doc.borrow_mut().append_child(DOCUMENT_NODE, root);
+    }
+    cap.host.register_detached_document(&host);
+    let obj = document_object(&host, ctx)?;
+    let prototype = ctx.get_data::<parser::XmlDocumentPrototype>().map(|data| data.0.clone());
+    obj.set_prototype(prototype);
+    Ok(obj.into())
 }
 
 fn impl_create_html_document(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3518,15 +3632,21 @@ fn namespace_exception(ctx: &mut Context, name: &str, code: i32) -> JsError {
     let _ = error.set(js_string!("code"), code, true, ctx);
     JsError::from_opaque(error.into())
 }
-fn doc_create_element_ns(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if args.len() < 2 { return Err(JsNativeError::typ().with_message("Two arguments required").into()); }
-    let namespace = if args[0].is_null() || args[0].is_undefined() { String::new() }
-        else { args[0].to_string(ctx)?.to_std_string_escaped() };
-    let name = args[1].to_string(ctx)?.to_std_string_escaped();
+fn nullable_namespace(value: &JsValue, ctx: &mut Context) -> JsResult2<String> {
+    if value.is_null_or_undefined() {
+        Ok(String::new())
+    } else {
+        Ok(value.to_string(ctx)?.to_std_string_escaped())
+    }
+}
+
+fn parse_namespace_name<'a>(
+    namespace: String, name: &'a str, ctx: &mut Context,
+) -> JsResult2<(&'a str, Namespace, Option<String>)> {
     let (prefix, local) = match name.split_once(':') {
         Some((p, l)) if !p.is_empty() && !p.chars().any(invalid_namespace_name_char) => (Some(p.to_string()), l),
         Some(_) => return Err(namespace_exception(ctx, "InvalidCharacterError", 5)),
-        None => (None, name.as_str()),
+        None => (None, name),
     };
     if !valid_element_local_name(local) { return Err(namespace_exception(ctx, "InvalidCharacterError", 5)); }
     let xml = "http://www.w3.org/XML/1998/namespace";
@@ -3545,6 +3665,16 @@ fn doc_create_element_ns(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Con
         "http://www.w3.org/1999/xlink" => Namespace::Xlink,
         _ => Namespace::Other(namespace),
     };
+    Ok((local, ns, prefix))
+}
+
+fn doc_create_element_ns(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let [namespace, name, ..] = args else {
+        return Err(JsNativeError::typ().with_message("Two arguments required").into());
+    };
+    let namespace = nullable_namespace(namespace, ctx)?;
+    let name = name.to_string(ctx)?.to_std_string_escaped();
+    let (local, ns, prefix) = parse_namespace_name(namespace, &name, ctx)?;
     let node = cap.host.doc.borrow_mut().create_element_with_prefix(local, ns, prefix);
     cap.host.mark_dirty();
     node_to_js(&cap.host, node, ctx)
@@ -3762,6 +3892,21 @@ fn doc_get_elements_by_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut
         ctx,
     );
     Ok(JsValue::from(arr))
+}
+
+fn doc_create_processing_instruction(
+    _: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let [target, data, ..] = args else {
+        return Err(JsNativeError::typ().with_message("createProcessingInstruction requires two arguments").into());
+    };
+    let target = target.to_string(ctx)?.to_std_string_escaped();
+    let data = data.to_string(ctx)?.to_std_string_escaped();
+    if !donnatella_xml::is_xml_name(&target) || data.contains("?>") {
+        return Err(crate::dom_exception::new_error("InvalidCharacterError", "Invalid processing instruction", ctx));
+    }
+    let node = cap.host.doc.borrow_mut().create_processing_instruction(&target, &data);
+    node_to_js(&cap.host, node, ctx)
 }
 
 fn doc_create_cdata(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

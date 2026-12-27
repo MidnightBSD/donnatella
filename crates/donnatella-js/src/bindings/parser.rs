@@ -1,4 +1,4 @@
-//! Inert HTML and XML documents created by DOMParser.
+//! DOMParser and XMLSerializer bindings for detached documents and subtrees.
 
 use boa_engine::builtins::object::OrdinaryObject;
 use donnatella_dom::{Document, Namespace, DOCUMENT_NODE};
@@ -14,7 +14,13 @@ use crate::host::DomHost;
 pub(super) struct DocumentPrototype(pub JsObject);
 
 #[derive(Trace, Finalize, JsData)]
+pub(super) struct XmlDocumentPrototype(pub JsObject);
+
+#[derive(Trace, Finalize, JsData)]
 struct ParserData(Cap);
+
+#[derive(Trace, Finalize, JsData)]
+struct SerializerData;
 
 pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsResult2<()> {
     let node = ctx.get_data::<super::metadata::DomPrototypes>().expect("Node prototype").node.clone();
@@ -40,6 +46,7 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
     )).name(js_string!("XMLDocument")).constructor(true).build();
     xml_constructor.set_prototype(Some(constructor.into()));
     install_event_constructor("XMLDocument", &xml_proto, &xml_constructor, ctx)?;
+    ctx.insert_data(XmlDocumentPrototype(xml_proto));
     document.set_prototype(Some(prototype.clone()));
     ctx.insert_data(DocumentPrototype(prototype));
 
@@ -60,7 +67,38 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
         .name(js_string!("parseFromString")).length(2).build();
     parser_proto.define_property_or_throw(js_string!("parseFromString"),
         PropertyDescriptor::builder().value(method).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    install_serializer(ctx)
+}
+
+fn install_serializer(ctx: &mut Context) -> JsResult2<()> {
+    let prototype = JsObject::with_object_proto(ctx.intrinsics());
+    let constructor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure_with_captures(
+        |new_target, _, prototype, ctx| {
+            let constructor = new_target.as_object().ok_or_else(|| {
+                JsNativeError::typ().with_message("XMLSerializer must be constructed with new")
+            })?;
+            let prototype = constructor.get(js_string!("prototype"), ctx)?.as_object()
+                .unwrap_or_else(|| prototype.clone());
+            Ok(JsObject::from_proto_and_data(prototype, SerializerData).into())
+        },
+        prototype.clone(),
+    )).name(js_string!("XMLSerializer")).constructor(true).build();
+    install_event_constructor("XMLSerializer", &prototype, &constructor, ctx)?;
+    let method = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(serialize_to_string))
+        .name(js_string!("serializeToString")).length(1).build();
+    prototype.define_property_or_throw(js_string!("serializeToString"),
+        PropertyDescriptor::builder().value(method).writable(true).enumerable(true).configurable(true).build(), ctx)?;
     Ok(())
+}
+
+fn serialize_to_string(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    if !this.as_object().is_some_and(|object| object.is::<SerializerData>()) {
+        return Err(JsNativeError::typ().with_message("Invalid XMLSerializer receiver").into());
+    }
+    let root = args.first().and_then(|value| super::node_location(value, ctx))
+        .ok_or_else(|| JsNativeError::typ().with_message("serializeToString requires a Node"))?;
+    let xml = donnatella_xml::serialize(&root.host.doc.borrow(), root.node);
+    Ok(boa_engine::JsString::from(xml).into())
 }
 
 fn parse_from_string(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {

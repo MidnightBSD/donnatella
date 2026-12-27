@@ -3485,3 +3485,55 @@ fn parse_from_string_keeps_pending_details_events_in_the_documents_realm() {
         observed.target.ownerDocument !== document && !document.getElementById('outer').open
     "#).unwrap().to_boolean());
 }
+
+#[test]
+fn xml_serializer_restores_in_scope_namespaces_and_escapes_xml() {
+    let mut e = engine_with("");
+    let result = e.eval(r##"
+      const parser = new DOMParser();
+      const serializer = new XMLSerializer();
+      const source = parser.parseFromString(
+        '<outer xmlns="urn:outer" xmlns:p="urn:record"><p:item xml:lang="en"><![CDATA[a<&]]></p:item></outer>',
+        'application/xml');
+      const item = source.documentElement.firstElementChild;
+      item.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:ns1', 'urn:reserved');
+      item.setAttributeNS('urn:record', 'p:title', 'quoted " < & > \t\n\r');
+      item.setAttributeNS('urn:extra', 'flag', 'yes');
+      const produced = serializer.serializeToString(item);
+      const parsed = parser.parseFromString(produced, 'application/xml').documentElement;
+      produced.includes('xmlns:ns2="urn:extra"') && parsed.namespaceURI === 'urn:record' &&
+        parsed.prefix === 'p' && parsed.getAttributeNS('urn:record', 'title') === 'quoted " < & > \t\n\r' &&
+        parsed.getAttributeNS('urn:extra', 'flag') === 'yes' &&
+        parsed.getAttributeNS('http://www.w3.org/XML/1998/namespace', 'lang') === 'en' &&
+        parsed.firstChild.nodeType === Node.CDATA_SECTION_NODE && parsed.textContent === 'a<&';
+    "##).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn xml_serializer_supports_html_fragments_and_programmatic_xml_documents() {
+    let mut e = engine_with("");
+    let result = e.eval(r##"
+      const serializer = new XMLSerializer(), XHTML = 'http://www.w3.org/1999/xhtml';
+      const type = document.implementation.createDocumentType('div', '', 'urn:test');
+      const xml = document.implementation.createDocument(XHTML, 'div', type);
+      const pi = xml.createProcessingInstruction('process', 'argument');
+      xml.insertBefore(pi, xml.documentElement);
+      const template = document.createElement('template');
+      template.innerHTML = '<br><script>1 < 2 && 3 > 2</script>';
+      xml.documentElement.appendChild(template);
+      const fragment = document.createDocumentFragment();
+      fragment.appendChild(xml.documentElement);
+      const serial = serializer.serializeToString(fragment);
+      let rejected = 0;
+      for (const invalid of [() => XMLSerializer(), () => serializer.serializeToString({}),
+          () => serializer.serializeToString.call({}, fragment)]) {
+        try { invalid(); } catch (e) { if (e instanceof TypeError) rejected++; }
+      }
+      rejected === 3 && xml instanceof XMLDocument && xml.contentType === 'application/xhtml+xml' &&
+        type.ownerDocument === xml && type.parentNode === xml &&
+        serializer.serializeToString(xml) === '<!DOCTYPE div SYSTEM "urn:test"><?process argument?>' &&
+        serial === '<div xmlns="' + XHTML + '"><template><br /><script>1 &lt; 2 &amp;&amp; 3 &gt; 2</script></template></div>';
+    "##).unwrap();
+    assert!(result.to_boolean());
+}
