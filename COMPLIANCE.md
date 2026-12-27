@@ -783,7 +783,8 @@ element prefixes are retained in the DOM and serialization. All 182 pinned
 under a focused assertion shim. Cross-document node adoption remains unsupported.
 
 JavaScript node wrappers and element operation captures now share a stable,
-weakly cached identity object. Most operations still use location snapshots;
+weakly cached identity object. Retained element methods, style views, token
+lists, table collections and canvas bindings resolve its current location;
 this is a foundation only and does not enable adoption. The remaining
 ownership, event-state, live-collection and cross-realm work is described in
 `NODE_IDENTITY_PLAN.md`.

@@ -11,7 +11,7 @@ type Method = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValu
 
 fn function(cap: &ElCap, method: Method, ctx: &mut Context) -> JsValue {
     nf(
-        NativeFunction::from_copy_closure_with_captures(method, cap.clone()),
+        super::element_native(method, cap),
         ctx,
     )
 }

@@ -7,19 +7,23 @@ created. Those IDs are not unique across documents. Consequently the browser
 must not implement adoption by copying a subtree and returning a new wrapper,
 or by passing a foreign ID to the destination arena.
 
-The initial stage gives each `(host, node ID)` a canonical weakly cached
-`NodeIdentity`, shared by the wrapper and captured element operations. Its
-location is represented separately from the identity. Existing host and ID
-snapshots are still used by most operations; changing the location is not yet
-enabled and cross-document insertion remains rejected.
+Each `(host, node ID)` has a canonical weakly cached `NodeIdentity`, shared
+by the wrapper and retained element operations. Its location is represented
+separately from the identity. Element wrappers no longer store host and ID
+snapshots; retained element methods, table collections, token lists, style
+objects and canvas context bindings resolve the identity when used. The
+token-list cache is keyed by identity. An internal test redirects identities
+between existing nodes solely to verify those receivers; it is not adoption.
+Changing a location remains unavailable to web content, and cross-document
+insertion remains rejected.
 
 The migration has five stages.
 
-1. Resolve the shared identity at every binding boundary, including retained
-   style objects, token lists, table collections, event targets, geometry,
-   canvas and media operations, observers and asynchronous tasks. Eliminate
-   stored host/ID snapshots that can outlive a call. Tests must exercise
-   previously obtained methods and collections as well as fresh lookups.
+1. Finish resolving shared identities at every remaining boundary, including
+   event targets, observers and asynchronous tasks, and handle script
+   reentrancy during argument conversion. Eliminate any remaining stored
+   host/ID snapshots that can outlive a call. Tests must exercise previously
+   obtained methods and collections as well as fresh lookups.
 2. Provide a destination-arena subtree transfer that maps every old node ID
    to a new one, including template contents, attributes and descendants.
    Validate hierarchy and reserve all required destination state before

@@ -5,7 +5,7 @@ use crate::bindings::{ElCap, ElementData};
 use boa_engine::object::builtins::JsProxyBuilder;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::native_function::NativeFunctionPointer;
-use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue, NativeFunction};
+use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue};
 use donnatella_layout::box_tree::Display;
 
 /// Build the style object for one element.
@@ -23,8 +23,6 @@ fn proxy(cap: ElCap, get: NativeFunctionPointer, ctx: &mut Context) -> JsResult<
     let target = JsObject::from_proto_and_data(
         None,
         ElementData {
-            host: cap.host.clone(),
-            node: cap.node,
             identity: cap.identity.clone(),
         },
     );
@@ -33,7 +31,7 @@ fn proxy(cap: ElCap, get: NativeFunctionPointer, ctx: &mut Context) -> JsResult<
         ("getPropertyValue", if get == get_trap as NativeFunctionPointer { get_property } else { get_computed_property }),
         ("removeProperty", remove_property),
     ] {
-        let function = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
+        let function = crate::bindings::element_native(method, &cap);
         let function = FunctionObjectBuilder::new(ctx.realm(), function).build();
         target.create_data_property_or_throw(JsString::from(name), function, ctx)?;
     }

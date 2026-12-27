@@ -1,6 +1,6 @@
 //! HTML table collections and index-based edits.
 
-use super::{arg_string, nf, node_to_js, ElCap, ElementData, JsResult2};
+use super::{arg_string, element_native, nf, node_to_js, ElCap, ElementCapture, ElementData, JsResult2};
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::{builtins::{JsArray, JsProxy, JsWeakMap}, FunctionObjectBuilder, JsObject};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
@@ -44,7 +44,7 @@ pub(super) fn install(
 ) -> JsResult2<()> {
     let function = |binding: Binding, ctx: &mut Context| {
         nf(
-            boa_engine::NativeFunction::from_copy_closure_with_captures(binding, cap.clone()),
+            element_native(binding, cap),
             ctx,
         )
     };
@@ -170,10 +170,11 @@ fn set_table_child(args: &[JsValue], cap: &ElCap, ctx: &mut Context, tag: &str) 
     if value.is_null() || value.is_undefined() { return delete_table_child(cap, tag); }
     let object = value.as_object().ok_or_else(|| JsNativeError::typ().with_message("Expected a table element"))?;
     let data = object.downcast_ref::<ElementData>().ok_or_else(|| JsNativeError::typ().with_message("Expected a table element"))?;
-    if !std::rc::Rc::ptr_eq(&data.host, &cap.host) {
+    let location = data.identity.location();
+    if !std::rc::Rc::ptr_eq(&location.host, &cap.host) {
         return Err(JsNativeError::typ().with_message("Cross-document adoption is not supported").into());
     }
-    let child = data.node;
+    let child = location.node;
     let mut doc = cap.host.doc.borrow_mut();
     let name = html_name(&doc, child);
     let right_interface = if tag == "caption" { name == Some("caption") }
@@ -301,24 +302,26 @@ impl Collection {
 
 #[derive(Clone, Trace, Finalize, JsData)]
 struct CollectionBinding {
-    cap: ElCap,
+    cap: ElementCapture,
     #[unsafe_ignore_trace]
     kind: Collection,
 }
 
 impl CollectionBinding {
     fn members(&self) -> Vec<NodeId> {
-        self.kind
-            .members(&self.cap.host.doc.borrow(), self.cap.node)
+        let cap = self.cap.resolved();
+        let members = self.kind.members(&cap.host.doc.borrow(), cap.node);
+        members
     }
 
     fn named(&self, name: &str) -> Option<NodeId> {
         if name.is_empty() {
             return None;
         }
-        let doc = self.cap.host.doc.borrow();
+        let cap = self.cap.resolved();
+        let doc = cap.host.doc.borrow();
         self.kind
-            .members(&doc, self.cap.node)
+            .members(&doc, cap.node)
             .into_iter()
             .find(|&node| {
                 doc.get_attribute(node, "id") == Some(name)
@@ -333,7 +336,7 @@ impl CollectionBinding {
         ctx: &mut Context,
     ) -> JsResult2<JsValue> {
         match node {
-            Some(node) => node_to_js(&self.cap.host, node, ctx),
+            Some(node) => node_to_js(&self.cap.resolved().host, node, ctx),
             None => Ok(missing),
         }
     }
@@ -405,7 +408,7 @@ pub(super) fn class_collection(cap: &ElCap, name: &str, ctx: &mut Context) -> Js
 
 fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
     let data = CollectionBinding {
-        cap: cap.clone(),
+        cap: cap.capture(),
         kind,
     };
     let prototype = ctx.get_data::<CollectionInterface>().expect("collection interface").prototype.clone();
@@ -512,8 +515,9 @@ fn collection_virtual(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -
 fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
     let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
-    let doc = data.cap.host.doc.borrow();
-    let members = data.kind.members(&doc, data.cap.node);
+    let cap = data.cap.resolved();
+    let doc = cap.host.doc.borrow();
+    let members = data.kind.members(&doc, cap.node);
     let mut keys: Vec<JsValue> = (0..members.len()).map(|i| JsString::from(i.to_string()).into()).collect();
     let mut names = Vec::<String>::new();
     for node in members {
@@ -548,7 +552,7 @@ fn collection_descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
     let key = args[1].to_property_key(ctx)?;
     if let Some(node) = collection_virtual(&target, &key, ctx)? {
         let data = target.downcast_ref::<CollectionBinding>().expect("collection proxy data");
-        let value = node_to_js(&data.cap.host, node, ctx)?;
+        let value = node_to_js(&data.cap.resolved().host, node, ctx)?;
         let descriptor = JsObject::with_object_proto(ctx.intrinsics());
         descriptor.create_data_property_or_throw(js_string!("value"), value, ctx)?;
         descriptor.create_data_property_or_throw(js_string!("writable"), false, ctx)?;

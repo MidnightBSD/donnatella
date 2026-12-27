@@ -73,6 +73,30 @@ impl ElCap {
         let location = data.identity.location();
         Self { host: location.host, node: location.node, identity: data.identity.clone() }
     }
+    pub(crate) fn capture(&self) -> ElementCapture {
+        ElementCapture { identity: self.identity.clone() }
+    }
+}
+
+/// A retained capability that does not hold an obsolete host/arena snapshot.
+#[derive(Clone, Trace, Finalize)]
+pub(crate) struct ElementCapture {
+    #[unsafe_ignore_trace]
+    identity: Rc<NodeIdentity>,
+}
+
+impl ElementCapture {
+    pub(crate) fn resolved(&self) -> ElCap {
+        let location = self.identity.location();
+        ElCap { host: location.host, node: location.node, identity: self.identity.clone() }
+    }
+}
+
+pub(crate) fn element_native(method: ElementGetter, cap: &ElCap) -> NativeFunction {
+    NativeFunction::from_copy_closure_with_captures(
+        move |this, args, cap: &ElementCapture, ctx| method(this, args, &cap.resolved(), ctx),
+        cap.capture(),
+    )
 }
 
 #[cfg(test)]
@@ -100,14 +124,53 @@ mod identity_tests {
         drop(ephemeral);
         assert!(weak.upgrade().is_none(), "identity cache must not keep nodes alive");
     }
+
+    #[test]
+    fn retained_receivers_resolve_the_identity_location_at_use_time() {
+        // This redirects isolated test identities between pre-existing nodes.
+        // It is not adoption: cache rekeying and document state migration are
+        // deliberately left to a future atomic transfer implementation.
+        let mut engine = crate::JsEngine::new(donnatella_html::parse("<table><tr id='source'><td id='old'>old</td></tr></table><iframe id='frame' sandbox='allow-forms'></iframe>")).unwrap();
+        engine.eval(r#"
+            var other = document.implementation.createHTMLDocument('other');
+            var table = other.createElement('table'); other.body.appendChild(table);
+            var destination = table.insertRow(); destination.id = 'destination';
+            var cell = destination.insertCell(); cell.id = 'new'; cell.textContent = 'new';
+            destination.style.color = 'blue'; destination.className = 'later';
+            var targetFrame = other.createElement('iframe'); targetFrame.setAttribute('sandbox', 'allow-scripts');
+            var source = document.getElementById('source'), frame = document.getElementById('frame');
+            var getter = source.getAttribute, style = source.style, cells = source.cells;
+            var classes = source.classList, tokens = frame.sandbox;
+        "#).unwrap();
+        let source = engine.eval("source").unwrap().as_object().unwrap();
+        let destination = engine.eval("destination").unwrap().as_object().unwrap();
+        let frame = engine.eval("frame").unwrap().as_object().unwrap();
+        let target_frame = engine.eval("targetFrame").unwrap().as_object().unwrap();
+        let source_identity = source.downcast_ref::<ElementData>().unwrap().identity.clone();
+        let destination_location = destination.downcast_ref::<ElementData>().unwrap().identity.location();
+        let frame_identity = frame.downcast_ref::<ElementData>().unwrap().identity.clone();
+        let frame_location = target_frame.downcast_ref::<ElementData>().unwrap().identity.location();
+        *source_identity.location.borrow_mut() = destination_location;
+        *frame_identity.location.borrow_mut() = frame_location;
+        let result = engine.eval(r#"
+          getter('id') === 'destination' && source.ownerDocument === other &&
+            style.color === 'blue' && style.getPropertyValue('color') === 'blue' &&
+            cells.length === 1 && cells[0].id === 'new' && cells.item(0).textContent === 'new' &&
+            cells.namedItem('new') === cells[0] && Object.keys(cells).join(',') === '0' &&
+            Object.getOwnPropertyDescriptor(cells, 'new').value === cells[0] &&
+            classes.contains('later') && tokens.contains('allow-scripts') &&
+            !tokens.contains('allow-forms');
+        "#).unwrap();
+        assert!(result.to_boolean());
+        engine.eval("style.color = 'green'; classes.add('resolved'); tokens.add('allow-forms');").unwrap();
+        let result = engine.eval("destination.style.color === 'green' && destination.className.includes('resolved') && targetFrame.getAttribute('sandbox').includes('allow-forms')").unwrap();
+        assert!(result.to_boolean());
+    }
 }
 
 /// Rust data attached to every element/text-node JS object.
 #[derive(Trace, Finalize, JsData)]
 pub struct ElementData {
-    #[unsafe_ignore_trace]
-    pub host: Rc<DomHost>,
-    pub node: NodeId,
     #[unsafe_ignore_trace]
     pub(crate) identity: Rc<NodeIdentity>,
 }
@@ -230,8 +293,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     let obj = JsObject::from_proto_and_data(
         prototype,
         ElementData {
-            host: host.clone(),
-            node,
             identity: cap.identity.clone(),
         },
     );
@@ -243,7 +304,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
                        f: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>| {
             obj.create_data_property_or_throw(
                 js_string!(name),
-                nf(NativeFunction::from_copy_closure_with_captures(f, cap.clone()), ctx),
+                nf(element_native(f, cap), ctx),
                 ctx,
             )
         };
@@ -285,7 +346,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             use crate::canvas::export;
             let data_url: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue> = export::data_url;
             for (name, length, method) in [("toDataURL", 0, data_url), ("toBlob", 1, export::to_blob)] {
-                let method = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
+                let method = element_native(method, cap);
                 let name = js_string!(name);
                 let object = FunctionObjectBuilder::new(ctx.realm(), method)
                     .name(name.clone())
@@ -306,14 +367,14 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         >| {
             let mut b = PropertyDescriptor::builder()
                 .get(nf(
-                    NativeFunction::from_copy_closure_with_captures(get, cap.clone()),
+                    element_native(get, cap),
                     ctx,
                 ))
                 .enumerable(true)
                 .configurable(true);
             if let Some(s) = set {
                 b = b.set(nf(
-                    NativeFunction::from_copy_closure_with_captures(s, cap.clone()),
+                    element_native(s, cap),
                     ctx,
                 ));
             }
@@ -1352,13 +1413,14 @@ pub(crate) fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Contex
     }
     cap.host.mark_dirty();
     let callback = NativeFunction::from_copy_closure_with_captures(
-        |_, _, cap, ctx| {
+        |_, _, cap: &ElementCapture, ctx| {
+            let cap = cap.resolved();
             crate::events::dispatch(ctx, &cap.host, cap.node, crate::UiEvent {
                 kind: "close", bubbles: false, cancelable: false,
             }, crate::events::EventDetail::None)?;
             Ok(JsValue::undefined())
         },
-        cap.clone(),
+        cap.capture(),
     );
     cap.host.schedule_timer(0, nf(callback, ctx));
     true
@@ -1540,7 +1602,7 @@ fn el_get_class_list(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Contex
                    f: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>| {
         list.create_data_property_or_throw(
             js_string!(name),
-            nf(NativeFunction::from_copy_closure_with_captures(f, cap2.clone()), ctx),
+            nf(element_native(f, &cap2), ctx),
             ctx,
         )
     };
@@ -2395,8 +2457,7 @@ fn doc_import_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) 
     }
     let source = object.downcast_ref::<ElementData>()
         .ok_or_else(|| JsNativeError::typ().with_message("importNode requires a Node"))?;
-    let source_host = source.host.clone();
-    let source_node = source.node;
+    let source_identity = source.identity.clone();
     drop(source);
     let deep = match args.get(1) {
         None => false,
@@ -2411,6 +2472,9 @@ fn doc_import_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) 
         }
         Some(value) => value.to_boolean(),
     };
+    let source = source_identity.location();
+    let source_host = source.host;
+    let source_node = source.node;
     let node = if Rc::ptr_eq(&source_host, &cap.host) {
         cap.host.doc.borrow_mut().clone_node(source_node, deep)
     } else {

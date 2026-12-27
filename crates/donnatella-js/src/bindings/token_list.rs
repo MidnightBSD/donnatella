@@ -10,9 +10,8 @@ use boa_engine::object::{JsObject, builtins::JsProxy};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::symbol::JsSymbol;
 use boa_engine::{Context, JsData, JsError, JsNativeError, JsString, JsValue, js_string};
-use donnatella_dom::NodeId;
 
-use super::{ElCap, JsResult2, arg_string, define_accessor as accessor, nf, required_string};
+use super::{ElCap, ElementCapture, JsResult2, arg_string, define_accessor as accessor, nf, required_string};
 
 #[derive(Clone, Copy)]
 pub(super) struct Metadata {
@@ -46,7 +45,7 @@ pub(super) const IFRAME_SANDBOX: Metadata = Metadata {
 
 #[derive(Clone, Trace, Finalize, JsData)]
 struct TokenData {
-    cap: ElCap,
+    cap: ElementCapture,
     #[unsafe_ignore_trace]
     attribute: Metadata,
 }
@@ -60,14 +59,14 @@ fn function(data: &TokenData, method: Method, ctx: &mut Context) -> JsValue {
     )
 }
 
-type CacheKey = (usize, NodeId, &'static str);
+type CacheKey = (usize, &'static str);
 
 #[derive(Default)]
 struct StableTokenLists(RefCell<BTreeMap<CacheKey, JsObject>>);
 
 /// Keep a live list stable for the same element and reflected attribute.
 pub(super) fn cached(cap: &ElCap, attribute: Metadata, ctx: &mut Context) -> JsResult2<JsObject> {
-    let key = (Rc::as_ptr(&cap.host) as usize, cap.node, attribute.name);
+    let key = (Rc::as_ptr(&cap.identity) as usize, attribute.name);
     if let Some(list) = ctx
         .get_data::<StableTokenLists>()
         .and_then(|lists| lists.0.borrow().get(&key).cloned())
@@ -102,7 +101,7 @@ pub(super) fn forward_value(
 
 pub(super) fn object(cap: &ElCap, attribute: Metadata, ctx: &mut Context) -> JsResult2<JsObject> {
     let data = TokenData {
-        cap: cap.clone(),
+        cap: cap.capture(),
         attribute,
     };
     let target = JsObject::from_proto_and_data(
@@ -176,10 +175,11 @@ fn index_has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsVa
 }
 
 fn entries(data: &TokenData) -> Vec<String> {
-    let doc = data.cap.host.doc.borrow();
+    let cap = data.cap.resolved();
+    let doc = cap.host.doc.borrow();
     let mut entries = Vec::new();
     for token in doc
-        .get_attribute(data.cap.node, data.attribute.name)
+        .get_attribute(cap.node, data.attribute.name)
         .unwrap_or("")
         .split(html_space)
         .filter(|s| !s.is_empty())
@@ -207,9 +207,10 @@ fn iter(_: &JsValue, _: &[JsValue], data: &TokenData, ctx: &mut Context) -> JsRe
 }
 
 fn value(_: &JsValue, _: &[JsValue], data: &TokenData, _: &mut Context) -> JsResult2<JsValue> {
-    let doc = data.cap.host.doc.borrow();
+    let cap = data.cap.resolved();
+    let doc = cap.host.doc.borrow();
     Ok(JsString::from(
-        doc.get_attribute(data.cap.node, data.attribute.name)
+        doc.get_attribute(cap.node, data.attribute.name)
             .unwrap_or(""),
     )
     .into())
@@ -373,13 +374,13 @@ fn validate_token(token: &str, ctx: &mut Context) -> JsResult2<()> {
 }
 
 fn update_entries(data: &TokenData, entries: &[String]) {
+    let cap = data.cap.resolved();
     if entries.is_empty()
-        && !data
-            .cap
+        && !cap
             .host
             .doc
             .borrow()
-            .has_attribute(data.cap.node, data.attribute.name)
+            .has_attribute(cap.node, data.attribute.name)
     {
         return;
     }
@@ -387,10 +388,11 @@ fn update_entries(data: &TokenData, entries: &[String]) {
 }
 
 fn update_attribute(data: &TokenData, value: &str) {
-    data.cap
+    let cap = data.cap.resolved();
+    cap
         .host
         .doc
         .borrow_mut()
-        .set_attribute(data.cap.node, data.attribute.name, value);
-    data.cap.host.mark_dirty();
+        .set_attribute(cap.node, data.attribute.name, value);
+    cap.host.mark_dirty();
 }

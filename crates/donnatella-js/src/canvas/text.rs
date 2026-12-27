@@ -7,7 +7,7 @@ use donnatella_css::{Token, Tokenizer, parse_length};
 use pango::prelude::*;
 use pango::{Direction, FontDescription, Layout, SCALE};
 
-use super::{Canvas, ElCap, ensure_canvas};
+use super::{Canvas, ElCap, ElementCapture, ensure_canvas};
 
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
@@ -18,13 +18,13 @@ pub(super) enum Operation {
 
 #[derive(Trace, Finalize)]
 pub(super) struct Binding {
-    cap: ElCap,
+    cap: ElementCapture,
     #[unsafe_ignore_trace]
     operation: Operation,
 }
 
 impl Binding {
-    pub(super) fn new(cap: ElCap, operation: Operation) -> Self {
+    pub(super) fn new(cap: ElementCapture, operation: Operation) -> Self {
         Self { cap, operation }
     }
 }
@@ -433,14 +433,14 @@ pub(super) fn run(args: &[JsValue], binding: &Binding, ctx: &mut Context) -> JsR
         }
         (x, y, max_width)
     };
-    let cap = &binding.cap;
+    let cap = binding.cap.resolved();
     if !ensure_canvas(&cap.host, cap.node) {
         return Ok(JsValue::undefined());
     }
     let canvases = cap.host.canvases.borrow();
     let canvas = &canvases[&cap.node];
     let style = &canvas.style.text;
-    let direction = style.direction(cap);
+    let direction = style.direction(&cap);
     let line = TextLine::new(style, &text, direction);
     let (anchor_x, anchor_y) = style.position(&line, direction);
     if measure {

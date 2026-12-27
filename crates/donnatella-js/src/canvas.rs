@@ -8,7 +8,7 @@ use cairo::{Context as Drawing, Format, ImageSurface, Matrix, Operator};
 use donnatella_css::{parse_color, Color, Tokenizer};
 use donnatella_dom::NodeId;
 
-use crate::bindings::{element_obj, ElCap};
+use crate::bindings::{element_obj, ElCap, ElementCapture};
 use crate::host::DomHost;
 
 pub(crate) mod export;
@@ -304,7 +304,7 @@ pub(crate) fn get_context(
         ("putImageData", 3, raster::put_pixels as RasterMethod),
         ("drawImage", 3, raster::draw_image as RasterMethod),
     ] {
-        let native = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
+        let native = crate::bindings::element_native(method, cap);
         object.create_data_property_or_throw(
             js_string!(name),
             FunctionObjectBuilder::new(ctx.realm(), native)
@@ -329,7 +329,7 @@ pub(crate) fn get_context(
     ] {
         let native = NativeFunction::from_copy_closure_with_captures(
             |_, args, binding: &text::Binding, ctx| text::run(args, binding, ctx),
-            text::Binding::new(cap.clone(), operation),
+            text::Binding::new(cap.capture(), operation),
         );
         object.create_data_property_or_throw(
             js_string!(name),
@@ -362,9 +362,9 @@ pub(crate) fn get_context(
         ("resetTransform", Action::ResetTransform),
     ] {
         let native = NativeFunction::from_copy_closure_with_captures(
-            |_, args, c: &Command, ctx| run(args, &c.cap, c.action, ctx),
+            |_, args, c: &Command, ctx| run(args, &c.cap.resolved(), c.action, ctx),
             Command {
-                cap: cap.clone(),
+                cap: cap.capture(),
                 action,
             },
         );
@@ -386,15 +386,15 @@ pub(crate) fn get_context(
         ("direction", StyleProperty::Text(text::Property::Direction)),
     ] {
         let captures = Property {
-            cap: cap.clone(),
+            cap: cap.capture(),
             property,
         };
         let get = NativeFunction::from_copy_closure_with_captures(
-            |_, _, c: &Property, _| Ok(get_style(&c.cap, c.property)),
+            |_, _, c: &Property, _| Ok(get_style(&c.cap.resolved(), c.property)),
             captures.clone(),
         );
         let set = NativeFunction::from_copy_closure_with_captures(
-            |_, args, c: &Property, ctx| set_style(args, &c.cap, c.property, ctx),
+            |_, args, c: &Property, ctx| set_style(args, &c.cap.resolved(), c.property, ctx),
             captures,
         );
         let descriptor = PropertyDescriptor::builder()
@@ -446,7 +446,7 @@ enum Action {
 
 #[derive(Clone, Trace, Finalize)]
 struct Command {
-    cap: ElCap,
+    cap: ElementCapture,
     #[unsafe_ignore_trace]
     action: Action,
 }
@@ -463,7 +463,7 @@ enum StyleProperty {
 
 #[derive(Clone, Trace, Finalize)]
 struct Property {
-    cap: ElCap,
+    cap: ElementCapture,
     #[unsafe_ignore_trace]
     property: StyleProperty,
 }

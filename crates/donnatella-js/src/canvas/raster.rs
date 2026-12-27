@@ -436,7 +436,7 @@ pub(super) fn draw_image(
         .and_then(|object| {
             object
                 .downcast_ref::<ElementData>()
-                .map(|source| (source.host.clone(), source.node))
+                .map(|source| source.identity.clone())
         })
         .ok_or_else(|| JsNativeError::typ().with_message("Expected a canvas image source"))?;
     let mut coordinates = [0.0; 8];
@@ -446,7 +446,8 @@ pub(super) fn draw_image(
     if coordinates.iter().any(|coordinate| !coordinate.is_finite()) {
         return Ok(JsValue::undefined());
     }
-    let (source_host, source_node) = element;
+    let location = element.location();
+    let (source_host, source_node) = (location.host, location.node);
     let doc = source_host.doc.borrow();
     let (size, raster, mut clean) = if doc.is_html_element(source_node, "canvas") {
         let size = doc.canvas_dimensions(source_node);

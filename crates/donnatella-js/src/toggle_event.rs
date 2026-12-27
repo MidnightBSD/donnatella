@@ -137,7 +137,11 @@ impl Class for ToggleEvent {
         } else {
             let valid = source.as_object().is_some_and(|obj| {
                 obj.downcast_ref::<crate::bindings::ElementData>()
-                    .is_some_and(|element| element.host.doc.borrow().is_element(element.node))
+                    .is_some_and(|element| {
+                        let location = element.identity.location();
+                        let is_element = location.host.doc.borrow().is_element(location.node);
+                        is_element
+                    })
             });
             if !valid {
                 return Err(JsNativeError::typ()
