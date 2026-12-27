@@ -3573,3 +3573,65 @@ fn ruby_align_cssom_rejects_invalid_values_and_resolves_inheritance() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn text_tracks_follow_markup_order_and_preserve_identity_across_mutation() {
+    let mut e = engine_with("<video id=v><track id=a kind=captions srclang=en label=English></video><audio id=w></audio>");
+    let result = e.eval(r#"
+          (() => {
+            const node = document.getElementById('a'), v = document.getElementById('v');
+            const w = document.getElementById('w'), track = node.track, list = v.textTracks;
+            const added = v.addTextTrack('metadata', 'custom');
+            const another = document.createElement('track');
+            v.insertBefore(another, node);
+            const before = list === v.textTracks && list instanceof TextTrackList &&
+              track instanceof TextTrack && list[0] === another.track && list[1] === track &&
+              list[2] === added && list.getTrackById('a') === track &&
+              Object.keys(list).join(',') === '0,1,2' && [...list][1] === track;
+            track.mode = 'showing';
+            node.id = 'new';
+            node.label = 'updated';
+            w.appendChild(node);
+            const after = w.textTracks[0] === track && list[1] === added &&
+              track.label === 'updated' && track.mode === 'showing' &&
+              w.textTracks.getTrackById('new') === track &&
+              Object.getOwnPropertyDescriptor(w.textTracks, '0').writable === false;
+            v.removeTextTrack(added);
+            return before && after && list.length === 1 && !(1 in list) && list[1] === undefined;
+          })()
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn programmatic_text_track_cues_are_live_sorted_and_reparentable() {
+    let mut e = engine_with("<video id=v></video>");
+    let result = e.eval(r#"
+      (() => {
+        const v = document.getElementById('v');
+        const a = v.addTextTrack('captions'), b = v.addTextTrack('metadata');
+        const later = new VTTCue(5, 8, 'late');
+        const short = new VTTCue(1, 2, 'short');
+        const long = new VTTCue(1, 4, 'long');
+        const list = a.cues;
+        if (!(later instanceof TextTrackCue) || !(list instanceof TextTrackCueList) ||
+            a.cues !== list || a.mode !== 'hidden' || list.length !== 0) return false;
+        later.id = 'late';
+        a.addCue(later); a.addCue(short); a.addCue(long); a.addCue(short);
+        if (list.length !== 3 || list[0] !== long || list[1] !== short ||
+            list.getCueById('late') !== later || [...list][2] !== later || later.track !== a ||
+            a.activeCues.length !== 0) return false;
+        later.startTime = 0;
+        later.endTime = Infinity;
+        if (list[0] !== later || later.endTime !== Infinity || list.getCueById('') !== null) return false;
+        b.addCue(later);
+        if (later.track !== b || list.length !== 2 || b.cues[0] !== later) return false;
+        a.mode = 'disabled';
+        if (a.cues !== null || a.activeCues !== null || list.length !== 2) return false;
+        a.mode = 'hidden';
+        b.removeCue(later);
+        return later.track === null && a.cues === list && b.cues.length === 0;
+      })()
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

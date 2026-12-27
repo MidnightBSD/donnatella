@@ -1215,12 +1215,13 @@ box has an explicit size. Lazy poster loading and CSS object-fit overrides
 remain open. An isolated video-only GTK fixture showed the poster before
 playback and the decoded frame after activation.
 
-Video displays the first default WebVTT subtitles or captions track. A
-worker fetches it independently of playback, through the document base
-URL. Supported sources are same-origin HTTP(S) with `text/vtt`, or local
-files on local pages. Captions follow the playback clock and use plain
-text with wrapping and overlap handling. Redirects, cross-origin tracks,
-track selection, cue styling, and text-track DOM APIs are open.
+Video displays one WebVTT subtitles or captions track. The player prefers
+an explicitly showing markup track and otherwise selects the first eligible
+default track. It reloads captions when the selected track's URL changes.
+A worker resolves the document base URL and accepts same-origin HTTP(S)
+with `text/vtt` or local files on local pages. Captions follow the playback
+clock and use plain text with wrapping and overlap handling. Redirects,
+cross-origin tracks, multiple caption overlays and cue styling remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1233,10 +1234,21 @@ read or write their reflected content attributes. Audio and video share the
 `HTMLMediaElement` prototype, including `src`, `preload`, `crossOrigin`,
 `controls`, `defaultMuted`, and the live `controlsList`. Video adds poster
 and dimension reflection. Track adds kind, language, label, and default-track
-reflection. Scripted playback, runtime media state, autoplay, streaming
-manifests, parallel playback, and seeking controls remain open.
-Four source and preload reflection assertions passed from WPT `078ddfbdf`
-under a headless assertion shim.
+reflection. The stable `HTMLTrackElement.track` and live, iterable
+`HTMLMediaElement.textTracks` expose markup tracks in document order,
+followed by tracks created with `addTextTrack()`. Scripts can change
+track mode, look tracks up by ID, remove programmatic tracks, create
+`VTTCue`s, and edit and sort their cues in live cue lists. The player uses
+markup track mode changes to update caption selection. Programmatic cues
+remain in the DOM lists. Parsed-file cue exposure in those lists, track
+load and change events, and playback-driven active cues remain open.
+
+At WPT revision `078ddfbdf`, all 67 synchronous track and cue cases across
+27 fixtures passed with a headless assertion shim. These tests avoid
+playback. GTK verified live markup tracks, programmatic cue ordering and
+lookup, and native form submission without playback. Scripted playback,
+runtime media state, autoplay, streaming manifests, parallel playback,
+and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).

@@ -15,18 +15,18 @@ mod captions;
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Request {
-    node: NodeId,
+    pub(crate) node: NodeId,
     urls: Vec<Url>,
     kind: Kind,
     muted: bool,
     looped: bool,
-    caption_url: Option<Url>,
+    pub(crate) caption_url: Option<Url>,
 }
 
 impl Request {
-    pub(crate) fn current_node(&self, doc: &Document) -> Option<NodeId> {
+    pub(crate) fn current(&self, doc: &Document) -> Option<Self> {
         let current = request(doc, self.node)?;
-        self.same_resource(&current).then_some(self.node)
+        self.same_resource(&current).then_some(current)
     }
 
     pub(crate) fn same_resource(&self, other: &Self) -> bool {
@@ -217,6 +217,7 @@ pub(crate) struct Player {
     kind: Kind,
     looped: bool,
     ended: bool,
+    caption_url: Option<Url>,
     pending_captions: Option<mpsc::Receiver<Option<Vec<captions::Cue>>>>,
     captions: Vec<captions::Cue>,
     caption_text: String,
@@ -265,19 +266,31 @@ impl Player {
             kind: request.kind,
             looped: request.looped,
             ended: false,
+            caption_url: None,
             pending_captions: None,
             captions: Vec::new(),
             caption_text: String::new(),
         };
         player.toggle()?;
-        if let Some(url) = request.caption_url.clone() {
+        player.set_caption_url(request.caption_url.clone());
+        Ok(player)
+    }
+
+    pub(crate) fn set_caption_url(&mut self, selected: Option<Url>) {
+        if self.caption_url == selected {
+            return;
+        }
+        // Dropping the old receiver discards responses from a previous selection.
+        self.caption_text.clear();
+        self.captions.clear();
+        self.caption_url = selected.clone();
+        self.pending_captions = selected.map(|url| {
             let (sender, receiver) = mpsc::channel();
             crate::spawn_worker(move || {
                 let _ = sender.send(captions::fetch(&url));
             });
-            player.pending_captions = Some(receiver);
-        }
-        Ok(player)
+            receiver
+        });
     }
 
     pub(crate) fn toggle(&mut self) -> Result<(), String> {
@@ -492,15 +505,15 @@ mod tests {
         let node = doc.get_element_by_id("v").unwrap();
         let original = request(&doc, node).unwrap();
         assert_eq!(original.urls[0].to_string(), "https://example.test/assets/movie.webm");
-        assert_eq!(original.current_node(&doc), Some(node));
+        assert_eq!(original.current(&doc).map(|request| request.node), Some(node));
         doc.set_attribute(node, "src", "changed.webm");
-        assert_eq!(original.current_node(&doc), None);
+        assert_eq!(original.current(&doc).map(|request| request.node), None);
         doc.set_attribute(node, "src", "movie.webm");
         let replacement = doc.clone_node(node, true);
         let parent = doc.parent(node).unwrap();
         doc.insert_before(parent, replacement, Some(node));
         doc.detach(node);
-        assert_eq!(original.current_node(&doc), None);
+        assert_eq!(original.current(&doc).map(|request| request.node), None);
         let base = doc.get_elements_by_tag_name("base")[0];
         doc.set_attribute(base, "href", "file:///tmp/");
         assert!(request(&doc, replacement).is_none());

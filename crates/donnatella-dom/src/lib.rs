@@ -35,6 +35,7 @@ mod validation;
 mod selection;
 mod selectedcontent;
 mod shadow;
+mod text_track;
 
 pub use document::{Document, MoveError, SubtreeTransfer, TransferError};
 pub use dialog::DialogCloseMode;
@@ -46,4 +47,5 @@ pub use microsyntax::parse_html_integer;
 pub use node::{Attribute, Namespace, Node, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
 pub use serialize::{debug_tree, is_void, serialize_document, serialize_fragment, serialize_node};
 pub use shadow::{ShadowMode, ShadowOptions, ShadowRoot};
+pub use text_track::{TextTrackKind, TextTrackMode};
 pub use validation::{RangeValidity, SelectOption, TemporalInputKind};

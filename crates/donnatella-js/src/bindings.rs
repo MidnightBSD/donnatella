@@ -5,6 +5,7 @@ mod metadata;
 mod output;
 mod token_list;
 mod table;
+mod text_tracks;
 mod geometry;
 mod validation;
 mod file_list;
@@ -3055,6 +3056,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     crate::dom_exception::install(ctx)?;
     shadow::install(&cap, &document, ctx)?;
     table::install_collection_interface(ctx)?;
+    text_tracks::install(ctx)?;
     table::install_query_list_prototype(ctx)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;

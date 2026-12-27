@@ -14,13 +14,7 @@ pub(super) struct Cue {
 
 pub(super) fn default_track(doc: &Document, video: NodeId, origin: &Url) -> Option<Url> {
     let base = donnatella_render::resolve_document_base(doc, Some(origin)).unwrap_or_else(|| origin.clone());
-    let track = doc.children(video).iter().copied().find(|&node| {
-        doc.is_html_element(node, "track")
-            && doc.has_attribute(node, "default")
-            && doc.get_attribute(node, "kind").is_none_or(|kind| {
-                kind.eq_ignore_ascii_case("subtitles") || kind.eq_ignore_ascii_case("captions")
-            })
-    })?;
+    let track = doc.showing_caption_track(video)?;
     let url = base.join(doc.get_attribute(track, "src")?).ok()?;
     let allowed = match url.scheme() {
         "http" | "https" => {
@@ -235,4 +229,25 @@ mod tests {
         assert!(select("cross").is_none());
         assert!(select("local").is_none());
     }
+
+    #[test]
+    fn text_track_mode_selects_an_alternate_caption_source_without_playback() {
+        use donnatella_dom::TextTrackMode;
+
+        let mut doc = donnatella_html::parse(
+            "<video id=v><track default src=en.vtt><track kind=captions src=fr.vtt></video>",
+        );
+        let origin = Url::parse("https://example.test/media/page.html").unwrap();
+        let video = doc.get_element_by_id("v").unwrap();
+        let tracks: Vec<_> = doc.media_tracks(video).collect();
+        assert_eq!(default_track(&doc, video, &origin).unwrap().to_string(),
+                   "https://example.test/media/en.vtt");
+        doc.set_text_track_mode(tracks[1], TextTrackMode::Showing);
+        assert_eq!(default_track(&doc, video, &origin).unwrap().to_string(),
+                   "https://example.test/media/fr.vtt");
+        doc.set_text_track_mode(tracks[0], TextTrackMode::Disabled);
+        doc.set_text_track_mode(tracks[1], TextTrackMode::Hidden);
+        assert!(default_track(&doc, video, &origin).is_none());
+    }
+
 }

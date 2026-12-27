@@ -941,13 +941,13 @@ fn build_ui(app: &Application) {
                         {
                             continue;
                         }
-                        let Some(node) = with_document(&tab.page, |doc| request.current_node(doc)).flatten() else {
+                        let Some(current) = with_document(&tab.page, |doc| request.current(doc)).flatten() else {
                             continue;
                         };
                         let result = bytes.and_then(|bytes| {
-                            let bounds = control_rect(&tab.page, node)
+                            let bounds = control_rect(&tab.page, current.node)
                                 .ok_or_else(|| "Media element is no longer visible".to_owned())?;
-                            tab.webview.start_media(request, bytes, [bounds.0, bounds.1, bounds.2, bounds.3])
+                            tab.webview.start_media(Arc::new(current), bytes, [bounds.0, bounds.1, bounds.2, bounds.3])
                         });
                         status.set_label(&result.err().unwrap_or_else(|| "Playing media".into()));
                     }
@@ -1023,10 +1023,10 @@ fn build_ui(app: &Application) {
                                 scroll_to_fragment(&tab, height, scroll);
                             }
                             #[cfg(feature = "media")]
-                            tab.webview.update_media_bounds(|request| {
-                                let id = with_document(&tab.page, |doc| request.current_node(doc)).flatten()?;
-                                let (x, y, width, height) = control_rect(&tab.page, id)?;
-                                Some([x, y, width, height])
+                            tab.webview.sync_media_element(|request| {
+                                let current = with_document(&tab.page, |doc| request.current(doc)).flatten()?;
+                                let (x, y, width, height) = control_rect(&tab.page, current.node)?;
+                                Some(([x, y, width, height], current.caption_url))
                             });
                             let label = if title.is_empty() {
                                 tab.page.borrow().url.clone()
