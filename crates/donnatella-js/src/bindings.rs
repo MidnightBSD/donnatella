@@ -90,9 +90,9 @@ fn node_to_js(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<
     Ok(JsValue::from(element_obj(host, node, ctx)?))
 }
 
-fn js_to_node(v: &JsValue) -> Option<NodeId> {
+fn js_to_node_in(v: &JsValue, host: &Rc<DomHost>) -> Option<NodeId> {
     v.as_object()
-        .and_then(|o| o.downcast_ref::<ElementData>().map(|d| d.node))
+        .and_then(|o| o.downcast_ref::<ElementData>().filter(|d| Rc::ptr_eq(&d.host, host)).map(|d| d.node))
 }
 
 // Scripts must get the same object for the same node every time: libraries
@@ -423,7 +423,7 @@ fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
 fn el_append_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let child = args
         .get(0)
-        .and_then(js_to_node)
+        .and_then(|value| js_to_node_in(value, &cap.host))
         .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("appendChild: argument is not a node")))?;
     cap.host.doc.borrow_mut().append_child(cap.node, child);
     cap.host.mark_dirty();
@@ -433,7 +433,7 @@ fn el_append_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 fn el_remove_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let child = args
         .get(0)
-        .and_then(js_to_node)
+        .and_then(|value| js_to_node_in(value, &cap.host))
         .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("removeChild: argument is not a node")))?;
     cap.host.doc.borrow_mut().remove_child(cap.node, child);
     cap.host.mark_dirty();
@@ -443,9 +443,13 @@ fn el_remove_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 fn el_insert_before(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let child = args
         .get(0)
-        .and_then(js_to_node)
+        .and_then(|value| js_to_node_in(value, &cap.host))
         .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("insertBefore: bad node")))?;
-    let reference = args.get(1).and_then(js_to_node);
+    let reference = match args.get(1) {
+        Some(value) if !value.is_null() && !value.is_undefined() => Some(js_to_node_in(value, &cap.host)
+            .ok_or_else(|| JsError::from_native(JsNativeError::typ().with_message("insertBefore: bad reference node")))?),
+        _ => None,
+    };
     cap.host.doc.borrow_mut().insert_before(cap.node, child, reference);
     cap.host.mark_dirty();
     Ok(args[0].clone())
@@ -874,7 +878,7 @@ fn el_clone_node(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context)
 /// DOM DocumentPosition bits: PRECEDING=2, FOLLOWING=4, CONTAINS=8,
 /// CONTAINED_BY=16, DISCONNECTED=1.
 fn el_compare_document_position(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let other = args.get(0).and_then(js_to_node);
+    let other = args.get(0).and_then(|value| js_to_node_in(value, &cap.host));
     let doc = cap.host.doc.borrow();
     let a = cap.node;
     let result = match other {
@@ -902,7 +906,7 @@ fn el_compare_document_position(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ct
 }
 
 fn el_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let other = args.get(0).and_then(js_to_node);
+    let other = args.get(0).and_then(|value| js_to_node_in(value, &cap.host));
     let doc = cap.host.doc.borrow();
     let r = match other {
         Some(b) => b == cap.node || is_descendant(&doc, b, cap.node),
@@ -1960,9 +1964,12 @@ fn cancel_raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
     Ok(JsValue::undefined())
 }
 
-fn get_computed_style(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    match args.first().and_then(js_to_node) {
-        Some(node) => crate::style::computed(ElCap { host: cap.host.clone(), node }, ctx),
+fn get_computed_style(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let element = args.first().and_then(JsValue::as_object).and_then(|object| {
+        object.downcast_ref::<ElementData>().map(|data| ElCap { host: data.host.clone(), node: data.node })
+    });
+    match element {
+        Some(element) => crate::style::computed(element, ctx),
         None => Ok(JsValue::from(JsObject::with_null_proto())),
     }
 }

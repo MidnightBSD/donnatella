@@ -936,6 +936,36 @@ fn html_collection_uses_foreign_ids_but_not_foreign_names() {
 }
 
 #[test]
+fn foreign_document_nodes_cannot_alias_local_nodes_by_arena_index() {
+    let mut e = engine_with("<div id='container'><table id='local'><tbody><tr id='local-row'><td>local</td></tr></tbody></table></div>");
+    let result = e.eval(r#"
+      (() => {
+        const foreign = document.implementation.createHTMLDocument('other');
+        const source = foreign.createElement('table');
+        const body = source.createTBody(), row = body.insertRow(), cell = row.insertCell();
+        cell.textContent = 'foreign';
+        cell.style.color = 'red';
+        const local = document.getElementById('local'), container = document.getElementById('container');
+        const localRows = local.rows, sourceRows = source.rows;
+        const foreignCaption = source.createCaption();
+        let errors = 0;
+        for (const f of [() => local.appendChild(row), () => local.insertBefore(row, null),
+                         () => container.insertBefore(local, row), () => container.removeChild(row),
+                         () => { local.caption = foreignCaption; }]) {
+          try { f(); } catch (e) { if (e instanceof TypeError) errors++; }
+        }
+        return errors === 5 && !local.contains(row) && (local.compareDocumentPosition(row) & 1) === 1 &&
+          local.parentNode === container && localRows.length === 1 && localRows[0].id === 'local-row' &&
+          sourceRows.length === 1 && sourceRows[0] === row && row.parentNode === body &&
+          source.caption === foreignCaption && local.caption === null &&
+          row.ownerDocument === foreign && cell.textContent === 'foreign' &&
+          getComputedStyle(cell).color === 'red';
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn table_rows_and_cells_are_live_in_table_order() {
     let mut e = engine_with(
         "<table id='outer'><tfoot><tr id='foot'><td>footer</td></tr></tfoot>

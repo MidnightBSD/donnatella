@@ -768,7 +768,10 @@ remains open. Table
 caption, head, and foot properties support creation, replacement and
 deletion, and `createTBody()` inserts after the last direct body. These
 operations preserve live collections and reject cyclic insertion; moving
-nodes across different documents is not implemented. Under a minimal WPT
+nodes across different documents is not implemented. Foreign-document nodes
+are rejected by generic insertion and removal operations rather than being
+mistaken for local nodes with the same arena index; cross-document containment
+and document-position comparisons treat them as disconnected. Under a minimal WPT
 assertion shim, all 17 synchronous caption tests, 15 body tests, 3 head
 tests and 2 foot tests pass. The asynchronous cross-document caption test
 was not run.
