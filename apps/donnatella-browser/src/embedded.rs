@@ -366,6 +366,7 @@ fn paint_embedded_document_bounded(
     let images = donnatella_render::load_selected_images(&sources, &|url| {
         safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes))
     });
+    let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
     let mut images = images;
     for (node, image) in donnatella_render::collect_background_images(
         &doc,
@@ -391,6 +392,7 @@ fn paint_embedded_document_bounded(
         Some(f64::from(height)),
         &metrics,
         &natural,
+        &unavailable,
         &|url| safe_load(url),
     );
     let mut paint = ChildPaint {
@@ -401,6 +403,7 @@ fn paint_embedded_document_bounded(
         posters,
         css,
         natural,
+        unavailable,
     };
     let y = scroll_url.split_once('#')
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
@@ -499,6 +502,7 @@ pub(crate) struct ChildPaint {
     posters: HashMap<NodeId, Image>,
     css: String,
     natural: HashMap<NodeId, (u32, u32)>,
+    unavailable: HashSet<NodeId>,
 }
 
 impl ChildPaint {
@@ -516,6 +520,7 @@ impl ChildPaint {
         let markers = self.markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
         let mut tree = styles.build_box_tree(doc, donnatella_layout::box_tree::ImageSizes {
             replaced: &self.natural,
+            unavailable: &self.unavailable,
             markers: &markers,
             objects: &Default::default(),
         });

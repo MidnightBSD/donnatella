@@ -203,6 +203,13 @@ pub fn image_intrinsic_sizes(
     }).collect()
 }
 
+/// Images for which a completed paint attempt could not supply pixels.
+pub fn unavailable_images(doc: &Document, images: &HashMap<NodeId, Image>) -> std::collections::HashSet<NodeId> {
+    doc.shadow_including_elements().into_iter()
+        .filter(|&node| (doc.is_html_element(node, "img") || doc.is_input_type(node, "image")) && !images.contains_key(&node))
+        .collect()
+}
+
 /// Convert RGBA8 to cairo's native ARGB32 premultiplied format
 /// (little-endian byte order in memory: B, G, R, A).
 pub fn rgba_to_premultiplied_argb32(rgba: &[u8]) -> Vec<u8> {

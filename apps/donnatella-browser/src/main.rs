@@ -2264,6 +2264,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
 
         let sources = donnatella_render::select_image_sources(&doc, viewport);
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         let posted_responses = inline_posts.iter().filter_map(|(target, response)| {
             Some((target.resolve(&doc)?, response.as_ref()))
         }).collect();
@@ -2327,6 +2328,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             if vh > 0.0 { Some(vh) } else { None },
             &metrics,
             &element_sizes,
+            &unavailable,
             &loaded_objects,
             &|u| resource(u),
         );
@@ -3216,6 +3218,12 @@ fn control_rect(page: &Rc<RefCell<PageState>>, node: NodeId) -> Option<(f64, f64
     with_control_box(page, node, box_rect)
 }
 
+fn image_submit_coordinates(control: &donnatella_layout::BoxNode, [x, y]: [f64; 2]) -> (i32, i32) {
+    control.image_button_content_rect().map_or((0, 0), |[left, top, _, _]| {
+        ((x - left).floor() as i32, (y - top).floor() as i32)
+    })
+}
+
 fn box_rect(node: &donnatella_layout::BoxNode) -> (f64, f64, f64, f64) {
     (node.x, node.y, node.width, node.height)
 }
@@ -3282,7 +3290,7 @@ fn activate_control(
     doc: &mut Document,
     state: &mut FormState,
     node: NodeId,
-    image_coordinates: (u32, u32),
+    image_coordinates: (i32, i32),
 ) -> ControlAction {
     if is_disabled(doc, node) {
         return if state.focus.take().is_some() {
@@ -5083,8 +5091,9 @@ fn click_default(
             return ControlAction::None;
         }
         if let Some(control) = hit_control(doc, hit) {
-            let image_coordinates = control_rect(page, control)
-                .map_or((0, 0), |(left, top, _, _)| ((x - left).max(0.0) as u32, (y - top).max(0.0) as u32));
+            let image_coordinates = with_control_box(page, control, |control| {
+                image_submit_coordinates(control, [x, y])
+            }).unwrap_or_default();
             if hit == control {
                 begin_range_pointer(page, doc, control, [x, y], pointer);
             }

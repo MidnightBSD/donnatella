@@ -265,6 +265,7 @@ fn main() -> ExitCode {
         // fetch + decode <img> resources (http(s), file, data: URIs)
         let sources = donnatella_render::select_image_sources(&doc, viewport);
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         images.extend(canvas_bitmaps.into_iter().map(|(node, bitmap)| {
             (node, donnatella_render::Image {
                 width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
@@ -296,6 +297,7 @@ fn main() -> ExitCode {
             viewport_height.map(f64::from),
             &metrics,
             &element_sizes,
+            &unavailable,
             &|u| fetch_for_page(&page_url, u).map(|r| r.body),
         );
         // cairo image surfaces max out at 32767px — clamp (bottom is clipped)

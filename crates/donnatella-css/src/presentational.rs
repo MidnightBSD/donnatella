@@ -24,6 +24,7 @@ pub(crate) fn for_element(
             let source = crate::responsive_image::image_dimension_source(doc, node, viewport_width, viewport_height);
             return image_dimensions(doc, source);
         }
+        Some("input") if doc.is_input_type(node, "image") => return image_dimensions(doc, node),
         Some("iframe") => return iframe_frameborder(doc, node),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),

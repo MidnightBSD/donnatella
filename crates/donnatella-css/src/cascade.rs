@@ -375,7 +375,7 @@ impl StyleEngine {
             let hints = crate::presentational::for_element(
                 doc, el, self.viewport_width.get().unwrap_or(800.0), self.viewport_height.get(),
             );
-            let image_attr_size = if doc.is_html_element(el, "img") {
+            let image_attr_size = if doc.is_html_element(el, "img") || doc.is_input_type(el, "image") {
                 let pixels = |name| hints.iter().find_map(|hint| {
                     match hint.value.as_slice() {
                         [Token::Dimension(value, unit)] if hint.name == name && unit == "px" => Some(*value),

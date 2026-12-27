@@ -1236,11 +1236,12 @@ fixture verified live source dimension changes and removal. A GTK smoke
 test verified different painted dimensions when resizing across a picture
 media condition and verified dimensions inside an iframe.
 
-Lazy-loading deferral, `sizes="auto"`, and the asynchronous request
-lifecycle remain open. The companion `img-aspect-ratio.html` fixture passed
-34 of 41 checks. The remaining checks cover image-button aspect-ratio hints,
-percentage sizing before decode, and inline alt fallback after a failed
-image request.
+An image without a known intrinsic ratio can have a zero automatic dimension
+while its source is pending. In standards mode, a failed image with nonempty
+`alt` contributes text to the surrounding inline layout. An empty `alt`
+supplies zero intrinsic size. The companion `img-aspect-ratio.html` fixture
+passed all 41 checks with the same headless harness. Lazy-loading deferral,
+`sizes="auto"`, and the asynchronous request lifecycle remain open.
 
 A direct selection check used all 236 cases from the pinned WPT
 [srcset parsing fixture](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/semantics/embedded-content/the-img-element/srcset/parse-a-srcset-attribute.html).
@@ -1643,6 +1644,20 @@ matched 23. Both new matches cover border gaps.
   disabled controls including fieldset descendants, radio groups, and
   reset. File inputs use a GTK file chooser. Uploads carry the selected
   file's basename and contents.
+- Image-submit controls load and paint their `src`, size from the image
+  and HTML dimension hints, and use their `alt` as a button label if the image
+  is unavailable. Script can read the rendered `width` and `height` or the
+  attribute and natural-size fallbacks when the element is hidden or detached.
+  Input types other than image report zero for these properties. Top-level
+  documents and the headless CLI run image `load` and `error` handlers.
+  Pointer submissions use signed CSS-pixel coordinates from the image's
+  content edge, including clicks in the padding. Fallback button, keyboard,
+  and scripted activation submit zero coordinates. Only the coordinate
+  fields are added for the image submitter.
+  All 32 adapted WPT `image-width-height.html` checks passed at `078ddfbdf`,
+  including SVG default dimensions. `image01.html` matched its reference
+  pixel for pixel. GTK smoke tests exercised named and unnamed coordinates,
+  padding clicks, an iframe, the fallback button, and scripted activation.
 - JavaScript exposes the form, button, label, fieldset, and legend interfaces.
   Reflected form and button submission attributes include URL resolution
   against `<base>`, with empty or missing action attributes returning the

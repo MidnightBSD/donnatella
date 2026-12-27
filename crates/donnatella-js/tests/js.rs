@@ -723,6 +723,47 @@ fn responsive_image_properties_reflect_the_current_request_and_load_once() {
 }
 
 #[test]
+fn image_button_dimensions_and_broken_alt_follow_request_completion() {
+    let mut e = engine_with(
+        "<!doctype html><input id=button type=image src=map.png width=60 alt=Map>\
+         <img id=missing src=missing.png width=60 height=80 alt='Alternate text'>",
+    );
+    e.eval(r#"
+        const button = document.getElementById('button');
+        const missing = document.getElementById('missing');
+        const heights = [missing.offsetHeight];
+        button.onload = event => heights.push(event.isTrusted && button.height);
+        missing.onerror = () => heights.push(missing.offsetHeight);
+    "#).unwrap();
+    let (button, missing) = {
+        let doc = e.host.doc.borrow();
+        (doc.get_element_by_id("button").unwrap(), doc.get_element_by_id("missing").unwrap())
+    };
+    e.update_image_requests([
+        (button, donnatella_js::ImageRequest {
+            url: "https://example.test/map.png".into(),
+            natural_size: Some((120, 40)),
+            bitmap: None,
+            origin_clean: false,
+        }),
+        (missing, donnatella_js::ImageRequest {
+            url: "https://example.test/missing.png".into(),
+            natural_size: None,
+            bitmap: None,
+            origin_clean: false,
+        }),
+    ]).unwrap();
+    assert_eq!(e.eval("heights[0]").unwrap().as_number(), Some(80.0));
+    assert_eq!(e.eval("heights[1]").unwrap().as_number(), Some(20.0));
+    let fallback_height = e.eval("heights[2]").unwrap().as_number().unwrap();
+    assert!(fallback_height > 0.0 && fallback_height < 80.0, "{fallback_height}");
+    assert_eq!(e.eval(r#"
+        button.style.display = 'none';
+        button.width === 60 && button.height === 40
+    "#).unwrap().as_boolean(), Some(true));
+}
+
+#[test]
 fn set_timeout_pump() {
     let mut e = engine_with("<html><body></body></html>");
     e.eval("var n = 0; setTimeout(function() { n = 42; }, 0);")

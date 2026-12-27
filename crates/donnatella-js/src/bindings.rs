@@ -828,7 +828,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("href", el_get_href, Some(el_set_href))?;
         }
         if !matches!(metadata, Some(metadata::Interface::Embed | metadata::Interface::IFrame | metadata::Interface::Frame
-            | metadata::Interface::Audio | metadata::Interface::Video | metadata::Interface::Source | metadata::Interface::Track)) {
+            | metadata::Interface::Audio | metadata::Interface::Video | metadata::Interface::Source | metadata::Interface::Track
+            | metadata::Interface::Input)) {
             accessor("src", el_get_src, Some(el_set_src))?;
         }
         if is_image {
@@ -836,12 +837,14 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("sizes", el_get_sizes, Some(el_set_sizes))?;
             accessor("currentSrc", el_get_current_src, None)?;
             accessor("complete", el_get_complete, None)?;
-            accessor("width", el_get_image_width, Some(el_set_image_width))?;
-            accessor("height", el_get_image_height, Some(el_set_image_height))?;
             accessor("naturalWidth", el_get_natural_width, None)?;
             accessor("naturalHeight", el_get_natural_height, None)?;
         }
-        if is_image || matches!(metadata, Some(metadata::Interface::Link | metadata::Interface::Style)) {
+        if is_image || metadata == Some(metadata::Interface::Input) {
+            accessor("width", el_get_image_width, Some(el_set_image_width))?;
+            accessor("height", el_get_image_height, Some(el_set_image_height))?;
+        }
+        if is_image || matches!(metadata, Some(metadata::Interface::Input | metadata::Interface::Link | metadata::Interface::Style)) {
             accessor("onload", el_get_resource_load, Some(el_set_resource_load))?;
             accessor("onerror", el_get_resource_error, Some(el_set_resource_error))?;
         }
@@ -2300,7 +2303,7 @@ fn invalidate_image_request(cap: &ElCap, attr: &str) {
         return;
     }
     let doc = cap.host.doc.borrow();
-    if doc.is_html_element(cap.node, "img") {
+    if doc.is_html_element(cap.node, "img") || doc.is_html_element(cap.node, "input") {
         cap.host.image_requests.borrow_mut().remove(&cap.node);
     } else if doc.is_html_element(cap.node, "source") {
         if let Some(picture) = doc.parent(cap.node).filter(|&parent| doc.is_html_element(parent, "picture")) {
@@ -2319,17 +2322,39 @@ fn el_get_complete(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> 
     Ok((no_source || cap.host.image_requests.borrow().contains_key(&cap.node)).into())
 }
 
-fn image_dimension(cap: &ElCap, attr: &str, fallback: u32) -> u32 {
-    cap.host.doc.borrow().get_attribute(cap.node, attr)
-        .and_then(|value| value.parse().ok()).unwrap_or(fallback)
+fn image_dimension(cap: &ElCap, attr: &str) -> u32 {
+    let doc = cap.host.doc.borrow();
+    if doc.is_html_element(cap.node, "input") && !doc.is_input_type(cap.node, "image") {
+        return 0;
+    }
+    let raw = doc.get_attribute(cap.node, attr).map(str::to_owned);
+    drop(doc);
+
+    let width = attr == "width";
+    if let Some(rect) = cap.host.element_boxes().get(&cap.node) {
+        return (if width { rect.content_width() } else { rect.content_height() }) as u32;
+    }
+    let from_attr = raw.as_deref().and_then(|value| {
+        let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+        if let Some(magnitude) = value.strip_prefix('-') {
+            return metadata::parse_unsigned_large(magnitude)
+                .filter(|&number| number == 0 && magnitude.starts_with('0'));
+        }
+        metadata::parse_unsigned_large(value)
+    });
+    if let Some(value) = from_attr.and_then(|value| u32::try_from(value).ok()) {
+        return value;
+    }
+    let (natural_width, natural_height) = natural_image_size(cap);
+    if width { natural_width } else { natural_height }
 }
 
 fn el_get_image_width(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(image_dimension(cap, "width", natural_image_size(cap).0).into())
+    Ok(image_dimension(cap, "width").into())
 }
 
 fn el_get_image_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(image_dimension(cap, "height", natural_image_size(cap).1).into())
+    Ok(image_dimension(cap, "height").into())
 }
 
 fn set_image_dimension(cap: &ElCap, attr: &str, value: &JsValue, ctx: &mut Context) -> JsResult2<JsValue> {

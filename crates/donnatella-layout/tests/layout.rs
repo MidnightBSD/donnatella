@@ -2091,7 +2091,7 @@ fn only_successfully_loaded_objects_replace_their_fallback() {
     let objects = HashSet::from([ok]);
     let markers = HashMap::new();
     let page = donnatella_layout::style_page(&doc, "", Some(400.0), None);
-    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &natural, markers: &markers, objects: &objects });
+    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &natural, markers: &markers, unavailable: &Default::default(), objects: &objects });
     donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 400.0, None);
     let success = find(&tree.root, &|b| b.element == Some(ok) && b.kind == BoxKind::Replaced).unwrap();
     assert_eq!((success.width, success.height), (80.0, 40.0));
@@ -2109,7 +2109,7 @@ fn block_replaced_objects_start_separate_lines() {
     let objects = HashSet::from([one, two]);
     let markers = HashMap::new();
     let page = donnatella_layout::style_page(&doc, "object { display:block }", Some(400.0), None);
-    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &sizes, markers: &markers, objects: &objects });
+    let mut tree = page.build_box_tree(&doc, donnatella_layout::box_tree::ImageSizes { replaced: &sizes, markers: &markers, unavailable: &Default::default(), objects: &objects });
     donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 400.0, None);
     let first = find(&tree.root, &|b| b.element == Some(one) && b.kind == BoxKind::Replaced).unwrap();
     let second = find(&tree.root, &|b| b.element == Some(two) && b.kind == BoxKind::Replaced).unwrap();

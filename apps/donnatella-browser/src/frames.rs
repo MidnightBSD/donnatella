@@ -1136,16 +1136,17 @@ impl FrameContent {
         ])
     }
 
-    pub(crate) fn control_at(&self, x: f64, y: f64) -> Option<(NodeId, (u32, u32))> {
+    pub(crate) fn control_at(&self, x: f64, y: f64) -> Option<(NodeId, (i32, i32))> {
         let [cx, cy] = self.child_position(x, y)?;
         let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
         let node = hit_control(&self.document, hit)?;
         if !form_control_enabled(&self.document, node) {
             return None;
         }
-        let (left, top, _, _) = self.targets.iter().find(|target| target.node == node)
-            .and_then(|target| target.rects.first()).copied().unwrap_or((cx, cy, 0.0, 0.0));
-        Some((node, ((cx - left).max(0.0) as u32, (cy - top).max(0.0) as u32)))
+        let coordinates = crate::control_box(&self.tree.root, node).map_or((0, 0), |control| {
+            crate::image_submit_coordinates(control, [cx, cy])
+        });
+        Some((node, coordinates))
     }
 
     pub(crate) fn hit_at(&self, x: f64, y: f64) -> Option<NodeId> {

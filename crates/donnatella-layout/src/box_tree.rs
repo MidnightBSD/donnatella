@@ -951,6 +951,10 @@ pub enum ControlKind {
     Text,
     /// A push button, sized to its label.
     Button,
+    /// A submit button displaying its loaded image.
+    ImageButton,
+    /// An image-submit button displaying its alternate label.
+    ImageButtonFallback,
     /// A single-line text field, `size` characters wide.
     Field { size: u32 },
     Checkbox { checked: bool },
@@ -960,6 +964,19 @@ pub enum ControlKind {
     Temporal(TemporalInputKind),
     Textarea { cols: u32, rows: u32 },
     Select { rows: u32, dropdown: bool },
+}
+
+impl ControlKind {
+    pub fn paints_button_face(self) -> bool {
+        matches!(self, Self::Button | Self::ImageButtonFallback)
+    }
+}
+
+pub(crate) fn image_button_insets(props: &ResolvedProps, width: Option<f64>, root_em: f64) -> [f64; 4] {
+    std::array::from_fn(|side| {
+        props.padding[side].to_px(props.font.size_px, root_em, width).max(0.0)
+            + props.border_width[side].to_px(props.font.size_px, root_em, None).max(0.0)
+    })
 }
 
 pub fn temporal_format_hint(kind: TemporalInputKind) -> &'static str {
@@ -982,6 +999,7 @@ pub struct ControlAppearance {
     pub range_fraction: f64,
     pub range_start: Option<PhysicalSide>,
     pub color_swatch: Option<Color>,
+    pub(crate) image_insets: Option<[f64; 4]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1200,6 +1218,17 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
+    /// Image submission and painting share the content edges of a loaded button.
+    pub fn image_button_content_rect(&self) -> Option<[f64; 4]> {
+        if self.control_appearance.kind != ControlKind::ImageButton {
+            return None;
+        }
+        let [top, right, bottom, left] = self.control_appearance.image_insets
+            .unwrap_or_else(|| image_button_insets(&self.props, Some(self.width), 16.0));
+        Some([self.x + left, self.y + top, (self.width - left - right).max(0.0),
+            (self.height - top - bottom).max(0.0)])
+    }
+
     pub fn range_track(&self) -> Option<RangeTrack> {
         let side = self.control_appearance.range_start?;
         if self.width <= 0.0 || self.height <= 0.0 {
@@ -2417,6 +2446,7 @@ impl MarkerImageSize {
 /// Intrinsic image sizes in CSS pixels, separated by their role in the box tree.
 pub struct ImageSizes<'a> {
     pub replaced: &'a std::collections::HashMap<NodeId, (u32, u32)>,
+    pub unavailable: &'a std::collections::HashSet<NodeId>,
     pub markers: &'a std::collections::HashMap<NodeId, MarkerImageSize>,
     pub objects: &'a std::collections::HashSet<NodeId>,
 }
@@ -2431,6 +2461,7 @@ pub fn build_box_tree_full(
 ) -> BoxTree {
     build_box_tree_full_with_image_sizes(doc, styles, pseudo, ImageSizes {
         replaced: natural,
+        unavailable: &std::collections::HashSet::new(),
         markers: &std::collections::HashMap::new(),
         objects: &std::collections::HashSet::new(),
     })
@@ -2795,7 +2826,8 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
                         .map_or_else(|| "Choose file".to_owned(), |file| file.name.clone());
                     (ControlKind::Button, label)
                 }
-                "image" => (ControlKind::Text, value.to_owned()),
+                "image" if b.natural_size.is_some() => (ControlKind::ImageButton, String::new()),
+                "image" => (ControlKind::ImageButtonFallback, doc.get_attribute(node, "alt").unwrap_or("Submit Query").into()),
                 _ => {
                     if let Some(kind) = doc.temporal_input_kind(node) {
                         placeholder = value.is_empty();
@@ -2838,6 +2870,7 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         placeholder,
         range_fraction: doc.input_range_fraction(node).unwrap_or(0.0),
         range_start: None,
+        image_insets: None,
         color_swatch: if kind == ControlKind::ColorWell { donnatella_css::color_input_color(doc, node) } else { None },
     };
     b.focused = !disabled && doc.has_attribute(node, "focused");
@@ -3086,7 +3119,14 @@ fn build_children_with(
                 }
                 let canvas = doc.is_html_element(child, "canvas");
                 let loaded_object = doc.is_html_element(child, "object") && images.objects.contains(&child);
-                let kind = if loaded_object || REPLACED.contains(&name.as_str()) && (!canvas || doc.scripting_enabled) {
+                let failed_image = doc.is_html_element(child, "img") && images.unavailable.contains(&child);
+                let fallback = failed_image.then(|| doc.get_attribute(child, "alt")).flatten()
+                    .filter(|_| doc.quirks_mode != donnatella_dom::QuirksMode::Quirks
+                        || (props.width.is_none() && props.height.is_none()));
+                let text_fallback = fallback.filter(|text| !text.is_empty());
+                let kind = if loaded_object || (REPLACED.contains(&name.as_str())
+                    && (!canvas || doc.scripting_enabled) && text_fallback.is_none())
+                {
                     BoxKind::Replaced
                 } else {
                     match props.display {
@@ -3236,6 +3276,11 @@ fn build_children_with(
                         }
                     }
                 }
+                let image_button = b.kind == BoxKind::Replaced && doc.is_input_type(child, "image");
+                if image_button && !images.unavailable.contains(&child) {
+                    b.natural_size = images.replaced.get(&child).map(|&(w, h)| (f64::from(w), f64::from(h)));
+                    b.attr_size = style.image_attr_size;
+                }
                 if b.kind == BoxKind::Replaced && canvas {
                     let (width, height) = doc.canvas_dimensions(child);
                     b.natural_size = Some((f64::from(width), f64::from(height)));
@@ -3283,6 +3328,9 @@ fn build_children_with(
                 if is_img {
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
+                    } else if fallback == Some("") {
+                        b.natural_size = Some((0.0, 0.0));
+                        b.alt_text = Some(String::new());
                     }
                     b.attr_size = style.image_attr_size;
                     if let Some(alt) = doc.get_attribute(child, "alt") {
@@ -3329,6 +3377,11 @@ fn build_children_with(
                 }
                 if has_children {
                     b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles, legacy_basefonts, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some());
+                }
+                if let Some(alt) = text_fallback {
+                    let mut text = BoxNode::new(BoxKind::TextRun, Some(child), b.props.clone());
+                    text.text = alt.to_owned();
+                    b.children = vec![text];
                 }
                 // Group generated and ordinary inline children together in
                 // their document order, including the initial inside marker.

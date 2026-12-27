@@ -62,10 +62,15 @@ pub fn select_image_requests(
         .copied()
         .chain(script_images.iter().copied())
     {
-        if !is_html(doc, node, "img") {
-            continue;
-        }
-        if let Some((url, density)) = select_image_candidate(doc, node, viewport) {
+        let candidate = if is_html(doc, node, "img") {
+            select_image_candidate(doc, node, viewport)
+        } else if doc.is_input_type(node, "image") {
+            doc.get_attribute(node, "src").map(str::trim).filter(|src| !src.is_empty())
+                .map(|src| (src, 1.0))
+        } else {
+            None
+        };
+        if let Some((url, density)) = candidate {
             if let Some(url) = resolve_url(url, base.as_ref()) {
                 sources.insert(node, SelectedImage { url, density });
             }

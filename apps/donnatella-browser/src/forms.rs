@@ -30,7 +30,7 @@ impl Submission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Submitter {
     pub(crate) node: NodeId,
-    pub(crate) image_coordinates: (u32, u32),
+    pub(crate) image_coordinates: (i32, i32),
 }
 
 pub(crate) use donnatella_dom::{FormFile as UploadedFile, SelectOption};
@@ -915,9 +915,12 @@ mod tests {
             </form>
         "#,
         );
-        for (id, suffix) in [("named", "&map.x=7&map.y=12"), ("bare", "&x=7&y=12")] {
+        for (id, coordinates, suffix) in [
+            ("named", (7, 12), "&map.x=7&map.y=12"),
+            ("bare", (-3, -2), "&x=-3&y=-2"),
+        ] {
             let image = Submitter {
-                image_coordinates: (7, 12),
+                image_coordinates: coordinates,
                 ..submitter(&doc, id)
             };
             assert_eq!(

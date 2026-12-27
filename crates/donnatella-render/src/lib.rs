@@ -611,7 +611,7 @@ fn paint_form_control(
         // for the default outline
         let [top, right, bottom, left] = border_px(&control.props);
         let outline = top + right + bottom + left == 0.0;
-        let surface = if appearance.kind == ControlKind::Button && !disabled { 0.91 } else { surface };
+        let surface = if appearance.kind.paints_button_face() && !disabled { 0.91 } else { surface };
         cr.rectangle(x + left, y + top, w - left - right, h - top - bottom);
         cr.set_source_rgb(surface, surface, surface);
         cr.fill_preserve().unwrap();
@@ -680,7 +680,7 @@ fn paint_form_control(
     // the label sits inside the styled border and padding
     let border = border_px(&control.props);
     let padding = padding_px(&control.props, w);
-    let button = appearance.kind == ControlKind::Button;
+    let button = appearance.kind.paints_button_face();
     let start = if date_icon_left { 18.0 } else if button { 0.0 } else { (border[3] + padding[3]).max(4.0) };
     let end = if date && !date_icon_left { 18.0 } else if dropdown { 14.0 } else if button { 0.0 }
         else { (border[1] + padding[1]).max(4.0) };
@@ -1057,9 +1057,11 @@ fn paint_box_inner(
             }
             return;
         }
-        if let Some(el) = b.element {
-            if let Some(img) = images.elements.get(&el) {
-                paint_image(cr, img, b.x, b.y, b.width, b.height);
+        if let Some(img) = b.element.and_then(|el| images.elements.get(&el)) {
+            let button_rect = b.image_button_content_rect();
+            if b.control_appearance.kind != donnatella_layout::box_tree::ControlKind::ImageButtonFallback {
+                let [x, y, width, height] = button_rect.unwrap_or([b.x, b.y, b.width, b.height]);
+                paint_image(cr, img, x, y, width, height);
                 if clip {
                     cr.restore().unwrap();
                 }
@@ -1311,7 +1313,8 @@ pub fn layout_with_pango_and_marker_images_vh(
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
     let element_sizes = elements.iter().map(|(&id, image)| (id, image.natural_size())).collect();
-    layout_with_responsive_images(doc, css, width, viewport_height, metrics, &element_sizes, loader)
+    let unavailable = image::unavailable_images(doc, elements);
+    layout_with_responsive_images(doc, css, width, viewport_height, metrics, &element_sizes, &unavailable, loader)
 }
 
 /// Lay out with CSS-pixel image dimensions and decoded marker images.
@@ -1322,9 +1325,10 @@ pub fn layout_with_responsive_images(
     viewport_height: Option<f64>,
     metrics: &PangoMetrics,
     element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
+    unavailable: &std::collections::HashSet<donnatella_dom::NodeId>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
-    layout_with_embedded_objects(doc, css, width, viewport_height, metrics, element_sizes, &std::collections::HashSet::new(), loader)
+    layout_with_embedded_objects(doc, css, width, viewport_height, metrics, element_sizes, unavailable, &std::collections::HashSet::new(), loader)
 }
 
 /// Lay out with the objects whose resources were successfully decoded.
@@ -1335,11 +1339,12 @@ pub fn layout_with_embedded_objects(
     viewport_height: Option<f64>,
     metrics: &PangoMetrics,
     element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
+    unavailable: &std::collections::HashSet<donnatella_dom::NodeId>,
     objects: &std::collections::HashSet<donnatella_dom::NodeId>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
     let page = donnatella_layout::style_page(doc, css, Some(width), viewport_height);
-    layout_styled_page(doc, &page, width, viewport_height, metrics, element_sizes, objects, loader)
+    layout_styled_page(doc, &page, width, viewport_height, metrics, element_sizes, unavailable, objects, loader)
 }
 
 /// Lay out an already styled page using the same resource sizing as the renderer.
@@ -1350,6 +1355,7 @@ pub fn layout_styled_page(
     viewport_height: Option<f64>,
     metrics: &PangoMetrics,
     element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
+    unavailable: &std::collections::HashSet<donnatella_dom::NodeId>,
     objects: &std::collections::HashSet<donnatella_dom::NodeId>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
@@ -1357,6 +1363,7 @@ pub fn layout_styled_page(
     let marker_sizes = markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
     let sizes = donnatella_layout::box_tree::ImageSizes {
         replaced: element_sizes,
+        unavailable,
         markers: &marker_sizes,
         objects,
     };

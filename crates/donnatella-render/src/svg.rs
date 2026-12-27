@@ -150,8 +150,20 @@ pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Im
 
 fn svg_geometry(doc: &Document, root: NodeId) -> (f64, f64, f64, f64, f64, f64) {
     let [vx, vy, vw, vh] = svg_view_box(doc, root).unwrap_or([0.0, 0.0, 0.0, 0.0]);
-    let width = svg_dimension(doc, root, "width").unwrap_or(if vw > 0.0 { vw } else { 300.0 });
-    let height = svg_dimension(doc, root, "height").unwrap_or(if vh > 0.0 { vh } else { 150.0 });
+    let width = svg_dimension(doc, root, "width");
+    let height = svg_dimension(doc, root, "height");
+    let ratio = vw / vh;
+    let ratio = (ratio.is_finite() && ratio > 0.0).then_some(ratio);
+    let (width, height) = match (width, height, ratio) {
+        (Some(width), Some(height), _) => (width, height),
+        (Some(width), None, Some(ratio)) => (width, width / ratio),
+        (None, Some(height), Some(ratio)) => (height * ratio, height),
+        (None, None, Some(ratio)) => {
+            let width = 300.0_f64.min(150.0 * ratio);
+            (width, width / ratio)
+        }
+        (width, height, None) => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
+    };
     (width, height, vw, vh, vx, vy)
 }
 

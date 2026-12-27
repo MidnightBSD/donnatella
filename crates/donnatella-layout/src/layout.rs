@@ -442,6 +442,7 @@ fn layout_block_with_child_height(
     child_height: Option<Option<f64>>,
     collapsing: Option<CollapsingMargins>,
 ) -> f64 {
+    set_image_button_insets(b, Some(containing_width), l);
     let props = b.props.clone();
     if matches!(props.display, Display::Table | Display::InlineTable) {
         return layout_table_f(b, x, y, containing_width, l, floats, cb);
@@ -3075,6 +3076,14 @@ fn table_cell_backgrounds(
 /// Compute the (w, h) of a replaced box: CSS width/height > HTML width/height
 /// attrs > intrinsic size > 300x150, preserving aspect ratio when only one
 /// dimension is specified.
+fn set_image_button_insets(control: &mut BoxNode, width: Option<f64>, layout: &Layout) {
+    if control.control_appearance.kind == ControlKind::ImageButton {
+        control.control_appearance.image_insets = Some(crate::box_tree::image_button_insets(
+            &control.props, width, layout.root_font_size,
+        ));
+    }
+}
+
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     // `auto`, and a percentage with nothing definite to resolve against, both
     // leave a dimension unspecified.
@@ -3085,12 +3094,24 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     };
     // table cells are sized from their content, so a percentage is cyclic there
     let width_base = if l.inside_table_cell { None } else { l.containing_width };
-    let css_w = b.props.width.and_then(|w| definite(w, width_base));
-    let css_h = if l.inside_table_cell {
+    let mut css_w = b.props.width.and_then(|w| definite(w, width_base));
+    let mut css_h = if l.inside_table_cell {
         table_height_value(b.props.height, &b.props, l.containing_height, l)
     } else {
         b.props.height.and_then(|h| definite(h, l.containing_height))
     };
+    let image_button = b.control_appearance.kind == ControlKind::ImageButton;
+    let (horizontal_edges, vertical_edges) = if image_button {
+        let [top, right, bottom, left] = crate::box_tree::image_button_insets(&b.props, width_base, l.root_font_size);
+        (left + right, top + bottom)
+    } else {
+        (0.0, 0.0)
+    };
+    let border_box = image_button && b.props.box_sizing == crate::box_tree::BoxSizing::BorderBox;
+    if border_box {
+        css_w = css_w.map(|width| (width - horizontal_edges).max(0.0));
+        css_h = css_h.map(|height| (height - vertical_edges).max(0.0));
+    }
     let limit = |length: Option<Length>, base| length.and_then(|v| definite(v, base));
     let control_size = match b.control_appearance.kind {
         ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => Some((13.0, 13.0)),
@@ -3105,8 +3126,8 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
             Some((char_width * f64::from(cols) + 8.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0))
         }
         ControlKind::Select { rows, .. } => Some((300.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0)),
-        ControlKind::Text => None,
-        ControlKind::Button | ControlKind::Field { .. } | ControlKind::Temporal(_) => {
+        ControlKind::Text | ControlKind::ImageButton => None,
+        ControlKind::Button | ControlKind::ImageButtonFallback | ControlKind::Field { .. } | ControlKind::Temporal(_) => {
             let extra = |a: usize, b_side: usize| {
                 let padding: f64 = [a, b_side]
                     .iter()
@@ -3200,7 +3221,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
             w = h / ratio;
         }
     }
-    (w, h)
+    (w + horizontal_edges, h + vertical_edges)
 }
 
 /// Place a floated box at (content_x, y) and record its float rect.
@@ -3240,6 +3261,7 @@ fn layout_float(
     let side = |i: usize| l.resolve_len(&b.props.margin[i], &b.props, Some(content_width));
     let (mt, mr, mb, ml) = (side(0), side(1), side(2), side(3));
     if b.kind == BoxKind::Replaced {
+        set_image_button_insets(b, l.containing_width, l);
         let (w, h) = replaced_size(b, l);
         let (x, y) = place_float(
             floats, b.props.float, content_x, content_width, y, ml + w + mr, mt + h + mb,
@@ -3680,9 +3702,18 @@ fn layout_abs_with_static(
     let bottom = off(2, h_base);
 
     if b.kind == BoxKind::Replaced {
-        let (rw, rh) = replaced_size(b, l);
-        let w = props.width.map(|w| l.resolve_len(&w, &props, Some(cbw))).unwrap_or(rw);
-        let h = props.height.map(|h| l.resolve_len(&h, &props, h_base)).unwrap_or(rh);
+        let (w, h) = if b.control_appearance.kind == ControlKind::ImageButton {
+            let mut context = l.with_containing_height(h_base);
+            context.containing_width = Some(cbw);
+            set_image_button_insets(b, Some(cbw), &context);
+            replaced_size(b, &context)
+        } else {
+            let (rw, rh) = replaced_size(b, l);
+            (
+                props.width.map(|w| l.resolve_len(&w, &props, Some(cbw))).unwrap_or(rw),
+                props.height.map(|h| l.resolve_len(&h, &props, h_base)).unwrap_or(rh),
+            )
+        };
         let x = if let Some(lo) = left {
             cbx + ml + lo
         } else if let Some(ro) = right {
@@ -4052,6 +4083,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 }
             }
             BoxKind::Replaced => {
+                set_image_button_insets(&mut b, l.containing_width, l);
                 let (w, h) = replaced_size(&b, l);
                 out.push(InlineItem {
                     text: None,

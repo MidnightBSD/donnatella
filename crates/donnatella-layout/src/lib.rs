@@ -95,7 +95,7 @@ rtc { display: ruby-text-container }
 rt, rtc { font-size: 50% }
 rtc rt { font-size: inherit }
 ruby rp { display: none }
-img, input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
+input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
 slot { display: contents }
 selectedcontent > option:not(:checked) { display: none }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
@@ -261,6 +261,7 @@ pub fn build_and_layout_with_images_vh(
     let page = style_page(doc, author_css, Some(viewport_width), viewport_height);
     let mut tree = page.build_box_tree(doc, box_tree::ImageSizes {
         replaced: natural,
+        unavailable: &std::collections::HashSet::new(),
         markers: &std::collections::HashMap::new(),
         objects: &std::collections::HashSet::new(),
     });

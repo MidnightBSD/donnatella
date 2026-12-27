@@ -784,10 +784,8 @@ impl JsEngine {
         let previous = self.host.image_requests.replace(requests);
         let dimensions_changed = {
             let current = self.host.image_requests.borrow();
-            current.iter().any(|(node, request)| {
-                request.natural_size != previous.get(node).and_then(|old| old.natural_size)
-            }) || previous.iter().any(|(node, request)| {
-                request.natural_size.is_some() && !current.contains_key(node)
+            current.len() != previous.len() || current.iter().any(|(node, request)| {
+                previous.get(node).is_none_or(|old| old.natural_size != request.natural_size)
             })
         };
         if dimensions_changed {
@@ -812,10 +810,9 @@ impl JsEngine {
     }
 
     /// Load and error signals on images do not bubble to document listeners.
-    pub fn dispatch_image_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
-        let mut listeners = self.host.listeners_for(node, ty);
-        listeners.push(self.host.element_handler(node, ty));
-        call_event_listeners(&mut self.ctx, &self.host, node, ty, listeners)
+    fn dispatch_image_event(&mut self, node: NodeId, kind: &'static str) -> JsResult<()> {
+        let _ = self.dispatch_ui_event(node, UiEvent { kind, bubbles: false, cancelable: false })?;
+        Ok(())
     }
 
     /// Rasterized HTML canvas bitmaps for page painting.

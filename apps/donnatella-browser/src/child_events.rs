@@ -27,7 +27,7 @@ pub(crate) enum Action {
     Click {
         hit: NodeId,
         focus: Option<NodeId>,
-        coordinates: (u32, u32),
+        coordinates: (i32, i32),
         range: Option<RangePress>,
         nested_fragment: Option<frames::NestedFragment>,
     },
@@ -242,7 +242,7 @@ impl State {
         &mut self,
         engine: &mut JsEngine,
         hit: NodeId,
-        coordinates: (u32, u32),
+        coordinates: (i32, i32),
         range: Option<RangePress>,
         nested_fragment: Option<frames::NestedFragment>,
     ) -> Option<Effect> {

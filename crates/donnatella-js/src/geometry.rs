@@ -256,17 +256,27 @@ impl DomHost {
 
     fn measure(&self, geometry: &mut Geometry) -> HashMap<NodeId, ElementBox> {
         let doc = self.doc.borrow();
-        let css = self.stylesheets(&doc, geometry, ImageViewport {
+        let viewport = ImageViewport {
             width: geometry.width,
             height: Some(geometry.height),
             device_pixel_ratio: 1.0,
-        });
-        let sizes: HashMap<NodeId, (u32, u32)> = self
-            .image_requests
-            .borrow()
-            .iter()
+        };
+        let css = self.stylesheets(&doc, geometry, viewport);
+        let selected = donnatella_render::select_image_sources(&doc, viewport);
+        let requests = self.image_requests.borrow();
+        let mut sizes: HashMap<_, _> = requests.iter()
             .filter_map(|(&node, request)| Some((node, request.natural_size?)))
             .collect();
+        let unavailable = doc.shadow_including_elements().into_iter().filter(|&node| {
+            (doc.is_html_element(node, "img") || doc.is_input_type(node, "image"))
+                && requests.get(&node).map_or_else(|| !selected.contains_key(&node), |request| request.natural_size.is_none())
+        }).collect();
+        for node in selected.keys().copied().filter(|&node| doc.is_html_element(node, "img")) {
+            if !requests.contains_key(&node) {
+                sizes.insert(node, (0, 0));
+            }
+        }
+        drop(requests);
         let width = geometry.width;
         let height = geometry.height;
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
@@ -278,6 +288,7 @@ impl DomHost {
             Some(height),
             metrics,
             &sizes,
+            &unavailable,
             &HashSet::new(),
             &|_| None,
         );

@@ -377,6 +377,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             form_action, form_target, form_no_validate, form_enctype, form_method,
         ][..]),
         (Interface::Input, "HTMLInputElement", &[
+            src, ("alt", "alt", DomString),
             form_action, form_target, form_no_validate, form_enctype, form_method,
             ("alpha", "alpha", Boolean),
             ("colorSpace", "colorspace", Enumerated(&["limited-srgb", "display-p3"], "limited-srgb")),
@@ -718,7 +719,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                 if matches!(attribute, "slot" | "name") {
                     super::shadow::schedule_slot_changes(&host, ctx);
                 }
-                if interface == Interface::Source {
+                if matches!(interface, Interface::Source | Interface::Input) {
                     invalidate_image_request(&ElCap::new(host.clone(), node), attribute);
                 }
                 if let Some((cap, source)) = track_source {
@@ -801,7 +802,7 @@ fn set_style_disabled(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
     Ok(JsValue::undefined())
 }
 
-fn parse_unsigned_large(value: &str) -> Option<u64> {
+pub(super) fn parse_unsigned_large(value: &str) -> Option<u64> {
     let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
     let value = value.strip_prefix('+').unwrap_or(value);
     let end = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
