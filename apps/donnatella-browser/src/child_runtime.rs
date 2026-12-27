@@ -72,7 +72,7 @@ struct Child {
     committed_url: String,
     token: Arc<()>,
     events: child_events::State,
-    nested_responses: HashMap<String, EmbeddedResponse>,
+    nested_responses: embedded::NestedResponseCache,
 }
 
 enum ChildDocument {
@@ -225,7 +225,7 @@ impl Child {
             committed_url,
             token: Arc::default(),
             events: child_events::State::default(),
-            nested_responses: HashMap::new(),
+            nested_responses: embedded::NestedResponseCache::default(),
         })
     }
 
@@ -701,5 +701,17 @@ mod tests {
 
         render(&mut children, 2, 0, first);
         assert_eq!(requests.borrow().get("https://example.test/one.html"), Some(&2));
+
+        let stable_source = "<iframe src='two.html' width='40' height='30'></iframe>";
+        for index in 0..140 {
+            let child = children.slots.get_mut(&1).unwrap();
+            let ChildDocument::Static(document) = &mut child.document else { panic!("test child is static") };
+            let iframe = document.get_elements_by_tag_name("iframe")[0];
+            document.set_attribute(iframe, "src", &format!("entry-{index}.html"));
+            render(&mut children, 1, 1, stable_source);
+        }
+        let cache = &children.slots.get(&1).unwrap().nested_responses;
+        assert_eq!(cache.len(), 128);
+        assert!(cache.bytes() <= embedded::MAX_NESTED_RESPONSE_CACHE_BYTES);
     }
 }

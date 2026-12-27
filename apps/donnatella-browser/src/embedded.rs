@@ -67,6 +67,38 @@ pub(crate) struct EmbeddedResponse {
 const MAX_NESTED_EMBED_DEPTH: usize = 8;
 const MAX_NESTED_EMBED_DOCUMENTS: usize = 128;
 const MAX_NESTED_EMBED_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_NESTED_RESPONSE_CACHE_ENTRIES: usize = 128;
+pub(crate) const MAX_NESTED_RESPONSE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct NestedResponseCache {
+    entries: HashMap<String, Arc<EmbeddedResponse>>,
+    bytes: usize,
+}
+
+impl NestedResponseCache {
+    fn get(&self, url: &str) -> Option<Arc<EmbeddedResponse>> {
+        self.entries.get(url).cloned()
+    }
+
+    fn insert(&mut self, url: String, response: Arc<EmbeddedResponse>) {
+        let response_bytes = response.body.len();
+        if self.entries.contains_key(&url)
+            || self.entries.len() >= MAX_NESTED_RESPONSE_CACHE_ENTRIES
+            || self.bytes.saturating_add(response_bytes) > MAX_NESTED_RESPONSE_CACHE_BYTES
+        {
+            return;
+        }
+        self.bytes += response_bytes;
+        self.entries.insert(url, response);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize { self.entries.len() }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize { self.bytes }
+}
 
 struct NestedBudget {
     remaining: usize,
@@ -123,7 +155,7 @@ fn render_embedded_document_with_base(
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
-    let mut nested_responses = HashMap::new();
+    let mut nested_responses = NestedResponseCache::default();
     paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, fetch, load, &mut nested_responses)
 }
 
@@ -163,7 +195,7 @@ pub(crate) fn paint_embedded_document(
     scroll_url: &str,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
-    nested_responses: &mut HashMap<String, EmbeddedResponse>,
+    nested_responses: &mut NestedResponseCache,
 ) -> Option<EmbeddedDocument> {
     let mut budget = NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS };
     paint_embedded_document_bounded(doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, scroll_url, fetch, load, MAX_NESTED_EMBED_DEPTH, &mut budget, nested_responses)
@@ -179,7 +211,7 @@ fn paint_embedded_document_bounded(
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     depth: usize,
     budget: &mut NestedBudget,
-    nested_responses: &mut HashMap<String, EmbeddedResponse>,
+    nested_responses: &mut NestedResponseCache,
 ) -> Option<EmbeddedDocument> {
     let document_url = doc.url.clone().unwrap_or_default();
     let effective_base = document_base_url(&doc);
@@ -302,7 +334,7 @@ fn load_nested_iframes(
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     depth: usize,
     budget: &mut NestedBudget,
-    nested_responses: &mut HashMap<String, EmbeddedResponse>,
+    nested_responses: &mut NestedResponseCache,
 ) {
     for node in parent.get_elements_by_tag_name("iframe") {
         if !parent.is_html_element(node, "iframe") || budget.remaining == 0 { continue; }
@@ -321,7 +353,7 @@ fn load_nested_iframes(
                 (cached.clone(), false)
             } else {
                 let Some(response) = fetch(&resolved) else { continue };
-                (response, true)
+                (Arc::new(response), true)
             };
             if !allowed_from(security_url, &response.url) { continue; }
             if fetched {
