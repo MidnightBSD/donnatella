@@ -162,7 +162,7 @@ impl Interface {
     }
 
     pub(super) fn prototype(self, ctx: &Context) -> Option<JsObject> {
-        ctx.get_data::<Prototypes>()
+        ctx.realm().host_defined().get::<Prototypes>()
             .map(|prototypes| prototypes.0[self as usize].clone())
     }
 }
@@ -194,7 +194,7 @@ enum Reflection {
 }
 
 /// The shared `Node`/`Element`/`HTMLElement` prototype chain, stored in the
-/// context so `element_obj` can root generic elements at `HTMLElement.prototype`
+/// realm so `element_obj` can root generic elements at `HTMLElement.prototype`
 /// and `instanceof` works against the registered constructors.
 #[derive(Trace, Finalize, JsData)]
 pub(super) struct DomPrototypes {
@@ -353,7 +353,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
     })).name(js_string!("hasChildNodes")).build();
     node_proto.define_property_or_throw(js_string!("hasChildNodes"),
         PropertyDescriptor::builder().value(has_children).writable(true).enumerable(true).configurable(true).build(), ctx)?;
-    ctx.insert_data(DomPrototypes {
+    ctx.realm().host_defined_mut().insert(DomPrototypes {
         node: node_proto,
         element: element_proto,
         html_element: html_element_proto.clone(),
@@ -938,7 +938,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             Attribute::WRITABLE | Attribute::CONFIGURABLE,
         )?;
     }
-    ctx.insert_data(Prototypes(prototypes));
+    ctx.realm().host_defined_mut().insert(Prototypes(prototypes));
     Ok(())
 }
 

@@ -262,11 +262,38 @@ pub struct ElementData {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct DocumentData(Cap);
+struct DocumentData {
+    cap: Cap,
+    realm: boa_engine::realm::Realm,
+    window: Option<JsObject>,
+}
+
+pub(crate) fn document_window(host: &DomHost) -> Option<JsObject> {
+    if !host.has_browsing_context.get() {
+        return None;
+    }
+    let document = host.document_obj.borrow();
+    let data = document.as_ref()?.downcast_ref::<DocumentData>()?;
+    data.window.clone()
+}
+
+pub(crate) fn in_document_realm<T>(
+    host: &DomHost, ctx: &mut Context, action: impl FnOnce(&mut Context) -> T,
+) -> T {
+    let realm = host.document_obj.borrow().as_ref()
+        .and_then(|document| document.downcast_ref::<DocumentData>())
+        .map(|document| document.realm.clone());
+    let previous = realm.filter(|realm| realm != ctx.realm()).map(|realm| ctx.enter_realm(realm));
+    let result = action(ctx);
+    if let Some(previous) = previous {
+        ctx.enter_realm(previous);
+    }
+    result
+}
 
 pub(crate) fn node_location(value: &JsValue, ctx: &mut Context) -> Option<NodeLocation> {
     if let Some(document) = value.as_object().and_then(|object| {
-        object.downcast_ref::<DocumentData>().map(|data| data.0.host.clone())
+        object.downcast_ref::<DocumentData>().map(|data| data.cap.host.clone())
     }) {
         return Some(NodeLocation { host: document, node: DOCUMENT_NODE });
     }
@@ -599,6 +626,17 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     if let Some(cached) = ctx.get_data::<StableNodes>().and_then(|nodes| nodes.0.borrow().get(&key).cloned()) {
         return Ok(cached);
     }
+    let object = in_document_realm(host, ctx, |ctx| build_element_object(&cap, ctx))?;
+    if !ctx.has_data::<StableNodes>() {
+        ctx.insert_data(StableNodes::default());
+    }
+    ctx.get_data::<StableNodes>().expect("stable wrapper cache").0.borrow_mut().insert(key, object.clone());
+    Ok(object)
+}
+
+fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
+    let host = &cap.host;
+    let node = cap.node;
     let part = table::part(&host.doc.borrow(), node);
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let is_textarea = host.doc.borrow().is_html_element(node, "textarea");
@@ -623,19 +661,15 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     }
     let is_fragment = host.doc.borrow().is_document_fragment(node);
     let prototype = if is_fragment {
-        let prototypes = ctx.get_data::<shadow::Prototypes>().expect("fragment prototypes");
-        Some(if host.doc.borrow().shadow_host(node).is_some() {
-            prototypes.root.clone()
-        } else {
-            prototypes.fragment.clone()
-        })
+        Some(shadow::prototype(ctx, host.doc.borrow().shadow_host(node).is_some()))
     } else {
         metadata
             .and_then(|interface| interface.prototype(ctx))
             .or_else(|| {
                 // Generic elements root at HTMLElement.prototype, non-element nodes
                 // at Node.prototype, so `instanceof` walks the DOM chain.
-                let protos = ctx.get_data::<metadata::DomPrototypes>()?;
+                let realm_data = ctx.realm().host_defined();
+                let protos = realm_data.get::<metadata::DomPrototypes>()?;
                 Some(match host.doc.borrow().kind(node) {
                     NodeKind::Element { .. } => protos.html_element.clone(),
                     NodeKind::Text { .. } | NodeKind::Cdata { .. } => protos.text.clone(),
@@ -891,24 +925,19 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("scrollTop", geometry::scroll_top, Some(geometry::set_scroll_top))?;
     }
     if matches!(host.doc.borrow().kind(node), NodeKind::Doctype { .. }) {
-        install_doctype_properties(&obj, &cap, ctx)?;
+        install_doctype_properties(&obj, cap, ctx)?;
     }
     if is_input || is_select || is_textarea
         || matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset | metadata::Interface::Object)) {
-        validation::install(&obj, &cap, is_input, ctx)?;
+        validation::install(&obj, cap, is_input, ctx)?;
     }
     if let Some(part) = part {
-        table::install(&obj, &cap, part, ctx)?;
+        table::install(&obj, cap, part, ctx)?;
     }
     if is_select {
-        table::install_select_collections(&obj, &cap, ctx)?;
+        table::install_select_collections(&obj, cap, ctx)?;
     }
     let obj = if is_select || is_form { table::indexed_proxy(obj, ctx)? } else { obj };
-    if !ctx.has_data::<StableNodes>() {
-        ctx.insert_data(StableNodes::default());
-    }
-    let nodes = ctx.get_data::<StableNodes>().expect("stable wrapper cache");
-    nodes.0.borrow_mut().insert(key, obj.clone());
     Ok(obj)
 }
 
@@ -2629,9 +2658,16 @@ fn class_list_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
 /// Build a `document`-like JS object for `host` (used for the main document
 /// and for `document.implementation.createHTMLDocument`).
 pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
+    if let Some(document) = host.document_obj.borrow().clone() {
+        return Ok(document);
+    }
     let cap = Cap { host: host.clone() };
-    let prototype = ctx.get_data::<parser::DocumentPrototype>().map(|data| data.0.clone());
-    let document = JsObject::from_proto_and_data(prototype, DocumentData(cap.clone()));
+    let prototype = parser::document_prototype(ctx);
+    let document = JsObject::from_proto_and_data(prototype, DocumentData {
+        cap: cap.clone(),
+        realm: ctx.realm().clone(),
+        window: host.has_browsing_context.get().then(|| ctx.global_object()),
+    });
     install_parent_node_methods(&document, ctx)?;
     install_is_connected(&document, ctx)?;
     let root = ElCap::new(host.clone(), DOCUMENT_NODE);
@@ -2825,7 +2861,7 @@ fn impl_create_document(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Cont
     }
     cap.host.register_detached_document(&host);
     let obj = document_object(&host, ctx)?;
-    let prototype = ctx.get_data::<parser::XmlDocumentPrototype>().map(|data| data.0.clone());
+    let prototype = parser::xml_document_prototype(ctx);
     obj.set_prototype(prototype);
     Ok(obj.into())
 }
@@ -2860,6 +2896,7 @@ fn impl_create_html_document(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mu
 /// on the context. Returns the `document` object.
 pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> JsResult2<JsObject> {
     host.has_browsing_context.set(true);
+    crate::module_loader::install(host.loader.clone(), ctx.realm());
     let document = document_object(host, ctx)?;
     let cap = Cap { host: host.clone() };
 
@@ -3301,7 +3338,7 @@ fn image_ctor(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> Js
     node_to_js(&cap.host, node, ctx)
 }
 
-/// `Event.prototype` / `CustomEvent.prototype`, stored in the context so
+/// `Event.prototype` / `CustomEvent.prototype`, stored in the realm so
 /// `event_ctor` can root instances at them (`instanceof Event`).
 #[derive(Trace, Finalize, JsData)]
 struct EventPrototypes {
@@ -3358,7 +3395,7 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
     crate::events::install_methods(&event_proto, ctx)?;
     crate::events::install_window_event(ctx)?;
     ui_events::install(ctx, cap, &event_proto)?;
-    ctx.insert_data(EventPrototypes { event: event_proto, custom: custom_proto, form_data: form_data_proto });
+    ctx.realm().host_defined_mut().insert(EventPrototypes { event: event_proto, custom: custom_proto, form_data: form_data_proto });
     Ok(())
 }
 
@@ -3415,7 +3452,7 @@ fn build_event_object(
     composed: bool,
     detail: JsValue,
 ) -> JsResult2<JsValue> {
-    let proto = ctx.get_data::<EventPrototypes>().map(|p| {
+    let proto = ctx.realm().host_defined().get::<EventPrototypes>().map(|p| {
         if custom { p.custom.clone() } else { p.event.clone() }
     });
     let ev = match proto {
@@ -3487,7 +3524,7 @@ fn initialize_event(
 pub(crate) fn object_resource_event(
     ctx: &mut Context, host: &DomHost, kind: &str, trusted: bool,
 ) -> JsResult2<JsObject> {
-    let proto = ctx.get_data::<EventPrototypes>().expect("installed Event prototypes").event.clone();
+    let proto = ctx.realm().host_defined().get::<EventPrototypes>().expect("installed Event prototypes").event.clone();
     let object = JsObject::from_proto_and_data(proto, boa_engine::builtins::object::OrdinaryObject);
     initialize_event(&object, ctx, host, kind, (false, false, false), trusted)?;
     Ok(object)
@@ -3535,7 +3572,7 @@ pub(crate) fn formdata_event(
     host: &DomHost, ty: &str, data: JsObject, options: (bool, bool, bool), trusted: bool,
     ctx: &mut Context,
 ) -> JsResult2<JsObject> {
-    let prototype = ctx.get_data::<EventPrototypes>().expect("installed Event prototypes").form_data.clone();
+    let prototype = ctx.realm().host_defined().get::<EventPrototypes>().expect("installed Event prototypes").form_data.clone();
     let event = JsObject::from_proto_and_data(prototype, FormDataEventData { data, trusted: Cell::new(trusted) }).upcast();
     initialize_event(&event, ctx, host, ty, options, trusted)?;
     Ok(event)
@@ -4491,18 +4528,12 @@ fn doc_get_charset(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) 
     Ok(JsString::from(cap.host.doc.borrow().character_encoding).into())
 }
 
-fn doc_get_default_view(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(if cap.host.has_browsing_context.get() { ctx.global_object().into() } else { JsValue::null() })
+fn doc_get_default_view(_t: &JsValue, _a: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(document_window(&cap.host).map_or_else(JsValue::null, Into::into))
 }
 
 fn doc_get_location(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if !cap.host.has_browsing_context.get() {
-        return Ok(JsValue::null());
-    }
-    Ok(ctx
-        .global_object()
-        .get(js_string!("location"), ctx)
-        .unwrap_or_default())
+    document_window(&cap.host).map_or_else(|| Ok(JsValue::null()), |window| window.get(js_string!("location"), ctx))
 }
 
 fn doc_get_current_script(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

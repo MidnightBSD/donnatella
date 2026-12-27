@@ -311,7 +311,10 @@ fn event_path(
         }
     }
     if original == WINDOW_TARGET {
-        let window = JsValue::from(ctx.global_object());
+        let Some(window) = crate::bindings::document_window(host) else {
+            return Ok(EventPath { steps: Vec::new(), members: Vec::new(), clear_targets: false });
+        };
+        let window = JsValue::from(window);
         return Ok(EventPath {
             steps: vec![PathStep {
                 identity: None, target: window.clone(), related: related_value, at_target: true,
@@ -379,9 +382,14 @@ fn event_path(
             related: resolve_related(related, ctx)?, at_target,
         });
     }
-    if node == DOCUMENT_NODE && kind != "load" {
+    let window = if node == DOCUMENT_NODE && kind != "load" {
+        crate::bindings::document_window(host)
+    } else {
+        None
+    };
+    if let Some(window) = window {
         members.push(PathMember {
-            receiver: ctx.global_object().into(), in_shadow: false, closed_root: false, closed_slot: false,
+            receiver: window.into(), in_shadow: false, closed_root: false, closed_slot: false,
         });
         steps.push(PathStep {
             identity: None, target: target_object(ctx, host, target)?,
@@ -544,7 +552,9 @@ pub(crate) fn attribute_handler(ctx: &mut Context, host: &Rc<DomHost>, node: Nod
             .flatten()
     };
     let Some(code) = code else { return JsValue::null() };
-    ctx.eval(Source::from_bytes(&format!("(function (event) {{\n{code}\n}})")))
+    crate::bindings::in_document_realm(host, ctx, |ctx| {
+        ctx.eval(Source::from_bytes(&format!("(function (event) {{\n{code}\n}})")))
+    })
         .unwrap_or_else(|error| {
             host.push_console("error", format!("Uncaught {error}"));
             JsValue::null()

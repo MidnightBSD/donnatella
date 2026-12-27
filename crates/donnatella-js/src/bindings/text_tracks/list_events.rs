@@ -72,7 +72,7 @@ struct MediaTasks {
 
 pub(super) fn install(prototype: &JsObject, cap: &Cap, ctx: &mut Context) -> JsResult2<()> {
     let event_proto = ctx
-        .get_data::<EventPrototypes>()
+        .realm().host_defined().get::<EventPrototypes>()
         .expect("Event interface")
         .event
         .clone();
@@ -437,7 +437,7 @@ pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<usize> {
             )
         } else {
             let prototype = ctx
-                .get_data::<EventPrototypes>()
+                .realm().host_defined().get::<EventPrototypes>()
                 .expect("Event interface")
                 .event
                 .clone();

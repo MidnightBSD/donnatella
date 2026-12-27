@@ -3,7 +3,7 @@
 //! Boa parses modules but leaves fetching to the host: this loader resolves
 //! specifiers against the referrer module's URL (stored as the module's
 //! source path), fetches through the page's resource loader, and caches by
-//! absolute URL so repeated imports of the same module share one instance.
+//! absolute URL in each realm so repeated imports share one instance there.
 //! `import.meta.url` is filled in through the `init_import_meta` hook.
 
 use std::cell::RefCell;
@@ -11,31 +11,34 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use boa_engine::gc::{Finalize, GcRefCell, Trace};
 use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
-use boa_engine::{js_string, Context, JsNativeError, JsObject, JsResult, Module, Source};
+use boa_engine::realm::Realm;
+use boa_engine::{js_string, Context, JsData, JsNativeError, JsObject, JsResult, Module, Source};
 
 use crate::host::Loader;
 
-pub struct NetModuleLoader {
+pub(crate) struct NetModuleLoader;
+
+#[derive(Trace, Finalize, JsData)]
+struct ModuleEnvironment {
+    #[unsafe_ignore_trace]
     loader: Option<Loader>,
-    /// Absolute module URL -> parsed module (also satisfies the host hook
-    /// requirement that repeated loads of the same specifier return the
-    /// same module record).
-    cache: RefCell<HashMap<String, Module>>,
+    cache: GcRefCell<HashMap<String, Module>>,
 }
 
-impl NetModuleLoader {
-    pub fn new(loader: Option<Loader>) -> Rc<Self> {
-        Rc::new(Self {
-            loader,
-            cache: RefCell::new(HashMap::new()),
-        })
-    }
+pub(crate) fn install(loader: Option<Loader>, realm: &Realm) {
+    realm.host_defined_mut().insert(ModuleEnvironment {
+        loader,
+        cache: GcRefCell::new(HashMap::new()),
+    });
+}
 
-    /// Register an already-parsed top-level module so self-imports and
-    /// diamond imports share it instead of re-fetching.
-    pub fn insert_cached(&self, url: &str, module: Module) {
-        self.cache.borrow_mut().insert(url.to_string(), module);
+/// Register an already-parsed top-level module so self-imports and
+/// diamond imports share it instead of re-fetching.
+pub(crate) fn insert_cached(url: &str, module: &Module) {
+    if let Some(environment) = module.realm().host_defined().get::<ModuleEnvironment>() {
+        environment.cache.borrow_mut().insert(url.to_owned(), module.clone());
     }
 }
 
@@ -65,10 +68,22 @@ impl ModuleLoader for NetModuleLoader {
     ) -> JsResult<Module> {
         let specifier = request.specifier().to_std_string_escaped();
         let url = resolve_specifier(referrer.path(), &specifier)?;
-        if let Some(module) = self.cache.borrow().get(&url) {
-            return Ok(module.clone());
-        }
-        let Some(code) = self.loader.as_ref().and_then(|l| l(&url)) else {
+        let realm = match &referrer {
+            Referrer::Module(module) => module.realm(),
+            Referrer::Realm(realm) => realm,
+            Referrer::Script(script) => script.realm(),
+        };
+        let loader = {
+            let data = realm.host_defined();
+            let environment = data.get::<ModuleEnvironment>().ok_or_else(|| {
+                JsNativeError::typ().with_message("missing module environment for referrer")
+            })?;
+            if let Some(module) = environment.cache.borrow().get(&url) {
+                return Ok(module.clone());
+            }
+            environment.loader.clone()
+        };
+        let Some(code) = loader.and_then(|load| load(&url)) else {
             return Err(JsNativeError::typ()
                 .with_message(format!("failed to fetch module {url}"))
                 .into());
@@ -77,10 +92,10 @@ impl ModuleLoader for NetModuleLoader {
         let mut ctx = context.borrow_mut();
         let module = Module::parse(
             Source::from_bytes(&code).with_path(Path::new(&url)),
-            None,
+            Some(realm.clone()),
             &mut ctx,
         )?;
-        self.cache.borrow_mut().insert(url, module.clone());
+        insert_cached(&url, &module);
         Ok(module)
     }
 

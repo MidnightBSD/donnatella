@@ -10,7 +10,7 @@ use donnatella_net::Url;
 
 use crate::events::{self, EventDetail, UiEvent};
 use crate::host::DomHost;
-use crate::module_loader::NetModuleLoader;
+use crate::module_loader;
 use crate::report_error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -233,9 +233,7 @@ pub(crate) fn eval_module(
             None,
             ctx,
         )?;
-        if let Some(loader) = ctx.downcast_module_loader::<NetModuleLoader>() {
-            loader.insert_cached(url, module.clone());
-        }
+        module_loader::insert_cached(url, &module);
         let promise = module.load_link_evaluate(ctx);
         ctx.run_jobs()?;
         match promise.state() {

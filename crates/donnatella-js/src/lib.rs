@@ -44,6 +44,9 @@ mod observers;
 mod xhr;
 mod script;
 
+#[cfg(test)]
+mod browsing_realm_tests;
+
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
@@ -159,9 +162,8 @@ impl JsEngine {
             }
             host.parser_scripts.borrow_mut().extend(scripts);
         }
-        let module_loader = module_loader::NetModuleLoader::new(host.loader.clone());
         let mut ctx = Context::builder()
-            .module_loader(module_loader)
+            .module_loader(Rc::new(module_loader::NetModuleLoader))
             .build()?;
         host.opaque_origin.set(opaque_origin);
         bindings::install(&host, opaque_origin, &mut ctx)?;
@@ -1049,7 +1051,9 @@ pub fn dispatch_event(
 
 /// Run `window.onload`, or `<body onload>` when no script has assigned it.
 fn call_window_onload(ctx: &mut Context, host: &Rc<DomHost>) -> JsResult<()> {
-    let window = ctx.global_object();
+    let Some(window) = bindings::document_window(host) else {
+        return Ok(());
+    };
     let mut handler = window.get(js_string!("onload"), ctx)?;
     if handler.is_undefined() {
         let body = host.doc.borrow().body();

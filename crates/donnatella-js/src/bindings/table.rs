@@ -462,12 +462,16 @@ struct CollectionInterface {
     node_list_prototype: JsObject,
     form_collection_prototype: JsObject,
     radio_list_prototype: JsObject,
-    instances: JsWeakMap,
     associated_collections: JsWeakMap,
     form_named_lists: JsWeakMap,
     form_builtin_properties: JsWeakMap,
     reflect: JsObject,
 }
+
+/// Recognize engine-created proxies even when another realm supplies a form
+/// or select as an argument to a DOM method in the current realm.
+#[derive(Trace, Finalize, JsData)]
+struct ProxyTargets(JsWeakMap);
 
 pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
     let prototype = install_collection_prototype(ctx, "HTMLCollection", false)?;
@@ -490,7 +494,10 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         .name(js_string!("set selectedIndex")).length(1).build();
     options_prototype.define_property_or_throw(js_string!("selectedIndex"),
         PropertyDescriptor::builder().get(get).set(set).enumerable(true).configurable(true).build(), ctx)?;
-    let instances = JsWeakMap::new(ctx);
+    if !ctx.has_data::<ProxyTargets>() {
+        let targets = JsWeakMap::new(ctx);
+        ctx.insert_data(ProxyTargets(targets));
+    }
     let associated_collections = JsWeakMap::new(ctx);
     let form_named_lists = JsWeakMap::new(ctx);
     let form_builtin_properties = JsWeakMap::new(ctx);
@@ -501,8 +508,8 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         let function = built_in.get(key.clone(), ctx)?;
         reflect.create_data_property_or_throw(key, function, ctx)?;
     }
-    ctx.insert_data(CollectionInterface { prototype, options_prototype, node_list_prototype, form_collection_prototype,
-        radio_list_prototype, instances, associated_collections, form_named_lists, form_builtin_properties, reflect });
+    ctx.realm().host_defined_mut().insert(CollectionInterface { prototype, options_prototype, node_list_prototype, form_collection_prototype,
+        radio_list_prototype, associated_collections, form_named_lists, form_builtin_properties, reflect });
     Ok(())
 }
 
@@ -576,8 +583,8 @@ fn install_collection_prototype(ctx: &mut Context, name: &'static str, node_list
 struct QueryListPrototype(JsObject);
 
 pub(super) fn install_query_list_prototype(ctx: &mut Context) -> JsResult2<()> {
-    let node_list_proto = ctx
-        .get_data::<CollectionInterface>()
+    let node_list_proto = ctx.realm().host_defined()
+        .get::<CollectionInterface>()
         .expect("collection interface")
         .node_list_prototype
         .clone();
@@ -588,7 +595,7 @@ pub(super) fn install_query_list_prototype(ctx: &mut Context) -> JsResult2<()> {
     let item = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(query_list_item))
         .name(js_string!("item")).length(1).build();
     prototype.define_property_or_throw(js_string!("item"), PropertyDescriptor::builder().value(item).writable(true).configurable(true).build(), ctx)?;
-    ctx.insert_data(QueryListPrototype(prototype));
+    ctx.realm().host_defined_mut().insert(QueryListPrototype(prototype));
     Ok(())
 }
 
@@ -610,8 +617,10 @@ fn query_list_item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
 /// (forEach/map/spread) keep working.
 pub(super) fn node_list(items: Vec<JsValue>, ctx: &mut Context) -> JsResult2<JsValue> {
     let value = JsValue::from(JsArray::from_iter(items, ctx));
-    if let (Some(object), Some(proto)) = (value.as_object(), ctx.get_data::<QueryListPrototype>()) {
-        object.set_prototype(Some(proto.0.clone()));
+    let prototype = ctx.realm().host_defined().get::<QueryListPrototype>()
+        .map(|prototype| prototype.0.clone());
+    if let (Some(object), Some(prototype)) = (value.as_object(), prototype) {
+        object.set_prototype(Some(prototype));
     }
     Ok(value)
 }
@@ -619,7 +628,7 @@ pub(super) fn node_list(items: Vec<JsValue>, ctx: &mut Context) -> JsResult2<JsV
 fn collection_receiver(this: &JsValue, node_list: bool, ctx: &mut Context) -> JsResult2<CollectionBinding> {
     let error = || JsNativeError::typ().with_message("Invalid DOM collection receiver");
     let object = this.as_object().ok_or_else(error)?;
-    let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
+    let instances = ctx.get_data::<ProxyTargets>().expect("collection proxy targets").0.clone();
     let target = instances.get(&object, ctx)?.as_object().ok_or_else(error)?;
     let data = target.downcast_ref::<CollectionBinding>().ok_or_else(error)?.clone();
     if data.kind.is_node_list() != node_list {
@@ -743,7 +752,8 @@ pub(super) fn form_length(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Conte
 }
 
 fn associated_collection(element: &JsObject, cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
-    let collections = ctx.get_data::<CollectionInterface>().expect("collection interface").associated_collections.clone();
+    let collections = ctx.realm().host_defined().get::<CollectionInterface>()
+        .expect("collection interface").associated_collections.clone();
     let cached = collections.get(element, ctx)?;
     if !cached.is_undefined() {
         return Ok(cached);
@@ -760,7 +770,8 @@ fn cached_form_named_list(cap: &ElCap, kind: Collection, ctx: &mut Context) -> J
         _ => unreachable!("named form lists only"),
     };
     let form = element_obj(&cap.host, cap.node, ctx)?;
-    let cache = ctx.get_data::<CollectionInterface>().expect("collection interface").form_named_lists.clone();
+    let cache = ctx.realm().host_defined().get::<CollectionInterface>()
+        .expect("collection interface").form_named_lists.clone();
     let lists = if let Some(lists) = cache.get(&form, ctx)?.as_object() {
         lists
     } else {
@@ -782,15 +793,18 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
         cap: cap.capture(),
         kind,
     };
-    let interface = ctx.get_data::<CollectionInterface>().expect("collection interface");
-    let prototype = match data.kind {
-        Collection::SelectOptions => &interface.options_prototype,
-        Collection::Labels => &interface.node_list_prototype,
-        Collection::FormControls => &interface.form_collection_prototype,
-        Collection::NamedFormControls(_) | Collection::NamedFormImages(_) => &interface.radio_list_prototype,
-        _ => &interface.prototype,
+    let prototype = {
+        let realm_data = ctx.realm().host_defined();
+        let interface = realm_data.get::<CollectionInterface>().expect("collection interface");
+        match data.kind {
+            Collection::SelectOptions => &interface.options_prototype,
+            Collection::Labels => &interface.node_list_prototype,
+            Collection::FormControls => &interface.form_collection_prototype,
+            Collection::NamedFormControls(_) | Collection::NamedFormImages(_) => &interface.radio_list_prototype,
+            _ => &interface.prototype,
+        }.clone()
     };
-    let target = JsObject::from_proto_and_data(prototype.clone(), data);
+    let target = JsObject::from_proto_and_data(prototype, data);
     Ok(indexed_proxy(target, ctx)?.into())
 }
 
@@ -802,7 +816,8 @@ pub(super) fn indexed_proxy(target: JsObject, ctx: &mut Context) -> JsResult2<Js
         for key in target.own_property_keys(ctx)? {
             properties.create_data_property_or_throw(key, true, ctx)?;
         }
-        let builtins = ctx.get_data::<CollectionInterface>().expect("collection interface").form_builtin_properties.clone();
+        let builtins = ctx.realm().host_defined().get::<CollectionInterface>()
+            .expect("collection interface").form_builtin_properties.clone();
         builtins.set(&target, properties.into(), ctx)?;
     }
     let proxy: JsObject = JsProxy::builder(target.clone())
@@ -815,13 +830,13 @@ pub(super) fn indexed_proxy(target: JsObject, ctx: &mut Context) -> JsResult2<Js
         .define_property(collection_define)
         .prevent_extensions(collection_prevent_extensions)
         .build(ctx)?.into();
-    let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
+    let instances = ctx.get_data::<ProxyTargets>().expect("collection proxy targets").0.clone();
     instances.set(&proxy, target.into(), ctx)?;
     Ok(proxy)
 }
 
 pub(super) fn indexed_proxy_target(proxy: &JsObject, ctx: &mut Context) -> Option<JsObject> {
-    let instances = ctx.get_data::<CollectionInterface>()?.instances.clone();
+    let instances = ctx.get_data::<ProxyTargets>()?.0.clone();
     instances.get(proxy, ctx).ok()?.as_object()
 }
 
@@ -882,7 +897,8 @@ fn shadows_collection_name(target: &JsObject, kind: &Collection, key: &PropertyK
 }
 
 fn form_builtin_properties(target: &JsObject, ctx: &mut Context) -> JsResult2<Option<JsObject>> {
-    let builtins = ctx.get_data::<CollectionInterface>().expect("collection interface").form_builtin_properties.clone();
+    let builtins = ctx.realm().host_defined().get::<CollectionInterface>()
+        .expect("collection interface").form_builtin_properties.clone();
     Ok(builtins.get(target, ctx)?.as_object())
 }
 
@@ -923,7 +939,8 @@ fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
 }
 
 pub(super) fn reflect_call(name: &str, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let reflect = ctx.get_data::<CollectionInterface>().expect("collection interface").reflect.clone();
+    let reflect = ctx.realm().host_defined().get::<CollectionInterface>()
+        .expect("collection interface").reflect.clone();
     let function = reflect.get(JsString::from(name), ctx)?.as_callable().expect("Reflect method");
     function.call(&reflect.into(), args, ctx)
 }
@@ -953,7 +970,7 @@ fn collection_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
         if !data.kind.writable_indices() {
             return Ok(false.into());
         }
-        let instances = ctx.get_data::<CollectionInterface>().expect("collection interface").instances.clone();
+        let instances = ctx.get_data::<ProxyTargets>().expect("collection proxy targets").0.clone();
         let receiver = args[3].as_object().map(|receiver| instances.get(&receiver, ctx)).transpose()?;
         if receiver.and_then(|value| value.as_object()) != Some(target) {
             return reflect_call("set", &args[..4], ctx);
@@ -1182,4 +1199,39 @@ fn delete_item(
         cap.host.mark_dirty();
     }
     Ok(JsValue::undefined())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DomHost;
+
+    #[test]
+    fn collection_prototypes_are_realm_local_and_proxy_identity_is_shared() {
+        let mut ctx = Context::default();
+        install_collection_interface(&mut ctx).unwrap();
+        install_query_list_prototype(&mut ctx).unwrap();
+        let parent_list = node_list(Vec::new(), &mut ctx).unwrap().as_object().unwrap();
+        let parent_prototype = parent_list.prototype().unwrap();
+
+        let child_realm = ctx.create_realm().unwrap();
+        let parent_realm = ctx.enter_realm(child_realm);
+        install_collection_interface(&mut ctx).unwrap();
+        install_query_list_prototype(&mut ctx).unwrap();
+        let child_list = node_list(Vec::new(), &mut ctx).unwrap().as_object().unwrap();
+        assert_ne!(child_list.prototype(), Some(parent_prototype.clone()));
+
+        let doc = donnatella_html::parse("<form id='form'><input></form>");
+        let form = doc.get_element_by_id("form").unwrap();
+        let host = DomHost::new(doc);
+        let cap = ElCap::new(host, form);
+        let child_proxy = new_collection(&cap, Collection::FormControls, &mut ctx)
+            .unwrap().as_object().unwrap();
+        let child_target = indexed_proxy_target(&child_proxy, &mut ctx).unwrap();
+
+        ctx.enter_realm(parent_realm);
+        assert_eq!(indexed_proxy_target(&child_proxy, &mut ctx), Some(child_target));
+        let next = node_list(Vec::new(), &mut ctx).unwrap().as_object().unwrap();
+        assert_eq!(next.prototype(), Some(parent_prototype));
+    }
 }

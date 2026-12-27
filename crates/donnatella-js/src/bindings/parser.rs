@@ -11,10 +11,18 @@ use super::{
 use crate::host::DomHost;
 
 #[derive(Trace, Finalize, JsData)]
-pub(super) struct DocumentPrototype(pub JsObject);
+struct DocumentPrototype(JsObject);
 
 #[derive(Trace, Finalize, JsData)]
-pub(super) struct XmlDocumentPrototype(pub JsObject);
+struct XmlDocumentPrototype(JsObject);
+
+pub(super) fn document_prototype(ctx: &Context) -> Option<JsObject> {
+    ctx.realm().host_defined().get::<DocumentPrototype>().map(|data| data.0.clone())
+}
+
+pub(super) fn xml_document_prototype(ctx: &Context) -> Option<JsObject> {
+    ctx.realm().host_defined().get::<XmlDocumentPrototype>().map(|data| data.0.clone())
+}
 
 #[derive(Trace, Finalize, JsData)]
 struct ParserData(Cap);
@@ -23,7 +31,8 @@ struct ParserData(Cap);
 struct SerializerData;
 
 pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsResult2<()> {
-    let node = ctx.get_data::<super::metadata::DomPrototypes>().expect("Node prototype").node.clone();
+    let node = ctx.realm().host_defined().get::<super::metadata::DomPrototypes>()
+        .expect("Node prototype").node.clone();
     let prototype = JsObject::from_proto_and_data(node, OrdinaryObject);
     let constructor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(
         |new_target, _, ctx| {
@@ -46,9 +55,9 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
     )).name(js_string!("XMLDocument")).constructor(true).build();
     xml_constructor.set_prototype(Some(constructor.into()));
     install_event_constructor("XMLDocument", &xml_proto, &xml_constructor, ctx)?;
-    ctx.insert_data(XmlDocumentPrototype(xml_proto));
+    ctx.realm().host_defined_mut().insert(XmlDocumentPrototype(xml_proto));
     document.set_prototype(Some(prototype.clone()));
-    ctx.insert_data(DocumentPrototype(prototype));
+    ctx.realm().host_defined_mut().insert(DocumentPrototype(prototype));
 
     let parser_proto = JsObject::with_object_proto(ctx.intrinsics());
     let parser = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure_with_captures(

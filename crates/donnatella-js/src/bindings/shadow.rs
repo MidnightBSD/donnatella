@@ -17,16 +17,29 @@ use super::{
 };
 
 #[derive(Trace, Finalize, JsData)]
-pub(super) struct Prototypes {
-    pub fragment: JsObject,
-    pub root: JsObject,
+struct Prototypes {
+    fragment: JsObject,
+    root: JsObject,
+}
+
+pub(super) fn prototype(ctx: &Context, is_shadow_root: bool) -> JsObject {
+    let data = ctx.realm().host_defined();
+    let prototypes = data.get::<Prototypes>().expect("fragment prototypes");
+    if is_shadow_root {
+        prototypes.root.clone()
+    } else {
+        prototypes.fragment.clone()
+    }
 }
 
 type Method = fn(&JsValue, &[JsValue], &mut Context) -> JsResult2<JsValue>;
 
 pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsResult2<()> {
-    let dom = ctx.get_data::<super::metadata::DomPrototypes>().expect("DOM prototypes");
-    let (node, element) = (dom.node.clone(), dom.element.clone());
+    let (node, element) = {
+        let data = ctx.realm().host_defined();
+        let prototypes = data.get::<super::metadata::DomPrototypes>().expect("DOM prototypes");
+        (prototypes.node.clone(), prototypes.element.clone())
+    };
     let fragment = JsObject::with_object_proto(ctx.intrinsics());
     fragment.set_prototype(Some(node.clone()));
     let root = JsObject::with_object_proto(ctx.intrinsics());
@@ -115,7 +128,7 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
     install_method(&slot, "assignedNodes", 0, |this, args, ctx| assigned_nodes(this, args, false, ctx), ctx)?;
     install_method(&slot, "assignedElements", 0, |this, args, ctx| assigned_nodes(this, args, true, ctx), ctx)?;
     install_method(&slot, "assign", 0, assign, ctx)?;
-    ctx.insert_data(Prototypes { fragment, root });
+    ctx.realm().host_defined_mut().insert(Prototypes { fragment, root });
     Ok(())
 }
 
@@ -346,7 +359,8 @@ pub(super) fn schedule_slot_changes(host: &Rc<DomHost>, ctx: &mut Context) {
         host.slot_change_job_pending.set(false);
         let slots = host.doc.borrow_mut().take_pending_slot_changes();
         let slots: Vec<_> = slots.into_iter().map(|slot| host.node_identity(slot)).collect();
-        let proto = ctx.get_data::<super::EventPrototypes>().expect("Event prototype").event.clone();
+        let proto = ctx.realm().host_defined().get::<super::EventPrototypes>()
+            .expect("Event prototype").event.clone();
         for slot in slots {
             let target = slot.location();
             let event = JsObject::from_proto_and_data(proto.clone(), OrdinaryObject);

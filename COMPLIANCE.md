@@ -2843,6 +2843,9 @@ The pinned `object-constraint-validation.html` and
 shim. An isolated GTK test verified that assigning `object.data` loaded a
 child document and that its links still navigated. Child-document DOM and
 window access, `getSVGDocument()`, and obsolete plugin execution remain open.
+DOM wrappers, interface prototypes and event paths respect the owning
+document when multiple JavaScript realms share a context. Events in detached
+documents no longer propagate to the creating window.
 Embedded child documents also paint descendant `iframe` documents, including
 iframes inside HTML object documents. Nested rendering is bounded to eight
 levels, 128 descendant documents, and 16 million descendant pixels per
