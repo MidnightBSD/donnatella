@@ -2509,3 +2509,19 @@ fn dialog_show_rechecks_state_and_connection_after_beforetoggle() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn computed_logical_size_and_margin_follow_the_physical_box() {
+    let mut engine = engine_with(r#"
+        <style>#box { direction: rtl; inline-size: 70px; block-size: 30px; margin-inline: 8px 2px;
+                      max-inline-size: 8em; min-block-size: 15px }</style>
+        <div id="box"></div>
+    "#);
+    let result = engine.eval(r#"
+        const box = getComputedStyle(document.getElementById('box'));
+        box.inlineSize === '70px' && box.getPropertyValue('block-size') === '30px' &&
+            box.marginInlineStart === '8px' && box.marginRight === '8px' && box.marginInline === '8px 2px' &&
+            box.maxInlineSize === '128px' && box.minBlockSize === box.minHeight && box.minHeight === '15px'
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

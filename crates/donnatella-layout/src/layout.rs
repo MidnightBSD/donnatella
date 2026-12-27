@@ -932,8 +932,9 @@ fn layout_flex_f(
 
     let dir = props.flex_direction;
     let row = matches!(dir, FlexDirection::Row | FlexDirection::RowReverse);
-    let rev_main = matches!(dir, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
-    let rev_wrap = props.flex_wrap == FlexWrap::WrapReverse;
+    let rev_main = matches!(dir, FlexDirection::RowReverse | FlexDirection::ColumnReverse)
+        ^ (row && props.direction_rtl);
+    let rev_wrap = (props.flex_wrap == FlexWrap::WrapReverse) ^ (!row && props.direction_rtl);
 
     // available main size: definite for row (content width); for column only
     // when the container has a definite height
@@ -1217,7 +1218,11 @@ fn layout_flex_f(
                 AlignItems::Center => ((line_c - inf.outer_cross) / 2.0, None),
                 _ => (0.0, None), // flex-start, baseline
             };
-            let cpos = line_cp + cross_off;
+            let cpos = line_cp + if rev_wrap && stretch_cross.is_none() {
+                line_c - inf.outer_cross - cross_off
+            } else {
+                cross_off
+            };
 
             // (mpos, cpos) are margin-box origins on (main, cross); convert to
             // border-box (x, y) adding the leading margins

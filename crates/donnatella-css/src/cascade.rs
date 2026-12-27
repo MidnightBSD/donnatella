@@ -6,7 +6,7 @@
 //! inheritance for inherited properties.
 
 use crate::lists::LONGHANDS;
-use crate::{borders, lists};
+use crate::{borders, lists, logical};
 use crate::parse::{
     expand_box, font_size_keyword, parse_font_shorthand, parse_length, split_shorthand,
 };
@@ -28,7 +28,24 @@ pub struct ComputedStyle {
 
 impl ComputedStyle {
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.props.get(&name.to_ascii_lowercase()).map(|s| s.as_str())
+        let name = name.to_ascii_lowercase();
+        let property = if logical::is_box_property(&name) {
+            self.physical_box_property(&name).unwrap_or(&name)
+        } else {
+            &name
+        };
+        self.props.get(property).map(String::as_str)
+    }
+
+    pub fn physical_box_property(&self, name: &str) -> Option<&'static str> {
+        self.axes(None).physical(name)
+    }
+
+    fn axes(&self, parent: Option<&Self>) -> logical::Axes {
+        let value = |name| self.props.get(name)
+            .or_else(|| parent.and_then(|parent| parent.props.get(name)))
+            .map(String::as_str).unwrap_or("");
+        logical::Axes::new(&value("writing-mode").to_ascii_lowercase(), value("direction"))
     }
 }
 
@@ -68,8 +85,12 @@ type Rank = (u8, bool, Specificity, u64);
 
 impl MatchedDeclaration {
     fn rank(&self) -> Rank {
+        self.rank_for(has_origin_rank(&self.decl.name))
+    }
+
+    fn rank_for(&self, origin_sensitive: bool) -> Rank {
         // Expanded border and list longhands cascade across stylesheet origins.
-        let origin = match (self.important, self.user_agent && has_origin_rank(&self.decl.name)) {
+        let origin = match (self.important, self.user_agent && origin_sensitive) {
             (false, true) => 0,
             (false, false) => 1,
             (true, false) => 2,
@@ -104,6 +125,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "visibility"
             | "cursor"
             | "direction"
+            | "writing-mode"
             | "ruby-position"
             | "ruby-align"
             | "list-style-type"
@@ -308,6 +330,7 @@ impl StyleEngine {
             }
             resolve_variables(&mut cs.props, parent_style);
             resolve_inherited_keywords(&mut cs, parent_style);
+            apply_logical_box_properties(&mut cs, &matched, parent_style);
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             compute_font_size(&mut cs, parent_style, root_px);
@@ -368,6 +391,7 @@ impl StyleEngine {
                     // The backdrop has no originating-element inheritance.
                     resolve_variables(&mut pcs.props, None);
                     resolve_inherited_keywords(&mut pcs, None);
+                    apply_logical_box_properties(&mut pcs, &ms, None);
                     compute_font_size(&mut pcs, None, root_px);
                     pseudo_out.insert((el, pe), pcs);
                     continue;
@@ -387,6 +411,7 @@ impl StyleEngine {
                 }
                 resolve_variables(&mut pcs.props, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
+                apply_logical_box_properties(&mut pcs, &ms, element_style);
                 compute_font_size(&mut pcs, element_style, root_px);
                 if let Some(el_cs) = element_style {
                     for (k, v) in &el_cs.props {
@@ -577,27 +602,96 @@ fn resolve_variables(props: &mut BTreeMap<String, String>, parent: Option<&Compu
 }
 
 fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
+    winning_declarations(matched, None).into_iter().filter_map(|(name, winner)| {
+        match winner {
+            Some(winner) => Some((name.into(), tokens_to_string(&winner.decl.value))),
+            None => borders::initial(name).map(|value| (name.into(), value.into())),
+        }
+    }).collect()
+}
+
+fn winning_declarations(
+    matched: &[MatchedDeclaration],
+    axes: Option<logical::Axes>,
+) -> BTreeMap<&str, Option<&MatchedDeclaration>> {
     let mut winners = BTreeMap::<&str, &MatchedDeclaration>::new();
     let mut ua_winners = BTreeMap::<&str, &MatchedDeclaration>::new();
     for declaration in matched {
-        let name = declaration.decl.name.as_str();
-        if winners.get(name).is_none_or(|previous| declaration.rank() > previous.rank()) {
+        let mut name = declaration.decl.name.as_str();
+        if let Some(axes) = axes {
+            name = axes.physical(name).unwrap_or(name);
+            if !logical::PHYSICAL_BOX_PROPERTIES.contains(&name) {
+                continue;
+            }
+        }
+        let origin_sensitive = axes.is_some() || has_origin_rank(name);
+        let rank = declaration.rank_for(origin_sensitive);
+        if winners.get(name).is_none_or(|previous| rank > previous.rank_for(origin_sensitive)) {
             winners.insert(name, declaration);
         }
-        if declaration.user_agent && ua_winners.get(name).is_none_or(|previous| declaration.rank() > previous.rank()) {
+        if declaration.user_agent && ua_winners.get(name).is_none_or(|previous| rank > previous.rank_for(origin_sensitive)) {
             ua_winners.insert(name, declaration);
         }
     }
-    winners.into_iter().filter_map(|(name, mut winner)| {
-        if has_origin_rank(name) && is_revert(winner) {
-            let initial = || borders::initial(name).map(|value| (name.into(), value.into()));
+    winners.into_iter().map(|(name, mut winner)| {
+        if (axes.is_some() || has_origin_rank(name)) && is_revert(winner) {
             match ua_winners.get(name) {
                 Some(ua) if !winner.user_agent && !is_revert(ua) => winner = ua,
-                _ => return initial(),
+                _ => return (name, None),
             }
         }
-        Some((name.into(), tokens_to_string(&winner.decl.value)))
+        (name, Some(winner))
     }).collect()
+}
+
+fn apply_logical_box_properties(
+    style: &mut ComputedStyle,
+    matched: &[MatchedDeclaration],
+    parent: Option<&ComputedStyle>,
+) {
+    let is_margin_shorthand = |name: &str| matches!(name, "margin-inline" | "margin-block");
+    if !matched.iter().any(|m| logical::is_box_property(&m.decl.name) || is_margin_shorthand(&m.decl.name)) {
+        return;
+    }
+    let mut lookup = |name: &str| style.props.get(name).cloned();
+    // A variable can provide both halves of a logical margin shorthand.
+    // Expand it after substitution, then retain the original declaration rank.
+    let mut expanded = None;
+    for m in matched.iter().filter(|m| is_margin_shorthand(&m.decl.name)) {
+        let raw = tokens_to_string(&m.decl.value);
+        if find_var_function(&raw).is_none() {
+            continue;
+        }
+        let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
+        let mut declaration = m.decl.clone();
+        declaration.value = Tokenizer::tokenize(&value);
+        let mut longhands = logical_margin_declarations(declaration.clone());
+        if longhands.is_empty() {
+            declaration.value = vec![Token::Ident("unset".into())];
+            longhands = logical_margin_declarations(declaration);
+        }
+        expanded.get_or_insert_with(|| matched.to_vec()).extend(longhands.into_iter()
+            .map(|decl| MatchedDeclaration { decl, ..m.clone() }));
+    }
+    let axes = style.axes(parent);
+    let values: Vec<_> = winning_declarations(expanded.as_deref().unwrap_or(matched), Some(axes))
+        .into_iter()
+        .map(|(name, winner)| {
+            let initial = logical::initial(name);
+            let value = winner.map_or_else(|| initial.into(), |winner| {
+                let raw = tokens_to_string(&winner.decl.value);
+                let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "inherit" => parent.and_then(|parent| parent.get(&winner.decl.name))
+                        .unwrap_or(initial).into(),
+                    "initial" | "unset" => initial.into(),
+                    _ => value,
+                }
+            });
+            (name.to_owned(), value)
+        }).collect();
+    style.props.retain(|name, _| !logical::is_box_property(name));
+    style.props.extend(values);
 }
 
 fn has_origin_rank(name: &str) -> bool {
@@ -639,6 +733,8 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     let keywords: &[_] = match declaration.name.as_str() {
         "empty-cells" => &["hide", "show"],
         "visibility" => &["visible", "hidden", "collapse"],
+        "direction" => &["ltr", "rtl"],
+        "writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
         _ => &[],
     };
     if !keywords.is_empty() {
@@ -653,6 +749,9 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     }
     if matches!(declaration.name.as_str(), "margin" | "padding") {
         return box_declarations(declaration);
+    }
+    if matches!(declaration.name.as_str(), "margin-inline" | "margin-block") {
+        return logical_margin_declarations(declaration);
     }
     if declaration.name == "flex-flow" {
         return flex_flow_declarations(declaration);
@@ -747,6 +846,23 @@ fn box_declarations(declaration: Declaration) -> Vec<Declaration> {
     declarations
 }
 
+fn logical_margin_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let parts = split_shorthand(&declaration.value);
+    let usable = |tokens: &[Token]| crate::parse::parse_length_raw(tokens).is_some()
+        || matches!(tokens.first(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("calc"));
+    let (start, end) = match parts.as_slice() {
+        [one] if usable(one) || matches!(one.as_slice(), [Token::Ident(keyword)]
+            if crate::values::css_wide(&keyword.to_ascii_lowercase())) => (one, one),
+        [start, end] if usable(start) && usable(end) => (start, end),
+        _ => return Vec::new(),
+    };
+    [("start", start), ("end", end)].into_iter().map(|(edge, value)| Declaration {
+        name: format!("{}-{edge}", declaration.name),
+        value: value.clone(),
+        important: declaration.important,
+    }).collect()
+}
+
 /// Add the longhands of a `font` shorthand, so that each one cascades and
 /// inherits. The shorthand itself is kept for consumers that read it.
 fn font_declarations(declaration: Declaration) -> Vec<Declaration> {
@@ -827,7 +943,8 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
 
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
     for (name, initial) in LONGHANDS.into_iter().chain([
-        ("quotes", "auto"), ("direction", "ltr"), ("empty-cells", "show"), ("visibility", "visible"),
+        ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
+        ("empty-cells", "show"), ("visibility", "visible"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {
         let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {

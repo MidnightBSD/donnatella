@@ -131,6 +131,31 @@ impl DomHost {
         Some(style.get(name).unwrap_or(initial).to_owned())
     }
 
+    pub(crate) fn physical_box_property(&self, node: NodeId, name: &str) -> Option<&'static str> {
+        self.element_boxes();
+        self.geometry.borrow().styles.get(&node)?.physical_box_property(name)
+    }
+
+    pub(crate) fn computed_size_limit(&self, node: NodeId, name: &str) -> Option<String> {
+        self.element_boxes();
+        let geometry = self.geometry.borrow();
+        let style = geometry.styles.get(&node)?;
+        let initial = if name.starts_with("min-") { "0px" } else { "none" };
+        let value = style.get(name).unwrap_or(initial);
+        if let Some(length) = donnatella_css::parse_length_raw(&donnatella_css::Tokenizer::tokenize(value)) {
+            if !matches!(length, donnatella_css::Length::Auto | donnatella_css::Length::Percent(_)) {
+                let font_size = |style: &donnatella_css::ComputedStyle| {
+                    style.get("font-size").and_then(|size| size.strip_suffix("px"))
+                        .and_then(|size| size.parse().ok()).unwrap_or(16.0)
+                };
+                let root_size = self.doc.borrow().document_element()
+                    .and_then(|root| geometry.styles.get(&root)).map_or(16.0, font_size);
+                return Some(format!("{}px", length.to_px(font_size(style), root_size, None)));
+            }
+        }
+        Some(value.into())
+    }
+
     pub(crate) fn computed_color(&self, node: NodeId) -> Option<String> {
         self.element_boxes();
         let geometry = self.geometry.borrow();

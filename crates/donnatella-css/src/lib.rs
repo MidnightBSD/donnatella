@@ -19,6 +19,7 @@ pub mod colors;
 pub mod counters;
 mod borders;
 mod lists;
+pub mod logical;
 mod presentational;
 pub mod parse;
 pub mod parser;

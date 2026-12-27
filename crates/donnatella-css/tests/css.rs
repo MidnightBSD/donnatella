@@ -855,3 +855,47 @@ fn var_works_in_shorthand_and_inline_style() {
     let styles = compute_styles(&d, ":root { --m: 8px }");
     assert_eq!(styles[&p].get("margin"), Some("8px"));
 }
+
+#[test]
+fn logical_box_properties_follow_axes_and_cascade_with_physical_properties() {
+    let doc = donnatella_html::parse(
+        r#"<div id="parent"><div id="rtl"></div><div id="vertical"></div></div>"#,
+    );
+    let styles = compute_styles(&doc, r#"
+        #parent {
+            width: 50px;
+            inline-size: 100px;
+            block-size: 60px;
+            margin-inline: 13px 17px;
+        }
+        #rtl {
+            --dir: rtl;
+            direction: var(--dir);
+            width: 40px !important;
+            inline-size: 99px;
+            margin-inline-start: inherit;
+            margin-left: 2px;
+        }
+        #vertical {
+            writing-mode: vertical-rl;
+            max-block-size: 80px;
+            min-inline-size: 90px;
+            --sides: 19px 23px;
+            margin-inline: var(--sides);
+            margin-inline-end: 29px;
+            margin-block: 5px 7px;
+        }
+    "#);
+    let value = |id: &str, property: &str| styles[&doc.get_element_by_id(id).unwrap()].get(property);
+    assert_eq!(value("parent", "width"), Some("100px"));
+    assert_eq!(value("parent", "height"), Some("60px"));
+    assert_eq!(value("rtl", "inline-size"), Some("40px"));
+    assert_eq!(value("rtl", "margin-right"), Some("13px"));
+    assert_eq!(value("rtl", "margin-inline-end"), Some("2px"));
+    assert_eq!(value("vertical", "max-width"), Some("80px"));
+    assert_eq!(value("vertical", "min-height"), Some("90px"));
+    assert_eq!(value("vertical", "margin-top"), Some("19px"));
+    assert_eq!(value("vertical", "margin-bottom"), Some("29px"));
+    assert_eq!(value("vertical", "margin-right"), Some("5px"));
+    assert_eq!(value("vertical", "margin-left"), Some("7px"));
+}

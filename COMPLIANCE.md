@@ -538,10 +538,16 @@ pinned list WPT files passed in the dump CLI with a local assertion shim.
   `inline-flex` is laid out at block level. Flex containers use a block
   estimate for their own min/max-content widths. Flex layout now uses
   `row-gap` and `column-gap` when wrapping, flexing, and aligning items
-  and lines. It accepts the `gap` and `flex-flow` shorthands. In 48
-  selected pinned gap reftests, three new pairs matched exactly. Another
-  22 prior exact matches now differ. Those references use logical margins
-  that the engine still omits, so the prior matches did not verify gaps.
+  and lines. It accepts the `gap` and `flex-flow` shorthands. Inline flex
+  flow follows RTL direction in horizontal writing modes. Logical margins
+  and size constraints cascade against their physical equivalents and
+  follow the computed direction and writing mode. Vertical writing layout
+  remains incomplete. The 48 pinned gap reftests now produce 18 exact
+  matches, up from 13 before the logical properties change. Seven gained
+  a match and two vertical-writing pairs lost a match. The logical
+  computed-value fixtures passed 34 of 60 cases under a headless harness.
+  Remaining cases cover percentages, intrinsic sizing, `calc()`, and
+  computed minimum sizes. GTK verified the expected RTL item positions.
 - **Block-in-inline fix**: inline elements with block-level children
   (e.g. `<center><div>…`, google.com) previously had the block children
   dropped by `flatten_inline`, rendering the page nearly empty. Such

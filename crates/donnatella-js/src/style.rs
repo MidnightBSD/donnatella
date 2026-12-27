@@ -182,6 +182,25 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 }
 
 fn computed_value(cap: &ElCap, name: &str) -> String {
+    let margins = match name {
+        "margin-block" => Some(["margin-block-start", "margin-block-end"]),
+        "margin-inline" => Some(["margin-inline-start", "margin-inline-end"]),
+        _ => None,
+    };
+    if let Some(margins) = margins {
+        let [start, end] = margins.map(|name| computed_value(cap, name));
+        return if start == end { start } else { format!("{start} {end}") };
+    }
+    let name = if donnatella_css::logical::is_box_property(name) {
+        cap.host.physical_box_property(cap.node, name).unwrap_or(name)
+    } else {
+        name
+    };
+    if matches!(name, "min-width" | "min-height" | "max-width" | "max-height") {
+        if let Some(value) = cap.host.computed_size_limit(cap.node, name) {
+            return value;
+        }
+    }
     if name == "color" {
         if let Some(value) = cap.host.computed_color(cap.node) {
             return value;

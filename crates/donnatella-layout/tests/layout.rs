@@ -2786,3 +2786,17 @@ fn oversized_flex_gap_overflows_without_negative_item_widths() {
     assert_eq!(f.children[1].width, 0.0);
     assert_eq!(f.children[1].x - f.children[0].x, 80.0);
 }
+
+#[test]
+fn horizontal_logical_sizes_and_margins_position_rtl_flex_items() {
+    let tree = layout(
+        "<div dir=rtl class=f><div></div><div></div></div>",
+        ".f { display: flex; inline-size: 100px; column-gap: 10px }
+         .f div { inline-size: 20px; block-size: 30px; margin-inline-start: 5px }",
+        300.0,
+    );
+    let f = flex_container(&tree);
+    assert_eq!((f.width, f.height), (100.0, 30.0));
+    assert_eq!(f.children[0].x - f.x, 75.0);
+    assert_eq!(f.children[1].x - f.x, 40.0);
+}
