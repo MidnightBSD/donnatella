@@ -2583,10 +2583,11 @@ object and embed in isolated Xvfb; audio output was not tested.
 
 ## Object documents and images
 
-The GTK browser loads HTML and XHTML `object data` through the shared embedded
-renderer, and decodes supported object images. Only successfully loaded and
-decoded resources replace the object's fallback; unsupported types, failed
-loads, malformed XHTML, and image decode errors keep fallback content. The
+The GTK browser loads HTML, XHTML, SVG, and generic XML `object data` through
+the shared embedded renderer, and decodes supported object images. Only
+successfully loaded and decoded resources replace the object's fallback.
+Unsupported types, failed loads, malformed XML, and image decode errors
+keep fallback content. The
 existing optional GStreamer audio/video path remains separate. Relative URLs
 honor the parent base URL, and network pages cannot load local files through
 objects. Missing MIME types can use response type or local HTML/XHTML suffixes.
@@ -2600,14 +2601,25 @@ fallback without an event. Hidden objects skip resource loading. Changes
 to `data` or `type` start a new attempt, while repainting reuses the current
 result. HTML5 uses informative response MIME types to select the handler,
 and `about:blank` creates a child document without a network request.
-The `contentDocument` getter returns the live same-origin HTML or XHTML child
-document before the object's load handler runs. An initial `about:blank`
-child inherits the parent's origin and base. Cross-origin children, images,
-and fallback return null. Replacement creates a new child document and
-retires the former window. Retained DOM references still describe the
-former document. GTK verified parent DOM edits and repaint, a child timer
-observing those edits, a native child click, cross-port denial, and
-same-origin and blank-document replacement. `contentWindow` remains open.
+The `contentDocument` getter returns the live same-origin child document
+before the object's load handler runs. An initial `about:blank` child
+inherits the parent's origin and base. Cross-origin children, image
+representations, and fallback return null. Replacement creates a new child
+document and retires the former window. Retained DOM references still
+describe the former document. GTK verified parent DOM edits and repaint,
+a child timer observing those edits, a native child click, cross-port
+denial, and same-origin and blank-document replacement.
+
+`HTMLObjectElement.getSVGDocument()` returns the same live document when it
+was loaded as `image/svg+xml` and the origin check succeeds. SVG markup
+served as `text/xml` or `application/xml` keeps its SVG root and is available
+through `contentDocument`. The standalone SVG root paints from the current
+DOM. GTK passed all six MIME cases from the pinned
+`object-getSVGDocument-content-type.html` fixture with loopback HTTP URLs
+substituted for Blob URLs. It also verified denial for a different port and
+an opaque data URL, and repaint after changing the SVG fill. `contentWindow`
+remains open.
+[SVG document getter](https://html.spec.whatwg.org/multipage/embedded-content-other.html#dom-media-getsvgdocument).
 [HTML object resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).
 
 GTK passed three of four pinned `object-events.html` subtests at revision
@@ -2874,7 +2886,8 @@ interface prototypes, timers, and event paths follow their owning
 documents. Events in detached documents no longer propagate to the
 creating window. Engine tests cover same-origin access, inherited blank
 documents, opaque sandboxing, and stale resource revisions.
-`contentWindow`, `getSVGDocument()`, and obsolete plugin execution remain open.
+`contentWindow` and obsolete plugin execution remain open for objects.
+SVG document access through `iframe` and `embed` remains open.
 Embedded child documents also paint descendant `iframe` documents, including
 iframes inside HTML object documents. Nested rendering is bounded to eight
 levels, 128 descendant documents, and 16 million descendant pixels per

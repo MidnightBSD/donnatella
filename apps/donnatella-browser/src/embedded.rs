@@ -324,7 +324,7 @@ pub(crate) fn parse_embedded_document(
     (margin_width, margin_height): (Option<&str>, Option<&str>),
 ) -> Document {
     let parse_html = || donnatella_html::parse_document_with_scripting(source, scripting);
-    let mut doc = if content_type.to_ascii_lowercase().contains("xml")
+    let doc = if content_type.to_ascii_lowercase().contains("xml")
         || document_url.ends_with(".xhtml")
         || source.trim_start().starts_with("<?xml")
     {
@@ -332,6 +332,16 @@ pub(crate) fn parse_embedded_document(
     } else {
         parse_html()
     };
+    finish_embedded_document(doc, document_url, inherited_base, scripting, (margin_width, margin_height))
+}
+
+fn finish_embedded_document(
+    mut doc: Document,
+    document_url: &str,
+    inherited_base: &str,
+    scripting: bool,
+    (margin_width, margin_height): (Option<&str>, Option<&str>),
+) -> Document {
     doc.scripting_enabled = scripting;
     doc.container_frame_margin_width = margin_width.map(str::to_owned);
     doc.container_frame_margin_height = margin_height.map(str::to_owned);
@@ -962,7 +972,9 @@ pub(crate) fn load_object_resources(
         if let Some(entry) = restored {
             if allowed_from(base_url, &entry.url) {
                 resources.documents.insert(node, ObjectDocument {
-                    source: ObjectDocumentSource::Restored { entry: entry.clone(), epoch }, natural_size,
+                    source: ObjectDocumentSource::Restored { entry: entry.clone(), epoch },
+                    natural_size: donnatella_render::svg::document_intrinsic_size(&entry.response.document)
+                        .unwrap_or(natural_size),
                 });
             }
             continue;
@@ -988,7 +1000,9 @@ pub(crate) fn load_object_resources(
         let (kind, needs_child) = match &attempt.response {
             CachedObject::Document(source) if allowed_from(base_url, source.document.url.as_deref().unwrap_or_default()) => {
                 resources.documents.insert(node, ObjectDocument {
-                    source: ObjectDocumentSource::Loaded(source.clone()), natural_size,
+                    source: ObjectDocumentSource::Loaded(source.clone()),
+                    natural_size: donnatella_render::svg::document_intrinsic_size(&source.document)
+                        .unwrap_or(natural_size),
                 });
                 ("load", true)
             }
@@ -1081,11 +1095,19 @@ fn fetch_object(
     };
     if is_object_document(kind) || navigated && kind.is_empty() && !binary {
         let decoded = response.decode_markup(kind, Some((base_url, parent.character_encoding)), request.scripting);
-        if kind == "application/xhtml+xml" && donnatella_xml::parse(&decoded.text).is_err() {
-            return CachedObject::Error;
-        }
+        let document = if let Some(mime) = object_xml_type(kind) {
+            let Ok(mut document) = donnatella_xml::parse(&decoded.text) else {
+                return CachedObject::Error;
+            };
+            document.content_type = Some(mime);
+            document
+        } else {
+            donnatella_html::parse_document_with_scripting(&decoded.text, request.scripting)
+        };
         let inherited_base = if response.url == "about:blank" { document_base_url(parent) } else { response.url.clone() };
-        let mut document = parse_embedded_document(&decoded.text, &response.url, &inherited_base, kind, request.scripting, (None, None));
+        let mut document = finish_embedded_document(
+            document, &response.url, &inherited_base, request.scripting, (None, None),
+        );
         document.character_encoding = decoded.encoding;
         let revision = *next_revision;
         *next_revision += 1;
@@ -1104,7 +1126,17 @@ fn fetch_object(
 }
 
 fn is_object_document(mime: &str) -> bool {
-    matches!(mime, "text/html" | "application/xhtml+xml")
+    mime == "text/html" || object_xml_type(mime).is_some()
+}
+
+fn object_xml_type(mime: &str) -> Option<&'static str> {
+    match mime {
+        "application/xhtml+xml" => Some("application/xhtml+xml"),
+        "application/xml" => Some("application/xml"),
+        "text/xml" => Some("text/xml"),
+        "image/svg+xml" => Some("image/svg+xml"),
+        _ => None,
+    }
 }
 
 fn dimension(value: Option<&str>, default: u32) -> u32 {
@@ -1732,7 +1764,12 @@ mod object_tests {
             Some(EmbeddedResponse { refresh_header: None, url: url.into(), content_type: "application/octet-stream".into(), body })
         }, &HashMap::new(), &HashMap::new());
         assert_eq!(resources.documents[&doc.get_element_by_id("html").unwrap()].natural_size, (96, 48));
-        assert_eq!(resources.images[&doc.get_element_by_id("image").unwrap()].natural_size(), (7, 5));
+        let svg = &resources.documents[&doc.get_element_by_id("image").unwrap()];
+        assert_eq!(svg.natural_size, (7, 5));
+        let ObjectDocumentSource::Loaded(svg) = &svg.source else {
+            panic!("expected the loaded SVG document");
+        };
+        assert_eq!(svg.document.content_type, Some("image/svg+xml"));
         for id in ["bad", "xml", "media", "file"] {
             let node = doc.get_element_by_id(id).unwrap();
             assert!(!resources.images.contains_key(&node) && !resources.documents.contains_key(&node));
@@ -1740,6 +1777,32 @@ mod object_tests {
         assert!(!requested.borrow().iter().any(|url| url.contains("movie.webm") || url.contains("secret")));
         assert!(requested.borrow().iter().any(|url| url == "https://example.test/assets/child.html"));
     }
+    #[test]
+    fn svg_object_document_uses_response_mime_and_paints_the_xml_root() {
+        const SVG: &str = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20'><rect width='40' height='20' fill='#0b8d4a'/></svg>";
+        let page = "https://example.test/index.html";
+        let mut document = donnatella_html::parse_document(
+            "<!doctype html><object data='graphic' type='image/svg+xml'></object>",
+        );
+        document.set_url(Some(page.to_owned()));
+        let node = document.get_elements_by_tag_name("object")[0];
+        for mime in ["image/svg+xml", "text/xml", "application/xml"] {
+            let mut loaded = load_object_fixture(&document, &|url| Some(EmbeddedResponse {
+                url: url.to_owned(),
+                content_type: format!("{mime}; charset=utf-8"),
+                body: SVG.as_bytes().to_vec(),
+                refresh_header: None,
+            }), &HashMap::new(), &HashMap::new());
+            let child = loaded.documents.remove(&node).unwrap()
+                .render(node, page, [80, 40], &|_| None, &mut Default::default()).unwrap();
+            assert_eq!(child.document.content_type, Some(mime));
+            let root = child.document.document_element().unwrap();
+            assert_eq!(child.document.element_namespace(root), Some(&donnatella_dom::Namespace::Svg));
+            let pixel = (20 * child.image.width as usize + 40) * 4;
+            assert_eq!(&child.image.rgba[pixel..pixel + 4], &[11, 141, 74, 255]);
+        }
+    }
+
     #[test]
     fn inferred_content_type_and_failed_redirect_do_not_expose_local_files() {
         let mut doc = donnatella_html::parse("<object id='inferred' data='child.html'></object><object id='redirect' type='text/html' data='remote'></object>");

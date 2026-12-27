@@ -18,6 +18,8 @@ pub struct DocumentRealm {
     realm: Realm,
     host: Rc<DomHost>,
     origin: Origin,
+    /// Whether this realm's document was created by an SVG XML navigation.
+    is_svg: bool,
     lazy_images: Option<LazyImages>,
     auto_image_widths: HashMap<NodeId, f64>,
     completed_stylesheets: HashMap<NodeId, AuthorSheet>,
@@ -80,6 +82,7 @@ impl JsEngine {
             || Origin::for_url(doc.url.as_deref(), opaque_origin),
             |origin| Origin::for_document(OriginSource::Inherited(origin), opaque_origin),
         );
+        let is_svg = doc.is_xml && doc.content_type == Some("image/svg+xml");
         let realm = self.ctx.create_realm()?;
         let previous = self.ctx.enter_realm(realm.clone());
         let installed =
@@ -91,6 +94,7 @@ impl JsEngine {
             realm,
             host: installed?,
             origin,
+            is_svg,
             lazy_images: None,
             auto_image_widths: HashMap::new(),
             completed_stylesheets: HashMap::new(),
@@ -116,6 +120,7 @@ impl JsEngine {
                         lifetime: Rc::downgrade(&child.lifetime),
                         owner_origin: self.origin.clone(),
                         origin: child.origin.clone(),
+                        is_svg: child.is_svg,
                         host: Rc::downgrade(&child.host),
                     },
                 );
@@ -242,6 +247,83 @@ mod object_tests {
         doc
     }
 
+    fn svg_page(url: &str, mime: &'static str) -> donnatella_dom::Document {
+        let mut doc =
+            donnatella_xml::parse(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+        doc.set_url(Some(url.to_owned()));
+        doc.content_type = Some(mime);
+        doc
+    }
+
+    #[test]
+    fn object_get_svg_document_uses_committed_xml_type_and_document_identity() {
+        let mut engine = JsEngine::new(page(
+            "<object id='child' data='/child.svg' type='image/svg+xml'></object>",
+            "https://example.test/",
+        ))
+        .unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("child").unwrap();
+        let revision = engine.host.doc.borrow().object_resource_revision(node);
+        let url = "https://example.test/child.svg";
+        let generic_xml = engine
+            .create_document_realm(svg_page(url, "application/xml"), None, false, None)
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&generic_xml));
+        let observation = engine.eval(r#"
+            const object = document.getElementById('child');
+            const method = HTMLObjectElement.prototype.getSVGDocument;
+            let branded = false;
+            try { method.call(document.createElement('div')); }
+            catch (error) { branded = error instanceof TypeError; }
+            branded && method.name === 'getSVGDocument' && method.length === 0 &&
+                object.contentDocument.contentType === 'application/xml' && object.getSVGDocument() === null;
+        "#).unwrap();
+        assert_eq!(observation.as_boolean(), Some(true));
+
+        let mut html = page("<svg></svg>", url);
+        html.content_type = Some("image/svg+xml");
+        let mislabeled_html = engine
+            .create_document_realm(html, None, false, None)
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&mislabeled_html));
+        let observation = engine.eval("object.getSVGDocument() === null").unwrap();
+        assert_eq!(observation.as_boolean(), Some(true));
+
+        let mut svg = engine
+            .create_document_realm(svg_page(url, "image/svg+xml"), None, false, None)
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&svg));
+        let observation = engine
+            .eval(
+                r#"
+            const live = method.call(object);
+            live.documentElement.setAttribute('id', 'modified');
+            live === object.contentDocument && live === object.getSVGDocument();
+        "#,
+            )
+            .unwrap();
+        assert_eq!(observation.as_boolean(), Some(true));
+        engine.with_document(&mut svg, |child| {
+            let observation = child
+                .eval(
+                    r#"
+                const edited = document.documentElement.id === 'modified';
+                document.documentElement.remove();
+                edited;
+            "#,
+                )
+                .unwrap();
+            assert_eq!(observation.as_boolean(), Some(true));
+        });
+        let observation = engine
+            .eval("live === object.getSVGDocument() && live.documentElement === null")
+            .unwrap();
+        assert_eq!(observation.as_boolean(), Some(true));
+        drop(svg);
+        let observation = engine.eval("object.getSVGDocument() === null").unwrap();
+        assert_eq!(observation.as_boolean(), Some(true));
+    }
+
     #[test]
     fn object_returns_the_live_document_until_its_resource_changes() {
         let mut engine = JsEngine::new(page(
@@ -346,9 +428,18 @@ mod object_tests {
             Some(true),
         );
 
+        let svg = engine
+            .create_document_realm(
+                svg_page("https://example.test/child.svg", "image/svg+xml"),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        engine.set_object_document(node, revision, Some(&svg));
         let mut cross_port = engine
             .create_document_realm(
-                page("<p>foreign port</p>", "https://example.test:8443/"),
+                svg_page("https://example.test:8443/child.svg", "image/svg+xml"),
                 None,
                 false,
                 None,
@@ -361,17 +452,26 @@ mod object_tests {
                 .ctx
                 .register_global_property(js_string!("testObject"), object, Attribute::READONLY)
                 .unwrap();
-            let observation = child.eval("testObject.contentDocument === null").unwrap();
+            let observation = child
+                .eval("testObject.contentDocument === null && testObject.getSVGDocument() === null")
+                .unwrap();
             assert_eq!(observation.as_boolean(), Some(true));
         });
         engine.set_object_document(node, revision, Some(&cross_port));
         engine.with_document(&mut cross_port, |child| {
-            let observation = child.eval("testObject.contentDocument === null").unwrap();
+            let observation = child
+                .eval("testObject.contentDocument === null && testObject.getSVGDocument() === null")
+                .unwrap();
             assert_eq!(observation.as_boolean(), Some(true));
         });
         assert_eq!(
             engine
-                .eval(r#"document.getElementById('child').contentDocument === null"#)
+                .eval(
+                    r#"
+                    const foreign = document.getElementById('child');
+                    foreign.contentDocument === null && foreign.getSVGDocument() === null;
+                "#
+                )
                 .unwrap()
                 .as_boolean(),
             Some(true),

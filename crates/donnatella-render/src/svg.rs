@@ -145,6 +145,18 @@ pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Im
     })
 }
 
+/// Intrinsic viewport size of a standalone SVG document.
+pub fn document_intrinsic_size(doc: &Document) -> Option<(u32, u32)> {
+    let root = doc.document_element()?;
+    if doc.element_name(root) != Some("svg")
+        || doc.element_namespace(root) != Some(&donnatella_dom::Namespace::Svg)
+    {
+        return None;
+    }
+    let (width, height, ..) = svg_geometry(doc, root);
+    Some((width.clamp(1.0, 4096.0) as u32, height.clamp(1.0, 4096.0) as u32))
+}
+
 fn svg_geometry(doc: &Document, root: NodeId) -> (f64, f64, f64, f64, f64, f64) {
     let [vx, vy, vw, vh] = svg_view_box(doc, root).unwrap_or([0.0, 0.0, 0.0, 0.0]);
     let width = svg_dimension(doc, root, "width");

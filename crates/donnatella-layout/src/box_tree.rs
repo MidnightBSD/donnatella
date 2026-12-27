@@ -2800,6 +2800,24 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                     b.props.font.size_px = legacy_font_size_px(defaults.size);
                 }
             }
+            if document_element == Some(body) && doc.element_name(body) == Some("svg")
+                && doc.element_namespace(body) == Some(&donnatella_dom::Namespace::Svg)
+            {
+                if b.props.display != Display::None {
+                    let dimension = |name| {
+                        doc.content_attribute(body, name)
+                            .and_then(|value| parse_length_raw(&Tokenizer::tokenize(value)))
+                            .unwrap_or(Length::Percent(100.0))
+                    };
+                    b.kind = BoxKind::Replaced;
+                    b.props.width = Some(b.props.width.unwrap_or_else(|| dimension("width")));
+                    b.props.height = Some(b.props.height.unwrap_or_else(|| dimension("height")));
+                    b.natural_size = Some(inline_svg_size(doc, body).0);
+                    b.inline_svg = Some(copy_inline_svg(doc, body, styles));
+                    root.children.push(b);
+                }
+                return BoxTree { root };
+            }
             let mut children = Vec::new();
             if let Some(head) = doc.head() {
                 for &node in doc.children(head) {

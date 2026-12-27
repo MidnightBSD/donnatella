@@ -2,7 +2,10 @@
 
 use std::rc::Weak;
 
-use boa_engine::{Context, JsObject, JsValue};
+use boa_engine::{
+    js_string, object::FunctionObjectBuilder, property::PropertyDescriptor, Context, JsObject,
+    JsValue,
+};
 use donnatella_dom::NodeId;
 
 use super::{metadata, ElCap, JsResult2};
@@ -13,6 +16,7 @@ pub(crate) struct ObjectDocument {
     pub(crate) lifetime: Weak<()>,
     pub(crate) owner_origin: Origin,
     pub(crate) origin: Origin,
+    pub(crate) is_svg: bool,
     pub(crate) host: Weak<DomHost>,
 }
 
@@ -31,7 +35,24 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
         metadata::Interface::Object,
         &[("contentDocument", content_document, None)],
         ctx,
+    )?;
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        metadata::bound_method(metadata::Interface::Object, svg_document),
     )
+    .name(js_string!("getSVGDocument"))
+    .build();
+    prototype.define_property_or_throw(
+        js_string!("getSVGDocument"),
+        PropertyDescriptor::builder()
+            .value(method)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+        ctx,
+    )?;
+    Ok(())
 }
 
 fn content_document(
@@ -40,22 +61,30 @@ fn content_document(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
-    let Some(origin) = caller_origin(ctx) else {
-        return Ok(JsValue::null());
-    };
+    Ok(committed_document(cap, ctx, |_| true).map_or_else(JsValue::null, Into::into))
+}
+
+fn svg_document(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(committed_document(cap, ctx, |child| child.is_svg).map_or_else(JsValue::null, Into::into))
+}
+
+fn committed_document(
+    cap: &ElCap,
+    ctx: &Context,
+    matches_type: impl FnOnce(&ObjectDocument) -> bool,
+) -> Option<JsObject> {
+    let origin = caller_origin(ctx)?;
     let documents = cap.host.object_documents.borrow();
-    let Some(child) = documents
+    let child = documents
         .get(&cap.node)
         .filter(|child| {
             child.lifetime.upgrade().is_some()
                 && ObjectDocument::is_current(&cap.host, cap.node, child.revision)
                 && child.owner_origin.same_origin(&child.origin)
                 && origin.same_origin(&child.origin)
+                && matches_type(child)
         })
-        .and_then(|child| child.host.upgrade())
-    else {
-        return Ok(JsValue::null());
-    };
+        .and_then(|child| child.host.upgrade())?;
     let document = child.document_obj.borrow().clone();
-    Ok(document.map_or_else(JsValue::null, Into::into))
+    document
 }
