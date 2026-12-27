@@ -1720,6 +1720,75 @@ fn flex_basis_and_shorthand() {
 }
 
 #[test]
+fn flex_shorthand_numeric_basis_defaults_and_unitless_zero() {
+    use donnatella_layout::FlexBasis;
+    use donnatella_css::Length;
+
+    let tree = layout(
+        "<body><div class=f>\
+         <div style=\"flex: 2\">a</div>\
+         <div style=\"flex: 2 3\">b</div>\
+         <div style=\"flex: 2 3 0\">c</div>\
+         <div style=\"flex: 40px\">d</div>\
+         <div style=\"flex: none\">e</div>\
+         </div></body>",
+        "div.f { display: flex }",
+        800.0,
+    );
+    let f = flex_container(&tree);
+    assert_eq!(f.children[0].props.flex_grow, 2.0);
+    assert_eq!(f.children[0].props.flex_shrink, 1.0);
+    assert_eq!(f.children[0].props.flex_basis, FlexBasis::Length(Length::Percent(0.0)));
+    assert_eq!(f.children[1].props.flex_grow, 2.0);
+    assert_eq!(f.children[1].props.flex_shrink, 3.0);
+    assert_eq!(f.children[1].props.flex_basis, FlexBasis::Length(Length::Percent(0.0)));
+    assert_eq!(f.children[2].props.flex_basis, FlexBasis::Length(Length::Px(0.0)));
+    assert_eq!(f.children[3].props.flex_grow, 1.0);
+    assert_eq!(f.children[3].props.flex_shrink, 1.0);
+    assert_eq!(f.children[3].props.flex_basis, FlexBasis::Length(Length::Px(40.0)));
+    assert_eq!(f.children[4].props.flex_grow, 0.0);
+    assert_eq!(f.children[4].props.flex_shrink, 0.0);
+    assert_eq!(f.children[4].props.flex_basis, FlexBasis::Auto);
+}
+
+#[test]
+fn flex_inline_block_children_are_independent_items() {
+    let tree = layout(
+        "<body><div class=f><span style=\"display:inline-block;flex:1 1 0\">a</span><span style=\"display:inline-block;flex:1 1 0\">b</span></div></body>",
+        "div.f { display: flex }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert_eq!(f.children.len(), 2, "each span must be a flex item");
+    assert!((f.children[0].width - 192.0).abs() < 0.01, "w0={}", f.children[0].width);
+    assert!((f.children[1].width - 192.0).abs() < 0.01, "w1={}", f.children[1].width);
+    assert!((f.children[1].x - f.children[0].x - 192.0).abs() < 0.01);
+}
+
+#[test]
+fn inherited_line_height_controls_flex_item_wrapping() {
+    use donnatella_css::Length;
+    use donnatella_layout::LineHeight;
+
+    let tree = layout(
+        "<body><div class=f><div>a</div><div>b</div><div>c</div><div>d</div></div></body>",
+        ".f { display: flex; flex-direction: column; flex-wrap: wrap; width: 200px; \
+         height: 76px; line-height: 18px; gap: 10px }",
+        400.0,
+    );
+    let f = flex_container(&tree);
+    assert_eq!(f.children.len(), 4);
+    for item in &f.children {
+        assert_eq!(item.props.line_height, LineHeight::Length(Length::Px(18.0)));
+        assert!((item.height - 18.0).abs() < 0.01, "item height={}", item.height);
+    }
+    assert_eq!(f.children[0].x, f.children[1].x);
+    assert_eq!(f.children[1].x, f.children[2].x);
+    assert_ne!(f.children[2].x, f.children[3].x);
+    assert!((f.children[2].y - f.children[0].y - 56.0).abs() < 0.01);
+}
+
+#[test]
 fn flex_text_run_anonymous_item() {
     // bare text inside a flex container becomes an anonymous flex item
     let tree = layout(
@@ -1926,6 +1995,53 @@ fn grid_anonymous_text_item() {
     assert_eq!(g.children[0].kind, BoxKind::AnonymousBlock);
     assert_eq!(g.children[0].x, 8.0);
     assert_eq!(g.children[1].x, 108.0);
+}
+
+#[test]
+fn grid_named_areas_place_and_size_items() {
+    let doc = donnatella_html::parse(
+        "<body><div id=g><div id=head>H</div><div id=nav>N</div><div id=main>M</div><div id=foot>F</div></div></body>",
+    );
+    let css = r#"
+        #g { display: grid; width: 300px; grid-template-columns: 100px 200px;
+             grid-template-rows: 20px 30px 40px;
+             grid-template-areas: "head head" "nav main" "foot foot"; }
+        #head { grid-area: head; } #nav { grid-area: nav; }
+        #main { grid-area: main; } #foot { grid-area: foot; }
+    "#;
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &donnatella_layout::MockMetrics);
+    let pos = |id: &str| {
+        let el = doc.get_elements_by_tag_name("div").into_iter().find(|&e| doc.get_attribute(e, "id") == Some(id)).unwrap();
+        let b = find(&tree.root, &|b| b.element == Some(el)).unwrap();
+        (b.x, b.y, b.width, b.height)
+    };
+    assert_eq!(pos("head"), (8.0, 8.0, 300.0, 20.0));
+    assert_eq!(pos("nav"), (8.0, 28.0, 100.0, 30.0));
+    assert_eq!(pos("main"), (108.0, 28.0, 200.0, 30.0));
+    assert_eq!(pos("foot"), (8.0, 58.0, 300.0, 40.0));
+}
+
+#[test]
+fn grid_template_areas_rejects_non_rectangular_names() {
+    let tree = layout(
+        "<body><div id=g><div>A</div></div></body>",
+        "#g { display: grid; grid-template-areas: \"a b\" \"b a\"; }",
+        400.0,
+    );
+    let g = find(&tree.root, &|b| b.props.display == donnatella_layout::Display::Grid).unwrap();
+    assert!(g.props.grid_template_areas.is_empty());
+}
+
+#[test]
+fn inline_flex_uses_an_atomic_inline_box() {
+    let tree = layout(
+        "<body><span id=before>A</span><div id=f><div style=\"width:40px\">a</div><div style=\"width:60px\">b</div></div><span id=after>B</span></body>",
+        "#f { display: inline-flex }",
+        800.0,
+    );
+    let f = find(&tree.root, &|b| b.props.display == donnatella_layout::Display::InlineFlex).unwrap();
+    assert_eq!(f.kind, BoxKind::InlineBlock);
+    assert!((f.width - 100.0).abs() < 0.01, "inline-flex width={}", f.width);
 }
 
 #[test]
@@ -2722,6 +2838,17 @@ fn absolute_bottom_and_percentages_use_auto_height_positioned_ancestor() {
     assert!((target.width - cw * 0.2).abs() < 0.01);
     assert!((target.height - ch * 0.25).abs() < 0.01);
     assert!((target.y - (outer.y + 5.0 + ch * 0.9 - target.height)).abs() < 0.01);
+}
+
+#[test]
+fn absolute_top_bottom_gives_flex_a_definite_height() {
+    let doc = donnatella_html::parse("<div id=outer><div id=flex><div id=item></div></div></div>");
+    let css = "body {margin:0} #outer {position:relative;width:300px;height:200px} #flex {display:flex;position:absolute;top:0;bottom:0}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let box_of = |id: &str| { let node = doc.get_element_by_id(id).unwrap(); find(&tree.root, &|b| b.element == Some(node)).unwrap() };
+    assert_eq!(box_of("flex").height, 200.0);
+    assert_eq!(box_of("item").height, 200.0);
+    assert!(box_of("flex").props.height.is_none(), "the computed auto height is restored after layout");
 }
 
 #[test]

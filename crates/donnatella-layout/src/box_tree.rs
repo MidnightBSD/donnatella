@@ -120,13 +120,15 @@ pub enum GridTrack {
 }
 
 /// A grid line reference (`grid-column-start` etc.).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GridLine {
     Auto,
     /// 1-based line number; negative counts back from the end of the explicit grid
     Line(i64),
     /// `span N`
     Span(i64),
+    /// A named line or named area (`grid-area: header`, `grid-column: content-start`).
+    Named(String),
 }
 
 /// CSS `grid-auto-flow`.
@@ -289,6 +291,90 @@ fn parse_tracks(toks: &[donnatella_css::Token]) -> Vec<GridTrack> {
     out
 }
 
+/// Parse `grid-template-areas` into rows of named cells. Null cells are
+/// represented by `None`; invalid or non-rectangular areas produce no areas.
+fn parse_grid_template_areas(value: &str) -> Vec<Vec<Option<String>>> {
+    use donnatella_css::Token;
+
+    let toks: Vec<Token> = Tokenizer::tokenize(value)
+        .into_iter()
+        .filter(|t| !matches!(t, Token::WhiteSpace | Token::Eof))
+        .collect();
+    if toks.len() == 1
+        && matches!(&toks[0], Token::Ident(v) if v.eq_ignore_ascii_case("none"))
+    {
+        return Vec::new();
+    }
+
+    let parse_row = |row: &str| {
+        let mut cells = Vec::new();
+        let mut chars = row.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c.is_whitespace() {
+                continue;
+            }
+            if c == '.' {
+                // A run of dots is one null cell. Whitespace separates runs,
+                // so ". ." remains two cells while ".." is one.
+                while chars.peek() == Some(&'.') {
+                    chars.next();
+                }
+                cells.push(None);
+            } else {
+                let mut name = String::new();
+                name.push(c);
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() || next == '.' {
+                        break;
+                    }
+                    name.push(next);
+                    chars.next();
+                }
+                cells.push(Some(name));
+            }
+        }
+        cells
+    };
+
+    let mut rows = Vec::new();
+    for token in toks {
+        match token {
+            Token::Str(row) => rows.push(parse_row(&row)),
+            _ => return Vec::new(),
+        }
+    }
+    let Some(columns) = rows.first().map(Vec::len) else {
+        return Vec::new();
+    };
+    if columns == 0 || rows.iter().any(|row| row.len() != columns) {
+        return Vec::new();
+    }
+
+    // Every named area must occupy one rectangle, not an L-shape or a
+    // diagonal. The cell count check also proves that no other name occurs
+    // inside the rectangle.
+    let mut bounds: std::collections::BTreeMap<String, (usize, usize, usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        for (col_index, cell) in row.iter().enumerate() {
+            if let Some(name) = cell {
+                let entry = bounds.entry(name.clone()).or_insert((row_index, col_index, row_index, col_index, 0));
+                entry.0 = entry.0.min(row_index);
+                entry.1 = entry.1.min(col_index);
+                entry.2 = entry.2.max(row_index);
+                entry.3 = entry.3.max(col_index);
+                entry.4 += 1;
+            }
+        }
+    }
+    if bounds.values().any(|(r0, c0, r1, c1, count)| {
+        *count != (r1 - r0 + 1) * (c1 - c0 + 1)
+    }) {
+        return Vec::new();
+    }
+    rows
+}
+
 /// Parse one side of a `grid-column`/`grid-row` value into a [`GridLine`].
 fn parse_grid_line(s: &str) -> GridLine {
     use donnatella_css::Token;
@@ -335,6 +421,7 @@ fn parse_grid_line_tokens(toks: &[donnatella_css::Token]) -> GridLine {
         [Token::Ident(w), Token::Number(n)] if w.eq_ignore_ascii_case("span") => GridLine::Span(*n as i64),
         [Token::Ident(w)] if w.eq_ignore_ascii_case("auto") => GridLine::Auto,
         [Token::Ident(w)] if w.eq_ignore_ascii_case("span") => GridLine::Span(1),
+        [Token::Ident(w)] => GridLine::Named(w.clone()),
         [Token::Number(n)] => GridLine::Line(*n as i64),
         [Token::Ident(_w), Token::Number(n)] => GridLine::Line(*n as i64), // named line + number
         _ => GridLine::Auto,
@@ -727,6 +814,8 @@ pub struct ResolvedProps {
     pub resolved_bidi_level: Option<u8>,
     /// Inline direction, used to lay out table columns.
     pub direction_rtl: bool,
+    /// Whether the writing mode has a vertical inline axis.
+    pub vertical_writing: bool,
     pub white_space_pre: bool,
     /// full `white-space` model (normal/nowrap/pre/pre-wrap/pre-line/break-spaces)
     pub white_space: WhiteSpace,
@@ -816,6 +905,8 @@ pub struct ResolvedProps {
     // ---- grid (phase 9); container properties ----
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_template_rows: Vec<GridTrack>,
+    /// Rows of named cells from `grid-template-areas`; `None` is a null cell.
+    pub grid_template_areas: Vec<Vec<Option<String>>>,
     /// `grid-auto-columns`/`grid-auto-rows` (implicit track sizes; cycled)
     pub grid_auto_columns: Vec<GridTrack>,
     pub grid_auto_rows: Vec<GridTrack>,
@@ -857,6 +948,7 @@ impl Default for ResolvedProps {
             bidi_scopes: Vec::new(),
             resolved_bidi_level: None,
             direction_rtl: false,
+            vertical_writing: false,
             white_space_pre: false,
             white_space: WhiteSpace::Normal,
             float: FloatSide::None,
@@ -912,6 +1004,7 @@ impl Default for ResolvedProps {
             order: 0,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_template_areas: Vec::new(),
             grid_auto_columns: vec![GridTrack::Auto],
             grid_auto_rows: vec![GridTrack::Auto],
             grid_auto_flow: GridAutoFlow::Row,
@@ -2033,6 +2126,9 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     }
     p.direction_rtl = get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
     p.direction = if p.direction_rtl { Direction::Rtl } else { Direction::Ltr };
+    p.vertical_writing = get("writing-mode").is_some_and(|value| {
+        matches!(value.to_ascii_lowercase().as_str(), "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr")
+    });
     p.text_align = parse_align(get("text-align")).unwrap_or(TextAlign::Start);
     p.text_align_last = get("text-align-last").and_then(|v| parse_align(Some(v)));
     p.white_space = match get("white-space").unwrap_or("normal") {
@@ -2234,7 +2330,9 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         "stretch" => AlignContent::Stretch,
         _ => AlignContent::FlexStart,
     };
-    // `flex` shorthand: none | auto | [ <grow> <shrink>? || <basis> ]
+    // `flex` shorthand: none | auto | [ <grow> <shrink>? || <basis> ].
+    // Unlike the longhands' initial values, an omitted basis in the numeric
+    // shorthand is 0%, and a basis-only shorthand defaults to `1 1`.
     p.flex_grow = 0.0;
     p.flex_shrink = 1.0;
     p.flex_basis = FlexBasis::Auto;
@@ -2254,30 +2352,65 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
                 p.flex_shrink = 1.0;
                 p.flex_basis = FlexBasis::Auto;
             }
+            [t] if t == "initial" => {
+                p.flex_grow = 0.0;
+                p.flex_shrink = 1.0;
+                p.flex_basis = FlexBasis::Auto;
+            }
             _ => {
-                let mut grow = 0.0;
-                let mut shrink = 1.0;
-                let mut basis = FlexBasis::Auto;
-                let mut seen_num = false;
+                let mut numbers = Vec::new();
+                let mut basis = None;
+                let mut valid = !toks.is_empty();
                 for t in &toks {
                     if let Ok(n) = t.parse::<f64>() {
-                        if !seen_num {
-                            grow = n;
-                            seen_num = true;
+                        if numbers.len() < 2 {
+                            if n < 0.0 || !n.is_finite() {
+                                valid = false;
+                            }
+                            numbers.push(n);
+                        } else if n == 0.0 && basis.is_none() {
+                            // CSS allows a unitless zero as the third
+                            // component (the flex basis), but not as a third
+                            // grow/shrink number.
+                            basis = Some(FlexBasis::Length(Length::Px(0.0)));
                         } else {
-                            shrink = n;
-                        }
-                    } else if let Some(l) = parse_length_raw(&Tokenizer::tokenize(t)) {
-                        if !matches!(l, Length::Auto) {
-                            basis = FlexBasis::Length(l);
+                            valid = false;
                         }
                     } else if t == "auto" || t == "content" {
-                        basis = FlexBasis::Auto;
+                        if basis.replace(FlexBasis::Auto).is_some() {
+                            valid = false;
+                        }
+                    } else if let Some(l) = parse_length_raw(&Tokenizer::tokenize(t)) {
+                        if matches!(l, Length::Auto) || basis.replace(FlexBasis::Length(l)).is_some() {
+                            valid = false;
+                        }
+                    } else {
+                        valid = false;
                     }
                 }
-                p.flex_grow = grow;
-                p.flex_shrink = shrink;
-                p.flex_basis = basis;
+                if valid {
+                    let (grow, shrink) = match numbers.as_slice() {
+                        [] => (1.0, 1.0),
+                        [grow] => (*grow, 1.0),
+                        [grow, shrink] => (*grow, *shrink),
+                        _ => {
+                            valid = false;
+                            (0.0, 1.0)
+                        }
+                    };
+                    let basis = basis.unwrap_or_else(|| {
+                        if numbers.is_empty() {
+                            FlexBasis::Auto
+                        } else {
+                            FlexBasis::Length(Length::Percent(0.0))
+                        }
+                    });
+                    if valid {
+                        p.flex_grow = grow;
+                        p.flex_shrink = shrink;
+                        p.flex_basis = basis;
+                    }
+                }
             }
         }
     }
@@ -2309,6 +2442,18 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.grid_template_rows = get("grid-template-rows")
         .map(parse_track_list)
         .unwrap_or_default();
+    let grid_subgrid = ["grid", "grid-template-columns", "grid-template-rows"]
+        .into_iter()
+        .any(|name| get(name).is_some_and(|value| value.to_ascii_lowercase().contains("subgrid")));
+    p.grid_template_areas = if grid_subgrid {
+        // Subgrid line inheritance is not implemented yet; do not apply a
+        // parent-style area map as though this were an independent grid.
+        Vec::new()
+    } else {
+        get("grid-template-areas")
+            .map(parse_grid_template_areas)
+            .unwrap_or_default()
+    };
     p.grid_auto_columns = get("grid-auto-columns")
         .map(parse_track_list)
         .unwrap_or_else(|| vec![GridTrack::Auto]);
@@ -2371,7 +2516,24 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             }
         }
         let line = |p: &[Token]| if p.is_empty() { GridLine::Auto } else { parse_grid_line_tokens(p) };
-        if !parts[0].is_empty() {
+        if parts.len() == 1 && !parts[0].is_empty() {
+            match line(&parts[0]) {
+                GridLine::Named(name) => {
+                    // A single custom-ident names an area, not just its
+                    // row-start line: all four longhands refer to it.
+                    p.grid_row_start = GridLine::Named(name.clone());
+                    p.grid_column_start = GridLine::Named(name.clone());
+                    p.grid_row_end = GridLine::Named(name.clone());
+                    p.grid_column_end = GridLine::Named(name);
+                }
+                first => {
+                    p.grid_row_start = first;
+                    p.grid_column_start = GridLine::Auto;
+                    p.grid_row_end = GridLine::Auto;
+                    p.grid_column_end = GridLine::Auto;
+                }
+            }
+        } else if !parts[0].is_empty() {
             let part = |i: usize| parts.get(i).map_or(GridLine::Auto, |part| line(part));
             p.grid_row_start = part(0);
             p.grid_column_start = part(1);
@@ -2396,7 +2558,8 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
 
 /// Like [`resolve_props`], but inherited properties (CSS 2.1 §6.4:
 /// `visibility`, `list-style-*`, `letter-spacing`, `word-spacing`,
-/// `text-indent`, `text-transform`) fall back to the parent's computed value.
+/// `line-height`, `text-indent`, `text-transform`) fall back to the parent's
+/// computed value.
 pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) -> ResolvedProps {
     let mut p = resolve_props(style, &parent.font, parent.color);
     p.bidi_overrides = parent.bidi_overrides.clone();
@@ -2404,6 +2567,9 @@ pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) ->
     if style.get("direction").is_none() {
         p.direction_rtl = parent.direction_rtl;
         p.direction = parent.direction;
+    }
+    if style.get("writing-mode").is_none() {
+        p.vertical_writing = parent.vertical_writing;
     }
     if style.get("visibility").is_none() {
         p.visibility = parent.visibility;
@@ -2422,6 +2588,9 @@ pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) ->
     }
     if style.get("word-spacing").is_none() {
         p.word_spacing = parent.word_spacing;
+    }
+    if style.get("line-height").is_none() {
+        p.line_height = parent.line_height;
     }
     if style.get("text-indent").is_none() {
         p.text_indent = parent.text_indent;
@@ -2696,6 +2865,7 @@ fn pseudo_box(
                 text_decoration: b.props.text_decoration,
                 letter_spacing: b.props.letter_spacing,
                 word_spacing: b.props.word_spacing,
+                line_height: b.props.line_height,
                 white_space_pre: b.props.white_space_pre,
                 white_space: b.props.white_space,
                 ..Default::default()
@@ -2710,8 +2880,8 @@ fn pseudo_box(
 
 fn generated_box_kind(display: Display) -> BoxKind {
     match display {
-        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => BoxKind::Block,
-        Display::InlineBlock | Display::InlineTable => BoxKind::InlineBlock,
+        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::Grid | Display::InlineGrid => BoxKind::Block,
+        Display::InlineBlock | Display::InlineTable | Display::InlineFlex => BoxKind::InlineBlock,
         Display::Table => BoxKind::Table,
         Display::TableRow => BoxKind::TableRow,
         Display::TableCell => BoxKind::TableCell,
@@ -2977,6 +3147,7 @@ fn inline_text(node: NodeId, text: &str, parent: &ResolvedProps, font: FontSpec,
         text_decoration: parent.text_decoration,
         letter_spacing: parent.letter_spacing,
         word_spacing: parent.word_spacing,
+        line_height: parent.line_height,
         white_space_pre: parent.white_space_pre,
         white_space: parent.white_space,
         tab_size: parent.tab_size,
@@ -3276,8 +3447,8 @@ fn build_children_with(
                     BoxKind::Replaced
                 } else {
                     match props.display {
-                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => BoxKind::Block,
-                        Display::InlineBlock | Display::InlineTable => BoxKind::InlineBlock, // shrink-to-fit box in inline flow
+                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::Grid | Display::InlineGrid => BoxKind::Block,
+                        Display::InlineBlock | Display::InlineTable | Display::InlineFlex => BoxKind::InlineBlock, // shrink-to-fit box in inline flow
                         Display::Table => BoxKind::Table,
                         Display::TableRow => BoxKind::TableRow,
                         Display::TableCell => BoxKind::TableCell,
@@ -4147,11 +4318,14 @@ fn group_inline_runs(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode
             out.push(make_anonymous_block(run, parent));
         }
     };
-    // every element child of a grid is an item of its own; only its text runs
-    // share anonymous boxes
-    let grid = matches!(parent.display, Display::Grid | Display::InlineGrid);
+    // Every element child of a flex/grid container is an item of its own;
+    // only consecutive text runs share anonymous boxes.
+    let item_container = matches!(
+        parent.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    );
     for b in boxes {
-        if grid && b.kind != BoxKind::TextRun {
+        if item_container && b.kind != BoxKind::TextRun {
             flush(std::mem::take(&mut run), &mut out);
             out.push(b);
         } else if b.kind == BoxKind::Replaced && b.props.display == Display::Block && b.props.float == FloatSide::None {

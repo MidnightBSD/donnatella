@@ -431,9 +431,9 @@ Results (this build, viewport width 800):
 | css/css-images | 185/482 | 38% |
 | css/css-multicol | 55/148 | 37% |
 | css/css-writing-modes | 71/214 | 33% |
-| css/css-flexbox | 147/629 | 23% |
-| css/css-grid | 297/1483 | 20% |
-| **total** | **3073/7928** | **39%** |
+| css/css-flexbox | 329/629 | 52% |
+| css/css-grid | 291/1465 | 19% |
+| **total** | **3249/7910** | **41%** |
 
 Dominant failure causes (see `last-run/failures-*.txt`): missing margin
 collapsing (block-in-inline / normal-flow / float tests), float placement
@@ -536,12 +536,14 @@ pinned list WPT files passed in the dump CLI with a local assertion shim.
   (shrink weighted by base size), min/max clamping, `justify-content`,
   `align-items`/`align-self`/`align-content` (incl. stretch), `order`,
   reverse via mirroring, anonymous flex items for text runs. Flex props are
-  parsed in `resolve_props` (`flex` shorthand: `none`/`auto`/`<grow>
-  <shrink>? <basis>?`). 11 unit tests. WPT `css/css-flexbox`: 147/629 (23%)
+  parsed in `resolve_props` (`flex` shorthand: `none`/`auto`/`initial`/
+  `<grow> <shrink>? <basis>?`). WPT `css/css-flexbox`: 329/629 (52%)
   — the rest mostly need Ahem font metrics, `flex-basis: content`,
-  percentage margins, or nested-flex corner cases. Known deviations:
-  `inline-flex` is laid out at block level. Flex containers use a block
-  estimate for their own min/max-content widths. Flex layout now uses
+  percentage margins, or nested-flex corner cases. `inline-flex` is an
+  atomic inline-level box; `inline-grid` remains on the block-level path.
+  Horizontal row flex containers include item gaps in their min/max-content
+  widths; column and vertical-writing intrinsic sizing remains incomplete.
+  Flex layout now uses
   `row-gap` and `column-gap` when wrapping, flexing, and aligning items
   and lines. It accepts the `gap` and `flex-flow` shorthands. Inline flex
   flow follows RTL direction in horizontal writing modes. Logical margins
@@ -2201,10 +2203,12 @@ matched 23. Both new matches cover border gaps.
   (px/%/auto/minmax/min-content/max-content/repeat incl. auto-fill/auto-fit),
   `grid-auto-columns/rows`, `grid-auto-flow` (row/column/dense), `gap` /
   `row-gap` / `column-gap`, `justify-items`, and item placement
-  (`grid-column`/`grid-row` start/end, spans, negative lines, spec-ordered
-  auto-placement with the sparse cursor). Anonymous grid items wrap bare
-  text runs. 8 unit tests in `crates/donnatella-layout/tests/layout.rs`.
-  WPT `css/css-grid`: 297/1483 reftest pairs pass (20%) — remaining
+  (`grid-column`/`grid-row` start/end, spans, negative lines, named areas
+  and their implied `name-start`/`name-end` lines, spec-ordered auto-placement
+  with the sparse cursor). Anonymous grid items wrap bare
+  text runs. Focused unit tests live in
+  `crates/donnatella-layout/tests/layout.rs`.
+  WPT `css/css-grid`: 291/1465 reftest pairs pass (19%) — remaining
   failures are mostly subgrid, baseline alignment, intrinsic track sizing
   and dense-packing edge cases (checked: sampled failures do not use
   `/resources/` support files, they are genuine rendering gaps).
@@ -3191,8 +3195,8 @@ content under test; the rest are not inspected.
 
 `grid-area` now accepts fewer than four values.
 
-Still missing: named grid areas, inline-level `inline-flex`/`inline-grid`
-and inline SVG.
+Still missing: subgrid named-line inheritance, atomic inline-level
+`inline-grid`, and complete vertical-writing/intrinsic sizing.
 
 ## Update: native lazy-image hydration
 
@@ -3271,3 +3275,30 @@ inputs, and most per-tag `HTML*Element` interfaces.
 
 `calc()` in lengths now multiplies and divides by numbers; nested `calc()`,
 parentheses and mixed percentage arithmetic are still unsupported there.
+
+## Update: flex/grid coverage and inherited line-height
+
+- Flex shorthand now distinguishes an omitted numeric basis (`0%`) from a
+  basis-only shorthand (`1 1`), accepts a unitless zero basis, and falls back
+  to content sizing when a percentage basis has an indefinite main size.
+  Element children are blockified as independent flex items, `inline-flex`
+  is atomic in inline flow, row intrinsic widths include gaps, and definite
+  `top`/`bottom` insets give auto-height absolute flex boxes a used height.
+- `line-height` is inherited and propagated to ordinary and generated text
+  runs. Besides correcting line boxes generally, this fixed wrapped-column
+  reftests whose item heights determine where lines break (`gap-007-ltr` and
+  `gap-007-rtl` now match their references exactly).
+- Independent grids support `grid-template-areas`, rectangular-area
+  validation, bare named-area placement, and implied `name-start`/`name-end`
+  lines. Subgrid deliberately does not use an independent area map until
+  subgrid line inheritance is implemented. `inline-grid` remains block-level;
+  subgrid/baseline alignment, intrinsic track sizing, vertical writing, and
+  dense-packing edge cases remain incomplete.
+
+Clean-baseline A/B using `tools/wpt/run_reftests.sh` at an 800px viewport
+(baseline `90cd2a0`, candidate `8ac7d9e` plus this patch):
+
+| WPT directory | Baseline | Candidate | New passes | Regressions |
+|---|---:|---:|---:|---:|
+| `css/css-flexbox` | 168/629 | 329/629 | 161 | 0 |
+| `css/css-grid` | 288/1465 | 291/1465 | 3 | 0 |

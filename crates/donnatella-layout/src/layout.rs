@@ -762,6 +762,7 @@ fn flex_border_base_main(
     row: bool,
     content_width: f64,
     containing_width: f64,
+    main_size: Option<f64>,
     l: &Layout,
     cb: Cb,
 ) -> f64 {
@@ -777,11 +778,17 @@ fn flex_border_base_main(
             + l.resolve_len(&p.border_width[0], p, None)
             + l.resolve_len(&p.border_width[2], p, None)
     };
+    // A percentage basis is resolved against the main size. If that size is
+    // indefinite (notably an auto-height column), CSS uses the content-based
+    // automatic basis instead of resolving the percentage to zero.
+    let indefinite_percentage = main_size.is_none()
+        && matches!(p.flex_basis, FlexBasis::Length(Length::Percent(_)));
     match p.flex_basis {
-        FlexBasis::Length(len) => {
-            l.resolve_len(&len, p, Some(if row { content_width } else { containing_width })) + pb_main
+        FlexBasis::Length(len) if !indefinite_percentage => {
+            let basis = if row { content_width } else { main_size.unwrap_or(containing_width) };
+            l.resolve_len(&len, p, Some(basis)) + pb_main
         }
-        FlexBasis::Auto => {
+        _ => {
             if row {
                 match p.width {
                     Some(w) => l.clamp_width(l.resolve_len(&w, p, Some(containing_width)), p, containing_width) + pb_main,
@@ -820,8 +827,8 @@ fn flex_border_base_main(
 /// Flex container layout (CSS Flexbox §9, phase 8 scope): row/column
 /// (+reverse), nowrap/wrap (+wrap-reverse), flex grow/shrink, justify-content,
 /// align-items/align-self/align-content, `order`. Anonymous block boxes (from
-/// text runs) and replaced boxes work as flex items. `inline-flex` is laid out
-/// block-level for now; floats on flex items are ignored (per spec).
+/// text runs) and replaced boxes work as flex items. Inline-flex containers
+/// use the atomic inline-box path; floats on flex items are ignored (per spec).
 fn layout_flex_f(
     b: &mut BoxNode,
     x: f64,
@@ -928,8 +935,22 @@ fn layout_flex_f(
         }
     }
 
-    // flex items, sorted by `order` (stable sort keeps DOM order within a key)
+    // Flex items are blockified. In particular, an inline-block span is an
+    // item in its own right, not part of an anonymous inline run.
     let mut items: Vec<BoxNode> = std::mem::take(&mut b.children);
+    for item in &mut items {
+        if item.element.is_some() && matches!(item.kind, BoxKind::Inline | BoxKind::InlineBlock) {
+            let display = match item.props.display {
+                Display::InlineFlex => Display::Flex,
+                Display::InlineGrid => Display::Grid,
+                Display::InlineTable => Display::Table,
+                _ => Display::Block,
+            };
+            item.kind = if display == Display::Table { BoxKind::Table } else { BoxKind::Block };
+            item.props.display = display;
+        }
+    }
+    // stable sort keeps DOM order within an `order` key
     items.sort_by_key(|bx| bx.props.order);
 
     let dir = props.flex_direction;
@@ -991,7 +1012,15 @@ fn layout_flex_f(
                 + l.resolve_len(&p.border_width[3], p, None)
                 + l.resolve_len(&p.border_width[1], p, None)
         };
-        let border_base_main = flex_border_base_main(it, row, content_width, containing_width, &item_layout, cb);
+        let border_base_main = flex_border_base_main(
+            it,
+            row,
+            content_width,
+            containing_width,
+            avail_main,
+            &item_layout,
+            cb,
+        );
         info.push(FlexItemInfo {
             m_margin,
             c_margin,
@@ -1109,12 +1138,20 @@ fn layout_flex_f(
                         if row {
                             c.props.width = Some(Length::Px((info[i].target_main - info[i].m_pb).max(0.0)));
                         } else {
-                            c.props.width = Some(Length::Px(content_width));
+                            // An auto cross size is content-based. Do not
+                            // pre-fill it to the container width before the
+                            // line's cross size and stretch are resolved.
+                            c.props.width = None;
                             c.props.height = Some(Length::Px((info[i].target_main - info[i].m_pb).max(0.0)));
                         }
+                        let cross_width = if row {
+                            (info[i].target_main - info[i].m_pb).max(0.0)
+                        } else {
+                            max_content_width(it, l)
+                        };
                         let mut f2 = Vec::new();
-                        layout_block_f(&mut c, 0.0, 0.0, if row { (info[i].target_main - info[i].m_pb).max(0.0) } else { content_width }, l, &mut f2, cb);
-                        if row { c.height } else { c.width }
+                        layout_block_f(&mut c, 0.0, 0.0, cross_width, l, &mut f2, cb);
+                        if row { c.height } else { (c.width - info[i].c_pb).max(0.0) }
                     }
                 }
             };
@@ -1311,7 +1348,7 @@ struct GridItem {
 /// count `n` (grid has n+1 lines; negative lines count from the end).
 pub fn resolve_grid_line(line: GridLine, n: usize) -> Option<i64> {
     match line {
-        GridLine::Auto | GridLine::Span(_) => None,
+        GridLine::Auto | GridLine::Span(_) | GridLine::Named(_) => None,
         GridLine::Line(l) => {
             let l = if l < 0 { l + (n as i64 + 2) } else { l };
             Some(l.clamp(1, n as i64 + 1))
@@ -1685,10 +1722,12 @@ fn layout_grid_f(
     // explicit track COUNTS must account for repeat() expansion, otherwise
     // repeat(2, ...) looks like a single track and auto-placement wraps
     // every item onto its own row
-    let n_cols_explicit =
-        expand_tracks(&props.grid_template_columns, Some(content_width), gap_c, l, &props).len();
-    let n_rows_explicit =
-        expand_tracks(&props.grid_template_rows, specified_content_height, gap_r, l, &props).len();
+    let n_cols_explicit = expand_tracks(&props.grid_template_columns, Some(content_width), gap_c, l, &props)
+        .len()
+        .max(props.grid_template_areas.first().map_or(0, Vec::len));
+    let n_rows_explicit = expand_tracks(&props.grid_template_rows, specified_content_height, gap_r, l, &props)
+        .len()
+        .max(props.grid_template_areas.len());
     let column_flow = matches!(props.grid_auto_flow, GridAutoFlow::Column | GridAutoFlow::ColumnDense);
 
     // ---- placement ----
@@ -1701,8 +1740,20 @@ fn layout_grid_f(
     let mut resolved: Vec<(Option<usize>, Option<usize>, usize, usize)> = Vec::with_capacity(items.len());
     for it in &items {
         let p = &it.b.props;
-        let (c, cs) = resolve_axis(p.grid_column_start, p.grid_column_end, n_cols_explicit);
-        let (r, rs) = resolve_axis(p.grid_row_start, p.grid_row_end, n_rows_explicit);
+        let (c, cs) = resolve_axis(
+            &p.grid_column_start,
+            &p.grid_column_end,
+            n_cols_explicit,
+            &props.grid_template_areas,
+            true,
+        );
+        let (r, rs) = resolve_axis(
+            &p.grid_row_start,
+            &p.grid_row_end,
+            n_rows_explicit,
+            &props.grid_template_areas,
+            false,
+        );
         resolved.push((c, r, cs, rs));
     }
     let mut cursor: (usize, usize) = (0, 0); // 0-based track indices
@@ -1945,25 +1996,83 @@ fn push_text_grid_item(items: &mut Vec<GridItem>, run: Vec<BoxNode>, parent: &Re
 }
 
 fn copy_grid_placement(to: &mut ResolvedProps, from: &ResolvedProps) {
-    to.grid_column_start = from.grid_column_start;
-    to.grid_column_end = from.grid_column_end;
-    to.grid_row_start = from.grid_row_start;
-    to.grid_row_end = from.grid_row_end;
+    to.grid_column_start = from.grid_column_start.clone();
+    to.grid_column_end = from.grid_column_end.clone();
+    to.grid_row_start = from.grid_row_start.clone();
+    to.grid_row_end = from.grid_row_end.clone();
     to.align_self = from.align_self;
     to.order = from.order;
 }
 
-/// Resolve one placement axis (start/end lines) into (Option<0-based start>,
-/// span). `end` may be a line (span = end-start) or `span N`.
-fn resolve_axis(start: GridLine, end: GridLine, n_explicit: usize) -> (Option<usize>, usize) {
-    let s = resolve_grid_line(start, n_explicit).map(|l| (l - 1) as usize);
-    let span = match end {
-        GridLine::Span(s) => s.max(1) as usize,
-        GridLine::Line(e) => {
-            let e = if e < 0 { e + (n_explicit as i64 + 2) } else { e };
-            let start_l = resolve_grid_line(start, n_explicit).unwrap_or(1);
-            ((e - start_l).max(1)) as usize
+/// Find the bounds of a named area as (row start, column start, row end,
+/// column end), with end positions exclusive.
+fn area_bounds(areas: &[Vec<Option<String>>], name: &str) -> Option<(usize, usize, usize, usize)> {
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    for (row_index, row) in areas.iter().enumerate() {
+        for (col_index, cell) in row.iter().enumerate() {
+            if cell.as_deref() != Some(name) {
+                continue;
+            }
+            bounds = Some(match bounds {
+                None => (row_index, col_index, row_index + 1, col_index + 1),
+                Some((r0, c0, r1, c1)) => (
+                    r0.min(row_index),
+                    c0.min(col_index),
+                    r1.max(row_index + 1),
+                    c1.max(col_index + 1),
+                ),
+            });
         }
+    }
+    bounds
+}
+
+/// Resolve a named area or its implied `name-start`/`name-end` line to a
+/// zero-based line index. `end` distinguishes the two lines for a bare area
+/// name used by `grid-area`.
+fn named_area_line(
+    areas: &[Vec<Option<String>>],
+    name: &str,
+    axis_col: bool,
+    end: bool,
+) -> Option<usize> {
+    let line_for = |bounds: (usize, usize, usize, usize), use_end: bool| {
+        let (start, finish) = if axis_col { (bounds.1, bounds.3) } else { (bounds.0, bounds.2) };
+        if use_end { finish } else { start }
+    };
+    if let Some(bounds) = area_bounds(areas, name) {
+        return Some(line_for(bounds, end));
+    }
+    if let Some(base) = name.strip_suffix("-start") {
+        return area_bounds(areas, base).map(|bounds| line_for(bounds, false));
+    }
+    if let Some(base) = name.strip_suffix("-end") {
+        return area_bounds(areas, base).map(|bounds| line_for(bounds, true));
+    }
+    None
+}
+
+/// Resolve one placement axis (start/end lines) into (Option<0-based start>,
+/// span). `end` may be a line (span = end-start), a named area line, or
+/// `span N`.
+fn resolve_axis(
+    start: &GridLine,
+    end: &GridLine,
+    n_explicit: usize,
+    areas: &[Vec<Option<String>>],
+    axis_col: bool,
+) -> (Option<usize>, usize) {
+    let resolve = |line: &GridLine, is_end: bool| match line {
+        GridLine::Named(name) => named_area_line(areas, name, axis_col, is_end),
+        _ => resolve_grid_line(line.clone(), n_explicit).map(|l| (l - 1) as usize),
+    };
+    let s = resolve(start, false);
+    let span = match end {
+        GridLine::Span(s) => (*s).max(1) as usize,
+        GridLine::Line(_) | GridLine::Named(_) => match (s, resolve(end, true)) {
+            (Some(start), Some(end)) => end.saturating_sub(start).max(1),
+            _ => 1,
+        },
         GridLine::Auto => 1,
     };
     (s, span)
@@ -2008,10 +2117,43 @@ fn area_size(sizes: &[f64], offsets: &[f64], start: usize, span: usize, gap: f64
     offsets[end - 1] + sizes[end - 1] - offsets[start] + gap * 0.0
 }
 
+fn flex_row_container(b: &BoxNode) -> bool {
+    !b.props.vertical_writing
+        && matches!(b.props.display, Display::Flex | Display::InlineFlex)
+        && matches!(b.props.flex_direction, FlexDirection::Row | FlexDirection::RowReverse)
+}
+
+/// Intrinsic main-axis width of a row flex container. Absolutely positioned
+/// children are out of flow and contribute neither an item nor a gap.
+fn flex_intrinsic_width(b: &BoxNode, l: &Layout, minimum: bool) -> f64 {
+    let gap = l.resolve_len(&b.props.gap[1], &b.props, None).max(0.0);
+    let mut total = 0.0;
+    let mut count = 0usize;
+    for child in &b.children {
+        if matches!(child.props.position, Position::Absolute | Position::Fixed) {
+            continue;
+        }
+        let width = if minimum {
+            min_content_width(child, l) + horizontal_margins(child, l)
+        } else {
+            outer_max_content_width(child, l)
+        };
+        if count > 0 {
+            total += gap;
+        }
+        total += width;
+        count += 1;
+    }
+    total
+}
+
 /// Minimum content width: the widest unbreakable word (plus padding/border).
 fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
     if let Some((_, width)) = ruby_segment_widths(b, l) {
         return width;
+    }
+    if flex_row_container(b) {
+        return flex_intrinsic_width(b, l, true) + inline_padding_and_border(&b.props, l);
     }
     match b.kind {
         BoxKind::Marker => {
@@ -3614,6 +3756,9 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     if matches!(b.props.display, Display::Table | Display::InlineTable) {
         return table_max_content_width(b, l);
     }
+    if flex_row_container(b) {
+        return flex_intrinsic_width(b, l, false) + inline_padding_and_border(&b.props, l);
+    }
     let inner = match b.kind {
         BoxKind::Marker if b.natural_size.is_some() => {
             let (width, _) = b.natural_size.unwrap();
@@ -3887,6 +4032,27 @@ fn layout_abs_with_static(
     } else {
         static_y + mt
     };
+    // With top and bottom both definite and height auto, the used height is
+    // determined by the containing block. Feed that height into block/flex/
+    // grid layout so percentage and stretched children see a definite size.
+    let inset_height = if matches!(props.height, None | Some(Length::Auto))
+        && top.is_some()
+        && bottom.is_some()
+        && cbh.is_finite()
+    {
+        let vertical_insets = [0, 2].into_iter().map(|side| {
+            l.resolve_len(&props.padding[side], &props, Some(cbw))
+                + l.resolve_len(&props.border_width[side], &props, None)
+        }).sum::<f64>();
+        let outside = top.unwrap() + bottom.unwrap() + mt + mb;
+        let height = cbh - outside - if props.box_sizing == BoxSizing::BorderBox { 0.0 } else { vertical_insets };
+        Some(height.max(0.0))
+    } else {
+        None
+    };
+    if let Some(height) = inset_height {
+        b.props.height = Some(Length::Px(height));
+    }
     let mut context = l.with_containing_height(h_base);
     context.inside_absolute = true;
     if props.width.is_none() && left.is_some() && right.is_some() {
@@ -3898,6 +4064,9 @@ fn layout_abs_with_static(
         layout_block_f(b, x, y, cbw, &context, floats, cb);
     } else {
         layout_block_f(b, x, y, width, &context, floats, cb);
+    }
+    if inset_height.is_some() {
+        b.props.height = props.height;
     }
     // Position the used border box, including padding and borders. Its
     // height can be content-dependent, so right/bottom anchoring must use
