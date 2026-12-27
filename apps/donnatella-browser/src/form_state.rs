@@ -100,7 +100,7 @@ pub(crate) fn hit_disclosure(doc: &Document, hit: NodeId) -> Option<(NodeId, Nod
 }
 
 pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
-    if !doc.dialog_allows_interaction(node) {
+    if !doc.dialog_allows_interaction(node) || doc.in_dormant_object_declaration(node) {
         return false;
     }
     while let Some(parent) = doc.flat_parent(node) {

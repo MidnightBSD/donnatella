@@ -448,6 +448,7 @@ pub fn collect_background_images(
     let styles = donnatella_layout::style_document_with_viewport(doc, author_css, viewport_width);
     let base = css_document_base(doc);
     for (el, cs) in styles {
+        if doc.in_dormant_object_declaration(el) { continue; }
         let src = ["background-image", "background"].iter().find_map(|p| {
             let v = cs.get(p)?;
             let toks = donnatella_css::Tokenizer::tokenize(v);
@@ -529,6 +530,7 @@ pub(crate) fn collect_marker_images(
     let mut urls = HashMap::new();
     let mut gradients = HashMap::new();
     for (&id, style) in styles {
+        if doc.in_dormant_object_declaration(id) { continue; }
         if !style.get("display").is_some_and(|display| {
             display.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("list-item"))
         }) {

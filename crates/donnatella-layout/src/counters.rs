@@ -656,7 +656,7 @@ impl CounterTree {
         parent_scope: &[usize],
         sibling_scope: &mut Option<Vec<usize>>,
     ) {
-        if !input.doc.kind(node).is_element() {
+        if !input.doc.kind(node).is_element() || input.doc.is_dormant_object_declaration(node) {
             return;
         }
         let display = input

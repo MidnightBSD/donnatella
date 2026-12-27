@@ -3,6 +3,50 @@
 use donnatella_dom::{serialize_document, Namespace, NodeKind, DOCUMENT_NODE};
 
 #[test]
+fn legacy_object_declaration_activation_belongs_to_its_document() {
+    let mut source = donnatella_dom::Document::new();
+    source.legacy_html_compatibility = true;
+    let html = source.create_element("html", Namespace::Html);
+    source.append_child(DOCUMENT_NODE, html);
+    let object = source.create_element("object", Namespace::Html);
+    let fallback = source.create_element("span", Namespace::Html);
+    source.set_attribute(object, "declare", "declare");
+    source.append_child(object, fallback);
+    source.append_child(html, object);
+    assert!(source.in_dormant_object_declaration(fallback));
+    assert!(!source.focus_allowed(fallback));
+    assert!(!source.activate_object_declaration(object));
+
+    source.set_attribute(object, "id", "preview");
+    assert!(source.activate_object_declaration(object));
+    assert!(source.activate_object_declaration(object));
+    assert!(!source.in_dormant_object_declaration(fallback));
+    assert!(source.focus_allowed(fallback));
+    assert!(!source.clone().is_dormant_object_declaration(object));
+    assert_eq!(source.content_attribute(object, "declare"), Some("declare"));
+    source.set_attribute(object, "declare", "");
+    assert!(!source.is_dormant_object_declaration(object));
+
+    source.remove_attribute(object, "declare");
+    source.set_attribute(object, "declare", "");
+    assert!(source.is_dormant_object_declaration(object));
+    assert!(source.activate_object_declaration(object));
+
+    let mut destination = donnatella_dom::Document::new();
+    destination.legacy_html_compatibility = true;
+    let html = destination.create_element("html", Namespace::Html);
+    destination.append_child(DOCUMENT_NODE, html);
+    let imported = destination.import_node(&source, object, true);
+    assert!(destination.is_dormant_object_declaration(imported));
+    assert!(!destination.activate_object_declaration(imported));
+    let moved = destination.transfer_subtree_from(&mut source, object).unwrap();
+    destination.append_child(html, moved.root);
+    assert!(destination.in_dormant_object_declaration(moved.nodes[&fallback]));
+    assert!(destination.activate_object_declaration(moved.root));
+    assert!(!destination.in_dormant_object_declaration(moved.nodes[&fallback]));
+}
+
+#[test]
 fn build_tree_and_query() {
     let mut doc = donnatella_dom::Document::new();
     let html = doc.create_element("html", Namespace::Html);

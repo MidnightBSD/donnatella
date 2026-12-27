@@ -636,7 +636,9 @@ impl InlineSource {
     }
 
     pub(crate) fn matches(&self, doc: &Document, node: NodeId) -> bool {
-        if node as usize >= doc.node_count() || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE) {
+        if node as usize >= doc.node_count() || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+            || doc.in_dormant_object_declaration(node)
+        {
             return false;
         }
         let attr = |name| doc.get_attribute(node, name);
@@ -662,6 +664,7 @@ pub(crate) struct InlineTarget {
 
 impl InlineTarget {
     pub(crate) fn from_document(doc: &Document, node: NodeId) -> Option<Self> {
+        if doc.in_dormant_object_declaration(node) { return None; }
         let kind = ["frame", "iframe", "object"].into_iter().find(|name| doc.is_html_element(node, name))?;
         let attributes = ["name", "id", "src", "srcdoc", "data", "type", "sandbox"]
             .map(|attr| doc.get_attribute(node, attr).map(str::to_owned));
@@ -922,6 +925,20 @@ impl FrameState {
         self.history.begin_document(node, update, None);
         self.reset_scroll(node);
         self.urls.insert(node, url);
+    }
+
+    pub(crate) fn restart_inline_object(&mut self, doc: &Document, node: NodeId) -> u64 {
+        self.inline_posts.clear_frame(node);
+        // Hidden objects can keep a receipt after losing their rendered slot.
+        if let Some(target) = InlineTarget::from_document(doc, node) {
+            self.inline_posts.responses.remove(&target);
+        }
+        self.history.forget_document(node);
+        self.urls.remove(&node);
+        self.presented_documents.remove(&node);
+        self.rendered_history.remove(&node);
+        self.reset_scroll(node);
+        self.child_epochs[&node]
     }
 
     pub(crate) fn restore_history(&mut self, node: NodeId, entry: crate::child_history::Entry, position: usize) {
@@ -1698,5 +1715,44 @@ mod inline_post_tests {
         state.inline_posts.update_targets(&doc, &slots);
         assert!(state.inline_posts.snapshot().is_empty());
         assert!(!state.inline_posts.finish(node, changed, Some(response())));
+    }
+
+    #[test]
+    fn redeclaring_an_object_discards_its_post_response() {
+        let mut doc = donnatella_html::parse_with_mode(
+            "<object id=receipt data='/original' type='text/html'></object>",
+            donnatella_html::ParserMode::Html4,
+        );
+        let node = doc.get_element_by_id("receipt").unwrap();
+        let slots = [FrameSlot { node, name: None, src: None, bounds: [0., 0., 120., 100.] }];
+        let mut state = FrameState::default();
+        state.inline_posts.update_targets(&doc, &slots);
+        let (ticket, _) = state.inline_posts.start(node).unwrap();
+        state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
+            refresh_header: None,
+            url: "https://example.test/thanks".into(),
+            content_type: "text/html".into(),
+            body: b"<p>Submitted</p>".to_vec(),
+        }));
+        assert_eq!(state.inline_posts.snapshot().len(), 1);
+
+        doc.set_attribute(node, "declare", "");
+        state.inline_posts.update_targets(&doc, &[]);
+        assert!(doc.activate_object_declaration(node));
+        state.restart_inline_object(&doc, node);
+        state.inline_posts.update_targets(&doc, &slots);
+        assert!(state.inline_posts.snapshot().is_empty());
+
+        let (ticket, _) = state.inline_posts.start(node).unwrap();
+        state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
+            refresh_header: None,
+            url: "https://example.test/another-receipt".into(),
+            content_type: "text/html".into(), body: b"<p>Submitted again</p>".to_vec(),
+        }));
+        state.inline_posts.update_targets(&doc, &[]);
+        assert_eq!(state.inline_posts.snapshot().len(), 1);
+        state.restart_inline_object(&doc, node);
+        state.inline_posts.update_targets(&doc, &slots);
+        assert!(state.inline_posts.snapshot().is_empty());
     }
 }

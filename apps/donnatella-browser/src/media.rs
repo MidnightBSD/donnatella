@@ -111,7 +111,9 @@ pub(crate) fn autoload(doc: &Document) -> Vec<(Request, Autoload)> {
 }
 
 fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
-    if !doc.is_live_node(node) || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE) {
+    if !doc.is_live_node(node) || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+        || doc.in_dormant_object_declaration(node)
+    {
         return None;
     }
     let embedded = doc.is_html_element(node, "object") || doc.is_html_element(node, "embed");

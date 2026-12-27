@@ -733,6 +733,7 @@ pub(crate) fn load_iframe_documents(
     let parent_base = document_base_url(parent);
     nodes.into_iter()
         .filter(|&node| parent.is_html_element(node, "iframe"))
+        .filter(|&node| !parent.in_dormant_object_declaration(node))
         .filter(|&node| {
             !std::iter::successors(parent.parent(node), |&node| parent.parent(node))
                 .any(|ancestor| replaced_objects.contains(&ancestor))
@@ -803,6 +804,7 @@ enum ObjectDocumentSource {
     Restored { entry: child_history::Entry, epoch: u64 },
 }
 
+#[derive(Clone)]
 pub(crate) struct ObjectSource {
     pub(crate) refresh_header: Option<String>,
     pub(crate) revision: u64,
@@ -810,22 +812,40 @@ pub(crate) struct ObjectSource {
     pub(crate) markup: Arc<str>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ObjectRequest {
     url: String,
     declared_type: String,
     epoch: u64,
     posted: bool,
     scripting: bool,
+    declaration: bool,
 }
 
-/// A successfully parsed document remains the response to its request for
-/// the lifetime of this page worker. Image and failed loads use the normal
-/// resource path.
+enum CachedObject {
+    Document(Arc<ObjectSource>),
+    Image { image: Image, response_url: String },
+    Fallback,
+}
+
+/// Object documents and declared image resources survive relayout.
 #[derive(Default)]
-pub(crate) struct ObjectDocumentCache {
-    entries: HashMap<NodeId, (ObjectRequest, Arc<ObjectSource>)>,
+pub(crate) struct ObjectResourceCache {
+    entries: HashMap<NodeId, (ObjectRequest, CachedObject)>,
     next_revision: u64,
+}
+
+impl ObjectResourceCache {
+    pub(crate) fn restart(&mut self, node: NodeId, epoch: u64) {
+        let Some((mut request, mut response)) = self.entries.remove(&node) else { return };
+        if matches!(response, CachedObject::Fallback) { return; }
+        if let CachedObject::Document(source) = &mut response {
+            Arc::make_mut(source).revision = self.next_revision;
+            self.next_revision += 1;
+        }
+        request.epoch = epoch;
+        self.entries.insert(node, (request, response));
+    }
 }
 
 impl ObjectDocument {
@@ -875,13 +895,14 @@ pub(crate) fn load_object_resources(
     posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     epochs: &HashMap<NodeId, u64>,
     history: &HashMap<NodeId, child_history::RenderHistory>,
-    cache: &mut ObjectDocumentCache,
+    cache: &mut ObjectResourceCache,
 ) -> ObjectResources {
     let base_url = parent.url.as_deref().unwrap_or("about:blank");
     let effective_base = document_base_url(parent);
     let mut resources = ObjectResources::default();
+    let mut active_requests = HashSet::new();
     for node in parent.get_elements_by_tag_name("object") {
-        if !parent.is_html_element(node, "object") { continue; }
+        if !parent.is_html_element(node, "object") || parent.in_dormant_object_declaration(node) { continue; }
         let mut ancestor = parent.parent(node);
         let mut hidden = false;
         while let Some(id) = ancestor {
@@ -927,18 +948,33 @@ pub(crate) fn load_object_resources(
             url.to_string()
         };
         if !allowed_from(base_url, &url) { continue; }
+        let declaration = parent.is_legacy_object_declaration(node);
         let request = ObjectRequest {
             url, declared_type: declared, epoch,
-            posted: posted.is_some(), scripting: parent.scripting_enabled,
+            posted: posted.is_some(), scripting: parent.scripting_enabled, declaration,
         };
-        if let Some((_, source)) = cache.entries.get(&node).filter(|(previous, _)| previous == &request) {
-            if allowed_from(base_url, source.document.url.as_deref().unwrap_or_default()) {
-                resources.documents.insert(node, ObjectDocument {
-                    source: ObjectDocumentSource::Loaded(source.clone()),
-                    natural_size,
-                });
-                continue;
+        active_requests.insert(node);
+        if let Some((_, cached)) = cache.entries.get(&node).filter(|(previous, _)| previous == &request) {
+            match cached {
+                CachedObject::Document(source) => {
+                    if allowed_from(base_url, source.document.url.as_deref().unwrap_or_default()) {
+                        resources.documents.insert(node, ObjectDocument {
+                            source: ObjectDocumentSource::Loaded(source.clone()), natural_size,
+                        });
+                    }
+                }
+                CachedObject::Image { image, response_url } if allowed_from(base_url, response_url) => {
+                    resources.images.insert(node, image.clone());
+                }
+                CachedObject::Image { .. } | CachedObject::Fallback => {}
             }
+            continue;
+        }
+        if declaration {
+            // A failed declaration retries on a new request or instance.
+            cache.entries.insert(node, (request.clone(), CachedObject::Fallback));
+        } else {
+            cache.entries.remove(&node);
         }
 
         let fetched;
@@ -975,18 +1011,21 @@ pub(crate) fn load_object_resources(
             let source = Arc::new(ObjectSource {
                 revision, document, markup: Arc::from(decoded.text), refresh_header: response.refresh_header.clone(),
             });
-            cache.entries.insert(node, (request, source.clone()));
+            cache.entries.insert(node, (request, CachedObject::Document(source.clone())));
             resources.documents.insert(node, ObjectDocument {
                 source: ObjectDocumentSource::Loaded(source),
                 natural_size,
             });
         } else if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
             if let Some(image) = donnatella_render::decode_image(&response.body) {
+                if declaration {
+                    cache.entries.insert(node, (request, CachedObject::Image { image: image.clone(), response_url: response.url.clone() }));
+                }
                 resources.images.insert(node, image);
             }
         }
     }
-    cache.entries.retain(|node, _| resources.documents.contains_key(node));
+    cache.entries.retain(|node, _| active_requests.contains(node));
     resources
 }
 
@@ -1470,11 +1509,59 @@ mod object_tests {
     use super::*;
 
     #[test]
+    fn fragment_references_instantiate_a_legacy_object_with_a_fresh_document() {
+        let parent_url = "https://example.test/page";
+        let mut doc = donnatella_html::parse_with_mode(
+            "<object declare id='décor' data='/child' type='text/html'>
+                <object data='/dormant-fallback'></object>
+             </object>",
+            donnatella_html::ParserMode::Html4,
+        );
+        doc.set_url(Some(parent_url.into()));
+        let node = doc.get_element_by_id("décor").unwrap();
+        let fetches = std::cell::Cell::new(0);
+        let fetch = |url: &str| {
+            assert_eq!(url, "https://example.test/child");
+            fetches.set(fetches.get() + 1);
+            Some(EmbeddedResponse {
+                refresh_header: None, url: url.into(), content_type: "text/html".into(),
+                body: br#"<p id=status>initial</p><script>
+                    let visits = 0;
+                    function update() {document.getElementById('status').textContent=String(++visits)}
+                    update(); addEventListener('resize', update);
+                </script>"#.to_vec(),
+            })
+        };
+        let mut cache = ObjectResourceCache::default();
+        let mut children = crate::child_runtime::ChildDocuments::default();
+        let load = |doc: &Document, epoch, cache: &mut ObjectResourceCache| {
+            load_object_resources(doc, &fetch, &HashMap::new(), &HashMap::new(),
+                &HashMap::from([(node, epoch)]), &HashMap::new(), cache)
+        };
+        assert!(load(&doc, 0, &mut cache).documents.is_empty());
+        assert_eq!(fetches.get(), 0);
+        let reference = "https://example.test/page#d%C3%A9cor";
+        assert_eq!(crate::fragment::activate_declared_object(&mut doc, reference), Some(node));
+        for (epoch, width, visits) in [(0, 100, "1"), (0, 120, "2"), (1, 120, "1")] {
+            if epoch == 1 {
+                assert_eq!(crate::fragment::activate_declared_object(&mut doc, reference), Some(node));
+                cache.restart(node, epoch);
+            }
+            let mut resources = load(&doc, epoch, &mut cache);
+            let child = resources.documents.remove(&node).unwrap()
+                .render(node, parent_url, [width, 100], &|_| None, &mut children).unwrap();
+            let status = child.document.get_element_by_id("status").unwrap();
+            assert_eq!(child.document.text_content(status), visits);
+            assert_eq!(fetches.get(), 1);
+        }
+    }
+
+    #[test]
     fn object_document_keeps_the_response_and_script_state_until_navigation() {
         let mut doc = donnatella_html::parse("<object data='/child'></object>");
         doc.set_url(Some("https://example.test/page".into()));
         let node = doc.get_elements_by_tag_name("object")[0];
-        let mut cache = ObjectDocumentCache::default();
+        let mut cache = ObjectResourceCache::default();
         let mut children = crate::child_runtime::ChildDocuments::default();
         let fetches = std::cell::Cell::new(0);
         let fetch = |url: &str| {
@@ -1605,7 +1692,7 @@ mod object_tests {
                 ..Default::default()
             },
         })]);
-        let mut cache = ObjectDocumentCache::default();
+        let mut cache = ObjectResourceCache::default();
         let mut resources = load_object_resources(
             &parent, &|_| panic!("cached receipt should not fetch"),
             &HashMap::new(), &HashMap::new(), &HashMap::new(), &history, &mut cache,

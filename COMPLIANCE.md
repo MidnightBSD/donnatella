@@ -2571,6 +2571,24 @@ existing optional GStreamer audio/video path remains separate. Relative URLs
 honor the parent base URL, and network pages cannot load local files through
 objects. Missing MIME types can use response type or local HTML/XHTML suffixes.
 
+In top-level HTML 4 and XHTML documents, `<object declare>` remains dormant
+until the browser follows a same-document fragment reference to its ID or
+opens the document at that fragment. The browser skips the object's request
+while dormant and omits its fallback from layout and focus. Activation
+renders the instance inline. Supported bitmaps and HTML/XHTML documents use
+the ordinary object loading path. Repeating the reference starts a fresh
+child document from the cached response when available. Failed resources
+show fallback and retry on a new activation. HTML5 parsing treats `declare`
+as a reflected legacy attribute with ordinary object loading behavior.
+[HTML 4.01 object declarations and instantiations](https://www.w3.org/TR/html401/struct/objects.html#h-13.3.4).
+
+Isolated GTK tests verified dormant and canceled links, direct fragment
+navigation, inline image and document activation, retry and fallback, and
+eager loading in HTML5. In
+both HTML 4 and XHTML, a repeated reference ran the child's scripts in a
+fresh document while the HTML response was fetched once. `standby` text and
+references from plugin `param` elements remain open.
+
 In top-level HTML 4 and XHTML documents, an image-backed object can use a
 same-document `usemap` fragment. Pointer hit testing, link previews and
 keyboard activation use the painted image rectangle, inside borders and

@@ -137,6 +137,10 @@ impl Histories {
         }
     }
 
+    pub fn forget_document(&mut self, node: NodeId) {
+        self.slots.remove(&node);
+    }
+
     pub fn commit_fragment(&mut self, node: NodeId, url: String, update: Update) {
         let Some(timeline) = self.slots.get_mut(&node) else {
             return;

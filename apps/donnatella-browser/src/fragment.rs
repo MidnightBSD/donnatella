@@ -15,6 +15,12 @@ pub(crate) fn same_document(current: &str, destination: &str) -> bool {
     without_fragment(current).is_some_and(|url| without_fragment(destination) == Some(url))
 }
 
+pub(crate) fn activate_declared_object(doc: &mut Document, url: &str) -> Option<NodeId> {
+    let (_, fragment) = url.split_once('#')?;
+    let IndicatedPart::Element(node) = doc.indicated_part(fragment)? else { return None };
+    doc.activate_object_declaration(node).then_some(node)
+}
+
 pub(crate) fn scroll_y(doc: &Document, root: &BoxNode, fragment: &str) -> Option<f64> {
     let IndicatedPart::Element(id) = doc.indicated_part(fragment)? else {
         return Some(0.0);

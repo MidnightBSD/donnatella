@@ -823,7 +823,9 @@ fn build_ui(app: &Application) {
                             record_history(&mut page, &url, history);
                             page.pending_fragment_scroll.get_or_insert(FragmentScroll::SameDocument);
                             if let Some(live) = &page.live {
-                                let _ = live.sender.send(PageCmd::FragmentUrl(url.clone()));
+                                let _ = live.sender.send(PageCmd::FragmentUrl {
+                                    url: url.clone(), activate_declaration: !matches!(history, HistoryAction::Traverse(_)),
+                                });
                             }
                         }
                         with_document(&tab.page, |doc| doc.set_url(Some(url.clone())));
@@ -1944,7 +1946,7 @@ enum PageCmd {
     MediaResult(media::MediaResult),
     #[cfg(feature = "media")]
     SeekMediaControl(media::ControlSeek),
-    FragmentUrl(String),
+    FragmentUrl { url: String, activate_declaration: bool },
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     ViewportScroll([f64; 2], Option<u64>),
     ChildViewportScroll(frame_scroll::Offsets),
@@ -2070,7 +2072,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             ..Default::default()
         };
         let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
-        let mut object_cache = embedded::ObjectDocumentCache::default();
+        let mut object_cache = embedded::ObjectResourceCache::default();
         if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
             doc.set_url(Some(url.clone()));
             let mut refresh = donnatella_js::DeclarativeRefresh::default();
@@ -2095,7 +2097,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     };
                     match command {
                         Ok(PageCmd::Render(next)) => { request = next; break; }
-                        Ok(PageCmd::FragmentUrl(url)) => doc.set_url(Some(url)),
+                        Ok(PageCmd::FragmentUrl { url, .. }) => doc.set_url(Some(url)),
                         Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
                             let dirty = commit_child_fragment(tab_id, navigation, &doc, &frame_state, &mut children,
                                 frames::Focus::Frameset(node), token, change);
@@ -2132,6 +2134,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             doc = fallback;
         }
         doc.set_url(Some(url.clone()));
+        fragment::activate_declared_object(&mut doc, &url);
         if icon_navigation.is_none() {
             doc.take_details_toggles();
             forms.apply_disclosures(&mut doc);
@@ -2236,6 +2239,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let mut installed_fonts = Vec::new();
         let mut pending = Some(request);
+        // A render request can be queued before the worker clears the old instance.
+        let mut restarted_objects = HashMap::new();
         let mut size = (width, vh);
         let mut viewport = viewport;
         const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -2312,8 +2317,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= engine.take_dirty();
                         continue;
                     }
-                    Ok(PageCmd::FragmentUrl(url)) => {
-                        engine.host.doc.borrow_mut().set_url(Some(url));
+                    Ok(PageCmd::FragmentUrl { url, activate_declaration }) => {
+                        let mut doc = engine.host.doc.borrow_mut();
+                        let active = activate_declaration.then(|| fragment::activate_declared_object(&mut doc, &url)).flatten();
+                        doc.set_url(Some(url));
+                        if let Some(node) = active {
+                            let epoch = iframe_state.lock().unwrap().restart_inline_object(&doc, node);
+                            object_cache.restart(node, epoch);
+                            restarted_objects.insert(node, epoch);
+                        }
                         continue;
                     }
                     Ok(PageCmd::ViewportScroll(offset, revision)) => {
@@ -2460,8 +2472,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         });
         let RenderRequest {
             seq, width, vh, dpr, icon_navigation, visible_lazy_images, visible_lazy_iframes, visible_child_lazy_images, element_scroll, mut iframe_urls, inline_sources, inline_posts,
-            child_epochs, child_history, mut child_offsets, mut child_snapshots, forms,
+            mut child_epochs, mut child_history, mut child_offsets, mut child_snapshots, forms,
         } = request;
+        for (&node, &epoch) in &restarted_objects {
+            iframe_urls.remove(&node);
+            child_epochs.insert(node, epoch);
+            child_history.remove(&node);
+            child_offsets.remove(&node);
+            child_snapshots.remove(&node);
+        }
         shown = seq;
         repaint = false;
         engine.set_visible_lazy_images(visible_lazy_images);
@@ -2507,7 +2526,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         unavailable.retain(|node| !deferred.contains_key(node));
         let posted_responses = inline_posts.iter().filter_map(|(target, response)| {
-            Some((target.resolve(&doc)?, response.as_ref()))
+            let node = target.resolve(&doc)?;
+            (!restarted_objects.contains_key(&node)).then_some((node, response.as_ref()))
         }).collect();
         let embedded::ObjectResources {
             images: object_images,
@@ -2719,6 +2739,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             state.reset_on_render.clear();
             state.scene = (!child_content.is_empty()).then_some(scene);
             state.content = child_content;
+            restarted_objects.clear();
             *dom_slot.lock().unwrap() = (seq, Some(doc));
             *tree_slot.lock().unwrap() = Some(tree);
         }

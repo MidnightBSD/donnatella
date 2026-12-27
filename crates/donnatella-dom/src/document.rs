@@ -34,6 +34,7 @@ pub struct Document {
     arena: Vec<Node>,
     legacy_isindex_inputs: std::collections::BTreeSet<NodeId>,
     legacy_xhtml_transitional: bool,
+    activated_object_declarations: BTreeSet<NodeId>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
     pub(crate) text_track_modes: BTreeMap<NodeId, crate::TextTrackMode>,
@@ -111,6 +112,7 @@ impl Document {
             }],
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
+            activated_object_declarations: BTreeSet::new(),
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
             text_track_modes: BTreeMap::new(),
@@ -158,6 +160,49 @@ impl Document {
     /// Enable XHTML 1.0 Transitional compatibility after reading its public ID.
     pub fn set_legacy_xhtml_transitional(&mut self) {
         self.legacy_xhtml_transitional = true;
+    }
+
+    fn supports_object_declarations(&self) -> bool {
+        self.legacy_html_compatibility || self.content_type == Some("application/xhtml+xml")
+    }
+
+    /// Whether an element declares a legacy object in this document.
+    pub fn is_legacy_object_declaration(&self, node: NodeId) -> bool {
+        self.supports_object_declarations()
+            && self.is_live_node(node)
+            && self.is_html_element(node, "object")
+            && self.content_attribute(node, "declare").is_some()
+    }
+
+    /// Whether a legacy object is a declaration waiting for a reference.
+    pub fn is_dormant_object_declaration(&self, node: NodeId) -> bool {
+        self.is_legacy_object_declaration(node) && !self.activated_object_declarations.contains(&node)
+    }
+
+    /// Check the node and its containing ancestors for a declaration
+    /// whose representation and fallback are both dormant.
+    pub fn in_dormant_object_declaration(&self, node: NodeId) -> bool {
+        self.supports_object_declarations()
+            && self.is_live_node(node)
+            && std::iter::successors(Some(node), |&node| {
+                self.flat_parent(node)
+                    .or_else(|| self.parent(node))
+                    .or_else(|| self.shadow_host(node))
+            })
+            .any(|node| self.is_dormant_object_declaration(node))
+    }
+
+    /// Instantiate a referenced legacy declaration in this document without
+    /// changing its markup. Accepts repeated references to the same object.
+    pub fn activate_object_declaration(&mut self, node: NodeId) -> bool {
+        if !self.is_legacy_object_declaration(node)
+            || !self.content_attribute(node, "id").is_some_and(|id| !id.is_empty())
+            || !self.is_connected(node)
+        {
+            return false;
+        }
+        self.activated_object_declarations.insert(node);
+        true
     }
 
     pub fn is_legacy_xhtml_isindex(&self, node: NodeId) -> bool {
@@ -835,6 +880,8 @@ impl Document {
                 self.clear_script_force_async(mapped);
             }
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
+            // Activation belongs to the document that processed the reference.
+            source.activated_object_declarations.remove(&id);
             if source.text_track_nodes.remove(&id) {
                 self.text_track_nodes.insert(mapped);
             }
@@ -1025,6 +1072,9 @@ impl Document {
     }
 
     fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool) {
+        if name_lc == "declare" && !replaced {
+            self.activated_object_declarations.remove(&id);
+        }
         if name_lc == "async" && self.is_html_element(id, "script") {
             self.clear_script_force_async(id);
         }
@@ -1088,7 +1138,10 @@ impl Document {
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
         if let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind {
             if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
-                attributes.remove(pos);
+                let removed = attributes.remove(pos);
+                if removed.name == "declare" && removed.namespace.is_none() {
+                    self.activated_object_declarations.remove(&id);
+                }
                 if matches!(name_lc.as_str(), "form" | "id") {
                     self.prune_past_form_names();
                 }

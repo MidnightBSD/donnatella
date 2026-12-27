@@ -9,6 +9,34 @@ fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
 }
 
 #[test]
+fn dormant_object_declarations_hide_fallback_and_skip_counters_in_legacy_modes() {
+    let content = concat!(
+        "<body><object id='preview' declare='declare'><span>fallback</span></object>",
+        "<p id='count'></p></body>",
+    );
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{content}</html>");
+    let css = concat!(
+        "body { counter-reset: visible } object { display: block; counter-increment: visible }",
+        "#count::before { content: counter(visible) }",
+    );
+    for (mut doc, dormant) in [
+        (donnatella_html::parse_with_mode(content, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(&xhtml).unwrap(), true),
+        (donnatella_html::parse(content), false),
+    ] {
+        let declaration = doc.get_element_by_id("preview").unwrap();
+        let tree = build_and_layout(&doc, css, 500.0, &MockMetrics);
+        assert_eq!(find(&tree.root, &|node| node.text == "fallback").is_none(), dormant);
+        let count = if dormant { "0" } else { "1" };
+        assert!(find(&tree.root, &|node| node.text == count).is_some());
+        assert_eq!(doc.activate_object_declaration(declaration), dormant);
+        let tree = build_and_layout(&doc, css, 500.0, &MockMetrics);
+        assert!(find(&tree.root, &|node| node.text == "fallback").is_some());
+        assert!(find(&tree.root, &|node| node.text == "1").is_some());
+    }
+}
+
+#[test]
 fn applet_renders_authored_fallback_then_alternate_text_in_legacy_modes() {
     let html = "<body><applet alt=hidden><param name=p value=v><a href='/help'>help</a></applet>\
         <applet alt=description> <!-- comment --><param name=p value=v></applet></body>";

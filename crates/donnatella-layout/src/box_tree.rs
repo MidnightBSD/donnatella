@@ -2761,6 +2761,9 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
         ..Default::default()
     };
     let mut root = BoxNode::new(BoxKind::Block, None, root_props);
+    if doc.document_element().is_some_and(|node| doc.is_dormant_object_declaration(node)) {
+        return BoxTree { root };
+    }
     // CSS 2.1 §14.2: the root element's (html) background propagates to the
     // canvas, so the renderer can fill the whole viewport with it.
     if let Some(html) = doc.document_element() {
@@ -3393,7 +3396,7 @@ fn build_children_with(
             }
             NodeKind::Comment { .. } | NodeKind::ProcessingInstruction { .. } => {}
             NodeKind::Element { name, .. } => {
-                if NEVER_RENDER.contains(&name.as_str()) {
+                if NEVER_RENDER.contains(&name.as_str()) || doc.is_dormant_object_declaration(child) {
                     continue;
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
@@ -3996,6 +3999,9 @@ struct LegacyBaseFont {
 /// later text and elements in document order.
 fn legacy_basefonts(doc: &Document) -> BTreeMap<NodeId, LegacyBaseFont> {
     fn visit(doc: &Document, node: NodeId, current: &mut LegacyBaseFont, out: &mut BTreeMap<NodeId, LegacyBaseFont>) {
+        if doc.is_dormant_object_declaration(node) {
+            return;
+        }
         out.insert(node, current.clone());
         if doc.is_html_element(node, "basefont") {
             if let Some(size) = doc.get_attribute(node, "size")

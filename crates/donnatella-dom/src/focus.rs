@@ -18,7 +18,9 @@ impl Document {
     /// Check that the node occurs in the active flat tree and can receive focus.
     /// The caller supplies CSS visibility separately if it has the used styles.
     pub fn focus_allowed(&self, mut node: NodeId) -> bool {
-        if !self.is_live_node(node) || !self.dialog_allows_interaction(node) {
+        if !self.is_live_node(node) || !self.dialog_allows_interaction(node)
+            || self.in_dormant_object_declaration(node)
+        {
             return false;
         }
         let modal = self.active_modal_dialog();

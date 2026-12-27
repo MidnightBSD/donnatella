@@ -67,11 +67,12 @@ pub fn select_sized_image_requests(
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = resolve_document_base(doc, document_url.as_ref());
     let mut sources = HashMap::new();
-    let elements = doc.shadow_including_elements();
+    let mut elements = doc.shadow_including_elements();
+    elements.retain(|&node| !doc.in_dormant_object_declaration(node));
     for node in elements
         .iter()
         .copied()
-        .chain(script_images.iter().copied())
+        .chain(script_images.iter().copied().filter(|&node| !doc.in_dormant_object_declaration(node)))
     {
         let candidate = if is_html(doc, node, "img") {
             select_image_candidate_with_width(doc, node, viewport, auto_widths.get(&node).copied())
@@ -183,7 +184,7 @@ pub fn select_video_posters(doc: &Document) -> HashMap<NodeId, SelectedImage> {
     let base = resolve_document_base(doc, document_url.as_ref());
     doc.get_elements_by_tag_name("video")
         .into_iter()
-        .filter(|&node| is_html(doc, node, "video"))
+        .filter(|&node| is_html(doc, node, "video") && !doc.in_dormant_object_declaration(node))
         .filter_map(|node| {
             let raw = doc.get_attribute(node, "poster")?.trim();
             if raw.is_empty() {
