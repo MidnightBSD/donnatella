@@ -167,7 +167,7 @@ impl Document {
     }
 
     pub fn is_slottable(&self, node: NodeId) -> bool {
-        matches!(self.kind(node), NodeKind::Text { .. })
+        matches!(self.kind(node), NodeKind::Text { .. } | NodeKind::Cdata { .. })
             || (self.is_element(node) && !self.is_document_fragment(node))
     }
 

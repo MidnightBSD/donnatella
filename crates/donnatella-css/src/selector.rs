@@ -878,7 +878,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         PseudoClass::Empty => {
             doc.children(el).iter().all(|&c| {
                 matches!(doc.kind(c), NodeKind::Comment { .. })
-                    || matches!(doc.kind(c), NodeKind::Text { data } if data.chars().all(|ch| ch.is_whitespace()))
+                    || matches!(doc.kind(c), NodeKind::Text { data } | NodeKind::Cdata { data } if data.chars().all(|ch| ch.is_whitespace()))
             })
         }
         PseudoClass::Dir(direction) => doc.directionality(el) == *direction,

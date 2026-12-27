@@ -231,7 +231,7 @@ impl Document {
         let mut pending: Vec<_> = self.children(option).iter().rev().copied().collect();
         while let Some(node) = pending.pop() {
             match self.kind(node) {
-                NodeKind::Text { data } => text.push_str(data),
+                NodeKind::Text { data } | NodeKind::Cdata { data } => text.push_str(data),
                 NodeKind::Element { name, namespace: Namespace::Html | Namespace::Svg, .. } if name == "script" => {}
                 _ => pending.extend(self.children(node).iter().rev().copied()),
             }

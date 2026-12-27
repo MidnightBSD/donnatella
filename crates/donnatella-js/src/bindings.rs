@@ -15,6 +15,7 @@ mod input_numeric;
 mod picker;
 mod selection;
 mod shadow;
+mod parser;
 mod ui_events;
 pub(crate) use ui_events::{RelatedEvent, fire_focus_event};
 
@@ -592,7 +593,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             identity: cap.identity.clone(),
         },
     );
-    if matches!(host.doc.borrow().kind(node), NodeKind::Text { .. }) {
+    if matches!(host.doc.borrow().kind(node), NodeKind::Text { .. } | NodeKind::Cdata { .. }) {
         shadow::install_text_slot_getter(&obj, ctx)?;
     }
     // Reflect content attributes as live JS accessors (hreflang, rel, ...),
@@ -651,6 +652,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("matches", el_matches)?;
         add("closest", el_closest)?;
         add("getElementsByTagName", el_get_elements_by_tag_name)?;
+        add("getElementsByTagNameNS", el_get_elements_by_tag_name_ns)?;
         add("cloneNode", el_clone_node)?;
         add("compareDocumentPosition", el_compare_document_position)?;
         add("contains", el_contains)?;
@@ -861,6 +863,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor(name, get, None)?;
         }
     }
+    if matches!(host.doc.borrow().kind(node), NodeKind::Doctype { .. }) {
+        install_doctype_properties(&obj, &cap, ctx)?;
+    }
     if is_output {
         output::install(&obj, &cap, ctx)?;
     }
@@ -1039,6 +1044,19 @@ fn el_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut 
         .map(|n| node_to_js(&cap.host, n, ctx))
         .collect::<Result<Vec<_>, _>>()?;
     table::node_list(items, ctx)
+}
+
+fn el_get_elements_by_tag_name_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let [namespace, local, ..] = args else {
+        return Err(JsNativeError::typ().with_message("getElementsByTagNameNS requires namespace and local name").into());
+    };
+    let namespace = if namespace.is_null_or_undefined() {
+        String::new()
+    } else {
+        namespace.to_string(ctx)?.to_std_string_escaped()
+    };
+    let local = local.to_string(ctx)?.to_std_string_escaped();
+    table::tag_collection_ns(cap, namespace, local, ctx)
 }
 
 fn el_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1259,6 +1277,30 @@ fn el_get_style(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) ->
 
 // ---- extended element surface ----------------------------------------------
 
+fn install_doctype_properties(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
+    for key in ["name", "publicId", "systemId"] {
+        let get = NativeFunction::from_copy_closure_with_captures(
+            move |_, _, capture: &ElementCapture, _| {
+                let cap = capture.resolved();
+                let doc = cap.host.doc.borrow();
+                let NodeKind::Doctype { name, public_id, system_id, .. } = doc.kind(cap.node) else {
+                    return Ok(js_string!("").into());
+                };
+                let value = match key {
+                    "name" => name,
+                    "publicId" => public_id.as_deref().unwrap_or(""),
+                    _ => system_id.as_deref().unwrap_or(""),
+                };
+                Ok(js_string!(value).into())
+            },
+            cap.capture(),
+        );
+        let get = nf(get, ctx);
+        define_accessor(object, key, get, None, ctx)?;
+    }
+    Ok(())
+}
+
 fn node_type_of(doc: &Document, id: NodeId) -> i64 {
     match doc.kind(id) {
         NodeKind::Transferred => 0,
@@ -1267,6 +1309,7 @@ fn node_type_of(doc: &Document, id: NodeId) -> i64 {
         NodeKind::Element { name, .. } if name == "#document-fragment" => 11,
         NodeKind::Element { .. } => 1,
         NodeKind::Text { .. } => 3,
+        NodeKind::Cdata { .. } => 4,
         NodeKind::Comment { .. } => 8,
         NodeKind::ProcessingInstruction { .. } => 7,
     }
@@ -1286,6 +1329,7 @@ fn node_name_of(doc: &Document, id: NodeId) -> String {
             }
         }
         NodeKind::Text { .. } => "#text".to_string(),
+        NodeKind::Cdata { .. } => "#cdata-section".to_string(),
         NodeKind::Comment { .. } => "#comment".to_string(),
         NodeKind::ProcessingInstruction { target, .. } => target.clone(),
     }
@@ -2285,7 +2329,8 @@ fn class_list_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
 /// and for `document.implementation.createHTMLDocument`).
 pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     let cap = Cap { host: host.clone() };
-    let document = JsObject::from_proto_and_data(None, DocumentData(cap.clone()));
+    let prototype = ctx.get_data::<parser::DocumentPrototype>().map(|data| data.0.clone());
+    let document = JsObject::from_proto_and_data(prototype, DocumentData(cap.clone()));
     install_move_before(&document, ctx)?;
     install_is_connected(&document, ctx)?;
     let root = ElCap::new(host.clone(), DOCUMENT_NODE);
@@ -2319,6 +2364,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         };
         add("getElementById", doc_get_element_by_id)?;
         add("getElementsByTagName", doc_get_elements_by_tag_name)?;
+        add("getElementsByTagNameNS", doc_get_elements_by_tag_name_ns)?;
         add("getElementsByClassName", doc_get_elements_by_class_name)?;
         add("getElementsByName", doc_get_elements_by_name)?;
         add("createElement", doc_create_element)?;
@@ -2326,6 +2372,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("importNode", doc_import_node)?;
         add("createTextNode", doc_create_text_node)?;
         add("createComment", doc_create_comment)?;
+        add("createCDATASection", doc_create_cdata)?;
         add("createDocumentFragment", doc_create_document_fragment)?;
         add("appendChild", doc_append_child)?;
         add("removeChild", doc_remove_child)?;
@@ -2362,11 +2409,13 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("body", doc_get_body, Some(doc_set_body))?;
         accessor("head", doc_get_head, None)?;
         accessor("documentElement", doc_get_document_element, None)?;
+        accessor("rootElement", doc_get_svg_root, None)?;
         accessor("doctype", doc_get_doctype, None)?;
         accessor("activeElement", doc_get_active_element, None)?;
         accessor("title", doc_get_title, Some(doc_set_title))?;
         accessor("URL", doc_get_url, None)?;
         accessor("documentURI", doc_get_url, None)?;
+        accessor("contentType", doc_get_content_type, None)?;
         accessor("compatMode", doc_get_compat_mode, None)?;
         accessor("baseURI", doc_get_base_uri, None)?;
         accessor("nodeType", doc_get_node_type, None)?;
@@ -2388,7 +2437,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         let implementation = JsObject::with_null_proto();
         implementation.create_data_property_or_throw(
             js_string!("createHTMLDocument"),
-            nf(NativeFunction::from_fn_ptr(impl_create_html_document), ctx),
+            nf(NativeFunction::from_copy_closure_with_captures(impl_create_html_document, cap.clone()), ctx),
             ctx,
         )?;
         document.create_data_property_or_throw(
@@ -2402,7 +2451,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
     Ok(document)
 }
 
-fn impl_create_html_document(_t: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+fn impl_create_html_document(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     // A throwaway document for support detection / parsing; not attached to
     // the page's host, so mutations don't leak into the rendered DOM.
     let title = args.first().filter(|value| !value.is_undefined())
@@ -2423,6 +2472,7 @@ fn impl_create_html_document(_t: &JsValue, args: &[JsValue], ctx: &mut Context) 
         }
         d
     });
+    cap.host.register_detached_document(&host);
     let obj = document_object(&host, ctx)?;
     Ok(JsValue::from(obj))
 }
@@ -2796,6 +2846,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     // Node / Element / HTMLElement constructors (with the node-type
     // constants) and their prototype chain are installed by metadata::install.
     metadata::install(ctx, host.doc.borrow().legacy_html_compatibility)?;
+    parser::install(&cap, &document, ctx)?;
     crate::dom_exception::install(ctx)?;
     shadow::install(&cap, &document, ctx)?;
     table::install_collection_interface(ctx)?;
@@ -3159,7 +3210,7 @@ fn alert(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResu
 
 fn loc_get_href(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(JsString::from(doc.url.clone().unwrap_or_default())))
+    Ok(JsValue::from(JsString::from(doc.url.as_deref().unwrap_or_default())))
 }
 
 fn loc_set_href(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3259,6 +3310,10 @@ fn doc_get_element_by_id(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Co
     }
 }
 
+fn doc_get_elements_by_tag_name_ns(this: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_get_elements_by_tag_name_ns(this, args, &ElCap::new(cap.host.clone(), DOCUMENT_NODE), ctx)
+}
+
 fn doc_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
     let nodes = cap.host.doc.borrow().get_elements_by_tag_name(&name);
@@ -3278,8 +3333,22 @@ fn doc_get_elements_by_class_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx
 }
 
 fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
-    let n = cap.host.doc.borrow_mut().create_element(&name, Namespace::Html);
+    let name = required_string(args, ctx)?;
+    if !valid_element_local_name(&name) {
+        return Err(crate::dom_exception::new_error("InvalidCharacterError", "Invalid element name", ctx));
+    }
+    let mut doc = cap.host.doc.borrow_mut();
+    let n = if doc.is_xml {
+        let namespace = if doc.content_type == Some("application/xhtml+xml") {
+            Namespace::Html
+        } else {
+            Namespace::Other(String::new())
+        };
+        doc.create_element(&name, namespace)
+    } else {
+        doc.create_element(&name.to_ascii_lowercase(), Namespace::Html)
+    };
+    drop(doc);
     cap.host.mark_dirty();
     node_to_js(&cap.host, n, ctx)
 }
@@ -3385,24 +3454,30 @@ fn doc_create_text_node(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Con
 
 fn doc_write(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let html = arg_string(args, 0, ctx)?;
-    append_fragment_to_body(&cap.host, &html);
+    write_html(&cap.host, &html, ctx)?;
     Ok(JsValue::undefined())
 }
 
 fn doc_writeln(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let mut html = arg_string(args, 0, ctx)?;
     html.push('\n');
-    append_fragment_to_body(&cap.host, &html);
+    write_html(&cap.host, &html, ctx)?;
     Ok(JsValue::undefined())
 }
 
-fn append_fragment_to_body(host: &Rc<DomHost>, html: &str) {
+fn write_html(host: &Rc<DomHost>, html: &str, ctx: &mut Context) -> JsResult2<()> {
     let mut doc = host.doc.borrow_mut();
+    if doc.is_xml {
+        return Err(crate::dom_exception::new_error("InvalidStateError", "Cannot write to an XML document", ctx));
+    }
+    if !host.has_browsing_context.get() {
+        return Ok(());
+    }
     if let Some(body) = doc.body().filter(|&node| doc.is_html_element(node, "body")) {
         donnatella_html::parse_fragment_into(&mut doc, body, "body", html);
     }
-    drop(doc);
     host.mark_dirty();
+    Ok(())
 }
 
 fn doc_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3512,6 +3587,16 @@ fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
     Ok(JsValue::undefined())
 }
 
+fn doc_get_svg_root(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let node = {
+        let doc = cap.host.doc.borrow();
+        doc.document_element().filter(|&root| {
+            doc.element_namespace(root) == Some(&Namespace::Svg) && doc.element_name(root) == Some("svg")
+        })
+    };
+    node.map_or(Ok(JsValue::null()), |node| node_to_js(&cap.host, node, ctx))
+}
+
 fn doc_get_document_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     match cap.host.doc.borrow().document_element() {
         Some(b) => node_to_js(&cap.host, b, ctx),
@@ -3546,7 +3631,13 @@ fn doc_get_compat_mode(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -
 
 fn doc_get_url(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(JsString::from(doc.url.clone().unwrap_or_default())))
+    Ok(JsValue::from(JsString::from(doc.url.as_deref().unwrap_or("about:blank"))))
+}
+
+fn doc_get_content_type(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let content_type = doc.content_type.unwrap_or(if doc.is_xml { "application/xml" } else { "text/html" });
+    Ok(js_string!(content_type).into())
 }
 
 // ---- document-level additions ----------------------------------------------
@@ -3569,6 +3660,20 @@ fn doc_get_elements_by_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut
         ctx,
     );
     Ok(JsValue::from(arr))
+}
+
+fn doc_create_cdata(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let text = required_string(args, ctx)?;
+    let mut doc = cap.host.doc.borrow_mut();
+    if !doc.is_xml {
+        return Err(crate::dom_exception::new_error("NotSupportedError", "CDATA sections require an XML document", ctx));
+    }
+    if text.contains("]]>") {
+        return Err(crate::dom_exception::new_error("InvalidCharacterError", "CDATA cannot contain its closing delimiter", ctx));
+    }
+    let node = doc.create_cdata(&text);
+    drop(doc);
+    node_to_js(&cap.host, node, ctx)
 }
 
 fn doc_create_comment(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3663,8 +3768,8 @@ fn doc_get_active_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Con
     }
 }
 
-fn doc_has_focus(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(JsValue::from(true))
+fn doc_has_focus(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.has_browsing_context.get().into())
 }
 
 fn el_focus(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3877,11 +3982,14 @@ fn doc_get_charset(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) 
     Ok(JsString::from(cap.host.doc.borrow().character_encoding).into())
 }
 
-fn doc_get_default_view(_t: &JsValue, _a: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(JsValue::from(ctx.global_object()))
+fn doc_get_default_view(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(if cap.host.has_browsing_context.get() { ctx.global_object().into() } else { JsValue::null() })
 }
 
-fn doc_get_location(_t: &JsValue, _a: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+fn doc_get_location(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if !cap.host.has_browsing_context.get() {
+        return Ok(JsValue::null());
+    }
     Ok(ctx
         .global_object()
         .get(js_string!("location"), ctx)

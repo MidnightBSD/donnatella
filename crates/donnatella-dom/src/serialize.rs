@@ -127,6 +127,12 @@ fn serialize_node_with_shadow(doc: &Document, id: NodeId, out: &mut String, opti
             out.push('>');
         }
         NodeKind::Text { data } => escape_text(out, data),
+        NodeKind::Cdata { data } if doc.is_xml => {
+            out.push_str("<![CDATA[");
+            out.push_str(data);
+            out.push_str("]]>");
+        }
+        NodeKind::Cdata { data } => escape_text(out, data),
         NodeKind::Comment { data } => {
             let _ = write!(out, "<!--{}-->", data);
         }
@@ -157,10 +163,10 @@ fn serialize_children(doc: &Document, id: NodeId, out: &mut String, options: Sha
         serialize_children(doc, root.node, out, options);
         out.push_str("</template>");
     }
-    let raw = doc.element_name(id).is_some_and(|name| RAW_TEXT_ELEMENTS.contains(&name.to_ascii_lowercase().as_str()));
+    let raw = !doc.is_xml && doc.element_name(id).is_some_and(|name| RAW_TEXT_ELEMENTS.contains(&name.to_ascii_lowercase().as_str()));
     for &child in doc.children(doc.child_container(id)) {
         if raw {
-            if let NodeKind::Text { data } = doc.kind(child) {
+            if let NodeKind::Text { data } | NodeKind::Cdata { data } = doc.kind(child) {
                 out.push_str(data);
                 continue;
             }
@@ -231,6 +237,9 @@ fn debug_node(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
                 let shown: String = trimmed.chars().take(80).collect();
                 let _ = writeln!(out, "{indent}#text {:?}", shown);
             }
+        }
+        NodeKind::Cdata { data } => {
+            let _ = writeln!(out, "{indent}#cdata-section {data:?}");
         }
         NodeKind::Comment { data } => {
             let _ = writeln!(out, "{indent}#comment {:?}", data);

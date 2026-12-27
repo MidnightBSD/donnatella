@@ -94,6 +94,9 @@ pub struct DomHost {
     /// Weak canonical identities for node wrappers and their captured operations.
     #[unsafe_ignore_trace]
     node_identities: RefCell<HashMap<NodeId, Weak<crate::bindings::NodeIdentity>>>,
+    /// Detached documents can queue element tasks in this realm.
+    #[unsafe_ignore_trace]
+    detached_documents: RefCell<Vec<Weak<DomHost>>>,
     /// (node, event type, listener) triples — a Vec in a GcRefCell so the GC can
     /// trace the listener `JsValue`s.
     listeners: GcRefCell<Vec<EventListener>>,
@@ -198,6 +201,22 @@ impl DomHost {
         identity
     }
 
+    pub(crate) fn register_detached_document(&self, document: &Rc<DomHost>) {
+        let mut documents = self.detached_documents.borrow_mut();
+        documents.retain(|document| document.strong_count() != 0);
+        documents.push(Rc::downgrade(document));
+    }
+
+    pub(crate) fn task_documents(self: &Rc<Self>) -> Vec<Rc<DomHost>> {
+        let mut documents = vec![self.clone()];
+        let mut index = 0;
+        while let Some(document) = documents.get(index).cloned() {
+            documents.extend(document.detached_documents.borrow().iter().filter_map(Weak::upgrade));
+            index += 1;
+        }
+        documents
+    }
+
     pub fn new(doc: Document) -> Rc<DomHost> {
         Self::with_loader(doc, None)
     }
@@ -210,6 +229,7 @@ impl DomHost {
         Rc::new(DomHost {
             doc: Rc::new(RefCell::new(doc)),
             node_identities: RefCell::new(HashMap::new()),
+            detached_documents: RefCell::default(),
             listeners: GcRefCell::new(Vec::new()),
             next_listener: Cell::new(0),
             timers: RefCell::new(Vec::new()),

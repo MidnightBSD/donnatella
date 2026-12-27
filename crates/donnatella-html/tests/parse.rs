@@ -219,6 +219,7 @@ fn comments() {
             donnatella_dom::NodeKind::Comment { data } => format!("comment:{}", data),
             donnatella_dom::NodeKind::Element { name, .. } => format!("el:{}", name),
             donnatella_dom::NodeKind::Text { .. } => "text".to_string(),
+            donnatella_dom::NodeKind::Cdata { .. } => "cdata".to_string(),
             _ => "other".to_string(),
         })
         .collect();

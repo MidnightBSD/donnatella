@@ -3359,3 +3359,77 @@ fn closing_a_dialog_without_a_previous_focus_waits_for_rendering_fixup() {
     engine.pump_animation_frame().unwrap();
     assert!(engine.eval("document.activeElement === document.body").unwrap().to_boolean());
 }
+
+#[test]
+fn dom_parser_creates_inert_html_with_its_own_document_tree() {
+    let mut engine = engine_with("<base href='/outer/'><main id=live></main>");
+    engine.host.doc.borrow_mut().url = Some("https://example.test/page/index.html".into());
+    let ok = engine.eval(r#"
+        const parser = new DOMParser();
+        const parsed = parser.parseFromString(`<!doctype html><base href="inner/">
+            <div id="host"><template shadowrootmode="open"><span>inside</span></template></div>
+            <noscript><p id="fallback">fallback</p></noscript>
+            <script>window.parsedScriptRan = true;</script>`, 'text/html', {includeShadowRoots:true});
+        const host = parsed.getElementById('host');
+        const badType = (() => {
+            try { parser.parseFromString('<p/>', 'TEXT/HTML'); }
+            catch (error) { return error instanceof TypeError; }
+            return false;
+        })();
+        const own = parsed.documentElement.ownerDocument === parsed && parsed.getRootNode() === parsed;
+        parsed.write('<p id="written">ignored</p>');
+        parsed instanceof Document && parsed instanceof Node && parsed !== document &&
+            own && parsed.contentType === 'text/html' && parsed.characterSet === 'UTF-8' &&
+            parsed.location === null && parsed.defaultView === null && !parsed.hasFocus() &&
+            parsed.URL === document.URL && parsed.baseURI === 'https://example.test/page/inner/' &&
+            host.shadowRoot === null && host.firstElementChild.content.firstElementChild.textContent === 'inside' &&
+            parsed.querySelector('noscript #fallback').textContent === 'fallback' &&
+            parsed.getElementById('written') === null && document.getElementById('host') === null &&
+            parsed.querySelector('script') !== null && window.parsedScriptRan === undefined && badType
+    "#).unwrap();
+    assert!(ok.to_boolean());
+}
+
+#[test]
+fn dom_parser_exposes_xml_doctypes_cdata_and_namespace_errors() {
+    let mut engine = engine_with("<p>page</p>");
+    let ok = engine.eval(r#"
+        const parser = new DOMParser();
+        const doc = parser.parseFromString('<?xml version="1.0" encoding="latin2"?>' +
+            '<!DOCTYPE root SYSTEM "local.dtd"><root xmlns:x="urn:x"><x:item><![CDATA[<&]]></x:item></root>',
+            'application/xml');
+        const items = doc.getElementsByTagNameNS('urn:x', 'item');
+        const first = items[0];
+        doc.documentElement.appendChild(doc.createElementNS('urn:x', 'x:item'));
+        const data = first.firstChild;
+        const bad = parser.parseFromString('<root xmlns:x="urn:x" xmlns:y="urn:x" x:a="1" y:a="2"/>',
+            'image/svg+xml');
+        doc instanceof Document && !(doc instanceof XMLDocument) && doc.location === null &&
+            doc.contentType === 'application/xml' && doc.characterSet === 'UTF-8' &&
+            doc.doctype.name === 'root' && doc.doctype.systemId === 'local.dtd' &&
+            items.length === 2 && first.tagName === 'x:item' &&
+            first.ownerDocument === doc && data.nodeType === Node.CDATA_SECTION_NODE &&
+            data.nodeName === '#cdata-section' && data.textContent === '<&' &&
+            doc.createCDATASection('extra').nodeType === 4 &&
+            bad.contentType === 'image/svg+xml' && bad.childNodes.length === 1 &&
+            bad.documentElement.localName === 'parsererror' &&
+            bad.documentElement.namespaceURI === 'http://www.mozilla.org/newlayout/xml/parsererror.xml'
+    "#).unwrap();
+    assert!(ok.to_boolean());
+}
+
+#[test]
+fn parse_from_string_keeps_pending_details_events_in_the_documents_realm() {
+    let mut engine = engine_with("<details id=outer></details>");
+    engine.eval(r#"
+        let observed = null;
+        new DOMParser().parseFromString('<details open>', 'text/html')
+            .querySelector('details').ontoggle = event => observed = event;
+        if (observed !== null) throw Error('The parse must return before dispatch');
+    "#).unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval(r#"
+        observed instanceof ToggleEvent && observed.isTrusted && observed.target.open &&
+        observed.target.ownerDocument !== document && !document.getElementById('outer').open
+    "#).unwrap().to_boolean());
+}

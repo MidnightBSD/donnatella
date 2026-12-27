@@ -285,17 +285,20 @@ impl JsEngine {
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
         self.pump_resize_observers()?;
-        let pending = self.host.doc.borrow().pending_toggle_count();
+        let documents = self.host.task_documents();
+        let pending: Vec<_> = documents.iter().map(|host| host.doc.borrow().pending_toggle_count()).collect();
         let mut toggle_count = 0;
-        for _ in 0..pending {
-            let task = self.host.doc.borrow_mut().pop_toggle_task();
-            let Some((node, old, new)) = task else { break };
-            if !self.host.doc.borrow().is_live_node(node) {
-                continue;
+        for (host, count) in documents.into_iter().zip(pending) {
+            for _ in 0..count {
+                let task = host.doc.borrow_mut().pop_toggle_task();
+                let Some((node, old, new)) = task else { break };
+                if !host.doc.borrow().is_live_node(node) {
+                    continue;
+                }
+                toggle_event::fire(&host, node, "toggle", old, new, false, &mut self.ctx)?;
+                toggle_count += 1;
+                self.ctx.run_jobs()?;
             }
-            toggle_event::fire(&self.host, node, "toggle", old, new, false, &mut self.ctx)?;
-            toggle_count += 1;
-            self.ctx.run_jobs()?;
         }
         let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
             let mut timers = self.host.timers.borrow_mut();
@@ -775,6 +778,9 @@ impl JsEngine {
 
     /// How long until the next timer is due, if any is pending.
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
+        if self.host.task_documents().iter().any(|host| host.doc.borrow().pending_toggle_count() > 0) {
+            return Some(std::time::Duration::ZERO);
+        }
         let now = Instant::now();
         self.host.timers.borrow().iter().map(|timer| timer.1.saturating_duration_since(now)).min()
     }

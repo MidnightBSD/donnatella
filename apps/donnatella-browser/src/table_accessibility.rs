@@ -102,7 +102,7 @@ fn label_text(doc: &Document, node: NodeId) -> String {
         {
             return;
         }
-        if let NodeKind::Text { data } = doc.kind(node) {
+        if let NodeKind::Text { data } | NodeKind::Cdata { data } = doc.kind(node) {
             output.push_str(data);
         } else {
             for &child in doc.children(node) {
@@ -307,7 +307,7 @@ fn has_cell_content(doc: &Document, node: NodeId) -> bool {
         .iter()
         .any(|&child| match doc.kind(child) {
             NodeKind::Element { .. } => true,
-            NodeKind::Text { data } => data
+            NodeKind::Text { data } | NodeKind::Cdata { data } => data
                 .bytes()
                 .any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)),
             _ => false,

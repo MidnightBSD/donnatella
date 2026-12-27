@@ -110,7 +110,7 @@ fn label_for(doc: &Document, node: NodeId) -> String {
             s.push('>');
             s
         }
-        NodeKind::Text { data } => format!("\"{}\"", truncate(data.trim(), 60)),
+        NodeKind::Text { data } | NodeKind::Cdata { data } => format!("\"{}\"", truncate(data.trim(), 60)),
         NodeKind::Comment { data } => format!("<!--{}-->", truncate(data.trim(), 40)),
         NodeKind::ProcessingInstruction { target, data } => {
             format!("<?{} {}?>", target, truncate(data.trim(), 30))
@@ -123,7 +123,7 @@ fn build_dom_item(doc: &Document, node: NodeId) -> DomItem {
     let store = gtk4::gio::ListStore::new::<DomItem>();
     for &c in doc.children(node) {
         // skip whitespace-only text nodes in the inspector
-        if matches!(doc.kind(c), NodeKind::Text { data } if data.trim().is_empty()) {
+        if matches!(doc.kind(c), NodeKind::Text { data } | NodeKind::Cdata { data } if data.trim().is_empty()) {
             continue;
         }
         store.append(&build_dom_item(doc, c));
@@ -167,7 +167,7 @@ fn format_node_details(
                 out.push_str(&format!("  {} = \"{}\"\n", a.name, a.value));
             }
         }
-        NodeKind::Text { data } => out.push_str(&format!("text: {:?}\n", truncate(data.trim(), 200))),
+        NodeKind::Text { data } | NodeKind::Cdata { data } => out.push_str(&format!("text: {:?}\n", truncate(data.trim(), 200))),
         NodeKind::Comment { data } => out.push_str(&format!("comment: {:?}\n", truncate(data.trim(), 200))),
         NodeKind::Doctype { name, .. } => out.push_str(&format!("<!DOCTYPE {}>\n", name)),
         NodeKind::Document => out.push_str("#document\n"),

@@ -181,10 +181,23 @@ pub fn parse_with_mode(input: &str, parser_mode: ParserMode) -> Document {
 
 /// Parse with the browsing context's scripting flag set before tokenization.
 pub fn parse_with_scripting(input: &str, parser_mode: ParserMode, scripting: bool) -> Document {
+    parse_with_options(input, parser_mode, scripting, parser_mode == ParserMode::Html5)
+}
+
+/// Parse a detached HTML document for DOMParser, leaving declarative shadow
+/// templates intact and tokenizing noscript with scripting disabled.
+pub fn parse_inert_document(input: &str) -> Document {
+    parse_with_options(input, ParserMode::Html5, false, false)
+}
+
+fn parse_with_options(
+    input: &str, parser_mode: ParserMode, scripting: bool, allow_declarative_shadow_roots: bool,
+) -> Document {
     // A decoded document can still carry its UTF-8 signature. It is not a
     // character of the HTML input stream.
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut builder = document_builder(input, parser_mode, scripting);
+    builder.allow_declarative_shadow_roots = allow_declarative_shadow_roots;
     let was_parsing = builder.doc.begin_selectedcontent_parsing();
     builder.run();
     builder.doc.finish_selectedcontent_parsing(DOCUMENT_NODE, 1, was_parsing);

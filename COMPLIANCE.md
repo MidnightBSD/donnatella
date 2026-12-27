@@ -1634,9 +1634,9 @@ matched 23. Both new matches cover border gaps.
   `getHTML()` serialization are available through the DOM. The headless
   harness passed 799 cases across eight declarative Shadow DOM fixtures at
   WPT revision `078ddfbdf`, with explicit ID lookups and cleanup adaptations.
-  Three cases depend on unavailable DOMParser, Range fragment parsing, or
-  custom-element APIs. The opt-in fixture also has asynchronous cases the
-  harness did not run. GTK verified DOM access in the main document and its
+  Three cases initially depended on DOMParser, Range fragment parsing, or
+  custom-element APIs. The DOMParser case now passes. The opt-in fixture
+  also has asynchronous cases the harness did not run. GTK verified DOM access in the main document and its
   same-origin iframe.
 - Shadow roots render through the flat tree. Assigned light children render
   at their slots, empty slots render fallback, and unassigned light children
@@ -1677,8 +1677,8 @@ matched 23. Both new matches cover border gaps.
   passed 65 of 70 cases covering the toggle interface, details and dialog
   transitions, and dialog form boundaries. The harness used explicit ID
   lookups, equivalent child insertion calls, and isolated dialog test cases.
-  The five failures depend on `DOMParser`, `MutationObserver`, or popover
-  behavior.
+  The five failures in that run depended on `DOMParser`,
+  `MutationObserver`, or popover behavior.
 - `show()` and `showModal()` run autofocus and focus delegation through
   eligible descendants and nested `delegatesFocus` hosts. Document and
   shadow-root `activeElement` expose the focused element at the appropriate
@@ -1692,6 +1692,18 @@ matched 23. Both new matches cover border gaps.
   GTK verified autofocus, Enter activation, focus restoration to the
   opener, and subsequent form submission in the main document and in a
   same-origin iframe.
+- `DOMParser.parseFromString()` creates detached UTF-8 documents for HTML,
+  XML, XHTML, and SVG. HTML parsing disables scripting and retains
+  declarative shadow templates without adopting their roots. XML parsing
+  preserves namespace bindings, document type identifiers, and CDATA, and
+  returns a `parsererror` document for malformed input. Detached documents
+  can deliver queued `<details>` toggle events in the calling realm.
+  At WPT revision `078ddfbdf`, the headless assertion harness passed 82 of
+  90 DOMParser cases, all 11 cases in the `<details>` toggle fixture, and
+  the declarative Shadow DOM DOMParser case. Seven remaining failures
+  require cross-document node moves or `adoptNode()`. One requires
+  `XMLSerializer`. The 92 shadow reftests retained 29 passes. GTK verified
+  inert parsing, rendering imported markup, and native form submission.
 - Named and manual slots now queue trusted `slotchange` events for assignment
   changes and edits to active fallback children. Events coalesce per slot
   before microtask delivery, bubble within the event path, and support
@@ -2592,7 +2604,7 @@ global header's `ResizeObserver` font-size observer, and the homepage's
 gaps are layout/paint issues (flexbox/grid coverage, lazy-loaded images,
 SF Pro webfonts blocked by Akamai for non-browser UAs, woff2 unsupported),
 not script errors. Still missing bindings include MutationObserver, fetch,
-URL/URLSearchParams, DOMParser, CSS.supports, FormData, FileReader,
+URL/URLSearchParams, CSS.supports, FormData, FileReader,
 customElements and MouseEvent/KeyboardEvent constructors.
 
 ## Update: CSS transforms (2D, paint-time)

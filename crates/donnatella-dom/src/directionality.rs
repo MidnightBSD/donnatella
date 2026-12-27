@@ -86,7 +86,7 @@ impl Document {
         let mut pending: Vec<_> = self.children(node).iter().rev().copied().collect();
         while let Some(child) = pending.pop() {
             match self.kind(child) {
-                NodeKind::Text { data } => {
+                NodeKind::Text { data } | NodeKind::Cdata { data } => {
                     if let Some(direction) = first_strong(data) {
                         return Some(direction);
                     }

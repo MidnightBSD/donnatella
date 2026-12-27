@@ -219,6 +219,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             "Node" => &[
                 ("ELEMENT_NODE", 1),
                 ("TEXT_NODE", 3),
+                ("CDATA_SECTION_NODE", 4),
                 ("COMMENT_NODE", 8),
                 ("DOCUMENT_NODE", 9),
                 ("DOCUMENT_TYPE_NODE", 10),

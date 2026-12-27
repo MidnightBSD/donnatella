@@ -16,7 +16,7 @@
 //! ```
 
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,26 @@ type Result<T> = std::result::Result<T, XmlError>;
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
+
+fn xml_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
+}
+
+fn xml_character(ch: char) -> bool {
+    matches!(ch, '\t' | '\r' | '\n' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn xml_name_start(ch: char) -> bool {
+    matches!(ch, ':' | '_' | 'A'..='Z' | 'a'..='z' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}'
+        | '\u{F8}'..='\u{2FF}' | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}'
+        | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}'
+        | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'
+        | '\u{10000}'..='\u{EFFFF}')
+}
+
+fn xml_name_char(ch: char) -> bool {
+    xml_name_start(ch) || matches!(ch, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+}
 
 fn ns_from_uri(uri: &str) -> Namespace {
     match uri {
@@ -65,6 +85,8 @@ struct Parser<'a> {
 
 /// Parse an XML (e.g. XHTML) document into a [`Document`].
 pub fn parse(input: &str) -> Result<Document> {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let input = input.replace("\r\n", "\n").replace('\r', "\n");
     let mut p = Parser {
         input: input.chars().collect(),
         pos: 0,
@@ -74,13 +96,22 @@ pub fn parse(input: &str) -> Result<Document> {
         entities: HashMap::new(),
         _marker: std::marker::PhantomData,
     };
+    if let Some(position) = p.input.iter().position(|&ch| !xml_character(ch)) {
+        p.pos = position;
+        return p.err("invalid XML character");
+    }
     let was_parsing = p.doc.begin_selectedcontent_parsing();
     p.run()?;
     p.doc.finish_selectedcontent_parsing(donnatella_dom::DOCUMENT_NODE, 1, was_parsing);
     // XHTML documents are standards-mode
     p.doc.quirks_mode = QuirksMode::NoQuirks;
-    p.doc.legacy_html_compatibility &= p.doc.document_element()
-        .is_some_and(|root| p.doc.is_html_element(root, "html"));
+    let root = p.doc.document_element().expect("successful XML parse has a root");
+    p.doc.legacy_html_compatibility &= p.doc.is_html_element(root, "html");
+    p.doc.content_type = match p.doc.element_namespace(root) {
+        Some(Namespace::Html) => Some("application/xhtml+xml"),
+        Some(Namespace::Svg) => Some("image/svg+xml"),
+        _ => None,
+    };
     Ok(p.doc)
 }
 
@@ -131,7 +162,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
+        while self.peek().is_some_and(xml_space) {
             self.pos += 1;
         }
     }
@@ -148,9 +179,10 @@ impl<'a> Parser<'a> {
     fn run(&mut self) -> Result<()> {
         // prolog: optional XML declaration, misc, doctype, misc
         self.skip_ws();
-        if self.starts_with("<?xml") {
+        if self.starts_with("<?xml") && self.input.get(self.pos + 5).is_some_and(|&ch| xml_space(ch)) {
             self.parse_xml_decl()?;
         }
+        let mut seen_doctype = false;
         loop {
             self.skip_ws();
             if self.starts_with("<!--") {
@@ -159,8 +191,12 @@ impl<'a> Parser<'a> {
             } else if self.starts_with("<?") {
                 let pi = self.parse_pi()?;
                 self.doc.append_child(DOCUMENT_NODE, pi);
-            } else if self.starts_with("<!DOCTYPE") || self.starts_with("<!doctype") {
+            } else if self.starts_with("<!DOCTYPE") {
+                if seen_doctype {
+                    return self.err("duplicate doctype");
+                }
                 self.parse_doctype()?;
+                seen_doctype = true;
             } else {
                 break;
             }
@@ -209,46 +245,65 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_doctype(&mut self) -> Result<()> {
-        self.pos += "<!DOCTYPE".len();
-        let mut root_name = None;
-        let mut public = false;
-        loop {
-            self.skip_ws();
-            if self.eof() {
-                return self.err("unterminated doctype");
-            }
-            if self.peek() == Some('>') {
-                self.pos += 1;
-                return Ok(());
-            }
-            if self.starts_with("[") {
-                self.pos += 1;
-                self.parse_internal_subset()?; // consumes ']' and '>'
-                return Ok(());
-            }
-            // skip name / external ids / quoted strings
-            let c = self.peek().unwrap();
-            if c == '"' || c == '\'' {
-                let value = self.parse_quoted()?;
-                if public && root_name.as_deref() == Some("html") {
-                    match value.as_str() {
-                        "-//W3C//DTD XHTML 1.0 Transitional//EN" => {
-                            self.doc.set_legacy_xhtml_transitional();
-                            self.doc.legacy_html_compatibility = true;
-                        }
-                        "-//W3C//DTD XHTML 1.0 Frameset//EN" => {
-                            self.doc.legacy_html_compatibility = true;
-                        }
-                        _ => {}
-                    }
+        self.expect("<!DOCTYPE")?;
+        self.require_space()?;
+        let name = self.parse_name()?;
+        let mut public_id = None;
+        let mut system_id = None;
+        let spaced = self.peek().is_some_and(xml_space);
+        self.skip_ws();
+        if spaced && self.starts_with("PUBLIC") {
+            self.expect("PUBLIC")?;
+            self.require_space()?;
+            public_id = Some(self.parse_external_identifier()?);
+            self.require_space()?;
+            system_id = Some(self.parse_external_identifier()?);
+        } else if spaced && self.starts_with("SYSTEM") {
+            self.expect("SYSTEM")?;
+            self.require_space()?;
+            system_id = Some(self.parse_external_identifier()?);
+        }
+        self.skip_ws();
+        if self.peek() == Some('[') {
+            self.pos += 1;
+            self.parse_internal_subset()?;
+        } else {
+            self.expect(">")?;
+        }
+        if name == "html" {
+            match public_id.as_deref() {
+                Some("-//W3C//DTD XHTML 1.0 Transitional//EN") => {
+                    self.doc.set_legacy_xhtml_transitional();
+                    self.doc.legacy_html_compatibility = true;
                 }
-                public = false;
-            } else {
-                let name = self.parse_name()?;
-                if root_name.is_none() { root_name = Some(name); }
-                else { public = name == "PUBLIC"; }
+                Some("-//W3C//DTD XHTML 1.0 Frameset//EN") => self.doc.legacy_html_compatibility = true,
+                _ => {}
             }
         }
+        let node = self.doc.create_doctype(&name, public_id, system_id, false);
+        self.doc.append_child(DOCUMENT_NODE, node);
+        Ok(())
+    }
+
+    fn require_space(&mut self) -> Result<()> {
+        if !self.peek().is_some_and(xml_space) {
+            return self.err("expected XML whitespace");
+        }
+        self.skip_ws();
+        Ok(())
+    }
+
+    fn parse_external_identifier(&mut self) -> Result<String> {
+        let Some(quote @ ('"' | '\'')) = self.bump() else {
+            return self.err("expected quoted external identifier");
+        };
+        let start = self.pos;
+        while let Some(ch) = self.bump() {
+            if ch == quote {
+                return Ok(self.input[start..self.pos - 1].iter().collect());
+            }
+        }
+        self.err("unterminated external identifier")
     }
 
     fn parse_internal_subset(&mut self) -> Result<()> {
@@ -371,17 +426,26 @@ impl<'a> Parser<'a> {
 
     fn parse_name(&mut self) -> Result<String> {
         let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') || (c as u32) > 127 {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        if !self.peek().is_some_and(xml_name_start) {
+            return self.err("expected an XML name");
         }
-        if self.pos == start {
-            return self.err("expected a name");
+        self.pos += 1;
+        while self.peek().is_some_and(xml_name_char) {
+            self.pos += 1;
         }
         Ok(self.input[start..self.pos].iter().collect())
+    }
+
+    fn qualified_name(&self, name: &str) -> Result<(Option<String>, String)> {
+        match name.split_once(':') {
+            Some((prefix, local)) if !prefix.is_empty() && !local.contains(':')
+                && local.chars().next().is_some_and(xml_name_start) =>
+            {
+                Ok((Some(prefix.into()), local.into()))
+            }
+            Some(_) => self.err("invalid namespace-qualified name"),
+            None => Ok((None, name.into())),
+        }
     }
 
     fn parse_quoted(&mut self) -> Result<String> {
@@ -419,19 +483,17 @@ impl<'a> Parser<'a> {
             if digits.is_empty() {
                 return self.err("bad hex character reference");
             }
-            if self.peek() == Some(';') {
-                self.pos += 1;
-            }
+            self.expect(";")?;
             let cp = u32::from_str_radix(&digits, 16)
                 .map_err(|_| XmlError {
                     message: "bad hex reference".into(),
                     line: 0,
                     column: 0,
                 })?;
-            return Ok(char::from_u32(cp)
-                .filter(|c| !(0xD800..=0xDFFF).contains(&(*c as u32)))
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "\u{FFFD}".to_string()));
+            return match char::from_u32(cp).filter(|&ch| xml_character(ch)) {
+                Some(ch) => Ok(ch.to_string()),
+                None => self.err("invalid XML character reference"),
+            };
         }
         if self.peek() == Some('#') {
             self.pos += 1;
@@ -443,18 +505,16 @@ impl<'a> Parser<'a> {
             if digits.is_empty() {
                 return self.err("bad character reference");
             }
-            if self.peek() == Some(';') {
-                self.pos += 1;
-            }
+            self.expect(";")?;
             let cp = digits.parse::<u32>().map_err(|_| XmlError {
                 message: "bad character reference".into(),
                 line: 0,
                 column: 0,
             })?;
-            return Ok(char::from_u32(cp)
-                .filter(|c| !(0xD800..=0xDFFF).contains(&(*c as u32)))
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "\u{FFFD}".to_string()));
+            return match char::from_u32(cp).filter(|&ch| xml_character(ch)) {
+                Some(ch) => Ok(ch.to_string()),
+                None => self.err("invalid XML character reference"),
+            };
         }
         let name = self.parse_name()?;
         if self.peek() == Some(';') {
@@ -547,10 +607,10 @@ impl<'a> Parser<'a> {
         }
         self.expect("<")?;
         let qname = self.parse_name()?;
-        let (prefix, local) = match qname.split_once(':') {
-            Some((p, l)) => (Some(p.to_string()), l.to_string()),
-            None => (None, qname.clone()),
-        };
+        let (prefix, local) = self.qualified_name(&qname)?;
+        if prefix.as_deref() == Some("xmlns") {
+            return self.err("the xmlns prefix cannot be used on elements");
+        }
 
         let mut raw_attrs: Vec<(Option<String>, String, String)> = Vec::new(); // (prefix, local, value)
         let mut ns_decls: Vec<(String, String)> = Vec::new();
@@ -580,16 +640,18 @@ impl<'a> Parser<'a> {
             self.expect("=")?;
             self.skip_ws();
             let avalue = self.parse_quoted()?;
-            let (aprefix, alocal) = match aname.split_once(':') {
-                Some((p, l)) => (Some(p.to_string()), l.to_string()),
-                None => (None, aname.clone()),
-            };
+            let (aprefix, alocal) = self.qualified_name(&aname)?;
             if aprefix.as_deref() == Some("xmlns") || aname == "xmlns" {
                 let p = if aname == "xmlns" {
                     String::new()
                 } else {
                     alocal.clone()
                 };
+                if p == "xmlns" || avalue == XMLNS_NS || (p == "xml") != (avalue == XML_NS)
+                    || !p.is_empty() && avalue.is_empty()
+                {
+                    return self.err("invalid XML namespace declaration");
+                }
                 ns_decls.push((p, avalue.clone()));
             }
             if raw_attrs
@@ -606,12 +668,16 @@ impl<'a> Parser<'a> {
         self.ns_scopes.push(ns_decls);
 
         let mut attrs: Vec<donnatella_dom::Attribute> = Vec::new();
+        let mut names = HashSet::new();
         for (aprefix, alocal, avalue) in raw_attrs {
-            let ans = if aprefix.as_deref() == Some("xmlns") {
+            let ans = if aprefix.as_deref() == Some("xmlns") || aprefix.is_none() && alocal == "xmlns" {
                 Some(Namespace::Xmlns)
             } else {
                 self.resolve_ns(aprefix.as_deref(), true)?
             };
+            if !names.insert((ans.clone(), alocal.clone())) {
+                return self.err("duplicate expanded attribute name");
+            }
             attrs.push(donnatella_dom::Attribute {
                 name: alocal,
                 prefix: aprefix,
@@ -672,7 +738,7 @@ impl<'a> Parser<'a> {
             } else if self.starts_with("<![CDATA[") {
                 let data = self.parse_cdata()?;
                 let parent = *self.stack.last().unwrap();
-                let t = self.doc.create_text(&data);
+                let t = self.doc.create_cdata(&data);
                 self.doc.append_child(parent, t);
             } else if self.starts_with("<?") {
                 let pi = self.parse_pi()?;

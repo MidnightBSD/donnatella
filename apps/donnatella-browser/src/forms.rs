@@ -170,7 +170,7 @@ fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
         {
             continue;
         }
-        if let NodeKind::Text { data } = doc.kind(descendant) {
+        if let NodeKind::Text { data } | NodeKind::Cdata { data } = doc.kind(descendant) {
             if let Some(direction) = direction_from_text(data) {
                 return Some(direction);
             }

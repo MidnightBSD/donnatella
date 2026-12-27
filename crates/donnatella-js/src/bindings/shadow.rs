@@ -48,9 +48,9 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
     }
     super::install_move_before(&fragment, ctx)?;
     install_method(&fragment, "getElementById", 1, get_element_by_id, ctx)?;
-    for object in [&node, document] {
-        install_method(object, "getRootNode", 0, get_root_node, ctx)?;
-    }
+    install_method(&node, "getRootNode", 0, get_root_node, ctx)?;
+    let document_proto = document.prototype().expect("Document prototype");
+    install_method(&document_proto, "getRootNode", 0, get_root_node, ctx)?;
     install_method(&element, "attachShadow", 1, attach_shadow, ctx)?;
     let array = ctx.intrinsics().constructors().array().constructor();
     let array_from = array.get(js_string!("from"), ctx)?.as_callable().expect("Array.from");

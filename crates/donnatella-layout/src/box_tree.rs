@@ -2858,7 +2858,7 @@ fn applet_alternate_text(doc: &Document, node: NodeId) -> Option<&str> {
     }
     let alt = doc.get_attribute(node, "alt").filter(|alt| !alt.is_empty())?;
     let has_content = doc.children(node).iter().copied().any(|child| match doc.kind(child) {
-        NodeKind::Text { data } => !data.chars().all(is_collapsible_space),
+        NodeKind::Text { data } | NodeKind::Cdata { data } => !data.chars().all(is_collapsible_space),
         NodeKind::Element { .. } => !doc.is_html_element(child, "param"),
         _ => false,
     });
@@ -2952,7 +2952,7 @@ fn build_children_with(
         let font = &parent.font;
         let color = parent.color;
         match doc.kind(child) {
-            NodeKind::Text { data } => {
+            NodeKind::Text { data } | NodeKind::Cdata { data } => {
                 if !data.is_empty() {
                     let mut text_font = font.clone();
                     let mut color = color;

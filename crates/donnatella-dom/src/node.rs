@@ -77,6 +77,9 @@ pub enum NodeKind {
     Text {
         data: String,
     },
+    Cdata {
+        data: String,
+    },
     Comment {
         data: String,
     },

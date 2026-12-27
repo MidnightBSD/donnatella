@@ -62,6 +62,7 @@ pub struct Document {
     pub quirks_mode: QuirksMode,
     /// Whether this document was parsed as XML rather than HTML.
     pub is_xml: bool,
+    pub content_type: Option<&'static str>,
     pub character_encoding: &'static str,
     /// Enable legacy behavior for HTML4 and XHTML 1.0 Transitional/Frameset documents.
     pub legacy_html_compatibility: bool,
@@ -123,6 +124,7 @@ impl Document {
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
             is_xml: false,
+            content_type: None,
             character_encoding: "UTF-8",
             legacy_html_compatibility: false,
             container_frame_margin_width: None,
@@ -239,6 +241,10 @@ impl Document {
         self.alloc(NodeKind::Text {
             data: data.to_string(),
         })
+    }
+
+    pub fn create_cdata(&mut self, data: &str) -> NodeId {
+        self.alloc(NodeKind::Cdata { data: data.to_owned() })
     }
 
     pub fn create_comment(&mut self, data: &str) -> NodeId {
@@ -462,7 +468,7 @@ impl Document {
                     return Err(MoveError::HierarchyRequest);
                 }
             }
-            NodeKind::Text { .. } if parent != DOCUMENT_NODE => {}
+            NodeKind::Text { .. } | NodeKind::Cdata { .. } if parent != DOCUMENT_NODE => {}
             NodeKind::Comment { .. } | NodeKind::ProcessingInstruction { .. } => {}
             _ => return Err(MoveError::HierarchyRequest),
         }
@@ -979,7 +985,7 @@ impl Document {
     }
 
     fn collect_text(&self, id: NodeId, out: &mut String) {
-        if let NodeKind::Text { data } = self.kind(id) {
+        if let NodeKind::Text { data } | NodeKind::Cdata { data } = self.kind(id) {
             out.push_str(data);
         }
         for &c in &self.arena[id as usize].children {
@@ -990,14 +996,14 @@ impl Document {
     /// Concatenated data of the node's immediate text children.
     pub fn child_text_content(&self, id: NodeId) -> String {
         self.children(id).iter().filter_map(|&child| match self.kind(child) {
-            NodeKind::Text { data } => Some(data.as_str()),
+            NodeKind::Text { data } | NodeKind::Cdata { data } => Some(data.as_str()),
             _ => None,
         }).collect()
     }
 
     pub fn character_data(&self, id: NodeId) -> Option<&str> {
         match self.kind(id) {
-            NodeKind::Text { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => Some(data),
+            NodeKind::Text { data } | NodeKind::Cdata { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => Some(data),
             _ => None,
         }
     }
@@ -1055,7 +1061,7 @@ impl Document {
     /// Replace character data or replace an element's children with one text node.
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
         match &mut self.arena[id as usize].kind {
-            NodeKind::Text { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => {
+            NodeKind::Text { data } | NodeKind::Cdata { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => {
                 *data = text.to_owned();
                 return;
             }

@@ -252,6 +252,7 @@ enum Collection {
     NamedFormControls(String),
     NamedFormImages(String),
     Classes(Vec<String>),
+    QualifiedTag { namespace: String, local: String },
 }
 
 enum CollectionProperty {
@@ -300,6 +301,12 @@ impl Collection {
             return descendant_elements(doc, root).into_iter().filter(|&node| match self {
                 Self::Forms => doc.is_html_element(node, "form"),
                 _ => doc.is_listed_form_control(node),
+            }).collect();
+        }
+        if let Self::QualifiedTag { namespace, local } = self {
+            return descendant_elements(doc, root).into_iter().filter(|&node| {
+                (namespace == "*" || doc.element_namespace(node).is_some_and(|name| name.as_str() == namespace))
+                    && (local == "*" || doc.element_name(node) == Some(local))
             }).collect();
         }
         if let Self::Classes(classes) = self {
@@ -695,6 +702,10 @@ fn set_radio_list_value(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
 
 fn is_html_space(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+pub(super) fn tag_collection_ns(cap: &ElCap, namespace: String, local: String, ctx: &mut Context) -> JsResult2<JsValue> {
+    new_collection(cap, Collection::QualifiedTag { namespace, local }, ctx)
 }
 
 pub(super) fn class_collection(cap: &ElCap, name: &str, ctx: &mut Context) -> JsResult2<JsValue> {
