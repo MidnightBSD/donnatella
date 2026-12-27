@@ -12,6 +12,7 @@ use donnatella_dom::{Document, NodeId, ShadowMode, DOCUMENT_NODE};
 use crate::bindings::{NodeIdentity, RelatedEvent, node_location};
 use crate::host::DomHost;
 use crate::toggle_event::ToggleEvent;
+use crate::bindings::command_event::CommandEventData;
 use crate::hashchange::WINDOW_TARGET;
 
 /// A user action to report to the page.
@@ -443,10 +444,22 @@ pub(crate) fn dispatch_object(
     let related = event.downcast_ref::<RelatedEvent>()
         .map_or_else(JsValue::null, |data| data.related.borrow().clone());
     let EventPath { steps, members, clear_targets } = event_path(host, node, &kind, composed, related, ctx)?;
+    // Freeze source retargeting before any listener can move the source.
+    let command_source = event.downcast_ref::<CommandEventData>().map(|data| data.source.clone());
+    let sources = if let Some(source) = &command_source {
+        members.iter().map(|member| retarget_event_value(source.clone(), &member.receiver, ctx))
+            .collect::<JsResult<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let final_source = command_source.map(|source| retarget_event_value(source, &JsValue::null(), ctx)).transpose()?;
     let active = ActiveDispatch { event: event.clone(), path: members, current: 0, stop_immediately: false };
     active_events(ctx).0.borrow_mut().push(active);
-    let result = invoke_path(ctx, host, &steps, event, &kind, bubbles);
+    let result = invoke_path(ctx, host, &steps, event, &kind, bubbles, &sources);
     active_events(ctx).0.borrow_mut().pop();
+    if let Some(command) = event.downcast_ref::<CommandEventData>() {
+        *command.dispatched_source.borrow_mut() = final_source;
+    }
     if clear_targets {
         set_target(event, JsValue::null(), ctx)?;
         set_related(event, JsValue::null());
@@ -466,7 +479,7 @@ fn active_events(ctx: &Context) -> &ActiveEvents {
 
 fn invoke_path(
     ctx: &mut Context, host: &Rc<DomHost>, steps: &[PathStep], event: &JsObject,
-    kind: &str, bubbles: bool,
+    kind: &str, bubbles: bool, command_sources: &[JsValue],
 ) -> JsResult<()> {
     for capture in [true, false] {
         for offset in 0..steps.len() {
@@ -480,6 +493,9 @@ fn invoke_path(
                 entry.current = index;
                 entry.path[index].receiver.clone()
             };
+            if let Some(command) = event.downcast_ref::<CommandEventData>() {
+                *command.dispatched_source.borrow_mut() = command_sources.get(index).cloned();
+            }
             set_target(event, step.target.clone(), ctx)?;
             set_related(event, step.related.clone());
             let phase = if step.at_target { 2 } else if capture { 1 } else { 3 };

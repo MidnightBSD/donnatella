@@ -4,6 +4,8 @@
 pub(crate) mod metadata;
 mod output;
 mod hyperlink;
+pub(crate) mod command;
+pub(crate) mod command_event;
 mod token_list;
 pub(crate) mod table;
 pub(crate) mod text_tracks;
@@ -67,6 +69,8 @@ pub(crate) struct NodeIdentity {
     location: RefCell<NodeLocation>,
     pub(crate) constructing_entry_list: Cell<bool>,
     click_in_progress: Cell<bool>,
+    pub(crate) dialog_toggle_source: RefCell<Option<ElementCapture>>,
+    pub(crate) command_target: RefCell<Option<(u64, std::rc::Weak<NodeIdentity>)>>,
 }
 
 #[derive(Clone)]
@@ -77,7 +81,7 @@ pub(crate) struct NodeLocation {
 
 impl NodeIdentity {
     pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
-        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false) }
+        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false), dialog_toggle_source: RefCell::new(None), command_target: RefCell::new(None) }
     }
     pub(crate) fn relocate(&self, host: Rc<DomHost>, node: NodeId) {
         *self.location.borrow_mut() = NodeLocation { host, node };
@@ -856,6 +860,7 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
             accessor("readOnly", el_get_read_only, Some(el_set_read_only))?;
         }
         accessor("checked", el_get_checked, Some(el_set_checked))?;
+        accessor("oncommand", command_event::get_handler, Some(command_event::set_handler))?;
         if is_dialog {
             accessor("onclose", el_get_dialog_close, Some(el_set_dialog_close))?;
             accessor("oncancel", el_get_dialog_cancel, Some(el_set_dialog_cancel))?;
@@ -1827,6 +1832,7 @@ fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     if let Some(node) = form {
         output::reset_form(&ElCap::new(cap.host.clone(), node), ctx)?;
     } else {
+        command::activate(cap, ctx)?;
         let mut doc = cap.host.doc.borrow_mut();
         if let Some(details) = doc.summary_details(cap.node) {
             doc.toggle_details(details);
@@ -2240,7 +2246,7 @@ fn install_dialog_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult
     ], ctx)
 }
 
-fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue> {
+fn show_dialog(cap: &ElCap, modal: bool, source: Option<&ElCap>, ctx: &mut Context) -> JsResult2<JsValue> {
     let can_show = cap.host.doc.borrow().can_show_dialog(cap.node, modal)
         .map_err(|message| crate::dom_exception::new_error("InvalidStateError", message, ctx))?;
     if !can_show {
@@ -2251,7 +2257,7 @@ fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue
             "InvalidStateError", "A modal dialog requires an active document.", ctx,
         ));
     }
-    if !crate::toggle_event::fire(&cap.host, cap.node, "beforetoggle", false, true, true, ctx)? {
+    if !crate::toggle_event::fire(&cap.host, cap.node, "beforetoggle", (false, true, true), source, ctx)? {
         return Ok(JsValue::undefined());
     }
     let cap = cap.capture().resolved();
@@ -2266,16 +2272,17 @@ fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue
             .map_err(|message| crate::dom_exception::new_error("InvalidStateError", message, ctx))?;
     }
     cap.host.mark_dirty();
+    *cap.identity.dialog_toggle_source.borrow_mut() = source.map(ElCap::capture);
     crate::focus::dialog_opened(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
 
 fn el_dialog_show(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    show_dialog(cap, false, ctx)
+    show_dialog(cap, false, None, ctx)
 }
 
 fn el_dialog_show_modal(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    show_dialog(cap, true, ctx)
+    show_dialog(cap, true, None, ctx)
 }
 
 fn el_dialog_close(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -2300,6 +2307,12 @@ fn dialog_result(args: &[JsValue], ctx: &mut Context) -> JsResult2<Option<String
 pub(crate) fn request_dialog_close(
     host: &Rc<DomHost>, node: NodeId, result: Option<String>, ctx: &mut Context,
 ) -> JsResult2<bool> {
+    request_dialog_close_from(host, node, result, None, ctx)
+}
+
+fn request_dialog_close_from(
+    host: &Rc<DomHost>, node: NodeId, result: Option<String>, source: Option<&ElCap>, ctx: &mut Context,
+) -> JsResult2<bool> {
     if !host.has_browsing_context.get() {
         return Ok(false);
     }
@@ -2321,20 +2334,27 @@ pub(crate) fn request_dialog_close(
     if canceled? || !host.doc.borrow().is_connected(node) {
         return Ok(false);
     }
-    close_dialog(&ElCap::new(host.clone(), node), result, ctx)
+    close_dialog_from(&ElCap::new(host.clone(), node), result, source, ctx)
 }
 
 pub(crate) fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Context) -> JsResult2<bool> {
+    close_dialog_from(cap, result, None, ctx)
+}
+
+fn close_dialog_from(
+    cap: &ElCap, result: Option<String>, source: Option<&ElCap>, ctx: &mut Context,
+) -> JsResult2<bool> {
     if !cap.host.doc.borrow().has_attribute(cap.node, "open") {
         return Ok(false);
     }
-    crate::toggle_event::fire(&cap.host, cap.node, "beforetoggle", true, false, false, ctx)?;
+    crate::toggle_event::fire(&cap.host, cap.node, "beforetoggle", (true, false, false), source, ctx)?;
     let cap = cap.capture().resolved();
     let was_modal = cap.host.doc.borrow().is_modal_dialog(cap.node);
     if !cap.host.doc.borrow_mut().close_dialog(cap.node, result) {
         return Ok(false);
     }
     cap.host.mark_dirty();
+    *cap.identity.dialog_toggle_source.borrow_mut() = source.map(ElCap::capture);
     crate::focus::dialog_closed(&cap.host, cap.node, was_modal, ctx)?;
     let callback = NativeFunction::from_copy_closure_with_captures(
         |_, _, cap: &ElementCapture, ctx| {
@@ -3395,6 +3415,7 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
     crate::events::install_methods(&event_proto, ctx)?;
     crate::events::install_window_event(ctx)?;
     ui_events::install(ctx, cap, &event_proto)?;
+    command_event::install(ctx, cap, &event_proto)?;
     ctx.realm().host_defined_mut().insert(EventPrototypes { event: event_proto, custom: custom_proto, form_data: form_data_proto });
     Ok(())
 }
@@ -3513,6 +3534,9 @@ fn initialize_event(
     )?;
     let trusted = if ev.is::<FormDataEventData>() {
         let get = nf(NativeFunction::from_fn_ptr(formdata_event_is_trusted), ctx);
+        PropertyDescriptor::builder().get(get).enumerable(true).build()
+    } else if ev.is::<command_event::CommandEventData>() {
+        let get = nf(NativeFunction::from_fn_ptr(command_event::get_is_trusted), ctx);
         PropertyDescriptor::builder().get(get).enumerable(true).build()
     } else {
         PropertyDescriptor::builder().value(trusted).enumerable(true).build()

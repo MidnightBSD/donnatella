@@ -37,6 +37,7 @@ pub struct Document {
     activated_object_declarations: BTreeSet<NodeId>,
     object_nodes: BTreeSet<NodeId>,
     object_resource_revisions: BTreeMap<NodeId, u64>,
+    commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
     pub(crate) text_track_modes: BTreeMap<NodeId, crate::TextTrackMode>,
@@ -117,6 +118,7 @@ impl Document {
             activated_object_declarations: BTreeSet::new(),
             object_nodes: BTreeSet::new(),
             object_resource_revisions: BTreeMap::new(),
+            commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
             text_track_modes: BTreeMap::new(),
@@ -243,6 +245,18 @@ impl Document {
     /// Whether this ID identifies a node still owned by this document.
     pub fn is_live_node(&self, id: NodeId) -> bool {
         self.arena.get(id as usize).is_some_and(|node| !matches!(node.kind, NodeKind::Transferred))
+    }
+
+    /// Mutation generation of a button's commandfor content attribute.
+    pub fn commandfor_revision(&self, node: NodeId) -> u64 {
+        self.commandfor_revisions.get(&node).copied().unwrap_or_default()
+    }
+
+    fn bump_commandfor_revision(&mut self, node: NodeId) {
+        if self.is_html_element(node, "button") {
+            let revision = self.commandfor_revisions.entry(node).or_default();
+            *revision = revision.wrapping_add(1);
+        }
     }
 
     /// Generation of an object resource and its connection to this document.
@@ -910,6 +924,9 @@ impl Document {
             if let Some(revision) = source.object_resource_revisions.remove(&id) {
                 self.object_resource_revisions.insert(mapped, revision);
             }
+            if let Some(revision) = source.commandfor_revisions.remove(&id) {
+                self.commandfor_revisions.insert(mapped, revision);
+            }
             if source.text_track_nodes.remove(&id) {
                 self.text_track_nodes.insert(mapped);
             }
@@ -1072,6 +1089,7 @@ impl Document {
             });
             (false, true)
         };
+        if null_namespace && name_lc == "commandfor" { self.bump_commandfor_revision(id); }
         if null_namespace && matches!(name_lc.as_str(), "data" | "type") {
             self.bump_object_resource_revision(id);
         }
@@ -1097,6 +1115,7 @@ impl Document {
             false
         };
         if let Some(slots) = slots {
+            if name == "commandfor" { self.bump_commandfor_revision(id); }
             if matches!(name.as_str(), "data" | "type") {
                 self.bump_object_resource_revision(id);
             }
@@ -1173,6 +1192,7 @@ impl Document {
         if let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind {
             if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
                 let removed = attributes.remove(pos);
+                if removed.namespace.is_none() && removed.name == "commandfor" { self.bump_commandfor_revision(id); }
                 if removed.namespace.is_none() && matches!(removed.name.as_str(), "data" | "type") {
                     self.bump_object_resource_revision(id);
                 }

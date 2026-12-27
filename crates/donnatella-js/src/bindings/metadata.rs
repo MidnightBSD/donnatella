@@ -701,6 +701,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             continue;
         }
         let prototype = &prototypes[interface as usize];
+        if interface == Interface::Button {
+            super::command::install(prototype, ctx)?;
+        }
         if interface == Interface::Form {
             super::install_form_prototype(prototype, ctx)?;
         } else if interface == Interface::Input {

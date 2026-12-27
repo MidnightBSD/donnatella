@@ -285,6 +285,7 @@ impl State {
         if self.cancel_form_default(engine, node) {
             return Some(Effect::None);
         }
+        let _ = engine.activate_button_command(node);
         self.sync_script_values(engine);
         let form = {
             let doc = engine.host.doc.borrow();

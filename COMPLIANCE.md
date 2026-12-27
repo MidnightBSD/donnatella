@@ -5,6 +5,15 @@ test suite, what passes, and what is known to deviate. Renderings were made
 headlessly with `donnatella-dump --render` (cairo/pango) and pixel-checked with
 ImageMagick; expected colors counted with a 6% fuzz tolerance.
 
+## HTML 4.01 element inventory
+
+A parse-and-serialize audit exercised 91 HTML 4.01 element names across
+Strict, Transitional, and Frameset fixtures. All 91 were handled in HTML4,
+HTML5, and XHTML parsing modes. The HTML4 parser expanded the historical
+`isindex` element into a form, and the other modes retained the element.
+The 273 fixtures count parser coverage. Behavioral and rendering coverage
+is tracked by feature below.
+
 ## Acid tests (https://acidtests.org/)
 
 | Test | Result |
@@ -2150,6 +2159,17 @@ matched 23. Both new matches cover border gaps.
   lookups, equivalent child insertion calls, and isolated dialog test cases.
   The five failures in that run depended on `DOMParser`,
   `MutationObserver`, or popover behavior.
+- Buttons reflect `command` and `commandForElement`. Custom commands and
+  supported built-in commands dispatch cancelable `CommandEvent` objects.
+  The event source is retargeted at shadow boundaries. Dialog commands
+  open modal dialogs, close them, or request a cancelable close. The
+  invoking button is the source of the dialog's `beforetoggle` and
+  `toggle` events. Popover actions and native commands in embedded
+  documents with scripting disabled remain open. At WPT revision
+  `078ddfbdf`, 258 of 281 cases across nine command fixtures passed in the
+  local assertion harness with explicit ID lookups. The 23 failures hit
+  unsupported popover APIs or SVG elements that expose an HTML prototype.
+  [HTML button command behavior](https://html.spec.whatwg.org/multipage/form-elements.html#the-button-element).
 - `show()` and `showModal()` run autofocus and focus delegation through
   eligible descendants and nested `delegatesFocus` hosts. Document and
   shadow-root `activeElement` expose the focused element at the appropriate

@@ -296,7 +296,9 @@ impl JsEngine {
                 if !host.doc.borrow().is_live_node(node) {
                     continue;
                 }
-                toggle_event::fire(&host, node, "toggle", old, new, false, &mut self.ctx)?;
+                let identity = host.node_identity(node);
+                let source = identity.dialog_toggle_source.borrow_mut().take().map(|source| source.resolved());
+                toggle_event::fire(&host, node, "toggle", (old, new, false), source.as_ref(), &mut self.ctx)?;
                 toggle_count += 1;
                 self.ctx.run_jobs()?;
             }
@@ -834,6 +836,12 @@ impl JsEngine {
         *self.host.link_activation.borrow_mut() = Some(activate);
     }
 
+    /// Run a button's command behavior after a native click is accepted.
+    pub fn activate_button_command(&mut self, node: NodeId) -> JsResult<()> {
+        let cap = bindings::ElCap::new(self.host.clone(), node);
+        bindings::command::activate(&cap, &mut self.ctx)
+    }
+
     /// Record activation from a native input event.
     pub fn notify_user_activation(&self, input_time: Instant) {
         self.host.activation_time.set(Some(input_time));
@@ -1090,6 +1098,9 @@ pub fn dispatch_event_object(
     }
     if let Some(formdata) = event.downcast_ref::<bindings::FormDataEventData>() {
         formdata.trusted.set(false);
+    }
+    if let Some(command) = event.downcast_ref::<bindings::command_event::CommandEventData>() {
+        command.trusted.set(false);
     }
     let target = if window { hashchange::WINDOW_TARGET } else { node };
     events::dispatch_object(ctx, host, target, event)

@@ -195,6 +195,15 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
             || reset_form(&engine.host.doc.borrow()) != reset;
     }
     let before = submission(&engine.host.doc.borrow());
+    if implicit.is_none() && before.is_none() {
+        let control = {
+            let doc = engine.host.doc.borrow();
+            target.filter(|&node| visible_target(&doc, node)).and_then(|node| hit_control(&doc, node))
+        };
+        if let Some(control) = control {
+            let _ = engine.activate_button_command(control);
+        }
+    }
     if implicit.is_some_and(|(_, expected)| before != Some(expected)) {
         return true;
     }
