@@ -14,9 +14,10 @@ use super::super::{
     Cap, EventPrototypes, event_options, initialize_event, listener_capture, listener_once,
 };
 use super::{
-    Context, ElCap, Finalize, FunctionObjectBuilder, GcRefCell, JsData, JsNativeError, JsObject,
-    JsResult2, JsValue, List, NativeFunction, Trace, accessor, add_method, element_track,
-    install_event_constructor, js_string, list_target, media_list_for, track_object,
+    Context, Cue, ElCap, ElementCapture, Finalize, FunctionObjectBuilder, GcRefCell, JsData,
+    JsNativeError, JsObject, JsResult2, JsValue, List, NativeFunction, TextTrack, Trace, accessor,
+    add_method, element_track, install_event_constructor, js_string, list_target, media_list_for,
+    track_object,
 };
 
 #[derive(Trace, Finalize, JsData)]
@@ -56,7 +57,8 @@ impl Listeners {
 
 #[derive(Trace, Finalize)]
 struct Task {
-    list: JsObject,
+    target: JsObject,
+    element: Option<ElementCapture>,
     #[unsafe_ignore_trace]
     kind: &'static str,
     track: Option<JsObject>,
@@ -103,45 +105,71 @@ pub(super) fn install(prototype: &JsObject, cap: &Cap, ctx: &mut Context) -> JsR
         queue: GcRefCell::default(),
     });
 
+    install_target(
+        prototype,
+        cap,
+        &[
+            ("onaddtrack", "addtrack"),
+            ("onremovetrack", "removetrack"),
+            ("onchange", "change"),
+        ],
+        ctx,
+    )
+}
+
+pub(super) fn install_target(
+    prototype: &JsObject,
+    cap: &Cap,
+    handlers: &[(&str, &'static str)],
+    ctx: &mut Context,
+) -> JsResult2<()> {
     add_method(prototype, "addEventListener", 2, add_listener, ctx)?;
     add_method(prototype, "removeEventListener", 2, remove_listener, ctx)?;
-    add_method(prototype, "dispatchEvent", 1, dispatch_event, ctx)?;
-    for (attribute, kind) in [
-        ("onaddtrack", "addtrack"),
-        ("onremovetrack", "removetrack"),
-        ("onchange", "change"),
-    ] {
+    let native = NativeFunction::from_copy_closure_with_captures(dispatch_event, cap.clone());
+    let dispatcher = FunctionObjectBuilder::new(ctx.realm(), native)
+        .name(js_string!("dispatchEvent"))
+        .length(1)
+        .build();
+    prototype.define_property_or_throw(
+        js_string!("dispatchEvent"),
+        super::PropertyDescriptor::builder()
+            .value(dispatcher)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+        ctx,
+    )?;
+    for &(attribute, kind) in handlers {
         let get = NativeFunction::from_copy_closure(move |this, _, ctx| {
-            let target = list_target(this, ctx)?;
-            let data = target.downcast_ref::<List>().expect("list target");
-            let (_, listeners) = event_target(&data)?;
-            let entries = listeners.entries.borrow();
-            Ok(entries
-                .iter()
-                .find(|entry| entry.handler && entry.kind == kind)
-                .map_or_else(JsValue::null, |entry| entry.callback.clone()))
+            with_listeners(this, ctx, |listeners, _| {
+                let entries = listeners.entries.borrow();
+                Ok(entries
+                    .iter()
+                    .find(|entry| entry.handler && entry.kind == kind)
+                    .map_or_else(JsValue::null, |entry| entry.callback.clone()))
+            })
         });
         let set = NativeFunction::from_copy_closure(move |this, args, ctx| {
-            let target = list_target(this, ctx)?;
-            let data = target.downcast_ref::<List>().expect("list target");
-            let (_, listeners) = event_target(&data)?;
-            let callback = args.first().filter(|value| value.as_callable().is_some());
-            let mut entries = listeners.entries.borrow_mut();
-            let prior = entries
-                .iter()
-                .position(|entry| entry.handler && entry.kind == kind);
-            match (prior, callback) {
-                (Some(index), Some(callback)) => entries[index].callback = callback.clone(),
-                (Some(index), None) => {
-                    entries.remove(index);
+            with_listeners(this, ctx, |listeners, _| {
+                let callback = args.first().filter(|value| value.as_callable().is_some());
+                let mut entries = listeners.entries.borrow_mut();
+                let prior = entries
+                    .iter()
+                    .position(|entry| entry.handler && entry.kind == kind);
+                match (prior, callback) {
+                    (Some(index), Some(callback)) => entries[index].callback = callback.clone(),
+                    (Some(index), None) => {
+                        entries.remove(index);
+                    }
+                    (None, Some(callback)) => {
+                        drop(entries);
+                        listeners.push(kind.into(), callback.clone(), false, false, true);
+                    }
+                    (None, None) => {}
                 }
-                (None, Some(callback)) => {
-                    drop(entries);
-                    listeners.push(kind.into(), callback.clone(), false, false, true);
-                }
-                (None, None) => {}
-            }
-            Ok(JsValue::undefined())
+                Ok(JsValue::undefined())
+            })
         });
         accessor(prototype, attribute, get, Some(set), ctx)?;
     }
@@ -186,108 +214,133 @@ fn construct_track_event(
     Ok(event.into())
 }
 
-fn event_target(data: &List) -> JsResult2<(ElCap, &Listeners)> {
+fn list_listeners(data: &List) -> JsResult2<&Listeners> {
     match data {
-        List::Tracks {
-            media, listeners, ..
-        } => Ok((media.resolved(), listeners)),
+        List::Tracks { listeners, .. } => Ok(listeners),
         List::Cues { .. } => Err(JsNativeError::typ()
             .with_message("Expected a TextTrackList")
             .into()),
     }
 }
 
-fn add_listener(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+fn with_listeners<T>(
+    this: &JsValue,
+    ctx: &mut Context,
+    run: impl FnOnce(&Listeners, &mut Context) -> JsResult2<T>,
+) -> JsResult2<T> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a text track event target"))?;
+    if let Some(cue) = object.downcast_ref::<Cue>() {
+        return run(&cue.listeners, ctx);
+    }
+    if let Some(track) = object.downcast_ref::<TextTrack>() {
+        return run(&track.listeners, ctx);
+    }
     let target = list_target(this, ctx)?;
     let data = target.downcast_ref::<List>().expect("list target");
-    let (_, listeners) = event_target(&data)?;
-    let kind = super::super::arg_string(args, 0, ctx)?;
-    let Some(callback) = args.get(1).filter(|value| value.is_object()) else {
-        return Ok(JsValue::undefined());
-    };
-    let capture = listener_capture(args.get(2), ctx)?;
-    let once = listener_once(args.get(2), ctx)?;
-    if !listeners.entries.borrow().iter().any(|entry| {
-        !entry.handler
-            && entry.kind == kind
-            && entry.capture == capture
-            && &entry.callback == callback
-    }) {
-        listeners.push(kind, callback.clone(), capture, once, false);
-    }
-    Ok(JsValue::undefined())
+    let listeners = list_listeners(&data)?;
+    run(listeners, ctx)
+}
+
+fn add_listener(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    with_listeners(this, ctx, |listeners, ctx| {
+        let kind = super::super::arg_string(args, 0, ctx)?;
+        let Some(callback) = args.get(1).filter(|value| value.is_object()) else {
+            return Ok(JsValue::undefined());
+        };
+        let capture = listener_capture(args.get(2), ctx)?;
+        let once = listener_once(args.get(2), ctx)?;
+        if !listeners.entries.borrow().iter().any(|entry| {
+            !entry.handler
+                && entry.kind == kind
+                && entry.capture == capture
+                && &entry.callback == callback
+        }) {
+            listeners.push(kind, callback.clone(), capture, once, false);
+        }
+        Ok(JsValue::undefined())
+    })
 }
 
 fn remove_listener(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let target = list_target(this, ctx)?;
-    let data = target.downcast_ref::<List>().expect("list target");
-    let (_, listeners) = event_target(&data)?;
-    let kind = super::super::arg_string(args, 0, ctx)?;
-    if let Some(callback) = args.get(1) {
-        let capture = listener_capture(args.get(2), ctx)?;
-        listeners.entries.borrow_mut().retain(|entry| {
-            entry.handler
-                || entry.kind != kind
-                || entry.capture != capture
-                || &entry.callback != callback
-        });
-    }
-    Ok(JsValue::undefined())
+    with_listeners(this, ctx, |listeners, ctx| {
+        let kind = super::super::arg_string(args, 0, ctx)?;
+        if let Some(callback) = args.get(1) {
+            let capture = listener_capture(args.get(2), ctx)?;
+            listeners.entries.borrow_mut().retain(|entry| {
+                entry.handler
+                    || entry.kind != kind
+                    || entry.capture != capture
+                    || &entry.callback != callback
+            });
+        }
+        Ok(JsValue::undefined())
+    })
 }
 
-fn dispatch_event(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let list = this
+fn dispatch_event(
+    this: &JsValue,
+    args: &[JsValue],
+    cap: &Cap,
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let target = this
         .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("Expected a TextTrackList"))?;
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a text track event target"))?;
     let event = args
         .first()
         .and_then(JsValue::as_object)
         .ok_or_else(|| JsNativeError::typ().with_message("Expected an Event"))?;
-    Ok(dispatch(&list, &event, ctx)?.into())
+    Ok(dispatch(&cap.host, &target, &event, ctx)?.into())
 }
 
-fn dispatch(list: &JsObject, event: &JsObject, ctx: &mut Context) -> JsResult2<bool> {
-    let target = list_target(&list.clone().into(), ctx)?;
-    let data = target.downcast_ref::<List>().expect("list target");
-    let (media, listeners) = event_target(&data)?;
-    let receiver = list.clone().into();
-    events::dispatch_at_target(ctx, list, event, |capture, kind, ctx| {
-        let ids: Vec<_> = listeners
-            .entries
-            .borrow()
-            .iter()
-            .filter(|entry| entry.kind == kind && entry.capture == capture)
-            .map(|entry| entry.id)
-            .collect();
-        for id in ids {
-            if events::immediate_propagation_stopped(ctx) {
-                break;
-            }
-            let (callback, handler) = {
-                let mut entries = listeners.entries.borrow_mut();
-                let Some(index) = entries.iter().position(|entry| entry.id == id) else {
-                    continue;
+fn dispatch(
+    host: &Rc<DomHost>,
+    target: &JsObject,
+    event: &JsObject,
+    ctx: &mut Context,
+) -> JsResult2<bool> {
+    let receiver: JsValue = target.clone().into();
+    with_listeners(&receiver, ctx, |listeners, ctx| {
+        events::dispatch_at_target(ctx, target, event, |capture, kind, ctx| {
+            let ids: Vec<_> = listeners
+                .entries
+                .borrow()
+                .iter()
+                .filter(|entry| entry.kind == kind && entry.capture == capture)
+                .map(|entry| entry.id)
+                .collect();
+            for id in ids {
+                if events::immediate_propagation_stopped(ctx) {
+                    break;
+                }
+                let (callback, handler) = {
+                    let mut entries = listeners.entries.borrow_mut();
+                    let Some(index) = entries.iter().position(|entry| entry.id == id) else {
+                        continue;
+                    };
+                    let entry = &entries[index];
+                    let result = (entry.callback.clone(), entry.handler);
+                    if entry.once {
+                        entries.remove(index);
+                    }
+                    result
                 };
-                let entry = &entries[index];
-                let result = (entry.callback.clone(), entry.handler);
-                if entry.once {
-                    entries.remove(index);
+                match events::call_listener(&callback, &receiver, event, ctx) {
+                    Ok(value)
+                        if handler
+                            && value.as_boolean() == Some(false)
+                            && event.get(js_string!("cancelable"), ctx)?.to_boolean() =>
+                    {
+                        event.set(js_string!("defaultPrevented"), true, true, ctx)?;
+                    }
+                    Ok(_) => {}
+                    Err(error) => crate::report_error(host, ctx, &error),
                 }
-                result
-            };
-            match events::call_listener(&callback, &receiver, event, ctx) {
-                Ok(value)
-                    if handler
-                        && value.as_boolean() == Some(false)
-                        && event.get(js_string!("cancelable"), ctx)?.to_boolean() =>
-                {
-                    event.set(js_string!("defaultPrevented"), true, true, ctx)?;
-                }
-                Ok(_) => {}
-                Err(error) => crate::report_error(&media.host, ctx, &error),
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })
 }
 
@@ -301,10 +354,29 @@ pub(super) fn enqueue(list: JsObject, kind: &'static str, track: Option<JsObject
     if kind != "change"
         || !queue
             .iter()
-            .any(|task| task.kind == kind && task.list == list)
+            .any(|task| task.kind == kind && task.target == list)
     {
-        queue.push_back(Task { list, kind, track });
+        queue.push_back(Task {
+            target: list,
+            element: None,
+            kind,
+            track,
+        });
     }
+}
+
+pub(super) fn enqueue_cue_event(
+    target: JsObject,
+    element: Option<ElementCapture>,
+    kind: &'static str,
+    ctx: &Context,
+) {
+    tasks(ctx).queue.borrow_mut().push_back(Task {
+        target,
+        element,
+        kind,
+        track: None,
+    });
 }
 
 pub(super) fn mode_changed(media: ElCap, ctx: &mut Context) -> JsResult2<()> {
@@ -348,7 +420,7 @@ pub(crate) fn pending(ctx: &Context) -> bool {
     !tasks(ctx).queue.borrow().is_empty()
 }
 
-pub(crate) fn pump(ctx: &mut Context) -> JsResult2<usize> {
+pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<usize> {
     let count = tasks(ctx).queue.borrow().len();
     for _ in 0..count {
         let task = tasks(ctx)
@@ -356,10 +428,6 @@ pub(crate) fn pump(ctx: &mut Context) -> JsResult2<usize> {
             .borrow_mut()
             .pop_front()
             .expect("queued list event");
-        let target = list_target(&task.list.clone().into(), ctx)?;
-        let data = target.downcast_ref::<List>().expect("list target");
-        let (media, _) = event_target(&data)?;
-        drop(data);
         let event = if let Some(track) = &task.track {
             JsObject::from_proto_and_data(
                 tasks(ctx).track_event.clone(),
@@ -375,15 +443,22 @@ pub(crate) fn pump(ctx: &mut Context) -> JsResult2<usize> {
                 .clone();
             JsObject::from_proto_and_data(prototype, boa_engine::builtins::object::OrdinaryObject)
         };
-        initialize_event(
-            &event,
-            ctx,
-            &media.host,
-            task.kind,
-            (false, false, false),
-            true,
-        )?;
-        dispatch(&task.list, &event, ctx)?;
+        initialize_event(&event, ctx, host, task.kind, (false, false, false), true)?;
+        dispatch(host, &task.target, &event, ctx)?;
+        if let Some(element) = &task.element {
+            let cap = element.resolved();
+            events::dispatch(
+                ctx,
+                &cap.host,
+                cap.node,
+                events::UiEvent {
+                    kind: task.kind,
+                    bubbles: false,
+                    cancelable: false,
+                },
+                events::EventDetail::None,
+            )?;
+        }
         ctx.run_jobs()?;
     }
     Ok(count)

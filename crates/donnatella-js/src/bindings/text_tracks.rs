@@ -2,6 +2,7 @@
 
 pub(crate) mod loading;
 mod cue_settings;
+pub(crate) mod playback;
 pub(crate) mod list_events;
 
 use std::cell::{Cell, RefCell};
@@ -43,6 +44,8 @@ struct TextTrack {
     cues: GcRefCell<Vec<JsObject>>,
     cue_list: GcRefCell<Option<JsObject>>,
     active_list: GcRefCell<Option<JsObject>>,
+    active_cues: GcRefCell<Vec<JsObject>>,
+    listeners: list_events::Listeners,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -54,6 +57,7 @@ struct Cue {
     text: GcRefCell<JsString>,
     id: GcRefCell<JsString>,
     pause_on_exit: Cell<bool>,
+    listeners: list_events::Listeners,
     #[unsafe_ignore_trace]
     settings: RefCell<donnatella_render::webvtt::CueSettings>,
     region: GcRefCell<Option<JsObject>>,
@@ -168,6 +172,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap) -> JsResult2<()> {
         ctx,
     )?;
     cue_settings::install(&cue, ctx)?;
+    list_events::install_target(&track, cap, &[("oncuechange", "cuechange")], ctx)?;
+    list_events::install_target(&cue_base, cap, &[("onenter", "enter"), ("onexit", "exit")], ctx)?;
+    playback::install(ctx);
     let media = Interface::Media
         .prototype(ctx)
         .expect("HTMLMediaElement prototype");
@@ -299,6 +306,8 @@ fn create_track(
             cues: GcRefCell::default(),
             cue_list: GcRefCell::default(),
             active_list: GcRefCell::default(),
+            active_cues: GcRefCell::default(),
+            listeners: Default::default(),
         },
     )
 }
@@ -548,11 +557,22 @@ fn list_members(target: &JsObject, ctx: &mut Context) -> JsResult2<Vec<JsObject>
         }
         List::Cues { track, active } => {
             let track = track.downcast_ref::<TextTrack>().expect("cue list owner");
-            if *active {
-                return Ok(Vec::new());
-            }
             let mut cues = track.cues.borrow().clone();
-            cues.sort_by(|first, second| {
+            if *active {
+                let active_cues = track.active_cues.borrow();
+                if track_mode(&track) == TextTrackMode::Disabled {
+                    return Ok(Vec::new());
+                }
+                cues.retain(|cue| active_cues.contains(cue));
+            }
+            sort_cues(&mut cues);
+            Ok(cues)
+        }
+    }
+}
+
+fn sort_cues(cues: &mut [JsObject]) {
+    cues.sort_by(|first, second| {
                 let a = first.downcast_ref::<Cue>().expect("text track cue");
                 let b = second.downcast_ref::<Cue>().expect("text track cue");
                 a.start
@@ -561,9 +581,6 @@ fn list_members(target: &JsObject, ctx: &mut Context) -> JsResult2<Vec<JsObject>
                     .expect("finite start")
                     .then_with(|| b.end.get().partial_cmp(&a.end.get()).expect("non-NaN end"))
             });
-            Ok(cues)
-        }
-    }
 }
 
 fn list_length(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
@@ -736,6 +753,7 @@ fn construct_cue(new_target: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
             text: GcRefCell::new(text),
             id: GcRefCell::default(),
             pause_on_exit: Cell::new(false),
+            listeners: Default::default(),
             settings: RefCell::default(),
             region: GcRefCell::default(),
             owner: GcRefCell::default(),

@@ -119,6 +119,8 @@ enum InboxMsg {
         request: Arc<media::Request>,
         bytes: Result<Vec<u8>, String>,
     },
+    #[cfg(feature = "media")]
+    PauseForCue { tab_id: usize, navigation: u64, request: Arc<media::Request> },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, navigation: u64, url: String },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
@@ -951,6 +953,14 @@ fn build_ui(app: &Application) {
                         });
                         status.set_label(&result.err().unwrap_or_else(|| "Playing media".into()));
                     }
+                    #[cfg(feature = "media")]
+                    InboxMsg::PauseForCue { tab_id, navigation, request } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }) {
+                            tab.webview.pause_for_cue(&request);
+                        }
+                    }
                     InboxMsg::FaviconLoaded { tab_id, navigation, icon } => {
                         let tab = tabs.borrow().iter().find(|tab| tab.id == tab_id).cloned();
                         if let Some(tab) = tab.filter(|tab| tab.page.borrow().navigation_seq == navigation) {
@@ -1051,10 +1061,38 @@ fn build_ui(app: &Application) {
     {
         let tabs = tabs.clone();
         let status = status.clone();
+        let mut previous = HashMap::<usize, (u64, media::ClockSample)>::new();
         glib::timeout_add_local(std::time::Duration::from_millis(24), move || {
-            for tab in tabs.borrow().iter() {
-                if let Err(error) = tab.webview.update_media() {
-                    status.set_label(&error);
+            let tabs = tabs.borrow();
+            previous.retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
+            for tab in tabs.iter() {
+                let sample = match tab.webview.update_media() {
+                    Ok(sample) => sample,
+                    Err(error) => {
+                        status.set_label(&error);
+                        None
+                    }
+                };
+                let page = tab.page.borrow();
+                let prior = previous.remove(&tab.id)
+                    .filter(|(navigation, _)| *navigation == page.navigation_seq)
+                    .map(|(_, sample)| sample);
+                let unchanged = match (&prior, &sample) {
+                    (Some(prior), Some(sample)) => prior.same_state(sample),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !unchanged {
+                    if let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) {
+                        let restart = match (&prior, &sample) {
+                            (Some(prior), Some(sample)) => !Arc::ptr_eq(&prior.request, &sample.request),
+                            _ => false,
+                        };
+                        let _ = live.sender.send(PageCmd::MediaClock(sample.clone(), restart));
+                    }
+                }
+                if let Some(sample) = sample {
+                    previous.insert(tab.id, (page.navigation_seq, sample));
                 }
             }
             glib::ControlFlow::Continue
@@ -1540,6 +1578,8 @@ struct RenderRequest {
 
 enum PageCmd {
     Render(RenderRequest),
+    #[cfg(feature = "media")]
+    MediaClock(Option<media::ClockSample>, bool),
     FragmentUrl(String),
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     /// Run the page's handlers, then let the UI do what was not canceled.
@@ -1674,6 +1714,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                         }
                         Ok(PageCmd::Activate(..) | PageCmd::RequestDialogClose(..)) => {}
+                        #[cfg(feature = "media")]
+                        Ok(PageCmd::MediaClock(..)) => {}
                         Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
                             dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action, input_time);
                         }
@@ -1821,6 +1863,24 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 match command {
                     Ok(PageCmd::Render(request)) => request,
+                    #[cfg(feature = "media")]
+                    Ok(PageCmd::MediaClock(sample, restart)) => {
+                        if restart || sample.is_none() {
+                            let _ = engine.update_media_cues(donnatella_dom::DOCUMENT_NODE, None, false, false);
+                        }
+                        if let Some(sample) = sample {
+                            if sample.request.current(&engine.host.doc.borrow()).is_some() {
+                                if engine.update_media_cues(sample.request.node, Some(sample.seconds), sample.playing, sample.ended).unwrap_or(false) {
+                                    inbox().lock().unwrap().push(InboxMsg::PauseForCue { tab_id, navigation, request: sample.request });
+                                }
+                            }
+                        }
+                        let _ = engine.pump_timers();
+                        report(&mut engine, tab_id, navigation);
+                        report_scripted_form(&engine, &submissions, tab_id, navigation);
+                        repaint |= engine.take_dirty();
+                        continue;
+                    }
                     Ok(PageCmd::FragmentUrl(url)) => {
                         engine.host.doc.borrow_mut().set_url(Some(url));
                         continue;

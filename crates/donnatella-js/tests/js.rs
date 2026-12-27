@@ -3813,3 +3813,46 @@ fn webvtt_reads_cue_settings_and_preserves_shared_region_identity() {
           c.snapToLines && Object.is(c.line, 0) && c.size === 90;
     "#).unwrap().to_boolean());
 }
+
+#[test]
+fn media_clock_updates_live_cues_dispatches_ordered_events_and_requests_pause() {
+    let mut engine = engine_with("<video id=v><track id=t></video>");
+    let video = engine.host.doc.borrow().get_element_by_id("v").unwrap();
+    engine.eval(r#"
+        const element = document.getElementById('t'), track = element.track;
+        const log = [];
+        track.mode = 'hidden';
+        const active = track.activeCues;
+        for (const [id, start, end] of [['a', 0.1, 0.2], ['b', 0.3, 0.4], ['c', 0.5, 1]]) {
+            const cue = new VTTCue(start, end, id);
+            cue.id = id;
+            cue.pauseOnExit = id === 'b';
+            cue.onenter = event => log.push(event.isTrusted && event.target === cue ? 'enter ' + id : 'bad');
+            cue.addEventListener('exit', () => log.push('exit ' + id), {once: true});
+            track.addCue(cue);
+        }
+        track.oncuechange = () => log.push('track ' + [...active].map(c => c.id).join(''));
+        element.oncuechange = () => log.push('element ' + [...active].map(c => c.id).join(''));
+    "#).unwrap();
+
+    assert!(!engine.update_media_cues(video, Some(0.0), true, false).unwrap());
+    assert!(!engine.update_media_cues(video, Some(0.15), true, false).unwrap());
+    engine.pump_timers().unwrap();
+    assert!(engine.eval("active === track.activeCues && active[0].id === 'a'").unwrap().to_boolean());
+
+    // One sample spans the complete second cue.
+    assert!(engine.update_media_cues(video, Some(0.6), true, false).unwrap());
+    engine.pump_timers().unwrap();
+    assert!(engine.eval(r#"
+        active.length === 1 && active[0].id === 'c' &&
+          log.join(',') === 'enter a,track a,element a,exit a,enter b,exit b,enter c,track c,element c'
+    "#).unwrap().to_boolean());
+
+    assert!(!engine.update_media_cues(video, Some(0.6), false, false).unwrap());
+    engine.pump_timers().unwrap();
+    assert!(engine.eval("active[0].id === 'c' && log.length === 9").unwrap().to_boolean());
+    assert!(!engine.update_media_cues(video, Some(1.0), false, true).unwrap());
+    engine.pump_timers().unwrap();
+    assert!(engine.eval("active.length === 0 && log.slice(-3).join(',') === 'exit c,track ,element '")
+        .unwrap().to_boolean());
+}

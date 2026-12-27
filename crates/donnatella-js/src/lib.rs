@@ -281,6 +281,15 @@ impl JsEngine {
 
     /// Run queued toggle and canvas export tasks and due timers.
     /// Repeating timers (setInterval) are rescheduled.
+    /// Update the cue timeline from the native media player. Returns whether
+    /// a cue requested pausing playback. A missing position clears the timeline.
+    pub fn update_media_cues(
+        &mut self, node: NodeId, position: Option<f64>, playing: bool, ended: bool,
+    ) -> JsResult<bool> {
+        let sample = position.map(|seconds| bindings::text_tracks::playback::Sample { node, seconds, playing, ended });
+        bindings::text_tracks::playback::update(&self.host, sample, &mut self.ctx)
+    }
+
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         self.ctx.run_jobs()?;
         self.pump_media_queries()?;
@@ -302,8 +311,9 @@ impl JsEngine {
                 self.ctx.run_jobs()?;
             }
         }
-        let track_events = bindings::text_tracks::list_events::pump(&mut self.ctx)?;
+        let track_events = bindings::text_tracks::list_events::pump(&self.host, &mut self.ctx)?;
         let track_count = bindings::text_tracks::loading::pump(&self.host, &mut self.ctx)?;
+        bindings::text_tracks::playback::refresh(&self.host, &mut self.ctx)?;
         let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
             let mut timers = self.host.timers.borrow_mut();
             let now = Instant::now();

@@ -454,9 +454,9 @@ impl WebView {
         }
     }
 
-    pub(crate) fn update_media(&self) -> Result<(), String> {
+    pub(crate) fn update_media(&self) -> Result<Option<crate::media::ClockSample>, String> {
         let mut media = self.imp().media.borrow_mut();
-        let Some(player) = media.as_mut() else { return Ok(()) };
+        let Some(player) = media.as_mut() else { return Ok(None) };
         match player.update() {
             Ok(true) => self.queue_draw(),
             Ok(false) => (),
@@ -466,6 +466,15 @@ impl WebView {
                 return Err(error);
             }
         }
-        Ok(())
+        Ok(player.clock())
+    }
+
+    pub(crate) fn pause_for_cue(&self, request: &Arc<crate::media::Request>) {
+        let mut media = self.imp().media.borrow_mut();
+        if let Some(player) = media.as_mut().filter(|p| p.playing && Arc::ptr_eq(&p.request, request)) {
+            if player.toggle().is_ok() {
+                self.queue_draw();
+            }
+        }
     }
 }

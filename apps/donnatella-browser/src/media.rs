@@ -207,6 +207,21 @@ fn attach_source(source: &AppSrc, bytes: Arc<[u8]>) {
     );
 }
 
+#[derive(Clone)]
+pub(crate) struct ClockSample {
+    pub(crate) request: Arc<Request>,
+    pub(crate) seconds: f64,
+    pub(crate) playing: bool,
+    pub(crate) ended: bool,
+}
+
+impl ClockSample {
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.request, &other.request) && self.seconds == other.seconds
+            && self.playing == other.playing && self.ended == other.ended
+    }
+}
+
 pub(crate) struct Player {
     pipeline: gst::Element,
     sink: AppSink,
@@ -217,6 +232,7 @@ pub(crate) struct Player {
     kind: Kind,
     looped: bool,
     ended: bool,
+    position: Option<gst::ClockTime>,
     caption_source: Option<captions::Source>,
     pending_captions: Option<captions::Fetch>,
     captions: Vec<captions::Cue>,
@@ -266,6 +282,7 @@ impl Player {
             kind: request.kind,
             looped: request.looped,
             ended: false,
+            position: None,
             caption_source: None,
             pending_captions: None,
             captions: Vec::new(),
@@ -380,6 +397,15 @@ impl Player {
         snapshot.pop();
     }
 
+    pub(crate) fn clock(&self) -> Option<ClockSample> {
+        self.position.map(|position| ClockSample {
+            request: self.request.clone(),
+            seconds: position.nseconds() as f64 / 1_000_000_000.0,
+            playing: self.playing,
+            ended: self.ended,
+        })
+    }
+
     pub(crate) fn update(&mut self) -> Result<bool, String> {
         let mut redraw = false;
         if let Some(bus) = self.pipeline.bus() {
@@ -419,13 +445,12 @@ impl Player {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.position = self.pipeline.query_position::<gst::ClockTime>().or(self.position);
         if !self.captions.is_empty() {
             let text = if self.ended {
                 String::new()
             } else {
-                self.pipeline
-                    .query_position::<gst::ClockTime>()
-                    .map_or_else(String::new, |time| captions::active_text(&self.captions, time.mseconds()))
+                self.position.map_or_else(String::new, |time| captions::active_text(&self.captions, time.mseconds()))
             };
             if text != self.caption_text {
                 self.caption_text = text;

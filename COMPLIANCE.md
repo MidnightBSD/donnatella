@@ -1266,7 +1266,13 @@ Scripts can inspect and change cue writing direction, line position,
 snap-to-lines, line and position alignment, text alignment, size, and
 region. File cues expose parsed settings and share the live `VTTRegion`
 object for each referenced region. Region settings include width, line
-count, both anchors, and scrolling.
+count, both anchors, and scrolling. The native playback clock updates
+live `activeCues` lists for hidden and showing tracks, including
+programmatic cues. It queues ordered `enter`, `exit`, and
+`cuechange` notifications on cues, tracks, and their markup elements
+as appropriate. Cues crossed between clock samples still receive
+their notifications. A cue with `pauseOnExit` can pause native
+playback, and pausing preserves the active cue list.
 
 At WPT revision `078ddfbdf`, 235 cases across 82 track, cue, region, and
 parser fixtures passed with a headless assertion shim. Where needed, the
@@ -1281,10 +1287,12 @@ matching `null` origin on allowed redirects with a tainted origin. A
 separate GTK loopback check verified that replacing a stalled track
 closed its active connection, dispatched `error` before the replacement
 `load`, and skipped an intermediate URL set in the same script task.
-Visual cue and region layout, shared `EventTarget` prototype support, and
-playback-driven active cues remain open.
-Scripted playback, runtime media state, autoplay, streaming manifests,
-parallel playback, and seeking controls remain open.
+A GTK smoke test with a video-only WebM verified live cue membership,
+notifications from parsed and programmatic tracks, `pauseOnExit`, and
+manual resume. Visual cue and region layout and shared `EventTarget`
+prototype support remain open. Scripted playback, media timing events
+such as `timeupdate`, autoplay, streaming manifests, parallel playback,
+and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).

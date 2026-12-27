@@ -184,7 +184,7 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
             )?;
         }
     }
-    for (attribute, event) in [("onload", "load"), ("onerror", "error")] {
+    for (attribute, event) in [("onload", "load"), ("onerror", "error"), ("oncuechange", "cuechange")] {
         let get = NativeFunction::from_copy_closure(move |this, _, ctx| {
             let (host, node) = receiver(this, Interface::Track, ctx)?;
             Ok(host.element_handler(node, event))
@@ -421,6 +421,7 @@ fn append_file_cues(cap: ElCap, parsed: Vec<webvtt::Cue>, ctx: &mut Context) -> 
                 text: GcRefCell::new(JsString::from(cue.text.as_str())),
                 id: GcRefCell::new(JsString::from(cue.id.as_str())),
                 pause_on_exit: Cell::new(false),
+                listeners: Default::default(),
                 settings: RefCell::new(cue.settings),
                 region: GcRefCell::new(cue.region.as_ref().map(|region| {
                     regions
