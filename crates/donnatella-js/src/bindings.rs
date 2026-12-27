@@ -455,7 +455,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             }
         }
     }
-
     {
         let obj = &obj;
         let cap = &cap;
@@ -706,7 +705,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     }
     if is_input || is_select || is_output || is_textarea
         || matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset | metadata::Interface::Object)) {
-        validation::install(&obj, &cap, ctx)?;
+        validation::install(&obj, &cap, is_input, ctx)?;
     }
     if let Some(part) = part {
         table::install(&obj, &cap, part, ctx)?;

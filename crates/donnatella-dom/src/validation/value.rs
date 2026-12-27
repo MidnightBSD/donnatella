@@ -1,9 +1,36 @@
 //! HTML input value parsing for constraints.
 
+use std::borrow::Cow;
+
+use regress::{Flags, Regex};
 use time::{Date, Month, Time, Weekday};
 
 pub(super) fn trim_html_space(value: &str) -> &str {
     value.trim_matches(['\t', '\n', '\x0c', '\r', ' '])
+}
+
+pub(super) fn pattern_mismatch(kind: &str, input: &str, multiple: bool, pattern: &str) -> bool {
+    let input = if input.contains(['\r', '\n']) {
+        Cow::Owned(input.replace(['\r', '\n'], ""))
+    } else {
+        Cow::Borrowed(input)
+    };
+    let value = if matches!(kind, "email" | "url") { trim_html_space(&input) } else { &input };
+    if value.is_empty() {
+        return false;
+    }
+    let flags = Flags { unicode: true, unicode_sets: true, ..Flags::default() };
+    // Check the standalone pattern before wrapping it. Otherwise a malformed
+    // pattern with an unmatched closing parenthesis can escape the group.
+    if Regex::with_flags(pattern, flags).is_err() {
+        return false;
+    }
+    let Ok(regex) = Regex::with_flags(&format!("^(?:{pattern})$"), flags) else { return false };
+    if kind == "email" && multiple {
+        value.split(',').any(|address| regex.find(trim_html_space(address)).is_none())
+    } else {
+        regex.find(value).is_none()
+    }
 }
 
 fn is_email_address(value: &str) -> bool {

@@ -2417,3 +2417,46 @@ fn data_transfer_get_as_string_queues_the_current_value() {
     engine.pump_timers_until_quiet(10).unwrap();
     assert!(engine.eval("received === 'original'").unwrap().to_boolean());
 }
+
+#[test]
+fn input_pattern_validation_updates_with_the_attribute_and_value() {
+    let mut engine = engine_with(r#"
+        <form id="form">
+          <input id="text" value="ff">
+          <input id="email" type="email" multiple value="two@local.test, three@local.test">
+          <input id="number" type="number" value="3" pattern="four">
+        </form>
+    "#);
+    let result = engine.eval(r#"
+        const form = document.getElementById('form');
+        const text = document.getElementById('text');
+        const email = document.getElementById('email');
+        const state = text.validity;
+        let invalid = 0;
+        text.addEventListener('invalid', () => { invalid++; });
+
+        if (Object.hasOwn(text, "pattern") || Object.hasOwn(text, "validity") || state !== text.validity)
+            throw Error("HTMLInputElement prototype and stable validity state");
+        if (text.pattern !== '' || !form.checkValidity()) throw Error('missing pattern');
+        text.pattern = '[\\p{ASCII_Hex_Digit}--[Ff]]+';
+        if (!state.patternMismatch || !text.matches(':invalid') || form.checkValidity() ||
+            invalid !== 1 || !text.validationMessage) throw Error('Unicode sets and validation');
+
+        text.value = 'a2';
+        if (state.patternMismatch || !text.matches(':valid') || !form.checkValidity())
+            throw Error('updated value');
+        text.pattern = 'a)(b';
+        if (state.patternMismatch) throw Error('standalone invalid pattern');
+        text.pattern = '';
+        if (!state.patternMismatch) throw Error('empty pattern with nonempty value');
+        text.value = '';
+        if (state.patternMismatch) throw Error('empty optional value');
+        text.removeAttribute('pattern');
+
+        email.pattern = '[a-z]+@local\\.test';
+        if (email.validity.patternMismatch) throw Error('matching multiple addresses');
+        email.value = 'two@local.test,three@other.test';
+        email.validity.patternMismatch && !email.validity.typeMismatch && !form.checkValidity()
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

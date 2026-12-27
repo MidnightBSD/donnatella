@@ -1,19 +1,47 @@
 //! The live constraint validation properties on form controls.
 
-use boa_engine::object::JsObject;
+use boa_engine::gc::{Finalize, Trace};
+use boa_engine::native_function::NativeFunction;
+use boa_engine::object::{JsObject, builtins::JsWeakMap};
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::symbol::JsSymbol;
-use boa_engine::{Context, JsString, JsValue, js_string};
+use boa_engine::{Context, JsData, JsNativeError, JsString, JsValue, js_string};
 
-use super::{ElCap, ElementGetter, JsResult2, define_accessor, element_native, nf, required_string};
+use super::{ElCap, ElementData, ElementGetter, JsResult2, define_accessor, element_native, nf, required_string};
 
-pub(super) fn install(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
-    let live = |object: &JsObject, name, getter, ctx: &mut Context| {
-        let getter = nf(element_native(getter, cap), ctx);
-        define_accessor(object, name, getter, None, ctx)
-    };
-    live(object, "willValidate", will_validate, ctx)?;
-    live(object, "validationMessage", validation_message, ctx)?;
+#[derive(Trace, Finalize, JsData)]
+struct InputValidityStates(JsWeakMap);
+
+pub(super) fn install_input_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    let states = JsWeakMap::new(ctx);
+    ctx.insert_data(InputValidityStates(states));
+    let getter = nf(NativeFunction::from_fn_ptr(input_validity), ctx);
+    define_accessor(prototype, "validity", getter, None, ctx)
+}
+
+fn input_validity(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let input = this.as_object().ok_or_else(|| JsNativeError::typ().with_message("Expected an HTMLInputElement"))?;
+    let cap = input.downcast_ref::<ElementData>().map(|data| ElCap::from_data(&data))
+        .filter(|cap| cap.host.doc.borrow().is_html_element(cap.node, "input"))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected an HTMLInputElement"))?;
+    let states = ctx.get_data::<InputValidityStates>().expect("installed input validity state").0.clone();
+    let cached = states.get(&input, ctx)?;
+    if !cached.is_undefined() {
+        return Ok(cached);
+    }
+    let state: JsValue = state_for(&cap, ctx)?.into();
+    states.set(&input, state.clone(), ctx)?;
+    Ok(state)
+}
+
+fn live(object: &JsObject, name: &str, getter: ElementGetter, cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
+    let getter = nf(element_native(getter, cap), ctx);
+    define_accessor(object, name, getter, None, ctx)
+}
+
+pub(super) fn install(object: &JsObject, cap: &ElCap, is_input: bool, ctx: &mut Context) -> JsResult2<()> {
+    live(object, "willValidate", will_validate, cap, ctx)?;
+    live(object, "validationMessage", validation_message, cap, ctx)?;
     for (name, method) in [
         ("checkValidity", check_control as ElementGetter),
         ("reportValidity", check_control),
@@ -22,22 +50,30 @@ pub(super) fn install(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
         let method = nf(element_native(method, cap), ctx);
         object.create_data_property_or_throw(js_string!(name), method, ctx)?;
     }
+    if !is_input {
+        let state = state_for(cap, ctx)?;
+        object.define_property_or_throw(js_string!("validity"), PropertyDescriptor::builder()
+            .value(state).enumerable(true).configurable(true).build(), ctx)?;
+    }
+    Ok(())
+}
+
+fn state_for(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     let state = JsObject::with_object_proto(ctx.intrinsics());
     state.define_property_or_throw(JsSymbol::to_string_tag(), PropertyDescriptor::builder()
         .value(js_string!("ValidityState")).configurable(true).build(), ctx)?;
-    for flag in ["patternMismatch", "tooLong", "tooShort", "stepMismatch", "badInput"] {
+    for flag in ["tooLong", "tooShort", "stepMismatch", "badInput"] {
         state.define_property_or_throw(js_string!(flag), PropertyDescriptor::builder()
             .value(false).enumerable(true).configurable(true).build(), ctx)?;
     }
-    live(&state, "customError", custom_error, ctx)?;
-    live(&state, "valueMissing", value_missing, ctx)?;
-    live(&state, "typeMismatch", type_mismatch, ctx)?;
-    live(&state, "rangeUnderflow", range_underflow, ctx)?;
-    live(&state, "rangeOverflow", range_overflow, ctx)?;
-    live(&state, "valid", valid, ctx)?;
-    object.define_property_or_throw(js_string!("validity"), PropertyDescriptor::builder()
-        .value(state).enumerable(true).configurable(true).build(), ctx)?;
-    Ok(())
+    live(&state, "customError", custom_error, cap, ctx)?;
+    live(&state, "valueMissing", value_missing, cap, ctx)?;
+    live(&state, "typeMismatch", type_mismatch, cap, ctx)?;
+    live(&state, "patternMismatch", pattern_mismatch, cap, ctx)?;
+    live(&state, "rangeUnderflow", range_underflow, cap, ctx)?;
+    live(&state, "rangeOverflow", range_overflow, cap, ctx)?;
+    live(&state, "valid", valid, cap, ctx)?;
+    Ok(state)
 }
 
 fn will_validate(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -54,6 +90,10 @@ fn value_missing(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> Js
 
 fn type_mismatch(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(cap.host.doc.borrow().input_type_mismatch(cap.node).into())
+}
+
+fn pattern_mismatch(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().input_pattern_mismatch(cap.node).into())
 }
 
 fn range_underflow(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -82,6 +122,8 @@ fn validation_message(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) 
         if doc.is_input_type(cap.node, "url") { "Please enter a URL." } else { "Please enter an email address." }
     } else if doc.input_range_validity(cap.node).is_some_and(donnatella_dom::RangeValidity::out_of_range) {
         "Please enter a value within the allowed range."
+    } else if doc.input_pattern_mismatch(cap.node) {
+        "Please match the requested format."
     } else {
         ""
     };

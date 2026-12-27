@@ -303,7 +303,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         ][..]),
         (Interface::Input, "HTMLInputElement", &[
             form_action, form_target, form_no_validate, form_enctype, form_method,
-            ("min", "min", DomString), ("max", "max", DomString),
+            ("min", "min", DomString), ("max", "max", DomString), ("pattern", "pattern", DomString),
         ][..]),
         (Interface::Label, "HTMLLabelElement", &[("htmlFor", "for", DomString)][..]),
         (Interface::Fieldset, "HTMLFieldSetElement", &[name, disabled][..]),
@@ -471,6 +471,9 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             continue;
         }
         let prototype = &prototypes[interface as usize];
+        if interface == Interface::Input {
+            super::validation::install_input_prototype(prototype, ctx)?;
+        }
         let name = js_string!(name);
         let constructor = FunctionObjectBuilder::new(
             ctx.realm(),

@@ -41,7 +41,23 @@ impl Document {
         self.custom_form_error(control).is_none()
             && !self.required_value_missing(control)
             && !self.input_type_mismatch(control)
+            && !self.input_pattern_mismatch(control)
             && !self.input_range_validity(control).is_some_and(RangeValidity::out_of_range)
+    }
+
+    pub fn input_pattern_mismatch(&self, control: NodeId) -> bool {
+        if !self.is_html_element(control, "input") {
+            return false;
+        }
+        let Some(pattern) = self.get_attribute(control, "pattern") else { return false };
+        let kind = self.get_attribute(control, "type").unwrap_or_default().to_ascii_lowercase();
+        if matches!(kind.as_str(), "hidden" | "date" | "month" | "week" | "time" | "datetime-local"
+            | "number" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button")
+        {
+            return false;
+        }
+        let input = self.get_attribute(control, "value").unwrap_or_default();
+        value::pattern_mismatch(&kind, input, self.has_attribute(control, "multiple"), pattern)
     }
 
     pub fn input_type_mismatch(&self, control: NodeId) -> bool {

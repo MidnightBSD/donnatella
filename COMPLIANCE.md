@@ -1448,7 +1448,12 @@ matched 23. Both new matches cover border gaps.
   remain open. At WPT `078ddfbdf`, the headless assertion shim passed all
   seven `filelist.html` cases, all 24 input `files.html` cases, all 51
   `File-constructor.any.js` cases, and all 40 cases in eight selected
-  writable drag data store tests. Pattern and step checks remain open.
+  writable drag data store tests. Input patterns use full-value Unicode
+  Sets matching. With multiple email addresses, each address must match.
+  The live pattern mismatch state drives form checks, validity selectors,
+  and native submission. All 93 cases in the four pinned pattern fixtures
+  passed under the headless test harness. A GTK smoke test blocked a
+  mismatched value and submitted a matching value. Step checks remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or
