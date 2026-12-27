@@ -760,9 +760,7 @@ impl JsEngine {
                 let nodes: Vec<_> = self.host.script_images.borrow().iter().copied().collect();
                 let requests = self.host.image_requests.borrow();
                 self.auto_image_widths.retain(|&node, _| {
-                    // Disconnecting an image preserves an already selected
-                    // request until a mutation clears it.
-                    (doc.is_connected(node) || requests.contains_key(&node))
+                    doc.is_connected(node)
                         && donnatella_css::allows_auto_sizes(&doc, node)
                 });
                 if donnatella_render::has_auto_sized_images(&doc) {
@@ -779,6 +777,7 @@ impl JsEngine {
                     &doc, viewport, &nodes, &self.auto_image_widths,
                 );
                 if let Some(lazy) = &mut self.lazy_images {
+                    lazy.preserve_auto_selections(&doc, viewport, &mut selected, &requests);
                     lazy.filter_requests(&doc, &mut selected, &requests);
                 }
                 let url = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
@@ -793,8 +792,9 @@ impl JsEngine {
                 let natural_size = bitmap.as_ref().map(|image| source.intrinsic_size(image.width, image.height));
                 (node, ImageRequest { url: source.url, natural_size, bitmap, origin_clean })
             }))?;
-            let timers = self.pump_timers()?;
-            if count == 0 && timers == 0 {
+            // Run image selection again after load handlers and their promise
+            // jobs, before a timer can resume the newly selected lazy request.
+            if count == 0 && self.pump_timers()? == 0 {
                 break;
             }
         }
@@ -807,7 +807,11 @@ impl JsEngine {
         doc: &Document,
         viewport: donnatella_render::ImageViewport,
     ) -> std::collections::HashMap<NodeId, donnatella_render::SelectedImage> {
-        donnatella_render::select_sized_image_requests(doc, viewport, &[], &self.auto_image_widths)
+        let mut sources = donnatella_render::select_sized_image_requests(doc, viewport, &[], &self.auto_image_widths);
+        if let Some(lazy) = &self.lazy_images {
+            lazy.apply_held_selections(doc, &mut sources);
+        }
+        sources
     }
 
     /// Install the current image requests and deliver newly completed image events.

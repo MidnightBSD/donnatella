@@ -1271,17 +1271,21 @@ picture source can specify its own sizes list or inherit the image's
 list when omitted. Eager images and invalid auto entries use the next
 valid size or the default viewport width. CSS width and markup changes
 can select a new candidate. The dump and static embedded paint paths
-also measure auto sizes. Resuming a previously selected request while
-the image is hidden or disconnected, and tentative two-dimensional
-selection using object-fit and height descriptors, remain open.
+also measure auto sizes. A connected image that stops rendering retains
+its last measured width. Disconnecting clears that width and keeps the
+already selected request until a relevant mutation. Switching a selected
+lazy request to eager resumes that candidate, with its effective density.
+A change to the source inputs can select a new candidate. Tentative
+two-dimensional selection using object-fit and height descriptors remains
+open.
 
 Four adapted rendering fixtures at `078ddfbdf` matched their references
 pixel for pixel in the dump, including a width change after the initial
 load. The adaptations supplied local assets and looked up elements
-explicitly by ID. In GTK, 91 checks passed across the core selection,
-parsing and dynamic-attribute fixtures with a local testharness shim.
-The unrendered-image fixture had five passes, three selection failures
-and seven checks without results.
+explicitly by ID. In GTK, 107 checks passed across the core selection,
+parsing, dynamic-attribute, unrendered-image and resize-observer fixtures
+with a local testharness shim and loopback assets. The resize-observer
+fixture extracted the pathname from the loopback URL as a string.
 
 A direct selection check used all 236 cases from the pinned WPT
 [srcset parsing fixture](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/semantics/embedded-content/the-img-element/srcset/parse-a-srcset-attribute.html).

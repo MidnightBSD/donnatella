@@ -6,7 +6,7 @@ use donnatella_dom::{Document, Namespace, NodeId};
 
 use crate::{Token, Tokenizer, matches_screen_media, parse_length_raw};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageViewport {
     pub width: f64,
     pub height: Option<f64>,

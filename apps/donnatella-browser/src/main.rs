@@ -2120,6 +2120,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut installed_fonts = Vec::new();
         let mut pending = Some(request);
         let mut size = (width, vh);
+        let mut viewport = viewport;
+        const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+        let mut frame_due = Instant::now() + FRAME_INTERVAL;
         let mut shown = seq;
         // a script changed the page and a repaint has not been asked for yet
         let mut repaint = false;
@@ -2133,6 +2136,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             None => {
                 let mut wait = engine.next_timer_delay().into_iter().chain(children.next_timer_delay())
                     .min().map(|d| d.max(Duration::from_millis(10)));
+                if engine.has_animation_frames() {
+                    let due = frame_due.saturating_duration_since(Instant::now());
+                    wait = Some(wait.map_or(due, |wait| wait.min(due)));
+                }
                 if repaint {
                     let due = Duration::from_millis(250).saturating_sub(asked.elapsed());
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
@@ -2232,7 +2239,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        let _ = engine.pump_timers_until_quiet(50);
+                        if engine.has_animation_frames() && Instant::now() >= frame_due {
+                            let _ = engine.pump_animation_frame();
+                            frame_due = Instant::now() + FRAME_INTERVAL;
+                        }
+                        if !engine.host.dirty.get() {
+                            let _ = engine.pump_timers();
+                        }
+                        if engine.host.dirty.get() {
+                            let _ = engine.pump_image_tasks(viewport, &load_image);
+                        }
                         #[cfg(feature = "media")]
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
@@ -2264,13 +2280,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             size = (width, vh);
             let _ = engine.dispatch_ui_event(donnatella_dom::DOCUMENT_NODE, UiEvent::notification("resize"));
         }
-        let viewport = donnatella_render::ImageViewport {
+        viewport = donnatella_render::ImageViewport {
             width,
             height: (vh > 0.0).then_some(vh),
             device_pixel_ratio: dpr,
         };
-        let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.pump_animation_frame();
+        frame_due = Instant::now() + FRAME_INTERVAL;
         let _ = engine.pump_stylesheet_tasks();
         let _ = engine.pump_image_tasks(viewport, &load_image);
         report(&mut engine, tab_id, navigation);
