@@ -175,11 +175,11 @@ fn contains(rect: Rect, x: f64, y: f64) -> bool {
     x >= rect.0 && y >= rect.1 && x < rect.0 + rect.2 && y < rect.1 + rect.3
 }
 
-pub(crate) fn scrollbar_hit(state: &FrameState, x: f64, y: f64) -> Option<ScrollbarHit> {
+pub(crate) fn scrollbar_hit(state: &FrameState, node: Option<NodeId>, x: f64, y: f64) -> Option<ScrollbarHit> {
     if state.presented != state.generation {
         return None;
     }
-    for frame in &state.content {
+    for frame in state.content.iter().filter(|frame| node.is_none_or(|node| frame.slot.node == node)) {
         for bar in scrollbar_geometries(frame) {
             if !contains(bar.track, x, y) {
                 continue;
@@ -281,9 +281,10 @@ impl Scene {
     ) -> Result<(ImageSurface, Option<ImageSurface>), cairo::Error> {
         if let Some(page) = &self.page {
             let mut images = page.images.clone();
-            images.extend(children.iter().map(|child| (child.slot.node, child.image.clone())));
-            if let Some((node, image)) = updated {
-                images.insert(node, image.clone());
+            for child in children {
+                let image = updated.filter(|(node, _)| *node == child.slot.node)
+                    .map_or(&child.image, |(_, image)| image);
+                images.insert(child.slot.node, image_with_scrollbars(child, image)?);
             }
             let paint = |tree: &BoxTree, focus: &[Rect]| -> Result<_, cairo::Error> {
                 let resources = ImageResources {
@@ -298,15 +299,8 @@ impl Scene {
                 Ok(surface)
             };
             let visible = paint(&page.tree, &page.focus)?;
-            paint_scrollbars(&visible, children)?;
             let hidden = page.blink.as_ref().and_then(|tree| match paint(tree, &page.blink_focus) {
-                Ok(surface) => match paint_scrollbars(&surface, children) {
-                    Ok(()) => Some(surface),
-                    Err(error) => {
-                        eprintln!("[donnatella] blink scrollbar paint error: {error}");
-                        None
-                    }
-                },
+                Ok(surface) => Some(surface),
                 Err(error) => {
                     eprintln!("[donnatella] blink render error: {error}");
                     None
@@ -323,17 +317,26 @@ impl Scene {
             let [x, y, width, height] = child.slot.bounds;
             let image = updated.filter(|(node, _)| *node == child.slot.node)
                 .map_or(&child.image, |(_, image)| image);
-            donnatella_render::paint_image(&cr, image, x, y, width, height);
+            let image = image_with_scrollbars(child, image)?;
+            donnatella_render::paint_image(&cr, &image, x, y, width, height);
         }
-        paint_scrollbars(&surface, children)?;
         Ok((surface, None))
     }
 }
 
-fn paint_scrollbars(surface: &ImageSurface, children: &[FrameContent]) -> Result<(), cairo::Error> {
-    let cr = cairo::Context::new(surface)?;
-    for frame in children {
-        for bar in scrollbar_geometries(frame) {
+fn image_with_scrollbars(frame: &FrameContent, image: &Image) -> Result<Image, cairo::Error> {
+    let bars = scrollbar_geometries(frame);
+    if bars.is_empty() {
+        return Ok(image.clone());
+    }
+    let [left, top, width, height] = frame.slot.bounds;
+    let surface = ImageSurface::create(cairo::Format::ARgb32, image.width as i32, image.height as i32)?;
+    {
+        let cr = cairo::Context::new(&surface)?;
+        donnatella_render::paint_image(&cr, image, 0.0, 0.0, f64::from(image.width), f64::from(image.height));
+        cr.scale(f64::from(image.width) / width, f64::from(image.height) / height);
+        cr.translate(-left, -top);
+        for bar in bars {
             let (tx, ty, tw, th) = bar.track;
             rounded_rect(&cr, tx, ty, tw, th, th.min(tw) / 2.0);
             cr.set_source_rgba(0.76, 0.78, 0.81, 0.78);
@@ -351,8 +354,7 @@ fn paint_scrollbars(surface: &ImageSurface, children: &[FrameContent]) -> Result
             cr.stroke()?;
         }
     }
-    surface.flush();
-    Ok(())
+    crate::embedded::rgba_image(surface, image.width, image.height).ok_or(cairo::Error::InvalidSize)
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
@@ -538,6 +540,7 @@ mod tests {
         state.content.push(frame);
         let hit = scrollbar_hit(
             &state,
+            None,
             vertical.thumb.0 + vertical.thumb.2 / 2.0,
             vertical.thumb.1 + vertical.thumb.3 / 2.0,
         )

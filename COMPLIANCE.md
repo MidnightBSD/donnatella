@@ -1415,7 +1415,7 @@ Window handler forms, URL pairs, a subsequent fragment change from an
 event handler, and unchanged POST request counts across resize. Child
 history remains open, so assign and replace use the same navigation path.
 Child storage and network APIs, cross-frame window access, nested
-browsing contexts, scrollbars, and draggable borders remain open.
+browsing contexts, and draggable borders remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open
@@ -1450,7 +1450,9 @@ activation from a cached POST receipt after resize.
 Child viewports draw overlay scrollbars on overflowing axes by default and for
 `scrolling=auto`; `scrolling=yes` keeps both axes visible and `scrolling=no`
 hides the bars and disables child scrolling. GTK/Xvfb verified scrollbar
-visibility for all three modes, vertical thumb dragging, and track paging.
+visibility for all three modes, thumb dragging on both axes, and vertical
+track paging. A covering link retains paint and pointer priority over the
+scrollbar.
 Wheel and keyboard scrolling continue to use the same child offsets and
 handoff behavior.
 

@@ -303,7 +303,7 @@ impl ChildPaint {
     }
 }
 
-fn rgba_image(mut surface: cairo::ImageSurface, width: u32, height: u32) -> Option<Image> {
+pub(crate) fn rgba_image(mut surface: cairo::ImageSurface, width: u32, height: u32) -> Option<Image> {
     surface.flush();
     let stride = usize::try_from(surface.stride()).ok()?;
     let pixels = surface.data().ok()?;

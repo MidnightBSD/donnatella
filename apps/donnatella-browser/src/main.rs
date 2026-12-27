@@ -3100,13 +3100,21 @@ fn child_scrollbar_at(
     {
         let state = frames.lock().unwrap();
         if !state.slots.is_empty() {
-            if let Some(hit) = frame_scroll::scrollbar_hit(&state, x, y) {
+            if let Some(hit) = frame_scroll::scrollbar_hit(&state, None, x, y) {
                 return Some((frames::Focus::Frameset(hit.node), state.generation, hit));
             }
         }
     }
+    let node = {
+        let tree = page.borrow().tree.clone();
+        let tree = tree.lock().unwrap();
+        donnatella_layout::hit_test_visible_overflow(&tree.as_ref()?.root, x, y)?
+    };
+    if !with_document(page, |doc| doc.dialog_allows_interaction(node)).unwrap_or(false) {
+        return None;
+    }
     let state = iframes.lock().unwrap();
-    let hit = frame_scroll::scrollbar_hit(&state, x, y)?;
+    let hit = frame_scroll::scrollbar_hit(&state, Some(node), x, y)?;
     Some((frames::Focus::Inline(hit.node), state.generation, hit))
 }
 
@@ -3117,7 +3125,7 @@ fn begin_child_scrollbar_action(
     y: f64,
 ) -> bool {
     let Some((focus, generation, hit)) = child_scrollbar_at(page, x, y) else { return false };
-    if focus.element_name() == "frame" || with_document(page, |doc| doc.is_html_element(focus.node(), "iframe")).unwrap_or(false) {
+    if with_document(page, |doc| focus.matches_document(doc)).unwrap_or(false) {
         set_frame_focus(page, widget, Some(focus));
     }
     match hit.part {
