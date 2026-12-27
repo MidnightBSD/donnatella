@@ -18,8 +18,7 @@ pub struct Document {
     pub(crate) custom_form_errors: std::collections::BTreeSet<NodeId>,
     pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
-    /// Enable deprecated HTML4 `font size` presentation hints.
-    /// HTML5 documents leave these hints inert.
+    /// Enable HTML4 base font defaults and the legacy basefont DOM interface.
     pub legacy_font_sizing: bool,
     /// Margin attributes on a frame or iframe containing this document.
     /// Used only as fallback page-margin presentational hints.

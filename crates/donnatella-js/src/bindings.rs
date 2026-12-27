@@ -1821,7 +1821,7 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
     ctx.register_global_property(js_string!("Element"), JsValue::from(el_iface.clone()), Attribute::all())?;
     ctx.register_global_property(js_string!("HTMLElement"), JsValue::from(el_iface), Attribute::all())?;
 
-    metadata::install(ctx)?;
+    metadata::install(ctx, host.doc.borrow().legacy_font_sizing)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     ctx.register_global_class::<crate::blob::Blob>()?;

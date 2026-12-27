@@ -832,7 +832,8 @@ and a relative `font` size still applies inside them. Absolute
 48 CSS pixels). HTML4 leaves the exact metrics to each user agent. XHTML 1.0
 Transitional and Frameset documents use the same behavior. In those legacy
 modes, `basefont color` and `basefont face` supply defaults for later text and
-respect inherited author CSS and closer `font` hints. Layout tests cover
+respect inherited author CSS and closer `font` hints. `HTMLBaseFontElement`
+reflects `color`, `face`, and numeric `size` in those modes. Layout tests cover
 document order, headings, relative sizing, and author CSS precedence. The
 HTML4 and XHTML Transitional color and face fixtures matched CSS equivalents
 pixel-for-pixel.

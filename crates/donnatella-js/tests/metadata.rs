@@ -1,6 +1,35 @@
 use donnatella_js::JsEngine;
 
 #[test]
+fn reflects_font_and_legacy_basefont_attributes() {
+    let doc = donnatella_html::parse_with_mode(
+        "<basefont size='5' color='red' face='serif'><font size='+1'>text</font>",
+        donnatella_html::ParserMode::Html4,
+    );
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert_eq!(engine.eval(r#"
+        (() => {
+            const base = document.querySelector('basefont');
+            const font = document.querySelector('font');
+            if (!(base instanceof HTMLBaseFontElement && font instanceof HTMLFontElement) ||
+                base.color !== 'red' || base.face !== 'serif' || base.size !== 5 || font.size !== '+1') {
+                return false;
+            }
+            base.size = 6;
+            font.color = null;
+            font.face = 'monospace';
+            return base.getAttribute('size') === '6' && font.getAttribute('color') === '' &&
+                font.getAttribute('face') === 'monospace';
+        })()
+    "#).unwrap().as_boolean(), Some(true));
+
+    let doc = donnatella_html::parse("<basefont size='5'><font>text</font>");
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert_eq!(engine.eval("typeof HTMLBaseFontElement === 'undefined' && document.querySelector('font') instanceof HTMLFontElement")
+        .unwrap().as_boolean(), Some(true));
+}
+
+#[test]
 fn reflects_quote_edit_time_and_data_attributes() {
     let mut doc = donnatella_html::parse(
         "<base href='/references/'><q id='quote'></q><blockquote cite='source.html'></blockquote>\

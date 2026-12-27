@@ -30,6 +30,7 @@ pub(super) enum Interface {
     Directory,
     ListItem,
     Font,
+    BaseFont,
 }
 
 impl Interface {
@@ -60,6 +61,7 @@ impl Interface {
             "dir" => Some(Self::Directory),
             "li" => Some(Self::ListItem),
             "font" => Some(Self::Font),
+            "basefont" if doc.legacy_font_sizing => Some(Self::BaseFont),
             _ => None,
         }
     }
@@ -71,7 +73,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 22]);
+struct Prototypes([JsObject; 23]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -86,7 +88,7 @@ enum Reflection {
     TokenList(token_list::Metadata),
 }
 
-pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
+pub(super) fn install(ctx: &mut Context, legacy_font_sizing: bool) -> JsResult2<()> {
     use Reflection::*;
     let prototypes = std::array::from_fn(|_| JsObject::with_object_proto(ctx.intrinsics()));
     let date_time = ("dateTime", "datetime", DomString);
@@ -107,6 +109,9 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     for (interface, name, attributes) in [
         (Interface::Font, "HTMLFontElement", &[
             ("color", "color", NullAsEmptyString), ("face", "face", DomString), ("size", "size", DomString),
+        ][..]),
+        (Interface::BaseFont, "HTMLBaseFontElement", &[
+            ("color", "color", DomString), ("face", "face", DomString), ("size", "size", Signed(3)),
         ][..]),
         (
             Interface::Base,
@@ -207,6 +212,9 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
         (Interface::Directory, "HTMLDirectoryElement", &[compact][..]),
         (Interface::ListItem, "HTMLLIElement", &[("value", "value", Signed(0)), media_type][..]),
     ] {
+        if interface == Interface::BaseFont && !legacy_font_sizing {
+            continue;
+        }
         let prototype = &prototypes[interface as usize];
         let name = js_string!(name);
         let constructor = FunctionObjectBuilder::new(
