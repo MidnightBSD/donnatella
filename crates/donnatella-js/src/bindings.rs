@@ -38,6 +38,68 @@ pub struct ElCap {
     #[unsafe_ignore_trace]
     pub host: Rc<DomHost>,
     pub node: NodeId,
+    /// Shared identity; host/node are the location snapshot used by this stage.
+    #[unsafe_ignore_trace]
+    pub(crate) identity: Rc<NodeIdentity>,
+}
+
+/// Stable JS node identity, separate from its current document and arena ID.
+/// Relocation stays disabled until every consumer resolves this location.
+pub(crate) struct NodeIdentity {
+    location: RefCell<NodeLocation>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NodeLocation {
+    pub(crate) host: Rc<DomHost>,
+    pub(crate) node: NodeId,
+}
+
+impl NodeIdentity {
+    pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
+        Self { location: RefCell::new(NodeLocation { host, node }) }
+    }
+    pub(crate) fn location(&self) -> NodeLocation {
+        self.location.borrow().clone()
+    }
+}
+
+impl ElCap {
+    pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
+        let identity = host.node_identity(node);
+        Self { host, node, identity }
+    }
+    pub(crate) fn from_data(data: &ElementData) -> Self {
+        let location = data.identity.location();
+        Self { host: location.host, node: location.node, identity: data.identity.clone() }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn wrappers_and_captures_share_a_weakly_cached_identity() {
+        let mut engine = crate::JsEngine::new(Document::new()).unwrap();
+        let node = engine.host.doc.borrow_mut().create_element("div", Namespace::Html);
+        let first = ElCap::new(engine.host.clone(), node);
+        let second = ElCap::new(engine.host.clone(), node);
+        assert!(Rc::ptr_eq(&first.identity, &second.identity));
+        let wrapper = element_obj(&engine.host, node, &mut engine.ctx).unwrap();
+        let data = wrapper.downcast_ref::<ElementData>().unwrap();
+        assert!(Rc::ptr_eq(&first.identity, &data.identity));
+        let from_wrapper = ElCap::from_data(&data);
+        assert!(Rc::ptr_eq(&first.identity, &from_wrapper.identity));
+        assert!(Rc::ptr_eq(&from_wrapper.host, &engine.host));
+        assert_eq!(from_wrapper.node, node);
+
+        let detached_node = engine.host.doc.borrow_mut().create_element("span", Namespace::Html);
+        let ephemeral = ElCap::new(engine.host.clone(), detached_node);
+        let weak = Rc::downgrade(&ephemeral.identity);
+        drop(ephemeral);
+        assert!(weak.upgrade().is_none(), "identity cache must not keep nodes alive");
+    }
 }
 
 /// Rust data attached to every element/text-node JS object.
@@ -46,6 +108,8 @@ pub struct ElementData {
     #[unsafe_ignore_trace]
     pub host: Rc<DomHost>,
     pub node: NodeId,
+    #[unsafe_ignore_trace]
+    pub(crate) identity: Rc<NodeIdentity>,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -95,7 +159,10 @@ fn node_to_js(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<
 
 pub(crate) fn js_to_node_in(v: &JsValue, host: &Rc<DomHost>) -> Option<NodeId> {
     v.as_object()
-        .and_then(|o| o.downcast_ref::<ElementData>().filter(|d| Rc::ptr_eq(&d.host, host)).map(|d| d.node))
+        .and_then(|o| o.downcast_ref::<ElementData>().and_then(|data| {
+            let location = data.identity.location();
+            Rc::ptr_eq(&location.host, host).then_some(location.node)
+        }))
 }
 
 // Scripts must get the same object for the same node every time: libraries
@@ -159,17 +226,15 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
                 })
             })
     };
+    let cap = ElCap::new(host.clone(), node);
     let obj = JsObject::from_proto_and_data(
         prototype,
         ElementData {
             host: host.clone(),
             node,
+            identity: cap.identity.clone(),
         },
     );
-    let cap = ElCap {
-        host: host.clone(),
-        node,
-    };
 
     {
         let obj = &obj;
@@ -994,7 +1059,7 @@ fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsR
             .and_then(|_| doc.form_owner(cap.node))
     };
     if let Some(node) = form {
-        output::reset_form(&ElCap { host: cap.host.clone(), node }, ctx)?;
+        output::reset_form(&ElCap::new(cap.host.clone(), node), ctx)?;
     } else {
         let mut doc = cap.host.doc.borrow_mut();
         if let Some(details) = doc.summary_details(cap.node) {
@@ -1278,7 +1343,7 @@ pub(crate) fn request_dialog_close(
     if canceled? || !host.doc.borrow().is_in_subtree(node, DOCUMENT_NODE) {
         return Ok(false);
     }
-    Ok(close_dialog(&ElCap { host: host.clone(), node }, result, ctx))
+    Ok(close_dialog(&ElCap::new(host.clone(), node), result, ctx))
 }
 
 fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Context) -> bool {
@@ -2104,7 +2169,7 @@ fn cancel_raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 
 fn get_computed_style(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let element = args.first().and_then(JsValue::as_object).and_then(|object| {
-        object.downcast_ref::<ElementData>().map(|data| ElCap { host: data.host.clone(), node: data.node })
+        object.downcast_ref::<ElementData>().map(|data| ElCap::from_data(&data))
     });
     match element {
         Some(element) => crate::style::computed(element, ctx),
@@ -2309,7 +2374,7 @@ fn doc_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: 
 
 fn doc_get_elements_by_class_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let cls = arg_string(args, 0, ctx)?;
-    table::class_collection(&ElCap { host: cap.host.clone(), node: DOCUMENT_NODE }, &cls, ctx)
+    table::class_collection(&ElCap::new(cap.host.clone(), DOCUMENT_NODE), &cls, ctx)
 }
 
 fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -62,6 +62,9 @@ pub struct ImageRequest {
 pub struct DomHost {
     #[unsafe_ignore_trace]
     pub doc: Rc<RefCell<Document>>,
+    /// Weak canonical identities for node wrappers and their captured operations.
+    #[unsafe_ignore_trace]
+    node_identities: RefCell<HashMap<NodeId, Weak<crate::bindings::NodeIdentity>>>,
     /// (node, event type, listener) triples — a Vec in a GcRefCell so the GC can
     /// trace the listener `JsValue`s.
     pub listeners: GcRefCell<Vec<(NodeId, String, JsValue, bool)>>,
@@ -131,6 +134,16 @@ pub struct DomHost {
 }
 
 impl DomHost {
+    pub(crate) fn node_identity(self: &Rc<Self>, node: NodeId) -> Rc<crate::bindings::NodeIdentity> {
+        let mut identities = self.node_identities.borrow_mut();
+        if let Some(identity) = identities.get(&node).and_then(Weak::upgrade) {
+            return identity;
+        }
+        let identity = Rc::new(crate::bindings::NodeIdentity::new(self.clone(), node));
+        identities.insert(node, Rc::downgrade(&identity));
+        identity
+    }
+
     pub fn new(doc: Document) -> Rc<DomHost> {
         Self::with_loader(doc, None)
     }
@@ -142,6 +155,7 @@ impl DomHost {
     pub fn with_storage(doc: Document, loader: Option<Loader>, store: Option<Arc<donnatella_storage::Store>>) -> Rc<DomHost> {
         Rc::new(DomHost {
             doc: Rc::new(RefCell::new(doc)),
+            node_identities: RefCell::new(HashMap::new()),
             listeners: GcRefCell::new(Vec::new()),
             timers: RefCell::new(Vec::new()),
             next_timer: Cell::new(1),

@@ -25,6 +25,7 @@ fn proxy(cap: ElCap, get: NativeFunctionPointer, ctx: &mut Context) -> JsResult<
         ElementData {
             host: cap.host.clone(),
             node: cap.node,
+            identity: cap.identity.clone(),
         },
     );
     for (name, method) in [
@@ -160,10 +161,7 @@ fn remove_property(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context
 
 fn target_cap(target: &JsValue) -> Option<(JsObject, ElCap)> {
     let object = target.as_object()?;
-    let cap = object.downcast_ref::<ElementData>().map(|d| ElCap {
-        host: d.host.clone(),
-        node: d.node,
-    })?;
+    let cap = object.downcast_ref::<ElementData>().map(|d| ElCap::from_data(&d))?;
     Some((object.clone(), cap))
 }
 

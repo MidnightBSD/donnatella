@@ -1039,6 +1039,29 @@ fn foreign_document_nodes_cannot_alias_local_nodes_by_arena_index() {
 }
 
 #[test]
+fn shared_node_identity_preserves_wrappers_events_styles_and_live_collections() {
+    let mut e = engine_with("<table><tbody id='body'><tr id='row'><td>one</td></tr></tbody></table>");
+    let result = e.eval(r#"
+      (() => {
+        const table = document.querySelector('table'), body = document.getElementById('body');
+        const row = document.getElementById('row'), rows = table.rows, cells = row.cells;
+        const style = row.style; let count = 0;
+        row.addEventListener('click', e => { if (e.currentTarget === row) count++; });
+        row.marker = 'retained'; style.color = 'red';
+        body.removeChild(row);
+        if (rows.length !== 0 || row.parentNode !== null) return false;
+        body.appendChild(row);
+        const again = document.querySelector('#row');
+        again.click();
+        return again === row && rows === table.rows && rows[0] === row && cells === row.cells &&
+          row.marker === 'retained' && style.color === 'red' && again.style.color === 'red' &&
+          count === 1 && row.ownerDocument === document;
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn table_rows_and_cells_are_live_in_table_order() {
     let mut e = engine_with(
         "<table id='outer'><tfoot><tr id='foot'><td>footer</td></tr></tfoot>

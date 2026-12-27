@@ -384,7 +384,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             let getter = NativeFunction::from_copy_closure(move |this, _, ctx| {
                 let (host, node) = receiver(this, interface)?;
                 if let TokenList(attribute) = reflection {
-                    return token_list::cached(&ElCap { host, node }, attribute, ctx).map(Into::into);
+                    return token_list::cached(&ElCap::new(host, node), attribute, ctx).map(Into::into);
                 }
                 let doc = host.doc.borrow();
                 let value = doc.get_attribute(node, attribute);
@@ -491,8 +491,10 @@ fn receiver(
 ) -> JsResult2<(std::rc::Rc<crate::DomHost>, NodeId)> {
     if let Some(object) = this.as_object() {
         if let Some(data) = object.downcast_ref::<ElementData>() {
-            if Interface::for_element(&data.host.doc.borrow(), data.node) == Some(interface) {
-                return Ok((data.host.clone(), data.node));
+            let location = data.identity.location();
+            let matches = Interface::for_element(&location.host.doc.borrow(), location.node) == Some(interface);
+            if matches {
+                return Ok((location.host, location.node));
             }
         }
     }

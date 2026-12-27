@@ -782,6 +782,12 @@ element prefixes are retained in the DOM and serialization. All 182 pinned
 `Document-createElementNS.js` cases pass for HTML, XML, and XHTML documents
 under a focused assertion shim. Cross-document node adoption remains unsupported.
 
+JavaScript node wrappers and element operation captures now share a stable,
+weakly cached identity object. Most operations still use location snapshots;
+this is a foundation only and does not enable adoption. The remaining
+ownership, event-state, live-collection and cross-realm work is described in
+`NODE_IDENTITY_PLAN.md`.
+
 `document.importNode` copies elements, text, comments, and fragments into the
 destination document. The core copy operation also preserves document type
 and processing instruction data; their JavaScript exposure remains limited. Deep
