@@ -1493,7 +1493,16 @@ matched 23. Both new matches cover border gaps.
   The live pattern mismatch state drives form checks, validity selectors,
   and native submission. All 93 cases in the four pinned pattern fixtures
   passed under the headless test harness. A GTK smoke test blocked a
-  mismatched value and submitted a matching value. Step checks remain open.
+  mismatched value and submitted a matching value.
+- Numeric and temporal inputs keep their live value separate from the
+  markup value used as a potential step base. Step validation handles
+  default steps, `step=any`, fractional steps, and the ISO week epoch.
+  Range values clamp to their bounds and snap to an allowed step.
+  All 28 pinned step-mismatch WPT assertions passed, and all 145 pinned
+  type and range assertions still pass. GTK verified that an off-step
+  number blocked a native form submission and that editing it to an
+  allowed value let the form submit. Programmatic stepping and native
+  range and date pickers remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

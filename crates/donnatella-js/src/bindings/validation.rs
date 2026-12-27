@@ -62,7 +62,7 @@ fn state_for(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     let state = JsObject::with_object_proto(ctx.intrinsics());
     state.define_property_or_throw(JsSymbol::to_string_tag(), PropertyDescriptor::builder()
         .value(js_string!("ValidityState")).configurable(true).build(), ctx)?;
-    for flag in ["tooLong", "tooShort", "stepMismatch", "badInput"] {
+    for flag in ["tooLong", "tooShort"] {
         state.define_property_or_throw(js_string!(flag), PropertyDescriptor::builder()
             .value(false).enumerable(true).configurable(true).build(), ctx)?;
     }
@@ -70,6 +70,8 @@ fn state_for(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     live(&state, "valueMissing", value_missing, cap, ctx)?;
     live(&state, "typeMismatch", type_mismatch, cap, ctx)?;
     live(&state, "patternMismatch", pattern_mismatch, cap, ctx)?;
+    live(&state, "stepMismatch", step_mismatch, cap, ctx)?;
+    live(&state, "badInput", bad_input, cap, ctx)?;
     live(&state, "rangeUnderflow", range_underflow, cap, ctx)?;
     live(&state, "rangeOverflow", range_overflow, cap, ctx)?;
     live(&state, "valid", valid, cap, ctx)?;
@@ -96,6 +98,14 @@ fn pattern_mismatch(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) ->
     Ok(cap.host.doc.borrow().input_pattern_mismatch(cap.node).into())
 }
 
+fn step_mismatch(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().input_step_mismatch(cap.node).into())
+}
+
+fn bad_input(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().input_bad_numeric_value(cap.node).into())
+}
+
 fn range_underflow(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(cap.host.doc.borrow().input_range_validity(cap.node).is_some_and(|range| range.underflow).into())
 }
@@ -116,7 +126,9 @@ fn validation_message(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) 
     if let Some(message) = doc.custom_form_error(cap.node) {
         return Ok(JsString::from(message).into());
     }
-    let message = if doc.required_value_missing(cap.node) {
+    let message = if doc.input_bad_numeric_value(cap.node) {
+        "Please enter a valid value."
+    } else if doc.required_value_missing(cap.node) {
         "Please fill out this field."
     } else if doc.input_type_mismatch(cap.node) {
         if doc.is_input_type(cap.node, "url") { "Please enter a URL." } else { "Please enter an email address." }
@@ -124,6 +136,8 @@ fn validation_message(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) 
         "Please enter a value within the allowed range."
     } else if doc.input_pattern_mismatch(cap.node) {
         "Please match the requested format."
+    } else if doc.input_step_mismatch(cap.node) {
+        "Please enter a value that matches the allowed step."
     } else {
         ""
     };

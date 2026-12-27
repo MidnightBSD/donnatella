@@ -1418,6 +1418,9 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
             .map_or_else(String::new, |file| format!("C:\\fakepath\\{}", file.name));
         return Ok(JsString::from(value).into());
     }
+    if let Some(value) = doc.numeric_input_value(cap.node) {
+        return Ok(JsString::from(value.as_ref()).into());
+    }
     let default = if doc.is_input_type(cap.node, "radio") || doc.is_input_type(cap.node, "checkbox") { "on" } else { "" };
     Ok(JsString::from(doc.get_attribute(cap.node, "value").unwrap_or(default)).into())
 }
@@ -1436,7 +1439,7 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
             return Err(JsError::from_opaque(JsValue::from(error)));
         }
         doc.clear_selected_files(cap.node);
-    } else {
+    } else if !doc.set_numeric_input_value(cap.node, &v) {
         doc.set_attribute(cap.node, "value", &v);
     }
     cap.host.mark_dirty();

@@ -1,5 +1,6 @@
 //! HTML form constraint state shared by the DOM and browser.
 
+mod step;
 mod value;
 
 use crate::{Document, Namespace, NodeId, NodeKind};
@@ -42,6 +43,8 @@ impl Document {
             && !self.required_value_missing(control)
             && !self.input_type_mismatch(control)
             && !self.input_pattern_mismatch(control)
+            && !self.input_bad_numeric_value(control)
+            && !self.input_step_mismatch(control)
             && !self.input_range_validity(control).is_some_and(RangeValidity::out_of_range)
     }
 
@@ -73,16 +76,19 @@ impl Document {
     }
 
     pub fn input_range_validity(&self, control: NodeId) -> Option<RangeValidity> {
-        if !self.is_html_element(control, "input") {
-            return None;
-        }
-        let kind = NumericType::for_kind(self.get_attribute(control, "type")?)?;
-        let min = self.get_attribute(control, "min").and_then(|value| kind.parse(value));
-        let max = self.get_attribute(control, "max").and_then(|value| kind.parse(value));
+        let kind = self.numeric_input_type(control)?;
+        let min = self.get_attribute(control, "min").and_then(|value| kind.attribute_number(value));
+        let max = self.get_attribute(control, "max").and_then(|value| kind.attribute_number(value));
+        let (min, max) = if kind == NumericType::Range {
+            let min = min.unwrap_or(0.0);
+            (Some(min), Some(max.unwrap_or(100.0).max(min)))
+        } else {
+            (min, max)
+        };
         if min.is_none() && max.is_none() {
             return None;
         }
-        let Some(value) = self.get_attribute(control, "value").and_then(|value| kind.parse(value)) else {
+        let Some(value) = self.numeric_input_value(control).and_then(|value| kind.parse(&value)) else {
             return Some(RangeValidity::default());
         };
         let mut underflow = min.is_some_and(|min| value < min);
@@ -199,8 +205,8 @@ impl Document {
                     return false;
                 }
                 let value = self.get_attribute(control, "value").unwrap_or_default();
-                if let Some(kind) = NumericType::for_kind(&kind) {
-                    return kind.parse(value).is_none();
+                if let Some(value) = self.numeric_input_value(control) {
+                    return value.is_empty();
                 }
                 match kind.as_str() {
                     "email" | "url" => trim_html_space(value).is_empty(),

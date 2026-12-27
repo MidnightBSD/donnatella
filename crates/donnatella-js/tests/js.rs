@@ -466,7 +466,7 @@ fn form_validation_checks_required_controls_and_live_custom_errors() {
 
 #[test]
 fn input_type_and_range_constraints_share_submit_and_selector_state() {
-    let mut e = engine_with("<!doctype html><form id=f><input id=email type=email><input id=url type=url><input id=number type=number min=-1 max=3><input id=overnight type=time min=21:00 max=06:00><input id=date type=date required max=9999-12-31><input id=week type=week min=2000-W03></form>");
+    let mut e = engine_with("<!doctype html><form id=f><input id=email type=email><input id=url type=url><input id=number type=number min=-1 max=3><input id=overnight type=time min=21:00 max=06:00 step=any><input id=date type=date required max=9999-12-31><input id=week type=week min=2000-W03></form>");
     let submitted = Rc::new(std::cell::Cell::new(0));
     let received = submitted.clone();
     e.set_form_submitter(true, Rc::new(move |_, _, _| received.set(received.get() + 1)));
@@ -2522,6 +2522,56 @@ fn computed_logical_size_and_margin_follow_the_physical_box() {
         box.inlineSize === '70px' && box.getPropertyValue('block-size') === '30px' &&
             box.marginInlineStart === '8px' && box.marginRight === '8px' && box.marginInline === '8px 2px' &&
             box.maxInlineSize === '128px' && box.minBlockSize === box.minHeight && box.minHeight === '15px'
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn numeric_step_mismatch_uses_markup_base_and_live_value() {
+    let mut engine = engine_with(r#"
+        <form id="form"><input id="number" type="number" value="1" step="2" required></form>
+        <input id="week" type="week" step="2">
+        <input id="time" type="time">
+        <input id="range" type="range" min="0" max="1" step=".1">
+    "#);
+    let result = engine.eval(r#"
+        const form = document.getElementById('form');
+        const number = document.getElementById('number');
+        const week = document.getElementById('week');
+        const time = document.getElementById('time');
+        const range = document.getElementById('range');
+        let invalid = 0;
+        number.addEventListener('invalid', () => ++invalid);
+        number.value = '2';
+        if (!number.validity.stepMismatch || !number.matches(':invalid') ||
+            form.checkValidity() || invalid !== 1 || number.defaultValue !== '1')
+            throw Error('markup base or validation');
+        number.defaultValue = '0';
+        if (number.value !== '2' || !form.checkValidity()) throw Error('live default change');
+        number.min = '1';
+        if (!number.validity.stepMismatch) throw Error('min takes precedence');
+        number.step = 'AnY';
+        if (number.validity.stepMismatch) throw Error('any');
+        form.reset();
+        if (number.value !== '0') throw Error('reset');
+
+        week.value = '1970-W03';
+        if (week.validity.stepMismatch) throw Error('week epoch');
+        week.value = '1970-W04';
+        if (!week.validity.stepMismatch) throw Error('alternate weeks');
+        time.value = '00:00:59';
+        if (!time.validity.stepMismatch) throw Error('default minute step');
+        time.step = '59.0s';
+        if (time.validity.stepMismatch) throw Error('parse attribute number prefix');
+
+        range.value = '.35';
+        if (range.value !== '0.4' || range.validity.stepMismatch) throw Error('round tie toward positive infinity');
+        range.step = 'any';
+        if (range.value !== '0.4') throw Error('snapped value persists');
+        range.value = '2';
+        if (range.value !== '1') throw Error('range clamps');
+        range.value = 'invalid';
+        range.value === '0.5' && !range.validity.stepMismatch
     "#).unwrap();
     assert!(result.to_boolean());
 }

@@ -63,6 +63,7 @@ pub(super) fn type_mismatch(kind: &str, input: &str, multiple: bool) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NumericType {
     Number,
+    Range,
     Date,
     Time,
     DateTime,
@@ -74,6 +75,7 @@ impl NumericType {
     pub(super) fn for_kind(kind: &str) -> Option<Self> {
         match kind.to_ascii_lowercase().as_str() {
             "number" => Some(Self::Number),
+            "range" => Some(Self::Range),
             "date" => Some(Self::Date),
             "time" => Some(Self::Time),
             "datetime-local" => Some(Self::DateTime),
@@ -85,16 +87,23 @@ impl NumericType {
 
     pub(super) fn parse(self, value: &str) -> Option<f64> {
         match self {
-            Self::Number => parse_number(value),
+            Self::Number | Self::Range => parse_number(value),
+            _ => self.temporal_value(value).map(|value| value as f64),
+        }
+    }
+
+    pub(super) fn temporal_value(self, value: &str) -> Option<i64> {
+        match self {
+            Self::Number | Self::Range => None,
             Self::Date => Some(day_number(parse_date(value)?)),
-            Self::Time => Some(f64::from(time_millis(parse_time(value)?))),
+            Self::Time => Some(i64::from(time_millis(parse_time(value)?))),
             Self::DateTime => {
                 let (date, time) = value.split_once(['T', ' '])?;
-                Some(day_number(parse_date(date)?) * 86_400_000.0 + f64::from(time_millis(parse_time(time)?)))
+                Some(day_number(parse_date(date)?) * 86_400_000 + i64::from(time_millis(parse_time(time)?)))
             }
             Self::Month => {
                 let (year, month) = parse_month(value)?;
-                Some(f64::from(year) * 12.0 + f64::from(u8::from(month)))
+                Some(i64::from(year - 1970) * 12 + i64::from(u8::from(month) - 1))
             }
             Self::Week => {
                 let (year, week) = value.split_once("-W")?;
@@ -151,8 +160,8 @@ fn parse_time(value: &str) -> Option<Time> {
     Time::from_hms_milli(two_digits(hour)?, two_digits(minute)?, two_digits(second)?, fraction).ok()
 }
 
-fn day_number(date: Date) -> f64 {
-    f64::from(date.to_julian_day() - 2_440_588)
+fn day_number(date: Date) -> i64 {
+    i64::from(date.to_julian_day() - 2_440_588)
 }
 
 fn time_millis(time: Time) -> u32 {

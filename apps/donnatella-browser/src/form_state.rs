@@ -109,9 +109,15 @@ pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
     true
 }
 
-fn initial_value(doc: &Document, node: NodeId) -> String {
+pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
+    doc.is_html_element(node, "textarea") || doc.has_numeric_input_value(node)
+}
+
+pub(crate) fn initial_value(doc: &Document, node: NodeId) -> String {
     if doc.is_html_element(node, "textarea") {
         doc.textarea_value(node)
+    } else if let Some(value) = doc.numeric_input_edit_text(node) {
+        value.into_owned()
     } else {
         doc.get_attribute(node, "value").unwrap_or("").to_owned()
     }
@@ -129,9 +135,9 @@ pub(crate) struct FormState {
     pub(crate) map_image: Option<NodePath>,
     pub(crate) values: HashMap<NodePath, String>,
     pub(crate) output_resets: HashMap<NodePath, String>,
-    pub(crate) textarea_resets: HashMap<NodePath, u64>,
-    pub(crate) textarea_edits: HashMap<NodePath, u64>,
-    textarea_sequence: u64,
+    pub(crate) live_value_resets: HashMap<NodePath, u64>,
+    pub(crate) live_value_edits: HashMap<NodePath, u64>,
+    live_value_sequence: u64,
     pub(crate) checked: HashMap<NodePath, bool>,
     pub(crate) disclosure_open: HashMap<NodePath, bool>,
     pub(crate) pending_disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
@@ -146,7 +152,7 @@ impl FormState {
     pub(crate) fn is_empty(&self) -> bool {
         self.values.is_empty() && self.checked.is_empty() && self.selections.is_empty()
             && self.files.is_empty() && self.closed_dialogs.is_empty() && self.output_resets.is_empty()
-            && self.textarea_resets.is_empty()
+            && self.live_value_resets.is_empty()
     }
 
     pub fn toggle_disclosure(&mut self, doc: &mut Document, control: NodeId, details: NodeId) {
@@ -237,7 +243,7 @@ impl FormState {
             return;
         }
         let path = node_path(doc, node);
-        if text_like(doc, node) && !doc.is_html_element(node, "textarea") {
+        if text_like(doc, node) && !keeps_live_value(doc, node) {
             self.values.entry(path.clone()).or_insert_with(|| initial_value(doc, node));
         }
         self.focus = Some(path);
@@ -256,7 +262,7 @@ impl FormState {
         if self.current_value(doc, node) == value {
             return false;
         }
-        self.record_textarea_edit(doc, node, &path);
+        self.record_live_value_edit(doc, node, &path);
         self.values.insert(path, value);
         self.clear_output_resets_for_control(doc, node);
         true
@@ -280,16 +286,16 @@ impl FormState {
         if edited == value {
             return false;
         }
-        self.record_textarea_edit(doc, node, path);
+        self.record_live_value_edit(doc, node, path);
         self.values.insert(path.to_vec(), edited);
         self.clear_output_resets_for_control(doc, node);
         true
     }
 
-    fn record_textarea_edit(&mut self, doc: &Document, node: NodeId, path: &[usize]) {
-        if doc.is_html_element(node, "textarea") {
-            self.textarea_sequence += 1;
-            self.textarea_edits.insert(path.to_vec(), self.textarea_sequence);
+    fn record_live_value_edit(&mut self, doc: &Document, node: NodeId, path: &[usize]) {
+        if keeps_live_value(doc, node) {
+            self.live_value_sequence += 1;
+            self.live_value_edits.insert(path.to_vec(), self.live_value_sequence);
         }
     }
 
@@ -359,12 +365,12 @@ impl FormState {
         self.files.retain(|&node, _| (node as usize) < doc.node_count()
             && form_owner(doc, node) != Some(form));
         self.output_resets.retain(|path, _| keep(path));
-        self.textarea_resets.retain(|path, _| keep(path));
-        self.textarea_edits.retain(|path, _| keep(path));
-        self.textarea_sequence += 1;
-        self.textarea_resets.extend(doc.form_controls(form)
-            .filter(|&node| doc.is_html_element(node, "textarea"))
-            .map(|node| (node_path(doc, node), self.textarea_sequence)));
+        self.live_value_resets.retain(|path, _| keep(path));
+        self.live_value_edits.retain(|path, _| keep(path));
+        self.live_value_sequence += 1;
+        self.live_value_resets.extend(doc.form_controls(form)
+            .filter(|&node| keeps_live_value(doc, node))
+            .map(|node| (node_path(doc, node), self.live_value_sequence)));
         self.output_resets.extend(doc.form_controls(form)
             .filter(|&node| doc.is_html_element(node, "output"))
             .map(|node| (node_path(doc, node), doc.output_default_value(node))));
@@ -382,7 +388,7 @@ impl FormState {
         self.apply_to_snapshot(doc, false);
     }
 
-    /// A scripted snapshot already contains the worker's current textarea value.
+    /// A scripted snapshot already contains the worker's live control values.
     pub(crate) fn apply_to_snapshot(&self, doc: &mut Document, scripted: bool) {
         self.apply_disclosures(doc);
         self.apply_other_controls(doc, scripted);
@@ -415,11 +421,12 @@ impl FormState {
         self.disclosure_open.extend(states);
     }
 
-    fn apply_other_controls(&self, doc: &mut Document, preserve_textareas: bool) {
-        if !preserve_textareas {
-            for path in self.textarea_resets.keys() {
-                if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "textarea")) {
+    fn apply_other_controls(&self, doc: &mut Document, preserve_live_values: bool) {
+        if !preserve_live_values {
+            for path in self.live_value_resets.keys() {
+                if let Some(node) = path_to_node(doc, path) {
                     doc.reset_textarea_value(node);
+                    doc.reset_numeric_input_value(node);
                 }
             }
         }
@@ -430,12 +437,10 @@ impl FormState {
         }
         for (path, value) in &self.values {
             if let Some(node) = path_to_node(doc, path) {
-                if doc.is_html_element(node, "textarea") {
-                    if !preserve_textareas {
-                        doc.set_textarea_value(node, value);
-                    }
-                } else {
+                if !keeps_live_value(doc, node) {
                     doc.set_attribute(node, "value", value);
+                } else if !preserve_live_values && !doc.edit_numeric_input_value(node, value) {
+                    doc.set_textarea_value(node, value);
                 }
             }
         }

@@ -306,6 +306,12 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         (Interface::Input, "HTMLInputElement", &[
             form_action, form_target, form_no_validate, form_enctype, form_method,
             ("min", "min", DomString), ("max", "max", DomString), ("pattern", "pattern", DomString),
+            ("step", "step", DomString), ("defaultValue", "value", DomString),
+            ("type", "type", Enumerated(&[
+                "hidden", "text", "search", "tel", "url", "email", "password", "date", "month",
+                "week", "time", "datetime-local", "number", "range", "color", "checkbox", "radio",
+                "file", "submit", "image", "reset", "button",
+            ], "text")),
         ][..]),
         (Interface::Textarea, "HTMLTextAreaElement", &[
             name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),

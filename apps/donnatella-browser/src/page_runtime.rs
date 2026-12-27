@@ -9,7 +9,10 @@ use std::sync::Arc;
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 
-use crate::form_state::{disclosure_visible, hit_control, input_type, node_path, path_to_node, FormState, NodePath};
+use crate::form_state::{
+    disclosure_visible, hit_control, initial_value as value_of, input_type, keeps_live_value,
+    node_path, path_to_node, FormState, NodePath,
+};
 use crate::forms::{form_owner, is_disabled, is_submit_button, options};
 use crate::{ControlAction, submission_navigation};
 
@@ -171,7 +174,7 @@ impl LiveForms {
             // fields the user reset go back to what the page had
             for path in self.applied.values.keys().filter(|path| !forms.values.contains_key(*path)) {
                 if let (Some(node), Some(value)) = (path_to_node(&doc, path), self.values.remove(path)) {
-                    if !doc.is_html_element(node, "textarea") {
+                    if !keeps_live_value(&doc, node) {
                         doc.set_attribute(node, "value", &value);
                     }
                 }
@@ -191,13 +194,13 @@ impl LiveForms {
             }
 
             let mut delta = forms.clone();
-            delta.textarea_resets.retain(|path, revision| self.applied.textarea_resets.get(path) != Some(revision));
+            delta.live_value_resets.retain(|path, revision| self.applied.live_value_resets.get(path) != Some(revision));
             delta.values.retain(|path, value| {
                 // A render can report a scripted value while a newer request
                 // still carries the previous UI snapshot. Only a native edit
-                // may write the value back or dispatch a textarea input event.
-                if let Some(revision) = delta.textarea_edits.get(path) {
-                    self.applied.textarea_edits.get(path) != Some(revision)
+                // may write the value back or dispatch an input event.
+                if let Some(revision) = delta.live_value_edits.get(path) {
+                    self.applied.live_value_edits.get(path) != Some(revision)
                 } else {
                     self.applied.values.get(path) != Some(value)
                 }
@@ -208,7 +211,7 @@ impl LiveForms {
             delta.closed_dialogs.clear();
             delta.disclosure_open.retain(|path, open| self.applied.disclosure_open.get(path) != Some(open));
 
-            for path in delta.textarea_resets.keys() {
+            for path in delta.live_value_resets.keys() {
                 self.values.remove(path);
             }
             for path in delta.values.keys() {
@@ -293,14 +296,6 @@ impl LiveForms {
             self.applied.values.insert(path.clone(), now.clone());
         }
         changed
-    }
-}
-
-fn value_of(doc: &Document, node: NodeId) -> String {
-    if doc.is_html_element(node, "textarea") {
-        doc.textarea_value(node)
-    } else {
-        doc.get_attribute(node, "value").unwrap_or("").to_owned()
     }
 }
 
@@ -416,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn native_textarea_edits_and_resets_preserve_the_markup_default() {
+    fn native_live_value_edits_and_resets_preserve_the_markup_default() {
         let mut page = engine(
             "<form id=f action=/result><textarea id=t name=note>seed</textarea><button id=reset type=reset>Reset</button></form>",
             "var f = document.getElementById('f'), t = document.getElementById('t'), seen = [];

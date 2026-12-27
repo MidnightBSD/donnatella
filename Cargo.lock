@@ -481,6 +481,7 @@ name = "donnatella-dom"
 version = "0.1.0"
 dependencies = [
  "icu_properties",
+ "num-bigint",
  "regress",
  "time",
  "url",

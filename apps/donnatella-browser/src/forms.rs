@@ -292,11 +292,12 @@ fn collect_entries<'a>(
                         }
                     }
                     _ => {
+                        let current = doc.numeric_input_value(node);
                         let mut entry = Entry::text(
                             name,
                             normalized_input_value(
                                 &kind,
-                                value.unwrap_or_default(),
+                                current.as_deref().or(value).unwrap_or_default(),
                                 doc.has_attribute(node, "multiple"),
                             ),
                         );

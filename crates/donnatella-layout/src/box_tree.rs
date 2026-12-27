@@ -2724,7 +2724,8 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
     let (mut kind, mut label) = match name {
         "button" => (ControlKind::Button, doc.text_content(node).split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
         "input" => {
-            let value = doc.get_attribute(node, "value").unwrap_or("");
+            let numeric = doc.numeric_input_edit_text(node);
+            let value = numeric.as_deref().or_else(|| doc.get_attribute(node, "value")).unwrap_or("");
             let checked = doc.has_attribute(node, "checked");
             match doc.get_attribute(node, "type").unwrap_or("").to_ascii_lowercase().as_str() {
                 "checkbox" => (ControlKind::Checkbox { checked }, String::new()),

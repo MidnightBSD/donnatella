@@ -34,6 +34,7 @@ pub struct Document {
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
+    pub(crate) numeric_input_values: BTreeMap<NodeId, String>,
     pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
     pub(crate) custom_form_errors: BTreeMap<NodeId, String>,
     pub(crate) selected_files: BTreeMap<NodeId, std::sync::Arc<[crate::FormFile]>>,
@@ -82,6 +83,7 @@ impl Document {
             open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
             textarea_values: BTreeMap::new(),
+            numeric_input_values: BTreeMap::new(),
             output_states: BTreeMap::new(),
             custom_form_errors: BTreeMap::new(),
             selected_files: BTreeMap::new(),
@@ -330,6 +332,9 @@ impl Document {
         if let Some(value) = self.clone_textarea_value(id, deep) {
             self.textarea_values.insert(nid, value);
         }
+        if let Some(value) = self.numeric_input_values.get(&id).cloned() {
+            self.numeric_input_values.insert(nid, value);
+        }
         nid
     }
 
@@ -357,6 +362,9 @@ impl Document {
         }
         if let Some(value) = source.clone_textarea_value(id, deep) {
             self.textarea_values.insert(copy, value);
+        }
+        if let Some(value) = source.numeric_input_values.get(&id).cloned() {
+            self.numeric_input_values.insert(copy, value);
         }
         copy
     }
@@ -439,6 +447,7 @@ impl Document {
             }
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
             if let Some(value) = source.textarea_values.remove(&id) { self.textarea_values.insert(mapped, value); }
+            if let Some(value) = source.numeric_input_values.remove(&id) { self.numeric_input_values.insert(mapped, value); }
             if let Some(state) = source.output_states.remove(&id) { self.output_states.insert(mapped, state); }
             if let Some(message) = source.custom_form_errors.remove(&id) { self.custom_form_errors.insert(mapped, message); }
             if let Some(files) = source.selected_files.remove(&id) { self.selected_files.insert(mapped, files); }
@@ -582,6 +591,14 @@ impl Document {
         if name_lc == "type" && !self.is_input_type(id, "file") {
             self.selected_files.remove(&id);
         }
+        if name_lc == "type" && !self.has_numeric_input_value(id) {
+            self.numeric_input_values.remove(&id);
+        }
+        if matches!(name_lc.as_str(), "type" | "min" | "max" | "step" | "value")
+            && self.numeric_input_values.contains_key(&id)
+        {
+            self.refresh_numeric_range_value(id);
+        }
         if name_lc == "type" && !self.is_css_style_element(id) {
             self.disabled_style_elements.remove(&id);
         }
@@ -615,6 +632,13 @@ impl Document {
             let name_lc = name.to_ascii_lowercase();
             if let Some(pos) = attributes.iter().position(|a| a.name == name_lc || a.name == name) {
                 attributes.remove(pos);
+                if name_lc == "type" {
+                    self.numeric_input_values.remove(&id);
+                } else if matches!(name_lc.as_str(), "min" | "max" | "step" | "value")
+                    && self.numeric_input_values.contains_key(&id)
+                {
+                    self.refresh_numeric_range_value(id);
+                }
                 if name_lc == "open" && self.is_html_element(id, "details") {
                     self.queue_details_toggle(id, true, false);
                 }
