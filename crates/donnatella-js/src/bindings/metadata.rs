@@ -22,6 +22,7 @@ pub(crate) enum Interface {
     Map,
     Div,
     Pre,
+    Canvas,
     Picture,
     Span,
     Details,
@@ -99,6 +100,7 @@ impl Interface {
             "map" => Some(Self::Map),
             "div" => Some(Self::Div),
             "pre" => Some(Self::Pre),
+            "canvas" => Some(Self::Canvas),
             "picture" => Some(Self::Picture),
             "span" => Some(Self::Span),
             "details" => Some(Self::Details),
@@ -439,6 +441,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Map, "HTMLMapElement", &[name][..]),
         (Interface::Div, "HTMLDivElement", &[align][..]),
         (Interface::Pre, "HTMLPreElement", &[("width", "width", Signed(0))][..]),
+        (Interface::Canvas, "HTMLCanvasElement", &[][..]),
         (Interface::Picture, "HTMLPictureElement", &[][..]),
         (Interface::Span, "HTMLSpanElement", &[][..]),
         (Interface::Details, "HTMLDetailsElement", &[name, ("open", "open", Boolean)][..]),
@@ -700,6 +703,8 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             super::hyperlink::install(prototype, interface, ctx)?;
         } else if interface == Interface::Map {
             install_accessors(prototype, interface, &[("areas", super::table::map_areas, None)], ctx)?;
+        } else if interface == Interface::Canvas {
+            install_canvas(prototype, ctx)?;
         } else if interface == Interface::Dialog {
             super::install_dialog_prototype(prototype, ctx)?;
         } else if interface == Interface::Textarea {
@@ -990,4 +995,23 @@ pub(super) fn receiver(
     Err(JsNativeError::typ()
         .with_message("Invalid HTML element receiver")
         .into())
+}
+
+fn install_canvas(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    use crate::canvas::{self, export};
+    install_accessors(prototype, Interface::Canvas, &[
+        ("width", canvas::width, Some(canvas::set_width)),
+        ("height", canvas::height, Some(canvas::set_height)),
+    ], ctx)?;
+    for (name, length, method) in [
+        ("getContext", 1, canvas::get_context as super::ElementGetter),
+        ("toDataURL", 0, export::data_url as super::ElementGetter),
+        ("toBlob", 1, export::to_blob as super::ElementGetter),
+    ] {
+        let function = FunctionObjectBuilder::new(ctx.realm(), bound_method(Interface::Canvas, method))
+            .name(js_string!(name)).length(length).build();
+        prototype.define_property_or_throw(js_string!(name), PropertyDescriptor::builder()
+            .value(function).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    }
+    Ok(())
 }

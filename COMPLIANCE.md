@@ -1626,14 +1626,16 @@ datalist suggestion.
 
 ## HTML canvas
 
-Canvas elements have a transparent bitmap with intrinsic dimensions from
-`width` and `height`. Without scripting, they display their fallback
+HTML and XHTML canvas elements expose `HTMLCanvasElement`. Its prototype
+provides the bitmap dimensions, context lookup, and export methods. The
+transparent bitmap takes its intrinsic dimensions from `width` and `height`. Without scripting, they display their fallback
 content. With scripting, `getContext("2d")` exposes solid-color fills and
 strokes, rectangle drawing and clearing, paths including curves and arcs,
 clipping, transforms, saved state, opacity, and pixel readback through
 `getImageData()`. The GTK browser and dump paint the bitmap at the CSS
 box dimensions. Setting either bitmap dimension resets the context and
-clears its contents.
+clears its contents. Ten pinned WPT canvas-host cases passed through a
+script adapter, covering dimension reflection, context identity, and reset.
 
 `fillText()`, `strokeText()`, and `measureText()` use Pango shaping and
 font fallback. Text settings cover font, alignment, baseline, and explicit

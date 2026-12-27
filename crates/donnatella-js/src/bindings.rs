@@ -604,7 +604,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let is_textarea = host.doc.borrow().is_html_element(node, "textarea");
     let (
-        is_dialog, has_open, is_image, is_canvas,
+        is_dialog, has_open, is_image,
         is_form, is_label, is_input, is_select, has_labels,
     ) = {
         let doc = host.doc.borrow();
@@ -613,7 +613,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             is_dialog,
             is_dialog || doc.is_html_element(node, "details"),
             doc.is_html_element(node, "img"),
-            doc.is_html_element(node, "canvas"),
             doc.is_html_element(node, "form"),
             doc.is_html_element(node, "label"),
             doc.is_html_element(node, "input"),
@@ -728,20 +727,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("focus", el_focus)?;
         add("blur", el_blur)?;
         add("click", el_click)?;
-        if is_canvas {
-            add("getContext", crate::canvas::get_context)?;
-            use crate::canvas::export;
-            let data_url: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue> = export::data_url;
-            for (name, length, method) in [("toDataURL", 0, data_url), ("toBlob", 1, export::to_blob)] {
-                let method = element_native(method, cap);
-                let name = js_string!(name);
-                let object = FunctionObjectBuilder::new(ctx.realm(), method)
-                    .name(name.clone())
-                    .length(length)
-                    .build();
-                obj.create_data_property_or_throw(name, object, ctx)?;
-            }
-        }
     }
 
     {
@@ -839,10 +824,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("readOnly", el_get_read_only, Some(el_set_read_only))?;
         }
         accessor("checked", el_get_checked, Some(el_set_checked))?;
-        if is_canvas {
-            accessor("width", crate::canvas::width, Some(crate::canvas::set_width))?;
-            accessor("height", crate::canvas::height, Some(crate::canvas::set_height))?;
-        }
         if is_dialog {
             accessor("onclose", el_get_dialog_close, Some(el_set_dialog_close))?;
             accessor("oncancel", el_get_dialog_cancel, Some(el_set_dialog_cancel))?;
