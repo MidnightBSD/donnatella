@@ -1065,9 +1065,25 @@ Unwrapped ruby roles also get an anonymous ruby container for pairing.
 GTK verified even gaps, equal outside spacing, and native input on ruby
 content. [CSS Ruby text distribution](https://drafts.csswg.org/css-ruby-1/#ruby-align-property).
 
-At WPT revision `078ddfbdf5`, the regular CSS Ruby reftest run passed 51 of
-141 comparisons, up from 48. With the pinned WPT fonts it passed 50 of 141,
-up from 47. Both `ruby-align-001` cases and `rbc-rtc-basic-001` now match
+Ruby annotations with the same nonempty source text as their bases are
+hidden before text transformation and white-space processing.
+`visibility: collapse` also suppresses an annotation's size while
+preserving its pairing slot. `visibility: hidden` keeps the reserved space.
+`br` and `wbr` inside ruby inline content do not create extra pairing slots.
+Textual segment breaks inside annotations are converted to spaces. GTK
+verified all three hiding modes and repainting an annotation after its
+text changes in a trusted click handler.
+
+At WPT revision `078ddfbdf5`, the regular CSS Ruby reftest run passed 53 of
+141 comparisons, up from 51. With the pinned WPT fonts it passed 52 of 141,
+up from 50, with no regressions in either run. All four autohide fixtures
+match with scripts enabled. The collapse fixture is within the runner's
+pixel tolerance, and the tentative `br`/`wbr` suppression fixture matches
+pixel-for-pixel. The first suppression fixture also matches when its shared
+stylesheet is loaded. Block-induced breaks and preserved base newlines
+still differ from their references.
+
+Both `ruby-align-001` cases and `rbc-rtc-basic-001` now match
 pixel-for-pixel. All eight CSSOM cases for valid and invalid `ruby-align`
 values passed. The two dynamic insertion fixtures match pixel-for-pixel
 when their scripts run. One of those fixtures falls below the comparison

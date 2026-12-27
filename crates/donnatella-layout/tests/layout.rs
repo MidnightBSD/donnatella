@@ -2231,6 +2231,68 @@ fn ruby_auto_and_inter_character_alignment_preserve_graphemes() {
 }
 
 #[test]
+fn ruby_autohides_identical_text_before_transformation_without_changing_pairing() {
+    let tree = layout(
+        "<ruby><rb>same</rb><rb>X</rb><rb>end</rb>
+         <rt style='text-transform:uppercase;line-height:500px'>same</rt>
+         <rt style='text-transform:uppercase'>x</rt><rt>note</rt></ruby>",
+        "body { margin:0 }", 300.0,
+    );
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    let upper = |b: &BoxNode| b.kind == BoxKind::TextRun && b.text == "X" && b.props.font.size_px < text("same").props.font.size_px;
+    let note = text("note");
+    let base = text("end");
+    assert!(find(&tree.root, &|b| b.text == "SAME").is_none());
+    assert!(find(&tree.root, &upper).is_some());
+    assert!(note.y < base.y && (note.x + note.width / 2.0 - base.x - base.width / 2.0).abs() < 0.01);
+    assert!(tree.root.height < 100.0);
+}
+
+#[test]
+fn ruby_annotation_collapse_removes_width_but_keeps_the_original_column() {
+    let tree = layout(
+        "<ruby><rb>A</rb><rb>B</rb><rb>C</rb><rt style='visibility:collapse'>wideAA</rt>
+         <rt style='visibility:hidden'>wideBB</rt><rt>next</rt></ruby>",
+        "body { margin:0 } rt { font-size:100% }", 300.0,
+    );
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    assert!(find(&tree.root, &|b| b.text == "wideAA").is_none());
+    assert_eq!(text("wideBB").props.visibility, donnatella_layout::box_tree::Visibility::Hidden);
+    assert_eq!(text("wideBB").x, text("A").width);
+    assert!(text("next").x >= text("wideBB").x + text("wideBB").width);
+    let next = text("next");
+    let base = text("C");
+    assert!((next.x + next.width / 2.0 - base.x - base.width / 2.0).abs() < 0.01);
+}
+
+#[test]
+fn ruby_hides_identical_spanning_annotations() {
+    let tree = layout(
+        "<ruby><rb>AB</rb><rb>CD</rb><rtc style='text-transform:lowercase'>ABCD</rtc>
+         <rtc><rt>first</rt><rt>second</rt></rtc></ruby>",
+        "body { margin:0 }", 300.0,
+    );
+    assert!(find(&tree.root, &|b| b.text == "abcd").is_none());
+    assert!(find(&tree.root, &|b| b.text == "first").is_some());
+    assert!(find(&tree.root, &|b| b.text == "second").is_some());
+}
+
+#[test]
+fn ruby_suppresses_break_markup_and_collapses_annotation_segment_breaks() {
+    let tree = layout(
+        "<ruby><br><rb>A</rb><wbr><rt><span>one
+two</span><br>three</rt><br><rb>B</rb><rt>four</rt></ruby><br>after",
+        "body { margin:0 } rt span { white-space:pre }",
+        300.0,
+    );
+    let joined = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "one two").unwrap();
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    assert_eq!(joined.y, text("three").y);
+    assert_eq!(text("A").y, text("B").y);
+    assert!(text("after").y > text("B").y);
+}
+
+#[test]
 fn ruby_pairs_annotations_and_aligns_bases_with_neighboring_text() {
     let tree = layout(
         "<p>Lead <ruby>AB<rp>(<rt>read<rp>) <rb>CD<rt>say</ruby> tail</p>",

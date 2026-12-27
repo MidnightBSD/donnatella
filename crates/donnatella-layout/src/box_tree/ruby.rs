@@ -2,11 +2,11 @@
 
 use super::{
     group_inline_runs, only_collapsible_whitespace, BoxKind, BoxNode, Display, ResolvedProps,
-    RubySpacing, TextAlign, WhiteSpace,
+    RubySpacing, TextAlign, Visibility, WhiteSpace,
 };
 use donnatella_css::ComputedStyle;
 use donnatella_dom::{Document, NodeId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn is_container(style: &ComputedStyle) -> bool {
     let mut words = style.get("display").unwrap_or("").split_ascii_whitespace();
@@ -71,7 +71,49 @@ fn box_style<'a>(
 
 struct Annotation {
     row: BoxNode,
+    text: String,
     under: bool,
+    hidden: bool,
+}
+
+impl Annotation {
+    fn new(
+        doc: &Document,
+        content: Vec<BoxNode>,
+        props: &ResolvedProps,
+        align: TextAlign,
+        under: bool,
+    ) -> Self {
+        let text = original_text(doc, &content);
+        Self {
+            row: row(content, props, align),
+            text,
+            under,
+            hidden: props.visibility == Visibility::Collapse,
+        }
+    }
+
+    fn hide_if_identical(&mut self, base: &str) {
+        self.hidden |= !self.text.is_empty() && self.text == base;
+    }
+}
+
+/// Compare the source text, not the transformed text runs used for painting.
+fn original_text(doc: &Document, boxes: &[BoxNode]) -> String {
+    fn collect(doc: &Document, boxes: &[BoxNode], seen: &mut BTreeSet<NodeId>, text: &mut String) {
+        for item in boxes.iter().filter(|item| item.generated_from.is_none()) {
+            if let Some(node) = item.element {
+                if seen.insert(node) {
+                    text.push_str(&doc.text_content(node));
+                }
+            } else {
+                collect(doc, &item.children, seen, text);
+            }
+        }
+    }
+    let mut text = String::new();
+    collect(doc, boxes, &mut BTreeSet::new(), &mut text);
+    text
 }
 
 enum Level {
@@ -86,6 +128,7 @@ struct Column {
     annotations: Vec<Annotation>,
     align: Option<TextAlign>,
     explicit: bool,
+    paired: bool,
 }
 
 impl Column {
@@ -128,17 +171,53 @@ impl Segment {
         !self.annotations.is_empty() || !self.levels.is_empty()
     }
 
+    fn hide_annotations(&self, doc: &Document, levels: &mut Vec<Level>) {
+        let bases: Vec<_> = self
+            .bases
+            .iter()
+            .map(|column| original_text(doc, &column.base))
+            .collect();
+        let span_text = || {
+            let mut text = String::new();
+            for (index, base) in bases.iter().enumerate() {
+                text.push_str(base);
+                if index + 1 < bases.len() {
+                    text.push_str(&original_text(doc, &self.bases[index].separator));
+                }
+            }
+            text
+        };
+        let span = levels
+            .iter()
+            .any(|level| matches!(level, Level::Span(_)))
+            .then(span_text);
+        levels.retain_mut(|level| match level {
+            Level::Units(units) => {
+                for (annotation, base) in units.iter_mut().zip(&bases) {
+                    annotation.hide_if_identical(base);
+                }
+                true
+            }
+            Level::Span(annotation) => {
+                annotation.hide_if_identical(span.as_deref().unwrap_or(""));
+                !annotation.hidden
+            }
+        });
+    }
+
     fn flush(
         &mut self,
+        doc: &Document,
         out: &mut Vec<BoxNode>,
         ruby: NodeId,
         props: &ResolvedProps,
         align: TextAlign,
     ) {
         self.split_base(false);
-        let levels: Vec<_> = std::iter::once(Level::Units(std::mem::take(&mut self.annotations)))
-            .chain(self.levels.drain(..))
-            .collect();
+        let mut levels: Vec<_> =
+            std::iter::once(Level::Units(std::mem::take(&mut self.annotations)))
+                .chain(self.levels.drain(..))
+                .collect();
         let count = levels
             .iter()
             .filter_map(|level| match level {
@@ -146,6 +225,12 @@ impl Segment {
                 Level::Span(_) => None,
             })
             .fold(self.bases.len(), usize::max);
+        if levels.iter().any(|level| match level {
+            Level::Units(units) => !units.is_empty(),
+            Level::Span(_) => true,
+        }) {
+            self.hide_annotations(doc, &mut levels);
+        }
 
         if levels.iter().any(|level| matches!(level, Level::Span(_))) {
             self.bases.resize_with(count.max(1), Column::default);
@@ -159,18 +244,26 @@ impl Segment {
                 .filter_map(|level| match level {
                     Level::Span(annotation) => Some(annotation),
                     Level::Units(units) => {
-                        let under = units.first()?.under;
-                        let mut cells = units.into_iter().map(|unit| unit.row);
+                        let under = units.iter().find(|unit| !unit.hidden)?.under;
+                        let mut cells = units
+                            .into_iter()
+                            .map(|unit| (!unit.hidden).then_some(unit.row));
                         let row = track_row(columns.len(), props, |_, spacer| {
                             if spacer {
                                 row(Vec::new(), props, align)
                             } else {
                                 cells
                                     .next()
+                                    .flatten()
                                     .unwrap_or_else(|| row(Vec::new(), props, align))
                             }
                         });
-                        Some(Annotation { row, under })
+                        Some(Annotation {
+                            row,
+                            under,
+                            text: String::new(),
+                            hidden: false,
+                        })
                     }
                 })
                 .collect();
@@ -200,20 +293,23 @@ impl Segment {
         for level in levels {
             if let Level::Units(units) = level {
                 for (column, annotation) in self.bases.iter_mut().zip(units) {
-                    column.annotations.push(annotation);
+                    column.paired = true;
+                    if !annotation.hidden {
+                        column.annotations.push(annotation);
+                    }
                 }
             }
         }
         for mut column in self.bases.drain(..) {
-            if column.annotations.is_empty() {
-                out.extend(column.base);
-            } else {
+            if column.paired {
                 out.push(ruby_column(
                     ruby,
                     props,
                     column.base_row(props, align),
                     column.annotations,
                 ));
+            } else {
+                out.extend(column.base);
             }
             out.extend(column.separator);
         }
@@ -230,10 +326,17 @@ pub(super) fn fixup(
     styles: &BTreeMap<NodeId, ComputedStyle>,
 ) -> Vec<BoxNode> {
     let style = styles.get(&element);
-    if style.is_some_and(is_container) {
+    let parent = style_role(style);
+    let container = style.is_some_and(is_container);
+    if parent != Role::Normal || container {
+        suppress_markup_breaks(&mut boxes);
+    }
+    if matches!(parent, Role::Text | Role::TextContainer) {
+        collapse_annotation_newlines(&mut boxes);
+    }
+    if container {
         return segments(doc, element, boxes, props, styles);
     }
-    let parent = style_role(style);
     let orphan = |item: &BoxNode| match role(styles, item) {
         Role::Normal => false,
         Role::Base if parent == Role::BaseContainer => false,
@@ -273,6 +376,33 @@ pub(super) fn fixup(
     out
 }
 
+/// Break elements do not create an independent ruby base or annotation.
+fn suppress_markup_breaks(boxes: &mut Vec<BoxNode>) {
+    boxes.retain(|item| !item.forced_break && !item.soft_break);
+    for item in boxes
+        .iter_mut()
+        .filter(|item| matches!(item.kind, BoxKind::Inline | BoxKind::AnonymousBlock))
+    {
+        suppress_markup_breaks(&mut item.children);
+    }
+}
+
+fn collapse_annotation_newlines(boxes: &mut [BoxNode]) {
+    for item in boxes {
+        match item.kind {
+            BoxKind::TextRun => {
+                if item.text.contains(['\r', '\n']) {
+                    item.text = item.text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                }
+            }
+            BoxKind::Inline | BoxKind::AnonymousBlock => {
+                collapse_annotation_newlines(&mut item.children)
+            }
+            _ => {}
+        }
+    }
+}
+
 fn segments(
     doc: &Document,
     ruby: NodeId,
@@ -306,7 +436,9 @@ fn segments(
         match role(styles, &child) {
             Role::Text => {
                 let align = alignment(box_style(&child, styles), true);
-                segment.annotations.push(annotation(child, under, align));
+                segment
+                    .annotations
+                    .push(annotation(doc, child, under, align));
             }
             Role::TextContainer => {
                 let style = box_style(&child, styles);
@@ -317,7 +449,7 @@ fn segments(
                 let props = child.props.clone();
                 let mut children = Vec::new();
                 split_container(child, &mut children);
-                let level = annotation_level(children, &props, styles, under, align);
+                let level = annotation_level(doc, children, &props, styles, under, align);
                 segment.levels.push(level);
             }
             kind => {
@@ -331,7 +463,7 @@ fn segments(
                     if only_collapsible_whitespace(std::slice::from_ref(&child)) {
                         continue;
                     }
-                    segment.flush(&mut out, ruby, props, align);
+                    segment.flush(doc, &mut out, ruby, props, align);
                 }
                 if kind == Role::Base {
                     segment.split_base(true);
@@ -348,11 +480,12 @@ fn segments(
             }
         }
     }
-    segment.flush(&mut out, ruby, props, align);
+    segment.flush(doc, &mut out, ruby, props, align);
     out
 }
 
 fn annotation_level(
+    doc: &Document,
     children: Vec<BoxNode>,
     props: &ResolvedProps,
     styles: &BTreeMap<NodeId, ComputedStyle>,
@@ -366,10 +499,7 @@ fn annotation_level(
         return if only_collapsible_whitespace(&children) {
             Level::Units(Vec::new())
         } else {
-            Level::Span(Annotation {
-                row: row(children, props, align),
-                under,
-            })
+            Level::Span(Annotation::new(doc, children, props, align, under))
         };
     }
     let mut units = Vec::new();
@@ -380,30 +510,27 @@ fn annotation_level(
             continue;
         }
         if !only_collapsible_whitespace(&anonymous) {
-            units.push(Annotation {
-                row: row(std::mem::take(&mut anonymous), props, align),
+            units.push(Annotation::new(
+                doc,
+                std::mem::take(&mut anonymous),
+                props,
+                align,
                 under,
-            });
+            ));
         }
         anonymous.clear();
         let align = alignment(box_style(&child, styles), true);
-        units.push(annotation(child, under, align));
+        units.push(annotation(doc, child, under, align));
     }
     if !only_collapsible_whitespace(&anonymous) {
-        units.push(Annotation {
-            row: row(anonymous, props, align),
-            under,
-        });
+        units.push(Annotation::new(doc, anonymous, props, align, under));
     }
     Level::Units(units)
 }
 
-fn annotation(child: BoxNode, under: bool, align: TextAlign) -> Annotation {
+fn annotation(doc: &Document, child: BoxNode, under: bool, align: TextAlign) -> Annotation {
     let props = child.props.clone();
-    Annotation {
-        row: row(vec![child], &props, align),
-        under,
-    }
+    Annotation::new(doc, vec![child], &props, align, under)
 }
 
 fn ruby_column(
