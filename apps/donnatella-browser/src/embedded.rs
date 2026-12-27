@@ -23,6 +23,7 @@ pub(crate) struct EmbeddedDocument {
     paint: ChildPaint,
     source: Arc<str>,
     pub(crate) runtime: Option<crate::child_events::Snapshot>,
+    pub(crate) history_entry: Option<crate::child_history::Entry>,
 }
 
 impl EmbeddedDocument {
@@ -39,6 +40,7 @@ impl EmbeddedDocument {
             scripted,
             forms,
             revision,
+            history_entry: self.history_entry,
             base_url: self.base_url,
             document: self.document,
             tree: self.tree,
@@ -243,6 +245,7 @@ pub(crate) fn paint_embedded_document(
         offset,
         source,
         runtime: None,
+        history_entry: None,
     })
 }
 

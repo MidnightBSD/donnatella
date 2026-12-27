@@ -1427,10 +1427,21 @@ Both native fragment links and scripted location changes dispatch it.
 Initial fragments, unchanged fragments, and changes superseded before
 commit do not dispatch an event. Isolated GTK fixtures verified both
 Window handler forms, URL pairs, a subsequent fragment change from an
-event handler, and unchanged POST request counts across resize. Child
-history remains open, so assign and replace use the same navigation path.
-Child storage and network APIs, cross-frame window access, nested
-browsing contexts remain open.
+event handler, and unchanged POST request counts across resize.
+
+Each iframe or legacy frame has its own session history.
+`history.back()`, `history.forward()`, `history.go(delta)` with a nonzero
+delta, and `history.length` use that child’s entries. `location.assign()`
+adds an entry and `location.replace()` replaces the current one. Same-document
+traversal preserves the live child and uses the fragment and hashchange
+path. Cross-document traversal rebuilds the child from its cached response,
+including a POST receipt, and restores the recorded fragment. Isolated GTK
+fixtures verified forward truncation, independent sibling history, and
+returning to a POST receipt after a GET with no request replay. Arbitrary
+scroll positions and live script or form state are not restored across
+documents. Child `pushState()`, `replaceState()`, `popstate`, and reload
+remain open. Child storage and network APIs, cross-frame window access,
+and nested browsing contexts remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open

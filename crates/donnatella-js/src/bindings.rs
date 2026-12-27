@@ -1651,7 +1651,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     )?;
     location.create_data_property_or_throw(
         js_string!("replace"),
-        nf(NativeFunction::from_copy_closure_with_captures(loc_assign, cap.clone()), ctx),
+        nf(NativeFunction::from_copy_closure_with_captures(loc_replace, cap.clone()), ctx),
         ctx,
     )?;
     location.create_data_property_or_throw(
@@ -1753,13 +1753,20 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     ctx.register_global_property(js_string!("screen"), JsValue::from(screen), Attribute::all())?;
 
     let history = JsObject::with_null_proto();
-    history.create_data_property_or_throw(js_string!("length"), JsValue::from(1), ctx)?;
-    for m in ["pushState", "replaceState", "back", "forward", "go"] {
-        history.create_data_property_or_throw(
-            js_string!(m),
-            nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
-            ctx,
-        )?;
+    let length = NativeFunction::from_copy_closure_with_captures(
+        |_, _, cap: &Cap, _| Ok(JsValue::from(cap.host.child_history_length.get().unwrap_or(1) as u32)),
+        cap.clone(),
+    );
+    history.define_property_or_throw(js_string!("length"),
+        PropertyDescriptor::builder().get(nf(length, ctx)).enumerable(true).configurable(true).build(), ctx)?;
+    for (name, function) in [
+        ("back", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, _| history_traverse(cap, -1), cap.clone())),
+        ("forward", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, _| history_traverse(cap, 1), cap.clone())),
+        ("go", NativeFunction::from_copy_closure_with_captures(history_go, cap.clone())),
+        ("pushState", NativeFunction::from_fn_ptr(noop_fn)),
+        ("replaceState", NativeFunction::from_fn_ptr(noop_fn)),
+    ] {
+        history.create_data_property_or_throw(js_string!(name), nf(function, ctx), ctx)?;
     }
     ctx.register_global_property(js_string!("history"), JsValue::from(history), Attribute::all())?;
 
@@ -2020,12 +2027,30 @@ fn loc_get_href(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> 
 
 fn loc_set_href(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let url = arg_string(args, 0, ctx)?;
-    *cap.host.navigated_to.borrow_mut() = Some(url);
+    *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url, replace: false });
     Ok(JsValue::undefined())
 }
 
 fn loc_assign(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     loc_set_href(_t, args, cap, ctx)
+}
+
+fn loc_replace(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let url = arg_string(args, 0, ctx)?;
+    *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url, replace: true });
+    Ok(JsValue::undefined())
+}
+
+fn history_go(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let delta = args.first().map(|value| value.to_i32(ctx)).transpose()?.unwrap_or(0);
+    history_traverse(cap, delta)
+}
+
+fn history_traverse(cap: &Cap, delta: i32) -> JsResult2<JsValue> {
+    if delta != 0 && cap.host.child_history_length.get().is_some() {
+        *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Traverse(delta));
+    }
+    Ok(JsValue::undefined())
 }
 
 fn doc_get_element_by_id(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -2586,7 +2611,7 @@ fn loc_set_hash(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
         // Script can read the new hash and query :target before returning to
         // the event loop. The browser records history and handles scrolling.
         doc.set_url(Some(url.clone()));
-        *cap.host.navigated_to.borrow_mut() = Some(url);
+        *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url, replace: false });
         cap.host.mark_dirty();
     }
     Ok(JsValue::undefined())

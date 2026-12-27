@@ -400,6 +400,7 @@ pub(crate) struct FrameContent {
     pub document_token: Arc<()>,
     pub scripted: bool,
     pub revision: u64,
+    pub history_entry: Option<crate::child_history::Entry>,
 }
 
 /// Visible fragments of a sequentially focusable child element.
@@ -604,7 +605,14 @@ pub(crate) struct FrameState {
     pub reset_on_render: HashSet<NodeId>,
     pub child_epochs: HashMap<NodeId, u64>,
     focused_element: Option<ChildElementFocus>,
-    pending_fragments: HashMap<NodeId, (Arc<()>, String)>,
+    pending_fragments: HashMap<NodeId, PendingFragment>,
+    pub history: crate::child_history::Histories,
+}
+
+pub(crate) struct PendingFragment {
+    pub token: Arc<()>,
+    pub url: String,
+    pub update: crate::child_history::Update,
 }
 
 /// The child document receiving viewport keys in a tab.
@@ -698,18 +706,18 @@ impl FrameState {
 
     /// A fragment stays in the current document and uses the retained render
     /// scene. Defer until that scene is presented if the parent is resizing.
-    pub(crate) fn queue_fragment(&mut self, node: NodeId, url: &str) -> bool {
+    pub(crate) fn queue_fragment(&mut self, node: NodeId, url: &str, update: crate::child_history::Update) -> bool {
         let Some(frame) = self.child(node) else { return false };
-        if !url.contains('#') || !frame.document.url.as_deref()
-            .is_some_and(|current| crate::fragment::same_document(current, url))
+        if (!url.contains('#') && !matches!(update, crate::child_history::Update::Traverse(_)))
+            || !frame.document.url.as_deref().is_some_and(|current| crate::fragment::same_document(current, url))
         {
             return false;
         }
-        self.pending_fragments.insert(node, (frame.document_token.clone(), url.to_owned()));
+        self.pending_fragments.insert(node, PendingFragment { token: frame.document_token.clone(), url: url.to_owned(), update });
         true
     }
 
-    pub(crate) fn take_fragments(&mut self) -> HashMap<NodeId, (Arc<()>, String)> {
+    pub(crate) fn take_fragments(&mut self) -> HashMap<NodeId, PendingFragment> {
         if self.presented != self.generation {
             return HashMap::new();
         }
@@ -726,10 +734,18 @@ impl FrameState {
         }
     }
 
-    pub(crate) fn navigate_get(&mut self, node: NodeId, url: String) {
+    pub(crate) fn navigate_get(&mut self, node: NodeId, url: String, update: crate::child_history::Update) {
         self.inline_posts.clear_frame(node);
+        self.history.begin_document(node, update, None);
         self.reset_scroll(node);
         self.urls.insert(node, url);
+    }
+
+    pub(crate) fn restore_history(&mut self, node: NodeId, entry: crate::child_history::Entry, position: usize) {
+        self.inline_posts.clear_frame(node);
+        self.history.begin_document(node, crate::child_history::Update::Traverse(position), Some(entry));
+        self.reset_scroll(node);
+        self.urls.remove(&node);
     }
 
     pub(crate) fn reset_scroll(&mut self, node: NodeId) {
@@ -959,7 +975,7 @@ impl FrameContent {
     pub(crate) fn paint_fragment(&self, url: String, metrics: &donnatella_render::PangoMetrics) -> Option<(Document, FormPaint)> {
         let mut document = self.document.clone();
         document.set_url(Some(url));
-        let fragment = document.url.as_deref()?.split_once('#')?.1;
+        let fragment = document.url.as_deref()?.split_once('#').map_or("", |(_, fragment)| fragment);
         let paint = self.paint_document(document.clone(), Some(fragment), metrics)?;
         Some((document, paint))
     }
@@ -1086,10 +1102,10 @@ mod navigation_tests {
         assert!(state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
             url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
         })));
-        assert!(!state.queue_fragment(node, url));
-        assert!(!state.queue_fragment(node, "https://example.test/other#end"));
+        assert!(!state.queue_fragment(node, url, crate::child_history::Update::Push));
+        assert!(!state.queue_fragment(node, "https://example.test/other#end", crate::child_history::Update::Push));
         state.generation = 1;
-        assert!(state.queue_fragment(node, target_url));
+        assert!(state.queue_fragment(node, target_url, crate::child_history::Update::Push));
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_none());
         state.presented = 1;
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());
@@ -1109,11 +1125,11 @@ mod navigation_tests {
         assert_eq!(recreated.document.fragment_target(), Some(indicated));
         assert_eq!(recreated.offset[1], 180.0);
 
-        assert!(state.queue_fragment(node, "https://example.test/receipt#missing"));
+        assert!(state.queue_fragment(node, "https://example.test/receipt#missing", crate::child_history::Update::Push));
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());
         assert_eq!(state.content[0].document.fragment_target(), None);
         assert_eq!(state.content[0].offset[1], 180.0);
-        assert!(state.queue_fragment(node, "https://example.test/receipt#"));
+        assert!(state.queue_fragment(node, "https://example.test/receipt#", crate::child_history::Update::Push));
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());
         assert_eq!(state.content[0].offset, [0.0; 2]);
     }
@@ -1147,7 +1163,7 @@ mod navigation_tests {
         state.present(1);
         assert!(state.child_document_is_current(1, &token));
 
-        state.navigate_get(1, url.into());
+        state.navigate_get(1, url.into(), crate::child_history::Update::Push);
         assert!(!state.child_document_is_current(1, &token));
         let mut navigated = frame(html, 320);
         navigated.restore_forms(&state.form_states(), &metrics);
@@ -1192,7 +1208,7 @@ mod navigation_tests {
         let mut changed = make_frame("<form><input name='other'></form>");
         changed.restore_forms(&snapshots, &metrics);
         assert!(changed.forms.is_empty());
-        state.navigate_get(1, "https://example.test/form".into());
+        state.navigate_get(1, "https://example.test/form".into(), crate::child_history::Update::Push);
         assert!(state.form_states().is_empty());
     }
 
@@ -1285,8 +1301,8 @@ mod inline_post_tests {
         });
         let mut state = FrameState::default();
         state.update_inline_sources(&doc, &slots);
-        state.navigate_get(iframe, "https://example.test/child-target".into());
-        state.navigate_get(object, "https://example.test/object-target".into());
+        state.navigate_get(iframe, "https://example.test/child-target".into(), crate::child_history::Update::Push);
+        state.navigate_get(object, "https://example.test/object-target".into(), crate::child_history::Update::Push);
 
         doc.set_attribute(iframe, "src", "second");
         doc.set_attribute(iframe, "name", "renamed");
@@ -1331,7 +1347,7 @@ mod inline_post_tests {
         assert_eq!(stored.url, "https://example.test/thanks");
 
         let (cancelled, _) = state.inline_posts.start(node).unwrap();
-        state.navigate_get(node, "https://example.test/elsewhere".into());
+        state.navigate_get(node, "https://example.test/elsewhere".into(), crate::child_history::Update::Push);
         assert!(state.inline_posts.snapshot().is_empty());
         assert!(!state.inline_posts.finish(node, cancelled, Some(response())));
         assert_eq!(state.urls[&node], "https://example.test/elsewhere");

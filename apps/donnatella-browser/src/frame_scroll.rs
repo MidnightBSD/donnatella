@@ -439,7 +439,7 @@ pub(crate) fn repaint_fragments(
     }
     let metrics = PangoMetrics::new();
     let mut painted = None;
-    for (node, (token, url)) in pending {
+    for (node, crate::frames::PendingFragment { token, url, update }) in pending {
         if !state.child_document_is_current(node, &token) {
             continue;
         }
@@ -450,6 +450,7 @@ pub(crate) fn repaint_fragments(
         match scene.render_with_child_image(&state.content, &metrics, Some((node, &paint.image))) {
             Ok(surfaces) => {
                 state.install_fragment(node, document, paint);
+                state.history.commit_fragment(node, url.clone(), update);
                 committed(node, token, url);
                 painted = Some(surfaces);
             }

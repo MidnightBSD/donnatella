@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{JsEngine, UiEvent};
+use donnatella_js::{JsEngine, NavigationRequest, UiEvent};
 
-use crate::child_events;
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
+use crate::{child_events, child_history};
 
 pub(crate) enum Source<'a> {
     Blank,
@@ -21,6 +21,7 @@ pub(crate) enum Source<'a> {
     Url(&'a str),
     Posted(&'a EmbeddedResponse),
     Object(&'a ObjectSource),
+    History(&'a child_history::Entry),
 }
 
 #[derive(PartialEq, Eq)]
@@ -30,6 +31,7 @@ enum SourceKey {
     Url(String),
     Posted,
     Object(u64),
+    History,
 }
 
 impl From<&Source<'_>> for SourceKey {
@@ -40,6 +42,7 @@ impl From<&Source<'_>> for SourceKey {
             Source::Url(url) => Self::Url((*url).to_owned()),
             Source::Posted(_) => Self::Posted,
             Source::Object(source) => Self::Object(source.revision),
+            Source::History(_) => Self::History,
         }
     }
 }
@@ -61,6 +64,7 @@ struct ChildKey {
 struct Child {
     key: ChildKey,
     source: Arc<str>,
+    history_response: Option<Arc<child_history::Response>>,
     document: ChildDocument,
     viewport: [u32; 2],
     /// Last URL accepted by the browser. The live DOM may already have a
@@ -94,7 +98,7 @@ impl ChildDocument {
 pub(crate) struct Navigation {
     pub(crate) node: NodeId,
     pub(crate) token: Arc<()>,
-    pub(crate) url: String,
+    pub(crate) request: NavigationRequest,
 }
 
 impl Child {
@@ -104,8 +108,16 @@ impl Child {
         margins: (Option<&str>, Option<&str>),
         viewport: [u32; 2],
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        history_length: usize,
     ) -> Option<Self> {
-        let (document, markup) = if let Source::Object(source) = source {
+        let (document, markup) = if let Source::History(entry) = source {
+            if !embedded::allowed_from(&key.parent_url, &entry.url) {
+                return None;
+            }
+            let mut document = entry.response.document.clone();
+            document.set_url(Some(entry.url.clone()));
+            (document, entry.response.markup.clone())
+        } else if let Source::Object(source) = source {
             (source.document.clone(), source.markup.clone())
         } else {
             let parent = key.parent_url.as_str();
@@ -137,12 +149,7 @@ impl Child {
                     inherited_base,
                 } = source
                 {
-                    (
-                        Arc::from(markup),
-                        parent,
-                        inherited_base,
-                        "text/html",
-                    )
+                    (Arc::from(markup), parent, inherited_base, "text/html")
                 } else {
                     (
                         Arc::from("<!doctype html><html><body></body></html>"),
@@ -161,6 +168,14 @@ impl Child {
                 margins,
             );
             (document, markup)
+        };
+        let history_response = match source {
+            Source::History(entry) => Some(entry.response.clone()),
+            Source::Object(_) => None,
+            _ => Some(Arc::new(child_history::Response {
+                document: document.clone(),
+                markup: markup.clone(),
+            })),
         };
         let committed_url = document.url.clone().unwrap_or_default();
         let security_url = committed_url.clone();
@@ -184,6 +199,9 @@ impl Child {
             })
             .flatten();
         let document = if let Some(mut engine) = engine {
+            if history_response.is_some() {
+                engine.set_child_history_length(history_length);
+            }
             engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
             let _ = engine.run_document_scripts();
             let _ = engine.pump_jobs();
@@ -198,6 +216,7 @@ impl Child {
         Some(Self {
             key,
             source: markup,
+            history_response,
             document,
             viewport,
             committed_url,
@@ -206,16 +225,19 @@ impl Child {
         })
     }
 
-    fn take_navigation(&self) -> Option<String> {
+    fn take_navigation(&self) -> Option<NavigationRequest> {
         let engine = self.document.engine()?;
-        let url = engine.take_navigation()?;
+        let request = engine.take_navigation_request()?;
+        let NavigationRequest::Load { url, .. } = &request else {
+            return Some(request);
+        };
         let doc = engine.host.doc.borrow();
         let security_url = if self.key.scripts.opaque_origin {
             "about:blank"
         } else {
             doc.url.as_deref()?
         };
-        embedded::allowed_from(security_url, &url).then_some(url)
+        embedded::allowed_from(security_url, url).then_some(request)
     }
 
     fn snapshot(&mut self, viewport: [u32; 2], margins: (Option<&str>, Option<&str>)) -> Document {
@@ -261,9 +283,21 @@ fn report(engine: &JsEngine) {
 #[derive(Default)]
 pub(crate) struct ChildDocuments {
     slots: HashMap<NodeId, Child>,
+    history: HashMap<NodeId, child_history::RenderHistory>,
 }
 
 impl ChildDocuments {
+    pub(crate) fn set_history(
+        &mut self,
+        history: HashMap<NodeId, child_history::RenderHistory>,
+        parent: &Document,
+    ) {
+        self.history = history
+            .into_iter()
+            .filter(|(node, view)| view.host.resolve(parent) == Some(*node))
+            .collect();
+    }
+
     pub(crate) fn retain(&mut self, mut active: impl FnMut(NodeId) -> bool) {
         self.slots.retain(|&node, _| active(node));
     }
@@ -305,7 +339,7 @@ impl ChildDocuments {
         source: NodeId,
         token: &Arc<()>,
         action: child_events::Action,
-    ) -> Option<(child_events::Result, Option<String>)> {
+    ) -> Option<(child_events::Result, Option<NavigationRequest>)> {
         let child = self.slots.get_mut(&source)?;
         if !Arc::ptr_eq(&child.token, token) {
             return None;
@@ -328,7 +362,7 @@ impl ChildDocuments {
                 Some(Navigation {
                     node,
                     token: child.token.clone(),
-                    url: child.take_navigation()?,
+                    request: child.take_navigation()?,
                 })
             })
             .collect()
@@ -336,7 +370,13 @@ impl ChildDocuments {
 
     /// Deliver the fragment change acknowledged by the UI, still on the
     /// original document. The view may have repainted before this task ran.
-    pub(crate) fn commit_fragment(&mut self, node: NodeId, token: &Arc<()>, url: String) -> bool {
+    pub(crate) fn commit_fragment(
+        &mut self,
+        node: NodeId,
+        token: &Arc<()>,
+        url: String,
+        length: usize,
+    ) -> bool {
         let Some(child) = self.slots.get_mut(&node) else {
             return false;
         };
@@ -348,6 +388,9 @@ impl ChildDocuments {
         let Some(engine) = child.document.engine_mut() else {
             return false;
         };
+        if child.history_response.is_some() {
+            engine.set_child_history_length(length);
+        }
         let old_url = std::mem::replace(&mut child.committed_url, url);
         let new_url = &child.committed_url;
         engine.host.doc.borrow_mut().set_url(Some(new_url.clone()));
@@ -371,6 +414,14 @@ impl ChildDocuments {
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Option<EmbeddedDocument> {
+        let history = self
+            .history
+            .get(&node)
+            .filter(|_| !matches!(source, Source::Object(_)));
+        let history_length = history.map_or(1, |history| history.length);
+        let source = history
+            .and_then(|history| history.restored.as_ref())
+            .map_or(source, Source::History);
         let viewport = viewport.map(|dimension| dimension.clamp(1, 4096));
         let key = ChildKey {
             epoch,
@@ -387,17 +438,28 @@ impl ChildDocuments {
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let Some(child) = Child::new(key, source, margins, viewport, fetch) else {
+                let Some(child) = Child::new(key, source, margins, viewport, fetch, history_length)
+                else {
                     entry.remove();
                     return None;
                 };
                 entry.insert(child);
                 entry.into_mut()
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(Child::new(key, source, margins, viewport, fetch)?)
-            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Child::new(
+                key,
+                source,
+                margins,
+                viewport,
+                fetch,
+                history_length,
+            )?),
         };
+        if child.history_response.is_some() {
+            if let Some(engine) = child.document.engine() {
+                engine.set_child_history_length(history_length);
+            }
+        }
         let document = child.snapshot(viewport, margins);
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
@@ -410,6 +472,14 @@ impl ChildDocuments {
                 revision: child.events.revision,
             });
         }
+        snapshot.history_entry =
+            child
+                .history_response
+                .as_ref()
+                .map(|response| child_history::Entry {
+                    response: response.clone(),
+                    url: child.committed_url.clone(),
+                });
         Some(snapshot)
     }
 }
@@ -459,7 +529,13 @@ mod tests {
         assert!(children.take_navigations(|_, _| false).is_empty());
         let pending =
             children.take_navigations(|node, current| node == 1 && Arc::ptr_eq(current, &token));
-        assert_eq!(pending[0].url, "https://example.test/child#next");
+        assert_eq!(
+            pending[0].request,
+            NavigationRequest::Load {
+                url: "https://example.test/child#next".into(),
+                replace: false
+            }
+        );
         assert!(children.take_navigations(|_, _| true).is_empty());
 
         let engine = children
@@ -470,8 +546,8 @@ mod tests {
             .engine_mut()
             .unwrap();
         assert!(engine.eval("seen.length === 0").unwrap().to_boolean());
-        children.commit_fragment(1, &token, "https://example.test/child#next".into());
-        children.commit_fragment(1, &token, "https://example.test/child#next".into());
+        children.commit_fragment(1, &token, "https://example.test/child#next".into(), 2);
+        children.commit_fragment(1, &token, "https://example.test/child#next".into(), 2);
         let engine = children
             .slots
             .get_mut(&1)
@@ -485,7 +561,7 @@ mod tests {
             .unwrap().to_boolean());
         let replacement = render(&mut children, 1);
         assert!(!Arc::ptr_eq(&replacement, &token));
-        children.commit_fragment(1, &token, "https://example.test/child#next".into());
+        children.commit_fragment(1, &token, "https://example.test/child#next".into(), 2);
         let engine = children
             .slots
             .get_mut(&1)

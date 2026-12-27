@@ -53,6 +53,13 @@ fn is_file_url(url: &str) -> bool {
     donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file")
 }
 
+/// Navigation requested by a document's location or history interface.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NavigationRequest {
+    Load { url: String, replace: bool },
+    Traverse(i32),
+}
+
 /// A JS engine bound to one DOM document.
 pub struct JsEngine {
     pub ctx: Context,
@@ -443,18 +450,31 @@ impl JsEngine {
         Ok(canceled)
     }
 
-    /// A navigation requested via `location.href = ...` / `location.assign`.
+    /// Enable child-local traversal and set the committed history length.
+    pub fn set_child_history_length(&self, length: usize) {
+        self.host.child_history_length.set(Some(length));
+    }
+
+    /// A location navigation for callers that do not expose child history.
     pub fn take_navigation(&self) -> Option<String> {
-        let target = self.host.navigated_to.borrow_mut().take()?;
-        // only a local page may send the browser to a local file
+        match self.take_navigation_request()? {
+            NavigationRequest::Load { url, .. } => Some(url),
+            NavigationRequest::Traverse(_) => None,
+        }
+    }
+
+    pub fn take_navigation_request(&self) -> Option<NavigationRequest> {
+        let request = self.host.navigated_to.borrow_mut().take()?;
+        let NavigationRequest::Load { url, replace } = request else { return Some(request) };
         let doc = self.host.doc.borrow();
         let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
         let base = donnatella_render::resolve_document_base(&doc, fallback.as_ref());
-        let target = donnatella_net::Url::parse_with_base(&target, base.as_ref())
-            .map_or(target, |url| url.to_string());
+        let url = donnatella_net::Url::parse_with_base(&url, base.as_ref())
+            .map_or(url, |url| url.to_string());
         let page_is_local = doc.url.as_deref().is_none_or(is_file_url);
-        (page_is_local || !is_file_url(&target)).then_some(target)
+        (page_is_local || !is_file_url(&url)).then_some(NavigationRequest::Load { url, replace })
     }
+
 }
 
 /// Dispatch an event: build `{type, target}` and call listeners.

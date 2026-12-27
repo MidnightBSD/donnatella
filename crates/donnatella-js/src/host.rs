@@ -64,7 +64,9 @@ pub struct DomHost {
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
     #[unsafe_ignore_trace]
-    pub navigated_to: RefCell<Option<String>>,
+    pub(crate) navigated_to: RefCell<Option<crate::NavigationRequest>>,
+    #[unsafe_ignore_trace]
+    pub(crate) child_history_length: Cell<Option<usize>>,
     /// The JS `document` object, stored during `bindings::install` so element
     /// `ownerDocument` and `defaultView` can reference it.
     pub document_obj: GcRefCell<Option<JsObject>>,
@@ -113,6 +115,7 @@ impl DomHost {
             resetting_forms: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
+            child_history_length: Cell::new(None),
             document_obj: GcRefCell::new(None),
             current_script: Cell::new(None),
             requester: RefCell::new(None),

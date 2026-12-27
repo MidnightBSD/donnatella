@@ -18,6 +18,7 @@ mod datalist;
 mod devtools;
 mod child_runtime;
 mod child_events;
+mod child_history;
 mod embedded;
 mod favicon;
 mod form_state;
@@ -134,8 +135,8 @@ enum InboxMsg {
     Rerender { tab_id: usize, navigation: u64 },
     /// A page's handlers have run for the user's action.
     Activated { tab_id: usize, navigation: u64, activation: Activation, canceled: bool },
-    ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, location: Option<String> },
-    ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, url: String },
+    ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, location: Option<donnatella_js::NavigationRequest> },
+    ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, request: donnatella_js::NavigationRequest },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
@@ -815,7 +816,10 @@ fn build_ui(app: &Application) {
                             let page = tab.page.borrow();
                             let mut state = page.child_frames(scope).lock().unwrap();
                             if !state.inline_posts.finish(node, ticket, response) { continue; }
-                            if repaint { state.reset_scroll(node); }
+                            if repaint {
+                                state.history.begin_document(node, child_history::Update::Push, None);
+                                state.reset_scroll(node);
+                            }
                         }
                         if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                             status.set_label(message);
@@ -852,12 +856,12 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
-                    InboxMsg::ChildNavigate { tab_id, navigation, target, url } => {
+                    InboxMsg::ChildNavigate { tab_id, navigation, target, request } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         if let Some(tab) = tab {
-                            navigate_scripted_child(&tab.page, &target, url);
+                            navigate_scripted_child(&tab.page, &target, request);
                         }
                     }
                     InboxMsg::ChildInteraction { tab_id, navigation, target, result, location } => {
@@ -1469,6 +1473,7 @@ struct RenderRequest {
     iframe_urls: HashMap<NodeId, String>,
     inline_sources: HashMap<NodeId, frames::InlineSource>,
     child_epochs: HashMap<NodeId, u64>,
+    child_history: HashMap<NodeId, child_history::RenderHistory>,
     child_offsets: frame_scroll::Offsets,
     child_forms: frames::FormSnapshots,
     inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
@@ -1496,10 +1501,10 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     p.render_seq.set(seq);
     if let Some(drag) = p.divider_drag.as_mut() { drag.generation = seq; }
     p.frames.lock().unwrap().generation = seq;
-    let (iframe_urls, inline_sources, inline_posts, child_epochs, child_offsets, child_forms) = {
+    let (iframe_urls, inline_sources, inline_posts, child_epochs, child_history, child_offsets, child_forms) = {
         let mut state = p.iframe_frames.lock().unwrap();
         state.generation = seq;
-        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.child_epochs.clone(), state.scroll_offsets(), state.form_states())
+        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.child_epochs.clone(), state.history.render_snapshot(), state.scroll_offsets(), state.form_states())
     };
     RenderRequest {
         seq,
@@ -1511,6 +1516,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         inline_sources,
         inline_posts,
         child_epochs,
+        child_history,
         child_offsets,
         child_forms,
         forms: p.forms.clone(),
@@ -1814,7 +1820,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let RenderRequest {
             seq, width, vh, dpr, icon_navigation, mut iframe_urls, inline_sources, inline_posts,
-            child_epochs, mut child_offsets, mut child_forms, forms,
+            child_epochs, child_history, mut child_offsets, mut child_forms, forms,
         } = request;
         shown = seq;
         repaint = false;
@@ -1926,6 +1932,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &loaded_objects,
             &|u| resource(u),
         );
+        children.set_history(child_history, &doc);
         let mut child_documents = embedded::load_iframe_documents(
             &doc,
             &loaded_objects,
@@ -2029,6 +2036,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
             state.inline_posts.update_targets(&doc, &child_slots);
             state.update_inline_sources(&doc, &child_slots);
+            let frame_state = &mut *state;
+            frame_state.history.publish(&frame_state.inline_posts, &child_content);
             state.slots = child_slots;
             state.reset_on_render.clear();
             state.scene = (!child_content.is_empty()).then_some(scene);
@@ -2106,15 +2115,16 @@ fn commit_child_fragment(
     url: String,
 ) -> bool {
     let node = source.node();
-    let current = {
+    let length = {
         let state = state.lock().unwrap();
-        state.has_child_document(node, &token)
-            && state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
+        if !state.has_child_document(node, &token)
+            || !state.inline_posts.target(node).is_some_and(|host| host.resolve(parent) == Some(node))
+        {
+            return false;
+        }
+        state.history.length(node)
     };
-    if !current {
-        return false;
-    }
-    let dirty = children.commit_fragment(node, &token, url);
+    let dirty = children.commit_fragment(node, &token, url, length);
     let make_source = match source {
         frames::Focus::Frameset(_) => frames::Focus::Frameset as fn(NodeId) -> frames::Focus,
         frames::Focus::Inline(_) => frames::Focus::Inline,
@@ -2144,7 +2154,7 @@ fn report_child_navigations(
     for child in pending {
         let Some(host) = state.inline_posts.target(child.node).cloned() else { continue };
         let target = child_events::Target { source: source(child.node), host, token: child.token };
-        inbox.push(InboxMsg::ChildNavigate { tab_id, navigation, target, url: child.url });
+        inbox.push(InboxMsg::ChildNavigate { tab_id, navigation, target, request: child.request });
     }
 }
 
@@ -2165,10 +2175,11 @@ fn render_frameset(
     let overrides = state.lock().unwrap().track_overrides.clone();
     let Some((slots, dividers)) = frames::frame_layout(doc, f64::from(w), f64::from(h), &overrides) else { return };
     children.retain(|node| slots.iter().any(|slot| slot.node == node));
-    let (urls, offsets, posts, forms, epochs) = {
+    let (urls, offsets, posts, forms, epochs, history) = {
         let state = state.lock().unwrap();
-        (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.form_states(), state.child_epochs.clone())
+        (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.form_states(), state.child_epochs.clone(), state.history.render_snapshot())
     };
+    children.set_history(history, doc);
     let responses: HashMap<_, _> = posts.iter()
         .filter_map(|(target, response)| Some((target.resolve(doc)?, response)))
         .collect();
@@ -2228,6 +2239,8 @@ fn render_frameset(
         let mut state = state.lock().unwrap();
         if state.generation != seq { return; }
         state.inline_posts.update_targets(doc, &slots);
+        let frame_state = &mut *state;
+        frame_state.history.publish(&frame_state.inline_posts, &content);
         state.slots = slots;
         state.dividers = dividers;
         state.reset_on_render.clear();
@@ -2970,6 +2983,7 @@ fn navigate_child_get(
     target: frames::Focus,
     url: String,
     token: Option<&Arc<()>>,
+    update: child_history::Update,
 ) -> ChildGet {
     {
         let page = page.borrow();
@@ -2978,13 +2992,13 @@ fn navigate_child_get(
         if token.is_some_and(|token| !state.has_child_document(node, token)) {
             return ChildGet::Rejected;
         }
-        if state.queue_fragment(node, &url) {
+        if state.queue_fragment(node, &url, update) {
             inbox().lock().unwrap().push(InboxMsg::ChildFragments {
                 tab_id: page.tab_id, navigation: page.navigation_seq,
             });
             return ChildGet::Fragment;
         }
-        state.navigate_get(node, url);
+        state.navigate_get(node, url, update);
     }
     rerender_page(page);
     ChildGet::Document
@@ -2993,7 +3007,7 @@ fn navigate_child_get(
 fn navigate_scripted_child(
     page: &Rc<RefCell<PageState>>,
     target: &child_events::Target,
-    url: String,
+    request: donnatella_js::NavigationRequest,
 ) -> ChildGet {
     // Location belongs to the isolated child's own browsing context, even
     // when an authored link or form has a parent or sibling target.
@@ -3002,13 +3016,49 @@ fn navigate_scripted_child(
     }).unwrap_or(false) {
         return ChildGet::Rejected;
     }
-    navigate_child_get(page, target.source, url, Some(&target.token))
+    match request {
+        donnatella_js::NavigationRequest::Load { url, replace } => {
+            let update = if replace { child_history::Update::Replace } else { child_history::Update::Push };
+            navigate_child_get(page, target.source, url, Some(&target.token), update)
+        }
+        donnatella_js::NavigationRequest::Traverse(delta) => {
+            traverse_child(page, target.source, &target.token, delta)
+        }
+    }
+}
+
+fn traverse_child(
+    page: &Rc<RefCell<PageState>>,
+    target: frames::Focus,
+    token: &Arc<()>,
+    delta: i32,
+) -> ChildGet {
+    {
+        let page = page.borrow();
+        let node = target.node();
+        let mut state = page.child_frames(target).lock().unwrap();
+        if !state.has_child_document(node, token) {
+            return ChildGet::Rejected;
+        }
+        let Some((index, entry, same_response)) = state.history.traversal(node, delta) else {
+            return ChildGet::Rejected;
+        };
+        if same_response && state.queue_fragment(node, &entry.url, child_history::Update::Traverse(index)) {
+            inbox().lock().unwrap().push(InboxMsg::ChildFragments {
+                tab_id: page.tab_id, navigation: page.navigation_seq,
+            });
+            return ChildGet::Fragment;
+        }
+        state.restore_history(node, entry, index);
+    }
+    rerender_page(page);
+    ChildGet::Document
 }
 
 fn navigate_child_request(page: &Rc<RefCell<PageState>>, target: frames::Focus, request: Submission, status: &Label) {
     let node = target.node();
     match request {
-        Submission::Get { url } => { navigate_child_get(page, target, url, None); }
+        Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push); }
         Submission::Post { url, content_type, body } => {
             let (tab_id, navigation, ticket, is_object) = {
                 let page = page.borrow();
@@ -3460,7 +3510,7 @@ fn finish_child_interaction(
     tab: &Tab,
     target: child_events::Target,
     result: child_events::Result,
-    location: Option<String>,
+    location: Option<donnatella_js::NavigationRequest>,
     entry: &Entry,
     status: &Label,
 ) {
@@ -3505,8 +3555,8 @@ fn finish_child_interaction(
             _ => None,
         }
     };
-    if let Some(url) = location {
-        match navigate_scripted_child(&tab.page, &target, url) {
+    if let Some(request) = location {
+        match navigate_scripted_child(&tab.page, &target, request) {
             ChildGet::Fragment => {
                 if result.dirty { rerender_page(&tab.page); }
                 return;

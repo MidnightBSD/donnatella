@@ -99,3 +99,33 @@ fn trusted_hashchange_targets_only_the_window_and_reports_both_urls() {
             .to_boolean()
     );
 }
+
+#[test]
+fn child_history_queues_traversal_and_distinguishes_assign_from_replace() {
+    use donnatella_js::NavigationRequest::{Load, Traverse};
+
+    let mut doc = donnatella_html::parse("<!doctype html>");
+    doc.set_url(Some("https://example.test/frame".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.eval("history.back()").unwrap();
+    assert_eq!(engine.take_navigation_request(), None);
+
+    engine.set_child_history_length(3);
+    assert!(engine.eval("history.length === 3").unwrap().to_boolean());
+    for (script, request) in [
+        ("history.back()", Traverse(-1)),
+        ("history.forward()", Traverse(1)),
+        ("history.go(-2)", Traverse(-2)),
+        ("location.assign('#a')", Load {
+            url: "https://example.test/frame#a".into(),
+            replace: false,
+        }),
+        ("location.replace('#b')", Load {
+            url: "https://example.test/frame#b".into(),
+            replace: true,
+        }),
+    ] {
+        engine.eval(script).unwrap();
+        assert_eq!(engine.take_navigation_request(), Some(request));
+    }
+}
