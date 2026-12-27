@@ -624,7 +624,7 @@ pub(crate) enum InlineSource {
 }
 
 impl InlineSource {
-    fn read(doc: &Document, node: NodeId) -> Option<Self> {
+    pub(crate) fn read(doc: &Document, node: NodeId) -> Option<Self> {
         let attr = |name| doc.get_attribute(node, name).map(str::to_owned);
         if doc.is_html_element(node, "iframe") {
             Some(attr("srcdoc").map_or_else(|| Self::IframeUrl(attr("src")), Self::IframeSrcdoc))
@@ -1096,6 +1096,7 @@ impl FrameState {
 
 pub(crate) type ChildSnapshots = HashMap<NodeId, ChildSnapshot>;
 
+#[derive(Clone)]
 pub(crate) struct ChildSnapshot {
     url: Option<String>,
     base_url: String,

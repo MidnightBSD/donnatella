@@ -853,7 +853,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("width", el_get_image_width, Some(el_set_image_width))?;
             accessor("height", el_get_image_height, Some(el_set_image_height))?;
         }
-        if is_image || matches!(metadata, Some(metadata::Interface::Input | metadata::Interface::Link | metadata::Interface::Style)) {
+        if is_image || matches!(metadata, Some(metadata::Interface::Input | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::IFrame)) {
             accessor("onload", el_get_resource_load, Some(el_set_resource_load))?;
             accessor("onerror", el_get_resource_error, Some(el_set_resource_error))?;
         }

@@ -645,15 +645,48 @@ impl ChildDocuments {
                 dpr,
             )?),
         };
+        Self::paint_child(
+            child, viewport, margins, fetch, load, images, dpr,
+            self.viewport_offsets.get(&node), self.visible_images.get(&node),
+        )
+    }
+
+    /// A deferred replacement leaves the current document alive and painted.
+    pub(crate) fn paint_current(
+        &mut self,
+        node: NodeId,
+        viewport: [u32; 2],
+        margins: (Option<&str>, Option<&str>),
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> Option<EmbeddedDocument> {
+        Self::paint_child(
+            self.slots.get_mut(&node)?, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
+            fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
+            self.viewport_offsets.get(&node), self.visible_images.get(&node),
+        )
+    }
+
+    fn paint_child(
+        child: &mut Child,
+        viewport: [u32; 2],
+        margins: (Option<&str>, Option<&str>),
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        images: Option<&donnatella_net::Client>,
+        dpr: f64,
+        viewport_offset: Option<&(Option<String>, Arc<()>, [f64; 2])>,
+        visible: Option<&(Arc<()>, HashMap<NodeId, String>)>,
+    ) -> Option<EmbeddedDocument> {
         let image_viewport = image_viewport(viewport, dpr);
-        if let Some((_, token, offset)) = self.viewport_offsets.get(&node) {
+        if let Some((_, token, offset)) = viewport_offset {
             if Arc::ptr_eq(token, &child.token) {
                 if let Some(engine) = child.document.engine() {
                     engine.sync_viewport_scroll(*offset, None);
                 }
             }
         }
-        let document = child.snapshot(viewport, margins, images, image_viewport, self.visible_images.get(&node));
+        let document = child.snapshot(viewport, margins, images, image_viewport, visible);
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
         let engine = child.document.engine();

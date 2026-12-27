@@ -31,6 +31,7 @@ mod forms;
 mod fragment;
 mod frames;
 mod frame_scroll;
+mod iframe_loading;
 mod image_map;
 mod lazy_images;
 mod link_focus;
@@ -113,6 +114,7 @@ enum InboxMsg {
         height: i32,
         title: String,
         deferred_images: Vec<lazy_images::DeferredImage>,
+        deferred_iframes: Vec<lazy_images::DeferredLoad<u64>>,
         scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
         viewport_scroll: Option<donnatella_js::ViewportScroll>,
         disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
@@ -780,6 +782,7 @@ fn build_ui(app: &Application) {
                                 p.element_scroll_updates.clear();
                                 p.scrollports.clear();
                                 p.lazy_images = Default::default();
+                                p.lazy_iframes = Default::default();
                                 p.dom = Default::default();
                                 p.tree = Default::default();
                                 p.frames = Default::default();
@@ -1108,6 +1111,7 @@ fn build_ui(app: &Application) {
                         height,
                         title,
                         deferred_images,
+                        deferred_iframes,
                         scrollports,
                         viewport_scroll,
                         disclosure_toggles,
@@ -1158,6 +1162,7 @@ fn build_ui(app: &Application) {
                             {
                                 let mut page = tab.page.borrow_mut();
                                 page.lazy_images.deferred = deferred_images;
+                                page.lazy_iframes.deferred = deferred_iframes;
                                 page.element_scroll = scrollports.iter().filter_map(|(&node, port)| {
                                     (port.offset != [0.0; 2]).then_some((node, port.offset))
                                 }).collect();
@@ -1304,6 +1309,7 @@ fn make_tab(
         img_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         resize_scheduled: Cell::new(false),
         lazy_images: Default::default(),
+        lazy_iframes: Default::default(),
         element_scroll: Default::default(),
         element_scroll_updates: Default::default(),
         scrollports: Default::default(),
@@ -1738,6 +1744,20 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     }
 }
 
+fn finish_page_load(
+    engine: &mut JsEngine,
+    viewport: donnatella_render::ImageViewport,
+    load_image: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+) {
+    let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
+    engine.finish_initial_image_loading();
+    let _ = engine.pump_image_tasks(viewport, load_image);
+    engine.refresh_document_loaded();
+    let _ = engine.pump_timers_until_quiet(50);
+    let _ = engine.pump_animation_frame();
+    let _ = engine.pump_image_tasks(viewport, load_image);
+}
+
 #[cfg(feature = "media")]
 fn finish_media_command(engine: &mut JsEngine, result: media::MediaResult) {
     let result = match result {
@@ -1865,6 +1885,7 @@ fn report_scripted_form(engine: &JsEngine, submissions: &ScriptSubmissions, tab_
 }
 
 /// One paint of a page at the size and form state the UI has now.
+#[derive(Clone)]
 struct RenderRequest {
     seq: u64,
     width: f64,
@@ -1872,6 +1893,7 @@ struct RenderRequest {
     dpr: f64,
     icon_navigation: Option<u64>,
     visible_lazy_images: HashMap<NodeId, String>,
+    visible_lazy_iframes: HashMap<NodeId, u64>,
     visible_child_lazy_images: lazy_images::ChildVisibility,
     element_scroll: HashMap<NodeId, [f64; 2]>,
     iframe_urls: HashMap<NodeId, String>,
@@ -1941,6 +1963,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         dpr: p.device_pixel_ratio.get(),
         icon_navigation,
         visible_lazy_images: p.lazy_images.visible_requests.clone(),
+        visible_lazy_iframes: p.lazy_iframes.visible_requests.clone(),
         visible_child_lazy_images,
         element_scroll: std::mem::take(&mut p.element_scroll_updates),
         iframe_urls,
@@ -2164,13 +2187,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
-        let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
-        engine.finish_initial_image_loading();
-        let _ = engine.pump_image_tasks(viewport, &load_image);
-        engine.refresh_document_loaded();
-        let _ = engine.pump_timers_until_quiet(50);
-        let _ = engine.pump_animation_frame();
-        let _ = engine.pump_image_tasks(viewport, &load_image);
+        let mut iframe_loads = iframe_loading::IframeLoads::default();
+        if engine.host.doc.borrow().get_elements_by_tag_name("iframe").is_empty() {
+            finish_page_load(&mut engine, viewport, &load_image);
+            iframe_loads.window_loaded = true;
+        }
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }
@@ -2189,6 +2210,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         const FRAME_INTERVAL: Duration = Duration::from_millis(16);
         let mut frame_due = Instant::now() + FRAME_INTERVAL;
         let mut shown = seq;
+        let mut load_repaints = 0;
         // a script changed the page and a repaint has not been asked for yet
         let mut repaint = false;
         #[cfg(feature = "media")]
@@ -2340,8 +2362,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 }
             }
         };
+        if shown != request.seq {
+            load_repaints = 0;
+        }
+        let retry = (!iframe_loads.window_loaded || !engine.host.doc.borrow().get_elements_by_tag_name("iframe").is_empty()).then(|| {
+            let mut retry = request.clone();
+            retry.element_scroll.clear();
+            retry
+        });
         let RenderRequest {
-            seq, width, vh, dpr, icon_navigation, visible_lazy_images, visible_child_lazy_images, element_scroll, mut iframe_urls, inline_sources, inline_posts,
+            seq, width, vh, dpr, icon_navigation, visible_lazy_images, visible_lazy_iframes, visible_child_lazy_images, element_scroll, mut iframe_urls, inline_sources, inline_posts,
             child_epochs, child_history, mut child_offsets, mut child_snapshots, forms,
         } = request;
         shown = seq;
@@ -2379,23 +2409,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         css_cache.lock().unwrap().clone_from(&css);
         let same_inline_source = |node| inline_sources.get(&node).is_some_and(|source| source.matches(&doc, node));
         iframe_urls.retain(|&node, _| same_inline_source(node));
-        child_offsets.retain(|&node, _| same_inline_source(node));
-        child_snapshots.retain(|&node, _| same_inline_source(node));
-        // Reapply live form state. Load listeners may have changed the image
-        // markup, so use the final selection for layout and paint.
-        if let Some(navigation) = icon_navigation {
-            // Only an accepted page load schedules icon work. Resizes
-            // and control state re-renders leave that request alone.
-            let candidates = favicon::candidates(&doc, width, viewport.height, dpr);
-            if !candidates.is_empty() {
-                spawn_worker(move || {
-                    if let Some(icon) = favicon::load(candidates, store()) {
-                        inbox().lock().unwrap().push(InboxMsg::FaviconLoaded { tab_id, navigation, icon });
-                    }
-                });
-            }
-        }
-
         let mut sources = engine.selected_images(&doc, viewport);
         let mut deferred = engine.deferred_images(&doc, &sources);
         sources.retain(|node, _| !deferred.contains_key(node));
@@ -2473,6 +2486,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &engine.element_scroll_offsets());
         children.set_history(child_history, &doc);
         children.set_viewport_offsets(child_offsets.clone());
+        iframe_loads.begin_pass(&doc, visible_lazy_iframes);
         let mut child_documents = embedded::load_iframe_documents(
             &doc,
             &loaded_objects,
@@ -2488,28 +2502,61 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &posted_responses,
             &child_epochs,
             &mut children,
+            &mut iframe_loads,
         );
+        child_offsets.retain(|&node, _| same_inline_source(node) || iframe_loads.is_deferred(node));
+        child_snapshots.retain(|&node, _| same_inline_source(node) || iframe_loads.is_deferred(node));
+        if iframe_state.lock().unwrap().generation != seq {
+            continue 'page;
+        }
+        for (node, navigation) in iframe_loads.take_completed() {
+            if iframe_loads.is_current(&engine.host.doc.borrow(), node, navigation) {
+                let _ = engine.dispatch_ui_event(node, UiEvent {
+                    kind: "load", bubbles: false, cancelable: false,
+                });
+                let _ = engine.pump_jobs();
+            }
+        }
+        if load_repaints < 50 && engine.host.dirty.get() {
+            if let Some(retry) = retry.as_ref() {
+                load_repaints += 1;
+                pending = Some(retry.clone());
+                continue 'page;
+            }
+        }
+        if !iframe_loads.window_loaded {
+            finish_page_load(&mut engine, viewport, &load_image);
+            iframe_loads.window_loaded = true;
+            pending = retry;
+            continue 'page;
+        }
+        repaint |= engine.host.dirty.get();
         children.retain(|node| child_documents.contains_key(&node) || object_documents.contains_key(&node));
         let mut child_slots = Vec::new();
         let mut child_content = Vec::new();
-        if !child_documents.is_empty() || !object_documents.is_empty() {
+        if !child_documents.is_empty() || !object_documents.is_empty() || !iframe_loads.deferred().is_empty() {
             for node in doc.get_elements_by_tag_name("*") {
                 let iframe = child_documents.remove(&node);
                 let object = object_documents.remove(&node);
-                if iframe.is_none() && object.is_none() { continue; }
+                if iframe.is_none() && object.is_none() && !iframe_loads.is_deferred(node) { continue; }
                 let Some(bounds) = embedded_box_bounds(&tree.root, node) else { continue };
+                let slot = frames::FrameSlot {
+                    node,
+                    name: doc.get_attribute(node, "name").map(str::to_owned),
+                    src: None,
+                    bounds,
+                };
                 let Some(child) = iframe.or_else(|| object?.render_with_fetch(
                     node, doc.url.as_deref().unwrap_or("about:blank"),
                     [bounds[2].ceil() as u32, bounds[3].ceil() as u32],
                     &|u| fetch_url(u).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html")),
                     &|u| donnatella_render::fetch_paint_resource(&image_client, u),
                     &mut children,
-                )) else { continue };
-                let slot = frames::FrameSlot {
-                    node,
-                    name: doc.get_attribute(node, "name").map(str::to_owned),
-                    src: None,
-                    bounds,
+                )) else {
+                    if iframe_loads.is_deferred(node) {
+                        child_slots.push(slot);
+                    }
+                    continue;
                 };
                 child_slots.push(slot.clone());
                 let mut frame = child.into_frame(slot);
@@ -2534,7 +2581,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let paint_width = (donnatella_render::content_width(&tree).ceil() as i32)
             .max(width as i32)
             .min(16384);
-        let deferred_images = lazy_images::laid_out_images(&tree.root, &mut deferred);
+        let deferred_images = lazy_images::laid_out_loads(&tree.root, &mut deferred);
+        let deferred_iframes = lazy_images::laid_out_loads(&tree.root, iframe_loads.deferred());
         let tree = Arc::new(tree);
         let blink = blink::hidden_phase(&doc, &tree);
         let focus = focus_rects(&forms, &doc, &tree);
@@ -2561,6 +2609,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         let tables = table_accessibility::tables(&doc, &tree);
         let disclosure_states = forms.disclosure_states(&doc);
+        let candidates = icon_navigation.map(|navigation| {
+            (navigation, favicon::candidates(&doc, width, viewport.height, dpr))
+        });
         {
             // Publish the DOM, hit testing, and inline targets from the same
             // accepted render. An older worker must not retarget a submission.
@@ -2578,6 +2629,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             *dom_slot.lock().unwrap() = (seq, Some(doc));
             *tree_slot.lock().unwrap() = Some(tree);
         }
+        if let Some((navigation, candidates)) = candidates {
+            if !candidates.is_empty() {
+                spawn_worker(move || {
+                    if let Some(icon) = favicon::load(candidates, store()) {
+                        inbox().lock().unwrap().push(InboxMsg::FaviconLoaded { tab_id, navigation, icon });
+                    }
+                });
+            }
+        }
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }
@@ -2591,6 +2651,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             height,
             title,
             deferred_images,
+            deferred_iframes,
             scrollports,
             viewport_scroll: engine.requested_viewport_scroll(),
             disclosure_toggles: forms.pending_disclosure_toggles.clone(),
@@ -2793,7 +2854,7 @@ fn render_frameset(
     inbox().lock().unwrap().push(InboxMsg::Rendered {
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels),
         tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
-        script_values: Vec::new(), deferred_images: Vec::new(), scrollports: HashMap::new(), viewport_scroll: None,
+        script_values: Vec::new(), deferred_images: Vec::new(), deferred_iframes: Vec::new(), scrollports: HashMap::new(), viewport_scroll: None,
     });
 }
 
@@ -2859,6 +2920,7 @@ fn resume_lazy_images(page: &Rc<RefCell<PageState>>, scrolled: &ScrolledWindow) 
             let _ = live.sender.send(PageCmd::ViewportScroll([viewport.0, viewport.1], None));
         }
         let mut changed = state.lazy_images.resume_near_viewport(viewport);
+        changed |= state.lazy_iframes.resume_near_viewport(viewport);
         for frames in [&state.frames, &state.iframe_frames] {
             changed |= lazy_images::resume_child_images(&mut frames.lock().unwrap(), viewport);
         }

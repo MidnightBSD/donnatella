@@ -433,7 +433,7 @@ fn paint_embedded_document_bounded(
         element_scroll: scroll.elements,
         viewport_scroll_requested: scroll.viewport.is_some(),
         lazy_images: crate::lazy_images::LazyImages {
-            deferred: crate::lazy_images::laid_out_images(&tree.root, &mut deferred),
+            deferred: crate::lazy_images::laid_out_loads(&tree.root, &mut deferred),
             ..Default::default()
         },
     };
@@ -668,8 +668,10 @@ pub(crate) fn load_iframe_documents(
     posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     epochs: &HashMap<NodeId, u64>,
     children: &mut crate::child_runtime::ChildDocuments,
+    iframe_loads: &mut crate::iframe_loading::IframeLoads,
 ) -> HashMap<NodeId, EmbeddedDocument> {
     use crate::child_runtime::{ScriptSettings, Source};
+    use crate::iframe_loading::Load;
     let nodes = parent.get_elements_by_tag_name("iframe");
     let parent_url = parent.url.as_deref().unwrap_or("about:blank");
     let parent_base = document_base_url(parent);
@@ -699,27 +701,31 @@ pub(crate) fn load_iframe_documents(
                 forms_allowed: permits("allow-forms"),
                 meta_refresh_allowed: permits("allow-scripts"),
             };
-            let resolved;
+            let epoch = epochs.get(&node).copied().unwrap_or_default();
+            let (navigation, parent_url, base, url) = match iframe_loads.select(
+                parent, node, parent_url, &parent_base,
+                navigated_urls.get(&node).map(String::as_str), posted_responses.contains_key(&node), epoch,
+            ) {
+                Load::Deferred => return children.paint_current(node, viewport, container_margins, fetch, load)
+                    .map(|child| (node, child)),
+                Load::Failed => return None,
+                Load::Start { navigation, parent_url, base, url } => (navigation, parent_url, base, url),
+            };
             let source = if let Some(response) = posted_responses.get(&node) {
                 Source::Posted(response)
-            } else if let Some(url) = navigated_urls.get(&node) {
+            } else if let Some(url) = &url {
                 Source::Url(url)
             } else if let Some(markup) = parent.get_attribute(node, "srcdoc") {
-                Source::Inline { markup, inherited_base: &parent_base }
-            } else if let Some(src) = parent.get_attribute(node, "src").filter(|src| !src.is_empty()) {
-                resolved = donnatella_net::Url::parse(&parent_base)
-                    .and_then(|base| base.join(src))
-                    .map(|url| url.to_string())
-                    .unwrap_or_else(|_| src.to_owned());
-                Source::Url(&resolved)
+                Source::Inline { markup, inherited_base: &base }
             } else {
                 Source::Blank
             };
             let child = children.render(
-                node, epochs.get(&node).copied().unwrap_or_default(), source, parent_url, Some(parent.character_encoding),
+                node, epoch, source, &parent_url, Some(parent.character_encoding),
                 scripts, viewport, container_margins, fetch, load,
-            )?;
-            Some((node, child))
+            );
+            iframe_loads.complete(node, navigation, child.is_some());
+            child.map(|child| (node, child))
         })
         .collect()
 }
@@ -994,7 +1000,7 @@ mod tests {
         posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     ) -> HashMap<NodeId, EmbeddedDocument> {
         load_iframe_documents(parent, &HashSet::new(), used_viewport, fetch, load, navigated_urls, posted_responses,
-            &HashMap::new(), &mut crate::child_runtime::ChildDocuments::default())
+            &HashMap::new(), &mut crate::child_runtime::ChildDocuments::default(), &mut Default::default())
     }
 
     #[test]
@@ -1003,7 +1009,7 @@ mod tests {
         let object = doc.get_element_by_id("parent").unwrap();
         let frames = load_iframe_documents(&doc, &HashSet::from([object]), &|_| None,
             &|_| panic!("replaced fallback should not fetch"), &|_| None,
-            &HashMap::new(), &HashMap::new(), &HashMap::new(), &mut Default::default());
+            &HashMap::new(), &HashMap::new(), &HashMap::new(), &mut Default::default(), &mut Default::default());
         assert!(frames.is_empty());
     }
 
@@ -1024,7 +1030,7 @@ mod tests {
         let mut children = crate::child_runtime::ChildDocuments::default();
         let mut render_local = |parent: &Document| {
             load_iframe_documents(parent, &HashSet::new(), &|_| None, &|_| None, &|_| None, &HashMap::new(),
-                &HashMap::new(), &HashMap::new(), &mut children)
+                &HashMap::new(), &HashMap::new(), &mut children, &mut Default::default())
                 .remove(&node).unwrap().into_frame(slot.clone())
         };
         let local = render_local(&parent);

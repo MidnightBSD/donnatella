@@ -1327,6 +1327,25 @@ All matched their expected candidates. A loopback dump test checked
 art direction at 320 and 800 CSS pixels with a 2× device pixel ratio, one
 request per render, `currentSrc`, intrinsic dimensions, and output pixels.
 
+## Lazy iframe navigation
+
+First-level `<iframe loading="lazy">` elements defer child navigation
+until they approach the viewport through ancestor scrollports, or until
+the loading mode becomes eager. Deferred `srcdoc` content takes precedence
+over `src`. The request retains the base URL used when it was selected.
+A source change replaces the pending request, and an already loaded frame
+keeps its document while its replacement is deferred. Window load waits
+for eager iframe completions in the initial desktop render. Lazy iframe
+navigations start after the parent window load event.
+
+Thirteen checks across twelve iframe WPT fixtures at `078ddfbdf` passed
+in GTK using loopback assets and a local harness. They covered nearby,
+distant, and nested scrollports, case-insensitive lazy loading, switching
+to eager, and load-event order. A loopback smoke test also checked
+replacement URLs, base retention, `srcdoc` precedence, and a cross-origin
+child. Nested lazy iframe navigation, script access to the pending child
+context, and the full asynchronous navigation lifecycle remain open.
+
 ## HTML audio and video
 
 The GTK browser's optional `media` feature uses GStreamer to play

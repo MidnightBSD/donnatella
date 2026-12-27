@@ -15,19 +15,22 @@ pub(crate) type ChildVisibility = HashMap<NodeId, (Arc<()>, VisibleImages)>;
 // Preload distance in CSS pixels at a document viewport.
 const LOAD_MARGIN: f64 = 256.0;
 
+pub(crate) type LazyImages = LazyLoads<String>;
+pub(crate) type DeferredImage = DeferredLoad<String>;
+
 #[derive(Default)]
-pub(crate) struct LazyImages {
-    pub(crate) deferred: Vec<DeferredImage>,
-    pub(crate) visible_requests: VisibleImages,
+pub(crate) struct LazyLoads<T> {
+    pub(crate) deferred: Vec<DeferredLoad<T>>,
+    pub(crate) visible_requests: HashMap<NodeId, T>,
 }
 
-pub(crate) struct DeferredImage {
+pub(crate) struct DeferredLoad<T> {
     node: NodeId,
-    url: String,
+    request: T,
     bounds: Rect,
 }
 
-impl LazyImages {
+impl<T: Clone + Eq> LazyLoads<T> {
     pub(crate) fn resume_near_viewport(&mut self, (x, y, width, height): Rect) -> bool {
         if width <= 0.0 || height <= 0.0 {
             return false;
@@ -40,8 +43,9 @@ impl LazyImages {
                 && top <= y + height + LOAD_MARGIN
                 && top + image_height >= y - LOAD_MARGIN
             {
-                if self.visible_requests.get(&image.node) != Some(&image.url) {
-                    self.visible_requests.insert(image.node, image.url.clone());
+                if self.visible_requests.get(&image.node) != Some(&image.request) {
+                    self.visible_requests
+                        .insert(image.node, image.request.clone());
                     changed = true;
                 }
                 return false;
@@ -139,16 +143,16 @@ pub(crate) fn child_visibility(state: &FrameState) -> ChildVisibility {
         .collect()
 }
 
-pub(crate) fn laid_out_images(
+pub(crate) fn laid_out_loads<T>(
     root: &BoxNode,
-    deferred: &mut HashMap<NodeId, String>,
-) -> Vec<DeferredImage> {
+    deferred: &mut HashMap<NodeId, T>,
+) -> Vec<DeferredLoad<T>> {
     replaced_bounds(root, deferred.keys().copied().collect(), true)
         .into_iter()
         .filter_map(|(node, bounds)| {
-            Some(DeferredImage {
+            Some(DeferredLoad {
                 node,
-                url: deferred.remove(&node)?,
+                request: deferred.remove(&node)?,
                 bounds,
             })
         })
@@ -227,17 +231,17 @@ mod tests {
             deferred: vec![
                 DeferredImage {
                     node: 1,
-                    url: "near".into(),
+                    request: "near".into(),
                     bounds: (0.0, 700.0, 40.0, 40.0),
                 },
                 DeferredImage {
                     node: 2,
-                    url: "far".into(),
+                    request: "far".into(),
                     bounds: (0.0, 8000.0, 40.0, 40.0),
                 },
                 DeferredImage {
                     node: 3,
-                    url: "right".into(),
+                    request: "right".into(),
                     bounds: (2000.0, 8000.0, 40.0, 40.0),
                 },
             ],
