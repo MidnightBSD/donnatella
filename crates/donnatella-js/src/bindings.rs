@@ -208,7 +208,82 @@ pub struct ElementData {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct DocumentData;
+struct DocumentData(Cap);
+
+fn node_location(value: &JsValue, ctx: &mut Context) -> Option<NodeLocation> {
+    if let Some(document) = value.as_object().and_then(|object| {
+        object.downcast_ref::<DocumentData>().map(|data| data.0.host.clone())
+    }) {
+        return Some(NodeLocation { host: document, node: DOCUMENT_NODE });
+    }
+    element_cap(value, ctx).map(|cap| cap.identity.location())
+}
+
+fn move_before(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let parent = node_location(this, ctx)
+        .filter(|parent| parent.node == DOCUMENT_NODE || parent.host.doc.borrow().is_element(parent.node))
+        .ok_or_else(|| JsNativeError::typ().with_message("Invalid moveBefore receiver"))?;
+    let [node, reference, ..] = args else {
+        return Err(JsNativeError::typ().with_message("moveBefore requires two arguments").into());
+    };
+    let node = node_location(node, ctx)
+        .ok_or_else(|| JsNativeError::typ().with_message("moveBefore requires a Node"))?;
+    let reference = if reference.is_null_or_undefined() {
+        None
+    } else {
+        Some(node_location(reference, ctx)
+            .ok_or_else(|| JsNativeError::typ().with_message("The reference must be a Node or null"))?)
+    };
+    let result = if !Rc::ptr_eq(&node.host, &parent.host) {
+        Err(donnatella_dom::MoveError::HierarchyRequest)
+    } else {
+        let mut doc = parent.host.doc.borrow_mut();
+        if reference.as_ref().is_some_and(|other| !Rc::ptr_eq(&other.host, &parent.host)) {
+            if doc.tree_root(parent.node) != doc.tree_root(node.node) || doc.is_in_subtree(parent.node, node.node) {
+                Err(donnatella_dom::MoveError::HierarchyRequest)
+            } else {
+                Err(donnatella_dom::MoveError::NotFound)
+            }
+        } else {
+            doc.move_before(parent.node, node.node, reference.map(|reference| reference.node))
+        }
+    };
+    match result {
+        Ok(()) => {
+            parent.host.mark_dirty();
+            schedule_selectedcontent_update(&parent.host, ctx);
+            Ok(JsValue::undefined())
+        }
+        Err(donnatella_dom::MoveError::HierarchyRequest) => Err(crate::dom_exception::new_error(
+            "HierarchyRequestError", "The node cannot be moved to this parent", ctx,
+        )),
+        Err(donnatella_dom::MoveError::NotFound) => Err(crate::dom_exception::new_error(
+            "NotFoundError", "The reference is not a child of this parent", ctx,
+        )),
+    }
+}
+
+fn install_move_before(object: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    let method = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(move_before))
+        .name(js_string!("moveBefore")).length(2).build();
+    object.define_property_or_throw(
+        js_string!("moveBefore"),
+        PropertyDescriptor::builder().value(method).writable(true).enumerable(true).configurable(true).build(),
+        ctx,
+    ).map(|_| ())
+}
+
+fn install_is_connected(object: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, _, ctx| {
+        let location = node_location(this, ctx)
+            .ok_or_else(|| JsNativeError::typ().with_message("Invalid Node receiver"))?;
+        let connected = location.host.doc.borrow().is_in_subtree(location.node, DOCUMENT_NODE);
+        Ok(connected.into())
+    })).name(js_string!("get isConnected")).build();
+    object.define_property_or_throw(
+        js_string!("isConnected"), PropertyDescriptor::builder().get(get).enumerable(true).configurable(true).build(), ctx,
+    ).map(|_| ())
+}
 
 /// Turn a native function into a callable JS value.
 pub(crate) fn nf(f: NativeFunction, ctx: &mut Context) -> JsValue {
@@ -452,17 +527,13 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         metadata
             .and_then(|interface| interface.prototype(ctx))
             .or_else(|| {
-                // Generic elements root at HTMLElement.prototype, text nodes
+                // Generic elements root at HTMLElement.prototype, non-element nodes
                 // at Node.prototype, so `instanceof` walks the DOM chain.
                 let protos = ctx.get_data::<metadata::DomPrototypes>()?;
-                let is_text = matches!(
-                    host.doc.borrow().kind(node),
-                    NodeKind::Text { .. } | NodeKind::Comment { .. }
-                );
-                Some(if is_text {
-                    protos.node.clone()
-                } else {
+                Some(if host.doc.borrow().is_element(node) {
                     protos.html_element.clone()
+                } else {
+                    protos.node.clone()
                 })
             })
     };
@@ -1091,8 +1162,9 @@ fn el_get_template_content(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut 
 fn el_get_parent(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
     match doc.parent(cap.node) {
-        Some(p) if p != DOCUMENT_NODE => node_to_js(&cap.host, p, ctx),
-        _ => Ok(JsValue::null()),
+        Some(DOCUMENT_NODE) => el_get_owner_document(_t, _a, cap, ctx),
+        Some(p) => node_to_js(&cap.host, p, ctx),
+        None => Ok(JsValue::null()),
     }
 }
 
@@ -2133,8 +2205,19 @@ fn class_list_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
 /// Build a `document`-like JS object for `host` (used for the main document
 /// and for `document.implementation.createHTMLDocument`).
 pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
-    let document = JsObject::from_proto_and_data(None, DocumentData);
     let cap = Cap { host: host.clone() };
+    let document = JsObject::from_proto_and_data(None, DocumentData(cap.clone()));
+    install_move_before(&document, ctx)?;
+    install_is_connected(&document, ctx)?;
+    let root = ElCap::new(host.clone(), DOCUMENT_NODE);
+    for (name, get) in [
+        ("childNodes", el_get_child_nodes as ElementGetter),
+        ("firstChild", el_get_first_child),
+        ("lastChild", el_get_last_child),
+    ] {
+        let get = nf(element_native(get, &root), ctx);
+        define_accessor(&document, name, get, None, ctx)?;
+    }
 
     {
         let document = &document;
@@ -2199,6 +2282,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("body", doc_get_body, Some(doc_set_body))?;
         accessor("head", doc_get_head, None)?;
         accessor("documentElement", doc_get_document_element, None)?;
+        accessor("doctype", doc_get_doctype, None)?;
         accessor("activeElement", doc_get_active_element, None)?;
         accessor("title", doc_get_title, Some(doc_set_title))?;
         accessor("URL", doc_get_url, None)?;
@@ -3319,6 +3403,14 @@ fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
 fn doc_get_document_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     match cap.host.doc.borrow().document_element() {
         Some(b) => node_to_js(&cap.host, b, ctx),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn doc_get_doctype(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    match doc.children(DOCUMENT_NODE).iter().copied().find(|&node| matches!(doc.kind(node), NodeKind::Doctype { .. })) {
+        Some(doctype) => node_to_js(&cap.host, doctype, ctx),
         None => Ok(JsValue::null()),
     }
 }

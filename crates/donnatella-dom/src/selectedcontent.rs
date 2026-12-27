@@ -104,6 +104,23 @@ impl Document {
         self.update_selectedcontent(select, if force { Update::Selection } else { Update::SelectionIfChanged });
     }
 
+    pub(crate) fn selectedcontent_move_owners(&self, root: NodeId) -> Vec<(NodeId, Option<NodeId>)> {
+        self.selectedcontent_nodes.iter().copied()
+            .filter(|&target| self.is_in_subtree(target, root))
+            .map(|target| (target, self.selectedcontent_owner(target)))
+            .collect()
+    }
+
+    pub(crate) fn selectedcontent_subtree_moved(&mut self, old_owners: Vec<(NodeId, Option<NodeId>)>) {
+        for (target, old_owner) in old_owners {
+            let Some(owner) = self.selectedcontent_owner(target).filter(|&owner| Some(owner) != old_owner) else {
+                continue;
+            };
+            self.selectedcontent_snapshots.remove(&target);
+            self.queue_selectedcontent_update(owner);
+        }
+    }
+
     pub(crate) fn selectedcontent_mode_changed(&mut self, select: NodeId) {
         self.update_selectedcontent(select, Update::Rebuild);
     }

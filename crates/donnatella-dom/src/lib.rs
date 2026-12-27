@@ -34,7 +34,7 @@ mod validation;
 mod selection;
 mod selectedcontent;
 
-pub use document::{Document, SubtreeTransfer, TransferError};
+pub use document::{Document, MoveError, SubtreeTransfer, TransferError};
 pub use dialog::DialogCloseMode;
 pub use directionality::Directionality;
 pub use fragment::IndicatedPart;

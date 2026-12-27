@@ -1597,6 +1597,22 @@ matched 23. Both new matches cover border gaps.
   checks that require shadow roots or frame enumeration. The remaining cases
   exercise parser-time script execution, `MutationObserver`, and
   `moveBefore`. Rich customizable picker rendering remains open.
+- `moveBefore(node, child)` moves existing elements and character data within
+  one tree. It preserves live controls, focus, and modal dialogs while
+  updating form ownership and option order. Moving an option or a
+  `selectedcontent` element queues any affected content update for a
+  microtask. An unchanged select keeps the same snapshot nodes. GTK verified
+  choosing and submitting an option moved from a different select, including
+  after reset and inside an iframe.
+  At WPT revision `078ddfbdf`, 29 of 32 `Node-moveBefore.html` cases passed
+  with headless adaptations for document creation and insertion helpers.
+  Shadow DOM and custom-element cases failed, and one frame-timed case did
+  not finish in the harness. The modal dialog, optgroup, and selectedcontent
+  moving fixtures passed. A pinned option fixture expects a moved selected
+  option to override a selected option later in the destination list. The
+  implementation follows the current HTML Standard's last-selected rule.
+  Parser-associated form ownership and the wider rendering and browsing
+  context effects of moves still need coverage.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

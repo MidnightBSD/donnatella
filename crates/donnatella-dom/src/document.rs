@@ -13,6 +13,12 @@ pub enum TransferError {
     Capacity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveError {
+    HierarchyRequest,
+    NotFound,
+}
+
 /// The destination root and complete old-to-new ID mapping, including template contents.
 #[derive(Debug)]
 pub struct SubtreeTransfer {
@@ -385,12 +391,7 @@ impl Document {
         }
         let old_select = self.select_affected_by_option_subtree(child);
         self.detach_node(child, false);
-        self.arena[child as usize].parent = Some(parent);
-        let children = &mut self.arena[parent as usize].children;
-        match ref_node.and_then(|r| children.iter().position(|&c| c == r)) {
-            Some(pos) => children.insert(pos, child),
-            None => children.push(child),
-        }
+        self.link_child_before(parent, child, ref_node);
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
         let new_select = self.select_affected_by_option_subtree(child);
@@ -402,6 +403,71 @@ impl Document {
             self.normalize_select(select);
         }
         self.selectedcontent_subtrees_inserted(&[child], new_select);
+    }
+
+    fn link_child_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
+        self.arena[child as usize].parent = Some(parent);
+        let children = &mut self.arena[parent as usize].children;
+        if let Some(index) = reference.and_then(|node| children.iter().position(|&child| child == node)) {
+            children.insert(index, child);
+        } else {
+            children.push(child);
+        }
+    }
+
+    /// Reparent an existing node within one tree without running removal or insertion steps.
+    pub fn move_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) -> Result<(), MoveError> {
+        if !self.is_live_node(parent) || !self.is_live_node(child)
+            || !(parent == DOCUMENT_NODE || self.is_element(parent) || self.is_document_fragment(parent))
+            || self.tree_root(parent) != self.tree_root(child)
+            || self.is_in_subtree(parent, child)
+        {
+            return Err(MoveError::HierarchyRequest);
+        }
+        let reference = if reference == Some(child) { self.next_sibling(child) } else { reference };
+        if reference.is_some_and(|node| !self.is_live_node(node) || self.parent(node) != Some(parent)) {
+            return Err(MoveError::NotFound);
+        }
+        match self.kind(child) {
+            NodeKind::Element { .. } if !self.is_document_fragment(child) => {
+                if parent == DOCUMENT_NODE && (self.document_element().is_some()
+                    || reference.is_some_and(|node| self.children(parent).iter().copied()
+                        .skip_while(|&sibling| sibling != node)
+                        .any(|sibling| matches!(self.kind(sibling), NodeKind::Doctype { .. }))))
+                {
+                    return Err(MoveError::HierarchyRequest);
+                }
+            }
+            NodeKind::Text { .. } if parent != DOCUMENT_NODE => {}
+            NodeKind::Comment { .. } | NodeKind::ProcessingInstruction { .. } => {}
+            _ => return Err(MoveError::HierarchyRequest),
+        }
+        let old_parent = self.parent(child).expect("a valid move has an old parent");
+        if old_parent == parent && reference == self.next_sibling(child) {
+            return Ok(());
+        }
+
+        let old_select = self.select_affected_by_option_subtree(child);
+        let selectedcontent = self.selectedcontent_move_owners(child);
+        let siblings = &mut self.arena[old_parent as usize].children;
+        let index = siblings.iter().position(|&node| node == child).expect("the old parent owns the node");
+        siblings.remove(index);
+        self.link_child_before(parent, child, reference);
+        self.textarea_children_changed(old_parent);
+        if parent != old_parent {
+            self.textarea_children_changed(parent);
+        }
+        let new_select = self.select_affected_by_option_subtree(child);
+        if old_select != new_select {
+            for select in [old_select, new_select].into_iter().flatten() {
+                self.normalize_select(select);
+                self.queue_selectedcontent_update(select);
+            }
+        } else if let Some(select) = new_select.filter(|&select| self.has_attribute(select, "multiple")) {
+            self.queue_selectedcontent_update(select);
+        }
+        self.selectedcontent_subtree_moved(selectedcontent);
+        Ok(())
     }
 
     fn insert_fragment_children(&mut self, parent: NodeId, fragment: NodeId, reference: Option<NodeId>) {

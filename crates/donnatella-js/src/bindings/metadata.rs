@@ -240,6 +240,8 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     })).name(js_string!("remove")).build();
     element_proto.define_property_or_throw(js_string!("remove"),
         PropertyDescriptor::builder().value(remove).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    super::install_move_before(&element_proto, ctx)?;
+    super::install_is_connected(&node_proto, ctx)?;
     ctx.insert_data(DomPrototypes {
         node: node_proto,
         element: element_proto,

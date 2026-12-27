@@ -2879,3 +2879,68 @@ fn selectedcontent_updates_on_selection_and_queues_option_removals() {
     assert!(engine.eval("sc.children.length === 2 && sc.children[1].textContent === 'Three'")
         .unwrap().to_boolean());
 }
+
+#[test]
+fn move_before_preserves_form_state_and_queues_selectedcontent_updates() {
+    let mut engine = engine_with(r#"
+        <!doctype html>
+        <div id=root><form id=f><select id=s><button><selectedcontent id=sc></selectedcontent></button>
+            <option>One</option>
+        </select><input id=field value=original></form></div>
+        <form id=g><select id=t><button id=target></button><option>Two</option><option>Three</option></select></form>
+    "#);
+    engine.eval(r#"
+        const [root, f, s, sc, field, g, t, target] =
+            ['root', 'f', 's', 'sc', 'field', 'g', 't', 'target'].map(id => document.getElementById(id));
+        const snapshot = sc.firstChild;
+        field.value = 'edited';
+        field.focus();
+        g.moveBefore(field, t);
+        if (field.value !== 'edited' || document.activeElement !== field || field.form !== g ||
+            g.firstElementChild !== field) throw Error('live input state');
+        document.body.moveBefore(root, null);
+        if (sc.firstChild !== snapshot) throw Error('moving a select ancestor leaves its snapshot alone');
+        const movedOption = t.options[0];
+        s.moveBefore(movedOption, null);
+        if (s.value !== 'Two' || t.value !== 'Three' || sc.firstChild !== snapshot)
+            throw Error('option changes before the microtask');
+        let afterMove = '';
+        queueMicrotask(() => { afterMove = sc.textContent; });
+    "#).unwrap();
+    engine.pump_jobs().unwrap();
+    engine.eval(r#"
+        if (afterMove !== 'Two') throw Error('option snapshot update');
+        target.moveBefore(sc, null);
+        if (sc.textContent !== 'Two') throw Error('target change must be queued');
+        const comment = document.createComment('move to document');
+        f.appendChild(comment);
+        document.moveBefore(comment, document.documentElement);
+        if (comment.parentNode !== document || !comment.isConnected || !document.doctype.isConnected)
+            throw Error('document accepts comments without disconnecting them');
+        try {
+            g.moveBefore(document.createElement('p'), null);
+            throw Error('accepted disconnected node');
+        } catch (error) {
+            if (!(error instanceof DOMException) || error.name !== 'HierarchyRequestError') throw error;
+        }
+        try {
+            g.moveBefore(root, sc);
+            throw Error('accepted a reference outside the parent');
+        } catch (error) {
+            if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error;
+        }
+    "#).unwrap();
+    engine.pump_jobs().unwrap();
+    assert!(engine.eval(r#"
+        if (sc.textContent !== 'Three' || sc.parentNode !== target) throw Error('moved target update');
+        t.multiple = true;
+        const copied = sc.firstChild;
+        t.moveBefore(s.options[0], t.options[0]);
+        if (t.options.length !== 2 || sc.firstChild !== copied || sc.children.length !== 1)
+            throw Error('multiple snapshot changes during the microtask');
+        true
+    "#).unwrap().to_boolean());
+    engine.pump_jobs().unwrap();
+    assert!(engine.eval("sc.children.length === 2 && sc.textContent === 'OneThree'")
+        .unwrap().to_boolean());
+}
