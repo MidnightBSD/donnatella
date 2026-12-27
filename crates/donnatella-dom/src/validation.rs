@@ -128,7 +128,7 @@ impl Document {
         self.will_validate(node).then(|| !self.control_validation_fails(node))
     }
 
-    fn html_form_tag(&self, node: NodeId) -> Option<&str> {
+    pub(crate) fn html_form_tag(&self, node: NodeId) -> Option<&str> {
         match self.kind(node) {
             NodeKind::Element { name, namespace: Namespace::Html, .. } => Some(name),
             _ => None,
@@ -239,7 +239,7 @@ impl Document {
         text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    fn select_display_size(&self, select: NodeId) -> usize {
+    pub(crate) fn select_display_size(&self, select: NodeId) -> usize {
         if let Some(size) = self.get_attribute(select, "size") {
             let size = size.trim_start_matches(|c: char| c.is_ascii_whitespace());
             let size = size.strip_prefix('+').unwrap_or(size);
@@ -252,42 +252,19 @@ impl Document {
     }
 
     pub fn select_options(&self, select: NodeId) -> Vec<SelectOption> {
-        if !self.is_html_element(select, "select") {
-            return Vec::new();
-        }
-        let mut result = Vec::new();
-        let mut pending: Vec<_> = self.children(select).iter().rev().map(|&node| (node, false)).collect();
-        while let Some((node, in_optgroup)) = pending.pop() {
-            let tag = self.html_form_tag(node);
-            match tag {
-                Some("option") => {
-                    let text = self.option_text(node);
-                    let label = self.get_attribute(node, "label").filter(|label| !label.is_empty());
-                    result.push(SelectOption {
-                        node,
-                        label: label.unwrap_or(&text).to_owned(),
-                        value: self.get_attribute(node, "value").unwrap_or(&text).to_owned(),
-                        selected: self.has_attribute(node, "selected"),
-                        disabled: self.form_control_disabled(node),
-                    });
-                }
-                Some("select" | "hr" | "datalist" | "selectedcontent") => {}
-                Some("optgroup") if in_optgroup => {}
-                _ => {
-                    let in_optgroup = in_optgroup || tag == Some("optgroup");
-                    pending.extend(self.children(node).iter().rev().map(|&child| (child, in_optgroup)));
-                }
+        let options = self.select_option_nodes(select);
+        let multiple = self.has_attribute(select, "multiple");
+        let selected = if multiple { None } else { self.single_selected_option(select, &options) };
+        options.into_iter().map(|node| {
+            let text = self.option_text(node);
+            let label = self.get_attribute(node, "label").filter(|label| !label.is_empty());
+            SelectOption {
+                node,
+                label: label.unwrap_or(&text).to_owned(),
+                value: self.get_attribute(node, "value").unwrap_or(&text).to_owned(),
+                selected: if multiple { self.selectedness(node) } else { selected == Some(node) },
+                disabled: self.form_control_disabled(node),
             }
-        }
-        if !self.has_attribute(select, "multiple") {
-            let mut selected = result.iter().rposition(|option| option.selected);
-            if selected.is_none() && self.select_display_size(select) == 1 {
-                selected = result.iter().position(|option| !option.disabled);
-            }
-            for (index, option) in result.iter_mut().enumerate() {
-                option.selected = selected == Some(index);
-            }
-        }
-        result
+        }).collect()
     }
 }

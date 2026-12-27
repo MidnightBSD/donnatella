@@ -1571,7 +1571,7 @@ mod navigation_tests {
 
         let mut child = child;
         let choices = crate::forms::options(&child.document, select);
-        child.forms.select(&child.document, select, choices[1].node, true);
+        child.forms.select(&mut child.document, select, choices[1].node, true);
         let mut submitted = child.document.clone();
         child.forms.apply(&mut submitted);
         let form = submitted.get_elements_by_tag_name("form")[0];

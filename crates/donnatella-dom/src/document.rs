@@ -1,7 +1,7 @@
 //! The `Document`: arena owner plus tree mutation and query API.
 
 use crate::node::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Failure detected before a cross-document subtree transfer changes either tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub struct Document {
     pub(crate) modal_dialogs: Vec<NodeId>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
+    pub(crate) option_states: BTreeMap<NodeId, crate::selection::OptionState>,
+    pub(crate) empty_selects: BTreeSet<NodeId>,
     pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
     pub(crate) custom_form_errors: BTreeMap<NodeId, String>,
     pub(crate) selected_files: BTreeMap<NodeId, std::sync::Arc<[crate::FormFile]>>,
@@ -84,6 +86,8 @@ impl Document {
             modal_dialogs: Vec::new(),
             textarea_values: BTreeMap::new(),
             live_input_values: BTreeMap::new(),
+            option_states: BTreeMap::new(),
+            empty_selects: BTreeSet::new(),
             output_states: BTreeMap::new(),
             custom_form_errors: BTreeMap::new(),
             selected_files: BTreeMap::new(),
@@ -237,7 +241,12 @@ impl Document {
 
     /// Detach `child` from its current parent, if any.
     pub fn detach(&mut self, child: NodeId) {
+        self.detach_node(child, true);
+    }
+
+    fn detach_node(&mut self, child: NodeId, update_selection: bool) {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
+        let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
             if let Some(pos) = self.arena[p as usize].children.iter().position(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
@@ -248,7 +257,25 @@ impl Document {
             self.disabled_style_elements = disabled;
         }
         self.arena[child as usize].parent = None;
+        if let Some(select) = select {
+            self.normalize_select(select);
+        }
         self.remove_detached_dialogs();
+    }
+
+    /// Remove every child as one operation, preserving each removed option's
+    /// selectedness without selecting temporary fallbacks along the way.
+    pub fn remove_children(&mut self, parent: NodeId) -> Vec<NodeId> {
+        let parent = self.child_container(parent);
+        let children = self.children(parent).to_vec();
+        let select = children.iter().find_map(|&child| self.select_affected_by_option_subtree(child));
+        for &child in &children {
+            self.detach_node(child, false);
+        }
+        if let Some(select) = select {
+            self.normalize_select(select);
+        }
+        children
     }
 
     /// Append `child` to `parent`. Returns `child`.
@@ -267,6 +294,17 @@ impl Document {
         self.arena[parent as usize].children.push(child);
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
+        if let Some(select) = self.select_affected_by_option_subtree(child) {
+            // Appending an unselected option does not affect a first option
+            // whose selectedness is already set.
+            let first_stays_selected = select == parent && self.is_html_element(child, "option")
+                && !self.selectedness(child) && !self.empty_selects.contains(&select)
+                && self.children(select).iter().copied().find(|&node| self.is_element(node)).is_some_and(|first| first != child
+                    && self.is_html_element(first, "option") && self.selectedness(first));
+            if !first_stays_selected {
+                self.normalize_select(select);
+            }
+        }
         child
     }
 
@@ -292,6 +330,9 @@ impl Document {
         }
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
+        if let Some(select) = self.select_affected_by_option_subtree(child) {
+            self.normalize_select(select);
+        }
     }
 
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Option<NodeId> {
@@ -335,6 +376,12 @@ impl Document {
         if let Some(value) = self.live_input_values.get(&id).cloned() {
             self.live_input_values.insert(nid, value);
         }
+        if let Some(state) = self.option_states.get(&id).copied() {
+            self.option_states.insert(nid, state);
+        }
+        if self.empty_selects.contains(&id) {
+            self.set_select_index(nid, -1);
+        }
         nid
     }
 
@@ -365,6 +412,12 @@ impl Document {
         }
         if let Some(value) = source.live_input_values.get(&id).cloned() {
             self.live_input_values.insert(copy, value);
+        }
+        if let Some(state) = source.option_states.get(&id).copied() {
+            self.option_states.insert(copy, state);
+        }
+        if source.empty_selects.contains(&id) {
+            self.set_select_index(copy, -1);
         }
         copy
     }
@@ -448,6 +501,8 @@ impl Document {
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
             if let Some(value) = source.textarea_values.remove(&id) { self.textarea_values.insert(mapped, value); }
             if let Some(value) = source.live_input_values.remove(&id) { self.live_input_values.insert(mapped, value); }
+            if let Some(state) = source.option_states.remove(&id) { self.option_states.insert(mapped, state); }
+            if source.empty_selects.remove(&id) { self.empty_selects.insert(mapped); }
             if let Some(state) = source.output_states.remove(&id) { self.output_states.insert(mapped, state); }
             if let Some(message) = source.custom_form_errors.remove(&id) { self.custom_form_errors.insert(mapped, message); }
             if let Some(files) = source.selected_files.remove(&id) { self.selected_files.insert(mapped, files); }
@@ -602,6 +657,7 @@ impl Document {
         if name_lc == "type" && !self.is_css_style_element(id) {
             self.disabled_style_elements.remove(&id);
         }
+        self.selection_attribute_changed(id, &name_lc, !replaced, false);
         replaced
     }
 
@@ -639,6 +695,7 @@ impl Document {
                 {
                     self.refresh_numeric_range_value(id);
                 }
+                self.selection_attribute_changed(id, &name_lc, true, true);
                 if name_lc == "open" && self.is_html_element(id, "details") {
                     self.queue_details_toggle(id, true, false);
                 }

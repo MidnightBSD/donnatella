@@ -2735,43 +2735,9 @@ fn is_control_disabled(doc: &Document, control: NodeId) -> bool {
     false
 }
 
-fn select_label(doc: &Document, select: NodeId, multiple: bool, dropdown: bool) -> String {
-    let mut selected = Vec::new();
-    let mut first_enabled = None;
-    let mut consider = |option| {
-        if doc.has_attribute(option, "selected") {
-            selected.push(option);
-        }
-        let in_disabled_group = doc.parent(option).is_some_and(|parent| {
-            doc.element_name(parent) == Some("optgroup") && doc.has_attribute(parent, "disabled")
-        });
-        if first_enabled.is_none() && !doc.has_attribute(option, "disabled") && !in_disabled_group {
-            first_enabled = Some(option);
-        }
-    };
-    for &child in doc.children(select) {
-        match doc.element_name(child) {
-            Some("option") => consider(child),
-            Some("optgroup") => {
-                for &option in doc.children(child) {
-                    if doc.element_name(option) == Some("option") {
-                        consider(option);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if !multiple {
-        selected = selected.pop().or_else(|| if dropdown { first_enabled } else { None })
-            .into_iter().collect();
-    }
-    selected.into_iter().map(|option| {
-        doc.get_attribute(option, "label")
-            .filter(|label| !label.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| doc.text_content(option).split_ascii_whitespace().collect::<Vec<_>>().join(" "))
-    }).collect::<Vec<_>>().join("\n")
+fn select_label(doc: &Document, select: NodeId) -> String {
+    doc.select_options(select).into_iter().filter(|option| option.selected)
+        .map(|option| option.label).collect::<Vec<_>>().join("\n")
 }
 
 fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut BoxNode) {
@@ -2822,7 +2788,7 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
             let multiple = doc.has_attribute(node, "multiple");
             let rows = positive_control_attr(doc, node, "size", if multiple { 4 } else { 1 });
             let dropdown = !multiple && rows == 1;
-            (ControlKind::Select { rows, dropdown }, select_label(doc, node, multiple, dropdown))
+            (ControlKind::Select { rows, dropdown }, select_label(doc, node))
         }
         _ => (ControlKind::Text, doc.text_content(node).trim().to_owned()),
     };

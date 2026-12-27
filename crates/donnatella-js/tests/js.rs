@@ -2750,3 +2750,45 @@ fn color_input_converts_profiles_and_resanitizes_dirty_values_on_attribute_chang
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn select_and_option_values_track_live_selection_and_reset_to_current_markup() {
+    let mut engine = engine_with(r#"
+        <form id=f><select id=s name=choice>
+            <option id=a value=a selected>First</option>
+            <option id=b value=b>Second</option>
+        </select></form>
+    "#);
+    let result = engine.eval(r#"
+        const [f, s, a, b] = ['f', 's', 'a', 'b'].map(id => document.getElementById(id));
+        const selected = s.selectedOptions;
+        if (s.selectedIndex !== 0 || selected[0] !== a) throw Error('markup default');
+        s.value = 'b';
+        if (!b.selected || b.defaultSelected || !a.defaultSelected || a.selected ||
+            selected[0] !== b || !b.matches(':checked')) throw Error('live option selectedness');
+        s.selectedIndex = -1;
+        if (s.value !== '' || selected.length || s.selectedIndex !== -1) throw Error('empty selection');
+        const newOption = new Option('Third', 'c', true);
+        if (!newOption.defaultSelected || newOption.selected) throw Error('Option constructor');
+        s.appendChild(newOption);
+        if (s.options[2] !== newOption || newOption.index !== 2 || s.value !== 'a')
+            throw Error('option insertion');
+        a.defaultSelected = false;
+        f.reset();
+        if (s.value !== 'c' || selected[0] !== newOption) throw Error('current markup reset');
+        s.multiple = true;
+        b.selected = true;
+        if (selected.length !== 2 || s.value !== 'b') throw Error('multiple selection');
+        s.multiple = false;
+        if (selected.length !== 1 || selected[0] !== b || newOption.selected)
+            throw Error('single selection restored');
+        a.selected = true;
+        if (s.options.selectedIndex !== 0 || b.selected) throw Error('select an earlier option');
+        s.innerHTML = '<option value=first>First</option><option value=last>Last</option>';
+        if (s.value !== 'first') throw Error('fragment starts with first option selected');
+        s.options.selectedIndex = -1;
+        s.options[0].remove();
+        s.selectedIndex === 0 && s.value === 'last'
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

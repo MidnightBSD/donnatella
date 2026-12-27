@@ -140,6 +140,12 @@ pub(crate) struct DialogClose {
     pub value: Option<String>,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct SelectEdit {
+    options: HashSet<NodePath>,
+    revision: u64,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct FormState {
     pub focus: Option<NodePath>,
@@ -156,7 +162,7 @@ pub(crate) struct FormState {
     pub(crate) disclosure_toggle_sequence: u64,
     pub(crate) closed_dialogs: HashMap<NodePath, DialogClose>,
     dialog_close_sequence: u64,
-    pub(crate) selections: HashMap<NodePath, HashSet<NodePath>>,
+    pub(crate) selections: HashMap<NodePath, SelectEdit>,
     pub files: HashMap<NodeId, Arc<[UploadedFile]>>,
 }
 
@@ -381,7 +387,7 @@ impl FormState {
         self.clear_output_resets_for_control(doc, node);
     }
 
-    pub fn select(&mut self, doc: &Document, select: NodeId, option: NodeId, active: bool) {
+    pub fn select(&mut self, doc: &mut Document, select: NodeId, option: NodeId, active: bool) {
         if is_disabled(doc, select) {
             return;
         }
@@ -389,12 +395,19 @@ impl FormState {
         if !options.iter().any(|choice| choice.node == option && !choice.disabled) {
             return;
         }
-        let selection = self.selections.entry(node_path(doc, select)).or_insert_with(|| {
+        let select_path = node_path(doc, select);
+        let mut selection: HashSet<_> = if let Some(edit) = self.selections.get(&select_path).filter(|_| !doc.scripting_enabled) {
+            edit.options.clone()
+        } else {
             options.iter().filter(|choice| choice.selected)
                 .map(|choice| node_path(doc, choice.node)).collect()
-        });
+        };
         let path = node_path(doc, option);
-        if !doc.has_attribute(select, "multiple") {
+        let multiple = doc.has_attribute(select, "multiple");
+        if selection.contains(&path) == active && (multiple || !active || selection.len() == 1) {
+            return;
+        }
+        if !multiple {
             selection.clear();
         }
         if active {
@@ -402,6 +415,10 @@ impl FormState {
         } else {
             selection.remove(&path);
         }
+        let selected = selection.iter().filter_map(|path| path_to_node(doc, path)).collect();
+        doc.set_select_live_options(select, &selected);
+        self.live_value_sequence += 1;
+        self.selections.insert(select_path, SelectEdit { options: selection, revision: self.live_value_sequence });
         self.clear_output_resets_for_control(doc, select);
     }
 
@@ -426,7 +443,7 @@ impl FormState {
         self.value_commits.retain(|path, _| keep(path));
         self.live_value_sequence += 1;
         self.live_value_resets.extend(doc.form_controls(form)
-            .filter(|&node| keeps_live_value(doc, node))
+            .filter(|&node| keeps_live_value(doc, node) || doc.is_html_element(node, "select"))
             .map(|node| (node_path(doc, node), self.live_value_sequence)));
         self.output_resets.extend(doc.form_controls(form)
             .filter(|&node| doc.is_html_element(node, "output"))
@@ -484,6 +501,7 @@ impl FormState {
                 if let Some(node) = path_to_node(doc, path) {
                     doc.reset_textarea_value(node);
                     doc.reset_live_input_value(node);
+                    doc.reset_select_selection(node);
                 }
             }
         }
@@ -519,11 +537,11 @@ impl FormState {
                 }
             }
         }
-        for (path, selected) in &self.selections {
-            if let Some(node) = path_to_node(doc, path) {
-                for choice in options(doc, node) {
-                    let active = selected.contains(&node_path(doc, choice.node));
-                    set_boolean(doc, choice.node, "selected", active);
+        if !preserve_live_values {
+            for (path, edit) in &self.selections {
+                if let Some(node) = path_to_node(doc, path) {
+                    let selected = edit.options.iter().filter_map(|path| path_to_node(doc, path)).collect();
+                    doc.set_select_live_options(node, &selected);
                 }
             }
         }

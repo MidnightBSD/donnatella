@@ -14,7 +14,7 @@ use crate::form_state::{
     disclosure_visible, hit_control, initial_value as value_of, input_type, keeps_live_value,
     node_path, path_to_node, FormState, NodePath,
 };
-use crate::forms::{form_owner, is_disabled, is_submit_button, options};
+use crate::forms::{form_owner, is_disabled, is_submit_button};
 use crate::{ControlAction, submission_navigation};
 
 /// Browser glue for capturing a scripted submission before the script can
@@ -144,7 +144,6 @@ pub(crate) struct LiveForms {
     applied: FormState,
     values: HashMap<NodePath, String>,
     checked: HashMap<NodePath, bool>,
-    selections: HashMap<NodePath, Vec<(NodeId, bool)>>,
     toggles: HashSet<u64>,
 }
 
@@ -194,11 +193,6 @@ impl LiveForms {
             for path in self.applied.checked.keys().filter(|path| !forms.checked.contains_key(*path)) {
                 if let (Some(node), Some(checked)) = (path_to_node(&doc, path), self.checked.remove(path)) {
                     set_flag(&mut doc, node, "checked", checked);
-                }
-            }
-            for path in self.applied.selections.keys().filter(|path| !forms.selections.contains_key(*path)) {
-                for (option, selected) in self.selections.remove(path).unwrap_or_default() {
-                    set_flag(&mut doc, option, "selected", selected);
                 }
             }
             for &node in self.applied.files.keys().filter(|node| !forms.files.contains_key(*node)) {
@@ -259,10 +253,6 @@ impl LiveForms {
             }
             for path in delta.selections.keys() {
                 if let Some(node) = path_to_node(&doc, path) {
-                    let before = options(&doc, node).into_iter()
-                        .map(|option| (option.node, doc.has_attribute(option.node, "selected")))
-                        .collect();
-                    self.selections.entry(path.clone()).or_insert(before);
                     events.push((node, UiEvent::notification("input")));
                     events.push((node, UiEvent::notification("change")));
                 }

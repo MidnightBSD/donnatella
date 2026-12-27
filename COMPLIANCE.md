@@ -1559,6 +1559,17 @@ matched 23. Both new matches cover border gaps.
   assertions in the three pinned color input fixtures passed with the
   headless harness. Activation propagation between browsing contexts
   remains open.
+- Select controls share live option selectedness across the chooser,
+  JavaScript, CSS `:checked`, validation, and submission. Scripts can
+  set `select.value`, `select.selectedIndex`, `select.options.selectedIndex`,
+  and `option.selected`. The live `options` and `selectedOptions` collections
+  reflect changes, and form reset restores the current `selected` defaults.
+  All 39 cases across seven WPT fixtures at revision `078ddfbdf` passed with
+  the headless harness. One mutation fixture used `appendChild` in place of
+  `Element.append`. GTK smoke tests verified choice, event dispatch, and
+  reset in the main document and a same-origin iframe. Options collection
+  length and indexed writes, select collection mutators, and customizable
+  select rendering remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

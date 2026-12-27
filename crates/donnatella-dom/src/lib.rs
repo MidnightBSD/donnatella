@@ -31,6 +31,7 @@ mod microsyntax;
 pub mod node;
 pub mod serialize;
 mod validation;
+mod selection;
 
 pub use document::{Document, SubtreeTransfer, TransferError};
 pub use dialog::DialogCloseMode;

@@ -225,6 +225,15 @@ pub(super) fn install_datalist_options(
         .map(|_| ())
 }
 
+pub(super) fn install_select_collections(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
+    for (name, kind) in [("options", Collection::SelectOptions), ("selectedOptions", Collection::SelectedOptions)] {
+        let descriptor = PropertyDescriptor::builder()
+            .value(new_collection(cap, kind, ctx)?).configurable(true).build();
+        object.define_property_or_throw(js_string!(name), descriptor, ctx)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 enum Collection {
     TableRows,
@@ -232,6 +241,8 @@ enum Collection {
     Cells,
     Bodies,
     DatalistOptions,
+    SelectOptions,
+    SelectedOptions,
     Labels,
     Forms,
     FormControls,
@@ -299,6 +310,13 @@ impl Collection {
                 .into_iter()
                 .filter(|&node| html_name(doc, node) == Some("option"))
                 .collect();
+        }
+        if matches!(self, Self::SelectOptions) {
+            return doc.select_option_nodes(root);
+        }
+        if matches!(self, Self::SelectedOptions) {
+            return doc.select_options(root).into_iter()
+                .filter(|option| option.selected).map(|option| option.node).collect();
         }
         if matches!(self, Self::TableRows) {
             let mut result = Vec::new();
@@ -382,6 +400,7 @@ impl CollectionBinding {
 #[derive(Trace, Finalize, JsData)]
 struct CollectionInterface {
     prototype: JsObject,
+    options_prototype: JsObject,
     node_list_prototype: JsObject,
     form_collection_prototype: JsObject,
     radio_list_prototype: JsObject,
@@ -394,6 +413,7 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
     let prototype = install_collection_prototype(ctx, "HTMLCollection", false)?;
     let node_list_prototype = install_collection_prototype(ctx, "NodeList", true)?;
     let form_collection_prototype = install_collection_subclass(ctx, "HTMLFormControlsCollection", "HTMLCollection", &prototype)?;
+    let options_prototype = install_collection_subclass(ctx, "HTMLOptionsCollection", "HTMLCollection", &prototype)?;
     let radio_list_prototype = install_collection_subclass(ctx, "RadioNodeList", "NodeList", &node_list_prototype)?;
     let named = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(form_collection_named_item))
         .name(js_string!("namedItem")).length(1).build();
@@ -403,6 +423,12 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
     let set = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set_radio_list_value)).name(js_string!("set value")).length(1).build();
     radio_list_prototype.define_property_or_throw(js_string!("value"), PropertyDescriptor::builder().get(get).set(set)
         .enumerable(true).configurable(true).build(), ctx)?;
+    let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(options_selected_index))
+        .name(js_string!("get selectedIndex")).build();
+    let set = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set_options_selected_index))
+        .name(js_string!("set selectedIndex")).length(1).build();
+    options_prototype.define_property_or_throw(js_string!("selectedIndex"),
+        PropertyDescriptor::builder().get(get).set(set).enumerable(true).configurable(true).build(), ctx)?;
     let instances = JsWeakMap::new(ctx);
     let associated_collections = JsWeakMap::new(ctx);
     let reflect = JsObject::with_null_proto();
@@ -412,7 +438,7 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         let function = built_in.get(key.clone(), ctx)?;
         reflect.create_data_property_or_throw(key, function, ctx)?;
     }
-    ctx.insert_data(CollectionInterface { prototype, node_list_prototype, form_collection_prototype,
+    ctx.insert_data(CollectionInterface { prototype, options_prototype, node_list_prototype, form_collection_prototype,
         radio_list_prototype, instances, associated_collections, reflect });
     Ok(())
 }
@@ -538,6 +564,28 @@ fn collection_receiver(this: &JsValue, node_list: bool, ctx: &mut Context) -> Js
     }
     Ok(data)
 }
+
+fn options_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<ElCap> {
+    let data = collection_receiver(this, false, ctx)?;
+    if !matches!(data.kind, Collection::SelectOptions) {
+        return Err(JsNativeError::typ().with_message("Invalid HTMLOptionsCollection receiver").into());
+    }
+    Ok(data.cap.resolved())
+}
+
+fn options_selected_index(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let cap = options_receiver(this, ctx)?;
+    let index = cap.host.doc.borrow().select_index(cap.node);
+    Ok(index.into())
+}
+
+fn set_options_selected_index(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let cap = options_receiver(this, ctx)?;
+    let index = args.first().cloned().unwrap_or_default().to_i32(ctx)?;
+    cap.host.doc.borrow_mut().set_select_index(cap.node, index);
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
 fn collection_proto_named_item(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let data = collection_receiver(this, false, ctx)?;
     required_argument(args)?;
@@ -645,6 +693,7 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
     };
     let interface = ctx.get_data::<CollectionInterface>().expect("collection interface");
     let prototype = match data.kind {
+        Collection::SelectOptions => &interface.options_prototype,
         Collection::Labels => &interface.node_list_prototype,
         Collection::FormControls => &interface.form_collection_prototype,
         Collection::NamedFormControls(_) => &interface.radio_list_prototype,

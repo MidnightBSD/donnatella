@@ -57,6 +57,7 @@ pub(super) enum Interface {
     Legend,
     Input,
     Select,
+    Option,
     Textarea,
 }
 
@@ -114,6 +115,7 @@ impl Interface {
             "legend" => Some(Self::Legend),
             "input" => Some(Self::Input),
             "select" => Some(Self::Select),
+            "option" => Some(Self::Option),
             "textarea" => Some(Self::Textarea),
             _ => None,
         }
@@ -317,7 +319,13 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                 "file", "submit", "image", "reset", "button",
             ], "text")),
         ][..]),
-        (Interface::Select, "HTMLSelectElement", &[][..]),
+        (Interface::Select, "HTMLSelectElement", &[
+            name, disabled, ("required", "required", Boolean), ("multiple", "multiple", Boolean),
+            ("size", "size", Unsigned),
+        ][..]),
+        (Interface::Option, "HTMLOptionElement", &[
+            disabled, ("defaultSelected", "selected", Boolean),
+        ][..]),
         (Interface::Textarea, "HTMLTextAreaElement", &[
             name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),
         ][..]),
@@ -493,6 +501,9 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             super::picker::install(prototype, interface, ctx)?;
         } else if interface == Interface::Select {
             super::picker::install(prototype, interface, ctx)?;
+            super::selection::install(prototype, interface, ctx)?;
+        } else if interface == Interface::Option {
+            super::selection::install(prototype, interface, ctx)?;
         } else if interface == Interface::Textarea {
             super::textarea::install(prototype, ctx)?;
         }

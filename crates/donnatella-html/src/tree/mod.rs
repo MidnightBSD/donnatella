@@ -281,11 +281,7 @@ pub fn parse_fragment_into(
     };
     b.run();
     let mut doc2 = b.doc;
-    let context_parent = doc2.child_container(context);
-    let nodes: Vec<NodeId> = doc2.children(context_parent).to_vec();
-    for &n in &nodes {
-        doc2.remove_child(context_parent, n);
-    }
+    let nodes = doc2.remove_children(context);
     *doc = doc2;
     for &n in &nodes {
         doc.append_child(parent, n);

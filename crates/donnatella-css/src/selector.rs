@@ -829,7 +829,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                     .map(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"))
                     .unwrap_or(false)
                 && doc.has_attribute(el, "checked"))
-                || matches!(doc.element_name(el), Some("option")) && doc.has_attribute(el, "selected")
+                || doc.is_html_element(el, "option") && doc.option_selected(el)
         }
         PseudoClass::Disabled => {
             matches!(

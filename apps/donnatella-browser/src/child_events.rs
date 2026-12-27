@@ -162,9 +162,9 @@ impl State {
                 option,
                 active,
             } => {
-                let doc = engine.host.doc.borrow();
+                let mut doc = engine.host.doc.borrow_mut();
                 if interactive(&doc, node) && doc.is_html_element(node, "select") {
-                    self.forms.select(&doc, node, option, active);
+                    self.forms.select(&mut doc, node, option, active);
                 }
                 Effect::None
             }

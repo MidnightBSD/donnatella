@@ -13,6 +13,7 @@ mod data_transfer;
 mod textarea;
 mod input_numeric;
 mod picker;
+mod selection;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -720,6 +721,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     if is_datalist {
         table::install_datalist_options(&obj, &cap, ctx)?;
     }
+    if is_select {
+        table::install_select_collections(&obj, &cap, ctx)?;
+    }
     if !ctx.has_data::<StableNodes>() {
         ctx.insert_data(StableNodes::default());
     }
@@ -1030,11 +1034,7 @@ fn el_set_inner_html(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
     let html = arg_string(args, 0, ctx)?;
     let nodes = {
         let mut doc = cap.host.doc.borrow_mut();
-        let target = doc.child_container(cap.node);
-        let existing = doc.children(target).to_vec();
-        for c in existing {
-            doc.remove_child(target, c);
-        }
+        doc.remove_children(cap.node);
         let ctx_name = doc.element_name(cap.node).unwrap_or("div").to_string();
         donnatella_html::parse_fragment_into(&mut doc, cap.node, &ctx_name, &html)
     };
@@ -1454,6 +1454,8 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
             return Err(JsError::from_opaque(JsValue::from(error)));
         }
         doc.clear_selected_files(cap.node);
+    } else if doc.is_html_element(cap.node, "select") {
+        doc.set_select_value(cap.node, &v);
     } else if doc.is_input_type(cap.node, "color") {
         let value = donnatella_css::sanitize_color_input_value(&doc, cap.node, &v);
         doc.set_color_input_value(cap.node, &value);
@@ -2601,6 +2603,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     ctx.insert_data(ImagePrototype(image_prototype));
     ctx.register_global_property(js_string!("Image"), image_ctor, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
     ctx.register_global_property(js_string!("HTMLImageElement"), interface, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
+    selection::install_option_constructor(&cap, ctx)?;
 
     // Event/CustomEvent constructors with real prototypes (installed before
     // toggle_event/hashchange/popstate, which chain their prototypes from

@@ -2916,7 +2916,7 @@ fn activate_control(
     if tag == "input" && matches!(ty.as_str(), "checkbox" | "radio") {
         state.toggle(doc, node);
     } else if tag == "select" {
-        state.apply(doc);
+        state.apply_to_snapshot(doc, doc.scripting_enabled);
         return ControlAction::Select {
             node,
             path: node_path(doc, node),
@@ -3304,7 +3304,7 @@ fn step_select(doc: &mut Document, forms: &mut FormState, select: NodeId, forwar
     if doc.has_attribute(select, "multiple") || is_disabled(doc, select) {
         return;
     }
-    forms.apply(doc);
+    forms.apply_to_snapshot(doc, doc.scripting_enabled);
     let mut available: Vec<_> = options(doc, select).into_iter().filter(|option| !option.disabled).collect();
     if !forward {
         available.reverse();
@@ -4414,7 +4414,7 @@ fn perform_child_control_action(
                         return;
                     }
                     if !frame.scripted {
-                        frame.forms.select(&frame.document, node, option, active);
+                        frame.forms.select(&mut frame.document, node, option, active);
                     }
                     frame.scripted.then_some(node)
                 };
