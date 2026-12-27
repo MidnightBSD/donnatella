@@ -686,7 +686,14 @@ impl TreeBuilder {
     }
 
     pub fn make_element(&mut self, name: &str, ns: Namespace, attrs: &[(String, String)]) -> NodeId {
+        let script = name == "script" && matches!(ns, Namespace::Html | Namespace::Svg);
         let id = self.doc.create_element(name, ns);
+        if script {
+            self.doc.clear_script_force_async(id);
+            if self.fragment || !self.doc.scripting_enabled {
+                self.doc.mark_script_started(id);
+            }
+        }
         if let NodeKind::Element { attributes, .. } = &mut self.doc.node_mut(id).kind {
             for (n, v) in attrs {
                 attributes.push(donnatella_dom::Attribute {

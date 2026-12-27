@@ -39,6 +39,11 @@ pub(super) const LINK_SIZES: Metadata = Metadata {
     supported: None,
 };
 
+pub(super) const SCRIPT_BLOCKING: Metadata = Metadata {
+    name: "blocking",
+    supported: Some(&["render"]),
+};
+
 pub(super) const IFRAME_SANDBOX: Metadata = Metadata {
     name: "sandbox",
     supported: Some(&[

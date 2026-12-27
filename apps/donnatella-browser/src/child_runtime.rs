@@ -214,7 +214,8 @@ impl Child {
                             return None;
                         }
                         let response = crate::fetch_url(url)?;
-                        embedded::allowed_from(&security_url, &response.final_url.to_string())
+                        ((200..300).contains(&response.status)
+                            && embedded::allowed_from(&security_url, &response.final_url.to_string()))
                             .then_some(response.body)
                     })),
                     key.scripts.opaque_origin,

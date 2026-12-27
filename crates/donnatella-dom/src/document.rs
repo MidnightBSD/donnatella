@@ -44,6 +44,8 @@ pub struct Document {
     pub(crate) shadow_hosts: BTreeMap<NodeId, NodeId>,
     pub(crate) manual_slot_nodes: BTreeMap<NodeId, Vec<NodeId>>,
     disabled_style_elements: std::collections::BTreeSet<NodeId>,
+    started_scripts: BTreeSet<NodeId>,
+    non_forced_async_scripts: BTreeSet<NodeId>,
     pub(crate) pending_toggle_tasks: VecDeque<(NodeId, bool, bool)>,
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
@@ -117,6 +119,8 @@ impl Document {
             shadow_hosts: BTreeMap::new(),
             manual_slot_nodes: BTreeMap::new(),
             disabled_style_elements: std::collections::BTreeSet::new(),
+            started_scripts: BTreeSet::new(),
+            non_forced_async_scripts: BTreeSet::new(),
             pending_toggle_tasks: VecDeque::new(),
             open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
@@ -188,6 +192,28 @@ impl Document {
     /// Whether this ID identifies a node still owned by this document.
     pub fn is_live_node(&self, id: NodeId) -> bool {
         self.arena.get(id as usize).is_some_and(|node| !matches!(node.kind, NodeKind::Transferred))
+    }
+
+    /// Whether the script has been prepared already or was parsed inert.
+    pub fn script_already_started(&self, node: NodeId) -> bool {
+        self.started_scripts.contains(&node)
+    }
+
+    pub fn mark_script_started(&mut self, node: NodeId) {
+        self.started_scripts.insert(node);
+    }
+
+    /// DOM-created scripts are async until their force-async flag is cleared.
+    pub fn script_force_async(&self, node: NodeId) -> bool {
+        !self.non_forced_async_scripts.contains(&node)
+    }
+
+    pub fn clear_script_force_async(&mut self, node: NodeId) {
+        self.non_forced_async_scripts.insert(node);
+    }
+
+    pub fn set_script_force_async(&mut self, node: NodeId) {
+        self.non_forced_async_scripts.remove(&node);
     }
 
     // ---- node creation (detached until inserted) ---------------------------
@@ -597,6 +623,9 @@ impl Document {
                 }
             }
         }
+        if self.script_already_started(id) {
+            self.mark_script_started(nid);
+        }
         if let Some(value) = self.clone_textarea_value(id, deep) {
             self.textarea_values.insert(nid, value);
         }
@@ -640,6 +669,9 @@ impl Document {
                 let imported = self.import_node(source, child, true);
                 self.append_child(root, imported);
             }
+        }
+        if source.script_already_started(id) {
+            self.mark_script_started(copy);
         }
         if let Some(value) = source.clone_textarea_value(id, deep) {
             self.textarea_values.insert(copy, value);
@@ -793,6 +825,12 @@ impl Document {
             }
             if let Some(assigned) = source.manual_slot_nodes.remove(&id) {
                 self.manual_slot_nodes.insert(mapped, assigned.into_iter().filter_map(|node| nodes.get(&node).copied()).collect());
+            }
+            if source.started_scripts.remove(&id) {
+                self.mark_script_started(mapped);
+            }
+            if source.non_forced_async_scripts.remove(&id) {
+                self.clear_script_force_async(mapped);
             }
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
             if source.text_track_nodes.remove(&id) {
@@ -977,6 +1015,9 @@ impl Document {
     }
 
     fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool) {
+        if name_lc == "async" && self.is_html_element(id, "script") {
+            self.clear_script_force_async(id);
+        }
         if name_lc == "form" && self.is_listed_form_control(id) {
             self.parser_form_owners.remove(&id);
         }

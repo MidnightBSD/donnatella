@@ -13,6 +13,7 @@ pub(crate) mod file_list;
 mod indexed_list;
 mod data_transfer;
 mod textarea;
+mod script_element;
 mod input_numeric;
 mod picker;
 mod selection;
@@ -315,14 +316,65 @@ fn move_before(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     }
 }
 
-fn install_move_before(object: &JsObject, ctx: &mut Context) -> JsResult2<()> {
-    let method = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(move_before))
-        .name(js_string!("moveBefore")).length(2).build();
-    object.define_property_or_throw(
-        js_string!("moveBefore"),
-        PropertyDescriptor::builder().value(method).writable(true).enumerable(true).configurable(true).build(),
-        ctx,
-    ).map(|_| ())
+fn append_nodes(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let receiver = |ctx: &mut Context| {
+        node_location(this, ctx)
+            .filter(|parent| parent.node == DOCUMENT_NODE || parent.host.doc.borrow().is_element(parent.node))
+            .ok_or_else(|| JsNativeError::typ().with_message("Invalid ParentNode receiver"))
+    };
+    receiver(ctx)?;
+
+    enum Part {
+        Node(JsValue),
+        Text(String),
+    }
+
+    let parts = args.iter().map(|value| {
+        if node_location(value, ctx).is_some() {
+            Ok(Part::Node(value.clone()))
+        } else {
+            Ok(Part::Text(value.to_string(ctx)?.to_std_string_escaped()))
+        }
+    }).collect::<JsResult2<Vec<_>>>()?;
+    // String conversion can run user code and adopt the receiver or any argument.
+    let location = receiver(ctx)?;
+    let parent = ElCap::new(location.host, location.node);
+    let locate = |part: Part, ctx: &mut Context| match part {
+        Part::Node(value) => node_location(&value, ctx).expect("converted Node"),
+        Part::Text(text) => NodeLocation {
+            host: parent.host.clone(),
+            node: parent.host.doc.borrow_mut().create_text(&text),
+        },
+    };
+    let mut parts = parts.into_iter();
+    let Some(first) = parts.next() else { return Ok(JsValue::undefined()) };
+    if parts.len() == 0 {
+        insert_location(locate(first, ctx), &parent, None, ctx)?;
+    } else {
+        let fragment = parent.host.doc.borrow_mut().create_document_fragment();
+        let target = ElCap::new(parent.host.clone(), fragment);
+        for part in std::iter::once(first).chain(parts) {
+            insert_location(locate(part, ctx), &target, None, ctx)?;
+        }
+        insert_location(NodeLocation { host: parent.host.clone(), node: fragment }, &parent, None, ctx)?;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn install_parent_node_methods(object: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    for (name, length, method) in [
+        ("moveBefore", 2, move_before as boa_engine::native_function::NativeFunctionPointer),
+        ("append", 0, append_nodes),
+    ] {
+        let method = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(method))
+            .name(js_string!(name)).length(length).build();
+        object.define_property_or_throw(
+            js_string!(name),
+            PropertyDescriptor::builder().value(method).writable(true).enumerable(true).configurable(true).build(),
+            ctx,
+        )?;
+    }
+    Ok(())
 }
 
 fn install_is_connected(object: &JsObject, ctx: &mut Context) -> JsResult2<()> {
@@ -837,7 +889,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if !matches!(metadata, Some(metadata::Interface::Embed | metadata::Interface::IFrame | metadata::Interface::Frame
             | metadata::Interface::Audio | metadata::Interface::Video | metadata::Interface::Source | metadata::Interface::Track
-            | metadata::Interface::Input)) {
+            | metadata::Interface::Input | metadata::Interface::Script)) {
             accessor("src", el_get_src, Some(el_set_src))?;
         }
         if is_image {
@@ -871,7 +923,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("type", el_get_fieldset_type, None)?;
         } else if !is_textarea && !is_select && !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
             | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button
-            | metadata::Interface::Link | metadata::Interface::Style)) {
+            | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::Script)) {
             accessor("type", el_get_type, Some(el_set_type))?;
         }
         if host.doc.borrow().template_content(node).is_some() {
@@ -960,6 +1012,9 @@ fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     invalidate_image_request(cap, &name);
     text_tracks::loading::source_changed(cap, track_source, ctx)?;
     cap.host.mark_dirty();
+    if lowered == "src" {
+        crate::script::changed(&cap.host, cap.node, ctx)?;
+    }
     Ok(JsValue::undefined())
 }
 
@@ -996,6 +1051,9 @@ fn el_set_attribute_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     }
     text_tracks::loading::source_changed(&cap, track_source, ctx)?;
     cap.host.mark_dirty();
+    if is_ordinary && local == "src" {
+        crate::script::changed(&cap.host, cap.node, ctx)?;
+    }
     Ok(JsValue::undefined())
 }
 
@@ -1071,6 +1129,13 @@ fn insert_node(
 ) -> JsResult2<JsValue> {
     let child = args.first().and_then(|arg| node_location(arg, ctx))
         .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
+    insert_location(child, parent, reference, ctx)?;
+    Ok(args[0].clone())
+}
+
+fn insert_location(
+    child: NodeLocation, parent: &ElCap, reference: Option<NodeLocation>, ctx: &mut Context,
+) -> JsResult2<()> {
     let reference = {
         let doc = parent.host.doc.borrow();
         let source = child.host.doc.borrow();
@@ -1078,7 +1143,8 @@ fn insert_node(
         let hierarchy_error = |ctx: &mut Context| crate::dom_exception::new_error(
             "HierarchyRequestError", "Cannot insert this node into the requested parent", ctx,
         );
-        if !(parent.node == DOCUMENT_NODE || doc.is_element(parent.node))
+        if !doc.is_live_node(parent.node) || !source.is_live_node(child.node)
+            || !(parent.node == DOCUMENT_NODE || doc.is_element(parent.node))
             || child.node == DOCUMENT_NODE
             || (same_document && doc.is_host_including_descendant(doc.child_container(parent.node), child.node))
         {
@@ -1106,7 +1172,7 @@ fn insert_node(
         let is_fragment = {
             let source = child.host.doc.borrow();
             let fragment = source.is_document_fragment(child.node);
-            if fragment && source.children(child.node).is_empty() { return Ok(args[0].clone()); }
+            if fragment && source.children(child.node).is_empty() { return Ok(()); }
             fragment
         };
         transfer_nodes(&parent.host, child, is_fragment, ctx)?
@@ -1118,11 +1184,15 @@ fn insert_node(
     } else {
         doc.insert_before(parent.node, node, reference);
     }
-    parent.host.observe_refresh_subtrees(&doc, fragment_children.as_deref().unwrap_or(&[node]));
+    let individual = [node];
+    let inserted = fragment_children.as_deref().unwrap_or(&individual);
+    parent.host.observe_refresh_subtrees(&doc, inserted);
     drop(doc);
     parent.host.mark_dirty();
     schedule_dom_updates(&parent.host, ctx);
-    Ok(args[0].clone())
+    crate::script::inserted(&parent.host, inserted, ctx)?;
+    crate::script::changed(&parent.host, parent.node, ctx)?;
+    Ok(())
 }
 
 fn adopt_subtree(host: &Rc<DomHost>, child: NodeLocation, ctx: &mut Context) -> JsResult2<NodeId> {
@@ -1373,6 +1443,7 @@ fn el_set_text_content(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
     let cap = &cap.current();
     cap.host.doc.borrow_mut().set_text_content(cap.node, &v);
     cap.host.mark_dirty();
+    crate::script::text_changed(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
 
@@ -1390,6 +1461,7 @@ fn el_set_inner_html(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
     let html = arg_string(args, 0, ctx)?;
     let cap = &cap.current();
     replace_inner_html(cap, &html, false);
+    crate::script::text_changed(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
 
@@ -1552,6 +1624,7 @@ fn el_set_character_data(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut C
     let cap = &cap.current();
     cap.host.doc.borrow_mut().set_text_content(cap.node, &data);
     cap.host.mark_dirty();
+    crate::script::text_changed(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
 
@@ -2595,7 +2668,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
     let cap = Cap { host: host.clone() };
     let prototype = ctx.get_data::<parser::DocumentPrototype>().map(|data| data.0.clone());
     let document = JsObject::from_proto_and_data(prototype, DocumentData(cap.clone()));
-    install_move_before(&document, ctx)?;
+    install_parent_node_methods(&document, ctx)?;
     install_is_connected(&document, ctx)?;
     let root = ElCap::new(host.clone(), DOCUMENT_NODE);
     for (name, get) in [
@@ -2611,6 +2684,12 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
     let get = nf(element_native(|_, _, cap, _| Ok(cap.host.element_handler(cap.node, "formdata")), &root), ctx);
     let set = nf(element_native(|_, args, cap, _| set_formdata_handler(cap, args), &root), ctx);
     define_accessor(&document, "onformdata", get, Some(set), ctx)?;
+    let get = nf(element_native(|_, _, cap, _| Ok(cap.host.element_handler(cap.node, "readystatechange")), &root), ctx);
+    let set = nf(element_native(|_, args, cap, _| {
+        cap.host.set_element_handler(cap.node, "readystatechange", args.first().cloned().unwrap_or_else(JsValue::null));
+        Ok(JsValue::undefined())
+    }, &root), ctx);
+    define_accessor(&document, "onreadystatechange", get, Some(set), ctx)?;
 
     {
         let document = &document;
@@ -4037,6 +4116,7 @@ fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
     cap.host.observe_refresh_subtrees(&doc, &[replacement]);
     drop(doc);
     cap.host.mark_dirty();
+    crate::script::inserted(&cap.host, &[replacement], ctx)?;
     Ok(JsValue::undefined())
 }
 
@@ -4272,8 +4352,8 @@ fn doc_get_node_name(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Contex
     Ok(JsValue::from(JsString::from("#document")))
 }
 
-fn doc_get_ready_state(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(JsValue::from(JsString::from("complete")))
+fn doc_get_ready_state(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsString::from(cap.host.ready_state.get().as_str()).into())
 }
 
 fn doc_get_cookie(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
@@ -4468,10 +4548,10 @@ fn doc_get_location(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) 
 }
 
 fn doc_get_current_script(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    match cap.host.current_script.get() {
-        Some(n) => node_to_js(&cap.host, n, ctx),
-        None => Ok(JsValue::null()),
-    }
+    let script = cap.host.current_script.borrow().clone();
+    let Some(script) = script else { return Ok(JsValue::null()) };
+    let location = script.location();
+    node_to_js(&location.host, location.node, ctx)
 }
 
 fn doc_get_forms(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

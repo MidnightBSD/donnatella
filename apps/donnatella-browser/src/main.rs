@@ -2113,14 +2113,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     return Some(code.clone().into_bytes());
                 }
                 match fetch_url(u) {
-                    Some(r) => {
+                    Some(r) if (200..300).contains(&r.status) => {
                         js_cache.lock().unwrap().push((
                             u.to_string(),
                             String::from_utf8_lossy(&r.body).into_owned(),
                         ));
                         Some(r.body)
                     }
-                    None => None,
+                    _ => None,
                 }
             })),
             Some(store()),

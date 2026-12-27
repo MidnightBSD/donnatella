@@ -1,0 +1,210 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use donnatella_dom::DOCUMENT_NODE;
+use donnatella_js::{JsEngine, Loader};
+
+#[test]
+fn parser_scripts_respect_type_timing_and_current_script() {
+    let mut doc = donnatella_html::parse(
+        r#"
+        <!doctype html>
+        <script id=first language=JavaScript1.5>
+            window.execution = [document.currentScript.id + ":" + document.readyState];
+            document.getElementById("removed").remove();
+            document.onreadystatechange = () => execution.push("state:" + document.readyState);
+            document.addEventListener("DOMContentLoaded", () => execution.push("ready:" + document.readyState));
+            window.addEventListener("load", () => execution.push("load:" + document.readyState));
+        </script>
+        <script src=late.js defer></script>
+        <script id=removed>execution.push("removed");</script>
+        <script type=application/json src=ignored.js>execution.push("data");</script>
+        <script type=text/javascript;charset=utf-8>execution.push("parameters");</script>
+        <script type="application/javascript&#xA0;">execution.push("unicode whitespace");</script>
+        <script type="&#x9; Application/X-JavaScript&#xC; ">execution.push("classic");</script>
+        <script nomodule src=fallback.js></script>
+        <script nomodule>execution.push("inline fallback");</script>
+        <script type=module nomodule>window.execution.push("module:" + document.currentScript);</script>
+        <script src=async.js async></script>
+        <script type="" language=other>execution.push("empty type");</script>
+    "#,
+    );
+    doc.url = Some("http://example.test/page".into());
+    let requests = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = requests.clone();
+    let loader: Loader = Rc::new(move |url| {
+        seen.borrow_mut().push(url.to_owned());
+        match url.rsplit('/').next().unwrap() {
+            "late.js" => Some(b"execution.push('defer:' + document.readyState);".to_vec()),
+            "async.js" => Some(b"execution.push('async');".to_vec()),
+            _ => None,
+        }
+    });
+    let mut engine = JsEngine::with_loader(doc, Some(loader)).unwrap();
+    engine.run_document_scripts().unwrap();
+    engine.run_document_scripts().unwrap();
+    assert_eq!(
+        requests.borrow().as_slice(),
+        ["http://example.test/late.js"]
+    );
+    engine
+        .dispatch_event(DOCUMENT_NODE, "DOMContentLoaded")
+        .unwrap();
+    engine.dispatch_event(DOCUMENT_NODE, "load").unwrap();
+    assert_eq!(
+        requests.borrow().as_slice(),
+        [
+            "http://example.test/late.js",
+            "http://example.test/async.js"
+        ]
+    );
+    let matches = engine.eval(r#"execution.join(",") === "first:loading,classic,empty type,state:interactive,defer:interactive,module:null,ready:interactive,async,state:complete,load:complete""#).unwrap();
+    assert!(matches.to_boolean(), "{:?}", engine.host.take_console());
+}
+
+#[test]
+fn dynamic_inline_scripts_preserve_execution_state_and_inert_markup() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<!doctype html><body></body>")).unwrap();
+    engine.run_document_scripts().unwrap();
+    engine.eval(r#"
+        let trace = [];
+        let outer = document.createElement("script");
+        outer.id = "outer";
+        outer.textContent = `
+            trace.push(document.currentScript.id);
+            let childScript = document.createElement("script");
+            childScript.id = "child";
+            childScript.textContent = "trace.push(document.currentScript.id)";
+            document.body.appendChild(childScript);
+            trace.push(document.currentScript.id);
+        `;
+        document.body.appendChild(outer);
+        if (trace.join() !== "outer,child,outer" || document.currentScript !== null)
+            throw new Error("nested dynamic script did not execute synchronously or restore currentScript");
+        outer.remove();
+        document.body.appendChild(outer);
+        document.body.appendChild(outer.cloneNode(true));
+
+        let edit = document.createElement("div");
+        edit.innerHTML = "<script>trace.push('innerHTML')</script>";
+        document.body.appendChild(edit);
+        document.body.appendChild(edit.firstChild.cloneNode(true));
+        let inert = new DOMParser().parseFromString("<script>trace.push('DOMParser HTML')</script>", "text/html");
+        document.body.appendChild(document.importNode(inert.querySelector("script"), true));
+        let xml = new DOMParser().parseFromString(
+            '<script xmlns="http://www.w3.org/1999/xhtml">trace.push("DOMParser XML")</script>', "application/xhtml+xml"
+        );
+        document.body.appendChild(document.adoptNode(xml.documentElement));
+
+        let detached = document.implementation.createHTMLDocument("");
+        let fresh = detached.createElement("script");
+        fresh.textContent = "trace.push('adopted')";
+        detached.body.appendChild(fresh);
+        document.body.append(fresh, fresh);
+        let editable = document.createElement("script");
+        let empty = document.createTextNode("");
+        editable.appendChild(empty);
+        document.body.appendChild(editable);
+        empty.data = "trace.push('edited')";
+        if (trace.join() !== "outer,child,outer,adopted,edited")
+            throw new Error("script executed twice, inert markup ran, or a connected script failed to prepare: " + trace);
+    "#).unwrap();
+}
+
+#[test]
+fn dynamic_external_scripts_dispatch_load_and_error_once() {
+    let mut doc = donnatella_html::parse("<!doctype html><base href='/scripts/'><body></body>");
+    doc.url = Some("http://example.test/page".into());
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let seen = calls.clone();
+    let loader: Loader = Rc::new(move |url| {
+        seen.borrow_mut().push(url.to_owned());
+        (url == "http://example.test/scripts/ok.js")
+            .then(|| b"result.push(document.currentScript.id);".to_vec())
+    });
+    let mut engine = JsEngine::with_loader(doc, Some(loader)).unwrap();
+    engine.run_document_scripts().unwrap();
+    engine
+        .eval(
+            r#"
+        let result = [];
+        let valid = document.createElement("script");
+        valid.id = "external";
+        valid.addEventListener("load", e => {
+            if (e.target === valid && !e.bubbles && e.isTrusted) result.push("load");
+        });
+        document.body.appendChild(valid);
+        valid.setAttribute("src", "ok.js");
+        valid.setAttribute("src", "unused.js");
+        let invalid = document.createElement("script");
+        invalid.setAttribute("src", "missing.js");
+        invalid.addEventListener("load", () => result.push("unexpected"));
+        invalid.addEventListener("error", e => {
+            if (e.target === invalid && !e.bubbles && e.isTrusted) result.push("error");
+        });
+        document.body.appendChild(invalid);
+        Promise.resolve().then(() => result.push("microtask"));
+        if (result.length) throw new Error("dynamic external script ran synchronously");
+    "#,
+        )
+        .unwrap();
+    engine.pump_timers().unwrap();
+    assert_eq!(
+        calls.borrow().as_slice(),
+        [
+            "http://example.test/scripts/ok.js",
+            "http://example.test/scripts/missing.js"
+        ]
+    );
+    let result = engine
+        .eval("result.join(',') === 'microtask,external,load,error'")
+        .unwrap();
+    assert!(result.to_boolean(), "{:?}", engine.host.take_console());
+}
+
+#[test]
+fn script_interface_reflects_live_attributes_in_html4_html5_and_xhtml() {
+    let html = "<!doctype html><script id=empty></script>";
+    let docs = [
+        donnatella_html::parse(html),
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><script id="empty"/></head><body/></html>"#,
+        ).unwrap(),
+    ];
+    for mut doc in docs {
+        if doc.is_xml {
+            doc.content_type = Some("application/xhtml+xml");
+        }
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            const parsed = document.getElementById("empty");
+            if (!(parsed instanceof HTMLScriptElement) || parsed.async)
+                throw new Error("parser script interface or initial force-async");
+            let script = document.createElement("script");
+            if (!script.async || !HTMLScriptElement.supports("module") || HTMLScriptElement.supports("MODULE"))
+                throw new Error("dynamic async or constructor support");
+            script.setAttribute("async", "");
+            script.removeAttribute("async");
+            if (script.async) throw new Error("async attribute did not clear force-async");
+            script.noModule = true;
+            script.defer = true;
+            script.htmlFor = "window";
+            script.event = "onload";
+            script.referrerPolicy = "no-referrer";
+            if (!script.hasAttribute("nomodule") || !script.hasAttribute("defer") ||
+                script.getAttribute("for") !== "window" || script.getAttribute("event") !== "onload" ||
+                script.referrerPolicy !== "no-referrer")
+                throw new Error("script attribute reflection");
+            script.appendChild(document.createComment("comment"));
+            script.appendChild(document.createTextNode("text"));
+            const child = document.createElement("span");
+            child.textContent = "descendant";
+            script.appendChild(child);
+            if (script.text !== "text" || script.textContent !== "textdescendant")
+                throw new Error("script text includes descendant text");
+        "#).unwrap();
+        engine.run_document_scripts().unwrap();
+        assert!(engine.eval("parsed.async").unwrap().to_boolean());
+    }
+}

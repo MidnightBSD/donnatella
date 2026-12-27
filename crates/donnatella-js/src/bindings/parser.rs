@@ -136,6 +136,15 @@ fn parse_from_string(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     doc.url = Some(owner.url.as_deref().unwrap_or("about:blank").to_owned());
     doc.content_type = Some(mime);
     doc.scripting_enabled = false;
+    if mime != "text/html" {
+        // Neither adoption nor cloning makes a script parsed in an inert XML document runnable.
+        for id in 0..doc.node_count() as donnatella_dom::NodeId {
+            if crate::script::is_script(&doc, id) {
+                doc.mark_script_started(id);
+                doc.clear_script_force_async(id);
+            }
+        }
+    }
     doc.character_encoding = "UTF-8";
     drop(owner);
     let parsed = DomHost::new(doc);

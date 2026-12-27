@@ -203,7 +203,7 @@ fn main() -> ExitCode {
                 .and_then(|b| b.join(u))
                 .map(|x| x.to_string())
                 .unwrap_or_else(|_| u.to_string());
-            fetch_url(&abs).map(|r| r.body)
+            fetch_for_page(&page_url, &abs).filter(|response| (200..300).contains(&response.status)).map(|response| response.body)
         };
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,

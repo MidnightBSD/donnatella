@@ -1,0 +1,417 @@
+//! Preparation and execution of parser-inserted and DOM-inserted scripts.
+
+use std::path::Path;
+use std::rc::Rc;
+
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::{Context, JsError, JsResult, Module, Source};
+use donnatella_dom::{DOCUMENT_NODE, Document, Namespace, NodeId};
+use donnatella_net::Url;
+
+use crate::events::{self, EventDetail, UiEvent};
+use crate::host::DomHost;
+use crate::module_loader::NetModuleLoader;
+use crate::report_error;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReadyState {
+    Loading,
+    Interactive,
+    #[default]
+    Complete,
+}
+
+impl ReadyState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Interactive => "interactive",
+            Self::Complete => "complete",
+        }
+    }
+}
+
+pub(crate) fn set_ready_state(
+    host: &Rc<DomHost>,
+    state: ReadyState,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    if host.ready_state.replace(state) != state {
+        notify(host, DOCUMENT_NODE, "readystatechange", ctx)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Classic,
+    Module,
+}
+
+#[derive(Clone, Copy)]
+enum Timing {
+    Immediate,
+    Deferred,
+    Async,
+}
+
+pub(crate) struct PreparedScript {
+    node: NodeId,
+    kind: Kind,
+    timing: Timing,
+    source: ScriptSource,
+}
+
+enum ScriptSource {
+    Inline { text: String, url: String },
+    External(Option<String>),
+}
+
+pub(crate) fn is_script(doc: &Document, node: NodeId) -> bool {
+    doc.element_name(node) == Some("script")
+        && matches!(
+            doc.element_namespace(node),
+            Some(Namespace::Html | Namespace::Svg)
+        )
+}
+
+fn script_kind(doc: &Document, node: NodeId) -> Option<Kind> {
+    let language;
+    let kind = match doc.get_attribute(node, "type") {
+        Some("") => return Some(Kind::Classic),
+        Some(value) => value.trim_matches(|c| matches!(c, '\t' | '\n' | '\u{000C}' | '\r' | ' ')),
+        None => {
+            let Some(value) = doc
+                .get_attribute(node, "language")
+                .filter(|value| !value.is_empty())
+            else {
+                return Some(Kind::Classic);
+            };
+            language = format!("text/{value}");
+            &language
+        }
+    };
+    if kind.eq_ignore_ascii_case("module") {
+        return Some(Kind::Module);
+    }
+    const JAVASCRIPT_TYPES: &[&str] = &[
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    ];
+    JAVASCRIPT_TYPES
+        .iter()
+        .any(|known| kind.eq_ignore_ascii_case(known))
+        .then_some(Kind::Classic)
+}
+
+fn resolve_script_url(doc: &Document, source: &str) -> Option<String> {
+    if source.trim_ascii().is_empty() {
+        return None;
+    }
+    let fallback = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+    let base = donnatella_render::resolve_document_base(doc, fallback.as_ref());
+    Url::parse_with_base(source, base.as_ref())
+        .ok()
+        .map(|url| url.to_string())
+        // Embedders using an in-memory document can provide a relative-name loader.
+        .or_else(|| base.is_none().then(|| source.to_owned()))
+}
+
+fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<PreparedScript> {
+    let (kind, timing, source) = {
+        let mut doc = host.doc.borrow_mut();
+        if !doc.scripting_enabled
+            || !doc.is_live_node(node)
+            || !doc.is_connected(node)
+            || !is_script(&doc, node)
+            || doc.script_already_started(node)
+        {
+            return None;
+        }
+        if parser_inserted && !doc.has_attribute(node, "async") {
+            // Preparation clears parser ownership. If it exits before starting
+            // the script, later DOM edits prepare it with dynamic defaults.
+            doc.set_script_force_async(node);
+        }
+        let kind = script_kind(&doc, node)?;
+        let src = doc.get_attribute(node, "src");
+        let external = src.is_some();
+        let text = if external {
+            String::new()
+        } else {
+            doc.child_text_content(node)
+        };
+        if !external && text.is_empty() {
+            return None;
+        }
+        let source = if let Some(src) = src {
+            ScriptSource::External(resolve_script_url(&doc, src))
+        } else {
+            let url = if kind == Kind::Module {
+                let fallback = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+                donnatella_render::resolve_document_base(&doc, fallback.as_ref())
+                    .map(|url| url.to_string())
+            } else {
+                doc.url.clone()
+            };
+            ScriptSource::Inline {
+                text,
+                url: url.unwrap_or_default(),
+            }
+        };
+        let timing = if !parser_inserted {
+            if external || kind == Kind::Module {
+                Timing::Async
+            } else {
+                Timing::Immediate
+            }
+        } else if (external || kind == Kind::Module) && doc.has_attribute(node, "async") {
+            Timing::Async
+        } else if kind == Kind::Module || external && doc.has_attribute(node, "defer") {
+            Timing::Deferred
+        } else {
+            Timing::Immediate
+        };
+        let html = doc.element_namespace(node) == Some(&Namespace::Html);
+        let skip_classic = html
+            && kind == Kind::Classic
+            && (doc.has_attribute(node, "nomodule") || !legacy_event_script(&doc, node));
+        if parser_inserted {
+            doc.clear_script_force_async(node);
+        }
+        doc.mark_script_started(node);
+        if skip_classic {
+            return None;
+        }
+        (kind, timing, source)
+    };
+    Some(PreparedScript {
+        node,
+        kind,
+        timing,
+        source,
+    })
+}
+
+// The HTML for/event pair supports only the legacy window load handler.
+fn legacy_event_script(doc: &Document, node: NodeId) -> bool {
+    let (Some(target), Some(event)) = (
+        doc.get_attribute(node, "for"),
+        doc.get_attribute(node, "event"),
+    ) else {
+        return true;
+    };
+    target.trim_ascii().eq_ignore_ascii_case("window")
+        && ["onload", "onload()"]
+            .iter()
+            .any(|name| event.trim_ascii().eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn eval_module(
+    host: &Rc<DomHost>,
+    code: &str,
+    url: &str,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    let result = (|| {
+        let module = Module::parse(
+            Source::from_bytes(code).with_path(Path::new(url)),
+            None,
+            ctx,
+        )?;
+        if let Some(loader) = ctx.downcast_module_loader::<NetModuleLoader>() {
+            loader.insert_cached(url, module.clone());
+        }
+        let promise = module.load_link_evaluate(ctx);
+        ctx.run_jobs()?;
+        match promise.state() {
+            PromiseState::Rejected(error) => Err(JsError::from_opaque(error)),
+            _ => Ok(()),
+        }
+    })();
+    if let Err(error) = &result {
+        report_error(host, ctx, error);
+    }
+    result
+}
+
+fn notify(host: &Rc<DomHost>, node: NodeId, kind: &'static str, ctx: &mut Context) -> JsResult<()> {
+    events::dispatch(
+        ctx,
+        host,
+        node,
+        UiEvent {
+            kind,
+            bubbles: false,
+            cancelable: false,
+        },
+        EventDetail::None,
+    )?;
+    Ok(())
+}
+
+fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsResult<()> {
+    let node = script.node;
+    if !host.doc.borrow().is_live_node(node) {
+        return Ok(());
+    }
+    let external = matches!(script.source, ScriptSource::External(_));
+    let (code, url) = match script.source {
+        ScriptSource::Inline { text, url } => (text, url),
+        ScriptSource::External(url) => {
+            let Some((url, bytes)) =
+                url.and_then(|url| host.loader.as_ref()?.as_ref()(&url).map(|bytes| (url, bytes)))
+            else {
+                return notify(host, node, "error", ctx);
+            };
+            (String::from_utf8_lossy(&bytes).into_owned(), url)
+        }
+    };
+    let expose_current = {
+        let doc = host.doc.borrow();
+        script.kind == Kind::Classic && doc.shadow_host(doc.tree_root(node)).is_none()
+    };
+    let current = expose_current.then(|| host.node_identity(node));
+    let previous = host.current_script.replace(current);
+    let success = match script.kind {
+        Kind::Classic => {
+            if let Err(error) = ctx.eval(Source::from_bytes(&code).with_path(Path::new(&url))) {
+                report_error(host, ctx, &error);
+            }
+            true
+        }
+        Kind::Module => eval_module(host, &code, &url, ctx).is_ok(),
+    };
+    host.current_script.replace(previous);
+    if external || script.kind == Kind::Module {
+        notify(host, node, if success { "load" } else { "error" }, ctx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn run_document_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
+    if host.ready_state.get() != ReadyState::Loading {
+        return Ok(());
+    }
+    if !host.doc.borrow().scripting_enabled {
+        return set_ready_state(host, ReadyState::Interactive, ctx);
+    }
+    let mut deferred = Vec::new();
+    loop {
+        let node = host.parser_scripts.borrow_mut().pop_front();
+        let Some(node) = node else { break };
+        let Some(script) = prepare(host, node, true) else {
+            continue;
+        };
+        match script.timing {
+            Timing::Immediate => {
+                execute(host, script, ctx)?;
+                ctx.run_jobs()?;
+            }
+            Timing::Deferred => deferred.push(script),
+            Timing::Async => host.async_parser_scripts.borrow_mut().push(script),
+        }
+    }
+    set_ready_state(host, ReadyState::Interactive, ctx)?;
+    for script in deferred {
+        execute(host, script, ctx)?;
+        ctx.run_jobs()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn run_async_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
+    let scripts = std::mem::take(&mut *host.async_parser_scripts.borrow_mut());
+    for script in scripts {
+        execute(host, script, ctx)?;
+        ctx.run_jobs()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn pump_dynamic_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<usize> {
+    let scripts = std::mem::take(&mut *host.dynamic_script_tasks.borrow_mut());
+    let count = scripts.len();
+    for script in scripts {
+        execute(host, script, ctx)?;
+        ctx.run_jobs()?;
+    }
+    Ok(count)
+}
+
+/// Script preparation triggered by a DOM edit. Parser-owned scripts are
+/// prepared by the initial document runner in source order.
+pub(crate) fn changed(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult<()> {
+    if !host.has_browsing_context.get() || host.parser_scripts.borrow().contains(&node) {
+        return Ok(());
+    }
+    let Some(script) = prepare(host, node, false) else {
+        return Ok(());
+    };
+    if matches!(script.timing, Timing::Immediate) {
+        return execute(host, script, ctx);
+    }
+    host.dynamic_script_tasks.borrow_mut().push(script);
+    Ok(())
+}
+
+pub(crate) fn text_changed(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult<()> {
+    let script = {
+        let doc = host.doc.borrow();
+        if is_script(&doc, node) {
+            Some(node)
+        } else if doc.character_data(node).is_some() {
+            doc.parent(node).filter(|&parent| is_script(&doc, parent))
+        } else {
+            None
+        }
+    };
+    if let Some(script) = script {
+        changed(host, script, ctx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn inserted(host: &Rc<DomHost>, roots: &[NodeId], ctx: &mut Context) -> JsResult<()> {
+    if !host.has_browsing_context.get() || !host.doc.borrow().scripting_enabled {
+        return Ok(());
+    }
+    let scripts = {
+        let doc = host.doc.borrow();
+        let mut scripts = Vec::new();
+        let mut pending: Vec<_> = roots
+            .iter()
+            .filter(|&&node| doc.is_connected(node))
+            .rev()
+            .copied()
+            .collect();
+        while let Some(node) = pending.pop() {
+            if is_script(&doc, node) {
+                scripts.push(node);
+            }
+            pending.extend(doc.children(node).iter().rev().copied());
+            if let Some(root) = doc.shadow_root(node) {
+                pending.push(root.node);
+            }
+        }
+        scripts
+    };
+    for node in scripts {
+        changed(host, node, ctx)?;
+    }
+    Ok(())
+}

@@ -42,15 +42,15 @@ pub mod module_loader;
 mod matrix;
 mod observers;
 mod xhr;
+mod script;
 
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
-use boa_engine::builtins::promise::PromiseState;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::JsObject;
-use boa_engine::{js_string, Context, JsError, JsResult, JsValue, Module, Source};
+use boa_engine::{js_string, Context, JsError, JsResult, JsValue, Source};
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
@@ -149,6 +149,16 @@ impl JsEngine {
         let allow_local_files = !opaque_origin && doc.url.as_deref().is_none_or(is_file_url);
         let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
         let host = DomHost::with_storage(doc, loader, store);
+        host.ready_state.set(script::ReadyState::Loading);
+        {
+            let mut doc = host.doc.borrow_mut();
+            let scripts: Vec<_> = doc.get_elements_by_tag_name("script").into_iter()
+                .filter(|&node| script::is_script(&doc, node)).collect();
+            for &node in &scripts {
+                doc.clear_script_force_async(node);
+            }
+            host.parser_scripts.borrow_mut().extend(scripts);
+        }
         let module_loader = module_loader::NetModuleLoader::new(host.loader.clone());
         let mut ctx = Context::builder()
             .module_loader(module_loader)
@@ -201,96 +211,12 @@ impl JsEngine {
     /// becomes `import.meta.url`. Load/link/evaluate errors reject the
     /// returned promise and are reported to the console like script errors.
     pub fn eval_module(&mut self, src: &str, url: &str) -> JsResult<()> {
-        let module = match Module::parse(
-            Source::from_bytes(src).with_path(Path::new(url)),
-            None,
-            &mut self.ctx,
-        ) {
-            Ok(m) => m,
-            Err(e) => {
-                self.report_error(&e);
-                return Err(e);
-            }
-        };
-        if let Some(loader) = self.ctx.downcast_module_loader::<module_loader::NetModuleLoader>() {
-            loader.insert_cached(url, module.clone());
-        }
-        let promise = module.load_link_evaluate(&mut self.ctx);
-        if let Err(e) = self.ctx.run_jobs() {
-            self.report_error(&e);
-            return Err(e);
-        }
-        if let PromiseState::Rejected(err) = promise.state() {
-            let e = boa_engine::JsError::from_opaque(err);
-            self.report_error(&e);
-            return Err(e);
-        }
-        Ok(())
+        script::eval_module(&self.host, src, url, &mut self.ctx)
     }
 
-    /// Run all `<script>` elements in document order: inline bodies, and
-    /// `src` scripts fetched through the loader (resolved against the
-    /// effective document base). Non-JS `type` attributes are skipped.
+    /// Prepare and run parser-inserted scripts for the document.
     pub fn run_document_scripts(&mut self) -> JsResult<()> {
-        if !self.host.doc.borrow().scripting_enabled {
-            return Ok(());
-        }
-        let scripts = self.host.doc.borrow().get_elements_by_tag_name("script");
-        for s in scripts {
-            let (src_attr, inline, ty) = {
-                let doc = self.host.doc.borrow();
-                (
-                    doc.get_attribute(s, "src").map(|x| x.to_string()),
-                    doc.text_content(s),
-                    doc.get_attribute(s, "type").map(|t| t.to_ascii_lowercase()),
-                )
-            };
-            if let Some(t) = &ty {
-                if !t.is_empty()
-                    && t != "text/javascript"
-                    && t != "application/javascript"
-                    && t != "module"
-                {
-                    continue;
-                }
-            }
-            let is_module = ty.as_deref() == Some("module");
-            let (code, code_url): (Option<String>, String) = if let Some(src) = src_attr {
-                let url = {
-                    let doc = self.host.doc.borrow();
-                    let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
-                    let base = donnatella_render::resolve_document_base(&doc, fallback.as_ref());
-                    donnatella_net::Url::parse_with_base(&src, base.as_ref())
-                        .map_or(src, |url| url.to_string())
-                };
-                let code = match &self.host.loader {
-                    Some(l) => l(&url).map(|b| String::from_utf8_lossy(&b).into_owned()),
-                    None => None,
-                };
-                (code, url)
-            } else {
-                let base = self.host.doc.borrow().url.clone().unwrap_or_default();
-                (Some(inline), base)
-            };
-            if let Some(code) = code {
-                if !code.trim().is_empty() {
-                    self.host.current_script.set(Some(s));
-                    // per-script isolation like browsers: an uncaught error in
-                    // one script is reported (eval pushes it to console_log)
-                    // but must not stop the remaining scripts from running
-                    if is_module {
-                        let _ = self.eval_module(&code, &code_url);
-                    } else {
-                        let _ = self.eval_named(&code, Some(&code_url));
-                    }
-                    self.host.current_script.set(None);
-                    if !is_module {
-                        self.ctx.run_jobs()?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        script::run_document_scripts(&self.host, &mut self.ctx)
     }
 
     /// Run queued toggle and canvas export tasks and due timers.
@@ -351,6 +277,7 @@ impl JsEngine {
 
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         self.ctx.run_jobs()?;
+        let scripts = script::pump_dynamic_scripts(&self.host, &mut self.ctx)?;
         self.pump_scroll_events()?;
         bindings::media_playback::announce_seeks(&self.host, &mut self.ctx)?;
         self.pump_media_queries()?;
@@ -418,7 +345,7 @@ impl JsEngine {
             }
             self.ctx.run_jobs()?;
         }
-        Ok(n + toggle_count + track_count + track_events)
+        Ok(n + toggle_count + track_count + track_events + scripts)
     }
 
     /// Re-evaluate registered MediaQueryLists and fire `change` listeners
@@ -741,7 +668,16 @@ impl JsEngine {
     /// Dispatch a DOM event of type `ty` to listeners on `node` (and to
     /// document-level listeners).
     pub fn dispatch_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
-        dispatch_event(&mut self.ctx, &self.host, node, ty)
+        if node == DOCUMENT_NODE && ty == "load" {
+            script::run_async_scripts(&self.host, &mut self.ctx)?;
+            script::pump_dynamic_scripts(&self.host, &mut self.ctx)?;
+            script::set_ready_state(&self.host, script::ReadyState::Complete, &mut self.ctx)?;
+        }
+        dispatch_event(&mut self.ctx, &self.host, node, ty)?;
+        if node == DOCUMENT_NODE && ty == "DOMContentLoaded" {
+            script::run_async_scripts(&self.host, &mut self.ctx)?;
+        }
+        Ok(())
     }
 
     /// Dispatch a trusted traversal event to this realm's window.
@@ -925,6 +861,7 @@ impl JsEngine {
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
         if !self.host.geometry.borrow().scroll_events.is_empty()
             || bindings::text_tracks::list_events::pending(&self.ctx)
+            || !self.host.dynamic_script_tasks.borrow().is_empty()
             || self.host.task_documents().iter().any(|host| host.doc.borrow().pending_toggle_count() > 0)
         {
             return Some(std::time::Duration::ZERO);

@@ -46,7 +46,7 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
     for object in [&element, &root] {
         install_slotchange_handler(object, ctx)?;
     }
-    super::install_move_before(&fragment, ctx)?;
+    super::install_parent_node_methods(&fragment, ctx)?;
     install_method(&fragment, "getElementById", 1, get_element_by_id, ctx)?;
     install_method(&node, "getRootNode", 0, get_root_node, ctx)?;
     let document_proto = document.prototype().expect("Document prototype");

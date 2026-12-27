@@ -15,6 +15,7 @@ pub(super) enum Interface {
     Meta,
     Link,
     Style,
+    Script,
     Base,
     Embed,
     Object,
@@ -77,6 +78,7 @@ impl Interface {
             "meta" => Some(Self::Meta),
             "link" => Some(Self::Link),
             "style" => Some(Self::Style),
+            "script" => Some(Self::Script),
             "base" => Some(Self::Base),
             "embed" => Some(Self::Embed),
             "object" => Some(Self::Object),
@@ -296,7 +298,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
     })).name(js_string!("remove")).build();
     element_proto.define_property_or_throw(js_string!("remove"),
         PropertyDescriptor::builder().value(remove).writable(true).enumerable(true).configurable(true).build(), ctx)?;
-    super::install_move_before(&element_proto, ctx)?;
+    super::install_parent_node_methods(&element_proto, ctx)?;
     super::install_is_connected(&node_proto, ctx)?;
     let target = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|this, _, ctx| {
         let cap = super::element_cap(this, ctx)
@@ -385,6 +387,23 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             ("charset", "charset", DomString), ("rev", "rev", DomString),
         ][..]),
         (Interface::Style, "HTMLStyleElement", &[media, media_type][..]),
+        (Interface::Script, "HTMLScriptElement", &[
+            src, media_type, ("charset", "charset", DomString), ("language", "language", DomString),
+            ("htmlFor", "for", DomString), ("event", "event", DomString),
+            ("defer", "defer", Boolean), ("noModule", "nomodule", Boolean),
+            ("integrity", "integrity", DomString),
+            ("crossOrigin", "crossorigin", EnumeratedDefaults {
+                keywords: &["anonymous", "use-credentials"],
+                missing: None, empty: "anonymous", invalid: "anonymous",
+            }),
+            ("referrerPolicy", "referrerpolicy", Enumerated(&[
+                "no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin",
+                "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url",
+            ], "")),
+            ("fetchPriority", "fetchpriority", Enumerated(&["high", "low", "auto"], "auto")),
+            ("blocking", "blocking", TokenList(token_list::SCRIPT_BLOCKING)),
+        ][..]),
+
         (Interface::Form, "HTMLFormElement", &[
             name, ("acceptCharset", "accept-charset", DomString), ("action", "action", FormActionUrl),
             ("autocomplete", "autocomplete", Enumerated(&["on", "off"], "on")),
@@ -621,6 +640,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         .name(name.clone())
         .constructor(true)
         .build();
+        if interface == Interface::Script {
+            super::script_element::install(prototype, &constructor.clone().into(), ctx)?;
+        }
         match interface {
             Interface::Media => media_constructor = Some(constructor.clone()),
             Interface::Audio | Interface::Video => {
@@ -723,6 +745,11 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                     EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),
                 };
+                let (host, node) = if interface == Interface::Script {
+                    receiver(this, interface, ctx)?
+                } else {
+                    (host, node)
+                };
                 let track_source = (interface == Interface::Track && attribute == "src").then(|| {
                     let cap = ElCap::new(host.clone(), node);
                     let source = super::text_tracks::loading::attribute_source(&cap, attribute);
@@ -748,6 +775,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                 }
                 host.observe_refresh_meta(node, attribute);
                 host.mark_dirty();
+                if interface == Interface::Script && attribute == "src" {
+                    crate::script::changed(&host, node, ctx)?;
+                }
                 Ok(JsValue::undefined())
             });
             let getter = FunctionObjectBuilder::new(ctx.realm(), getter)

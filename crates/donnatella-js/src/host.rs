@@ -132,6 +132,14 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub loader: Option<Loader>,
     #[unsafe_ignore_trace]
+    pub(crate) ready_state: Cell<crate::script::ReadyState>,
+    #[unsafe_ignore_trace]
+    pub(crate) parser_scripts: RefCell<std::collections::VecDeque<NodeId>>,
+    #[unsafe_ignore_trace]
+    pub(crate) async_parser_scripts: RefCell<Vec<crate::script::PreparedScript>>,
+    #[unsafe_ignore_trace]
+    pub(crate) dynamic_script_tasks: RefCell<Vec<crate::script::PreparedScript>>,
+    #[unsafe_ignore_trace]
     pub image_requests: RefCell<HashMap<NodeId, ImageRequest>>,
     #[unsafe_ignore_trace]
     pub(crate) script_images: RefCell<BTreeSet<NodeId>>,
@@ -182,7 +190,8 @@ pub struct DomHost {
     pub document_obj: GcRefCell<Option<JsObject>>,
     /// The `<script>` element currently executing (for `document.currentScript`).
     #[unsafe_ignore_trace]
-    pub current_script: Cell<Option<NodeId>>,
+    #[unsafe_ignore_trace]
+    pub(crate) current_script: RefCell<Option<Rc<crate::bindings::NodeIdentity>>>,
     /// Cookie jar + Web Storage backing `document.cookie`, `localStorage`
     /// and `sessionStorage`. `None` = storage disabled.
     #[unsafe_ignore_trace]
@@ -327,6 +336,10 @@ impl DomHost {
             layout_stale: Cell::new(false),
             geometry: RefCell::default(),
             loader,
+            ready_state: Cell::default(),
+            parser_scripts: RefCell::default(),
+            async_parser_scripts: RefCell::default(),
+            dynamic_script_tasks: RefCell::default(),
             image_requests: RefCell::new(HashMap::new()),
             script_images: RefCell::new(BTreeSet::new()),
             canvases: GcRefCell::new(HashMap::new()),
@@ -354,7 +367,7 @@ impl DomHost {
             child_history_state: GcRefCell::new(JsValue::null()),
             history_edits: RefCell::new(Vec::new()),
             document_obj: GcRefCell::new(None),
-            current_script: Cell::new(None),
+            current_script: RefCell::default(),
             requester: RefCell::new(None),
             store,
             console_log: std::sync::Mutex::new(Vec::new()),

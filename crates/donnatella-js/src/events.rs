@@ -477,7 +477,8 @@ fn invoke_path(
             }
             let current = location();
             let (host, id) = current.as_ref().map_or((host, WINDOW_TARGET), |location| (&location.host, location.node));
-            if capture || (kind != "formdata" && (id == DOCUMENT_NODE || id == WINDOW_TARGET))
+            if capture || (id == DOCUMENT_NODE && !matches!(kind, "formdata" | "readystatechange"))
+                || (id == WINDOW_TARGET && kind != "formdata")
                 || active_events(ctx).0.borrow().last().is_some_and(|entry| entry.stop_immediately)
             {
                 continue;

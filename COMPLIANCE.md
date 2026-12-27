@@ -1830,10 +1830,10 @@ matched 23. Both new matches cover border gaps.
   with a `FormDataEvent` payload. Its mutations feed submission serialization,
   while the constructor returns a separate copy of the final entry list.
   Canceled submissions and `method=dialog` skip entry-list construction.
-  WPT `078ddfbdf` passed 89 of 92 synchronous cases in a headless
+  WPT `078ddfbdf` passed 91 of 92 synchronous cases in a headless
   assertion harness, including all ten synchronous entry-list cases in
-  `constructing-form-data-set.html`. Two cases require `URLSearchParams`
-  and one needs DOM attributes to preserve unpaired UTF-16 surrogates.
+  `constructing-form-data-set.html`. The remaining case needs DOM attributes
+  to preserve unpaired UTF-16 surrogates.
   An isolated GTK and HTTP fixture verified listener edits, image button
   coordinates, Enter submission from inputs and search textareas, and
   multipart Blob bytes. It exercised top-level and iframe native
@@ -2901,6 +2901,41 @@ apple.com remains partially rendered: the promo ribbon and section heights
 now resolve via var(), but the global nav (flexbox), hero grid sections,
 CSS `transform` centering, and Apple's lazy-image/reveal scripts
 (`import.meta` syntax errors in boa) are still outstanding.
+
+## HTML script elements
+
+HTML and XHTML scripts expose `HTMLScriptElement`. Its `text` property reads
+the immediate text and CDATA children. The interface reflects source,
+type, legacy language and event attributes, and script loading flags.
+`HTMLScriptElement.supports()` recognizes `classic` and `module`.
+
+Parser scripts recognize the JavaScript MIME aliases and HTML4
+`language` and `for`/`event` rules. Classic scripts with `nomodule` are
+skipped. Deferred external classics and non-async modules execute in
+document order after parser classics, with the document interactive.
+Classic scripts expose `document.currentScript` during execution, including
+across nested insertion. Modules return null. Dynamic inline classics
+execute during insertion, while dynamic external scripts run through the
+task pump. Successful and failed resource loads dispatch `load` and
+`error`; HTTP error response bodies are ignored.
+
+A prepared script runs at most once. HTML fragments and DOMParser
+documents keep scripts inert when inserted, cloned, imported, or adopted.
+The document reports loading, interactive, and complete states and
+dispatches the corresponding `readystatechange` events.
+
+The parser still constructs the full tree before running scripts.
+Parser async scripts run after `DOMContentLoaded`, and external loading
+uses the synchronous resource loader. Streaming parser execution,
+`document.write()`, CSS blocking of parser scripts, fetch policy attributes,
+and full module graph scheduling remain open.
+
+At WPT `078ddfbdf`, 993 of 994 selected script assertions passed using a
+headless testharness shim and loopback resources. The remaining case changes
+a prepared script while a stylesheet blocks the parser. An isolated GTK
+and HTTP fixture verified script ordering, `currentScript`, inert markup,
+and dynamic script load and error events in HTML4, HTML5, XHTML, and a live
+iframe. The 404 script response body did not run in any of the four cases.
 
 ## Update: ES modules (`<script type="module">`) + import.meta
 
