@@ -625,7 +625,7 @@ fn paint_form_control(
         // the default face goes inside any styled border, which stands in
         // for the default outline
         let [top, right, bottom, left] = border_px(&control.props);
-        let outline = top + right + bottom + left == 0.0;
+        let outline = top + right + bottom + left == 0.0 && !control.props.border_declared;
         let surface = if appearance.kind.paints_button_face() && !disabled { 0.91 } else { surface };
         cr.rectangle(x + left, y + top, w - left - right, h - top - bottom);
         cr.set_source_rgb(surface, surface, surface);

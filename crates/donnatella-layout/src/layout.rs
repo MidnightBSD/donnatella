@@ -1503,6 +1503,34 @@ fn size_axis_tracks(
     sizes
 }
 
+/// Grow `auto` columns into the space left over (CSS Grid §11.6 and §11.8):
+/// first towards their max-content width, then by equal shares.
+fn stretch_auto_columns(tracks: &[GridTrack], sizes: &mut [f64], content: &[(f64, f64)], avail: f64, gap: f64) {
+    let auto: Vec<usize> = tracks.iter().enumerate()
+        .filter(|(_, t)| match t {
+            GridTrack::Auto => true,
+            GridTrack::MinMax(_, hi) => matches!(**hi, GridTrack::Auto),
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if auto.is_empty() {
+        return;
+    }
+    let free = |sizes: &[f64]| (avail - sizes.iter().sum::<f64>() - gap * sizes.len().saturating_sub(1) as f64).max(0.0);
+    let wanted: f64 = auto.iter().map(|&i| (content.get(i).map_or(0.0, |c| c.1) - sizes[i]).max(0.0)).sum();
+    if wanted > 0.0 {
+        let fraction = (free(sizes) / wanted).min(1.0);
+        for &i in &auto {
+            sizes[i] += (content.get(i).map_or(0.0, |c| c.1) - sizes[i]).max(0.0) * fraction;
+        }
+    }
+    let share = free(sizes) / auto.len() as f64;
+    for &i in &auto {
+        sizes[i] += share;
+    }
+}
+
 /// Lay out a `display: grid` box (phase 9): explicit/implicit tracks, item
 /// placement (sparse auto-placement), track sizing, alignment. Returns the
 /// margin-box height like [`layout_block_f`].
@@ -1609,31 +1637,42 @@ fn layout_grid_f(
     let mut items: Vec<GridItem> = Vec::new();
     let raw: Vec<BoxNode> = std::mem::take(&mut b.children);
     let mut pending_inline: Vec<BoxNode> = Vec::new();
-    for child in raw {
+    for mut child in raw {
+        // every in-flow element child is an item of its own; only runs of
+        // text share an anonymous one
+        if child.element.is_some() && matches!(child.kind, BoxKind::Inline | BoxKind::InlineBlock) {
+            child.kind = BoxKind::Block;
+            child.props.display = Display::Block;
+        }
         let blockish = matches!(
             child.kind,
             BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell
         );
-        if blockish {
-            if !pending_inline.is_empty() {
-                let anon = make_anonymous_grid_item(pending_inline, &props);
-                items.push(anon);
-                pending_inline = Vec::new();
-            }
-            items.push(GridItem {
-                col: 0,
-                row: 0,
-                col_span: 1,
-                row_span: 1,
-                b: child,
+        if blockish || child.kind == BoxKind::Replaced {
+            push_text_grid_item(&mut items, std::mem::take(&mut pending_inline), &props);
+            items.push(if blockish {
+                let mut item = GridItem { col: 0, row: 0, col_span: 1, row_span: 1, b: child };
+                // a block-level image or control arrives already wrapped
+                if item.b.kind == BoxKind::AnonymousBlock {
+                    if let [only] = item.b.children.as_slice() {
+                        if only.kind == BoxKind::Replaced {
+                            let only = only.props.clone();
+                            copy_grid_placement(&mut item.b.props, &only);
+                        }
+                    }
+                }
+                item
+            } else {
+                let placement = child.props.clone();
+                let mut item = make_anonymous_grid_item(vec![child], &props);
+                copy_grid_placement(&mut item.b.props, &placement);
+                item
             });
         } else {
             pending_inline.push(child);
         }
     }
-    if !pending_inline.is_empty() {
-        items.push(make_anonymous_grid_item(pending_inline, &props));
-    }
+    push_text_grid_item(&mut items, pending_inline, &props);
     // `order` applies to grid items too
     items.sort_by_key(|it| it.b.props.order);
 
@@ -1766,16 +1805,21 @@ fn layout_grid_f(
     let col_content: Vec<(f64, f64)> = (0..col_tracks.len())
         .map(|i| track_content(&items, true, i, l, Some(content_width)))
         .collect();
-    let col_sizes = size_axis_tracks(col_tracks, Some(content_width), gap_c, &col_content, l, &props);
+    let mut col_sizes = size_axis_tracks(col_tracks.clone(), Some(content_width), gap_c, &col_content, l, &props);
+    if props.justify_content == crate::box_tree::JustifyContent::FlexStart {
+        stretch_auto_columns(&col_tracks, &mut col_sizes, &col_content, content_width, gap_c);
+    }
 
     // rows: measure item heights at their area widths first
     let col_offsets = track_offsets(&col_sizes, gap_c);
     let mut row_content: Vec<(f64, f64)> = vec![(0.0, 0.0); row_tracks.len()];
     // pass 1: lay out items at x=0,y=0 with area width to measure heights
     let mut measured_h: Vec<f64> = Vec::with_capacity(items.len());
-    for it in items.iter_mut() {
+    for it in items.iter() {
         let area_w = area_size(&col_sizes, &col_offsets, it.col, it.col_span, gap_c);
-        let h = layout_block_f(&mut it.b, 0.0, 0.0, area_w, l, floats, cb);
+        // on a copy: layout turns inline children into line boxes, which a
+        // second pass over the same box would lose
+        let h = layout_block_f(&mut it.b.clone(), 0.0, 0.0, area_w, l, &mut Vec::new(), cb);
         measured_h.push(h);
     }
     for (i, it) in items.iter().enumerate() {
@@ -1873,15 +1917,34 @@ fn layout_grid_f(
 
 /// Wrap consecutive inline-level children into an anonymous grid item.
 fn make_anonymous_grid_item(children: Vec<BoxNode>, parent: &ResolvedProps) -> GridItem {
-    let mut anon = BoxNode::new(BoxKind::AnonymousBlock, None, parent.clone());
-    anon.children = children;
+    // inheritable properties only: a copy of the container's `display: grid`
+    // would lay the item out as another grid and lose its contents
     GridItem {
         col: 0,
         row: 0,
         col_span: 1,
         row_span: 1,
-        b: anon,
+        b: crate::box_tree::make_anonymous_block(children, parent),
     }
+}
+
+/// Wrap a run of text in an anonymous item; white space alone makes none.
+fn push_text_grid_item(items: &mut Vec<GridItem>, run: Vec<BoxNode>, parent: &ResolvedProps) {
+    let blank = |b: &BoxNode| {
+        b.kind == BoxKind::TextRun && !b.forced_break && b.text.chars().all(|c| c.is_ascii_whitespace())
+    };
+    if !run.iter().all(blank) {
+        items.push(make_anonymous_grid_item(run, parent));
+    }
+}
+
+fn copy_grid_placement(to: &mut ResolvedProps, from: &ResolvedProps) {
+    to.grid_column_start = from.grid_column_start;
+    to.grid_column_end = from.grid_column_end;
+    to.grid_row_start = from.grid_row_start;
+    to.grid_row_end = from.grid_row_end;
+    to.align_self = from.align_self;
+    to.order = from.order;
 }
 
 /// Resolve one placement axis (start/end lines) into (Option<0-based start>,
@@ -3137,8 +3200,8 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
                     .iter()
                     .map(|&i| l.resolve_len(&b.props.border_width[i], &b.props, None))
                     .sum();
-                // without a styled border the control is stroked with 1px
-                padding + if border > 0.0 { border } else { 2.0 }
+                // a control nobody gave a border is stroked with 1px
+                padding + if border > 0.0 || b.props.border_declared { border } else { 2.0 }
             };
             let (across, down) = (extra(1, 3), extra(0, 2));
             let text = match b.control_appearance.kind {
@@ -3159,16 +3222,12 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         }
     };
     if let Some((width, height)) = control_size {
-        let width = css_w.unwrap_or(width);
-        let height = css_h.unwrap_or(height);
-        if b.control_appearance.kind == ControlKind::Range {
-            return (
-                width.min(limit(b.props.max_width, width_base).unwrap_or(f64::INFINITY))
-                    .max(limit(b.props.min_width, width_base).unwrap_or(0.0)),
-                height.min(limit(b.props.max_height, l.containing_height).unwrap_or(f64::INFINITY))
-                    .max(limit(b.props.min_height, l.containing_height).unwrap_or(0.0)),
-            );
-        }
+        let width = css_w.unwrap_or(width)
+            .min(limit(b.props.max_width, width_base).unwrap_or(f64::INFINITY))
+            .max(limit(b.props.min_width, width_base).unwrap_or(0.0));
+        let height = css_h.unwrap_or(height)
+            .min(limit(b.props.max_height, l.containing_height).unwrap_or(f64::INFINITY))
+            .max(limit(b.props.min_height, l.containing_height).unwrap_or(0.0));
         return (width, height);
     }
     let attr = |value: f64| (value > 0.0).then_some(value);
@@ -3411,6 +3470,20 @@ fn inline_padding_and_border(props: &ResolvedProps, l: &Layout) -> f64 {
         + to_px(&props.border_width[1]) + to_px(&props.border_width[3])
 }
 
+/// The margins of an `inline-block`, which take room on its line. Percentages
+/// resolve against `base`; `auto` is zero.
+fn inline_block_margins(b: &BoxNode, base: Option<f64>, l: &Layout) -> [f64; 4] {
+    if b.kind != BoxKind::InlineBlock || b.props.display == Display::InlineTable || b.ruby_base_row.is_some() {
+        return [0.0; 4];
+    }
+    std::array::from_fn(|side| l.resolve_len(&b.props.margin[side], &b.props, base))
+}
+
+fn horizontal_margins(b: &BoxNode, l: &Layout) -> f64 {
+    let margin = inline_block_margins(b, None, l);
+    margin[1] + margin[3]
+}
+
 #[derive(Default)]
 struct PreferredInlineWidth {
     minimum: bool,
@@ -3500,10 +3573,10 @@ impl PreferredInlineWidth {
             }
             _ if self.minimum => {
                 self.end_line();
-                self.push(min_content_width(b, l));
+                self.push(min_content_width(b, l) + horizontal_margins(b, l));
                 self.end_line();
             }
-            _ => self.push(max_content_width(b, l)),
+            _ => self.push(max_content_width(b, l) + horizontal_margins(b, l)),
         }
     }
 }
@@ -3678,6 +3751,25 @@ fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
 /// Position and lay out an absolutely/fixed positioned box. `cb` is the
 /// containing block: the padding box of the nearest positioned ancestor,
 /// or the viewport for `fixed` (and for boxes with no positioned ancestor).
+/// Where an absolutely positioned box starts on one axis when both offsets and
+/// an `auto` margin are set (CSS 2.1 §10.3.7 and §10.6.4).
+fn auto_margin_position(
+    props: &ResolvedProps,
+    (start_side, end_side): (usize, usize),
+    (start, end): (Option<f64>, Option<f64>),
+    origin: f64,
+    extent: f64,
+    size: f64,
+) -> Option<f64> {
+    let (start, end) = (start?, end?);
+    if !matches!(props.margin[start_side], Length::Auto) || !extent.is_finite() {
+        return None;
+    }
+    let free = (extent - start - end - size).max(0.0);
+    let share = if matches!(props.margin[end_side], Length::Auto) { free / 2.0 } else { free };
+    Some(origin + start + share)
+}
+
 fn layout_abs_with_static(
     b: &mut BoxNode,
     cb: Cb,
@@ -3818,6 +3910,12 @@ fn layout_abs_with_static(
     } else {
         static_y + mt
     };
+    // with both offsets set, auto margins share what the box leaves free
+    let final_x = auto_margin_position(&props, (3, 1), (left, right), cbx, cbw, b.width)
+        .unwrap_or(final_x);
+    let final_y = auto_margin_position(&props, (0, 2), (top, bottom), cby, cbh, b.height)
+        .filter(|_| props.height.is_some())
+        .unwrap_or(final_y);
     translate(b, final_x - b.x, final_y - b.y);
 
     if b.dialog_box == Some(DialogBox::Modeless)
@@ -4152,6 +4250,9 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     };
                     (width, line_height)
                 };
+                // the item occupies its margin box on the line
+                let margin = inline_block_margins(&b, Some(avail.max(0.0)), l);
+                let w = w + margin[1] + margin[3];
                 out.push(InlineItem {
                     text: None,
                     replaced: None,
@@ -4751,24 +4852,26 @@ impl<'f> LineBuilder<'f> {
                     cx += w + ruby_gap;
                     continue;
                 }
+                let [top, right, bottom, left] = inline_block_margins(&ib, Some(self.width), l);
                 if let Some((tracks, _)) = ruby_segment_widths(&ib, l) {
                     layout_ruby_segment(&mut ib, cx, self.line_y, w, &tracks, l, cb);
                 } else {
-                    // lay out the inline-block's contents shrink-to-fit at width w
+                    // lay out the inline-block's contents shrink-to-fit inside its margins
+                    let inner = w - left - right;
                     let p = ib.props.clone();
-                    let hpb = l.resolve_len(&p.padding[3], &p, Some(w))
-                        + l.resolve_len(&p.padding[1], &p, Some(w))
+                    let hpb = l.resolve_len(&p.padding[3], &p, Some(inner))
+                        + l.resolve_len(&p.padding[1], &p, Some(inner))
                         + l.resolve_len(&p.border_width[3], &p, None)
                         + l.resolve_len(&p.border_width[1], &p, None);
                     ib.props.margin = [Length::Px(0.0); 4];
-                    ib.props.width = Some(Length::Px((w - hpb).max(0.0)));
+                    ib.props.width = Some(Length::Px((inner - hpb).max(0.0)));
                     let mut tmp_floats = Vec::new();
-                    layout_block_f(&mut ib, cx, self.line_y, w, l, &mut tmp_floats, cb);
+                    layout_block_f(&mut ib, cx + left, self.line_y + top, inner, l, &mut tmp_floats, cb);
                 }
                 ib.kind = BoxKind::InlineBlock;
-                ib.x = cx;
-                ib.y = self.line_y;
-                h = h.max(ib.height);
+                ib.x = cx + left;
+                ib.y = self.line_y + top;
+                h = h.max(top + ib.height + bottom);
                 placed.push(ib);
             } else {
                 let kind = if item.inside_marker {

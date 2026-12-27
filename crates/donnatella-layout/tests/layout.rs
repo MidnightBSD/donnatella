@@ -3082,3 +3082,104 @@ fn shadow_layout_composes_named_slots_and_scopes_inline_styles() {
         assert!(find(&tree.root, &|node| node.text.contains(text)).is_none(), "{text}");
     }
 }
+
+#[test]
+fn text_inline_elements_and_controls_survive_as_grid_items() {
+    let tree = layout(
+        "<div id=g>\n  plain <b>bold</b>\n  <textarea></textarea>\n  <input>\n</div>",
+        "#g { display: grid }",
+        400.0,
+    );
+    let text = |t: &'static str| {
+        find(&tree.root, &move |b: &BoxNode| b.kind == BoxKind::TextRun && b.text.contains(t)).is_some()
+    };
+    assert!(text("plain") && text("bold"));
+    for name in ["textarea", "input"] {
+        let doc = donnatella_html::parse("<div id=g>\n  plain <b>bold</b>\n  <textarea></textarea>\n  <input>\n</div>");
+        let node = doc.get_elements_by_tag_name(name)[0];
+        let found = find(&tree.root, &move |b: &BoxNode| b.element == Some(node) && b.kind == BoxKind::Replaced);
+        assert!(found.is_some_and(|b| b.width > 0.0 && b.height > 0.0), "{name}");
+    }
+    let grid = find(&tree.root, &|b| b.props.display == donnatella_layout::Display::Grid).unwrap();
+    // text, bold, textarea and input: white space makes no item of its own
+    assert_eq!(grid.children.len(), 4);
+}
+
+#[test]
+fn auto_margins_center_a_positioned_box_between_its_offsets() {
+    for position in ["absolute", "fixed"] {
+        let css = format!(
+            "body {{ margin: 0 }} div {{ position: {position}; left: 0; right: 0; margin: 0 auto; max-width: 200px; width: 90% }}"
+        );
+        let tree = layout("<div>x</div>", &css, 1000.0);
+        let div = find(&tree.root, &|b| b.props.position != donnatella_layout::Position::Static).unwrap();
+        assert_eq!((div.x, div.width), (400.0, 200.0), "{position}");
+    }
+}
+
+#[test]
+fn grid_items_keep_their_text_after_being_measured() {
+    let tree = layout(
+        "<div id=g><div>in a <b>div</b></div>direct</div>",
+        "#g { display: grid }",
+        400.0,
+    );
+    for word in ["in", "div", "direct"] {
+        let run = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text.contains(word));
+        assert!(run.is_some(), "{word}");
+    }
+}
+
+#[test]
+fn auto_grid_columns_share_the_container_width() {
+    for (columns, expected) in [("none", vec![400.0]), ("100px auto auto", vec![100.0, 150.0, 150.0])] {
+        let tree = layout(
+            "<div id=g><div>a</div><div>b</div><div>c</div></div>",
+            &format!("body {{ margin: 0 }} #g {{ display: grid; grid-template-columns: {columns} }}"),
+            400.0,
+        );
+        let grid = find(&tree.root, &|b| b.props.display == donnatella_layout::Display::Grid).unwrap();
+        let widths: Vec<f64> = grid.children.iter().take(expected.len()).map(|b| b.width).collect();
+        assert_eq!(widths, expected, "{columns}");
+    }
+}
+
+#[test]
+fn inline_block_margins_take_room_on_the_line() {
+    let tree = layout(
+        "<div id=w><span>a</span><span>b</span></div>",
+        "body { margin: 0 } #w { display: inline-block } span { display: inline-block; width: 20px; margin: 5px 30px 7px 10px }",
+        400.0,
+    );
+    let mut boxes = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::InlineBlock && b.width == 20.0, &mut boxes);
+    assert_eq!(boxes.iter().map(|b| (b.x, b.y)).collect::<Vec<_>>(), [(10.0, 5.0), (70.0, 5.0)]);
+    // the shrink-to-fit parent is wide enough for both margin boxes
+    let parent = find(&tree.root, &|b| b.kind == BoxKind::InlineBlock && b.width > 20.0).unwrap();
+    assert_eq!(parent.width, 120.0);
+    assert!(parent.height >= 12.0 + boxes[0].height);
+}
+
+#[test]
+fn textareas_honor_size_limits_and_a_declared_zero_border() {
+    let tree = layout(
+        "<textarea id=a></textarea><textarea id=b></textarea>",
+        "#a { height: 80px; max-height: 22px; min-width: 300px } #b { border: 0 }",
+        400.0,
+    );
+    let mut areas = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Replaced, &mut areas);
+    assert_eq!((areas[0].height, areas[0].width), (22.0, 300.0));
+    assert!(!areas[0].props.border_declared && areas[1].props.border_declared);
+}
+
+#[test]
+fn grid_area_places_items_from_two_values() {
+    let tree = layout(
+        "<div id=g><div>G</div><div>R</div></div>",
+        "#g { display: grid } #g div { grid-area: 1 / 1 }",
+        200.0,
+    );
+    let grid = find(&tree.root, &|b| b.props.display == donnatella_layout::Display::Grid).unwrap();
+    assert_eq!(grid.children[0].y, grid.children[1].y);
+}

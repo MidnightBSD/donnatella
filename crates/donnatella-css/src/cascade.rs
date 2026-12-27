@@ -138,7 +138,6 @@ const BOX_PSEUDOS: [PseudoElement; 7] = [
 
 struct OwnedRule {
     selectors: Vec<Selector>,
-    specificity: Specificity,
     user_agent: bool,
     declarations: Vec<Declaration>,
     /// enclosing `@media` preludes (AND-ed); empty = always applies
@@ -440,17 +439,15 @@ impl StyleEngine {
                 if !media_all_match(&rule.media, self.viewport_width.get(), self.viewport_height.get()) {
                     continue;
                 }
-                let specificity = if let Some(root) = root {
-                    rule.selectors.iter().filter(|s| selector::matches_scoped_selector(doc, el, s, &state, root))
-                        .map(Selector::specificity).max()
-                } else {
-                    let hits = if rule.pseudo.is_some() {
-                        rule.selectors.iter().any(|s| selector::matches_selector(doc, el, s, &state))
-                    } else {
-                        selector::selector_list_matches(doc, el, &rule.selectors, &state)
-                    };
-                    hits.then_some(rule.specificity)
-                };
+                // A selector list ranks by the most specific selector that
+                // matches this element, not by the most specific one listed.
+                let specificity = rule.selectors.iter()
+                    .filter(|s| match root {
+                        Some(root) => selector::matches_scoped_selector(doc, el, s, &state, root),
+                        None => selector::matches_selector(doc, el, s, &state),
+                    })
+                    .map(Selector::specificity)
+                    .max();
                 if let Some(specificity) = specificity {
                     let encapsulation_depth = root.map(|root| doc.shadow_depth(root)).or(scoped_cascade.then_some(0));
                     for d in &rule.declarations {
@@ -1225,10 +1222,8 @@ fn collect_rules(
                         .partition(|s| s.pseudo_element().is_some_and(|pe| BOX_PSEUDOS.contains(pe)));
                     let declarations: Vec<_> = q.block.iter().cloned().flat_map(cascade_declarations).collect();
                     if !el_sels.is_empty() {
-                        let spec = el_sels.iter().map(|s| s.specificity()).max().unwrap_or(Specificity::ZERO);
                         out.push(OwnedRule {
                             selectors: el_sels,
-                            specificity: spec,
                             declarations: declarations.clone(),
                             user_agent,
                             media: media.clone(),
@@ -1242,10 +1237,8 @@ fn collect_rules(
                             .cloned()
                             .collect();
                         if !subset.is_empty() {
-                            let spec = subset.iter().map(|s| s.specificity()).max().unwrap_or(Specificity::ZERO);
                             out.push(OwnedRule {
                                 selectors: subset,
-                                specificity: spec,
                                 declarations: declarations.clone(),
                             user_agent,
                                 media: media.clone(),

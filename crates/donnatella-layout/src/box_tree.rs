@@ -710,6 +710,9 @@ pub struct ResolvedProps {
     pub margin: [Length; 4],      // top right bottom left
     pub padding: [Length; 4],
     pub border_width: [Length; 4],
+    /// The style sheets say something about the border, so a control must not
+    /// add its default outline to a zero-width one.
+    pub border_declared: bool,
     pub background: Option<Color>,
     pub color: Color,
     pub font: FontSpec,
@@ -842,6 +845,7 @@ impl Default for ResolvedProps {
             margin: [Length::Px(0.0); 4],
             padding: [Length::Px(0.0); 4],
             border_width: [Length::Px(0.0); 4],
+            border_declared: false,
             background: None,
             color: Color::BLACK,
             font: FontSpec::default(),
@@ -1933,6 +1937,9 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     }
     p.margin = length4(style, "margin");
     p.padding = length4(style, "padding");
+    p.border_declared = ["", "-top", "-right", "-bottom", "-left"].iter().any(|side| {
+        ["", "-width", "-style"].iter().any(|part| get(&format!("border{side}{part}")).is_some())
+    });
     // `border` shorthand first, then border-width/style/color longhands
     let (bw, bs, bc) = match get("border") {
         Some(v) => parse_border_shorthand(&Tokenizer::tokenize(v)),
@@ -2360,14 +2367,12 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             }
         }
         let line = |p: &[Token]| if p.is_empty() { GridLine::Auto } else { parse_grid_line_tokens(p) };
-        if parts.len() >= 4 {
-            p.grid_row_start = line(&parts[0]);
-            p.grid_column_start = line(&parts[1]);
-            p.grid_row_end = line(&parts[2]);
-            p.grid_column_end = line(&parts[3]);
-        } else if parts.len() == 1 && !parts[0].is_empty() {
-            // single value: row-start / col-start span / ... simplified to line
-            p.grid_row_start = line(&parts[0]);
+        if !parts[0].is_empty() {
+            let part = |i: usize| parts.get(i).map_or(GridLine::Auto, |part| line(part));
+            p.grid_row_start = part(0);
+            p.grid_column_start = part(1);
+            p.grid_row_end = part(2);
+            p.grid_column_end = part(3);
         }
     }
     if let Some(v) = get("grid-column-start") {
@@ -4062,8 +4067,14 @@ fn group_inline_runs(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode
             out.push(make_anonymous_block(run, parent));
         }
     };
+    // every element child of a grid is an item of its own; only its text runs
+    // share anonymous boxes
+    let grid = matches!(parent.display, Display::Grid | Display::InlineGrid);
     for b in boxes {
-        if b.kind == BoxKind::Replaced && b.props.display == Display::Block && b.props.float == FloatSide::None {
+        if grid && b.kind != BoxKind::TextRun {
+            flush(std::mem::take(&mut run), &mut out);
+            out.push(b);
+        } else if b.kind == BoxKind::Replaced && b.props.display == Display::Block && b.props.float == FloatSide::None {
             flush(std::mem::take(&mut run), &mut out);
             // auto side margins position a block-level image within its line
             let auto = |side: usize| matches!(b.props.margin[side], Length::Auto);
@@ -4089,7 +4100,7 @@ fn group_inline_runs(boxes: Vec<BoxNode>, parent: &ResolvedProps) -> Vec<BoxNode
     out
 }
 
-fn make_anonymous_block(run: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode {
+pub(crate) fn make_anonymous_block(run: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode {
     let align = parent.text_align;
     let mut b = BoxNode::new(BoxKind::AnonymousBlock, None, ResolvedProps {
         display: Display::Block,

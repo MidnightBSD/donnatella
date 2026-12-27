@@ -923,3 +923,14 @@ fn viewport_lengths_resolve_after_custom_properties_and_logical_sizing() {
     assert_eq!(styles[&target].get("height"), Some("7000px"));
     assert_eq!(styles[&target].get("margin-left"), Some("36px"));
 }
+
+#[test]
+fn a_selector_list_ranks_by_the_selector_that_matched() {
+    let d = doc(r#"<ul class="scopes"><li>x</li></ul><p id="other">y</p>"#);
+    let mut engine = StyleEngine::new();
+    engine.add_stylesheet_text(".scopes, #other { color: red } .scopes { color: blue }");
+    let styles = engine.compute_all(&d);
+    let color = |tag: &str| styles[&d.get_elements_by_tag_name(tag)[0]].get("color");
+    assert_eq!(color("ul"), Some("blue"));
+    assert_eq!(color("p"), Some("red"));
+}

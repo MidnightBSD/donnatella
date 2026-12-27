@@ -3057,3 +3057,31 @@ customElements and MouseEvent/KeyboardEvent constructors.
   indexes by internal names); apple.com uses matching names so it is
   unaffected. Alias support needs name-table rewriting or fontconfig
   substitution rules.
+
+## Update: selector lists, grid items and box sizing
+
+Found with bing.com.
+
+- A selector list now ranks each element by the most specific selector that
+  matches it. `.menu, #x { display: none }` no longer hides `.menu` with the
+  ID's specificity.
+- Text in a CSS grid was invisible: items were laid out twice on one box.
+  Inline elements and form controls placed directly in a grid are now items of
+  their own instead of being dropped.
+- `auto` grid columns share the leftover width when `justify-content` is at its
+  default. An explicit `start` is treated the same way (deviation).
+- Horizontal and vertical margins of `inline-block` boxes take room on the line.
+- `auto` margins center an absolutely or fixed positioned box between its
+  offsets.
+- A control whose border the author sets to zero gets no default outline, and
+  `min-`/`max-` sizes apply to textareas, selects and checkboxes.
+
+WPT reftests over the 19 CSS directories: 3178 passes before, 3165 after (58
+gained, 71 lost), measured on a base of 3a2b70a, before the last item above. Most losses are in
+`css-grid`. The seven inspected had passed only because neither image drew the
+content under test; the rest are not inspected.
+
+`grid-area` now accepts fewer than four values.
+
+Still missing: named grid areas, inline-level `inline-flex`/`inline-grid`
+and inline SVG.
