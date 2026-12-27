@@ -2,7 +2,7 @@
 
 mod settings;
 mod style;
-pub use style::{CueStyleSheet, RegionStyle, StyledText};
+pub use style::{CueStyleSheet, RegionStyle, RubyAnnotation, RubyPosition, StyledText};
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 

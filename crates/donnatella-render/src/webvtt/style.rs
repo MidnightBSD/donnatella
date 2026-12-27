@@ -48,6 +48,7 @@ enum Property {
     LineHeight(LineHeight),
     Opacity(f64),
     Visibility(bool),
+    RubyPosition(RubyPosition),
     Decoration {
         underline: bool,
         strike: bool,
@@ -124,6 +125,15 @@ impl RegionStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RubyPosition {
+    #[default]
+    Over,
+    Under,
+    Left,
+    Right,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     pub foreground: Color,
@@ -136,6 +146,7 @@ pub struct TextStyle {
     pub overline: bool,
     pub family: Option<String>,
     pub language: Option<String>,
+    pub ruby_position: RubyPosition,
 }
 
 impl Default for TextStyle {
@@ -154,6 +165,7 @@ impl Default for TextStyle {
             overline: false,
             family: None,
             language: None,
+            ruby_position: RubyPosition::default(),
         }
     }
 }
@@ -164,10 +176,20 @@ pub struct TextRun {
     pub style: TextStyle,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StyledText {
     pub text: String,
     pub runs: Vec<TextRun>,
+    pub ruby: Vec<RubyAnnotation>,
+}
+
+/// An annotation and the inline base text it annotates.
+#[derive(Clone, Debug)]
+pub struct RubyAnnotation {
+    pub base: Range<usize>,
+    pub nested_base: Vec<RubyAnnotation>,
+    pub annotation: StyledText,
+    pub position: RubyPosition,
 }
 
 impl CueStyleSheet {
@@ -326,7 +348,8 @@ impl CueStyleSheet {
                     | Property::Family(_)
                     | Property::SmallCaps(_)
                     | Property::FontSize(_)
-                    | Property::LineHeight(_) => font_specificity,
+                    | Property::LineHeight(_)
+                    | Property::RubyPosition(_) => font_specificity,
                     _ => specificity,
                 }?;
                 Some(((*important, rank), value))
@@ -346,6 +369,7 @@ fn apply_text_property(style: &mut TextStyle, value: &Property) {
         Property::Italic(value) => style.italic = *value,
         Property::Family(family) => style.family = Some(family.clone()),
         Property::SmallCaps(value) => style.small_caps = *value,
+        Property::RubyPosition(value) => style.ruby_position = *value,
         Property::Decoration {
             underline,
             strike,
@@ -480,6 +504,20 @@ fn property(declaration: &Declaration) -> Option<Property> {
     match declaration.name.as_str() {
         "color" => parse_color(tokens).map(Property::Foreground),
         "background" | "background-color" => parse_color(tokens).map(Property::Background),
+        "ruby-position" => {
+            let [Token::Ident(value)] = tokens else {
+                return None;
+            };
+            Some(Property::RubyPosition(
+                match value.to_ascii_lowercase().as_str() {
+                    "over" => RubyPosition::Over,
+                    "under" => RubyPosition::Under,
+                    "left" => RubyPosition::Left,
+                    "right" => RubyPosition::Right,
+                    _ => return None,
+                },
+            ))
+        }
         "font-size" => style_length(tokens).map(Property::FontSize),
         "line-height" => line_height(tokens).map(Property::LineHeight),
         "font-variant" | "font-variant-caps" => match tokens {
@@ -639,6 +677,21 @@ pub(super) fn paint_text(
     paint_text_with_defaults(text, id, sheets, phase, TextStyle::default())
 }
 
+struct RubyGroup {
+    start: usize,
+    first_nested: usize,
+}
+
+enum CueWork {
+    Node(NodeId, TextStyle),
+    EndRuby,
+    EndAnnotation {
+        base: StyledText,
+        whitespace: bool,
+        position: RubyPosition,
+    },
+}
+
 pub(super) fn paint_text_with_defaults(
     text: &str,
     id: &str,
@@ -654,9 +707,49 @@ pub(super) fn paint_text_with_defaults(
         ..PseudoState::default()
     };
     let mut output = StyledText::default();
-    let mut stack = vec![(root, defaults)];
+    let mut stack = vec![CueWork::Node(root, defaults)];
+    let mut ruby: Vec<RubyGroup> = Vec::new();
     let mut whitespace = false;
-    while let Some((node, mut style)) = stack.pop() {
+    while let Some(work) = stack.pop() {
+        let (node, mut style) = match work {
+            CueWork::Node(node, style) => (node, style),
+            CueWork::EndRuby => {
+                ruby.pop();
+                continue;
+            }
+            CueWork::EndAnnotation {
+                mut base,
+                whitespace: before,
+                position,
+            } => {
+                let group = ruby.last_mut().expect("annotation has a ruby base");
+                let leading_space = base.text[group.start..].len()
+                    - base.text[group.start..].trim_start_matches(' ').len();
+                let trimmed = group.start + leading_space;
+                let start = base
+                    .ruby
+                    .get(group.first_nested)
+                    .map_or(trimmed, |first| trimmed.min(first.base.start));
+                let end = base.text.len();
+                if !output.text.is_empty() || !output.ruby.is_empty() {
+                    let mut nested_base = base.ruby.split_off(group.first_nested);
+                    for nested in &mut nested_base {
+                        nested.base = nested.base.start - start..nested.base.end - start;
+                    }
+                    base.ruby.push(RubyAnnotation {
+                        base: start..end,
+                        nested_base,
+                        annotation: output,
+                        position,
+                    });
+                }
+                group.start = end;
+                group.first_nested = base.ruby.len();
+                output = base;
+                whitespace = before;
+                continue;
+            }
+        };
         match doc.kind(node) {
             NodeKind::Element { name, .. } => {
                 match name.as_str() {
@@ -664,6 +757,7 @@ pub(super) fn paint_text_with_defaults(
                     "i" => style.italic = true,
                     "u" => style.underline = true,
                     "lang" => style.language = doc.get_attribute(node, "lang").map(str::to_owned),
+                    "rt" => style.background = TextStyle::default().background,
                     _ => {}
                 }
                 if let Some(classes) = doc.get_attribute(node, "class") {
@@ -677,11 +771,28 @@ pub(super) fn paint_text_with_defaults(
                     }
                 }
                 CueStyleSheet::apply(sheets, &doc, root, node, &state, &mut style);
+                match name.as_str() {
+                    "ruby" => {
+                        ruby.push(RubyGroup {
+                            start: output.text.len(),
+                            first_nested: output.ruby.len(),
+                        });
+                        stack.push(CueWork::EndRuby);
+                    }
+                    // Keep layout and drawing recursion bounded for deeply nested cue markup.
+                    "rt" if ruby.len() > 48 => continue,
+                    "rt" => stack.push(CueWork::EndAnnotation {
+                        base: std::mem::take(&mut output),
+                        whitespace: std::mem::take(&mut whitespace),
+                        position: style.ruby_position,
+                    }),
+                    _ => {}
+                }
                 stack.extend(
                     doc.children(node)
                         .iter()
                         .rev()
-                        .map(|&child| (child, style.clone())),
+                        .map(|&child| CueWork::Node(child, style.clone())),
                 );
             }
             NodeKind::Text { data } => {
@@ -722,6 +833,48 @@ mod tests {
 
     fn paint_text(text: &str, id: &str, sheets: &[&CueStyleSheet]) -> StyledText {
         super::paint_text(text, id, sheets, CueTimestampPhase::default())
+    }
+
+    #[test]
+    fn ruby_keeps_annotation_text_and_style_with_the_corresponding_base() {
+        let mut styles = CueStyleSheet::default();
+        styles.append("::cue { ruby-position: under; } ::cue(rt) { color: red; }");
+        let caption = paint_text(
+            "Before <ruby>.<rt>א<c>א</c></rt>ab)<rt>x</rt></ruby> after",
+            "",
+            &[&styles],
+        );
+        assert_eq!(caption.text, "Before .ab) after");
+        assert_eq!(caption.ruby.len(), 2);
+        let first = &caption.ruby[0];
+        assert_eq!(&caption.text[first.base.clone()], ".");
+        assert_eq!(first.annotation.text, "אא");
+        assert_eq!(
+            first.annotation.runs[0].style.foreground,
+            builtin_color("red").unwrap()
+        );
+        assert_eq!(first.position, RubyPosition::Under);
+        let second = &caption.ruby[1];
+        assert_eq!(&caption.text[second.base.clone()], "ab)");
+        assert_eq!(second.annotation.text, "x");
+    }
+
+    #[test]
+    fn nested_ruby_pairs_keep_byte_ranges_relative_to_their_base() {
+        let caption = paint_text(
+            "é <ruby><ruby>界<rt>in</rt></ruby>字<rt><ruby>outer<rt>far</rt></ruby></rt></ruby>",
+            "",
+            &[],
+        );
+        assert_eq!(caption.text, "é 界字");
+        let [pair] = caption.ruby.as_slice() else {
+            panic!("expected one outer pair")
+        };
+        assert_eq!(&caption.text[pair.base.clone()], "界字");
+        assert_eq!(pair.nested_base[0].base, 0..3);
+        assert_eq!(pair.nested_base[0].annotation.text, "in");
+        assert_eq!(pair.annotation.text, "outer");
+        assert_eq!(pair.annotation.ruby[0].annotation.text, "far");
     }
 
     #[test]

@@ -1295,8 +1295,11 @@ anchors and line-count clipping. When new cues enter a populated
 `scroll:up` region, the native overlay moves the existing cue stack
 upward over 433 ms, including while the media clock is paused. A seek
 resets the animation and displays the destination cues immediately.
-CSS-authored style animations and transitions, cascade layers,
-ruby positioning, and other WebVTT CSS properties remain open.
+Native captions keep each WebVTT ruby base and its smaller annotation
+together during wrapping and bidi layout. `ruby-position` supports
+`over`, `under`, and the vertical sides `left` and `right`.
+CSS-authored style animations and transitions, cascade layers, and
+other WebVTT CSS properties remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1374,6 +1377,8 @@ A video-only check using the WPT region font fixture verified escaped
 region IDs, track-scoped styles, and a live region-ID edit. A video-only
 check using the WPT scroll-up cue fixture measured intermediate and final
 positions, clipping, scrolling while paused, and a backward-seek reset.
+Video-only pixel checks covered horizontal and vertical ruby positions,
+wrapping, and mixed-direction annotations using a WPT cue fixture.
 Full WPT visual reftests still have media and cue rendering gaps. Shared `EventTarget`
 prototype support and streaming manifests remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)

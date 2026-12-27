@@ -2,6 +2,7 @@
 
 mod paint;
 mod placement;
+mod ruby;
 mod scroll;
 
 use std::{
@@ -45,7 +46,7 @@ impl Overlay {
                     Some(region) => cue.styled_text_in_region(&frame.document_styles, region),
                     None => cue.styled_text(&frame.document_styles),
                 };
-                (!text.text.trim().is_empty()).then_some(DisplayCue {
+                (!text.text.trim().is_empty() || !text.ruby.is_empty()).then_some(DisplayCue {
                     key: cue.display_key,
                     settings: cue.settings,
                     region: cue.region,

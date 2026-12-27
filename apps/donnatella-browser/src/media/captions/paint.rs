@@ -6,6 +6,7 @@ use donnatella_render::webvtt::{CaptionRegion, CueSettings, RegionStyle, StyledT
 use gtk4::{gdk, graphene, pango, prelude::*};
 
 use super::placement::{self, Rect, WritingMode};
+use super::ruby::InlineLayout;
 use super::scroll::{RegionMotion, Row};
 use super::DisplayCue;
 
@@ -16,18 +17,18 @@ impl Rect {
 }
 
 struct MeasuredCue {
-    layout: pango::Layout,
+    layout: InlineLayout,
     lines: Vec<Rect>,
     height: f32,
     top_inset: f32,
 }
 
-fn direction(text: &str) -> pango::Direction {
+pub(super) fn direction(text: &str) -> pango::Direction {
     #[allow(deprecated)]
     pango::find_base_dir(text)
 }
 
-fn attributes(text: &StyledText) -> pango::AttrList {
+pub(super) fn attributes(text: &StyledText) -> pango::AttrList {
     let list = pango::AttrList::new();
     for run in &text.runs {
         let (Ok(start), Ok(end)) = (u32::try_from(run.bytes.start), u32::try_from(run.bytes.end))
@@ -121,12 +122,8 @@ fn measure(
         context.set_base_gravity(pango::Gravity::East);
         context.set_gravity_hint(pango::GravityHint::Natural);
     }
-    let layout = pango::Layout::new(&context);
-    let mut font = pango::FontDescription::from_string("Sans");
-    font.set_absolute_size(f64::from(font_size) * f64::from(pango::SCALE));
-    layout.set_font_description(Some(&font));
-    layout.set_text(&text.text);
-    layout.set_attributes(Some(&attributes(text)));
+    let shaped = InlineLayout::new(&context, text, font_size, vertical);
+    let layout = &shaped.layout;
     layout.set_width((width * pango::SCALE as f32) as i32);
     layout.set_wrap(pango::WrapMode::WordChar);
     layout.set_auto_dir(false);
@@ -140,6 +137,11 @@ fn measure(
     let top_inset = line_height.map_or(0.0, |height| {
         let (_, first_line) = layout.iter().line_extents();
         let extra = height - first_line.height() as f32 / scale;
+        let extra = if shaped.has_ruby() {
+            extra.max(0.0)
+        } else {
+            extra
+        };
         layout.set_spacing((extra * scale).round() as i32);
         extra / 2.0
     });
@@ -159,7 +161,7 @@ fn measure(
     }
     let height = (lines.last().map_or(0.0, |line| line.bottom()) + 2.0 * top_inset).max(0.0);
     MeasuredCue {
-        layout,
+        layout: shaped,
         lines,
         height,
         top_inset,
@@ -209,7 +211,7 @@ fn draw_layout(
         snapshot.rotate(90.0);
         snapshot.translate(&graphene::Point::new(0.0, -column_offset));
     }
-    snapshot.append_layout(&cue.layout, &gdk::RGBA::WHITE);
+    cue.layout.paint(snapshot);
     snapshot.restore();
 }
 
