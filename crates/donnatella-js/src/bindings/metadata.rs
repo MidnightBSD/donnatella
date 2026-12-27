@@ -56,6 +56,7 @@ pub(super) enum Interface {
     Fieldset,
     Legend,
     Input,
+    Textarea,
 }
 
 impl Interface {
@@ -111,6 +112,7 @@ impl Interface {
             "fieldset" => Some(Self::Fieldset),
             "legend" => Some(Self::Legend),
             "input" => Some(Self::Input),
+            "textarea" => Some(Self::Textarea),
             _ => None,
         }
     }
@@ -122,7 +124,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; Interface::Input as usize + 1]);
+struct Prototypes([JsObject; Interface::Textarea as usize + 1]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -229,7 +231,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         element: element_proto,
         html_element: html_element_proto.clone(),
     });
-    let prototypes: [JsObject; Interface::Input as usize + 1] = std::array::from_fn(|_| {
+    let prototypes: [JsObject; Interface::Textarea as usize + 1] = std::array::from_fn(|_| {
         JsObject::from_proto_and_data(html_element_proto.clone(), OrdinaryObject)
     });
     for interface in [Interface::Audio, Interface::Video] {
@@ -304,6 +306,9 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         (Interface::Input, "HTMLInputElement", &[
             form_action, form_target, form_no_validate, form_enctype, form_method,
             ("min", "min", DomString), ("max", "max", DomString), ("pattern", "pattern", DomString),
+        ][..]),
+        (Interface::Textarea, "HTMLTextAreaElement", &[
+            name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),
         ][..]),
         (Interface::Label, "HTMLLabelElement", &[("htmlFor", "for", DomString)][..]),
         (Interface::Fieldset, "HTMLFieldSetElement", &[name, disabled][..]),
@@ -473,6 +478,8 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         let prototype = &prototypes[interface as usize];
         if interface == Interface::Input {
             super::validation::install_input_prototype(prototype, ctx)?;
+        } else if interface == Interface::Textarea {
+            super::textarea::install(prototype, ctx)?;
         }
         let name = js_string!(name);
         let constructor = FunctionObjectBuilder::new(
@@ -688,7 +695,7 @@ fn parse_unsigned(value: &str) -> Option<i32> {
     value[..end].parse().ok()
 }
 
-fn receiver(
+pub(super) fn receiver(
     this: &JsValue,
     interface: Interface,
 ) -> JsResult2<(std::rc::Rc<crate::DomHost>, NodeId)> {

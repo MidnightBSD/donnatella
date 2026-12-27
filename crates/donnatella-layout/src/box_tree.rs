@@ -2748,9 +2748,9 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
             }
         }
         "textarea" => {
-            let cols = positive_control_attr(doc, node, "cols", 20);
-            let rows = positive_control_attr(doc, node, "rows", 2);
-            (ControlKind::Textarea { cols, rows }, doc.text_content(node))
+            let cols = doc.textarea_dimension(node, "cols", 20);
+            let rows = doc.textarea_dimension(node, "rows", 2);
+            (ControlKind::Textarea { cols, rows }, doc.textarea_value(node))
         }
         "select" => {
             let multiple = doc.has_attribute(node, "multiple");

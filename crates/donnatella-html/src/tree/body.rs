@@ -229,6 +229,7 @@ impl TreeBuilder {
             }
             "textarea" => {
                 self.insert_element(name, attrs);
+                self.ignore_text_line_feed = true;
                 self.tok.set_rawtext_mode(name, false, true, false);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;

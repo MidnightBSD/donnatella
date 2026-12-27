@@ -1231,7 +1231,7 @@ impl FrameContent {
         fragment: Option<&str>,
         metrics: &donnatella_render::PangoMetrics,
     ) -> Option<FormPaint> {
-        self.forms.apply(&mut doc);
+        self.forms.apply_to_snapshot(&mut doc, self.scripted);
         if !self.scripted {
             self.forms.apply_selected_files(&mut doc);
         }

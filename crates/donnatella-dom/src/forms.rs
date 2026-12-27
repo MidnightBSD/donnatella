@@ -16,6 +16,73 @@ pub(crate) struct OutputState {
     default_value: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct TextareaValue {
+    raw: String,
+    dirty: bool,
+}
+
+impl Document {
+    /// The default value is the character data of direct text children.
+    pub fn textarea_default_value(&self, node: NodeId) -> String {
+        self.child_text_content(node)
+    }
+
+    /// The current form value with CRLF and CR normalized to LF.
+    pub fn textarea_value(&self, node: NodeId) -> String {
+        let raw = self.textarea_values.get(&node).map_or_else(
+            || self.textarea_default_value(node), |value| value.raw.clone(),
+        );
+        if raw.contains('\r') { raw.replace("\r\n", "\n").replace('\r', "\n") } else { raw }
+    }
+
+    /// Setting the live value leaves the element's children intact, even when
+    /// the new value is identical to the default.
+    pub fn set_textarea_value(&mut self, node: NodeId, raw: &str) {
+        if self.is_html_element(node, "textarea") {
+            self.textarea_values.insert(node, TextareaValue { raw: raw.to_owned(), dirty: true });
+        }
+    }
+
+    pub fn reset_textarea_value(&mut self, node: NodeId) {
+        self.textarea_values.remove(&node);
+    }
+
+    pub fn reset_form_textareas(&mut self, form: NodeId) {
+        let controls: Vec<_> = self.textarea_values.keys().copied()
+            .filter(|&textarea| self.form_owner(textarea) == Some(form)).collect();
+        for textarea in controls {
+            self.reset_textarea_value(textarea);
+        }
+    }
+
+    pub fn textarea_dimension(&self, node: NodeId, attribute: &str, default: u32) -> u32 {
+        self.get_attribute(node, attribute).and_then(crate::parse_html_integer)
+            .filter(|&n| n > 0).map_or(default, |n| n as u32)
+    }
+
+    pub(crate) fn clone_textarea_value(&self, node: NodeId, deep: bool) -> Option<TextareaValue> {
+        if let Some(value) = self.textarea_values.get(&node) {
+            return Some(value.clone());
+        }
+        // A shallow copy inherits the current raw value without its text
+        // children. A subsequent child mutation will restore clean tracking.
+        if !deep && self.is_html_element(node, "textarea") {
+            let raw = self.textarea_default_value(node);
+            if !raw.is_empty() {
+                return Some(TextareaValue { raw, dirty: false });
+            }
+        }
+        None
+    }
+
+    pub(crate) fn textarea_children_changed(&mut self, parent: NodeId) {
+        if self.textarea_values.get(&parent).is_some_and(|value| !value.dirty) {
+            self.reset_textarea_value(parent);
+        }
+    }
+}
+
 impl Document {
     /// Files selected through the browser picker or assigned by script.
     pub fn selected_files(&self, input: NodeId) -> &[FormFile] {

@@ -72,7 +72,7 @@ impl Document {
                 || (name.eq_ignore_ascii_case("input") && !non_text)
             {
                 let value = if name.eq_ignore_ascii_case("textarea") {
-                    self.text_content(node)
+                    self.textarea_value(node)
                 } else {
                     self.get_attribute(node, "value").unwrap_or("").to_owned()
                 };

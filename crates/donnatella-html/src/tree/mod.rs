@@ -200,6 +200,7 @@ fn document_builder(input: &str, parser_mode: ParserMode, scripting: bool) -> Tr
         mode: InsertionMode::Initial,
         original_mode: InsertionMode::Initial,
         text_tag: String::new(),
+        ignore_text_line_feed: false,
         head: None,
         form: None,
         frameset_ok: true,
@@ -268,6 +269,7 @@ pub fn parse_fragment_into(
         mode: if in_template { InsertionMode::InTemplate } else { InsertionMode::InBody },
         original_mode: InsertionMode::InBody,
         text_tag: String::new(),
+        ignore_text_line_feed: false,
         head: None,
         form: None,
         frameset_ok: false,
@@ -299,6 +301,7 @@ pub struct TreeBuilder {
     pub mode: InsertionMode,
     pub original_mode: InsertionMode,
     pub text_tag: String,
+    ignore_text_line_feed: bool,
     pub head: Option<NodeId>,
     pub form: Option<NodeId>,
     pub frameset_ok: bool,
@@ -1301,8 +1304,12 @@ impl TreeBuilder {
     }
 
     pub fn text(&mut self, tok: Token) {
+        let ignore_line_feed = std::mem::take(&mut self.ignore_text_line_feed);
         match tok {
-            Token::Character(s) => self.insert_text(&s),
+            Token::Character(s) => {
+                let text = if ignore_line_feed { s.strip_prefix('\n').unwrap_or(&s) } else { &s };
+                self.insert_text(text);
+            }
             Token::EndTag { name } if name == self.text_tag => {
                 self.stack.pop();
                 self.mode = self.original_mode;

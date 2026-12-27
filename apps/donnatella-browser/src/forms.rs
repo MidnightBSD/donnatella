@@ -158,7 +158,7 @@ fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
         Some("input") => {
             return direction_from_text(doc.get_attribute(node, "value").unwrap_or(""))
         }
-        Some("textarea") => return direction_from_text(&doc.text_content(node)),
+        Some("textarea") => return direction_from_text(&doc.textarea_value(node)),
         _ => {}
     }
     let mut pending: Vec<_> = doc.children(node).iter().rev().copied().collect();
@@ -325,7 +325,7 @@ fn collect_entries<'a>(
                 ));
             }
             Some("textarea") if !name.is_empty() => {
-                entries.push(Entry::text(name, doc.text_content(node)));
+                entries.push(Entry::text(name, doc.textarea_value(node)));
                 append_direction(doc, node, &mut entries);
             }
             Some("select") if !name.is_empty() => {

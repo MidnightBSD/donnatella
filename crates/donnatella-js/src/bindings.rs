@@ -10,6 +10,7 @@ mod validation;
 mod file_list;
 mod indexed_list;
 mod data_transfer;
+mod textarea;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -570,11 +571,14 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("nodeType", el_get_node_type, None)?;
         accessor("nodeName", el_get_node_name, None)?;
         accessor("nodeValue", el_get_node_value, Some(el_set_node_value))?;
+        if host.doc.borrow().character_data(node).is_some() {
+            accessor("data", el_get_node_value, Some(el_set_character_data))?;
+        }
         accessor("ownerDocument", el_get_owner_document, None)?;
         accessor("baseURI", el_get_base_uri, None)?;
         accessor("classList", el_get_class_list, None)?;
         accessor("style", el_get_style, None)?;
-        if !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param
+        if !is_textarea && !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param
             | metadata::Interface::ListItem | metadata::Interface::Button)) {
             accessor("value", el_get_value, Some(el_set_value))?;
         }
@@ -677,7 +681,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if metadata == Some(metadata::Interface::Fieldset) {
             accessor("type", el_get_fieldset_type, None)?;
-        } else if !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
+        } else if !is_textarea && !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
             | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button
             | metadata::Interface::Link | metadata::Interface::Style)) {
             accessor("type", el_get_type, Some(el_set_type))?;
@@ -1144,6 +1148,13 @@ fn el_set_node_value(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
     Ok(JsValue::undefined())
 }
 
+fn el_set_character_data(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let data = arg_string(args, 0, ctx)?;
+    cap.host.doc.borrow_mut().set_text_content(cap.node, &data);
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
 fn el_get_owner_document(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     match &*cap.host.document_obj.borrow() {
         Some(d) => Ok(JsValue::from(d.clone())),
@@ -1396,9 +1407,6 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
     if let Some(value) = crate::gauge::value(&doc, cap.node) {
         return Ok(value.into());
     }
-    if doc.is_html_element(cap.node, "textarea") {
-        return Ok(JsString::from(doc.text_content(cap.node)).into());
-    }
     if doc.is_html_element(cap.node, "option") {
         let value = doc.get_attribute(cap.node, "value")
             .map(str::to_owned)
@@ -1420,9 +1428,7 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
     }
     let v = arg_string(args, 0, ctx)?;
     let mut doc = cap.host.doc.borrow_mut();
-    if doc.is_html_element(cap.node, "textarea") {
-        doc.set_text_content(cap.node, &v);
-    } else if doc.is_input_type(cap.node, "file") {
+    if doc.is_input_type(cap.node, "file") {
         if !v.is_empty() {
             let error = JsNativeError::error()
                 .with_message("File input values can only be set to the empty string").into_opaque(ctx);

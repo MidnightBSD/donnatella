@@ -189,7 +189,7 @@ impl Document {
                 !options.iter().any(|option| option.selected && Some(option.node) != placeholder)
             }
             Some("textarea") => !self.has_attribute(control, "readonly") && !self.form_control_disabled(control)
-                && self.text_content(control).is_empty(),
+                && self.textarea_value(control).is_empty(),
             Some("input") if self.is_input_type(control, "checkbox") => !self.has_attribute(control, "checked"),
             Some("input") if self.is_input_type(control, "file") => self.selected_files(control).is_empty(),
             Some("input") => {

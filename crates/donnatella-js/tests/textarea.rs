@@ -1,0 +1,113 @@
+use donnatella_html::parse;
+use donnatella_js::JsEngine;
+
+#[test]
+fn reset_restores_the_latest_default_and_resumes_clean_tracking() {
+    let mut js = JsEngine::new(parse("<form id=f><textarea id=t required>\nseed</textarea></form><textarea id=x form=f>external</textarea>")).unwrap();
+    js.eval(r#"
+        const form = document.getElementById('f');
+        const textarea = document.getElementById('t');
+        const external = document.getElementById('x');
+        if (!(textarea instanceof HTMLTextAreaElement) || textarea.type !== 'textarea' ||
+            textarea.value !== 'seed' || textarea.defaultValue !== 'seed' || textarea.cols !== 20 || textarea.rows !== 2)
+            throw Error('initial textarea interface and defaults');
+        textarea.cols = 27;
+        textarea.setAttribute('rows', ' +13row');
+        if (textarea.getAttribute('cols') !== '27' || textarea.rows !== 13) throw Error('reflected dimensions');
+        try { textarea.rows = 0; throw Error('zero accepted'); }
+        catch (e) { if (!(e instanceof DOMException) || e.name !== 'IndexSizeError') throw e; }
+        textarea.cols = -1;
+        if (textarea.cols !== 20 || textarea.getAttribute('cols') !== '20') throw Error('bounded dimension');
+
+        textarea.value = '';
+        textarea.setAttribute('value', 'irrelevant');
+        textarea.defaultValue = 'changed';
+        external.value = 'edited';
+        let count = 0;
+        form.onreset = e => { if (count++ === 0) e.preventDefault(); };
+        form.reset();
+        if (textarea.value !== '' || !textarea.validity.valueMissing || external.value !== 'edited')
+            throw Error('canceled reset');
+        form.reset();
+        if (textarea.value !== 'changed' || textarea.validity.valueMissing || external.value !== 'external')
+            throw Error('restored defaults');
+        textarea.firstChild.data = 'line\r\n🙂';
+        if (textarea.defaultValue !== 'line\r\n🙂' || textarea.value !== 'line\n🙂' || textarea.textLength !== 7)
+            throw Error('clean value, DOMString data and UTF-16 length');
+
+        const shallow = textarea.cloneNode();
+        if (shallow.defaultValue !== '' || shallow.value !== textarea.value) throw Error('shallow pristine clone');
+        shallow.defaultValue = 'replacement';
+        if (shallow.value !== 'replacement') throw Error('clone follows child changes while clean');
+        textarea.value = 'live';
+        const copy = textarea.cloneNode(true);
+        copy.defaultValue = 'copy';
+        if (copy.value !== 'live' || textarea.defaultValue !== 'line\r\n🙂') throw Error('dirty clone');
+    "#).unwrap();
+}
+
+#[test]
+#[ignore = "set DONNATELLA_WPT_TEXTAREA_DIR to the pinned the-textarea-element directory"]
+fn pinned_wpt_textarea_value_and_cloning() {
+    let directory =
+        std::path::PathBuf::from(std::env::var_os("DONNATELLA_WPT_TEXTAREA_DIR").unwrap());
+    for (file, expected) in [
+        ("value-defaultValue-textContent.html", 12),
+        ("cloning-steps.html", 2),
+        ("textarea-textLength.html", 1),
+        ("textarea-type.html", 1),
+    ] {
+        let markup = std::fs::read_to_string(directory.join(file)).unwrap();
+        let mut js = JsEngine::new(parse(&markup)).unwrap();
+        js.eval(r#"
+            var checked = 0, assertionFailures = [];
+            function test(fn, name) {
+              try { fn(); checked++; }
+              catch (error) { assertionFailures.push(name + ': ' + error); }
+            }
+            function assert_equals(actual, expected, message) {
+              if (!Object.is(actual, expected)) throw Error((message || '') + ' actual: ' + actual + ' expected: ' + expected);
+            }
+        "#).unwrap();
+        js.run_document_scripts().unwrap();
+        let failures = js.eval("assertionFailures.join('\\n')").unwrap();
+        assert_eq!(
+            failures.as_string().unwrap().to_std_string_lossy(),
+            "",
+            "{file}"
+        );
+        assert_eq!(
+            js.eval("checked").unwrap().as_number(),
+            Some(expected as f64),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn textarea_values_and_reset_work_in_html4_and_xhtml() {
+    let html4 = donnatella_html::parse_with_mode(
+        "<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN'>
+         <form id=f><textarea id=t>\nseed &amp; data</textarea></form>",
+        donnatella_html::ParserMode::Html4,
+    );
+    let xhtml = donnatella_xml::parse(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><body>
+           <form id='f'><textarea id='t'><![CDATA[seed & data]]></textarea></form>
+         </body></html>",
+    ).unwrap();
+    for document in [html4, xhtml] {
+        let mut js = JsEngine::new(document).unwrap();
+        let result = js.eval(r#"
+            const field = document.getElementById('t');
+            if (!(field instanceof HTMLTextAreaElement) || field.value !== 'seed & data')
+                throw Error('initial parsed value');
+            field.value = 'new\r\nvalue';
+            if (field.value !== 'new\nvalue' || field.defaultValue !== 'seed & data')
+                throw Error('live value and markup default');
+            document.getElementById('f').reset();
+            field.value === 'seed & data'
+        "#).unwrap();
+        assert!(result.to_boolean());
+    }
+}

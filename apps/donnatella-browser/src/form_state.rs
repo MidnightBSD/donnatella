@@ -110,8 +110,8 @@ pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
 }
 
 fn initial_value(doc: &Document, node: NodeId) -> String {
-    if doc.element_name(node) == Some("textarea") {
-        doc.text_content(node)
+    if doc.is_html_element(node, "textarea") {
+        doc.textarea_value(node)
     } else {
         doc.get_attribute(node, "value").unwrap_or("").to_owned()
     }
@@ -129,6 +129,9 @@ pub(crate) struct FormState {
     pub(crate) map_image: Option<NodePath>,
     pub(crate) values: HashMap<NodePath, String>,
     pub(crate) output_resets: HashMap<NodePath, String>,
+    pub(crate) textarea_resets: HashMap<NodePath, u64>,
+    pub(crate) textarea_edits: HashMap<NodePath, u64>,
+    textarea_sequence: u64,
     pub(crate) checked: HashMap<NodePath, bool>,
     pub(crate) disclosure_open: HashMap<NodePath, bool>,
     pub(crate) pending_disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
@@ -143,6 +146,7 @@ impl FormState {
     pub(crate) fn is_empty(&self) -> bool {
         self.values.is_empty() && self.checked.is_empty() && self.selections.is_empty()
             && self.files.is_empty() && self.closed_dialogs.is_empty() && self.output_resets.is_empty()
+            && self.textarea_resets.is_empty()
     }
 
     pub fn toggle_disclosure(&mut self, doc: &mut Document, control: NodeId, details: NodeId) {
@@ -233,7 +237,7 @@ impl FormState {
             return;
         }
         let path = node_path(doc, node);
-        if text_like(doc, node) {
+        if text_like(doc, node) && !doc.is_html_element(node, "textarea") {
             self.values.entry(path.clone()).or_insert_with(|| initial_value(doc, node));
         }
         self.focus = Some(path);
@@ -252,6 +256,7 @@ impl FormState {
         if self.current_value(doc, node) == value {
             return false;
         }
+        self.record_textarea_edit(doc, node, &path);
         self.values.insert(path, value);
         self.clear_output_resets_for_control(doc, node);
         true
@@ -262,7 +267,7 @@ impl FormState {
         if !text_like(doc, node) || is_disabled(doc, node) || doc.has_attribute(node, "readonly") {
             return false;
         }
-        let value = self.values.entry(path.to_vec()).or_insert_with(|| initial_value(doc, node));
+        let value = self.current_value(doc, node);
         let mut edited = value.clone();
         edit(&mut edited);
         if let Some(max) = doc.get_attribute(node, "maxlength").and_then(|n| n.trim().parse::<usize>().ok()) {
@@ -272,12 +277,20 @@ impl FormState {
                 return false;
             }
         }
-        if edited == *value {
+        if edited == value {
             return false;
         }
-        *value = edited;
+        self.record_textarea_edit(doc, node, path);
+        self.values.insert(path.to_vec(), edited);
         self.clear_output_resets_for_control(doc, node);
         true
+    }
+
+    fn record_textarea_edit(&mut self, doc: &Document, node: NodeId, path: &[usize]) {
+        if doc.is_html_element(node, "textarea") {
+            self.textarea_sequence += 1;
+            self.textarea_edits.insert(path.to_vec(), self.textarea_sequence);
+        }
     }
 
     pub fn toggle(&mut self, doc: &Document, node: NodeId) {
@@ -346,6 +359,12 @@ impl FormState {
         self.files.retain(|&node, _| (node as usize) < doc.node_count()
             && form_owner(doc, node) != Some(form));
         self.output_resets.retain(|path, _| keep(path));
+        self.textarea_resets.retain(|path, _| keep(path));
+        self.textarea_edits.retain(|path, _| keep(path));
+        self.textarea_sequence += 1;
+        self.textarea_resets.extend(doc.form_controls(form)
+            .filter(|&node| doc.is_html_element(node, "textarea"))
+            .map(|node| (node_path(doc, node), self.textarea_sequence)));
         self.output_resets.extend(doc.form_controls(form)
             .filter(|&node| doc.is_html_element(node, "output"))
             .map(|node| (node_path(doc, node), doc.output_default_value(node))));
@@ -360,8 +379,13 @@ impl FormState {
     }
 
     pub fn apply(&self, doc: &mut Document) {
+        self.apply_to_snapshot(doc, false);
+    }
+
+    /// A scripted snapshot already contains the worker's current textarea value.
+    pub(crate) fn apply_to_snapshot(&self, doc: &mut Document, scripted: bool) {
         self.apply_disclosures(doc);
-        self.apply_other_controls(doc);
+        self.apply_other_controls(doc, scripted);
     }
 
     pub(crate) fn apply_selected_files(&self, doc: &mut Document) {
@@ -391,7 +415,14 @@ impl FormState {
         self.disclosure_open.extend(states);
     }
 
-    pub(crate) fn apply_other_controls(&self, doc: &mut Document) {
+    fn apply_other_controls(&self, doc: &mut Document, preserve_textareas: bool) {
+        if !preserve_textareas {
+            for path in self.textarea_resets.keys() {
+                if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "textarea")) {
+                    doc.reset_textarea_value(node);
+                }
+            }
+        }
         for (path, close) in &self.closed_dialogs {
             if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "dialog")) {
                 doc.close_dialog(node, close.value.clone());
@@ -399,8 +430,10 @@ impl FormState {
         }
         for (path, value) in &self.values {
             if let Some(node) = path_to_node(doc, path) {
-                if doc.element_name(node) == Some("textarea") {
-                    doc.set_text_content(node, value);
+                if doc.is_html_element(node, "textarea") {
+                    if !preserve_textareas {
+                        doc.set_textarea_value(node, value);
+                    }
                 } else {
                     doc.set_attribute(node, "value", value);
                 }
@@ -490,7 +523,8 @@ mod tests {
         state.toggle(&doc, two);
         state.toggle(&doc, two);
         state.apply(&mut doc);
-        assert_eq!(doc.text_content(comments), "seed\nnew");
+        assert_eq!(doc.text_content(comments), "seed");
+        assert_eq!(doc.textarea_value(comments), "seed\nnew");
         assert!(!doc.has_attribute(one, "checked"));
         assert!(doc.has_attribute(two, "checked"));
         state.reset(&doc, form);

@@ -1388,6 +1388,15 @@ matched 23. Both new matches cover border gaps.
   state. Textareas keep their initial text, accept line breaks, and use
   `rows`/`cols` for default size. Selects display the current options and
   open a GTK chooser for single and multiple selection.
+- `HTMLTextAreaElement` exposes separate live and default values, reflected
+  dimensions, and a UTF-16 `textLength`. Editing the live value preserves
+  the markup text. Reset restores the latest default and resumes tracking
+  child-text changes. Validation and submission read the live value.
+  All 16 assertions in the four selected pinned HTML WPT fixtures passed.
+  Local HTML 4 and XHTML tests covered markup defaults and reset, including
+  parsed CDATA in XHTML. GTK verified typing, canceled reset, native and
+  scripted reset, and the submitted value on a page and inside an iframe.
+  Selection and caret APIs remain open.
 - Browser form state handles labels, Tab and Shift-Tab, readonly inputs,
   disabled controls including fieldset descendants, radio groups, and
   reset. File inputs use a GTK file chooser. Uploads carry the selected

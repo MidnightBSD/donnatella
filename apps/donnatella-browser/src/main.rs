@@ -2380,7 +2380,7 @@ fn submit_form(
     form: NodeId,
     submitter: Option<Submitter>,
 ) -> ControlAction {
-    state.apply(doc);
+    state.apply_to_snapshot(doc, doc.scripting_enabled);
     // Scripted contexts already applied file selections and validated before
     // dispatching the submit event.
     if !doc.scripting_enabled {

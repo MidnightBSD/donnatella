@@ -33,6 +33,7 @@ pub struct Document {
     pub(crate) pending_toggle_tasks: VecDeque<(NodeId, bool, bool)>,
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
+    pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
     pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
     pub(crate) custom_form_errors: BTreeMap<NodeId, String>,
     pub(crate) selected_files: BTreeMap<NodeId, std::sync::Arc<[crate::FormFile]>>,
@@ -80,6 +81,7 @@ impl Document {
             pending_toggle_tasks: VecDeque::new(),
             open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
+            textarea_values: BTreeMap::new(),
             output_states: BTreeMap::new(),
             custom_form_errors: BTreeMap::new(),
             selected_files: BTreeMap::new(),
@@ -237,6 +239,7 @@ impl Document {
         if let Some(p) = self.arena[child as usize].parent {
             if let Some(pos) = self.arena[p as usize].children.iter().position(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
+                self.textarea_children_changed(p);
             }
             let mut disabled = std::mem::take(&mut self.disabled_style_elements);
             disabled.retain(|&style| !self.is_in_subtree(style, child));
@@ -260,6 +263,7 @@ impl Document {
         self.detach(child);
         self.arena[child as usize].parent = Some(parent);
         self.arena[parent as usize].children.push(child);
+        self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
         child
     }
@@ -284,6 +288,7 @@ impl Document {
             Some(pos) => children.insert(pos, child),
             None => children.push(child),
         }
+        self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
     }
 
@@ -322,6 +327,9 @@ impl Document {
                 }
             }
         }
+        if let Some(value) = self.clone_textarea_value(id, deep) {
+            self.textarea_values.insert(nid, value);
+        }
         nid
     }
 
@@ -346,6 +354,9 @@ impl Document {
                     self.append_child(content, imported);
                 }
             }
+        }
+        if let Some(value) = source.clone_textarea_value(id, deep) {
+            self.textarea_values.insert(copy, value);
         }
         copy
     }
@@ -427,6 +438,7 @@ impl Document {
                 self.template_contents.insert(mapped, nodes[&content]);
             }
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
+            if let Some(value) = source.textarea_values.remove(&id) { self.textarea_values.insert(mapped, value); }
             if let Some(state) = source.output_states.remove(&id) { self.output_states.insert(mapped, state); }
             if let Some(message) = source.custom_form_errors.remove(&id) { self.custom_form_errors.insert(mapped, message); }
             if let Some(files) = source.selected_files.remove(&id) { self.selected_files.insert(mapped, files); }

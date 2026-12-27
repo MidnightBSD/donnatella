@@ -129,6 +129,7 @@ pub(super) fn reset_form(cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
     if !canceled? {
         let mut doc = cap.host.doc.borrow_mut();
         doc.reset_form_outputs(cap.node);
+        doc.reset_form_textareas(cap.node);
         doc.reset_form_files(cap.node);
         cap.host.mark_dirty();
     }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 
-use crate::form_state::{disclosure_visible, hit_control, node_path, path_to_node, FormState, NodePath};
+use crate::form_state::{disclosure_visible, hit_control, input_type, node_path, path_to_node, FormState, NodePath};
 use crate::forms::{form_owner, is_disabled, is_submit_button, options};
 use crate::{ControlAction, submission_navigation};
 
@@ -86,6 +86,20 @@ pub(crate) fn activate(engine: &mut JsEngine, activation: &Activation) -> bool {
         }
         form_owner(doc, node).map(|form| (form, Some(node)))
     };
+    let reset_form = |doc: &Document| {
+        let node = target.filter(|&node| visible_target(doc, node)).and_then(|node| hit_control(doc, node))?;
+        if !matches!(doc.element_name(node), Some("input" | "button"))
+            || is_disabled(doc, node) || input_type(doc, node) != "reset"
+        {
+            return None;
+        }
+        form_owner(doc, node)
+    };
+    let reset = reset_form(&engine.host.doc.borrow());
+    if let Some(form) = reset {
+        return engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
+            || reset_form(&engine.host.doc.borrow()) != reset;
+    }
     let before = submission(&engine.host.doc.borrow());
     if implicit.is_some_and(|(_, expected)| before != Some(expected)) {
         return true;
@@ -157,7 +171,9 @@ impl LiveForms {
             // fields the user reset go back to what the page had
             for path in self.applied.values.keys().filter(|path| !forms.values.contains_key(*path)) {
                 if let (Some(node), Some(value)) = (path_to_node(&doc, path), self.values.remove(path)) {
-                    set_value(&mut doc, node, &value);
+                    if !doc.is_html_element(node, "textarea") {
+                        doc.set_attribute(node, "value", &value);
+                    }
                 }
             }
             for path in self.applied.checked.keys().filter(|path| !forms.checked.contains_key(*path)) {
@@ -175,13 +191,26 @@ impl LiveForms {
             }
 
             let mut delta = forms.clone();
-            delta.values.retain(|path, value| self.applied.values.get(path) != Some(value));
+            delta.textarea_resets.retain(|path, revision| self.applied.textarea_resets.get(path) != Some(revision));
+            delta.values.retain(|path, value| {
+                // A render can report a scripted value while a newer request
+                // still carries the previous UI snapshot. Only a native edit
+                // may write the value back or dispatch a textarea input event.
+                if let Some(revision) = delta.textarea_edits.get(path) {
+                    self.applied.textarea_edits.get(path) != Some(revision)
+                } else {
+                    self.applied.values.get(path) != Some(value)
+                }
+            });
             delta.checked.retain(|path, checked| self.applied.checked.get(path) != Some(checked));
             delta.selections.retain(|path, chosen| self.applied.selections.get(path) != Some(chosen));
             delta.files.retain(|node, files| !self.applied.files.get(node).is_some_and(|old| Arc::ptr_eq(old, files)));
             delta.closed_dialogs.clear();
             delta.disclosure_open.retain(|path, open| self.applied.disclosure_open.get(path) != Some(open));
 
+            for path in delta.textarea_resets.keys() {
+                self.values.remove(path);
+            }
             for path in delta.values.keys() {
                 if let Some(node) = path_to_node(&doc, path) {
                     let before = value_of(&doc, node);
@@ -268,18 +297,10 @@ impl LiveForms {
 }
 
 fn value_of(doc: &Document, node: NodeId) -> String {
-    if doc.element_name(node) == Some("textarea") {
-        doc.text_content(node)
+    if doc.is_html_element(node, "textarea") {
+        doc.textarea_value(node)
     } else {
         doc.get_attribute(node, "value").unwrap_or("").to_owned()
-    }
-}
-
-fn set_value(doc: &mut Document, node: NodeId, value: &str) {
-    if doc.element_name(node) == Some("textarea") {
-        doc.set_text_content(node, value);
-    } else {
-        doc.set_attribute(node, "value", value);
     }
 }
 
@@ -392,6 +413,58 @@ mod tests {
         let changed = live.script_values(&page.host.doc.borrow());
         assert_eq!(changed, vec![(path, "secret".into(), String::new())]);
         assert_eq!(text(&mut page, "document.getElementById('p').value"), "");
+    }
+
+    #[test]
+    fn native_textarea_edits_and_resets_preserve_the_markup_default() {
+        let mut page = engine(
+            "<form id=f action=/result><textarea id=t name=note>seed</textarea><button id=reset type=reset>Reset</button></form>",
+            "var f = document.getElementById('f'), t = document.getElementById('t'), seen = [];
+             t.addEventListener('input', () => seen.push([t.value, t.defaultValue, t.textContent].join(':')));
+             f.onreset = e => { t.defaultValue = 'latest'; if (seen.length === 1) e.preventDefault(); };",
+        );
+        let (form, textarea, path) = {
+            let doc = page.host.doc.borrow();
+            let node = doc.get_element_by_id("t").unwrap();
+            (doc.get_element_by_id("f").unwrap(), node, node_path(&doc, node))
+        };
+        let mut forms = FormState::default();
+        let mut live = LiveForms::default();
+        assert!(forms.edit(&page.host.doc.borrow(), &path, |value| value.push('!')));
+        live.apply(&mut page, &forms);
+        let reset = click(&page, "reset");
+        assert!(activate(&mut page, &reset));
+        assert_eq!(text(&mut page, "seen.join()"), "seed!:seed:seed");
+        assert_eq!(text(&mut page, "t.value"), "seed!");
+
+        assert!(forms.edit(&page.host.doc.borrow(), &path, |value| value.push('!')));
+        live.apply(&mut page, &forms);
+        assert!(!activate(&mut page, &reset));
+        forms.reset(&page.host.doc.borrow(), form);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "t.value"), "latest");
+        page.eval("t.defaultValue = 'updated';").unwrap();
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "t.value"), "updated");
+
+        assert!(forms.edit(&page.host.doc.borrow(), &path, |value| value.push('?')));
+        live.apply(&mut page, &forms);
+        page.eval("f.reset(); t.defaultValue = 'script default';").unwrap();
+        let changed = live.script_values(&page.host.doc.borrow());
+        assert_eq!(changed, vec![(path.clone(), "updated?".into(), "script default".into())]);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "t.value"), "script default");
+        assert_eq!(text(&mut page, "seen.length"), "3");
+        forms.values.insert(path, "script default".into());
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.length"), "3");
+
+        page.eval("t.value = 'from handler';").unwrap();
+        let mut doc = page.host.doc.borrow().clone();
+        let crate::ControlAction::Navigate { request: crate::forms::Submission::Get { url }, .. } =
+            crate::submit_form(&mut doc, &mut forms, form, None) else { panic!("submit expected") };
+        assert_eq!(url, "https://example.test/result?note=from+handler");
+        assert_eq!(doc.text_content(textarea), "script default");
     }
 
     #[test]
