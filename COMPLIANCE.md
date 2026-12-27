@@ -1786,6 +1786,10 @@ iframes inside HTML object documents. Nested rendering is bounded to eight
 levels, 128 descendant documents, and 16 million descendant pixels per
 top-level embedded document; failed or blocked child loads leave the iframe's
 blank fallback. Nested frame images are clipped to each child viewport.
+Fetched descendants use their response URL as the security base for their
+own resources and frames; `srcdoc` retains its containing context's boundary.
+Successful nested responses are cached only for the retained top-level child
+document and discarded when that child changes source.
 Interaction still routes only through the first-level child document, so
 links and controls inside a nested iframe do not yet have their own browsing
 context routing. Scripts in nested contexts are disabled until that deeper

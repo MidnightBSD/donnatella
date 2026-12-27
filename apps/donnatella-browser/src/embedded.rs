@@ -57,6 +57,7 @@ impl EmbeddedDocument {
 
 /// Fetched child source after redirects, with the response's effective URL
 /// retained for the child document's base URL.
+#[derive(Clone)]
 pub(crate) struct EmbeddedResponse {
     pub(crate) url: String,
     pub(crate) content_type: String,
@@ -122,7 +123,8 @@ fn render_embedded_document_with_base(
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
-    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, fetch, load)
+    let mut nested_responses = HashMap::new();
+    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, fetch, load, &mut nested_responses)
 }
 
 pub(crate) fn parse_embedded_document(
@@ -161,9 +163,10 @@ pub(crate) fn paint_embedded_document(
     scroll_url: &str,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    nested_responses: &mut HashMap<String, EmbeddedResponse>,
 ) -> Option<EmbeddedDocument> {
     let mut budget = NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS };
-    paint_embedded_document_bounded(doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, scroll_url, fetch, load, MAX_NESTED_EMBED_DEPTH, &mut budget)
+    paint_embedded_document_bounded(doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, scroll_url, fetch, load, MAX_NESTED_EMBED_DEPTH, &mut budget, nested_responses)
 }
 
 fn paint_embedded_document_bounded(
@@ -176,6 +179,7 @@ fn paint_embedded_document_bounded(
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     depth: usize,
     budget: &mut NestedBudget,
+    nested_responses: &mut HashMap<String, EmbeddedResponse>,
 ) -> Option<EmbeddedDocument> {
     let document_url = doc.url.clone().unwrap_or_default();
     let effective_base = document_base_url(&doc);
@@ -271,7 +275,7 @@ fn paint_embedded_document_bounded(
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
     let offset = paint.constrain([0.0, y]);
     if depth > 0 && budget.remaining > 0 {
-        load_nested_iframes(&mut paint.images, &doc, &tree, &effective_base, security_url, fetch, load, depth, budget);
+        load_nested_iframes(&mut paint.images, &doc, &tree, &effective_base, security_url, fetch, load, depth, budget, nested_responses);
     }
     let image = paint.render(&tree, offset, &metrics)?;
     Some(EmbeddedDocument {
@@ -298,6 +302,7 @@ fn load_nested_iframes(
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     depth: usize,
     budget: &mut NestedBudget,
+    nested_responses: &mut HashMap<String, EmbeddedResponse>,
 ) {
     for node in parent.get_elements_by_tag_name("iframe") {
         if !parent.is_html_element(node, "iframe") || budget.remaining == 0 { continue; }
@@ -306,22 +311,30 @@ fn load_nested_iframes(
         let pixels = viewport[0] as usize * viewport[1] as usize;
         if pixels > budget.pixels { continue; }
 
-        let (child, child_source) = if let Some(markup) = parent.get_attribute(node, "srcdoc") {
-            (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), parent_base, "text/html", false, (None, None)), Arc::<str>::from(markup))
+        let (child, child_source, child_security_url) = if let Some(markup) = parent.get_attribute(node, "srcdoc") {
+            (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), parent_base, "text/html", false, (None, None)), Arc::<str>::from(markup), security_url.to_owned())
         } else {
             let Some(src) = parent.get_attribute(node, "src").filter(|src| !src.is_empty()) else { continue };
             let resolved = donnatella_net::Url::parse(parent_base).and_then(|base| base.join(src)).map(|url| url.to_string()).unwrap_or_else(|_| src.to_owned());
             if !allowed_from(security_url, &resolved) { continue; }
-            let Some(response) = fetch(&resolved) else { continue };
+            let (response, fetched) = if let Some(cached) = nested_responses.get(&resolved) {
+                (cached.clone(), false)
+            } else {
+                let Some(response) = fetch(&resolved) else { continue };
+                (response, true)
+            };
             if !allowed_from(security_url, &response.url) { continue; }
+            if fetched {
+                nested_responses.insert(resolved, response.clone());
+            }
             let markup = String::from_utf8_lossy(&response.body).into_owned();
-            (parse_embedded_document(&markup, &response.url, &response.url, &response.content_type, false, (None, None)), Arc::<str>::from(markup))
+            (parse_embedded_document(&markup, &response.url, &response.url, &response.content_type, false, (None, None)), Arc::<str>::from(markup), response.url.clone())
         };
 
         budget.remaining -= 1;
         budget.pixels -= pixels;
         let child_scroll_url = child.url.clone().unwrap_or_default();
-        let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, security_url, &child_scroll_url, fetch, load, depth - 1, budget) else { continue };
+        let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, &child_security_url, &child_scroll_url, fetch, load, depth - 1, budget, nested_responses) else { continue };
         images.insert(node, child.image);
     }
 }
@@ -950,6 +963,24 @@ mod tests {
             &|_| { forbidden.set(true); None },
         ).expect("remote parent still paints");
         assert!(!forbidden.get());
+    }
+
+    #[test]
+    fn remote_nested_document_cannot_inherit_local_file_permissions() {
+        let requested = std::cell::RefCell::new(Vec::new());
+        let _ = render_embedded_document(
+            "<iframe src='https://remote.test/remote.html' width='40' height='30'></iframe>",
+            "file:///tmp/local.html", "text/html", 80, 50,
+            &|url| {
+                requested.borrow_mut().push(url.to_owned());
+                if url == "https://remote.test/remote.html" {
+                    Some(b"<img src='file:///etc/passwd'><iframe src='file:///tmp/secret.html'></iframe>".to_vec())
+                } else {
+                    panic!("blocked file URL reached the resource loader: {url}");
+                }
+            },
+        ).expect("local parent document renders");
+        assert_eq!(requested.borrow().as_slice(), &["https://remote.test/remote.html"]);
     }
 
     #[test]

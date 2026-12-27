@@ -72,6 +72,7 @@ struct Child {
     committed_url: String,
     token: Arc<()>,
     events: child_events::State,
+    nested_responses: HashMap<String, EmbeddedResponse>,
 }
 
 enum ChildDocument {
@@ -224,6 +225,7 @@ impl Child {
             committed_url,
             token: Arc::default(),
             events: child_events::State::default(),
+            nested_responses: HashMap::new(),
         })
     }
 
@@ -494,6 +496,7 @@ impl ChildDocuments {
             &child.committed_url,
             fetch,
             load,
+            &mut child.nested_responses,
         )?;
         if child.document.engine().is_some() {
             snapshot.runtime = Some(child_events::Snapshot {
@@ -659,5 +662,44 @@ mod tests {
         assert_eq!(render(1, 300, true), "boot 1");
         assert_eq!(fetches.get(), 2);
         assert_eq!(render(1, 300, false), "initial");
+    }
+
+    #[test]
+    fn nested_responses_are_cached_per_retained_child_source() {
+        let mut children = ChildDocuments::default();
+        let requests = std::cell::RefCell::new(HashMap::<String, usize>::new());
+        let fetch = |url: &str| {
+            *requests.borrow_mut().entry(url.to_owned()).or_default() += 1;
+            Some(EmbeddedResponse {
+                url: url.to_owned(),
+                content_type: "text/html".into(),
+                body: b"<p>nested</p>".to_vec(),
+            })
+        };
+        let load = |_: &str| None;
+        let render = |children: &mut ChildDocuments, node, epoch, markup: &str| {
+            children.render(
+                node,
+                epoch,
+                Source::Inline { markup, inherited_base: "https://example.test/" },
+                "https://example.test/parent",
+                ScriptSettings { enabled: false, opaque_origin: false },
+                [120, 80],
+                (None, None),
+                &fetch,
+                &load,
+            ).unwrap();
+        };
+
+        let first = "<iframe src='one.html' width='40' height='30'></iframe>";
+        render(&mut children, 1, 0, first);
+        render(&mut children, 1, 0, first);
+        assert_eq!(requests.borrow().get("https://example.test/one.html"), Some(&1));
+
+        render(&mut children, 1, 1, "<iframe src='two.html' width='40' height='30'></iframe>");
+        assert_eq!(requests.borrow().get("https://example.test/two.html"), Some(&1));
+
+        render(&mut children, 2, 0, first);
+        assert_eq!(requests.borrow().get("https://example.test/one.html"), Some(&2));
     }
 }
