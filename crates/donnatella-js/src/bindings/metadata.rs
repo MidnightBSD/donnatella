@@ -29,6 +29,7 @@ pub(super) enum Interface {
     Menu,
     Directory,
     ListItem,
+    Font,
 }
 
 impl Interface {
@@ -58,6 +59,7 @@ impl Interface {
             "menu" => Some(Self::Menu),
             "dir" => Some(Self::Directory),
             "li" => Some(Self::ListItem),
+            "font" => Some(Self::Font),
             _ => None,
         }
     }
@@ -69,7 +71,7 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; 21]);
+struct Prototypes([JsObject; 22]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
@@ -103,6 +105,9 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     let margin_width = ("marginWidth", "marginwidth", NullAsEmptyString);
     let compact = ("compact", "compact", Boolean);
     for (interface, name, attributes) in [
+        (Interface::Font, "HTMLFontElement", &[
+            ("color", "color", NullAsEmptyString), ("face", "face", DomString), ("size", "size", DomString),
+        ][..]),
         (
             Interface::Base,
             "HTMLBaseElement",

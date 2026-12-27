@@ -5,7 +5,7 @@
 use crate::host::DomHost;
 use donnatella_dom::{Document, NodeId};
 use donnatella_layout::box_tree::{BoxKind, BoxNode, BoxTree, Display, Position};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,7 @@ pub(crate) struct Geometry {
     /// Fetched and `@import`-expanded linked stylesheets, by URL.
     sheets: HashMap<String, String>,
     cache: Option<Boxes>,
+    styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     spent: Duration,
 }
 
@@ -68,6 +69,7 @@ impl Default for Geometry {
             metrics: None,
             sheets: HashMap::new(),
             cache: None,
+            styles: BTreeMap::new(),
             spent: Duration::ZERO,
         }
     }
@@ -102,6 +104,14 @@ impl DomHost {
         boxes
     }
 
+    pub(crate) fn computed_font_value(&self, node: NodeId, name: &str) -> Option<String> {
+        self.element_boxes();
+        let geometry = self.geometry.borrow();
+        let style = geometry.styles.get(&node)?;
+        let initial = if name == "font-size" { "16px" } else { "sans-serif" };
+        Some(style.get(name).unwrap_or(initial).to_owned())
+    }
+
     fn measure(&self, geometry: &mut Geometry) -> HashMap<NodeId, ElementBox> {
         let doc = self.doc.borrow();
         let css = self.stylesheets(&doc, &mut geometry.sheets);
@@ -114,15 +124,18 @@ impl DomHost {
         let width = geometry.width;
         let height = geometry.height;
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
-        let (tree, _) = donnatella_render::layout_with_responsive_images(
+        let page = donnatella_layout::style_page(&doc, &css, Some(width), Some(height));
+        let (tree, _) = donnatella_render::layout_styled_page(
             &doc,
-            &css,
+            &page,
             width,
             Some(height),
             metrics,
             &sizes,
+            &HashSet::new(),
             &|_| None,
         );
+        geometry.styles = page.elements;
         element_boxes(&doc, &tree)
     }
 

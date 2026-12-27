@@ -2,7 +2,7 @@
 
 use donnatella_dom::{Document, Namespace, NodeId};
 
-use crate::{colors::NAMED_COLORS, tokenizer::Token, values::Declaration};
+use crate::{Color, colors::NAMED_COLORS, tokenizer::{Token, Tokenizer}, values::Declaration};
 
 pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
     if doc.element_namespace(node) != Some(&Namespace::Html) {
@@ -10,6 +10,7 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
     }
     let (property, keyword) = match doc.element_name(node) {
         Some("body") => return page_margins(doc, node),
+        Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
         Some("br") => {
             let value = doc.get_attribute(node, "clear").unwrap_or_default().to_ascii_lowercase();
@@ -29,6 +30,54 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+fn font_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
+    let mut hints = Vec::new();
+    if let Some(color) = doc.get_attribute(node, "color").and_then(parse_legacy_color) {
+        hints.push(Declaration {
+            name: "color".into(), value: vec![color_token(color)], important: false,
+        });
+    }
+    if let Some(face) = doc.get_attribute(node, "face") {
+        let value = Tokenizer::tokenize(face.trim());
+        let valid = value.split(|token| *token == Token::Delim(',')).all(|family| {
+            let mut tokens = family.iter().filter(|token| **token != Token::WhiteSpace);
+            match tokens.next() {
+                Some(Token::Ident(_)) => tokens.all(|token| matches!(token, Token::Ident(_))),
+                Some(Token::Str(_)) => tokens.next().is_none(),
+                _ => false,
+            }
+        });
+        if valid {
+            hints.push(Declaration { name: "font-family".into(), value, important: false });
+        }
+    }
+    if !doc.legacy_font_sizing {
+        if let Some(size) = doc.get_attribute(node, "size").and_then(modern_font_size) {
+            hints.push(Declaration {
+                name: "font-size".into(), value: vec![Token::Ident(size.into())], important: false,
+            });
+        }
+    }
+    hints
+}
+
+fn modern_font_size(input: &str) -> Option<&'static str> {
+    let input = input.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
+    let digits = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let length = digit_count(digits);
+    if length == 0 {
+        return None;
+    }
+    let value = digits[..length].bytes().fold(0, |size: i32, digit| (size * 10 + i32::from(digit - b'0')).min(7));
+    let size = match input.as_bytes().first() {
+        Some(b'+') => 3 + value,
+        Some(b'-') => 3 - value,
+        _ => value,
+    };
+    let keywords = ["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"];
+    Some(keywords[size.clamp(1, 7) as usize - 1])
 }
 
 fn page_margins(doc: &Document, node: NodeId) -> Vec<Declaration> {
@@ -101,11 +150,8 @@ fn horizontal_rule(doc: &Document, node: NodeId) -> Vec<Declaration> {
             add("height", px(size - 2.0));
         }
     }
-    if let Some([red, green, blue]) = color.and_then(legacy_color) {
-        add(
-            "color",
-            Token::Hash(format!("{red:02x}{green:02x}{blue:02x}")),
-        );
+    if let Some(color) = color.and_then(parse_legacy_color) {
+        add("color", color_token(color));
     }
     hints
 }
@@ -140,6 +186,16 @@ fn dimension(input: &str) -> Option<Token> {
     } else {
         Some(Token::Dimension(value, "px".into()))
     }
+}
+
+fn color_token(Color { r, g, b, .. }: Color) -> Token {
+    Token::Hash(format!("{r:02x}{g:02x}{b:02x}"))
+}
+
+/// Parse an HTML legacy color attribute into an opaque RGB color.
+pub fn parse_legacy_color(input: &str) -> Option<Color> {
+    let [r, g, b] = legacy_color(input)?;
+    Some(Color { r, g, b, a: 1.0 })
 }
 
 fn legacy_color(input: &str) -> Option<[u8; 3]> {

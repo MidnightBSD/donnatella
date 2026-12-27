@@ -281,6 +281,7 @@ pub(crate) fn font_size_keyword(value: &str, parent_px: f64) -> Option<f64> {
         "large" => 18.0,
         "x-large" => 24.0,
         "xx-large" => 32.0,
+        "xxx-large" => 48.0,
         "smaller" => parent_px * 0.85,
         "larger" => parent_px * 1.2,
         _ => return None,

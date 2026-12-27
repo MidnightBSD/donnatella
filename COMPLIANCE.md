@@ -829,12 +829,23 @@ invalid base values are ignored, and relative sizes clamp to 1–7. The base
 size applies to subsequent normal text. Headings keep their default sizing,
 and a relative `font` size still applies inside them. Absolute
 `font size` values use the common 1–7 browser scale (10, 13, 16, 18, 24, 32,
-48 CSS pixels); HTML4 leaves the exact metrics to each user agent. XHTML 1.0
-Transitional and Frameset documents use the same behavior. HTML5 and XHTML
-Strict keep these obsolete hints inert. Layout tests cover ordinary text,
-headings, relative font sizing, and author CSS precedence. The dump renders
-matched CSS equivalents exactly in HTML4 and XHTML Transitional.
-Deprecated `basefont color` and `basefont face` remain open.
+48 CSS pixels). HTML4 leaves the exact metrics to each user agent. XHTML 1.0
+Transitional and Frameset documents use the same behavior. In those legacy
+modes, `basefont color` and `basefont face` supply defaults for later text and
+respect inherited author CSS and closer `font` hints. Layout tests cover
+document order, headings, relative sizing, and author CSS precedence. The
+HTML4 and XHTML Transitional color and face fixtures matched CSS equivalents
+pixel-for-pixel.
+
+HTML5 and XHTML Strict keep `basefont` inert. `font` reflects `color`, `face`,
+and `size` through `HTMLFontElement`. Its color and face set low-priority hints
+in every mode. Modern `font size` uses the HTML 1–7 mapping with a fixed
+relative baseline of 3. In the pinned `font-face.html` and `font-size.html`
+WPT fixtures, all 33 testharness assertions passed. Script measurements of
+font family and size share the rendering cascade. Legacy `basefont` defaults
+are currently applied during box construction.
+[HTML 4.01 FONT and BASEFONT](https://www.w3.org/TR/html401/present/graphics.html#edef-BASEFONT).
+[HTML phrasing content rendering](https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3).
 
 In top-level documents, the GTK browser shows advisory `title` text when the
 pointer rests over rendered content, including `abbr` and `acronym`.

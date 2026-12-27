@@ -234,7 +234,7 @@ fn html4_basefont_sets_normal_and_relative_font_sizes() {
     let modern = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html5);
     for (doc, expected) in [
         (&legacy, [16.0, 24.0, 32.0, 10.0, 13.0, 32.0, 18.0]),
-        (&modern, [16.0, 16.0, 16.0, 16.0, 16.0, 32.0, 32.0]),
+        (&modern, [16.0, 16.0, 18.0, 10.0, 13.0, 32.0, 18.0]),
     ] {
         let tree = build_and_layout(doc, "", 500.0, &MockMetrics);
         let text = |value: &str| {
@@ -268,7 +268,40 @@ fn html4_basefont_sets_normal_and_relative_font_sizes() {
     ).unwrap();
     let tree = build_and_layout(&strict_xhtml, "", 500.0, &MockMetrics);
     let ordinary = find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == "ordinary").unwrap();
-    assert_eq!(ordinary.props.font.size_px, 16.0);
+    assert_eq!(ordinary.props.font.size_px, 18.0);
+}
+
+#[test]
+fn legacy_basefont_face_and_color_follow_document_order() {
+    let html = "<body><p>early<basefont color=red face='DejaVu Serif, monospace'>after<span>nested</span></p>\
+        <p class=override><basefont color=blue face=sans-serif><span>author</span></p>\
+        <p>changed<font color=lime face=monospace>local</font></p>\
+        <basefont color=transparent face=' '><p>retained</p>";
+    let css = ".override { color: #123456; font-family: serif }";
+    let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    for (text, (r, g, b), family) in [
+        ("early", (0, 0, 0), "sans-serif"),
+        ("after", (255, 0, 0), "DejaVu Serif, monospace"),
+        ("nested", (255, 0, 0), "DejaVu Serif, monospace"),
+        ("author", (18, 52, 86), "serif"),
+        ("changed", (0, 0, 255), "sans-serif"),
+        ("local", (0, 255, 0), "monospace"),
+        ("retained", (0, 0, 255), "sans-serif"),
+    ] {
+        let node = find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == text).unwrap();
+        assert_eq!(node.props.color, donnatella_css::Color { r, g, b, a: 1.0 }, "{text}");
+        assert_eq!(node.props.font.family, family, "{text}");
+    }
+
+    let xhtml = donnatella_xml::parse(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Frameset//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-frameset.dtd'>\
+        <html xmlns='http://www.w3.org/1999/xhtml'><body><basefont color='red' face='monospace'/><p>legacy</p></body></html>",
+    ).unwrap();
+    let tree = build_and_layout(&xhtml, "", 500.0, &MockMetrics);
+    let text = find(&tree.root, &|node| node.kind == BoxKind::TextRun && node.text == "legacy").unwrap();
+    assert_eq!(text.props.color.r, 255);
+    assert_eq!(text.props.font.family, "monospace");
 }
 
 #[test]

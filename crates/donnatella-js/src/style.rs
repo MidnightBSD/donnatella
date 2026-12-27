@@ -189,6 +189,11 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     if name == "display" && cap.host.doc.borrow().hides_noscript(cap.node) {
         return "none".to_string();
     }
+    if matches!(name, "font-size" | "font-family") {
+        if let Some(value) = cap.host.computed_font_value(cap.node, name) {
+            return value;
+        }
+    }
     let Some(rect) = cap.host.element_boxes().get(&cap.node).copied() else {
         return value_of(cap, name);
     };

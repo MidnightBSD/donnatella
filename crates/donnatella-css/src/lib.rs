@@ -32,6 +32,7 @@ pub use parse::{
     split_shorthand, Color, FontSpec, Length,
 };
 pub use parser::{parse_declarations, parse_stylesheet, ParseError, Parser};
+pub use presentational::parse_legacy_color;
 pub use selector::{
     matches_selector, parse_an_plus_b, parse_selector_list, AnPlusB, AttrSelector, Combinator,
     Compound, PseudoClass, PseudoElement, PseudoState, Selector, SelectorError, Specificity,

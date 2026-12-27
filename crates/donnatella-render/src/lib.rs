@@ -1231,6 +1231,20 @@ pub fn layout_with_embedded_objects(
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
     let page = donnatella_layout::style_page(doc, css, Some(width), viewport_height);
+    layout_styled_page(doc, &page, width, viewport_height, metrics, element_sizes, objects, loader)
+}
+
+/// Lay out an already styled page using the same resource sizing as the renderer.
+pub fn layout_styled_page(
+    doc: &donnatella_dom::Document,
+    page: &donnatella_layout::PageStyles,
+    width: f64,
+    viewport_height: Option<f64>,
+    metrics: &PangoMetrics,
+    element_sizes: &HashMap<donnatella_dom::NodeId, (u32, u32)>,
+    objects: &std::collections::HashSet<donnatella_dom::NodeId>,
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> (BoxTree, MarkerImages) {
     let markers = image::collect_marker_images(doc, &page.elements, loader);
     let marker_sizes = markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
     let sizes = donnatella_layout::box_tree::ImageSizes {

@@ -7,6 +7,7 @@ use crate::counter_style::CounterStyles;
 use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Tokenizer};
 use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind, DOCUMENT_NODE};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Styles for generated pseudo-elements, keyed by (element, pseudo).
 pub type PseudoStyles = BTreeMap<(NodeId, PseudoElement), ComputedStyle>;
@@ -2099,8 +2100,8 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
     counter_styles: &CounterStyles,
 ) -> BoxTree {
     let counters = crate::counters::resolve_counters(doc, styles, pseudo, counter_styles);
-    let legacy_basefont_sizes = if doc.legacy_font_sizing {
-        legacy_basefont_sizes(doc)
+    let legacy_basefonts = if doc.legacy_font_sizing {
+        legacy_basefonts(doc)
     } else {
         BTreeMap::new()
     };
@@ -2128,12 +2129,12 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             let mut b = BoxNode::new(
                 BoxKind::Block,
                 Some(body),
-                resolve_props(style, &FontSpec::default(), Color::BLACK),
+                resolve_props(&legacy_basefont_style(style.clone(), legacy_basefonts.get(&body)), &FontSpec::default(), Color::BLACK),
             );
             let author_font_size = has_author_font_size_ancestor(doc, body, styles);
             if !author_font_size {
-                if let Some(size) = legacy_basefont_sizes.get(&body) {
-                    b.props.font.size_px = legacy_font_size_px(*size);
+                if let Some(defaults) = legacy_basefonts.get(&body) {
+                    b.props.font.size_px = legacy_font_size_px(defaults.size);
                 }
             }
             let mut children = Vec::new();
@@ -2145,7 +2146,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                     }
                 }
             }
-            children.extend(build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles, &legacy_basefont_sizes, author_font_size, false, false));
+            children.extend(build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles, &legacy_basefonts, author_font_size, false, false));
             b.children = fixup_children(children, display_of(style), &b.props);
             root.children = vec![b];
         }
@@ -2506,13 +2507,15 @@ fn build_children_with(
     images: &ImageSizes<'_>,
     counters: &crate::counters::CounterResults,
     counter_styles: &CounterStyles,
-    legacy_basefont_sizes: &BTreeMap<NodeId, u8>,
+    legacy_basefonts: &BTreeMap<NodeId, LegacyBaseFont>,
     inherited_author_font_size: bool,
     inherited_heading: bool,
     inherited_legacy_font_size: bool,
 ) -> Vec<BoxNode> {
     let font = &parent.font;
-    let base_size_px = |node: NodeId| legacy_font_size_px(legacy_basefont_sizes.get(&node).copied().unwrap_or(3));
+    let base_size = |node: NodeId| legacy_basefonts.get(&node).map_or(3, |defaults| defaults.size);
+    let base_size_px = |node: NodeId| legacy_font_size_px(base_size(node));
+    let parent_style = styles.get(&node);
     let css_size_px = |id: NodeId| styles.get(&id).and_then(|style| style.get("font-size"))
         .and_then(|value| value.strip_suffix("px"))
         .and_then(|value| value.parse::<f64>().ok());
@@ -2553,6 +2556,19 @@ fn build_children_with(
             NodeKind::Text { data } => {
                 if !data.is_empty() {
                     let mut text_font = font.clone();
+                    let mut color = color;
+                    if let Some(defaults) = legacy_basefonts.get(&child) {
+                        if let Some(face) = &defaults.face {
+                            if parent_style.and_then(|style| style.get("font-family")).is_none() {
+                                text_font.family = face.to_string();
+                            }
+                        }
+                        if let Some(legacy_color) = defaults.color {
+                            if parent_style.and_then(|style| style.get("color")).is_none() {
+                                color = legacy_color;
+                            }
+                        }
+                    }
                     if doc.legacy_font_sizing && !inherited_heading && !inherited_author_font_size && !inherited_legacy_font_size {
                         text_font.size_px *= base_size_px(child) / base_size_px(node);
                     }
@@ -2589,6 +2605,7 @@ fn build_children_with(
                     continue;
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
+                let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
                 if doc.is_legacy_xhtml_isindex(child) {
                     if props.display != Display::None {
@@ -2610,7 +2627,7 @@ fn build_children_with(
                             * (base_size_px(child) / base_size_px(node));
                     }
                 }
-                let base = legacy_basefont_sizes.get(&child).copied().unwrap_or(3);
+                let base = base_size(child);
                 let legacy_font_hint = (doc.legacy_font_sizing && doc.is_html_element(child, "font") && !author_font_size)
                     .then(|| doc.get_attribute(child, "size").and_then(|value| legacy_font_size(value, base)))
                     .flatten();
@@ -2660,7 +2677,7 @@ fn build_children_with(
                         continue;
                     }
                     out.extend(generated_box(child, PseudoElement::Before, &props, pseudo, counters));
-                    out.extend(build_children_with(doc, child, styles, pseudo, &props, images, counters, counter_styles, legacy_basefont_sizes, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some()));
+                    out.extend(build_children_with(doc, child, styles, pseudo, &props, images, counters, counter_styles, legacy_basefonts, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some()));
                     out.extend(generated_box(child, PseudoElement::After, &props, pseudo, counters));
                     continue;
                 }
@@ -2913,7 +2930,7 @@ fn build_children_with(
                     }
                 }
                 if has_children {
-                    b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles, legacy_basefont_sizes, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some());
+                    b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles, legacy_basefonts, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some());
                     if style.get("display") == Some("ruby") {
                         b.children = ruby::segments(doc, child, b.children, &b.props, styles);
                     }
@@ -3131,17 +3148,32 @@ fn build_children_with(
     out
 }
 
-/// `basefont` supplies the baseline for relative `<font size>` values, which
-/// carry forward in document order. HTML4 defines the default baseline as 3.
-fn legacy_basefont_sizes(doc: &Document) -> BTreeMap<NodeId, u8> {
-    fn visit(doc: &Document, node: NodeId, current: &mut u8, out: &mut BTreeMap<NodeId, u8>) {
-        out.insert(node, *current);
+#[derive(Clone)]
+struct LegacyBaseFont {
+    size: u8,
+    color: Option<Color>,
+    face: Option<Arc<str>>,
+}
+
+/// Each valid attribute updates the active default independently for
+/// later text and elements in document order.
+fn legacy_basefonts(doc: &Document) -> BTreeMap<NodeId, LegacyBaseFont> {
+    fn visit(doc: &Document, node: NodeId, current: &mut LegacyBaseFont, out: &mut BTreeMap<NodeId, LegacyBaseFont>) {
+        out.insert(node, current.clone());
         if doc.is_html_element(node, "basefont") {
             if let Some(size) = doc.get_attribute(node, "size")
                 .and_then(|value| value.trim().parse::<u8>().ok())
                 .filter(|size| (1..=7).contains(size))
             {
-                *current = size;
+                current.size = size;
+            }
+            if let Some(color) = doc.get_attribute(node, "color").and_then(donnatella_css::parse_legacy_color) {
+                current.color = Some(color);
+            }
+            if let Some(face) = doc.get_attribute(node, "face").map(donnatella_css::normalize_family_list) {
+                if !face.is_empty() {
+                    current.face = Some(face.into());
+                }
             }
         }
         for &child in doc.children(node) {
@@ -3149,12 +3181,24 @@ fn legacy_basefont_sizes(doc: &Document) -> BTreeMap<NodeId, u8> {
         }
     }
 
-    let mut sizes = BTreeMap::new();
-    let mut current = 3;
+    let mut fonts = BTreeMap::new();
+    let mut current = LegacyBaseFont { size: 3, color: None, face: None };
     for &child in doc.children(DOCUMENT_NODE) {
-        visit(doc, child, &mut current, &mut sizes);
+        visit(doc, child, &mut current, &mut fonts);
     }
-    sizes
+    fonts
+}
+
+fn legacy_basefont_style(mut style: ComputedStyle, defaults: Option<&LegacyBaseFont>) -> ComputedStyle {
+    if let Some(defaults) = defaults {
+        if let Some(Color { r, g, b, .. }) = defaults.color {
+            style.props.entry("color".into()).or_insert_with(|| format!("#{r:02x}{g:02x}{b:02x}"));
+        }
+        if let Some(face) = &defaults.face {
+            style.props.entry("font-family".into()).or_insert_with(|| face.to_string());
+        }
+    }
+    style
 }
 
 /// HTML4 leaves exact legacy font-size metrics to the user agent. Use the
