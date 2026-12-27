@@ -664,6 +664,23 @@ pub struct BidiScope {
     pub kind: BidiScopeKind,
 }
 
+/// One function in a CSS `transform` list. Lengths stay unresolved until
+/// paint time, when the border box size is known (translate percentages
+/// resolve against it).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransformFn {
+    /// `translate(tx, ty)`; `translateY` uses a zero x, `translateX` a zero y.
+    Translate(Length, Length),
+    /// `scale(sx, sy)` (sy defaults to sx).
+    Scale(f64, f64),
+    /// `rotate(angle)`, in radians.
+    Rotate(f64),
+    /// `skew(ax, ay)`, in radians (skewX/skewY zero the other axis).
+    Skew(f64, f64),
+    /// `matrix(a, b, c, d, e, f)`.
+    Matrix([f64; 6]),
+}
+
 /// Resolved (typed) properties for one box.
 #[derive(Clone, Debug)]
 pub struct ResolvedProps {
@@ -761,6 +778,11 @@ pub struct ResolvedProps {
     pub border_radius: [Length; 4],
     /// `opacity` (0..1)
     pub opacity: f64,
+    /// `transform` function list (empty = `none`). Applied at paint time;
+    /// layout positions are unaffected.
+    pub transform: Vec<TransformFn>,
+    /// `transform-origin` (default 50% 50% of the border box).
+    pub transform_origin: [Length; 2],
     // ---- flexbox (phase 8); container properties ----
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -854,6 +876,8 @@ impl Default for ResolvedProps {
             separate_margin_context: false,
             border_radius: [Length::Px(0.0); 4],
             opacity: 1.0,
+            transform: Vec::new(),
+            transform_origin: [Length::Percent(50.0); 2],
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,
             justify_content: JustifyContent::FlexStart,
@@ -1330,6 +1354,240 @@ fn ident4_opt(style: &ComputedStyle, prop: &str) -> Option<[String; 4]> {
 }
 
 /// Parse the `border` shorthand (`<width> <style> <color>` in any order).
+/// Parse a `transform` value into its function list. Returns None when the
+/// value is invalid (a browser would drop the declaration); `none` parses
+/// to an empty list. Supported: translate/translateX/translateY, scale/
+/// scaleX/scaleY, rotate, skew/skewX/skewY and matrix(). 3D functions and
+/// calc() are not supported.
+pub fn parse_transform(value: &str) -> Option<Vec<TransformFn>> {
+    use donnatella_css::Token;
+    let tokens: Vec<Token> = Tokenizer::tokenize(value)
+        .into_iter()
+        .filter(|t| !matches!(t, Token::WhiteSpace | Token::Eof))
+        .collect();
+    if tokens.len() == 1 {
+        if let Token::Ident(s) = &tokens[0] {
+            if s.eq_ignore_ascii_case("none") {
+                return Some(Vec::new());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let name = match &tokens[i] {
+            Token::Function(name) => name.to_ascii_lowercase(),
+            _ => return None,
+        };
+        // Find the matching close paren (transform functions do not nest).
+        let mut depth = 1usize;
+        let mut j = i + 1;
+        while j < tokens.len() && depth > 0 {
+            match &tokens[j] {
+                Token::Function(_) | Token::Delim('(') => depth += 1,
+                Token::Delim(')') => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        out.push(parse_transform_fn(&name, &tokens[i + 1..j - 1])?);
+        i = j;
+    }
+    Some(out)
+}
+
+/// Split function arguments on top-level commas.
+fn split_args(args: &[donnatella_css::Token]) -> Vec<&[donnatella_css::Token]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (i, t) in args.iter().enumerate() {
+        match t {
+            donnatella_css::Token::Function(_) | donnatella_css::Token::Delim('(') => depth += 1,
+            donnatella_css::Token::Delim(')') => depth = depth.saturating_sub(1),
+            donnatella_css::Token::Delim(',') if depth == 0 => {
+                parts.push(&args[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&args[start..]);
+    parts
+}
+
+fn parse_transform_fn(name: &str, args: &[donnatella_css::Token]) -> Option<TransformFn> {
+    use donnatella_css::Token;
+    let parts = split_args(args);
+    let single = |tokens: &[Token]| -> Option<Token> {
+        let trimmed: Vec<Token> = tokens
+            .iter()
+            .filter(|t| !matches!(t, Token::WhiteSpace))
+            .cloned()
+            .collect();
+        (trimmed.len() == 1).then(|| trimmed[0].clone())
+    };
+    let num = |tokens: &[Token]| -> Option<f64> {
+        match single(tokens)? {
+            Token::Number(v) => Some(v),
+            _ => None,
+        }
+    };
+    let angle = |tokens: &[Token]| -> Option<f64> {
+        match single(tokens)? {
+            Token::Number(v) if v == 0.0 => Some(0.0),
+            Token::Dimension(v, unit) => match unit.to_ascii_lowercase().as_str() {
+                "deg" => Some(v.to_radians()),
+                "rad" => Some(v),
+                "turn" => Some(v * std::f64::consts::TAU),
+                "grad" => Some(v * std::f64::consts::PI / 200.0),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let len = |tokens: &[Token]| -> Option<Length> {
+        let s = donnatella_css::tokens_to_string(tokens);
+        parse_length_raw(&Tokenizer::tokenize(&s))
+    };
+    let one_len = |i: usize| -> Option<Length> { len(parts.get(i).copied()?) };
+    let first_num = || -> Option<f64> { num(parts.first().copied()?) };
+    let first_angle = || -> Option<f64> { angle(parts.first().copied()?) };
+    match name {
+        "translate" => {
+            if parts.len() > 2 {
+                return None;
+            }
+            let x = one_len(0)?;
+            let y = if parts.len() > 1 { one_len(1)? } else { Length::Px(0.0) };
+            Some(TransformFn::Translate(x, y))
+        }
+        "translatex" => Some(TransformFn::Translate(one_len(0)?, Length::Px(0.0))),
+        "translatey" => Some(TransformFn::Translate(Length::Px(0.0), one_len(0)?)),
+        "scale" => {
+            if parts.len() > 2 {
+                return None;
+            }
+            let x = first_num()?;
+            let y = if parts.len() > 1 { num(parts[1])? } else { x };
+            Some(TransformFn::Scale(x, y))
+        }
+        "scalex" => Some(TransformFn::Scale(first_num()?, 1.0)),
+        "scaley" => Some(TransformFn::Scale(1.0, first_num()?)),
+        "rotate" => Some(TransformFn::Rotate(first_angle()?)),
+        "skew" => {
+            if parts.len() > 2 {
+                return None;
+            }
+            let ax = first_angle()?;
+            let ay = if parts.len() > 1 { angle(parts[1])? } else { 0.0 };
+            Some(TransformFn::Skew(ax, ay))
+        }
+        "skewx" => Some(TransformFn::Skew(first_angle()?, 0.0)),
+        "skewy" => Some(TransformFn::Skew(0.0, first_angle()?)),
+        "matrix" => {
+            if parts.len() != 6 {
+                return None;
+            }
+            let mut m = [0.0; 6];
+            for (i, part) in parts.iter().enumerate() {
+                m[i] = num(part)?;
+            }
+            Some(TransformFn::Matrix(m))
+        }
+        _ => None,
+    }
+}
+
+/// Parse a `transform-origin` value (1-2 components; keywords left/right/
+/// top/bottom/center map to 0%/100%/50%).
+fn parse_transform_origin(value: &str) -> [Length; 2] {
+    use donnatella_css::Token;
+    let tokens = Tokenizer::tokenize(value);
+    let parts = donnatella_css::split_shorthand(&tokens);
+    let component = |tokens: &[Token]| -> Option<Length> {
+        let t = tokens.iter().find(|t| !matches!(t, Token::WhiteSpace | Token::Eof))?;
+        match t {
+            Token::Ident(s) => match s.to_ascii_lowercase().as_str() {
+                "left" | "top" => Some(Length::Percent(0.0)),
+                "right" | "bottom" => Some(Length::Percent(100.0)),
+                "center" => Some(Length::Percent(50.0)),
+                _ => None,
+            },
+            _ => {
+                let s = donnatella_css::tokens_to_string(tokens);
+                parse_length_raw(&Tokenizer::tokenize(&s))
+            }
+        }
+    };
+    let mut out = [Length::Percent(50.0); 2];
+    if let Some(first) = parts.first() {
+        if let Some(v) = component(first) {
+            out[0] = v;
+        }
+    }
+    if let Some(second) = parts.get(1) {
+        if let Some(v) = component(second) {
+            out[1] = v;
+        }
+    }
+    out
+}
+
+/// Multiply two 2D affine matrices in [a, b, c, d, e, f] form
+/// (x' = a·x + c·y + e; y' = b·x + d·y + f). The result applies `m2` first.
+fn mat_mul(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
+    [
+        m1[0] * m2[0] + m1[2] * m2[1],
+        m1[1] * m2[0] + m1[3] * m2[1],
+        m1[0] * m2[2] + m1[2] * m2[3],
+        m1[1] * m2[2] + m1[3] * m2[3],
+        m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+        m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+    ]
+}
+
+/// Resolve a box's `transform` list to a 2D affine matrix [a, b, c, d, e, f]
+/// in page coordinates, including the transform-origin translation.
+/// Percentages resolve against the border box (x against width, y against
+/// height). Returns None when there is no transform. Layout positions are
+/// not affected; this is applied at paint time only.
+pub fn transform_matrix(props: &ResolvedProps, x: f64, y: f64, w: f64, h: f64) -> Option<[f64; 6]> {
+    if props.transform.is_empty() {
+        return None;
+    }
+    let em = props.font.size_px;
+    let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for f in &props.transform {
+        let fm = match *f {
+            TransformFn::Translate(tx, ty) => [
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                tx.to_px(em, 16.0, Some(w)),
+                ty.to_px(em, 16.0, Some(h)),
+            ],
+            TransformFn::Scale(sx, sy) => [sx, 0.0, 0.0, sy, 0.0, 0.0],
+            TransformFn::Rotate(a) => {
+                let (sin, cos) = a.sin_cos();
+                [cos, sin, -sin, cos, 0.0, 0.0]
+            }
+            TransformFn::Skew(ax, ay) => [1.0, ay.tan(), ax.tan(), 1.0, 0.0, 0.0],
+            TransformFn::Matrix(m6) => m6,
+        };
+        m = mat_mul(m, fm);
+    }
+    let ox = x + props.transform_origin[0].to_px(em, 16.0, Some(w));
+    let oy = y + props.transform_origin[1].to_px(em, 16.0, Some(h));
+    let to_origin = [1.0, 0.0, 0.0, 1.0, ox, oy];
+    let from_origin = [1.0, 0.0, 0.0, 1.0, -ox, -oy];
+    Some(mat_mul(mat_mul(to_origin, m), from_origin))
+}
+
 fn parse_border_shorthand(toks: &[donnatella_css::Token]) -> (Option<Length>, Option<String>, Option<Color>) {
     use donnatella_css::{parse_color, parse_length_raw};
     let mut w = None;
@@ -1737,6 +1995,10 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map(|o| o.clamp(0.0, 1.0))
         .unwrap_or(1.0);
+    p.transform = get("transform").and_then(parse_transform).unwrap_or_default();
+    p.transform_origin = get("transform-origin")
+        .map(parse_transform_origin)
+        .unwrap_or([Length::Percent(50.0); 2]);
     // ---- flexbox (phase 8) ----
     p.flex_direction = match get("flex-direction").unwrap_or("row") {
         "row-reverse" => FlexDirection::RowReverse,

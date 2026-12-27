@@ -2229,3 +2229,27 @@ SF Pro webfonts blocked by Akamai for non-browser UAs, woff2 unsupported),
 not script errors. Still missing bindings include MutationObserver, fetch,
 URL/URLSearchParams, DOMParser, CSS.supports, FormData, FileReader,
 customElements and MouseEvent/KeyboardEvent constructors.
+
+## Update: CSS transforms (2D, paint-time)
+
+- `transform` parses `none`, `translate()`/`translateX()`/`translateY()`,
+  `scale()`/`scaleX()`/`scaleY()`, `rotate()` (deg/rad/turn/grad),
+  `skew()`/`skewX()`/`skewY()` and `matrix()`, including space-separated
+  function lists that compose left-to-right (post-multiplication, per
+  spec). 3D functions, `calc()` and perspective are not supported; an
+  unparseable value drops the declaration.
+- `transform-origin` parses 1-2 components (lengths, percentages, and the
+  left/right/top/bottom/center keywords); default 50% 50%.
+- Application is **paint-time only**: `paint_box` draws the box and its
+  whole subtree through the composed cairo matrix. Layout positions,
+  `getBoundingClientRect`, `offsetWidth` and hit testing do **not** reflect
+  transforms (documented deviation). Percentages in `translate` resolve
+  against the border box (x against width, y against height).
+- Degenerate matrices (zero determinant, e.g. `scale(0)`) paint nothing —
+  cairo rejects non-invertible matrices.
+- `getComputedStyle(el).transform` returns the resolved
+  `matrix(a, b, c, d, e, f)` string (or `none`), so scripts reading
+  computed transforms (apple.com's gallery feeds it to `DOMMatrix`) get
+  real values. em lengths there resolve against the default font size.
+- Tests: `crates/donnatella-layout/tests/transforms.rs` (9 tests: parsing,
+  matrix math, origin handling, list composition, layout-unaffected).

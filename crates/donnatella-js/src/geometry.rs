@@ -112,6 +112,42 @@ impl DomHost {
         Some(style.get(name).unwrap_or(initial).to_owned())
     }
 
+    /// The computed `transform` value for `getComputedStyle`: per spec the
+    /// resolved matrix string (`matrix(a, b, c, d, e, f)`), or `none`.
+    /// em lengths resolve against the default font size (the computed font
+    /// is not threaded through here).
+    pub(crate) fn computed_transform_value(&self, node: NodeId) -> Option<String> {
+        let boxes = self.element_boxes();
+        let geometry = self.geometry.borrow();
+        let style = geometry.styles.get(&node)?;
+        let b = boxes.get(&node)?;
+        let props = donnatella_layout::box_tree::resolve_props(
+            style,
+            &donnatella_css::FontSpec::default(),
+            donnatella_css::Color::BLACK,
+        );
+        let fmt = |v: f64| -> String {
+            let rounded = (v * 1000.0).round() / 1000.0;
+            if rounded == rounded.trunc() {
+                format!("{}", rounded as i64)
+            } else {
+                format!("{rounded}")
+            }
+        };
+        match donnatella_layout::box_tree::transform_matrix(&props, b.x, b.y, b.width, b.height) {
+            Some(m) => Some(format!(
+                "matrix({}, {}, {}, {}, {}, {})",
+                fmt(m[0]),
+                fmt(m[1]),
+                fmt(m[2]),
+                fmt(m[3]),
+                fmt(m[4]),
+                fmt(m[5])
+            )),
+            None => Some("none".to_string()),
+        }
+    }
+
     fn measure(&self, geometry: &mut Geometry) -> HashMap<NodeId, ElementBox> {
         let doc = self.doc.borrow();
         let css = self.stylesheets(&doc, &mut geometry.sheets);

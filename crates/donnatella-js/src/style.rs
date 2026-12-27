@@ -185,6 +185,11 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     if name == "display" && cap.host.doc.borrow().hides_noscript(cap.node) {
         return "none".to_string();
     }
+    if name == "transform" {
+        // Per spec getComputedStyle returns the resolved matrix, not the
+        // specified function list.
+        return cap.host.computed_transform_value(cap.node).unwrap_or_else(|| "none".to_string());
+    }
     if matches!(name, "font-size" | "font-family") {
         if let Some(value) = cap.host.computed_font_value(cap.node, name) {
             return value;

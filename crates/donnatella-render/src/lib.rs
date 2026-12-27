@@ -344,6 +344,35 @@ fn paint_box(
     if b.table_cell_fully_collapsed {
         return;
     }
+    paint_transformed(cr, b, || paint_box_content(cr, b, containing, images, metrics));
+}
+
+/// Paint a box's content through its CSS `transform`, if any. Transforms are
+/// paint-time only: the whole subtree is drawn through the matrix (layout
+/// positions, hit testing and getBoundingClientRect are unaffected — a
+/// documented deviation). Degenerate matrices (e.g. scale(0)) collapse the
+/// element to zero area; cairo rejects non-invertible matrices, so nothing
+/// is painted for those.
+fn paint_transformed(cr: &Context, b: &BoxNode, paint: impl FnOnce()) {
+    match donnatella_layout::box_tree::transform_matrix(&b.props, b.x, b.y, b.width, b.height) {
+        Some(m) if m.iter().all(|v| v.is_finite()) && (m[0] * m[3] - m[1] * m[2]).abs() > 1e-12 => {
+            cr.save().unwrap();
+            cr.transform(cairo::Matrix::new(m[0], m[1], m[2], m[3], m[4], m[5]));
+            paint();
+            cr.restore().unwrap();
+        }
+        Some(_) => {}
+        None => paint(),
+    }
+}
+
+fn paint_box_content(
+    cr: &Context,
+    b: &BoxNode,
+    containing: f64,
+    images: &ImageResources<'_>,
+    metrics: Option<&PangoMetrics>,
+) {
     if b.props.visibility != Visibility::Visible {
         if b.table_cell_clip {
             cr.save().unwrap();
@@ -1021,7 +1050,7 @@ fn paint_box_inner(
         let child = &b.children[index];
         let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
         if prepainted {
-            paint_box_inner(cr, child, b.width, images, metrics, false);
+            paint_transformed(cr, child, || paint_box_inner(cr, child, b.width, images, metrics, false));
         } else {
             paint_box(cr, child, b.width, images, metrics);
         }
