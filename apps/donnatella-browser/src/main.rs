@@ -2401,6 +2401,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let script_values = live.script_values(&engine.host.doc.borrow());
         let mut doc = engine.host.doc.borrow().clone();
         forms.apply_output_resets(&mut doc);
+        // Hydrate lazy images (data-src, picture placeholder+noscript) on the
+        // paint copy, mirroring what page scripts do on scroll-enter.
+        donnatella_render::hydrate_lazy_pictures(&mut doc);
         let css = engine.author_stylesheets(&doc, viewport);
         #[cfg(feature = "media")]
         {

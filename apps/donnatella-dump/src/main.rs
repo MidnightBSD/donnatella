@@ -242,6 +242,14 @@ fn main() -> ExitCode {
         doc = std::mem::replace(&mut engine.host.doc.borrow_mut(), Document::new());
     }
 
+    // Hydrate lazy images (data-src attributes, picture[data-lazy] with a
+    // noscript sibling) the way page scripts would, before image selection
+    // and layout. Idempotent, so re-renders are safe.
+    let hydrated = donnatella_render::hydrate_lazy_pictures(&mut doc);
+    if hydrated > 0 {
+        eprintln!("[{hydrated} lazy pictures hydrated]");
+    }
+
     if let Some(png) = render {
         let page_url = doc.url.clone().unwrap_or_default();
         let mut css = scripted_css.unwrap_or_else(|| {

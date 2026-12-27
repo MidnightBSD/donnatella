@@ -3085,3 +3085,22 @@ content under test; the rest are not inspected.
 
 Still missing: named grid areas, inline-level `inline-flex`/`inline-grid`
 and inline SVG.
+
+## Update: native lazy-image hydration
+
+- `hydrate_lazy_pictures` mirrors what page lazy-load scripts do, so images
+  load without depending on each site's scroll framework:
+  - `<picture>` elements carrying a placeholder `data:image/gif;base64,`
+    source (markers vary: `data-lazy`, `data-anim-lazy-image`, ...) with a
+    `<noscript>` next sibling are hydrated by parsing the noscript HTML and
+    prepending its `<source>` elements to the picture, then removing the
+    placeholder — exactly apple.com's `loadPicture`. Idempotent: only
+    pictures still containing a placeholder are hydrated.
+  - `<img>`/`<source>` with `data-src`/`data-srcset` but no real attribute
+    get the data attribute copied over.
+- Front ends call it after scripts run and before image selection/layout
+  (dump) or on the paint copy each render (browser). apple.com hydrates 51
+  pictures; gallery tiles that were empty gray cells now show the real
+  product photography. Tiles whose content is positioned by apple's scroll
+  animation framework (carousels) may still need that JS.
+- Tests: `crates/donnatella-render/tests/lazy.rs`.

@@ -214,3 +214,170 @@ fn resolve_url(url: &str, base: Option<&Url>) -> Option<String> {
         Err(_) => None,
     }
 }
+
+/// Placeholder srcset prefix used by lazy-load patterns (a 1x1 transparent
+/// gif stood in until the real sources are swapped in).
+const PLACEHOLDER_SRCSET: &str = "data:image/gif;base64,";
+
+/// Hydrate lazy images the way page scripts do, natively. Two patterns:
+///
+/// 1. `<picture data-lazy>` followed by a `<noscript>` sibling (apple.com's
+///    gallery): parse the noscript HTML, prepend its `<source>` elements to
+///    the picture and remove the placeholder `data:image/gif;base64,`
+///    source — exactly what apple's `loadPicture` does on scroll-enter.
+/// 2. `<img>`/`<source>` elements carrying `data-src`/`data-srcset` instead
+///    of `src`/`srcset`: copy the data attribute over when the real one is
+///    absent (the common lazy-load library pattern).
+///
+/// Idempotent: only pictures still containing a placeholder source are
+/// hydrated, so re-running after scripts or on re-render is safe. Returns
+/// the number of pictures hydrated. Front ends call this after scripts run
+/// and before image selection/layout.
+pub fn hydrate_lazy_pictures(doc: &mut Document) -> usize {
+    // Collect targets first so the walk does not fight the mutations.
+    let mut pictures = Vec::new();
+    let mut data_imgs = Vec::new();
+    let mut stack = vec![donnatella_dom::DOCUMENT_NODE];
+    while let Some(node) = stack.pop() {
+        for &child in doc.children(node).iter().rev() {
+            stack.push(child);
+        }
+        if !doc.is_element(node) {
+            continue;
+        }
+        if is_html(doc, node, "picture") {
+            // Lazy pictures carry a placeholder gif source until the page's
+            // script swaps in the real ones (markers vary: data-lazy,
+            // data-anim-lazy-image, ...). The placeholder plus a noscript
+            // sibling is the reliable signal, and removing the placeholder
+            // makes re-runs no-ops.
+            let has_placeholder = doc.children(node).iter().any(|&child| {
+                is_html(doc, child, "source")
+                    && doc
+                        .get_attribute(child, "srcset")
+                        .is_some_and(|s| s.trim_start().starts_with(PLACEHOLDER_SRCSET))
+            });
+            if has_placeholder {
+                pictures.push(node);
+            }
+        }
+        if is_html(doc, node, "img") || is_html(doc, node, "source") {
+            data_imgs.push(node);
+        }
+    }
+
+    let mut hydrated = 0;
+    for picture in pictures {
+        if hydrate_picture(doc, picture) {
+            hydrated += 1;
+        }
+    }
+    for node in data_imgs {
+        hydrate_data_attributes(doc, node);
+    }
+    hydrated
+}
+
+/// Hydrate one `<picture data-lazy>` from its `<noscript>` sibling.
+/// Returns false when there is nothing to hydrate.
+fn hydrate_picture(doc: &mut Document, picture: NodeId) -> bool {
+    // Next element sibling must be a <noscript> (nextElementSibling skips
+    // text nodes, as in the page scripts).
+    let mut sibling = doc.next_sibling(picture);
+    while let Some(node) = sibling {
+        if doc.is_element(node) {
+            if !is_html(doc, node, "noscript") {
+                return false;
+            }
+            sibling = Some(node);
+            break;
+        }
+        sibling = doc.next_sibling(node);
+    }
+    let Some(noscript) = sibling else { return false };
+    // With scripting disabled the noscript children are real elements and
+    // load on their own; only hydrate from raw text.
+    if doc.children(noscript).iter().any(|&c| doc.is_element(c)) {
+        return false;
+    }
+    let html = doc.text_content(noscript);
+    if html.trim().is_empty() {
+        return false;
+    }
+    // Parse the noscript HTML in a scratch document, like the page script's
+    // `template.innerHTML = noscript.innerHTML`. A body context is used
+    // rather than template so the parsed nodes are regular children (a
+    // template's children live in its separate content fragment).
+    let mut scratch = Document::new();
+    let context = scratch.create_element("body", Namespace::Html);
+    scratch.append_child(donnatella_dom::DOCUMENT_NODE, context);
+    donnatella_html::parse_fragment_into(&mut scratch, context, "body", &html);
+    // Collect the fragment's <source> attributes (the page script drops the
+    // fragment's <img> and clones only the sources).
+    let mut sources: Vec<Vec<(String, String)>> = Vec::new();
+    let mut stack = vec![donnatella_dom::DOCUMENT_NODE];
+    while let Some(node) = stack.pop() {
+        for &child in scratch.children(node).iter().rev() {
+            stack.push(child);
+        }
+        if is_html(&scratch, node, "source") {
+            let attrs = ["srcset", "media", "type", "sizes"]
+                .into_iter()
+                .filter_map(|name| scratch.get_attribute(node, name).map(|v| (name.to_string(), v.to_string())))
+                .collect::<Vec<_>>();
+            if attrs.iter().any(|(name, _)| name == "srcset") {
+                sources.push(attrs);
+            }
+        }
+    }
+    if sources.is_empty() {
+        return false;
+    }
+    // Prepend the cloned sources before the picture's first child, keeping
+    // document order, then remove the placeholder source (the page script's
+    // `s && s.remove()`).
+    let first = doc.children(picture).first().copied();
+    for attrs in sources {
+        let source = doc.create_element("source", Namespace::Html);
+        for (name, value) in attrs {
+            doc.set_attribute(source, &name, &value);
+        }
+        doc.insert_before(picture, source, first);
+    }
+    let placeholders: Vec<NodeId> = doc
+        .children(picture)
+        .iter()
+        .copied()
+        .filter(|&child| {
+            is_html(doc, child, "source")
+                && doc
+                    .get_attribute(child, "srcset")
+                    .is_some_and(|s| s.trim_start().starts_with(PLACEHOLDER_SRCSET))
+        })
+        .collect();
+    for node in placeholders {
+        doc.remove_child(picture, node);
+    }
+    true
+}
+
+/// Copy `data-src`/`data-srcset` over `src`/`srcset` when the real
+/// attribute is absent (the common lazy-load library pattern).
+fn hydrate_data_attributes(doc: &mut Document, node: NodeId) {
+    let pairs: &[(&str, &str)] = if is_html(doc, node, "img") {
+        &[("data-srcset", "srcset"), ("data-src", "src")]
+    } else {
+        &[("data-srcset", "srcset")]
+    };
+    for (data, real) in pairs {
+        let has_real = doc.get_attribute(node, real).is_some_and(|v| !v.trim().is_empty());
+        if has_real {
+            continue;
+        }
+        if let Some(value) = doc.get_attribute(node, data).map(str::to_owned) {
+            if !value.trim().is_empty() {
+                doc.set_attribute(node, real, &value);
+            }
+        }
+    }
+}
