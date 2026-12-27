@@ -30,6 +30,7 @@ struct Interfaces {
     media_lists: JsWeakMap,
     added_owners: JsWeakMap,
     proxy_targets: JsWeakMap,
+    next_display_key: Cell<u64>,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -52,6 +53,7 @@ struct TextTrack {
 
 #[derive(Trace, Finalize, JsData)]
 struct Cue {
+    display_key: u64,
     #[unsafe_ignore_trace]
     start: Cell<f64>,
     #[unsafe_ignore_trace]
@@ -216,8 +218,16 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap) -> JsResult2<()> {
         media_lists,
         added_owners,
         proxy_targets,
+        next_display_key: Cell::new(0),
     });
     Ok(())
+}
+
+fn display_key(ctx: &Context) -> u64 {
+    let next_key = &interfaces(ctx).next_display_key;
+    let key = next_key.get();
+    next_key.set(key + 1);
+    key
 }
 
 pub(super) fn accessor(
@@ -751,6 +761,7 @@ fn construct_cue(new_target: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
     Ok(JsObject::from_proto_and_data(
         prototype,
         Cue {
+            display_key: display_key(ctx),
             start: Cell::new(start),
             end: Cell::new(end),
             text: GcRefCell::new(text),

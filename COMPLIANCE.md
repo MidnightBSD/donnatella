@@ -1291,9 +1291,12 @@ containers with `::cue-region` and `::cue-region(#id)`. Active region
 cues inherit text color, decoration, and font styling from the region.
 Region styles support background color, opacity, visibility, font size,
 small caps, and line height. The region rectangle retains its WebVTT
-anchors and line-count clipping. Style animations and transitions,
-cascade layers, ruby positioning, animated region scrolling, and other
-WebVTT CSS properties remain open.
+anchors and line-count clipping. When new cues enter a populated
+`scroll:up` region, the native overlay moves the existing cue stack
+upward over 433 ms, including while the media clock is paused. A seek
+resets the animation and displays the destination cues immediately.
+CSS-authored style animations and transitions, cascade layers,
+ruby positioning, and other WebVTT CSS properties remain open.
 
 Isolated Xvfb checks played and paused a video-only WebM, verified that
 captions remained visible during pause, and verified that they cleared
@@ -1368,8 +1371,10 @@ media queries, and an inline style update while paused. A video-only GTK
 check using the WPT class-object cue fixture verified timestamp colors
 after forward and backward seeks and during uninterrupted playback.
 A video-only check using the WPT region font fixture verified escaped
-region IDs, track-scoped styles, and a live region-ID edit. Full WPT
-visual reftests still have media and cue rendering gaps. Shared `EventTarget`
+region IDs, track-scoped styles, and a live region-ID edit. A video-only
+check using the WPT scroll-up cue fixture measured intermediate and final
+positions, clipping, scrolling while paused, and a backward-seek reset.
+Full WPT visual reftests still have media and cue rendering gaps. Shared `EventTarget`
 prototype support and streaming manifests remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)

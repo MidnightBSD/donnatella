@@ -16,6 +16,7 @@ struct RegionPrototype(JsObject);
 #[derive(Trace, Finalize, JsData)]
 struct RegionData {
     id: GcRefCell<JsString>,
+    display_key: u64,
     #[unsafe_ignore_trace]
     settings: RefCell<Region>,
     #[unsafe_ignore_trace]
@@ -185,6 +186,7 @@ pub(super) fn parsed_region(settings: &Region, styles: Arc<CueStyleSheet>, ctx: 
     JsObject::from_proto_and_data(
         prototype(ctx),
         RegionData {
+            display_key: super::display_key(ctx),
             id: GcRefCell::new(JsString::from(settings.id.as_str())),
             settings: RefCell::new(settings.clone()),
             styles: Some(styles),
@@ -197,7 +199,7 @@ pub(super) fn region_snapshot(object: &JsObject, track_styles: &Arc<CueStyleShee
     let mut settings = data.settings.borrow().clone();
     settings.id = data.id.borrow().to_std_string_lossy();
     let styles = data.styles.as_ref().unwrap_or(track_styles).clone();
-    CaptionRegion { settings, styles }
+    CaptionRegion { display_key: data.display_key, settings, styles }
 }
 
 fn construct_region(new_target: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
@@ -211,6 +213,7 @@ fn construct_region(new_target: &JsValue, _: &[JsValue], ctx: &mut Context) -> J
     Ok(JsObject::from_proto_and_data(
         prototype,
         RegionData {
+            display_key: super::display_key(ctx),
             id: GcRefCell::default(),
             settings: RefCell::default(),
             styles: None,

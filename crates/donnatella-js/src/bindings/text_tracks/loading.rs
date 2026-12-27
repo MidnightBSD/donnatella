@@ -419,6 +419,7 @@ fn append_file_cues(cap: ElCap, parsed: webvtt::ParsedTrack, ctx: &mut Context) 
         JsObject::from_proto_and_data(
             prototype.clone(),
             Cue {
+                display_key: super::display_key(ctx),
                 start: Cell::new(cue.start as f64 / 1000.0),
                 end: Cell::new(cue.end as f64 / 1000.0),
                 text: GcRefCell::new(JsString::from(cue.text.as_str())),

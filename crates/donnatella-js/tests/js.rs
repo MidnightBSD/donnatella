@@ -3886,6 +3886,10 @@ fn media_caption_frame_reflects_showing_tracks_and_live_edits_while_paused() {
     let texts: Vec<_> = frame.cues.iter().map(|cue| cue.text.as_str()).collect();
     assert_eq!(texts, ["File", "First script cue", "Second script cue", "Separate region"]);
     assert_eq!(frame.regions.len(), 2);
+    let region_key = frame.regions[0].display_key;
+    let cue_key = frame.cues[1].display_key;
+    assert_ne!(region_key, frame.regions[1].display_key);
+    assert_ne!(cue_key, frame.cues[2].display_key);
     assert_eq!(frame.cues.iter().map(|cue| cue.region).collect::<Vec<_>>(), [None, Some(0), Some(0), Some(1)]);
 
     engine.eval(r#"
@@ -3903,6 +3907,8 @@ fn media_caption_frame_reflects_showing_tracks_and_live_edits_while_paused() {
     assert_eq!(frame.cues[0].settings.position, Some(75.0));
     assert_eq!(frame.regions.len(), 1);
     assert_eq!(frame.regions[0].settings.width, 27.0);
+    assert_eq!(frame.regions[0].display_key, region_key);
+    assert_eq!(frame.cues[0].display_key, cue_key);
 }
 
 #[test]

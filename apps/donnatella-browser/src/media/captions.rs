@@ -2,28 +2,42 @@
 
 mod paint;
 mod placement;
+mod scroll;
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use gtk4::prelude::*;
 pub(super) use placement::Rect;
 
 use donnatella_render::webvtt::{CaptionFrame, CueSettings, RegionStyle, StyledText};
+use scroll::RegionMotion;
 
 pub(super) struct Overlay {
-    frame: std::sync::Arc<CaptionFrame>,
+    frame: Arc<CaptionFrame>,
     cues: Vec<DisplayCue>,
     region_styles: Vec<RegionStyle>,
+    region_motion: RefCell<HashMap<u64, RegionMotion>>,
 }
 
 pub(super) struct DisplayCue {
+    key: u64,
     settings: CueSettings,
     region: Option<usize>,
     text: StyledText,
 }
 
 impl Overlay {
-    pub(super) fn new(frame: std::sync::Arc<CaptionFrame>) -> Self {
-        let region_styles: Vec<_> = frame.regions.iter().map(|region| region.styled(&frame.document_styles)).collect();
-        let cues = frame
+    pub(super) fn new(frame: Arc<CaptionFrame>, previous: Option<Self>) -> Self {
+        let region_styles: Vec<_> = frame
+            .regions
+            .iter()
+            .map(|region| region.styled(&frame.document_styles))
+            .collect();
+        let cues: Vec<_> = frame
             .cues
             .iter()
             .filter_map(|cue| {
@@ -32,13 +46,56 @@ impl Overlay {
                     None => cue.styled_text(&frame.document_styles),
                 };
                 (!text.text.trim().is_empty()).then_some(DisplayCue {
+                    key: cue.display_key,
                     settings: cue.settings,
                     region: cue.region,
                     text,
                 })
             })
             .collect();
-        Self { frame, cues, region_styles }
+        let mut region_motion = HashMap::new();
+        if let Some(previous) =
+            previous.filter(|prior| prior.frame.scroll_epoch == frame.scroll_epoch)
+        {
+            let mut prior_motion = previous.region_motion.into_inner();
+            let active: HashSet<_> = cues.iter().filter_map(|cue| cue.region).collect();
+            for (index, (region, style)) in frame.regions.iter().zip(&region_styles).enumerate() {
+                if !active.contains(&index) {
+                    continue;
+                }
+                let Some(motion) = prior_motion.remove(&region.display_key) else {
+                    continue;
+                };
+                if previous
+                    .frame
+                    .regions
+                    .iter()
+                    .zip(&previous.region_styles)
+                    .any(|(old, old_style)| {
+                        old.display_key == region.display_key
+                            && old.settings == region.settings
+                            && old_style == style
+                    })
+                {
+                    region_motion.insert(region.display_key, motion);
+                }
+            }
+        }
+        Self {
+            frame,
+            cues,
+            region_styles,
+            region_motion: RefCell::new(region_motion),
+        }
+    }
+
+    pub(super) fn needs_frame(&self) -> bool {
+        let now = std::time::Instant::now();
+        let mut redraw = false;
+        for motion in self.region_motion.borrow_mut().values_mut() {
+            redraw |= motion.tick(now);
+        }
+        redraw
     }
 
     pub(super) fn paint(
@@ -57,6 +114,7 @@ impl Overlay {
                 &self.cues,
                 &self.frame.regions,
                 &self.region_styles,
+                &mut self.region_motion.borrow_mut(),
             );
         }
     }
@@ -65,7 +123,7 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use donnatella_dom::{Document, NodeId};
-    use donnatella_render::webvtt::{Source, active_text, parse, resolve_source};
+    use donnatella_render::webvtt::{active_text, parse, resolve_source, Source};
 
     fn default_source(doc: &Document, video: NodeId) -> Option<Source> {
         resolve_source(doc, doc.showing_caption_track(video)?, false)

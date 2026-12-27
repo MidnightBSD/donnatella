@@ -79,7 +79,7 @@ enum LineHeight {
     Length(StyleLength),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RegionStyle {
     pub background: Color,
     pub opacity: f64,

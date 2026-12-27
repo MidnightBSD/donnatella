@@ -1,9 +1,12 @@
 //! Paint measured WebVTT cue boxes on the native video snapshot.
 
+use std::{collections::HashMap, time::Instant};
+
 use donnatella_render::webvtt::{CaptionRegion, CueSettings, RegionStyle, StyledText};
 use gtk4::{gdk, graphene, pango, prelude::*};
 
 use super::placement::{self, Rect, WritingMode};
+use super::scroll::{RegionMotion, Row};
 use super::DisplayCue;
 
 impl Rect {
@@ -218,6 +221,7 @@ pub(super) fn captions(
     visible: &[DisplayCue],
     region_settings: &[CaptionRegion],
     region_styles: &[RegionStyle],
+    motions: &mut HashMap<u64, RegionMotion>,
 ) {
     let mut ordinary = Vec::new();
     let mut regions = vec![Vec::new(); region_settings.len()];
@@ -232,19 +236,23 @@ pub(super) fn captions(
     snapshot.push_clip(&viewport.graphene());
     let font_size = (viewport.height * 0.05).max(1.0);
     let mut occupied = vec![controls];
+    let now = Instant::now();
     for ((region, appearance), cues) in region_settings
         .iter()
         .zip(region_styles)
         .zip(regions)
         .filter(|(_, cues)| !cues.is_empty())
     {
+        let key = region.display_key;
         let region = &region.settings;
         let bounds = placement::region_box(region, viewport);
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
+            motions.remove(&key);
             continue;
         }
         occupied.push(bounds);
         if !appearance.visible || appearance.opacity == 0.0 {
+            motions.remove(&key);
             continue;
         }
         let (region_font, line_height) = appearance.font_metrics(viewport.width, viewport.height);
@@ -264,15 +272,25 @@ pub(super) fn captions(
                     false,
                     rtl,
                 );
-                (x, layout)
+                (cue.key, x, layout)
             })
             .collect();
-        let height: f32 = layouts.iter().map(|(_, layout)| layout.height).sum();
+        let height: f32 = layouts.iter().map(|(_, _, layout)| layout.height).sum();
         let mut y = if region.scroll == "up" || height <= bounds.height {
             bounds.bottom() - height
         } else {
             bounds.y
         };
+        if region.scroll == "up" {
+            let rows = layouts
+                .iter()
+                .map(|&(key, _, ref layout)| Row {
+                    key,
+                    height: layout.height,
+                })
+                .collect();
+            y += motions.entry(key).or_default().offset(bounds, rows, now);
+        }
         if appearance.opacity < 1.0 {
             snapshot.push_opacity(appearance.opacity);
         }
@@ -285,7 +303,7 @@ pub(super) fn captions(
                 &bounds.graphene(),
             );
         }
-        for (x, layout) in layouts {
+        for (_, x, layout) in layouts {
             draw(
                 snapshot,
                 &layout,

@@ -28,11 +28,13 @@ pub struct CaptionFrame {
     pub cues: Vec<Caption>,
     pub regions: Vec<CaptionRegion>,
     pub document_styles: Arc<CueStyleSheet>,
+    pub scroll_epoch: u64,
 }
 
 /// One live region and the stylesheet of the track resource that defines it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptionRegion {
+    pub display_key: u64,
     pub settings: Region,
     pub styles: Arc<CueStyleSheet>,
 }
@@ -67,6 +69,7 @@ impl CueTimestampPhase {
 
 #[derive(Clone, Debug)]
 pub struct Caption {
+    pub display_key: u64,
     pub id: String,
     pub text: String,
     pub settings: CueSettings,
@@ -79,7 +82,8 @@ pub struct Caption {
 
 impl PartialEq for Caption {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.display_key == other.display_key
+            && self.id == other.id
             && self.text == other.text
             && self.settings == other.settings
             && self.phase == other.phase

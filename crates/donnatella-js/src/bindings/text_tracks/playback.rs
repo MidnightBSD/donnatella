@@ -305,6 +305,7 @@ pub(crate) fn caption_frame(
                 CueTimestampPhase::at(&text, seconds)
             });
             frame.cues.push(Caption {
+                display_key: cue.display_key,
                 id: cue.id.borrow().to_std_string_lossy(),
                 styles: track.styles.borrow().clone(),
                 text,

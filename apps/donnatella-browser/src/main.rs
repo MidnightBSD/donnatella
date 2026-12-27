@@ -1684,6 +1684,8 @@ struct LiveVideo {
     last_frame: Option<Arc<donnatella_render::webvtt::CaptionFrame>>,
     video_styles: Option<Arc<donnatella_render::webvtt::CueStyleSheet>>,
     completed_seek: Option<u64>,
+    seconds: Option<f64>,
+    scroll_epoch: u64,
 }
 
 #[cfg(feature = "media")]
@@ -1715,9 +1717,14 @@ impl LiveCaptions {
         let Some(sample) = sample else { return };
         let player = self.players.entry(node).or_insert_with(|| LiveVideo {
             request: sample.request.clone(), last_frame: None, video_styles: None, completed_seek: None,
+            seconds: None, scroll_epoch: 0,
         });
         let jumped = sample.completed_seek.is_some() && sample.completed_seek != player.completed_seek;
         player.completed_seek = sample.completed_seek;
+        if jumped || player.seconds.is_some_and(|seconds| sample.seconds < seconds) {
+            player.scroll_epoch = player.scroll_epoch.wrapping_add(1);
+        }
+        player.seconds = Some(sample.seconds);
         let pause = if jumped {
             engine.seek_media_cues(node, sample.seconds, sample.playing, sample.ended)
         } else {
@@ -1739,6 +1746,7 @@ impl LiveCaptions {
                 continue;
             }
             let Ok(mut frame) = engine.media_caption_frame(node) else { continue };
+            frame.scroll_epoch = player.scroll_epoch;
             if !frame.cues.is_empty() {
                 let styles = player.video_styles.get_or_insert_with(|| Arc::new(
                     self.document_styles.for_video(&engine.host.doc.borrow(), node)

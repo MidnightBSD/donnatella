@@ -373,7 +373,7 @@ impl Player {
     }
 
     pub(crate) fn set_captions(&mut self, frame: Arc<donnatella_render::webvtt::CaptionFrame>) {
-        self.captions = Some(captions::Overlay::new(frame));
+        self.captions = Some(captions::Overlay::new(frame, self.captions.take()));
     }
 
     pub(crate) fn toggle(&mut self) -> Result<(), String> {
@@ -605,7 +605,9 @@ impl Player {
                 }
             }
         }
-        Ok(redraw || self.controls && self.seekable.is_some() && self.position != prior_position)
+        let captions_moving = self.bounds[2] > 0.0 && self.bounds[3] > 0.0
+            && self.captions.as_ref().is_some_and(captions::Overlay::needs_frame);
+        Ok(redraw || captions_moving || self.controls && self.seekable.is_some() && self.position != prior_position)
     }
 }
 
