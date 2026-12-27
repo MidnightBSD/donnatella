@@ -94,6 +94,9 @@ impl Document {
             self.enforce_details_group(node, false);
             self.track_open_dialog(node);
             pending.extend(self.children(node).iter().rev());
+            if let Some(root) = self.shadow_root(node) {
+                pending.push(root.node);
+            }
         }
     }
 }

@@ -1,7 +1,6 @@
 //! Event propagation for script dispatch and browser input, including
 //! retargeting across shadow boundaries.
 
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use boa_engine::gc::{Finalize, GcRefCell, Trace};
@@ -12,6 +11,7 @@ use donnatella_dom::{Document, NodeId, ShadowMode, DOCUMENT_NODE};
 
 use crate::bindings::{NodeIdentity, RelatedEvent, node_location};
 use crate::host::DomHost;
+use crate::toggle_event::ToggleEvent;
 use crate::hashchange::WINDOW_TARGET;
 
 /// A user action to report to the page.
@@ -38,25 +38,6 @@ pub(crate) enum EventDetail<'a> {
     None,
     Keyboard(&'a str),
     Submit(Option<NodeId>),
-}
-
-/// Capture the propagation path before invoking any handlers. Its nodes keep
-/// their identity if a listener moves them while dispatch is in progress.
-pub(crate) fn propagation_path(host: &Rc<DomHost>, node: NodeId, bubbles: bool) -> Vec<Rc<NodeIdentity>> {
-    let doc = host.doc.borrow();
-    let mut path = vec![host.node_identity(node)];
-    if bubbles {
-        let mut seen = HashSet::from([node]);
-        let mut parent = doc.parent(node);
-        while let Some(id) = parent {
-            if !seen.insert(id) {
-                break;
-            }
-            path.push(host.node_identity(id));
-            parent = doc.parent(id);
-        }
-    }
-    path
 }
 
 pub(crate) fn dispatch(
@@ -116,12 +97,7 @@ pub(crate) fn dispatch_with_trust(
             }
             Ok(JsValue::undefined())
         })),
-        ("stopPropagation", NativeFunction::from_fn_ptr(|this, _, ctx| {
-            if let Some(event) = this.as_object() {
-                event.set(js_string!("cancelBubble"), true, true, ctx)?;
-            }
-            Ok(JsValue::undefined())
-        })),
+        ("stopPropagation", NativeFunction::from_fn_ptr(stop_propagation)),
     ] {
         let function = FunctionObjectBuilder::new(ctx.realm(), method).build();
         object.create_data_property_or_throw(JsString::from(name), function, ctx)?;
@@ -203,6 +179,13 @@ pub(crate) fn install_window_event(ctx: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+pub(crate) fn stop_propagation(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    if let Some(event) = this.as_object() {
+        event.set(js_string!("cancelBubble"), true, true, ctx)?;
+    }
+    Ok(JsValue::undefined())
+}
+
 fn stop_immediately(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     if let Some(event) = this.as_object() {
         if let Some(active) = ctx.get_data::<ActiveEvents>() {
@@ -253,6 +236,16 @@ fn retarget(doc: &Document, mut target: NodeId, receiver: Option<NodeId>) -> Nod
         }
         target = host;
     }
+}
+
+pub(crate) fn retarget_event_value(
+    value: JsValue, receiver: &JsValue, ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(source) = node_location(&value, ctx) else { return Ok(value) };
+    let receiver = node_location(receiver, ctx)
+        .filter(|node| Rc::ptr_eq(&source.host, &node.host)).map(|node| node.node);
+    let adjusted = retarget(&source.host.doc.borrow(), source.node, receiver);
+    if adjusted == source.node { Ok(value) } else { target_object(ctx, &source.host, adjusted) }
 }
 
 fn is_closed_root(doc: &Document, node: NodeId) -> bool {
@@ -366,13 +359,36 @@ fn set_related(event: &JsObject, value: JsValue) {
     }
 }
 
+fn set_target(event: &JsObject, target: JsValue, ctx: &mut Context) -> JsResult<()> {
+    if let Some(toggle) = event.downcast_ref::<ToggleEvent>() {
+        toggle.set_target(target);
+    } else {
+        event.set(js_string!("target"), target, true, ctx)?;
+    }
+    Ok(())
+}
+
+fn set_invocation(event: &JsObject, current: JsValue, phase: u8, ctx: &mut Context) -> JsResult<()> {
+    if let Some(toggle) = event.downcast_ref::<ToggleEvent>() {
+        toggle.set_invocation(current, phase);
+    } else {
+        event.set(js_string!("currentTarget"), current, true, ctx)?;
+        event.set(js_string!("eventPhase"), phase, true, ctx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn is_dispatching(ctx: &Context, event: &JsObject) -> bool {
+    ctx.get_data::<ActiveEvents>().is_some_and(|active| active.0.borrow().iter().any(|entry| &entry.event == event))
+}
+
 pub(crate) fn dispatch_object(
     ctx: &mut Context, host: &Rc<DomHost>, node: NodeId, event: &JsObject,
 ) -> JsResult<bool> {
     if ctx.get_data::<ActiveEvents>().is_none() {
         ctx.insert_data(ActiveEvents::default());
     }
-    if active_events(ctx).0.borrow().iter().any(|entry| &entry.event == event) {
+    if is_dispatching(ctx, event) {
         return Err(crate::dom_exception::new_error("InvalidStateError", "Event is already being dispatched", ctx));
     }
     let kind = event.get(js_string!("type"), ctx)?.to_string(ctx)?.to_std_string_escaped();
@@ -385,17 +401,16 @@ pub(crate) fn dispatch_object(
     active_events(ctx).0.borrow_mut().push(active);
     let result = invoke_path(ctx, host, &steps, event, &kind, bubbles);
     active_events(ctx).0.borrow_mut().pop();
-    result?;
     if clear_targets {
-        event.set(js_string!("target"), JsValue::null(), true, ctx)?;
+        set_target(event, JsValue::null(), ctx)?;
         set_related(event, JsValue::null());
     } else if let Some(step) = steps.iter().rfind(|step| bubbles || step.at_target) {
-        event.set(js_string!("target"), step.target.clone(), true, ctx)?;
+        set_target(event, step.target.clone(), ctx)?;
         set_related(event, step.related.clone());
     }
-    event.set(js_string!("currentTarget"), JsValue::null(), true, ctx)?;
-    event.set(js_string!("eventPhase"), 0, true, ctx)?;
+    set_invocation(event, JsValue::null(), 0, ctx)?;
     event.set(js_string!("cancelBubble"), false, true, ctx)?;
+    result?;
     Ok(!event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
 }
 
@@ -419,11 +434,10 @@ fn invoke_path(
                 entry.current = index;
                 entry.path[index].receiver.clone()
             };
-            event.set(js_string!("currentTarget"), receiver.clone(), true, ctx)?;
-            event.set(js_string!("target"), step.target.clone(), true, ctx)?;
+            set_target(event, step.target.clone(), ctx)?;
             set_related(event, step.related.clone());
             let phase = if step.at_target { 2 } else if capture { 1 } else { 3 };
-            event.set(js_string!("eventPhase"), phase, true, ctx)?;
+            set_invocation(event, receiver.clone(), phase, ctx)?;
             let location = step.identity.as_ref().map(|identity| identity.location());
             let (host, id) = location.as_ref().map_or((host, WINDOW_TARGET), |location| (&location.host, location.node));
             for listener in host.listener_ids(id, kind, Some(capture)) {
@@ -451,22 +465,21 @@ fn invoke_path(
             {
                 continue;
             }
-            let handler = host.element_handler(id, kind);
-            let attribute = attribute_handler(ctx, host, id, kind);
-            for handler in [handler, attribute] {
-                if active_events(ctx).0.borrow().last().is_some_and(|entry| entry.stop_immediately) {
-                    break;
-                }
-                let Some(handler) = handler.as_callable() else { continue };
-                match handler.call(&receiver, &[event.clone().into()], ctx) {
-                    Ok(value) if value.as_boolean() == Some(false)
-                        && event.get(js_string!("cancelable"), ctx)?.to_boolean() =>
-                    {
+            let handler = host.element_handler_override(id, kind)
+                .unwrap_or_else(|| attribute_handler(ctx, host, id, kind));
+            let Some(handler) = handler.as_callable() else { continue };
+            match handler.call(&receiver, &[event.clone().into()], ctx) {
+                Ok(value) if value.as_boolean() == Some(false)
+                    && event.get(js_string!("cancelable"), ctx)?.to_boolean() =>
+                {
+                    if let Some(toggle) = event.downcast_ref::<ToggleEvent>() {
+                        toggle.cancel();
+                    } else {
                         event.set(js_string!("defaultPrevented"), true, true, ctx)?;
                     }
-                    Ok(_) => {}
-                    Err(error) => crate::report_error(host, ctx, &error),
                 }
+                Ok(_) => {}
+                Err(error) => crate::report_error(host, ctx, &error),
             }
         }
     }

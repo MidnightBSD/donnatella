@@ -50,9 +50,21 @@ impl ToggleEvent {
     pub(crate) fn mark_untrusted(&self) {
         self.trusted.set(false);
     }
-    pub(crate) fn is_dispatching(&self) -> bool {
-        self.phase.get() != 0
+    pub(crate) fn set_target(&self, target: JsValue) {
+        *self.target.borrow_mut() = target;
     }
+
+    pub(crate) fn set_invocation(&self, current_target: JsValue, phase: u8) {
+        *self.current_target.borrow_mut() = current_target;
+        self.phase.set(phase);
+    }
+
+    pub(crate) fn cancel(&self) {
+        if self.cancelable {
+            self.canceled.set(true);
+        }
+    }
+
 }
 
 pub(crate) fn fire(
@@ -65,7 +77,7 @@ pub(crate) fn fire(
     ctx: &mut Context,
 ) -> JsResult<bool> {
     let event = ToggleEvent::from_data(ToggleEvent::trusted(ty, old, new, cancelable), ctx)?;
-    dispatch(host, node, &event, ctx)
+    crate::events::dispatch_object(ctx, host, node, &event)
 }
 fn state(open: bool) -> &'static str {
     if open {
@@ -109,6 +121,11 @@ impl Class for ToggleEvent {
                 0,
                 NativeFunction::from_fn_ptr(prevent_default),
             )
+            .method(
+                js_string!("stopPropagation"),
+                0,
+                NativeFunction::from_fn_ptr(crate::events::stop_propagation),
+            )
             .property(
                 JsSymbol::to_string_tag(),
                 js_string!("ToggleEvent"),
@@ -142,14 +159,18 @@ impl Class for ToggleEvent {
                 Ok(value.to_string(ctx)?.to_std_string_escaped())
             }
         };
-        let old_value = get("oldState", ctx)?;
-        let new_value = get("newState", ctx)?;
+        let bubbles = get("bubbles", ctx)?.to_boolean();
+        let cancelable = get("cancelable", ctx)?.to_boolean();
+        let composed = get("composed", ctx)?.to_boolean();
+        let new = text(get("newState", ctx)?, ctx)?;
+        let old = text(get("oldState", ctx)?, ctx)?;
         let source = get("source", ctx)?;
         let source = if source.is_null_or_undefined() {
             JsValue::null()
         } else {
             let valid = crate::bindings::element_cap(&source, ctx).is_some_and(|element| {
-                element.host.doc.borrow().is_element(element.node)
+                let doc = element.host.doc.borrow();
+                doc.is_element(element.node) && !doc.is_document_fragment(element.node)
             });
             if !valid {
                 return Err(JsNativeError::typ()
@@ -160,14 +181,14 @@ impl Class for ToggleEvent {
         };
         Ok(Self {
             ty,
-            old: text(old_value, ctx)?,
-            new: text(new_value, ctx)?,
+            old,
+            new,
             source,
             target: GcRefCell::new(JsValue::null()),
             current_target: GcRefCell::new(JsValue::null()),
-            bubbles: get("bubbles", ctx)?.to_boolean(),
-            cancelable: get("cancelable", ctx)?.to_boolean(),
-            composed: get("composed", ctx)?.to_boolean(),
+            bubbles,
+            cancelable,
+            composed,
             trusted: Cell::new(false),
             phase: Cell::new(0),
             canceled: Cell::new(false),
@@ -196,6 +217,7 @@ impl Class for ToggleEvent {
                 ctx,
             )?;
         }
+        object.create_data_property_or_throw(js_string!("cancelBubble"), false, ctx)?;
         let getter =
             FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(is_trusted))
                 .build();
@@ -229,14 +251,17 @@ fn get_new(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> 
         .ok_or_else(|| JsNativeError::typ().with_message("Invalid ToggleEvent"))?;
     Ok(JsString::from(event.new.clone()).into())
 }
-fn get_source(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+fn get_source(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let object = this
         .as_object()
         .ok_or_else(|| JsNativeError::typ().with_message("Invalid ToggleEvent"))?;
     let event = object
         .downcast_ref::<ToggleEvent>()
         .ok_or_else(|| JsNativeError::typ().with_message("Invalid ToggleEvent"))?;
-    Ok(event.source.clone())
+    let source = event.source.clone();
+    let current_target = event.current_target.borrow().clone();
+    drop(event);
+    crate::events::retarget_event_value(source, &current_target, ctx)
 }
 
 fn get_target(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
@@ -295,67 +320,8 @@ fn prevent_default(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<J
     let event = object
         .downcast_ref::<ToggleEvent>()
         .ok_or_else(|| JsNativeError::typ().with_message("Invalid ToggleEvent"))?;
-    if event.cancelable {
-        event.canceled.set(true);
-    }
+    event.cancel();
     Ok(JsValue::undefined())
-}
-
-pub(crate) fn dispatch(
-    host: &Rc<DomHost>,
-    node: NodeId,
-    event: &JsObject,
-    ctx: &mut Context,
-) -> JsResult<bool> {
-    if event
-        .downcast_ref::<ToggleEvent>()
-        .is_some_and(|e| e.is_dispatching())
-    {
-        return Err(JsNativeError::typ()
-            .with_message("Event is already being dispatched")
-            .into());
-    }
-    let ty = event
-        .get(js_string!("type"), ctx)?
-        .to_string(ctx)?
-        .to_std_string_escaped();
-    let target = crate::events::target_object(ctx, host, node)?;
-    *event
-        .downcast_ref::<ToggleEvent>()
-        .expect("ToggleEvent")
-        .target
-        .borrow_mut() = target;
-    let bubbles = event.get(js_string!("bubbles"), ctx)?.to_boolean();
-    let path = crate::events::propagation_path(host, node, bubbles);
-    for (index, identity) in path.into_iter().enumerate() {
-        let location = identity.location();
-        let (host, id) = (&location.host, location.node);
-        let receiver = crate::events::target_object(ctx, host, id)?;
-        {
-            let data = event.downcast_ref::<ToggleEvent>().expect("ToggleEvent");
-            *data.current_target.borrow_mut() = receiver.clone();
-            data.phase.set(if index == 0 { 2 } else { 3 });
-        }
-        let mut listeners = host.listeners_for(id, &ty);
-        listeners.push(host.element_handler(id, &ty));
-        for listener in listeners {
-            if let Some(callback) = listener.as_callable() {
-                if let Err(error) = callback.call(
-                    &receiver,
-                    &[JsValue::from(event.clone())],
-                    ctx,
-                ) {
-                    host.push_console("error", format!("Uncaught {error}"));
-                }
-            }
-        }
-    }
-    {
-        let data = event.downcast_ref::<ToggleEvent>().expect("ToggleEvent");
-        *data.current_target.borrow_mut() = JsValue::null();
-        data.phase.set(0);
-    }
-    Ok(!event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
 }
 
 pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {

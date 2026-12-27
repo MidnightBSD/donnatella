@@ -3219,3 +3219,58 @@ fn manual_slotchange_tracks_assignment_and_fallback_separately() {
     engine.pump_jobs().unwrap();
     assert!(engine.eval("seen.join(',') === 'second'").unwrap().to_boolean());
 }
+
+#[test]
+fn toggle_events_share_composed_dispatch_and_retarget_the_source() {
+    let mut engine = engine_with("<div id=host></div>");
+    let ok = engine.eval(r#"
+        const host = document.getElementById('host');
+        const root = host.attachShadow({mode:'closed'});
+        root.innerHTML = '<button id="source"></button><details><summary>S</summary></details>';
+        const source = root.getElementById('source');
+        const details = root.querySelector('details');
+        const seen = [];
+        root.addEventListener('beforetoggle', event => {
+            seen.push(event.target === details && event.source === source && event.composedPath()[0] === details);
+        }, true);
+        host.addEventListener('beforetoggle', event => {
+            seen.push(event.target === host && event.source === host && event.eventPhase === Event.AT_TARGET &&
+                event.composedPath()[0] === host);
+            event.stopImmediatePropagation();
+            event.preventDefault();
+        });
+        host.addEventListener('beforetoggle', () => seen.push(false));
+        const event = new ToggleEvent('beforetoggle', {composed:true, cancelable:true, source});
+        const allowed = details.dispatchEvent(event);
+        !allowed && seen.join(',') === 'true,true' && event.target === host && event.source === host &&
+            event.currentTarget === null && event.eventPhase === Event.NONE && event.defaultPrevented
+    "#).unwrap();
+    assert!(ok.to_boolean());
+}
+
+#[test]
+fn connected_shadow_dialog_dispatches_native_toggle_and_close_events() {
+    let mut engine = engine_with("<div id=host></div>");
+    engine.eval(r#"
+        const host = document.getElementById('host');
+        const root = host.attachShadow({mode:'closed'});
+        root.innerHTML = '<dialog ontoggle="log.push(\'inline\')"><button autofocus>OK</button></dialog>';
+        const dialog = root.querySelector('dialog');
+        const log = [];
+        root.addEventListener('beforetoggle', event => {
+            log.push(event.target === dialog && event.isTrusted && !event.composed ?
+                event.oldState + '-' + event.newState : 'invalid');
+        }, true);
+        host.addEventListener('beforetoggle', () => log.push('escaped'), true);
+        dialog.ontoggle = event => log.push('toggle-' + event.newState);
+        dialog.addEventListener('close', () => log.push(dialog.returnValue));
+        dialog.showModal();
+    "#).unwrap();
+    assert!(engine.host.doc.borrow().active_modal_dialog().is_some());
+    engine.pump_timers_until_quiet(10).unwrap();
+    engine.eval("dialog.requestClose('ok')").unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.host.doc.borrow().active_modal_dialog().is_none());
+    assert!(engine.eval("log.join(',') === 'closed-open,toggle-open,open-closed,toggle-closed,ok'")
+        .unwrap().to_boolean());
+}

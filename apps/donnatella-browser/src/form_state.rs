@@ -246,10 +246,9 @@ impl FormState {
         if current.is_some() {
             return current;
         }
-        let modal = doc.active_modal_dialog()?;
-        let mut controls = doc.get_elements_by_tag_name("*").into_iter().filter(|&node| {
-            doc.is_in_subtree(node, modal) && disclosure_visible(doc, node)
-                && labelable(doc, node) && !is_disabled(doc, node)
+        doc.active_modal_dialog()?;
+        let mut controls = doc.style_order().into_iter().filter(|&node| {
+            labelable(doc, node) && !is_disabled(doc, node) && disclosure_visible(doc, node)
         });
         let first = controls.next()?;
         if doc.has_attribute(first, "autofocus") {

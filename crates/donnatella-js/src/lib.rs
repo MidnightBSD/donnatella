@@ -921,6 +921,12 @@ pub fn dispatch_event_object(
     event: &JsObject,
     window: bool,
 ) -> JsResult<bool> {
+    if let Some(toggle) = event.downcast_ref::<toggle_event::ToggleEvent>() {
+        if events::is_dispatching(ctx, event) {
+            return Err(dom_exception::new_error("InvalidStateError", "Event is already being dispatched", ctx));
+        }
+        toggle.mark_untrusted();
+    }
     let target = if window { hashchange::WINDOW_TARGET } else { node };
     events::dispatch_object(ctx, host, target, event)
 }

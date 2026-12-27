@@ -1666,8 +1666,19 @@ matched 23. Both new matches cover border gaps.
   across eleven fixtures with explicit ID lookups, equivalent `appendChild`
   calls, and a synchronous assertion shim. The 92 shadow reftests retained
   the same 29 passes. Native focus and wheel events still need typed related
-  targets. Legacy UI event initializers and integration of specialized events
-  such as `ToggleEvent` remain open.
+  targets. Legacy UI event initializers remain open.
+- `ToggleEvent` uses the same dispatch path as other events. Capture listeners
+  can observe trusted `beforetoggle` and `toggle` within a shadow tree, and
+  script-created composed toggle events retarget both `target` and `source`.
+  A connected shadow-tree dialog can be promoted to the top layer and accept
+  native keyboard and pointer input through its modal controls. GTK verified
+  modal paint, a native click inside the dialog, its close handler, and a
+  subsequent form submission. A focused WPT harness at revision `078ddfbdf`
+  passed 65 of 70 cases covering the toggle interface, details and dialog
+  transitions, and dialog form boundaries. The harness used explicit ID
+  lookups, equivalent child insertion calls, and isolated dialog test cases.
+  The five failures depend on `DOMParser`, `MutationObserver`, or popover
+  behavior. Script-facing dialog focus delegation remains open.
 - Named and manual slots now queue trusted `slotchange` events for assignment
   changes and edits to active fallback children. Events coalesce per slot
   before microtask delivery, bubble within the event path, and support

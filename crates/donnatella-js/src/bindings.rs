@@ -608,6 +608,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
                 if attr.prefix.is_some() {
                     continue;
                 }
+                if attr.name.starts_with("on") {
+                    continue;
+                }
                 let prop = js_property_name(&attr.name);
                 if (is_select || is_form) && matches!(PropertyKey::from(JsString::from(prop.as_str())), PropertyKey::Index(_)) {
                     continue;
@@ -906,8 +909,10 @@ fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     // reflected accessor defined now (attributes present at wrap time were
     // handled in element_obj).
     let lowered = name.to_ascii_lowercase();
-    let prop = js_property_name(&lowered);
-    if let Some(obj) = this.as_object() {
+    if let Some(kind) = lowered.strip_prefix("on") {
+        cap.host.clear_element_handler(cap.node, kind);
+    } else if let Some(obj) = this.as_object() {
+        let prop = js_property_name(&lowered);
         let _ = define_reflected_accessor(&obj, &cap.host, cap.node, &lowered, &prop, ctx);
     }
     crate::canvas::attribute_changed(cap, &name);
@@ -924,6 +929,9 @@ fn el_has_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
 fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
     if cap.host.doc.borrow_mut().remove_attribute(cap.node, &name) {
+        if let Some(kind) = name.to_ascii_lowercase().strip_prefix("on") {
+            cap.host.clear_element_handler(cap.node, kind);
+        }
         donnatella_css::color_input_attribute_changed(&mut cap.host.doc.borrow_mut(), cap.node, &name);
         crate::canvas::attribute_changed(cap, &name);
         invalidate_image_request(cap, &name);
@@ -1012,16 +1020,6 @@ fn el_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &m
 }
 
 fn el_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if let Some(event) = args.first().and_then(JsValue::as_object) {
-        if let Some(toggle) = event.downcast_ref::<crate::toggle_event::ToggleEvent>() {
-            if toggle.is_dispatching() {
-                return Err(JsNativeError::typ().with_message("Event is already being dispatched").into());
-            }
-            toggle.mark_untrusted();
-            drop(toggle);
-            return Ok(crate::toggle_event::dispatch(&cap.host, cap.node, &event, ctx)?.into());
-        }
-    }
     if let Some(event) = args.first().and_then(JsValue::as_object) {
         return Ok(JsValue::from(crate::dispatch_event_object(ctx, &cap.host, cap.node, &event, false)?));
     }
@@ -1951,7 +1949,7 @@ fn show_dialog(cap: &ElCap, modal: bool, ctx: &mut Context) -> JsResult2<JsValue
     {
         let mut doc = cap.host.doc.borrow_mut();
         if doc.has_attribute(cap.node, "open")
-            || modal && (!doc.is_in_subtree(cap.node, DOCUMENT_NODE) || !cap.host.has_browsing_context.get())
+            || modal && (!doc.is_connected(cap.node) || !cap.host.has_browsing_context.get())
         {
             return Ok(JsValue::undefined());
         }
@@ -1997,7 +1995,7 @@ pub(crate) fn request_dialog_close(
     {
         let doc = host.doc.borrow();
         if !doc.is_html_element(node, "dialog") || !doc.has_attribute(node, "open")
-            || !doc.is_in_subtree(node, DOCUMENT_NODE)
+            || !doc.is_connected(node)
         {
             return Ok(false);
         }
@@ -2009,7 +2007,7 @@ pub(crate) fn request_dialog_close(
         kind: "cancel", bubbles: false, cancelable: true,
     }, crate::events::EventDetail::None);
     host.requesting_dialog_close.borrow_mut().remove(&node);
-    if canceled? || !host.doc.borrow().is_in_subtree(node, DOCUMENT_NODE) {
+    if canceled? || !host.doc.borrow().is_connected(node) {
         return Ok(false);
     }
     close_dialog(&ElCap::new(host.clone(), node), result, ctx)

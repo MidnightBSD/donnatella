@@ -1,4 +1,4 @@
-use crate::{DOCUMENT_NODE, Document, NodeId};
+use crate::{Document, NodeId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DialogCloseMode {
@@ -60,7 +60,7 @@ impl Document {
 
     pub(crate) fn track_open_dialog(&mut self, node: NodeId) {
         if self.is_html_element(node, "dialog") && self.has_attribute(node, "open")
-            && self.is_in_subtree(node, DOCUMENT_NODE) && !self.open_dialogs.contains(&node)
+            && self.is_connected(node) && !self.open_dialogs.contains(&node)
         {
             self.open_dialogs.push(node);
         }
@@ -90,7 +90,7 @@ impl Document {
                 Err("The dialog is already open in the other mode.")
             };
         }
-        if modal && !self.is_in_subtree(node, DOCUMENT_NODE) {
+        if modal && !self.is_connected(node) {
             return Err("A modal dialog must be connected to the document.");
         }
         Ok(true)
@@ -136,12 +136,12 @@ impl Document {
     pub(crate) fn remove_detached_dialogs(&mut self) {
         if !self.open_dialogs.is_empty() {
             let mut dialogs = std::mem::take(&mut self.open_dialogs);
-            dialogs.retain(|&node| self.is_in_subtree(node, DOCUMENT_NODE));
+            dialogs.retain(|&node| self.is_connected(node));
             self.open_dialogs = dialogs;
         }
         if !self.modal_dialogs.is_empty() {
             let mut dialogs = std::mem::take(&mut self.modal_dialogs);
-            dialogs.retain(|&node| self.is_in_subtree(node, DOCUMENT_NODE));
+            dialogs.retain(|&node| self.is_connected(node));
             self.modal_dialogs = dialogs;
         }
     }
@@ -150,7 +150,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Namespace;
+    use crate::{DOCUMENT_NODE, Namespace};
 
     #[test]
     fn open_order_and_close_mode_follow_connection_and_attribute_changes() {

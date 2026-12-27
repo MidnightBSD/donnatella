@@ -318,17 +318,23 @@ impl DomHost {
     }
 
     pub(crate) fn element_handler(&self, node: NodeId, event: &str) -> JsValue {
+        self.element_handler_override(node, event).unwrap_or_else(JsValue::null)
+    }
+
+    pub(crate) fn element_handler_override(&self, node: NodeId, event: &str) -> Option<JsValue> {
         self.element_handlers.borrow().iter()
             .find(|(target, kind, _)| *target == node && kind == event)
-            .map_or_else(JsValue::null, |(_, _, handler)| handler.clone())
+            .map(|(_, _, handler)| handler.clone())
+    }
+
+    pub(crate) fn clear_element_handler(&self, node: NodeId, event: &str) {
+        self.element_handlers.borrow_mut().retain(|(target, kind, _)| *target != node || kind != event);
     }
 
     pub(crate) fn set_element_handler(&self, node: NodeId, event: &str, handler: JsValue) {
-        let mut handlers = self.element_handlers.borrow_mut();
-        handlers.retain(|(target, kind, _)| *target != node || kind != event);
-        if handler.as_callable().is_some() {
-            handlers.push((node, event.to_owned(), handler));
-        }
+        self.clear_element_handler(node, event);
+        let handler = if handler.as_callable().is_some() { handler } else { JsValue::null() };
+        self.element_handlers.borrow_mut().push((node, event.to_owned(), handler));
     }
 
     pub fn schedule_timer(&self, delay_ms: u64, f: JsValue) -> u64 {
