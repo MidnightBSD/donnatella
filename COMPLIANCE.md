@@ -3469,3 +3469,6 @@ A box with no `z-index` of its own now rises with its highest descendant, so a
 nested `z-index` is honoured against an ancestor's siblings; this is not full
 stacking-context painting. `z-index` accepts `calc()`, and `min-height` and
 `max-height` respect `box-sizing: border-box`.
+
+A percentage or `em` `line-height` computes to a length on the declaring
+element before inheritance; percentages previously laid text out with no height.

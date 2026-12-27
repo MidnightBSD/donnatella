@@ -546,6 +546,7 @@ impl StyleEngine {
                     cs.props.entry(k).or_insert(v);
                 }
             }
+            compute_line_height(&mut cs, root_px);
             out.insert(el, cs);
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             // pseudo-element styles (no inheritance from the element itself,
@@ -630,6 +631,7 @@ impl StyleEngine {
                         }
                     }
                 }
+                compute_line_height(&mut pcs, root_px);
                 pseudo_out.insert((el, pe), pcs);
             }
         }
@@ -1153,6 +1155,22 @@ fn compute_font_size(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, 
         // `inherit`, `unset` and unsupported values take the parent's size.
         None => {
             style.props.remove("font-size");
+        }
+    }
+}
+
+/// A `%` or `em` `line-height` computes to a length on the element that
+/// declares it, and descendants inherit that length. Run this once the
+/// element's `font-size` is known.
+fn compute_line_height(style: &mut ComputedStyle, root_px: f64) {
+    let Some(value) = style.props.get("line-height") else { return };
+    let tokens = Tokenizer::tokenize(value.trim());
+    if matches!(tokens.as_slice(), [Token::Percentage(_)])
+        || matches!(tokens.as_slice(), [Token::Dimension(_, unit)] if unit.eq_ignore_ascii_case("em"))
+    {
+        let font_px = font_size_px(Some(style));
+        if let Some(px) = parse_length(&tokens, font_px, root_px, Some(font_px)) {
+            style.props.insert("line-height".into(), format!("{px}px"));
         }
     }
 }
