@@ -10,7 +10,7 @@ use boa_engine::gc::{Finalize, GcRefCell, Trace};
 use boa_engine::native_function::NativeFunction;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::property::Attribute;
+use boa_engine::property::{Attribute, PropertyDescriptor};
 use boa_engine::{js_string, Context, JsData, JsNativeError, JsValue};
 use donnatella_dom::NodeId;
 
@@ -34,6 +34,7 @@ pub struct MediaSeek {
 pub struct MediaPosition {
     pub seconds: f64,
     pub duration: Option<f64>,
+    pub ready_state: u16,
     pub seekable: Option<(f64, f64)>,
     pub playing: bool,
     pub ended: bool,
@@ -175,10 +176,33 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     let prototype = Interface::Media
         .prototype(ctx)
         .expect("HTMLMediaElement prototype");
+    let constructor = ctx
+        .global_object()
+        .get(js_string!("HTMLMediaElement"), ctx)?
+        .as_object()
+        .expect("HTMLMediaElement constructor");
+    for (value, name) in [
+        "HAVE_NOTHING",
+        "HAVE_METADATA",
+        "HAVE_CURRENT_DATA",
+        "HAVE_FUTURE_DATA",
+        "HAVE_ENOUGH_DATA",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let descriptor = PropertyDescriptor::builder()
+            .value(value as u16)
+            .enumerable(true)
+            .build();
+        prototype.define_property_or_throw(js_string!(name), descriptor.clone(), ctx)?;
+        constructor.define_property_or_throw(js_string!(name), descriptor, ctx)?;
+    }
     super::text_tracks::add_method(&prototype, "play", 0, play, ctx)?;
     super::text_tracks::add_method(&prototype, "pause", 0, pause, ctx)?;
     for (name, getter) in [
         ("paused", NativeFunction::from_fn_ptr(paused)),
+        ("readyState", NativeFunction::from_fn_ptr(ready_state)),
         ("seeking", NativeFunction::from_fn_ptr(seeking)),
         ("seekable", NativeFunction::from_fn_ptr(seekable)),
         ("duration", NativeFunction::from_fn_ptr(duration)),
@@ -195,6 +219,10 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     )?;
     for event in [
         "loadedmetadata",
+        "loadeddata",
+        "canplay",
+        "canplaythrough",
+        "error",
         "durationchange",
         "play",
         "playing",
@@ -307,6 +335,10 @@ fn set_current_time(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
         cap.host.mark_dirty();
     }
     Ok(JsValue::undefined())
+}
+
+fn ready_state(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(state(this, ctx)?.position.ready_state.into())
 }
 
 fn duration(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
@@ -522,8 +554,15 @@ pub(crate) fn update(
         let mut notifications = Vec::new();
         if next.duration.is_some() && next.duration != before.duration {
             notifications.push("durationchange");
-            if before.duration.is_none() {
-                notifications.push("loadedmetadata");
+        }
+        for (threshold, event) in [
+            (1, "loadedmetadata"),
+            (2, "loadeddata"),
+            (3, "canplay"),
+            (4, "canplaythrough"),
+        ] {
+            if before.ready_state < threshold && next.ready_state >= threshold {
+                notifications.push(event);
             }
         }
         if next.playing && !before.playing {
@@ -599,6 +638,7 @@ mod tests {
                 Some(MediaPosition {
                     seconds: 0.5,
                     duration: Some(8.0),
+                    ready_state: 4,
                     seekable: Some((0.0, 8.0)),
                     playing: true,
                     ended: false,
@@ -616,6 +656,7 @@ mod tests {
                 Some(MediaPosition {
                     seconds: 0.5,
                     duration: Some(8.0),
+                    ready_state: 4,
                     seekable: Some((0.0, 8.0)),
                     playing: false,
                     ended: false,

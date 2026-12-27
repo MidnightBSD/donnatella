@@ -13,6 +13,8 @@ use gtk4::{gdk, glib, graphene, prelude::*};
 use crate::form_state::disclosure_visible;
 
 mod captions;
+mod view;
+pub(crate) use view::MediaView;
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Request {
@@ -21,6 +23,7 @@ pub(crate) struct Request {
     kind: Kind,
     muted: bool,
     looped: bool,
+    poster: bool,
     pub(crate) controls: bool,
 }
 
@@ -81,6 +84,31 @@ pub(crate) fn scripted_request(doc: &Document, node: NodeId) -> Option<Request> 
     resolve_request(doc, node)
 }
 
+/// The default preload hint prepares metadata without starting playback.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Autoload {
+    Metadata,
+    Play,
+}
+
+pub(crate) fn autoload(doc: &Document) -> Vec<(Request, Autoload)> {
+    let mut resources: Vec<_> = doc.get_elements_by_tag_name("*").into_iter().filter_map(|node| {
+        if !doc.is_html_element(node, "audio") && !doc.is_html_element(node, "video") {
+            return None;
+        }
+        let policy = if doc.has_attribute(node, "autoplay") {
+            Autoload::Play
+        } else if doc.get_attribute(node, "preload").is_some_and(|hint| hint.trim().eq_ignore_ascii_case("none")) {
+            return None;
+        } else {
+            Autoload::Metadata
+        };
+        Some((resolve_request(doc, node)?, policy))
+    }).collect();
+    resources.sort_by_key(|(_, policy)| std::cmp::Reverse(*policy));
+    resources
+}
+
 fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
     if !doc.is_live_node(node) || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE) {
         return None;
@@ -98,7 +126,11 @@ fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
     let origin = Url::parse(doc.url.as_deref()?).ok()?;
     let base = donnatella_render::resolve_document_base(doc, Some(&origin)).unwrap_or_else(|| origin.clone());
     let source = |value: &str| {
-        let url = base.join(value.trim()).ok()?;
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let url = base.join(value).ok()?;
         match url.scheme() {
             "http" | "https" | "data" => Some(url),
             "file" if origin.scheme() == "file" => Some(url),
@@ -132,6 +164,7 @@ fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
         kind,
         muted: doc.has_attribute(node, "muted"),
         looped: doc.has_attribute(node, "loop"),
+        poster: doc.get_attribute(node, "poster").is_some_and(|poster| !poster.trim().is_empty()),
         controls: embedded || doc.has_attribute(node, "controls"),
     })
 }
@@ -224,6 +257,7 @@ pub(crate) struct PendingLoad {
 pub(crate) enum MediaResult {
     Play(PlayResult),
     SeekFailed { node: NodeId, id: u64 },
+    LoadFailed(NodeId),
 }
 
 pub(crate) struct PlayResult {
@@ -237,6 +271,7 @@ pub(crate) struct ClockSample {
     pub(crate) request: Arc<Request>,
     pub(crate) seconds: f64,
     pub(crate) duration: Option<f64>,
+    pub(crate) ready_state: u16,
     pub(crate) seekable: Option<(f64, f64)>,
     pub(crate) playing: bool,
     pub(crate) ended: bool,
@@ -247,7 +282,7 @@ impl ClockSample {
     pub(crate) fn same_state(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.request, &other.request) && self.seconds == other.seconds
             && self.completed_seek == other.completed_seek && self.duration == other.duration
-            && self.seekable == other.seekable && self.playing == other.playing && self.ended == other.ended
+            && self.seekable == other.seekable && self.ready_state == other.ready_state && self.playing == other.playing && self.ended == other.ended
     }
 }
 
@@ -270,6 +305,7 @@ pub(crate) struct Player {
     failed_seek: Option<u64>,
     initial_seek: bool,
     reached_playing: bool,
+    show_frame: bool,
     captions: Option<captions::Overlay>,
 }
 
@@ -328,6 +364,7 @@ impl Player {
             failed_seek: None,
             initial_seek: seek.is_some(),
             reached_playing: false,
+            show_frame: playing || seek.is_some() || !request.poster,
             captions: None,
         };
         player.pipeline.set_state(initial_state).map_err(|error| error.to_string())?;
@@ -346,6 +383,7 @@ impl Player {
         if playing == self.playing {
             return Ok(());
         }
+        self.show_frame |= playing;
         if self.initial_seek {
             self.playing = playing;
             return Ok(());
@@ -371,6 +409,7 @@ impl Player {
 
     pub(crate) fn queue_seek(&mut self, seek: MediaSeek) {
         self.queued_seek = Some(seek);
+        self.show_frame = true;
     }
 
     fn send_seek(&mut self, seek: MediaSeek) -> Result<(), String> {
@@ -403,11 +442,12 @@ impl Player {
         }
         let bounds = graphene::Rect::new(x, y, width, height);
         snapshot.push_clip(&bounds);
-        if self.kind == Kind::Audio || self.texture.is_some() {
+        let texture = self.texture.as_ref().filter(|_| self.show_frame);
+        if self.kind == Kind::Audio || texture.is_some() {
             snapshot.append_color(&gdk::RGBA::BLACK, &bounds);
         }
         let mut viewport = captions::Rect { x, y, width, height };
-        if let Some(texture) = &self.texture {
+        if let Some(texture) = texture {
             let natural_width = texture.width() as f32;
             let natural_height = texture.height() as f32;
             let scale = (width / natural_width).min(height / natural_height);
@@ -471,10 +511,20 @@ impl Player {
     }
 
     pub(crate) fn clock(&self) -> Option<ClockSample> {
-        self.position.map(|position| ClockSample {
+        let position = self.position?;
+        let duration = self.pipeline.query_duration::<gst::ClockTime>().map(|time| time.seconds_f64());
+        let ready_state = if self.texture.is_some()
+            || self.kind == Kind::Audio && self.pipeline.current_state() >= gst::State::Paused
+        {
+            4
+        } else {
+            u16::from(duration.is_some())
+        };
+        Some(ClockSample {
             request: self.request.clone(),
             seconds: position.seconds_f64(),
-            duration: self.pipeline.query_duration::<gst::ClockTime>().map(|time| time.seconds_f64()),
+            duration,
+            ready_state,
             seekable: self.seekable,
             playing: self.playing && self.reached_playing,
             ended: self.ended,
@@ -580,6 +630,25 @@ fn video_texture(sample: &gst::Sample) -> Option<gdk::MemoryTexture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_selection_prioritizes_autoplay_over_metadata_and_respects_preload_none() {
+        let mut doc = donnatella_html::parse(
+            "<video id=metadata src=one.webm preload=metadata></video>
+             <video id=idle src=two.webm preload=none></video>
+             <video id=autoplay autoplay src=three.webm preload=none></video>
+             <video id=empty autoplay src=''></video>
+             <video id=default><source src=four.webm></video>
+             <object type=video/webm data=five.webm></object>",
+        );
+        doc.set_url(Some("https://example.test/page".into()));
+        let resources = autoload(&doc);
+        assert_eq!(resources.len(), 3);
+        assert!(resources[0].1 == Autoload::Play);
+        assert_eq!(Some(resources[0].0.node), doc.get_element_by_id("autoplay"));
+        assert_eq!(Some(resources[1].0.node), doc.get_element_by_id("metadata"));
+        assert_eq!(Some(resources[2].0.node), doc.get_element_by_id("default"));
+    }
 
     #[test]
     fn media_sources_preserve_order_and_reject_local_files_from_remote_pages() {

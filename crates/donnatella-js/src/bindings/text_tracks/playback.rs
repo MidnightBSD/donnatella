@@ -1,7 +1,7 @@
 //! The text-track part of the media element's time-marches-on steps.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
 };
 
@@ -11,8 +11,8 @@ use donnatella_render::webvtt::{Caption, CaptionFrame};
 use crate::DomHost;
 
 use super::{
-    Context, Cue, ElCap, Finalize, GcRefCell, JsData, JsObject, JsResult2, TextTrack, Trace,
-    list_events, list_members, list_target, media_list_for, sort_cues, track_mode,
+    list_events, list_members, list_target, media_list_for, sort_cues, track_mode, Context, Cue,
+    ElCap, Finalize, GcRefCell, JsData, JsObject, JsResult2, TextTrack, Trace,
 };
 
 #[derive(Trace, Finalize)]
@@ -38,24 +38,43 @@ struct Playback {
 }
 
 #[derive(Default, Trace, Finalize, JsData)]
-struct Clock(GcRefCell<Option<Playback>>);
+struct Clock(GcRefCell<BTreeMap<NodeId, Playback>>);
 
 pub(super) fn install(ctx: &mut Context) {
     ctx.insert_data(Clock::default());
 }
 
 pub(crate) fn refresh(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
-    let sample = ctx
+    let samples: Vec<_> = ctx
         .get_data::<Clock>()
         .expect("playback state")
         .0
         .borrow()
-        .as_ref()
-        .map(|playback| playback.sample);
-    if let Some(sample) = sample {
+        .values()
+        .map(|playback| playback.sample)
+        .collect();
+    for sample in samples {
         update(host, Some(sample), ctx)?;
     }
     Ok(())
+}
+
+fn clear_tracks(playback: Playback) {
+    for track in &playback.tracks {
+        clear_active(&track.object);
+    }
+}
+
+pub(crate) fn clear(ctx: &Context, node: NodeId) {
+    if let Some(playback) = ctx
+        .get_data::<Clock>()
+        .expect("playback state")
+        .0
+        .borrow_mut()
+        .remove(&node)
+    {
+        clear_tracks(playback);
+    }
 }
 
 struct CueEvent {
@@ -71,39 +90,30 @@ pub(crate) fn update(
     sample: Option<Sample>,
     ctx: &mut Context,
 ) -> JsResult2<bool> {
+    let Some(sample) = sample else {
+        let clock = ctx.get_data::<Clock>().expect("playback state");
+        for playback in std::mem::take(&mut *clock.0.borrow_mut()).into_values() {
+            clear_tracks(playback);
+        }
+        return Ok(false);
+    };
+    let valid = sample.seconds.is_finite() && sample.seconds >= 0.0 && {
+        let doc = host.doc.borrow();
+        doc.is_html_element(sample.node, "video") || doc.is_html_element(sample.node, "audio")
+    };
+    if !valid {
+        clear(ctx, sample.node);
+        return Ok(false);
+    }
     let previous = ctx
         .get_data::<Clock>()
         .expect("playback state")
         .0
         .borrow_mut()
-        .take();
-    let sample = sample.filter(|sample| {
-        sample.seconds.is_finite() && sample.seconds >= 0.0 && {
-            let doc = host.doc.borrow();
-            doc.is_html_element(sample.node, "video") || doc.is_html_element(sample.node, "audio")
-        }
-    });
-    let Some(sample) = sample else {
-        if let Some(previous) = previous {
-            for track in &previous.tracks {
-                clear_active(&track.object);
-            }
-        }
-        return Ok(false);
-    };
-
-    let previous = previous.filter(|previous| {
-        if previous.sample.node == sample.node {
-            true
-        } else {
-            for track in &previous.tracks {
-                clear_active(&track.object);
-            }
-            false
-        }
-    });
+        .remove(&sample.node);
     let last_time = previous.as_ref().and_then(|previous| {
-        (!sample.discontinuity && previous.sample.playing
+        (!sample.discontinuity
+            && previous.sample.playing
             && (sample.playing || sample.ended)
             && sample.seconds > previous.sample.seconds)
             .then_some(previous.sample.seconds)
@@ -222,13 +232,17 @@ pub(crate) fn update(
     for (track, element) in affected {
         list_events::enqueue_cue_event(track, element, "cuechange", ctx);
     }
-    *ctx.get_data::<Clock>()
+    ctx.get_data::<Clock>()
         .expect("playback state")
         .0
-        .borrow_mut() = Some(Playback {
-        sample,
-        tracks: snapshots,
-    });
+        .borrow_mut()
+        .insert(
+            sample.node,
+            Playback {
+                sample,
+                tracks: snapshots,
+            },
+        );
     Ok(should_pause)
 }
 

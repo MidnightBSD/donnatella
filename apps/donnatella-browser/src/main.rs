@@ -51,6 +51,8 @@ use webview::{PageState, WebView};
 use donnatella_js::{JsEngine, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptSubmissions};
 use std::collections::HashMap;
+#[cfg(feature = "media")]
+use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender};
 use std::time::{Duration, Instant};
 
@@ -121,6 +123,8 @@ enum InboxMsg {
     },
     #[cfg(feature = "media")]
     ScriptMedia { tab_id: usize, navigation: u64, command: donnatella_js::MediaCommand },
+    #[cfg(feature = "media")]
+    AutoloadMedia { tab_id: usize, navigation: u64 },
     #[cfg(feature = "media")]
     PauseForCue { tab_id: usize, navigation: u64, request: Arc<media::Request> },
     #[cfg(feature = "media")]
@@ -961,7 +965,11 @@ fn build_ui(app: &Application) {
                                     })));
                                 }
                             }
-                            donnatella_js::MediaCommand::Pause { node } => tab.webview.script_pause(node),
+                            donnatella_js::MediaCommand::Pause { node } => {
+                                let request = with_document(&tab.page, |doc| media::scripted_request(doc, node))
+                                    .flatten().map(Arc::new);
+                                tab.webview.script_pause(request.as_ref(), node);
+                            }
                             donnatella_js::MediaCommand::Seek { node, seek } => {
                                 let request = with_document(&tab.page, |doc| media::scripted_request(doc, node)).flatten();
                                 if let Some(request) = request {
@@ -978,6 +986,14 @@ fn build_ui(app: &Application) {
                         }
                     }
                     #[cfg(feature = "media")]
+                    InboxMsg::AutoloadMedia { tab_id, navigation } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }) {
+                            autoload_media(tab, navigation);
+                        }
+                    }
+                    #[cfg(feature = "media")]
                     InboxMsg::MediaLoaded { tab_id, navigation, request, bytes } => {
                         let tab = tabs.borrow().iter().find(|t| t.id == tab_id).cloned();
                         let Some(tab) = tab else { continue };
@@ -987,6 +1003,7 @@ fn build_ui(app: &Application) {
                         let Some(load) = tab.webview.take_media_request(&request) else { continue };
                         let Some(current) = with_document(&tab.page, |doc| request.current(doc)).flatten() else {
                             tab.webview.fail_media(&request, "AbortError", "The media source changed".into());
+                            autoload_media(&tab, navigation);
                             continue;
                         };
                         let result = bytes.and_then(|bytes| {
@@ -997,8 +1014,11 @@ fn build_ui(app: &Application) {
                             tab.webview.fail_media(&request, "NotSupportedError", error.clone());
                             status.set_label(&error);
                         } else {
-                            status.set_label(if load.playing { "Playing media" } else { "Media loaded" });
+                            if load.playing {
+                                status.set_label("Playing media");
+                            }
                         }
+                        autoload_media(&tab, navigation);
                     }
                     #[cfg(feature = "media")]
                     InboxMsg::PauseForCue { tab_id, navigation, request } => {
@@ -1115,39 +1135,32 @@ fn build_ui(app: &Application) {
     {
         let tabs = tabs.clone();
         let status = status.clone();
-        let mut previous = HashMap::<usize, (u64, media::ClockSample)>::new();
+        let mut previous = HashMap::<usize, (u64, BTreeMap<NodeId, media::ClockSample>)>::new();
         glib::timeout_add_local(std::time::Duration::from_millis(24), move || {
             let tabs = tabs.borrow();
             previous.retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
             for tab in tabs.iter() {
-                let sample = match tab.webview.update_media() {
-                    Ok(sample) => sample,
-                    Err(error) => {
-                        status.set_label(&error);
-                        None
-                    }
-                };
+                let (samples, errors) = tab.webview.update_media();
+                if let Some(error) = errors.last() {
+                    status.set_label(error);
+                }
                 let page = tab.page.borrow();
                 let prior = previous.remove(&tab.id)
                     .filter(|(navigation, _)| *navigation == page.navigation_seq)
-                    .map(|(_, sample)| sample);
-                let unchanged = match (&prior, &sample) {
-                    (Some(prior), Some(sample)) => prior.same_state(sample),
-                    (None, None) => true,
-                    _ => false,
-                };
+                    .map(|(_, samples)| samples).unwrap_or_default();
+                let mut changes: Vec<_> = prior.keys().filter(|node| !samples.contains_key(node))
+                    .map(|&node| (node, None)).collect();
+                changes.extend(samples.iter().filter(|(node, sample)| {
+                    prior.get(node).is_none_or(|prior| !prior.same_state(sample))
+                }).map(|(&node, sample)| (node, Some(sample.clone()))));
                 let results = tab.webview.take_media_results();
-                if !unchanged || !results.is_empty() {
+                if !changes.is_empty() || !results.is_empty() {
                     if let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) {
-                        let restart = match (&prior, &sample) {
-                            (Some(prior), Some(sample)) => !Arc::ptr_eq(&prior.request, &sample.request),
-                            _ => false,
-                        };
-                        let _ = live.sender.send(PageCmd::MediaClock(sample.clone(), restart, results));
+                        let _ = live.sender.send(PageCmd::MediaClock(changes, results));
                     }
                 }
-                if let Some(sample) = sample {
-                    previous.insert(tab.id, (page.navigation_seq, sample));
+                if !samples.is_empty() {
+                    previous.insert(tab.id, (page.navigation_seq, samples));
                 }
             }
             glib::ControlFlow::Continue
@@ -1612,6 +1625,10 @@ fn finish_media_command(engine: &mut JsEngine, result: media::MediaResult) {
             engine.fail_media_seek(node, id);
             return;
         }
+        media::MediaResult::LoadFailed(node) => {
+            let _ = engine.dispatch_ui_event(node, UiEvent { kind: "error", bubbles: false, cancelable: false });
+            return;
+        }
     };
     let outcome = match &result.result {
         Ok(()) => Ok(()),
@@ -1625,12 +1642,16 @@ fn finish_media_command(engine: &mut JsEngine, result: media::MediaResult) {
 #[cfg(feature = "media")]
 #[derive(Default)]
 struct LiveCaptions {
-    request: Option<Arc<media::Request>>,
-    last_frame: Option<Arc<donnatella_render::webvtt::CaptionFrame>>,
+    players: BTreeMap<NodeId, LiveVideo>,
     document_styles: donnatella_render::webvtt::CueStyleSheet,
-    styled_video: Option<NodeId>,
-    video_styles: Arc<donnatella_render::webvtt::CueStyleSheet>,
     style_viewport: Option<(f64, Option<f64>)>,
+}
+
+#[cfg(feature = "media")]
+struct LiveVideo {
+    request: Arc<media::Request>,
+    last_frame: Option<Arc<donnatella_render::webvtt::CaptionFrame>>,
+    video_styles: Option<Arc<donnatella_render::webvtt::CueStyleSheet>>,
     completed_seek: Option<u64>,
 }
 
@@ -1644,31 +1665,62 @@ impl LiveCaptions {
             self.style_viewport = Some(size);
         }
         // Recheck the originating selector after DOM edits, even when the CSS is unchanged.
-        self.styled_video = None;
+        for player in self.players.values_mut() {
+            player.video_styles = None;
+        }
+    }
+
+    fn update_clock(&mut self, engine: &mut JsEngine, node: NodeId, sample: Option<media::ClockSample>,
+        tab_id: usize, navigation: u64)
+    {
+        let sample = sample.filter(|sample| sample.request.current(&engine.host.doc.borrow()).is_some());
+        if self.players.get(&node).is_some_and(|player| {
+            sample.as_ref().is_none_or(|sample| !Arc::ptr_eq(&player.request, &sample.request))
+        }) {
+            self.players.remove(&node);
+            engine.clear_media_cues(node);
+            let _ = engine.update_media_position(node, None);
+        }
+        let Some(sample) = sample else { return };
+        let player = self.players.entry(node).or_insert_with(|| LiveVideo {
+            request: sample.request.clone(), last_frame: None, video_styles: None, completed_seek: None,
+        });
+        let jumped = sample.completed_seek.is_some() && sample.completed_seek != player.completed_seek;
+        player.completed_seek = sample.completed_seek;
+        let pause = if jumped {
+            engine.seek_media_cues(node, sample.seconds, sample.playing, sample.ended)
+        } else {
+            engine.update_media_cues(node, Some(sample.seconds), sample.playing, sample.ended)
+        };
+        let _ = engine.update_media_position(node, Some(donnatella_js::MediaPosition {
+            seconds: sample.seconds, duration: sample.duration, seekable: sample.seekable,
+            ready_state: sample.ready_state, playing: sample.playing, ended: sample.ended,
+            completed_seek: sample.completed_seek,
+        }));
+        if pause.unwrap_or(false) {
+            inbox().lock().unwrap().push(InboxMsg::PauseForCue { tab_id, navigation, request: sample.request });
+        }
     }
 
     fn publish(&mut self, engine: &mut JsEngine, tab_id: usize, navigation: u64) {
-        let Some(request) = &self.request else { return };
-        if request.current(&engine.host.doc.borrow()).is_none() {
-            return;
-        }
-        let Ok(mut frame) = engine.media_caption_frame(request.node) else { return };
-        if !frame.cues.is_empty() {
-            if self.styled_video != Some(request.node) {
-                let styles = self.document_styles.for_video(&engine.host.doc.borrow(), request.node);
-                if *self.video_styles != styles {
-                    self.video_styles = Arc::new(styles);
-                }
-                self.styled_video = Some(request.node);
+        for (&node, player) in &mut self.players {
+            if player.request.current(&engine.host.doc.borrow()).is_none() {
+                continue;
             }
-            frame.document_styles = self.video_styles.clone();
-        }
-        if self.last_frame.as_deref() != Some(&frame) {
-            let frame = Arc::new(frame);
-            self.last_frame = Some(frame.clone());
-            inbox().lock().unwrap().push(InboxMsg::MediaCaptions {
-                tab_id, navigation, request: request.clone(), frame,
-            });
+            let Ok(mut frame) = engine.media_caption_frame(node) else { continue };
+            if !frame.cues.is_empty() {
+                let styles = player.video_styles.get_or_insert_with(|| Arc::new(
+                    self.document_styles.for_video(&engine.host.doc.borrow(), node)
+                ));
+                frame.document_styles = styles.clone();
+            }
+            if player.last_frame.as_deref() != Some(&frame) {
+                let frame = Arc::new(frame);
+                player.last_frame = Some(frame.clone());
+                inbox().lock().unwrap().push(InboxMsg::MediaCaptions {
+                    tab_id, navigation, request: player.request.clone(), frame,
+                });
+            }
         }
     }
 }
@@ -1703,7 +1755,7 @@ struct RenderRequest {
 enum PageCmd {
     Render(RenderRequest),
     #[cfg(feature = "media")]
-    MediaClock(Option<media::ClockSample>, bool, Vec<media::MediaResult>),
+    MediaClock(Vec<(NodeId, Option<media::ClockSample>)>, Vec<media::MediaResult>),
     #[cfg(feature = "media")]
     MediaResult(media::MediaResult),
     FragmentUrl(String),
@@ -2003,39 +2055,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     #[cfg(feature = "media")]
-                    Ok(PageCmd::MediaClock(sample, restart, results)) => {
-                        // Settle the promises before playing listeners can interrupt a
-                        // later play. Promise reactions run after the clock and events.
+                    Ok(PageCmd::MediaClock(changes, results)) => {
+                        // Settle promises before dispatching playing listeners.
                         for result in results {
                             finish_media_command(&mut engine, result);
                         }
-                        if restart || sample.is_none() {
-                            let _ = engine.update_media_cues(donnatella_dom::DOCUMENT_NODE, None, false, false);
-                            if let Some(prior) = captions.request.take() {
-                                let _ = engine.update_media_position(prior.node, None);
-                            }
-                            captions.last_frame = None;
-                            captions.styled_video = None;
-                            captions.completed_seek = None;
-                        }
-                        if let Some(sample) = sample {
-                            if sample.request.current(&engine.host.doc.borrow()).is_some() {
-                                captions.request = Some(sample.request.clone());
-                                let jumped = sample.completed_seek.is_some() && sample.completed_seek != captions.completed_seek;
-                                captions.completed_seek = sample.completed_seek;
-                                let pause = if jumped {
-                                    engine.seek_media_cues(sample.request.node, sample.seconds, sample.playing, sample.ended)
-                                } else {
-                                    engine.update_media_cues(sample.request.node, Some(sample.seconds), sample.playing, sample.ended)
-                                };
-                                let _ = engine.update_media_position(sample.request.node, Some(donnatella_js::MediaPosition {
-                                    seconds: sample.seconds, duration: sample.duration, seekable: sample.seekable,
-                                    playing: sample.playing, ended: sample.ended, completed_seek: sample.completed_seek,
-                                }));
-                                if pause.unwrap_or(false) {
-                                    inbox().lock().unwrap().push(InboxMsg::PauseForCue { tab_id, navigation, request: sample.request });
-                                }
-                            }
+                        for (node, sample) in changes {
+                            captions.update_clock(&mut engine, node, sample, tab_id, navigation);
                         }
                         let _ = engine.pump_timers();
                         captions.publish(&mut engine, tab_id, navigation);
@@ -2366,6 +2392,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             for command in engine.take_media_commands() {
                 inbox().lock().unwrap().push(InboxMsg::ScriptMedia { tab_id, navigation, command });
             }
+            inbox().lock().unwrap().push(InboxMsg::AutoloadMedia { tab_id, navigation });
             captions.publish(&mut engine, tab_id, navigation);
         }
         report_scripted_form(&engine, &submissions, tab_id, navigation);
@@ -3081,6 +3108,16 @@ fn media_bounds(page: &Rc<RefCell<PageState>>, node: NodeId) -> [f64; 4] {
         }
     }
     [0.0; 4]
+}
+
+#[cfg(feature = "media")]
+fn autoload_media(tab: &Tab, navigation: u64) {
+    for (request, policy) in with_document(&tab.page, |doc| media::autoload(doc)).unwrap_or_default() {
+        let request = Arc::new(request);
+        if tab.webview.begin_automatic_media(&request, policy) {
+            load_media(tab.id, navigation, request);
+        }
+    }
 }
 
 #[cfg(feature = "media")]

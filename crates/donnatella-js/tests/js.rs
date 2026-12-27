@@ -3940,7 +3940,7 @@ fn media_seek_updates_active_cues_and_reports_only_the_destination() {
         video.onseeked = () => events.push("seeked " + track.activeCues[0].id);
     "#).unwrap();
     let mut position = donnatella_js::MediaPosition {
-        seconds: 0.5, duration: Some(8.0), seekable: Some((0.0, 8.0)), playing: true,
+        seconds: 0.5, duration: Some(8.0), seekable: Some((0.0, 8.0)), ready_state: 4, playing: true,
         ..Default::default()
     };
     engine.update_media_cues(video, Some(position.seconds), true, false).unwrap();
@@ -3963,4 +3963,30 @@ fn media_seek_updates_active_cues_and_reports_only_the_destination() {
         !video.seeking && video.currentTime === 2.5 &&
         events.sort().join() === "enter new,enter old,exit old,seeked new"
     "#).unwrap().to_boolean());
+}
+
+#[test]
+fn concurrent_media_timelines_keep_independent_active_cues() {
+    let mut engine = engine_with("<video id=a></video><video id=b></video>");
+    let a = engine.host.doc.borrow().get_element_by_id("a").unwrap();
+    let b = engine.host.doc.borrow().get_element_by_id("b").unwrap();
+    engine.eval(r#"
+        const videoA = document.getElementById("a"), videoB = document.getElementById("b");
+        const trackA = videoA.addTextTrack("captions"), trackB = videoB.addTextTrack("captions");
+        trackA.mode = trackB.mode = "showing";
+        const cueA = new VTTCue(0, 1, "A"), cueB = new VTTCue(1, 2, "B");
+        trackA.addCue(cueA);
+        trackB.addCue(cueB);
+    "#).unwrap();
+    engine.update_media_cues(a, Some(0.5), false, false).unwrap();
+    engine.update_media_cues(b, Some(1.5), true, false).unwrap();
+    engine.eval("cueA.text = 'Paused A'; cueB.endTime = 3;").unwrap();
+    engine.pump_timers().unwrap();
+    assert_eq!(engine.media_caption_frame(a).unwrap().cues[0].text, "Paused A");
+    assert_eq!(engine.media_caption_frame(b).unwrap().cues[0].text, "B");
+    engine.clear_media_cues(a);
+    assert!(engine.media_caption_frame(a).unwrap().cues.is_empty());
+    assert_eq!(engine.media_caption_frame(b).unwrap().cues[0].text, "B");
+    engine.update_media_cues(a, None, false, false).unwrap();
+    assert!(engine.media_caption_frame(b).unwrap().cues.is_empty());
 }

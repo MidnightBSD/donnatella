@@ -1204,16 +1204,28 @@ handlers allow it. The browser resolves direct `src` and child `source`
 URLs against the document base. A completed fetch is discarded if a newer
 request replaced it or the original element or source changed. The browser feeds downloaded bytes through
 `appsrc`, and composites video frames from `appsink` in the GTK page.
-It honors initial `muted` and `loop` attributes. Playback is stopped
-when leaving the page. Only one player per page is active at a time.
+It honors initial `muted` and `loop` attributes. Each media element has its
+own native player, clock, and caption overlay. Replacing a source or pausing
+one player leaves other players active. Leaving the page stops playback.
+
+The top-level document honors `autoplay`, including when the element has
+`preload="none"`. Without autoplay, `preload="none"` waits for playback or
+a seek. Other preload hints and the default prepare metadata while paused.
+The downloader currently fetches the entire self-contained resource even
+for metadata preload. Automatic loading handles up to four outstanding
+loads per page and prioritizes autoplay over metadata preparation. A
+video-only GTK check verified two simultaneous autoplaying videos with
+independent captions, source replacement, paused metadata preparation,
+poster preservation, and no request for an idle `preload="none"` video.
 
 In the GTK browser's top-level document, scripts can call `play()` and
 `pause()` on media elements with or without native controls. A play promise
 settles when the native pipeline starts or reports a startup failure.
 Pausing aborts pending play promises, and resuming uses the existing player.
-Scripts can read `paused`, `currentTime`, `duration`, and `ended`. Native
-playback dispatches `durationchange`, `loadedmetadata`, `play`, `playing`,
-`pause`, periodic `timeupdate`, and `ended` events. A video-only GTK check
+Scripts can read `paused`, `currentTime`, `duration`, `ended`, and
+`readyState`. Native playback dispatches `durationchange`, `loadedmetadata`,
+`loadeddata`, `canplay`, `canplaythrough`, `play`, `playing`, `pause`,
+periodic `timeupdate`, and `ended` events. A video-only GTK check
 covered a failed fetch, a play canceled before fetching, multiple play
 promises for the same request, pause, resume, and end of playback.
 
@@ -1337,9 +1349,9 @@ check verified built-in colors and file-scoped cue selectors on two
 tracks and confirmed that a CSS import issued no request. A video-only GTK
 check also verified linked document CSS, video selector scoping, screen
 media queries, and an inline style update while paused. Full WPT visual
-reftests still need autoplay and other media and cue behavior. Shared
-`EventTarget` prototype support, a seek control in the native toolbar,
-streaming manifests, and parallel playback remain open.
+reftests still have media and cue rendering gaps. Shared `EventTarget`
+prototype support, a seek control in the native toolbar, and streaming
+manifests remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).

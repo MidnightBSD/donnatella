@@ -321,6 +321,11 @@ impl JsEngine {
         bindings::text_tracks::playback::update(&self.host, Some(sample), &mut self.ctx)
     }
 
+    /// Clear the cue timeline for a removed or replaced native player.
+    pub fn clear_media_cues(&mut self, node: NodeId) {
+        bindings::text_tracks::playback::clear(&self.ctx, node);
+    }
+
     /// Snapshot the currently visible WebVTT cues for a native video overlay.
     pub fn media_caption_frame(&mut self, video: NodeId) -> JsResult<donnatella_render::webvtt::CaptionFrame> {
         bindings::text_tracks::playback::caption_frame(&self.host, video, &mut self.ctx)
