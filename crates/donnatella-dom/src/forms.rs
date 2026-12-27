@@ -168,13 +168,13 @@ impl Document {
             .filter(|name| {
                 matches!(
                     *name,
-                    "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
+                    "button" | "fieldset" | "img" | "input" | "object" | "output" | "select" | "textarea"
                 )
             })
     }
 
     pub fn is_listed_form_control(&self, node: NodeId) -> bool {
-        self.form_associated_name(node).is_some()
+        self.form_associated_name(node).is_some_and(|name| name != "img")
     }
 
     pub fn is_input_type(&self, node: NodeId, kind: &str) -> bool {
@@ -229,17 +229,43 @@ impl Document {
         lookup: impl FnOnce(&str) -> Option<NodeId>,
     ) -> Option<NodeId> {
         self.form_associated_name(control)?;
-        if connected {
+        if connected && self.is_listed_form_control(control) {
             if let Some(id) = self.get_attribute(control, "form") {
                 return lookup(id);
             }
         }
+        self.parser_form_owners.get(&control).copied().or_else(|| self.ancestor_form(control))
+    }
+
+    fn ancestor_form(&self, control: NodeId) -> Option<NodeId> {
         std::iter::successors(self.parent(control), |&node| self.parent(node))
             .find(|&node| self.is_html_element(node, "form"))
     }
 
-    /// The nearest ancestor form, or the form selected by an explicit attribute
-    /// on a connected control. The first matching ID determines association.
+    /// Record an association made by the HTML parser that cannot be inferred from the tree.
+    pub fn associate_parser_form(&mut self, control: NodeId, form: NodeId) {
+        if self.form_associated_name(control).is_some()
+            && !(self.is_listed_form_control(control) && self.has_attribute(control, "form"))
+            && self.ancestor_form(control) != Some(form)
+            && self.tree_root(control) == self.tree_root(form)
+        {
+            self.parser_form_owners.insert(control, form);
+        }
+    }
+
+    pub(crate) fn reset_split_parser_form_owners(&mut self, subtree: NodeId) {
+        if self.parser_form_owners.is_empty() {
+            return;
+        }
+        let mut owners = std::mem::take(&mut self.parser_form_owners);
+        owners.retain(|&control, form| {
+            self.is_in_subtree(control, subtree) == self.is_in_subtree(*form, subtree)
+        });
+        self.parser_form_owners = owners;
+    }
+
+    /// The form selected by an explicit attribute, the HTML parser, or ancestry.
+    /// An explicit attribute uses the first matching ID in the connected tree.
     pub fn form_owner(&self, control: NodeId) -> Option<NodeId> {
         if self.form_associated_name(control).is_none() {
             return None;
@@ -249,8 +275,16 @@ impl Document {
         self.form_owner_with(control, connected, |id| self.form_by_id(id))
     }
 
-    /// Associated controls in tree order, including explicit external owners.
+    /// Listed controls in tree order, including controls outside the form subtree.
     pub fn form_controls(&self, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.associated_form_elements(form).filter(|&node| self.is_listed_form_control(node))
+    }
+
+    pub fn form_images(&self, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.associated_form_elements(form).filter(|&node| self.is_html_element(node, "img"))
+    }
+
+    pub fn associated_form_elements(&self, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let root = self.tree_root(form);
         let connected = root == DOCUMENT_NODE;
         let id = self
@@ -269,6 +303,28 @@ impl Document {
             }
             None
         })
+    }
+
+    pub fn past_form_names(&self, form: NodeId) -> &[(String, NodeId)] {
+        self.past_form_names.get(&form).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn remember_form_name(&mut self, form: NodeId, name: &str, node: NodeId) {
+        let names = self.past_form_names.entry(form).or_default();
+        names.retain(|(previous, _)| previous != name);
+        names.push((name.to_owned(), node));
+    }
+
+    pub(crate) fn prune_past_form_names(&mut self) {
+        if self.past_form_names.is_empty() {
+            return;
+        }
+        let mut forms = std::mem::take(&mut self.past_form_names);
+        forms.retain(|&form, names| {
+            names.retain(|&(_, element)| self.form_owner(element) == Some(form));
+            !names.is_empty()
+        });
+        self.past_form_names = forms;
     }
 
     pub fn output_default_value(&self, node: NodeId) -> String {

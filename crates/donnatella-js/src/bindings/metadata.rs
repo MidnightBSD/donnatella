@@ -508,7 +508,9 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             continue;
         }
         let prototype = &prototypes[interface as usize];
-        if interface == Interface::Input {
+        if interface == Interface::Form {
+            super::install_form_prototype(prototype, ctx)?;
+        } else if interface == Interface::Input {
             super::validation::install_input_prototype(prototype, ctx)?;
             super::input_numeric::install(prototype, ctx)?;
             super::picker::install(prototype, interface, ctx)?;

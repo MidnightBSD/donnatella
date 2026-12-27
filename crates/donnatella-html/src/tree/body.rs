@@ -348,13 +348,17 @@ impl TreeBuilder {
                 }
             }
             "form" => {
-                let in_template = !self.template_modes.is_empty();
-                if (self.form.is_some() || in_template) && self.in_scope(&["form"]) {
-                    self.generate_implied_end_tags(None);
-                    self.pop_until("form");
-                    if !in_template {
-                        self.form = None;
+                if !self.template_modes.is_empty() {
+                    if self.in_scope(&["form"]) {
+                        self.generate_implied_end_tags(None);
+                        self.pop_until("form");
                     }
+                } else if let Some(form) = self.form.take().filter(|form| {
+                    self.stack.iter().rev().take_while(|&&node| node == *form || !self.is_scope_boundary(node))
+                        .any(|&node| node == *form)
+                }) {
+                    self.generate_implied_end_tags(None);
+                    self.stack.retain(|&node| node != form);
                 }
             }
             "p" => {

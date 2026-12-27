@@ -210,6 +210,7 @@ fn document_builder(input: &str, parser_mode: ParserMode, scripting: bool) -> Tr
         pending_table_text: String::new(),
         template_modes: Vec::new(),
         parser_mode,
+        fragment: false,
         select_fragment: false,
         seen_doctype: bool::default(),
     }
@@ -265,6 +266,8 @@ pub fn parse_fragment_into(
     let first_parsed_node = doc.node_count();
     let context = doc.create_element(context_name, Namespace::Html);
     let in_template = context_name == "template";
+    let form = std::iter::successors(Some(parent), |&node| doc.parent(node))
+        .find(|&node| doc.is_html_element(node, "form"));
     let taken = std::mem::replace(doc, Document::new());
     let mut b = TreeBuilder {
         doc: taken,
@@ -276,12 +279,13 @@ pub fn parse_fragment_into(
         text_tag: String::new(),
         ignore_text_line_feed: false,
         head: None,
-        form: None,
+        form,
         frameset_ok: false,
         foster: false,
         pending_table_text: String::new(),
         template_modes: if in_template { vec![InsertionMode::InTemplate] } else { Vec::new() },
         parser_mode: ParserMode::Html5,
+        fragment: true,
         select_fragment: context_name == "select",
         seen_doctype: true,
     };
@@ -313,6 +317,7 @@ pub struct TreeBuilder {
     /// Current insertion mode for each open HTML template.
     pub template_modes: Vec<InsertionMode>,
     pub parser_mode: ParserMode,
+    fragment: bool,
     select_fragment: bool,
     pub seen_doctype: bool,
 }
@@ -596,6 +601,9 @@ impl TreeBuilder {
     pub fn insert_node(&mut self, id: NodeId) {
         let (parent, before) = self.insertion_location();
         self.doc.insert_before(parent, id, before);
+        if let Some(form) = self.form.filter(|_| !self.fragment && self.template_modes.is_empty()) {
+            self.doc.associate_parser_form(id, form);
+        }
     }
 
     pub fn insert_text(&mut self, s: &str) {

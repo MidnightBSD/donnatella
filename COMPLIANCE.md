@@ -1611,8 +1611,20 @@ matched 23. Both new matches cover border gaps.
   moving fixtures passed. A pinned option fixture expects a moved selected
   option to override a selected option later in the destination list. The
   implementation follows the current HTML Standard's last-selected rule.
-  Parser-associated form ownership and the wider rendering and browsing
-  context effects of moves still need coverage.
+  The wider rendering and browsing context effects of moves still need coverage.
+- The HTML parser preserves form ownership when table parsing places
+  associated controls and images outside their form's subtree. Moving the
+  form and its controls together preserves the association. Moving them
+  apart recalculates ownership. HTML fragment parsing starts from the
+  context's nearest form. Submission, reset, `form.elements`, indexed
+  access, and named properties use those associations. Named image access
+  stays available without adding images to `form.elements`. Past names
+  remain valid until the element changes forms. Named properties can shadow
+  built-ins such as `submit` and `reset`. The headless WPT run at revision
+  `078ddfbdf` passed all 21 named-property cases across three fixtures and 24 of 28
+  `form-owner-after-move.html` cases after adapting the append helper. The four
+  remaining cases require Shadow DOM. GTK verified submission and reset for
+  table-associated controls in the main document and a same-origin iframe.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

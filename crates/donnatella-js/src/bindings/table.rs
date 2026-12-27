@@ -246,15 +246,18 @@ enum Collection {
     SelectedOptions,
     Labels,
     Forms,
+    FormElement,
     FormControls,
     FieldsetControls,
     NamedFormControls(String),
+    NamedFormImages(String),
     Classes(Vec<String>),
 }
 
 enum CollectionProperty {
     Node(NodeId),
-    RadioList(String),
+    FormName(String, NodeId),
+    RadioList(Collection),
 }
 
 fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
@@ -271,7 +274,7 @@ fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
 
 impl Collection {
     fn is_node_list(&self) -> bool {
-        matches!(self, Self::Labels | Self::NamedFormControls(_))
+        matches!(self, Self::Labels | Self::NamedFormControls(_) | Self::NamedFormImages(_))
     }
 
     fn writable_indices(&self) -> bool {
@@ -282,7 +285,10 @@ impl Collection {
         if matches!(self, Self::Labels) {
             return doc.labels_for(root);
         }
-        if matches!(self, Self::FormControls | Self::NamedFormControls(_)) {
+        if let Self::NamedFormImages(name) = self {
+            return doc.form_images(root).filter(|&node| collection_name_matches(doc, node, name)).collect();
+        }
+        if matches!(self, Self::FormElement | Self::FormControls | Self::NamedFormControls(_)) {
             return doc.form_controls(root).filter(|&node| {
                 !doc.is_input_type(node, "image") && match self {
                     Self::NamedFormControls(name) => collection_name_matches(doc, node, name),
@@ -371,8 +377,14 @@ impl CollectionBinding {
         if let Some(collection) = target.downcast_ref::<Self>() {
             return collection.clone();
         }
-        let data = target.downcast_ref::<ElementData>().expect("select proxy data");
-        Self { cap: ElCap::from_data(&data).capture(), kind: Collection::SelectElement }
+        let data = target.downcast_ref::<ElementData>().expect("indexed element proxy data");
+        let cap = ElCap::from_data(&data);
+        let kind = if cap.host.doc.borrow().is_html_element(cap.node, "form") {
+            Collection::FormElement
+        } else {
+            Collection::SelectElement
+        };
+        Self { cap: cap.capture(), kind }
     }
 
     fn members(&self) -> Vec<NodeId> {
@@ -389,9 +401,28 @@ impl CollectionBinding {
         let doc = cap.host.doc.borrow();
         let mut matches = self.kind.members(&doc, cap.node).into_iter()
             .filter(|&node| collection_name_matches(&doc, node, name));
+        if matches!(self.kind, Collection::FormElement) {
+            if let Some(first) = matches.next() {
+                return Some(if matches.next().is_some() {
+                    CollectionProperty::RadioList(Collection::NamedFormControls(name.to_owned()))
+                } else {
+                    CollectionProperty::FormName(name.to_owned(), first)
+                });
+            }
+            let mut images = doc.form_images(cap.node).filter(|&node| collection_name_matches(&doc, node, name));
+            if let Some(first) = images.next() {
+                return Some(if images.next().is_some() {
+                    CollectionProperty::RadioList(Collection::NamedFormImages(name.to_owned()))
+                } else {
+                    CollectionProperty::FormName(name.to_owned(), first)
+                });
+            }
+            return doc.past_form_names(cap.node).iter().find(|(past, _)| past == name)
+                .map(|&(_, node)| CollectionProperty::Node(node));
+        }
         let first = matches.next()?;
         if allow_radio_list && matches!(self.kind, Collection::FormControls) && matches.next().is_some() {
-            return Some(CollectionProperty::RadioList(name.to_owned()));
+            return Some(CollectionProperty::RadioList(Collection::NamedFormControls(name.to_owned())));
         }
         Some(CollectionProperty::Node(first))
     }
@@ -404,7 +435,14 @@ impl CollectionBinding {
     ) -> JsResult2<JsValue> {
         match property {
             Some(CollectionProperty::Node(node)) => node_to_js(&self.cap.resolved().host, node, ctx),
-            Some(CollectionProperty::RadioList(name)) => new_collection(&self.cap.resolved(), Collection::NamedFormControls(name), ctx),
+            Some(CollectionProperty::FormName(name, node)) => {
+                let cap = self.cap.resolved();
+                cap.host.doc.borrow_mut().remember_form_name(cap.node, &name, node);
+                node_to_js(&cap.host, node, ctx)
+            }
+            Some(CollectionProperty::RadioList(kind)) if matches!(self.kind, Collection::FormElement) =>
+                cached_form_named_list(&self.cap.resolved(), kind, ctx),
+            Some(CollectionProperty::RadioList(kind)) => new_collection(&self.cap.resolved(), kind, ctx),
             None => Ok(missing),
         }
     }
@@ -419,6 +457,8 @@ struct CollectionInterface {
     radio_list_prototype: JsObject,
     instances: JsWeakMap,
     associated_collections: JsWeakMap,
+    form_named_lists: JsWeakMap,
+    form_builtin_properties: JsWeakMap,
     reflect: JsObject,
 }
 
@@ -445,6 +485,8 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         PropertyDescriptor::builder().get(get).set(set).enumerable(true).configurable(true).build(), ctx)?;
     let instances = JsWeakMap::new(ctx);
     let associated_collections = JsWeakMap::new(ctx);
+    let form_named_lists = JsWeakMap::new(ctx);
+    let form_builtin_properties = JsWeakMap::new(ctx);
     let reflect = JsObject::with_null_proto();
     let built_in = ctx.global_object().get(js_string!("Reflect"), ctx)?.as_object().expect("Reflect");
     for name in ["get", "getOwnPropertyDescriptor", "set", "deleteProperty", "defineProperty"] {
@@ -453,7 +495,7 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         reflect.create_data_property_or_throw(key, function, ctx)?;
     }
     ctx.insert_data(CollectionInterface { prototype, options_prototype, node_list_prototype, form_collection_prototype,
-        radio_list_prototype, instances, associated_collections, reflect });
+        radio_list_prototype, instances, associated_collections, form_named_lists, form_builtin_properties, reflect });
     Ok(())
 }
 
@@ -619,7 +661,7 @@ fn form_collection_named_item(this: &JsValue, args: &[JsValue], ctx: &mut Contex
 
 fn radio_list_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<CollectionBinding> {
     let data = collection_receiver(this, true, ctx)?;
-    if !matches!(data.kind, Collection::NamedFormControls(_)) {
+    if !matches!(data.kind, Collection::NamedFormControls(_) | Collection::NamedFormImages(_)) {
         return Err(JsNativeError::typ().with_message("Invalid RadioNodeList receiver").into());
     }
     Ok(data)
@@ -700,6 +742,30 @@ fn associated_collection(element: &JsObject, cap: &ElCap, kind: Collection, ctx:
     Ok(list)
 }
 
+fn cached_form_named_list(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
+    let key = match &kind {
+        Collection::NamedFormControls(name) => js_string!(format!("controls:{name}")),
+        Collection::NamedFormImages(name) => js_string!(format!("images:{name}")),
+        _ => unreachable!("named form lists only"),
+    };
+    let form = element_obj(&cap.host, cap.node, ctx)?;
+    let cache = ctx.get_data::<CollectionInterface>().expect("collection interface").form_named_lists.clone();
+    let lists = if let Some(lists) = cache.get(&form, ctx)?.as_object() {
+        lists
+    } else {
+        let lists = JsObject::with_null_proto();
+        cache.set(&form, lists.clone().into(), ctx)?;
+        lists
+    };
+    let cached = lists.get(key.clone(), ctx)?;
+    if !cached.is_undefined() {
+        return Ok(cached);
+    }
+    let list = new_collection(cap, kind, ctx)?;
+    lists.create_data_property_or_throw(key, list.clone(), ctx)?;
+    Ok(list)
+}
+
 fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
     let data = CollectionBinding {
         cap: cap.capture(),
@@ -710,7 +776,7 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
         Collection::SelectOptions => &interface.options_prototype,
         Collection::Labels => &interface.node_list_prototype,
         Collection::FormControls => &interface.form_collection_prototype,
-        Collection::NamedFormControls(_) => &interface.radio_list_prototype,
+        Collection::NamedFormControls(_) | Collection::NamedFormImages(_) => &interface.radio_list_prototype,
         _ => &interface.prototype,
     };
     let target = JsObject::from_proto_and_data(prototype.clone(), data);
@@ -718,6 +784,16 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
 }
 
 pub(super) fn indexed_proxy(target: JsObject, ctx: &mut Context) -> JsResult2<JsObject> {
+    if target.is::<ElementData>() && matches!(CollectionBinding::for_target(&target).kind, Collection::FormElement) {
+        // The shared element wrapper installs some built-ins directly on the
+        // object. Form names must still take precedence over those properties.
+        let properties = JsObject::with_null_proto();
+        for key in target.own_property_keys(ctx)? {
+            properties.create_data_property_or_throw(key, true, ctx)?;
+        }
+        let builtins = ctx.get_data::<CollectionInterface>().expect("collection interface").form_builtin_properties.clone();
+        builtins.set(&target, properties.into(), ctx)?;
+    }
     let proxy: JsObject = JsProxy::builder(target.clone())
         .get(collection_get)
         .has(collection_has)
@@ -754,22 +830,11 @@ fn collection_item(
 fn collection_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let target = args[0].as_object().expect("collection proxy target");
     let key = args[1].to_property_key(ctx)?;
-    if let PropertyKey::Index(index) = key {
+    if let Some(property) = collection_virtual(&target, &key, ctx)? {
         let data = CollectionBinding::for_target(&target);
-        if let Some(node) = data.members().get(index.get() as usize).copied() {
-            return data.value(Some(CollectionProperty::Node(node)), JsValue::undefined(), ctx);
-        }
+        return data.value(Some(property), JsValue::undefined(), ctx);
     }
-    if target.has_property(key.clone(), ctx)? {
-        return reflect_call("get", &args[..3], ctx);
-    }
-    let data = CollectionBinding::for_target(&target);
-    let node = match key {
-        PropertyKey::Index(index) => data.members().get(index.get() as usize).copied().map(CollectionProperty::Node),
-        PropertyKey::String(name) => data.named(&name.to_std_string_escaped(), true),
-        PropertyKey::Symbol(_) => None,
-    };
-    data.value(node, JsValue::undefined(), ctx)
+    reflect_call("get", &args[..3], ctx)
 }
 
 fn collection_has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
@@ -788,13 +853,26 @@ fn collection_has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
 }
 
 fn collection_virtual(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsResult2<Option<CollectionProperty>> {
-    if !matches!(key, PropertyKey::Index(_)) && target.has_property(key.clone(), ctx)? { return Ok(None); }
     let data = CollectionBinding::for_target(target);
     Ok(match key {
         PropertyKey::Index(index) => data.members().get(index.get() as usize).copied().map(CollectionProperty::Node),
-        PropertyKey::String(name) => data.named(&name.to_std_string_escaped(), true),
-        PropertyKey::Symbol(_) => None,
+        PropertyKey::String(name) if !shadows_collection_name(target, &data.kind, key, ctx)? =>
+            data.named(&name.to_std_string_escaped(), true),
+        _ => None,
     })
+}
+
+fn shadows_collection_name(target: &JsObject, kind: &Collection, key: &PropertyKey, ctx: &mut Context) -> JsResult2<bool> {
+    if !matches!(kind, Collection::FormElement) {
+        return target.has_property(key.clone(), ctx);
+    }
+    let properties = form_builtin_properties(target, ctx)?.expect("form proxy metadata");
+    Ok(target.has_own_property(key.clone(), ctx)? && !properties.has_own_property(key.clone(), ctx)?)
+}
+
+fn form_builtin_properties(target: &JsObject, ctx: &mut Context) -> JsResult2<Option<JsObject>> {
+    let builtins = ctx.get_data::<CollectionInterface>().expect("collection interface").form_builtin_properties.clone();
+    Ok(builtins.get(target, ctx)?.as_object())
 }
 
 fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
@@ -804,25 +882,32 @@ fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     let doc = cap.host.doc.borrow();
     let members = data.kind.members(&doc, cap.node);
     let mut keys: Vec<JsValue> = (0..members.len()).map(|i| JsString::from(i.to_string()).into()).collect();
-    let mut names = Vec::<String>::new();
-    for node in members.into_iter().filter(|_| !data.kind.is_node_list() && !matches!(data.kind, Collection::SelectElement)) {
-        for (attribute, allowed) in [("id", true), ("name", doc.element_namespace(node) == Some(&Namespace::Html))] {
-            if allowed {
-                if let Some(name) = doc.get_attribute(node, attribute).filter(|s| !s.is_empty()) {
-                    if !names.iter().any(|n| n == name) { names.push(name.to_string()); }
-                }
-            }
-        }
-    }
+    let names = if matches!(data.kind, Collection::FormElement) {
+        let past = doc.past_form_names(cap.node);
+        doc.associated_form_elements(cap.node).filter(|&node| !doc.is_input_type(node, "image"))
+            .flat_map(|node| [doc.get_attribute(node, "id"), doc.get_attribute(node, "name")].into_iter().flatten()
+                .chain(past.iter().filter(move |(_, element)| *element == node).map(|(name, _)| name.as_str())))
+            .map(str::to_owned).collect::<Vec<_>>()
+    } else if data.kind.is_node_list() || matches!(data.kind, Collection::SelectElement) {
+        Vec::new()
+    } else {
+        members.into_iter().flat_map(|node| [
+            doc.get_attribute(node, "id"),
+            (doc.element_namespace(node) == Some(&Namespace::Html)).then(|| doc.get_attribute(node, "name")).flatten(),
+        ].into_iter().flatten()).map(str::to_owned).collect()
+    };
     drop(doc);
-    drop(data);
-    for name in names {
+    let mut seen = std::collections::HashSet::new();
+    let mut visible_names = std::collections::HashSet::new();
+    for name in names.into_iter().filter(|name| !name.is_empty() && seen.insert(name.clone())) {
         let key: PropertyKey = JsString::from(name).into();
-        if matches!(key, PropertyKey::String(_)) && !target.has_property(key.clone(), ctx)? {
+        if matches!(key, PropertyKey::String(_)) && !shadows_collection_name(&target, &data.kind, &key, ctx)? {
+            visible_names.insert(key.clone());
             keys.push(key.into());
         }
     }
-    keys.extend(target.own_property_keys(ctx)?.into_iter().map(JsValue::from));
+    keys.extend(target.own_property_keys(ctx)?.into_iter()
+        .filter(|key| !visible_names.contains(key)).map(JsValue::from));
     Ok(JsArray::from_iter(keys, ctx).into())
 }
 
@@ -908,7 +993,13 @@ fn collection_define(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
         return Ok(true.into());
     }
     if collection_virtual(&target, &key, ctx)?.is_some() { return Ok(false.into()); }
-    reflect_call("defineProperty", &args[..3], ctx)
+    let result = reflect_call("defineProperty", &args[..3], ctx)?;
+    if result.as_boolean() == Some(true) {
+        if let Some(properties) = form_builtin_properties(&target, ctx)? {
+            properties.delete_property_or_throw(key, ctx)?;
+        }
+    }
+    Ok(result)
 }
 
 fn index_in(doc: &Document, parent: NodeId, child: NodeId, kind: Collection) -> JsValue {

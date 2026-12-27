@@ -131,6 +131,35 @@ fn schedule_selectedcontent_update(host: &Rc<DomHost>, ctx: &mut Context) {
     }, ctx.realm().clone()).into());
 }
 
+fn install_form_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    let bind = |method: ElementGetter| NativeFunction::from_copy_closure(move |this, args, ctx| {
+        let (host, node) = metadata::receiver(this, metadata::Interface::Form, ctx)?;
+        let cap = ElCap::new(host, node);
+        let result = method(this, args, &cap, ctx);
+        schedule_selectedcontent_update(&cap.host, ctx);
+        result
+    });
+    for (name, method) in [
+        ("reset", output::reset as ElementGetter),
+        ("submit", el_form_submit),
+        ("requestSubmit", el_form_request_submit),
+        ("checkValidity", validation::check_form),
+        ("reportValidity", validation::check_form),
+    ] {
+        let function = FunctionObjectBuilder::new(ctx.realm(), bind(method)).name(js_string!(name)).build();
+        prototype.define_property_or_throw(
+            js_string!(name), PropertyDescriptor::builder().value(function)
+                .writable(true).enumerable(true).configurable(true).build(), ctx,
+        )?;
+    }
+    for (name, get) in [("elements", table::form_elements as ElementGetter), ("length", table::form_length)] {
+        let function = FunctionObjectBuilder::new(ctx.realm(), bind(get))
+            .name(js_string!(format!("get {name}"))).build();
+        define_accessor(prototype, name, function.into(), None, ctx)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod identity_tests {
     use super::*;
@@ -557,7 +586,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
                     continue;
                 }
                 let prop = js_property_name(&attr.name);
-                if is_select && matches!(PropertyKey::from(JsString::from(prop.as_str())), PropertyKey::Index(_)) {
+                if (is_select || is_form) && matches!(PropertyKey::from(JsString::from(prop.as_str())), PropertyKey::Index(_)) {
                     continue;
                 }
                 let _ = define_reflected_accessor(&obj, host, node, &attr.name, &prop, ctx);
@@ -607,13 +636,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         add("focus", el_focus)?;
         add("blur", el_blur)?;
         add("click", el_click)?;
-        if is_form {
-            add("reset", output::reset)?;
-            add("submit", el_form_submit)?;
-            add("requestSubmit", el_form_request_submit)?;
-            add("checkValidity", validation::check_form)?;
-            add("reportValidity", validation::check_form)?;
-        }
         if is_canvas {
             add("getContext", crate::canvas::get_context)?;
             use crate::canvas::export;
@@ -696,11 +718,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             || matches!(metadata, Some(metadata::Interface::Object | metadata::Interface::Button | metadata::Interface::Fieldset)) {
             accessor("form", output::form, None)?;
         }
-        if matches!(metadata, Some(metadata::Interface::Form | metadata::Interface::Fieldset)) {
+        if metadata == Some(metadata::Interface::Fieldset) {
             accessor("elements", table::form_elements, None)?;
-        }
-        if is_form {
-            accessor("length", table::form_length, None)?;
         }
         if is_label {
             accessor("control", el_get_labeled_control, None)?;
@@ -831,7 +850,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     if is_select {
         table::install_select_collections(&obj, &cap, ctx)?;
     }
-    let obj = if is_select { table::indexed_proxy(obj, ctx)? } else { obj };
+    let obj = if is_select || is_form { table::indexed_proxy(obj, ctx)? } else { obj };
     if !ctx.has_data::<StableNodes>() {
         ctx.insert_data(StableNodes::default());
     }

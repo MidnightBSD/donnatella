@@ -544,7 +544,7 @@ mod tests {
 
         assert!(forms.edit(&page.host.doc.borrow(), &path, |value| value.push('?')));
         live.apply(&mut page, &forms);
-        page.eval("f.reset(); t.defaultValue = 'script default';").unwrap();
+        page.eval("HTMLFormElement.prototype.reset.call(f); t.defaultValue = 'script default';").unwrap();
         let changed = live.script_values(&page.host.doc.borrow());
         assert_eq!(changed, vec![(path.clone(), "updated?".into(), "script default".into())]);
         live.apply(&mut page, &forms);

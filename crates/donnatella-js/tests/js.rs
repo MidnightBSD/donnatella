@@ -2944,3 +2944,50 @@ fn move_before_preserves_form_state_and_queues_selectedcontent_updates() {
     assert!(engine.eval("sc.children.length === 2 && sc.textContent === 'OneThree'")
         .unwrap().to_boolean());
 }
+
+#[test]
+fn parser_form_owners_and_named_properties_follow_tree_changes() {
+    let mut engine = engine_with(r#"
+        <table id=table><form id=parsed><tr><td id=cell>
+            <input id=i name=field value=initial><img id=picture name=photo>
+            <input name=group type=radio value=a><input name=group type=radio value=b>
+        </td></tr></table></form>
+        <form id=other><input id=explicit form=parsed name=outside></form>
+    "#);
+    let result = engine.eval(r#"
+        const [table, parsed, other, cell, i, picture, explicit] =
+            ['table', 'parsed', 'other', 'cell', 'i', 'picture', 'explicit'].map(id => document.getElementById(id));
+        if (!other || parsed.contains(i) || i.form !== parsed || parsed.field !== i ||
+            parsed[0] !== i || parsed.elements.length !== 4 || parsed.photo !== picture ||
+            parsed.elements.namedItem('photo') !== null || explicit.form !== parsed)
+            throw Error('parser and explicit associations');
+        const group = parsed.group;
+        if (!(group instanceof RadioNodeList) || group !== parsed.group || group.length !== 2)
+            throw Error('live named radio list');
+        group.value = 'b';
+        if (group.value !== 'b') throw Error('named radio value');
+        i.name = 'renamed';
+        if (parsed.field !== i || parsed.renamed !== i) throw Error('past names');
+        other.moveBefore(table, null);
+        if (i.form !== parsed || parsed.photo !== picture || other.photo !== undefined)
+            throw Error('moving a table preserves its associations');
+        other.moveBefore(cell, null);
+        if (i.form !== other || parsed.field !== undefined || parsed.photo !== undefined ||
+            other.photo !== picture || other.renamed !== i || group.length !== 0)
+            throw Error('moving half the association resets its owner');
+        i.setAttribute('form', 'parsed');
+        if (i.form !== parsed || other.renamed !== undefined) throw Error('explicit form owner');
+        i.removeAttribute('form');
+        const named = document.createElement('input');
+        named.name = 'submit';
+        other.appendChild(named);
+        const fragment = document.createElement('div');
+        other.appendChild(fragment);
+        fragment.innerHTML = '<form id=nested><input id=fragment-input></form>';
+        if (fragment.querySelector('form') || fragment.firstChild.form !== other)
+            throw Error('fragment inherits its context form');
+        i.form === other && parsed.outside === explicit && explicit.form === parsed &&
+            other.submit === named && typeof HTMLFormElement.prototype.submit === 'function'
+    "#).unwrap();
+    assert!(result.to_boolean());
+}

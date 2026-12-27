@@ -50,6 +50,8 @@ pub struct Document {
     pub(crate) parsing_selectedcontent: bool,
     pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
     pub(crate) custom_form_errors: BTreeMap<NodeId, String>,
+    pub(crate) parser_form_owners: BTreeMap<NodeId, NodeId>,
+    pub(crate) past_form_names: BTreeMap<NodeId, Vec<(String, NodeId)>>,
     pub(crate) selected_files: BTreeMap<NodeId, std::sync::Arc<[crate::FormFile]>>,
     pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
@@ -106,6 +108,8 @@ impl Document {
             parsing_selectedcontent: false,
             output_states: BTreeMap::new(),
             custom_form_errors: BTreeMap::new(),
+            parser_form_owners: BTreeMap::new(),
+            past_form_names: BTreeMap::new(),
             selected_files: BTreeMap::new(),
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
@@ -267,6 +271,7 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
+            self.reset_split_parser_form_owners(child);
             if let Some(pos) = self.arena[p as usize].children.iter().rposition(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
                 self.textarea_children_changed(p);
@@ -276,6 +281,7 @@ impl Document {
             self.disabled_style_elements = disabled;
         }
         self.arena[child as usize].parent = None;
+        self.prune_past_form_names();
         if let Some(select) = select {
             self.normalize_select(select);
             self.queue_selectedcontent_update(select);
@@ -354,6 +360,7 @@ impl Document {
         self.detach_node(child, false);
         self.arena[child as usize].parent = Some(parent);
         self.arena[parent as usize].children.push(child);
+        self.prune_past_form_names();
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
         let new_select = self.select_affected_by_option_subtree(child);
@@ -392,6 +399,7 @@ impl Document {
         let old_select = self.select_affected_by_option_subtree(child);
         self.detach_node(child, false);
         self.link_child_before(parent, child, ref_node);
+        self.prune_past_form_names();
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
         let new_select = self.select_affected_by_option_subtree(child);
@@ -444,15 +452,19 @@ impl Document {
         }
         let old_parent = self.parent(child).expect("a valid move has an old parent");
         if old_parent == parent && reference == self.next_sibling(child) {
+            self.reset_split_parser_form_owners(child);
+            self.prune_past_form_names();
             return Ok(());
         }
 
         let old_select = self.select_affected_by_option_subtree(child);
         let selectedcontent = self.selectedcontent_move_owners(child);
+        self.reset_split_parser_form_owners(child);
         let siblings = &mut self.arena[old_parent as usize].children;
         let index = siblings.iter().position(|&node| node == child).expect("the old parent owns the node");
         siblings.remove(index);
         self.link_child_before(parent, child, reference);
+        self.prune_past_form_names();
         self.textarea_children_changed(old_parent);
         if parent != old_parent {
             self.textarea_children_changed(parent);
@@ -655,6 +667,11 @@ impl Document {
         }
         for &id in &ids {
             let mapped = nodes[&id];
+            if let Some(names) = source.past_form_names.remove(&id) {
+                self.past_form_names.insert(mapped, names.into_iter().filter_map(|(name, control)| {
+                    nodes.get(&control).map(|&control| (name, control))
+                }).collect());
+            }
             if source.selectedcontent_nodes.remove(&id) {
                 self.selectedcontent_nodes.insert(mapped);
                 source.selectedcontent_snapshots.remove(&id);
@@ -673,6 +690,9 @@ impl Document {
             if source.empty_selects.remove(&id) { self.empty_selects.insert(mapped); }
             if let Some(state) = source.output_states.remove(&id) { self.output_states.insert(mapped, state); }
             if let Some(message) = source.custom_form_errors.remove(&id) { self.custom_form_errors.insert(mapped, message); }
+            if let Some(owner) = source.parser_form_owners.remove(&id).and_then(|owner| nodes.get(&owner)) {
+                self.parser_form_owners.insert(mapped, *owner);
+            }
             if let Some(files) = source.selected_files.remove(&id) { self.selected_files.insert(mapped, files); }
             if let Some(value) = source.dialog_return_values.remove(&id) { self.dialog_return_values.insert(mapped, value); }
         }
@@ -802,6 +822,12 @@ impl Document {
             });
             false
         };
+        if name_lc == "form" && self.is_listed_form_control(id) {
+            self.parser_form_owners.remove(&id);
+        }
+        if matches!(name_lc.as_str(), "form" | "id") {
+            self.prune_past_form_names();
+        }
         if name_lc == "open" && !replaced && self.is_html_element(id, "details") {
             self.queue_details_toggle(id, false, true);
         }
@@ -856,6 +882,9 @@ impl Document {
             let name_lc = name.to_ascii_lowercase();
             if let Some(pos) = attributes.iter().position(|a| a.name == name_lc || a.name == name) {
                 attributes.remove(pos);
+                if matches!(name_lc.as_str(), "form" | "id") {
+                    self.prune_past_form_names();
+                }
                 if name_lc == "type" {
                     self.live_input_values.remove(&id);
                 } else if matches!(name_lc.as_str(), "min" | "max" | "step" | "value")
