@@ -672,6 +672,11 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                     EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),
                 };
+                let track_source = (interface == Interface::Track && attribute == "src").then(|| {
+                    let cap = ElCap::new(host.clone(), node);
+                    let source = super::text_tracks::loading::attribute_source(&cap, attribute);
+                    (cap, source)
+                });
                 {
                     let mut doc = host.doc.borrow_mut();
                     if let Some(value) = value {
@@ -686,6 +691,9 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                 }
                 if interface == Interface::Source {
                     invalidate_image_request(&ElCap::new(host.clone(), node), attribute);
+                }
+                if let Some((cap, source)) = track_source {
+                    super::text_tracks::loading::source_changed(&cap, source, ctx)?;
                 }
                 host.mark_dirty();
                 Ok(JsValue::undefined())

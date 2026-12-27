@@ -1239,16 +1239,22 @@ reflection. The stable `HTMLTrackElement.track` and live, iterable
 followed by tracks created with `addTextTrack()`. Scripts can change
 track mode, look tracks up by ID, remove programmatic tracks, create
 `VTTCue`s, and edit and sort their cues in live cue lists. The player uses
-markup track mode changes to update caption selection. Programmatic cues
-remain in the DOM lists. Parsed-file cue exposure in those lists, track
-load and change events, and playback-driven active cues remain open.
+markup track mode changes to update caption selection. Enabled markup
+tracks and the selected default subtitle or caption track defer loading
+until after the current script task. WebVTT files populate the same live
+cue list with cue IDs, times, and raw WebVTT text. The track element
+reports `readyState` and dispatches `load` or `error`. Changing the source
+clears the existing cue list immediately and discards any pending result
+for the previous source.
 
-At WPT revision `078ddfbdf`, all 67 synchronous track and cue cases across
-27 fixtures passed with a headless assertion shim. These tests avoid
-playback. GTK verified live markup tracks, programmatic cue ordering and
-lookup, and native form submission without playback. Scripted playback,
-runtime media state, autoplay, streaming manifests, parallel playback,
-and seeking controls remain open.
+At WPT revision `078ddfbdf`, 82 track and cue cases across 31 fixtures
+passed with a headless assertion shim. GTK verified a same-origin HTTP
+WebVTT load, cue access, and an error for a response with the wrong MIME
+type. These tests avoid playback. Cross-origin track requests, redirects,
+source-abort event ordering, WebVTT cue settings and `getCueAsHTML()`,
+track-list events, and playback-driven active cues remain open.
+Scripted playback, runtime media state, autoplay, streaming manifests,
+parallel playback, and seeking controls remain open.
 [HTML media elements](https://html.spec.whatwg.org/multipage/media.html)
 [GStreamer playback](https://gstreamer.freedesktop.org/documentation/playback/playbin.html)
 · [WebVTT](https://www.w3.org/TR/webvtt1/).

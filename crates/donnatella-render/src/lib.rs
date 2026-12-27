@@ -27,6 +27,7 @@ use pango::prelude::*;
 use pango::{FontDescription, SCALE};
 use std::collections::HashMap;
 
+pub mod webvtt;
 mod gradient;
 pub mod image;
 pub mod svg;

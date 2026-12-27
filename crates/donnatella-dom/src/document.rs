@@ -34,6 +34,7 @@ pub struct Document {
     arena: Vec<Node>,
     legacy_isindex_inputs: std::collections::BTreeSet<NodeId>,
     legacy_xhtml_transitional: bool,
+    pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_modes: BTreeMap<NodeId, crate::TextTrackMode>,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
@@ -106,6 +107,7 @@ impl Document {
             }],
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
+            text_track_nodes: BTreeSet::new(),
             text_track_modes: BTreeMap::new(),
             template_contents: BTreeMap::new(),
             pending_slot_changes: Vec::new(),
@@ -197,6 +199,9 @@ impl Document {
         });
         if self.is_html_element(id, "selectedcontent") {
             self.selectedcontent_nodes.insert(id);
+        }
+        if self.is_html_element(id, "track") {
+            self.text_track_nodes.insert(id);
         }
         id
     }
@@ -782,6 +787,9 @@ impl Document {
                 self.manual_slot_nodes.insert(mapped, assigned.into_iter().filter_map(|node| nodes.get(&node).copied()).collect());
             }
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
+            if source.text_track_nodes.remove(&id) {
+                self.text_track_nodes.insert(mapped);
+            }
             if let Some(mode) = source.text_track_modes.remove(&id) {
                 self.text_track_modes.insert(mapped, mode);
             }

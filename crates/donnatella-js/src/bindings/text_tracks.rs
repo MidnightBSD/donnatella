@@ -1,5 +1,7 @@
 //! Live text track and cue collections for HTML media elements.
 
+pub(crate) mod loading;
+
 use std::cell::Cell;
 
 use boa_engine::gc::GcRefCell;
@@ -171,6 +173,8 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
         None,
         ctx,
     )?;
+
+    loading::install(&element, ctx)?;
 
     let element_tracks = JsWeakMap::new(ctx);
     let media_lists = JsWeakMap::new(ctx);

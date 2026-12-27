@@ -140,6 +140,7 @@ impl JsEngine {
         let mut ctx = Context::builder()
             .module_loader(module_loader)
             .build()?;
+        host.opaque_origin.set(opaque_origin);
         bindings::install(&host, opaque_origin, &mut ctx)?;
         xhr::install(&host, &mut ctx)?;
         observers::install(&host, &mut ctx)?;
@@ -300,6 +301,7 @@ impl JsEngine {
                 self.ctx.run_jobs()?;
             }
         }
+        let track_count = bindings::text_tracks::loading::pump(&self.host, &mut self.ctx)?;
         let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
             let mut timers = self.host.timers.borrow_mut();
             let now = Instant::now();
@@ -343,7 +345,7 @@ impl JsEngine {
             }
             self.ctx.run_jobs()?;
         }
-        Ok(n + toggle_count)
+        Ok(n + toggle_count + track_count)
     }
 
     /// Re-evaluate registered MediaQueryLists and fire `change` listeners
@@ -783,7 +785,10 @@ impl JsEngine {
             return Some(std::time::Duration::ZERO);
         }
         let now = Instant::now();
-        self.host.timers.borrow().iter().map(|timer| timer.1.saturating_duration_since(now)).min()
+        self.host.timers.borrow().iter()
+            .map(|timer| timer.1.saturating_duration_since(now))
+            .chain(bindings::text_tracks::loading::next_delay(&self.host))
+            .min()
     }
 
     /// Whether a script has requested an animation callback for the next paint.

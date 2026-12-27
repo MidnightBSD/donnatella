@@ -3635,3 +3635,71 @@ fn programmatic_text_track_cues_are_live_sorted_and_reparentable() {
     "#).unwrap();
     assert!(result.to_boolean());
 }
+
+#[test]
+fn text_track_loads_webvtt_into_its_existing_cue_list() {
+    let mut engine = engine_with("<video><track id=t></video><track id=detached>");
+    assert!(engine.eval(r#"
+        const element = document.getElementById('t');
+        const track = element.track;
+        const detached = document.getElementById('detached');
+        const source = text => 'data:text/vtt,' + encodeURIComponent(text);
+        const cue = source('WEBVTT\n\nfirst\n00:00.125 --> 00:01.250\n<b>Example</b>');
+        element.src = cue;
+        detached.src = cue;
+        detached.track.mode = 'hidden';
+        const events = [];
+        element.onload = event => events.push([event.type, event.isTrusted, event.bubbles, element.readyState]);
+        element.onerror = event => events.push([event.type, element.readyState]);
+        element.readyState === HTMLTrackElement.NONE && track.cues === null;
+    "#).unwrap().to_boolean());
+    engine.pump_timers().unwrap();
+    assert!(engine.eval(r#"
+        track.mode = 'hidden';
+        const list = track.cues;
+        const added = new VTTCue(2, 3, 'script');
+        track.addCue(added);
+        element.readyState === element.NONE && detached.readyState === element.NONE;
+    "#).unwrap().to_boolean());
+    engine.pump_timers().unwrap();
+    assert!(engine.eval("element.readyState === 1 && events.length === 0").unwrap().to_boolean());
+
+    engine.pump_timers().unwrap();
+    assert!(engine.eval(r#"
+        const parsed = list.getCueById('first');
+        JSON.stringify(events) === '[["load",true,false,2]]' &&
+          element.readyState === element.LOADED && list === track.cues && list.length === 2 &&
+          parsed instanceof VTTCue && list[0] === parsed && parsed.track === track &&
+          parsed.startTime === .125 && parsed.endTime === 1.25 && parsed.text === '<b>Example</b>';
+    "#).unwrap().to_boolean());
+
+    assert!(engine.eval(r#"
+        element.src = 'data:text/plain,WEBVTT';
+        list.length === 0 && parsed.track === null && added.track === null;
+    "#).unwrap().to_boolean());
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval(r#"
+        element.readyState === element.ERROR && JSON.stringify(events[1]) === '["error",3]' &&
+          list.length === 0;
+    "#).unwrap().to_boolean());
+}
+
+#[test]
+fn text_track_ignores_pending_results_for_replaced_sources() {
+    let mut engine = engine_with("<video><track id=t default></video>");
+    engine.eval(r#"
+        const element = document.getElementById('t');
+        const source = id => 'data:text/vtt,' +
+          encodeURIComponent('WEBVTT\n\n' + id + '\n00:01.000 --> 00:02.000\nCue');
+        const loaded = [];
+        element.addEventListener('load', () => loaded.push(element.track.cues[0].id));
+        element.src = source('old');
+    "#).unwrap();
+    engine.pump_timers().unwrap();
+    assert!(engine.eval(r#"
+        element.src = source('new');
+        element.track.mode === 'showing' && element.readyState === element.NONE;
+    "#).unwrap().to_boolean());
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval("loaded.join() === 'new' && element.track.cues.length === 1").unwrap().to_boolean());
+}

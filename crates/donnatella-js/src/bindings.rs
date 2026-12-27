@@ -5,7 +5,7 @@ mod metadata;
 mod output;
 mod token_list;
 mod table;
-mod text_tracks;
+pub(crate) mod text_tracks;
 mod geometry;
 mod validation;
 mod file_list;
@@ -917,6 +917,7 @@ fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     let name = arg_string(args, 0, ctx)?;
     let value = arg_string(args, 1, ctx)?;
     let cap = &cap.current();
+    let track_source = text_tracks::loading::attribute_source(cap, &name);
     {
         let mut doc = cap.host.doc.borrow_mut();
         doc.set_attribute(cap.node, &name, &value);
@@ -934,6 +935,7 @@ fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     }
     crate::canvas::attribute_changed(cap, &name);
     invalidate_image_request(cap, &name);
+    text_tracks::loading::source_changed(cap, track_source, ctx)?;
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -952,6 +954,7 @@ fn el_set_attribute_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
         return Err(JsNativeError::typ().with_message("setAttributeNS requires an Element").into());
     }
     let is_ordinary = namespace.is_none();
+    let track_source = if is_ordinary { text_tracks::loading::attribute_source(&cap, local) } else { None };
     let mut doc = cap.host.doc.borrow_mut();
     doc.set_attribute_ns(cap.node, donnatella_dom::Attribute {
         name: local.into(), prefix, namespace, value,
@@ -967,6 +970,7 @@ fn el_set_attribute_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
         crate::canvas::attribute_changed(&cap, local);
         invalidate_image_request(&cap, local);
     }
+    text_tracks::loading::source_changed(&cap, track_source, ctx)?;
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -995,6 +999,7 @@ fn el_has_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
 fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
     let cap = &cap.current();
+    let track_source = text_tracks::loading::attribute_source(cap, &name);
     if cap.host.doc.borrow_mut().remove_attribute(cap.node, &name) {
         if let Some(kind) = name.to_ascii_lowercase().strip_prefix("on") {
             cap.host.clear_element_handler(cap.node, kind);
@@ -1002,6 +1007,7 @@ fn el_remove_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
         donnatella_css::color_input_attribute_changed(&mut cap.host.doc.borrow_mut(), cap.node, &name);
         crate::canvas::attribute_changed(cap, &name);
         invalidate_image_request(cap, &name);
+        text_tracks::loading::source_changed(cap, track_source, ctx)?;
     }
     cap.host.mark_dirty();
     Ok(JsValue::undefined())

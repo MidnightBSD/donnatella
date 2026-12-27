@@ -53,6 +53,15 @@ impl TextTrackMode {
 }
 
 impl Document {
+    pub fn text_track_elements(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.text_track_nodes.iter().copied()
+    }
+
+    pub fn text_track_parent(&self, track: NodeId) -> Option<NodeId> {
+        self.parent(track)
+            .filter(|&node| self.is_html_element(node, "audio") || self.is_html_element(node, "video"))
+    }
+
     pub fn media_tracks(&self, media: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         self.children(media)
             .iter()

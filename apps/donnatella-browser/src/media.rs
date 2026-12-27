@@ -120,7 +120,7 @@ pub(crate) fn request(doc: &Document, node: NodeId) -> Option<Request> {
         muted: doc.has_attribute(node, "muted"),
         looped: doc.has_attribute(node, "loop"),
         caption_url: if !embedded && kind == Kind::Video {
-            captions::default_track(doc, node, &origin)
+            captions::default_track(doc, node)
         } else {
             None
         },
