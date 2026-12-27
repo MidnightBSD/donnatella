@@ -33,7 +33,7 @@ fn main() {
         .filter_map(|&s| doc.get_attribute(s, "src").map(|x| x.to_string())).collect();
     println!("{} external scripts", script_srcs.len());
 
-    let mut engine = donnatella_js::JsEngine::with_loader(doc, Some(Box::new(|u: &str| {
+    let mut engine = donnatella_js::JsEngine::with_loader(doc, Some(std::rc::Rc::new(|u: &str| {
         match donnatella_net::fetch(u) { Ok(r) => Some(r.body), Err(_) => None }
     }))).expect("engine");
     println!("running scripts...");
