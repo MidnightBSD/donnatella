@@ -32,6 +32,7 @@ mod fragment;
 mod frames;
 mod frame_scroll;
 mod iframe_loading;
+mod nested_iframes;
 mod image_map;
 mod lazy_images;
 mod link_focus;
@@ -2922,7 +2923,7 @@ fn resume_lazy_images(page: &Rc<RefCell<PageState>>, scrolled: &ScrolledWindow) 
         let mut changed = state.lazy_images.resume_near_viewport(viewport);
         changed |= state.lazy_iframes.resume_near_viewport(viewport);
         for frames in [&state.frames, &state.iframe_frames] {
-            changed |= lazy_images::resume_child_images(&mut frames.lock().unwrap(), viewport);
+            changed |= lazy_images::resume_child_loads(&mut frames.lock().unwrap(), viewport);
         }
         changed
     };

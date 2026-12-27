@@ -622,6 +622,7 @@ mod tests {
                 src: None,
                 srcdoc: Some("<a href='#target'>jump</a>".into()),
                 base_url: "https://example.test/".into(),
+                sandbox: None,
             }],
         };
         let mut state = State::default();

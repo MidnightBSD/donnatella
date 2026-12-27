@@ -1343,8 +1343,19 @@ in GTK using loopback assets and a local harness. They covered nearby,
 distant, and nested scrollports, case-insensitive lazy loading, switching
 to eager, and load-event order. A loopback smoke test also checked
 replacement URLs, base retention, `srcdoc` precedence, and a cross-origin
-child. Nested lazy iframe navigation, script access to the pending child
-context, and the full asynchronous navigation lifecycle remain open.
+child.
+
+The recursive frame renderer also defers nested iframe requests. It checks
+the presented viewport and overflow clips at each ancestor before queuing
+a load. If an outer frame is offscreen, its lazy descendants wait even
+when their own immediate viewport would show them. Each pending request is
+scoped to the ancestor navigation that produced its layout. An iframe
+owned by a live child document delivers its element load event to that
+document. GTK loopback tests verified request order and pixels across
+three nested viewport levels, including a cross-origin descendant and an
+eager descendant in a script-disabled frame. Deeper documents still use
+the static renderer. Nested JavaScript runtimes, script access to pending
+contexts, and the full asynchronous navigation lifecycle remain open.
 
 ## HTML audio and video
 

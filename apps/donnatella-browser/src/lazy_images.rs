@@ -1,4 +1,4 @@
-//! Resumption of deferred image requests near the visible document viewport.
+//! Resumption of deferred image and iframe requests near visible viewports.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -6,11 +6,19 @@ use std::sync::Arc;
 use donnatella_dom::NodeId;
 use donnatella_layout::{BoxKind, BoxNode};
 
+use crate::embedded::{ChildPaint, EmbeddedDocument};
 use crate::frame_scroll::Rect;
 use crate::frames::FrameState;
 
 pub(crate) type VisibleImages = HashMap<NodeId, String>;
-pub(crate) type ChildVisibility = HashMap<NodeId, (Arc<()>, VisibleImages)>;
+pub(crate) type ChildVisibility = HashMap<NodeId, ChildRequests>;
+
+#[derive(Clone)]
+pub(crate) struct ChildRequests {
+    pub(crate) token: Arc<()>,
+    pub(crate) images: VisibleImages,
+    pub(crate) iframes: HashSet<u64>,
+}
 
 // Preload distance in CSS pixels at a document viewport.
 const LOAD_MARGIN: f64 = 256.0;
@@ -66,15 +74,15 @@ fn intersection((x, y, w, h): Rect, (left, top, width, height): Rect) -> Option<
 
 /// Test the last presented frame geometry. Child offsets are independent
 /// of the outer viewport and may change without a new document paint.
-pub(crate) fn resume_child_images(state: &mut FrameState, viewport: Rect) -> bool {
-    let (x, y, width, height) = viewport;
+pub(crate) fn resume_child_loads(state: &mut FrameState, viewport: Rect) -> bool {
+    let (_, _, width, height) = viewport;
     if state.presented != state.generation || width <= 0.0 || height <= 0.0 {
         return false;
     }
     let candidates: HashSet<_> = state
         .content
         .iter()
-        .filter(|frame| !frame.paint.lazy_images.deferred.is_empty())
+        .filter(|frame| has_deferred_loads(&frame.paint, &frame.nested))
         .map(|frame| frame.slot.node)
         .collect();
     if candidates.is_empty() {
@@ -96,12 +104,7 @@ pub(crate) fn resume_child_images(state: &mut FrameState, viewport: Rect) -> boo
                 })
                 .collect()
         };
-    let outer = (
-        x - LOAD_MARGIN,
-        y - LOAD_MARGIN,
-        width + 2.0 * LOAD_MARGIN,
-        height + 2.0 * LOAD_MARGIN,
-    );
+    let outer = with_margin(viewport);
     let mut changed = false;
     for frame in &mut state.content {
         let Some(clip) = bounds
@@ -110,33 +113,119 @@ pub(crate) fn resume_child_images(state: &mut FrameState, viewport: Rect) -> boo
         else {
             continue;
         };
-        let [x, y, width, height] = frame.slot.bounds;
-        if width <= 0.0 || height <= 0.0 {
+        let Some(local) = frame_viewport(
+            clip,
+            frame.slot.bounds,
+            [frame.image.width, frame.image.height],
+            frame.offset,
+        ) else {
             continue;
-        }
-        let sx = f64::from(frame.image.width) / width;
-        let sy = f64::from(frame.image.height) / height;
-        let local = (
-            (clip.0 - x) * sx + frame.offset[0],
-            (clip.1 - y) * sy + frame.offset[1],
-            clip.2 * sx,
-            clip.3 * sy,
-        );
-        changed |= frame.paint.lazy_images.resume_near_viewport(local);
+        };
+        changed |=
+            resume_document_loads(&frame.tree.root, &mut frame.paint, &mut frame.nested, local);
+    }
+    changed
+}
+
+fn with_margin((x, y, width, height): Rect) -> Rect {
+    (
+        x - LOAD_MARGIN,
+        y - LOAD_MARGIN,
+        width + 2.0 * LOAD_MARGIN,
+        height + 2.0 * LOAD_MARGIN,
+    )
+}
+
+fn frame_viewport(
+    clip: Rect,
+    [x, y, width, height]: [f64; 4],
+    pixels: [u32; 2],
+    offset: [f64; 2],
+) -> Option<Rect> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let sx = f64::from(pixels[0]) / width;
+    let sy = f64::from(pixels[1]) / height;
+    Some((
+        (clip.0 - x) * sx + offset[0],
+        (clip.1 - y) * sy + offset[1],
+        clip.2 * sx,
+        clip.3 * sy,
+    ))
+}
+
+fn has_deferred_loads(paint: &ChildPaint, children: &HashMap<NodeId, EmbeddedDocument>) -> bool {
+    !paint.lazy_images.deferred.is_empty()
+        || !paint.lazy_iframes.deferred.is_empty()
+        || children
+            .values()
+            .any(|child| has_deferred_loads(&child.paint, &child.nested))
+}
+
+fn resume_document_loads(
+    root: &BoxNode,
+    paint: &mut ChildPaint,
+    children: &mut HashMap<NodeId, EmbeddedDocument>,
+    viewport: Rect,
+) -> bool {
+    let mut changed = paint.lazy_images.resume_near_viewport(viewport);
+    changed |= paint.lazy_iframes.resume_near_viewport(viewport);
+    let candidates = children
+        .iter()
+        .filter_map(|(&node, child)| {
+            has_deferred_loads(&child.paint, &child.nested).then_some(node)
+        })
+        .collect();
+    let near = with_margin(viewport);
+    for (node, bounds) in replaced_bounds(root, candidates, false) {
+        let Some(clip) = intersection(bounds, near) else {
+            continue;
+        };
+        let child = children.get_mut(&node).expect("candidate child");
+        let Some(slot) = crate::embedded::nested_iframe_bounds(root, node) else {
+            continue;
+        };
+        let Some(local) = frame_viewport(
+            clip,
+            slot,
+            [child.image.width, child.image.height],
+            child.viewport_offset(),
+        ) else {
+            continue;
+        };
+        changed |=
+            resume_document_loads(&child.tree.root, &mut child.paint, &mut child.nested, local);
     }
     changed
 }
 
 pub(crate) fn child_visibility(state: &FrameState) -> ChildVisibility {
+    fn collect(
+        paint: &ChildPaint,
+        nested: &HashMap<NodeId, EmbeddedDocument>,
+        iframes: &mut HashSet<u64>,
+    ) {
+        iframes.extend(paint.lazy_iframes.visible_requests.values().copied());
+        for child in nested.values() {
+            collect(&child.paint, &child.nested, iframes);
+        }
+    }
     state
         .content
         .iter()
         .filter_map(|frame| {
-            let requests = &frame.paint.lazy_images.visible_requests;
-            (!requests.is_empty()).then(|| {
+            let images = &frame.paint.lazy_images.visible_requests;
+            let mut iframes = HashSet::new();
+            collect(&frame.paint, &frame.nested, &mut iframes);
+            (!images.is_empty() || !iframes.is_empty()).then(|| {
                 (
                     frame.slot.node,
-                    (frame.document_token.clone(), requests.clone()),
+                    ChildRequests {
+                        token: frame.document_token.clone(),
+                        images: images.clone(),
+                        iframes,
+                    },
                 )
             })
         })

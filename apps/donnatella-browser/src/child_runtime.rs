@@ -78,6 +78,7 @@ struct Child {
     token: Arc<()>,
     events: child_events::State,
     nested_responses: embedded::NestedResponseCache,
+    nested_iframes: crate::nested_iframes::NestedIframes,
     image_cache: HashMap<String, Option<DecodedImageResource>>,
 }
 
@@ -275,6 +276,7 @@ impl Child {
             token: Arc::default(),
             events,
             nested_responses: embedded::NestedResponseCache::default(),
+            nested_iframes: crate::nested_iframes::NestedIframes::default(),
             image_cache,
         })
     }
@@ -321,7 +323,7 @@ impl Child {
         margins: (Option<&str>, Option<&str>),
         images: Option<&donnatella_net::Client>,
         image_viewport: ImageViewport,
-        visible: Option<&(Arc<()>, HashMap<NodeId, String>)>,
+        visible: Option<&crate::lazy_images::ChildRequests>,
     ) -> Document {
         let mut document = match &mut self.document {
             ChildDocument::Scripted(engine) => {
@@ -330,11 +332,7 @@ impl Child {
                     let _ =
                         engine.dispatch_ui_event(DOCUMENT_NODE, UiEvent::notification("resize"));
                 }
-                if let Some((_, urls)) = visible.filter(|(token, _)| Arc::ptr_eq(token, &self.token)) {
-                    engine.set_visible_lazy_images(urls.clone());
-                } else {
-                    engine.set_visible_lazy_images(HashMap::new());
-                }
+                engine.set_visible_lazy_images(visible.map_or_else(HashMap::new, |requests| requests.images.clone()));
                 if images.is_none() {
                     let _ = engine.pump_timers_until_quiet(50);
                 }
@@ -468,6 +466,9 @@ impl ChildDocuments {
                 let Some(engine) = child.document.engine() else {
                     return child.static_refresh.next_delay();
                 };
+                if engine.host.dirty.get() {
+                    return Some(Duration::ZERO);
+                }
                 let next_frame = engine.has_animation_frames().then_some(Duration::from_millis(16));
                 engine.next_timer_delay().into_iter().chain(next_frame).min()
             })
@@ -676,7 +677,7 @@ impl ChildDocuments {
         images: Option<&donnatella_net::Client>,
         dpr: f64,
         viewport_offset: Option<&(Option<String>, Arc<()>, [f64; 2])>,
-        visible: Option<&(Arc<()>, HashMap<NodeId, String>)>,
+        visible: Option<&crate::lazy_images::ChildRequests>,
     ) -> Option<EmbeddedDocument> {
         let image_viewport = image_viewport(viewport, dpr);
         if let Some((_, token, offset)) = viewport_offset {
@@ -686,6 +687,7 @@ impl ChildDocuments {
                 }
             }
         }
+        let visible = visible.filter(|requests| Arc::ptr_eq(&requests.token, &child.token));
         let document = child.snapshot(viewport, margins, images, image_viewport, visible);
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
@@ -729,6 +731,7 @@ impl ChildDocuments {
             elements: engine.map_or_else(HashMap::new, JsEngine::element_scroll_offsets),
             viewport: viewport_scroll.map(|request| request.offset),
         };
+        child.nested_iframes.begin_paint(visible.map_or_else(Default::default, |requests| requests.iframes.clone()));
         let mut snapshot = embedded::paint_embedded_document(
             document,
             body,
@@ -741,9 +744,29 @@ impl ChildDocuments {
             fetch,
             load,
             &mut child.nested_responses,
+            &mut child.nested_iframes,
+            child.key.scripts.enabled && images.is_some(),
         )?;
         if let (Some(engine), Some(request)) = (engine, viewport_scroll) {
             engine.sync_viewport_scroll(snapshot.viewport_offset(), Some(request.revision));
+        }
+        let completions = child.nested_iframes.take_completed();
+        if let Some(engine) = child.document.engine_mut() {
+            for (node, id) in completions {
+                let current = {
+                    let doc = engine.host.doc.borrow();
+                    doc.is_connected(node) && doc.is_html_element(node, "iframe")
+                        && child.nested_iframes.is_current(node, id, &embedded::NestedSource::for_element(
+                            &doc, node, &embedded::document_base_url(&doc),
+                        ))
+                };
+                if current {
+                    let _ = engine.dispatch_ui_event(node, UiEvent {
+                        kind: "load", bubbles: false, cancelable: false,
+                    });
+                    let _ = engine.pump_jobs();
+                }
+            }
         }
         snapshot.document_token = child.token.clone();
         if child.document.engine().is_some() {
@@ -788,12 +811,15 @@ mod tests {
         let first = render(&mut children, 0);
         let id = first.document.get_element_by_id("target").unwrap();
         assert_eq!(first.document.get_attribute(id, "loaded"), None);
-        let old_visibility = HashMap::from([(1, (first.document_token, HashMap::from([(id, image.into())])))]);
+        let visible = |token| HashMap::from([(1, crate::lazy_images::ChildRequests {
+            token, images: HashMap::from([(id, image.into())]), iframes: Default::default(),
+        })]);
+        let old_visibility = visible(first.document_token);
         children.set_visible_images(1.0, old_visibility);
         let second = render(&mut children, 1);
         assert_eq!(second.document.get_attribute(id, "loaded"), None);
 
-        children.set_visible_images(1.0, HashMap::from([(1, (second.document_token, HashMap::from([(id, image.into())])))]));
+        children.set_visible_images(1.0, visible(second.document_token));
         let loaded = render(&mut children, 1);
         assert_eq!(loaded.document.get_attribute(id, "loaded"), Some("1"));
     }
