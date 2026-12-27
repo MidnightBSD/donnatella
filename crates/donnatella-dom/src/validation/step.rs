@@ -259,6 +259,11 @@ impl Document {
             .is_some_and(NumericType::supports_date)
     }
 
+    pub fn accepts_date_input_value(&self, node: NodeId, value: &str) -> bool {
+        self.numeric_input_type(node) == Some(NumericType::Date)
+            && (value.is_empty() || NumericType::Date.temporal_value(value).is_some())
+    }
+
     pub fn input_date_millis(&self, node: NodeId) -> Option<i64> {
         self.numeric_input_type(node)?
             .parse_date_millis(self.raw_numeric_input_value(node))

@@ -2840,6 +2840,7 @@ enum ControlAction {
     Navigate { request: Submission, target: Option<String> },
     Refresh,
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
+    DatePicker { node: NodeId, value: String },
     Upload { node: NodeId, multiple: bool, accept: Option<String> },
     /// The submission was refused; the text says why.
     Blocked(&'static str),
@@ -2877,6 +2878,8 @@ fn activate_control(
             multiple: doc.has_attribute(node, "multiple"),
             accept: doc.get_attribute(node, "accept").map(str::to_owned),
         };
+    } else if tag == "input" && ty == "date" && form_state::date_picker_allowed(doc, node) {
+        return ControlAction::DatePicker { node, value: state.current_value(doc, node) };
     } else if matches!(tag, "input" | "button") && ty == "reset" {
         if let Some(form) = form_owner(doc, node) {
             state.reset(doc, form);
@@ -2920,6 +2923,27 @@ fn perform_control_action(
                     }
                 });
                 rerender_page(&page);
+            });
+        }
+        ControlAction::DatePicker { node, value } => {
+            let Some((left, top, width, height)) = control_rect(page, node) else { return };
+            let navigation = page.borrow().navigation_seq;
+            let page = Rc::downgrade(page);
+            form_widgets::show_date_picker(widget, left + width / 2.0, top + height, &value, move |value| {
+                let Some(page) = page.upgrade() else { return true };
+                if page.borrow().navigation_seq != navigation {
+                    return true;
+                }
+                let accepted = with_document(&page, |doc| {
+                    if !form_state::date_picker_allowed(doc, node) {
+                        return Some(false);
+                    }
+                    page.borrow_mut().forms.choose_date(doc, node, value)
+                }).unwrap_or(Some(false));
+                if accepted == Some(true) {
+                    rerender_page(&page);
+                }
+                accepted.is_some()
             });
         }
         ControlAction::Upload { node, multiple, accept } => {
@@ -3066,7 +3090,7 @@ fn update_range_drag(
     let committed = released && drag.edited
         && doc.numeric_input_as_number(node).is_some_and(|value| value != drag.initial);
     if committed {
-        forms.commit_range_edit(doc, node);
+        forms.commit_numeric_edit(doc, node);
     }
     edited || committed
 }
@@ -3154,7 +3178,7 @@ fn adjust_range(doc: &mut Document, forms: &mut FormState, node: NodeId, edit: R
     if before.as_ref() == Some(&after) {
         return false;
     }
-    forms.record_range_edit(doc, node, after);
+    forms.record_numeric_edit(doc, node, after);
     true
 }
 
@@ -3173,7 +3197,7 @@ fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4
         let mut state = page.borrow_mut();
         let changed = adjust_range(doc, &mut state.forms, node, edit);
         if changed {
-            state.forms.commit_range_edit(doc, node);
+            state.forms.commit_numeric_edit(doc, node);
         }
         Some(changed)
     }).flatten();
@@ -4050,7 +4074,7 @@ fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, ke
     if doc.is_input_type(node, "range") && !is_disabled(doc, node) {
         if let Some(edit) = range_key_edit(key, range_start) {
             if adjust_range(doc, forms, node, edit) {
-                forms.commit_range_edit(doc, node);
+                forms.commit_numeric_edit(doc, node);
             }
             return Some(ControlAction::Refresh);
         }
@@ -4219,6 +4243,9 @@ fn perform_child_control_action(
         ControlAction::Upload { node, multiple, accept, .. } => {
             choose_child_files(page, widget, source, node, multiple, accept.as_deref(), status);
         }
+        ControlAction::DatePicker { node, value } => {
+            show_child_date_picker(page, widget, source, node, &value);
+        }
         ControlAction::Navigate { request, target } => {
             let sandbox = match source {
                 frames::Focus::Frameset(_) => None,
@@ -4311,6 +4338,68 @@ fn perform_child_control_action(
         _ => {}
     }
     false
+}
+
+fn show_child_date_picker(
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    source: frames::Focus,
+    node: NodeId,
+    value: &str,
+) {
+    let Some(host) = with_document(page, |doc| {
+        frames::InlineTarget::from_document(doc, source.node())
+    }).flatten() else { return };
+    let (x, y, navigation, token) = {
+        let page = page.borrow();
+        let state = page.child_frames(source).lock().unwrap();
+        let Some(frame) = state.child(source.node()).filter(|frame| state.child_was_presented(frame)) else { return };
+        let Some([x, y, width, height]) = frame.control_anchor(node) else { return };
+        (x + width / 2.0, y + height, page.navigation_seq, frame.document_token.clone())
+    };
+    let page = Rc::downgrade(page);
+    let view = widget.downgrade();
+    form_widgets::show_date_picker(widget, x, y, value, move |value| {
+        let (Some(page), Some(widget)) = (page.upgrade(), view.upgrade()) else { return true };
+        if page.borrow().navigation_seq != navigation
+            || !with_document(&page, |doc| {
+                host.resolve(doc) == Some(source.node()) && disclosure_visible(doc, source.node())
+            }).unwrap_or(false)
+        {
+            return true;
+        }
+        let changed = {
+            let page = page.borrow();
+            let mut state = page.child_frames(source).lock().unwrap();
+            if !state.has_child_document(source.node(), &token) {
+                return true;
+            }
+            let Some(frame) = state.child_mut(source.node()) else { return true };
+            if !form_state::date_picker_allowed(&frame.document, node) {
+                return true;
+            }
+            if !frame.document.accepts_date_input_value(node, &value) {
+                return false;
+            }
+            if frame.scripted {
+                None
+            } else {
+                let mut doc = frame.document.clone();
+                frame.forms.apply_to_snapshot(&mut doc, false);
+                frame.forms.choose_date(&mut doc, node, value.clone())
+            }
+        };
+        match changed {
+            None => {
+                offer_child_interaction(&page, source, |_, frame| {
+                    Arc::ptr_eq(&token, &frame.document_token).then_some(child_events::Action::Date { node, value })
+                });
+            }
+            Some(true) => repaint_child_controls(&page, &widget, source),
+            Some(false) => {}
+        }
+        true
+    });
 }
 
 fn handle_click(

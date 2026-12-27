@@ -1529,7 +1529,12 @@ matched 23. Both new matches cover border gaps.
   pinned native range reftest comparisons passed. Both logical sizing
   fixtures passed their five writing-mode cases after using an explicit
   element lookup and clearing the style attribute between cases.
-  Native date pickers remain open.
+  Date inputs have a GTK calendar and an ISO date entry. A valid
+  selection or clear action updates the live value and fires one
+  `input` and one `change` when it changes. GTK verified leap-day
+  selection and submission in the top-level document and in scripted
+  and sandboxed iframes. Native month, week, time, and datetime-local
+  pickers and the script-facing `showPicker()` API remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or

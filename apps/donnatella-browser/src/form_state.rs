@@ -113,6 +113,15 @@ pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
     doc.is_html_element(node, "textarea") || doc.has_numeric_input_value(node)
 }
 
+pub(crate) fn date_picker_allowed(doc: &Document, node: NodeId) -> bool {
+    (node as usize) < doc.node_count()
+        && doc.is_in_subtree(node, DOCUMENT_NODE)
+        && doc.is_input_type(node, "date")
+        && disclosure_visible(doc, node)
+        && !is_disabled(doc, node)
+        && !doc.has_attribute(node, "readonly")
+}
+
 pub(crate) fn initial_value(doc: &Document, node: NodeId) -> String {
     if doc.is_html_element(node, "textarea") {
         doc.textarea_value(node)
@@ -137,7 +146,7 @@ pub(crate) struct FormState {
     pub(crate) output_resets: HashMap<NodePath, String>,
     pub(crate) live_value_resets: HashMap<NodePath, u64>,
     pub(crate) live_value_edits: HashMap<NodePath, u64>,
-    pub(crate) range_commits: HashMap<NodePath, u64>,
+    pub(crate) numeric_commits: HashMap<NodePath, u64>,
     live_value_sequence: u64,
     pub(crate) checked: HashMap<NodePath, bool>,
     pub(crate) disclosure_open: HashMap<NodePath, bool>,
@@ -269,16 +278,30 @@ impl FormState {
         true
     }
 
-    pub(crate) fn record_range_edit(&mut self, doc: &Document, node: NodeId, value: String) {
+    pub(crate) fn record_numeric_edit(&mut self, doc: &Document, node: NodeId, value: String) {
         let path = node_path(doc, node);
         self.record_live_value_edit(doc, node, &path);
         self.values.insert(path, value);
         self.clear_output_resets_for_control(doc, node);
     }
 
-    pub(crate) fn commit_range_edit(&mut self, doc: &Document, node: NodeId) {
+    pub(crate) fn commit_numeric_edit(&mut self, doc: &Document, node: NodeId) {
         self.live_value_sequence += 1;
-        self.range_commits.insert(node_path(doc, node), self.live_value_sequence);
+        self.numeric_commits.insert(node_path(doc, node), self.live_value_sequence);
+    }
+
+    /// A picker selection is a committed user edit of the live date value.
+    pub(crate) fn choose_date(&mut self, doc: &mut Document, node: NodeId, value: String) -> Option<bool> {
+        if !date_picker_allowed(doc, node) || !doc.accepts_date_input_value(node, &value) {
+            return None;
+        }
+        if doc.numeric_input_value(node).as_deref() == Some(value.as_str()) {
+            return Some(false);
+        }
+        doc.set_numeric_input_value(node, &value);
+        self.record_numeric_edit(doc, node, value);
+        self.commit_numeric_edit(doc, node);
+        Some(true)
     }
 
     pub fn edit(&mut self, doc: &Document, path: &[usize], edit: impl FnOnce(&mut String)) -> bool {
@@ -380,7 +403,7 @@ impl FormState {
         self.output_resets.retain(|path, _| keep(path));
         self.live_value_resets.retain(|path, _| keep(path));
         self.live_value_edits.retain(|path, _| keep(path));
-        self.range_commits.retain(|path, _| keep(path));
+        self.numeric_commits.retain(|path, _| keep(path));
         self.live_value_sequence += 1;
         self.live_value_resets.extend(doc.form_controls(form)
             .filter(|&node| keeps_live_value(doc, node))

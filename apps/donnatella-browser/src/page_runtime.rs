@@ -167,7 +167,7 @@ impl LiveForms {
         }
 
         let mut events: Vec<(NodeId, UiEvent)> = Vec::new();
-        let mut range_events: Vec<(NodeId, UiEvent)> = Vec::new();
+        let mut numeric_events: Vec<(NodeId, UiEvent)> = Vec::new();
         {
             let mut doc = engine.host.doc.borrow_mut();
             let new_focus = forms.focus_target(&doc);
@@ -217,8 +217,8 @@ impl LiveForms {
             }
             for path in delta.values.keys() {
                 if let Some(node) = path_to_node(&doc, path) {
-                    if doc.is_input_type(node, "range") {
-                        range_events.push((node, UiEvent::notification("input")));
+                    if doc.is_input_type(node, "range") || doc.is_input_type(node, "date") {
+                        numeric_events.push((node, UiEvent::notification("input")));
                     } else {
                         let before = value_of(&doc, node);
                         self.values.entry(path.clone()).or_insert(before);
@@ -229,10 +229,12 @@ impl LiveForms {
                     }
                 }
             }
-            for (path, revision) in &forms.range_commits {
-                if self.applied.range_commits.get(path) != Some(revision) {
-                    if let Some(node) = path_to_node(&doc, path).filter(|&node| doc.is_input_type(node, "range")) {
-                        range_events.push((node, UiEvent::notification("change")));
+            for (path, revision) in &forms.numeric_commits {
+                if self.applied.numeric_commits.get(path) != Some(revision) {
+                    if let Some(node) = path_to_node(&doc, path)
+                        .filter(|&node| doc.is_input_type(node, "range") || doc.is_input_type(node, "date"))
+                    {
+                        numeric_events.push((node, UiEvent::notification("change")));
                     }
                 }
             }
@@ -291,7 +293,7 @@ impl LiveForms {
             }
         }
         self.applied = forms.clone();
-        for (node, event) in events.into_iter().chain(range_events) {
+        for (node, event) in events.into_iter().chain(numeric_events) {
             let _ = engine.dispatch_ui_event(node, event);
         }
     }
@@ -434,19 +436,48 @@ mod tests {
         let mut forms = FormState::default();
         let mut live = LiveForms::default();
         for value in ["5", "10"] {
-            forms.record_range_edit(&page.host.doc.borrow(), range, value.into());
+            forms.record_numeric_edit(&page.host.doc.borrow(), range, value.into());
             live.apply(&mut page, &forms);
         }
         assert_eq!(text(&mut page, "seen.join()"), "input5,input10");
-        forms.commit_range_edit(&page.host.doc.borrow(), range);
+        forms.commit_numeric_edit(&page.host.doc.borrow(), range);
         live.apply(&mut page, &forms);
         live.apply(&mut page, &forms);
         assert_eq!(text(&mut page, "seen.join()"), "input5,input10,change10");
 
-        forms.record_range_edit(&page.host.doc.borrow(), range, "9".into());
-        forms.commit_range_edit(&page.host.doc.borrow(), range);
+        forms.record_numeric_edit(&page.host.doc.borrow(), range, "9".into());
+        forms.commit_numeric_edit(&page.host.doc.borrow(), range);
         live.apply(&mut page, &forms);
         assert_eq!(text(&mut page, "seen.join()"), "input5,input10,change10,input9,change9");
+    }
+
+    #[test]
+    fn native_date_selection_notifies_once_and_preserves_the_reset_value() {
+        let mut page = engine(
+            "<form id=f><input id=d type=date value=2024-02-28></form>",
+            "var d = document.getElementById('d'), seen = [];
+             for (const type of ['input', 'change', 'keyup'])
+                 d.addEventListener(type, () => seen.push(type + d.value));",
+        );
+        let (form, date, mut snapshot) = {
+            let doc = page.host.doc.borrow();
+            (doc.get_element_by_id("f").unwrap(), doc.get_element_by_id("d").unwrap(), doc.clone())
+        };
+        let mut forms = FormState::default();
+        let mut live = LiveForms::default();
+        assert_eq!(forms.choose_date(&mut snapshot, date, "2024-02-30".into()), None);
+        assert_eq!(snapshot.numeric_input_value(date).as_deref(), Some("2024-02-28"));
+        assert_eq!(forms.choose_date(&mut snapshot, date, "2024-02-29".into()), Some(true));
+        assert_eq!(forms.choose_date(&mut snapshot, date, "2024-02-29".into()), Some(false));
+        live.apply(&mut page, &forms);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.join()"), "input2024-02-29,change2024-02-29");
+        assert_eq!(text(&mut page, "d.defaultValue"), "2024-02-28");
+        forms.reset(&page.host.doc.borrow(), form);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "d.value"), "2024-02-28");
+        snapshot.set_attribute(date, "readonly", "");
+        assert_eq!(forms.choose_date(&mut snapshot, date, String::new()), None);
     }
 
     #[test]

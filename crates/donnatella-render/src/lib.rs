@@ -608,6 +608,8 @@ fn paint_form_control(
     }
 
     let dropdown = matches!(appearance.kind, ControlKind::Select { dropdown: true, .. });
+    let date = appearance.kind == ControlKind::Date;
+    let date_icon_left = date && control.props.direction == donnatella_layout::box_tree::Direction::Rtl;
     let textarea = matches!(appearance.kind, ControlKind::Textarea { .. });
     let multiline = textarea || matches!(appearance.kind, ControlKind::Select { dropdown: false, .. });
     if appearance.placeholder {
@@ -626,6 +628,22 @@ fn paint_form_control(
         cr.set_line_width(1.0);
         cr.stroke().unwrap();
     }
+    if date && w >= 18.0 && h >= 12.0 {
+        let icon_x = if date_icon_left { x + 4.5 } else { x + w - 14.5 };
+        let icon_y = y + (h - 10.0) / 2.0;
+        cr.save().unwrap();
+        cr.set_source_rgb(0.42, 0.42, 0.42);
+        cr.set_line_width(1.0);
+        cr.rectangle(icon_x, icon_y + 1.0, 10.0, 9.0);
+        cr.move_to(icon_x, icon_y + 4.0);
+        cr.line_to(icon_x + 10.0, icon_y + 4.0);
+        for inset in [2.5, 7.5] {
+            cr.move_to(icon_x + inset, icon_y);
+            cr.line_to(icon_x + inset, icon_y + 3.0);
+        }
+        cr.stroke().unwrap();
+        cr.restore().unwrap();
+    }
     if label.is_empty() {
         return;
     }
@@ -634,8 +652,9 @@ fn paint_form_control(
     let border = border_px(&control.props);
     let padding = padding_px(&control.props, w);
     let button = appearance.kind == ControlKind::Button;
-    let start = if button { 0.0 } else { (border[3] + padding[3]).max(4.0) };
-    let end = if dropdown { 14.0 } else if button { 0.0 } else { (border[1] + padding[1]).max(4.0) };
+    let start = if date_icon_left { 18.0 } else if button { 0.0 } else { (border[3] + padding[3]).max(4.0) };
+    let end = if date && !date_icon_left { 18.0 } else if dropdown { 14.0 } else if button { 0.0 }
+        else { (border[1] + padding[1]).max(4.0) };
     let label_width = (w - start - end).max(0.0);
     if textarea {
         layout.set_width((label_width * f64::from(SCALE)) as i32);

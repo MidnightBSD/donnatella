@@ -53,6 +53,7 @@ pub(crate) enum Action {
         node: NodeId,
         value: String,
     },
+    Date { node: NodeId, value: String },
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +168,14 @@ impl State {
                     self.forms.set_value(&doc, node, value);
                 }
                 Effect::None
+            }
+            Action::Date { node, value } => {
+                let mut doc = engine.host.doc.borrow().clone();
+                if self.forms.choose_date(&mut doc, node, value) == Some(true) {
+                    Effect::Control(ControlAction::Refresh)
+                } else {
+                    Effect::None
+                }
             }
             Action::Key { .. } => Effect::None,
         };

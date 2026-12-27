@@ -941,6 +941,7 @@ pub enum ControlKind {
     Checkbox { checked: bool },
     Radio { checked: bool },
     Range,
+    Date,
     Textarea { cols: u32, rows: u32 },
     Select { rows: u32, dropdown: bool },
 }
@@ -2773,6 +2774,10 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
                 "checkbox" => (ControlKind::Checkbox { checked }, String::new()),
                 "radio" => (ControlKind::Radio { checked }, String::new()),
                 "range" => (ControlKind::Range, String::new()),
+                "date" => {
+                    placeholder = value.is_empty();
+                    (ControlKind::Date, if placeholder { "yyyy-mm-dd" } else { value }.to_owned())
+                }
                 "password" => (ControlKind::Field { size: 20 }, "\u{2022}".repeat(value.chars().count())),
                 kind @ ("button" | "submit" | "reset") => {
                     let fallback = match kind {

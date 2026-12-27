@@ -259,6 +259,91 @@ pub(crate) fn show_select(
     }
 }
 
+pub(crate) fn show_date_picker(
+    widget: &WebView,
+    x: f64,
+    y: f64,
+    value: &str,
+    choose: impl Fn(String) -> bool + 'static,
+) {
+    if widget.root().is_none() {
+        return;
+    }
+    let popover = gtk4::Popover::new();
+    popover.set_parent(widget);
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1)));
+    let calendar = gtk4::Calendar::new();
+    if let Some(date) = calendar_date(value) {
+        calendar.set_date(&date);
+    }
+    let field = gtk4::Entry::new();
+    field.set_placeholder_text(Some("YYYY-MM-DD"));
+    field.set_activates_default(true);
+    let date_string = |date: glib::DateTime| {
+        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day_of_month())
+    };
+    if value.is_empty() {
+        field.set_text(&date_string(calendar.date()));
+    } else {
+        field.set_text(value);
+    }
+    let date_field = field.downgrade();
+    calendar.connect_day_selected(move |calendar| {
+        if let Some(field) = date_field.upgrade() {
+            field.set_text(&date_string(calendar.date()));
+        }
+    });
+    let choose = Rc::new(choose);
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    actions.set_halign(gtk4::Align::End);
+    let confirm = gtk4::Button::with_label("Set date");
+    confirm.add_css_class("suggested-action");
+    let clear = gtk4::Button::with_label("Clear");
+    actions.append(&clear);
+    actions.append(&confirm);
+    let error = gtk4::Label::new(Some("Enter a valid date as YYYY-MM-DD."));
+    error.set_visible(false);
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    content.append(&calendar);
+    content.append(&field);
+    content.append(&error);
+    content.append(&actions);
+    popover.set_child(Some(&content));
+    popover.set_default_widget(Some(&confirm));
+
+    let weak = popover.downgrade();
+    let calendar_choice = Rc::clone(&choose);
+    let entry = field.clone();
+    confirm.connect_clicked(move |_| {
+        if calendar_choice(entry.text().to_string()) {
+            if let Some(popover) = weak.upgrade() { popover.popdown(); }
+        } else {
+            error.set_visible(true);
+            entry.grab_focus();
+        }
+    });
+    let weak = popover.downgrade();
+    clear.connect_clicked(move |_| {
+        if choose(String::new()) {
+            if let Some(popover) = weak.upgrade() { popover.popdown(); }
+        }
+    });
+    popover.connect_closed(|popover| {
+        if popover.parent().is_some() {
+            popover.unparent();
+        }
+    });
+    popover.popup();
+    field.grab_focus();
+    field.select_region(0, -1);
+}
+
+fn calendar_date(value: &str) -> Option<glib::DateTime> {
+    let (year, rest) = value.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    glib::DateTime::from_utc(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?, 0, 0, 0.0).ok()
+}
+
 fn option_label(text: &str) -> gtk4::Label {
     let label = gtk4::Label::new(Some(&text.replace('\0', "\u{fffd}")));
     label.set_xalign(0.0);
