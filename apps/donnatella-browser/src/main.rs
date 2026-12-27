@@ -1671,7 +1671,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // ECMAScript; external scripts are cached per page as well
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
-            Some(Box::new(move |u: &str| {
+            Some(Rc::new(move |u: &str| {
                 if let Some((_, code)) = js_cache
                     .lock()
                     .unwrap()

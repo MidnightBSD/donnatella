@@ -18,6 +18,7 @@
 
 use donnatella_dom::{debug_tree, serialize_document, Document};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 /// Shared cookie jar + localStorage store (sqlite at the default path).
@@ -178,7 +179,7 @@ fn main() -> ExitCode {
         };
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
-            Some(Box::new(loader)),
+            Some(Rc::new(loader)),
             Some(store()),
         ) {
             Ok(e) => e,

@@ -11,9 +11,11 @@ use boa_engine::gc::{Finalize, GcRefCell, Trace};
 use boa_engine::{JsData, JsObject, JsValue};
 use donnatella_dom::{Document, NodeId};
 
-/// Fetches an external resource (script src, etc.) by URL. Returns the raw
-/// bytes, or `None` if unavailable (offline mode).
-pub type Loader = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
+/// Fetches an external resource (script src, module imports, etc.) by URL.
+/// Returns the raw bytes, or `None` if unavailable (offline mode). Shared
+/// (`Rc`) so the classic-script path and the ES module loader use the same
+/// fetch function.
+pub type Loader = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 
 /// The current image request reported by the front end.
 pub struct ImageRequest {

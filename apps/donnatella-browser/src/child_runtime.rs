@@ -2,6 +2,7 @@
 //! Boa contexts stay on that worker alongside the parent context.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -169,7 +170,7 @@ impl Child {
             .then(|| {
                 JsEngine::for_embedded_document(
                     document.clone(),
-                    Some(Box::new(move |url| {
+                    Some(Rc::new(move |url| {
                         if !embedded::allowed_from(&security_url, url) {
                             return None;
                         }

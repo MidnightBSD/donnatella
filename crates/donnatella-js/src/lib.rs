@@ -25,12 +25,15 @@ mod style;
 mod geometry;
 mod events;
 mod hashchange;
+pub mod module_loader;
 mod xhr;
 
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
-use boa_engine::{js_string, Context, JsResult, JsValue, Source};
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::{js_string, Context, JsResult, JsValue, Module, Source};
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
@@ -43,7 +46,7 @@ fn confine_to_origin_kind(allow_local_files: bool, loader: host::Loader) -> host
     if allow_local_files {
         return loader;
     }
-    Box::new(move |url: &str| if is_file_url(url) { None } else { loader(url) })
+    Rc::new(move |url: &str| if is_file_url(url) { None } else { loader(url) })
 }
 
 fn is_file_url(url: &str) -> bool {
@@ -96,7 +99,10 @@ impl JsEngine {
         let allow_local_files = !opaque_origin && doc.url.as_deref().is_none_or(is_file_url);
         let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
         let host = DomHost::with_storage(doc, loader, store);
-        let mut ctx = Context::default();
+        let module_loader = module_loader::NetModuleLoader::new(host.loader.clone());
+        let mut ctx = Context::builder()
+            .module_loader(module_loader)
+            .build()?;
         bindings::install(&host, opaque_origin, &mut ctx)?;
         xhr::install(&host, &mut ctx)?;
         Ok(JsEngine { ctx, host })
@@ -116,6 +122,38 @@ impl JsEngine {
             self.host.push_console("error", format!("Uncaught {}", e));
         }
         r
+    }
+
+    /// Evaluate an ES module (`<script type="module">`). `url` is the
+    /// module's absolute URL: relative imports resolve against it and it
+    /// becomes `import.meta.url`. Load/link/evaluate errors reject the
+    /// returned promise and are reported to the console like script errors.
+    pub fn eval_module(&mut self, src: &str, url: &str) -> JsResult<()> {
+        let module = match Module::parse(
+            Source::from_bytes(src).with_path(Path::new(url)),
+            None,
+            &mut self.ctx,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                self.host.push_console("error", format!("Uncaught {}", e));
+                return Err(e);
+            }
+        };
+        if let Some(loader) = self.ctx.downcast_module_loader::<module_loader::NetModuleLoader>() {
+            loader.insert_cached(url, module.clone());
+        }
+        let promise = module.load_link_evaluate(&mut self.ctx);
+        if let Err(e) = self.ctx.run_jobs() {
+            self.host.push_console("error", format!("Uncaught {}", e));
+            return Err(e);
+        }
+        if let PromiseState::Rejected(err) = promise.state() {
+            let e = boa_engine::JsError::from_opaque(err);
+            self.host.push_console("error", format!("Uncaught {}", e));
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Run all `<script>` elements in document order: inline bodies, and
@@ -144,7 +182,8 @@ impl JsEngine {
                     continue;
                 }
             }
-            let code: Option<String> = if let Some(src) = src_attr {
+            let is_module = ty.as_deref() == Some("module");
+            let (code, code_url): (Option<String>, String) = if let Some(src) = src_attr {
                 let url = {
                     let doc = self.host.doc.borrow();
                     let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
@@ -152,12 +191,14 @@ impl JsEngine {
                     donnatella_net::Url::parse_with_base(&src, base.as_ref())
                         .map_or(src, |url| url.to_string())
                 };
-                match &self.host.loader {
+                let code = match &self.host.loader {
                     Some(l) => l(&url).map(|b| String::from_utf8_lossy(&b).into_owned()),
                     None => None,
-                }
+                };
+                (code, url)
             } else {
-                Some(inline)
+                let base = self.host.doc.borrow().url.clone().unwrap_or_default();
+                (Some(inline), base)
             };
             if let Some(code) = code {
                 if !code.trim().is_empty() {
@@ -165,7 +206,11 @@ impl JsEngine {
                     // per-script isolation like browsers: an uncaught error in
                     // one script is reported (eval pushes it to console_log)
                     // but must not stop the remaining scripts from running
-                    let _ = self.eval(&code);
+                    if is_module {
+                        let _ = self.eval_module(&code, &code_url);
+                    } else {
+                        let _ = self.eval(&code);
+                    }
                     self.host.current_script.set(None);
                 }
             }

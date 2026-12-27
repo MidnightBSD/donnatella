@@ -1,5 +1,7 @@
 //! Tests for donnatella-js: boa runtime + DOM bindings.
 
+use std::rc::Rc;
+
 use donnatella_js::JsEngine;
 
 fn engine_with(html: &str) -> JsEngine {
@@ -307,7 +309,7 @@ fn run_external_script_via_loader() {
     );
     let mut e = JsEngine::with_loader(
         doc,
-        Some(Box::new(|url| {
+        Some(Rc::new(|url| {
             assert_eq!(url, "/js/app.js");
             Some(b"document.getElementById('x').textContent = 'from src';".to_vec())
         })),
@@ -1252,7 +1254,7 @@ fn remote_pages_cannot_load_local_files() {
         let loader = |url: &str| {
             Some(if url.ends_with(".css") { b"div { width: 7px }".to_vec() } else { b"var ran = true".to_vec() })
         };
-        let mut e = JsEngine::with_loader(doc, Some(Box::new(loader))).unwrap();
+        let mut e = JsEngine::with_loader(doc, Some(Rc::new(loader))).unwrap();
         e.run_document_scripts().unwrap();
         let v = e
             .eval("(typeof ran) + ' ' + (document.getElementById('d').offsetWidth === 7)")
@@ -1397,7 +1399,7 @@ fn sandboxed_local_embedded_runtime_restricts_its_script_loader() {
     );
     doc.set_url(Some("file:///fixtures/sandbox.html".into()));
     let mut engine = donnatella_js::JsEngine::for_embedded_document(
-        doc, Some(Box::new(|url| panic!("opaque sandbox attempted to load {url}"))), true,
+        doc, Some(Rc::new(|url| panic!("opaque sandbox attempted to load {url}"))), true,
     ).unwrap();
 
     engine.run_document_scripts().unwrap();
@@ -1405,4 +1407,64 @@ fn sandboxed_local_embedded_runtime_restricts_its_script_loader() {
         "origin === 'null' && window === parent && window === top &&
          document.cookie === '' && localStorage.getItem('value') === null",
     ).unwrap().to_boolean());
+}
+
+#[test]
+fn module_script_imports_and_import_meta() {
+    let mut doc = donnatella_html::parse(
+        "<html><body><script type='module' src='/main.js'></script></body></html>",
+    );
+    doc.url = Some("https://example.test/page.html".into());
+    let mut e = JsEngine::with_loader(
+        doc,
+        Some(Rc::new(|url| match url {
+            "https://example.test/main.js" => Some(
+                b"import { val } from './dep.js'; globalThis.result = val + '|' + import.meta.url;".to_vec(),
+            ),
+            "https://example.test/dep.js" => Some(b"export const val = 42;".to_vec()),
+            other => panic!("unexpected module fetch {other}"),
+        })),
+    )
+    .unwrap();
+    e.run_document_scripts().unwrap();
+    let v = e.eval("globalThis.result").unwrap();
+    assert_eq!(
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
+        "42|https://example.test/main.js"
+    );
+}
+
+#[test]
+fn inline_module_script_resolves_against_document_url() {
+    let mut doc = donnatella_html::parse(
+        "<html><body><script type='module'>import { val } from './dep.js'; globalThis.result = val;</script></body></html>",
+    );
+    doc.url = Some("https://example.test/sub/page.html".into());
+    let mut e = JsEngine::with_loader(
+        doc,
+        Some(Rc::new(|url| match url {
+            "https://example.test/sub/dep.js" => Some(b"export const val = 'inline-ok';".to_vec()),
+            other => panic!("unexpected module fetch {other}"),
+        })),
+    )
+    .unwrap();
+    e.run_document_scripts().unwrap();
+    let v = e.eval("globalThis.result").unwrap();
+    assert_eq!(
+        v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(),
+        "inline-ok"
+    );
+}
+
+#[test]
+fn module_load_failure_is_reported_not_fatal() {
+    let mut doc = donnatella_html::parse(
+        "<html><body><script type='module' src='/missing.js'></script><script>globalThis.after = 1;</script></body></html>",
+    );
+    doc.url = Some("https://example.test/page.html".into());
+    let mut e = JsEngine::with_loader(doc, Some(Rc::new(|_url| None))).unwrap();
+    // the failing module must not stop the following classic script
+    e.run_document_scripts().unwrap();
+    let v = e.eval("globalThis.after").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "1");
 }

@@ -1882,3 +1882,21 @@ apple.com remains partially rendered: the promo ribbon and section heights
 now resolve via var(), but the global nav (flexbox), hero grid sections,
 CSS `transform` centering, and Apple's lazy-image/reveal scripts
 (`import.meta` syntax errors in boa) are still outstanding.
+
+## Update: ES modules (`<script type="module">`) + import.meta
+
+`type="module"` scripts now parse and evaluate as ES modules via boa's
+`Module` API instead of being evaluated as classic scripts (previously every
+module failed with `SyntaxError: expected token '.', got '{' in import.meta`).
+New `donnatella-js/src/module_loader.rs` implements boa's `ModuleLoader`:
+specifiers resolve against the referrer module's URL (stored as the source
+path), fetches go through the page's resource loader (now `Rc`-shared with
+the classic-script path), modules are cached by absolute URL, and
+`import.meta.url` is set via the `init_import_meta` hook. Dynamic `import()`
+in classic scripts uses the same loader. Module load/link/evaluate failures
+reject the module promise, are reported to the console, and do not stop
+later scripts. apple.com's four module scripts now parse and run; its
+remaining script errors are missing DOM bindings (IntersectionObserver,
+matchMedia, MutationObserver, event constructors, fetch, URL, ...), not
+module syntax. Not yet supported: import maps, bare specifiers, JSON/CSS
+module attributes, top-level await across the load boundary.
