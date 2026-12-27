@@ -18,6 +18,8 @@ pub struct Document {
     pub(crate) custom_form_errors: std::collections::BTreeSet<NodeId>,
     pub(crate) dialog_return_values: std::collections::HashMap<NodeId, String>,
     pub quirks_mode: QuirksMode,
+    /// Whether this document was parsed as XML rather than HTML.
+    pub is_xml: bool,
     /// Enable legacy behavior for HTML4 and XHTML 1.0 Transitional/Frameset documents.
     pub legacy_html_compatibility: bool,
     /// Margin attributes on a frame or iframe containing this document.
@@ -59,6 +61,7 @@ impl Document {
             custom_form_errors: std::collections::BTreeSet::new(),
             dialog_return_values: std::collections::HashMap::new(),
             quirks_mode: QuirksMode::NoQuirks,
+            is_xml: false,
             legacy_html_compatibility: false,
             container_frame_margin_width: None,
             container_frame_margin_height: None,
@@ -118,8 +121,13 @@ impl Document {
     }
 
     pub fn create_element(&mut self, name: &str, namespace: Namespace) -> NodeId {
+        self.create_element_with_prefix(name, namespace, None)
+    }
+
+    pub fn create_element_with_prefix(&mut self, name: &str, namespace: Namespace, prefix: Option<String>) -> NodeId {
         let id = self.alloc(NodeKind::Element {
             name: name.to_string(),
+            prefix,
             namespace: namespace.clone(),
             attributes: Vec::new(),
             self_closing: false,
@@ -135,6 +143,7 @@ impl Document {
     pub fn create_document_fragment(&mut self) -> NodeId {
         self.alloc(NodeKind::Element {
             name: "#document-fragment".to_string(),
+            prefix: None,
             namespace: Namespace::Html,
             attributes: Vec::new(),
             self_closing: false,

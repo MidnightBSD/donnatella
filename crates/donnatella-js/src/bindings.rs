@@ -241,6 +241,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         accessor("className", el_get_class_name, Some(el_set_class_name))?;
         accessor("tagName", el_get_tag_name, None)?;
+        accessor("localName", el_get_local_name, None)?;
+        accessor("namespaceURI", el_get_namespace_uri, None)?;
+        accessor("prefix", el_get_prefix, None)?;
         accessor("textContent", el_get_text_content, Some(el_set_text_content))?;
         accessor("innerHTML", el_get_inner_html, Some(el_set_inner_html))?;
         accessor("outerHTML", el_get_outer_html, None)?;
@@ -614,9 +617,23 @@ fn el_set_class_name(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
 
 fn el_get_tag_name(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(JsString::from(
-        doc.element_name(cap.node).unwrap_or("").to_ascii_uppercase(),
-    )))
+    Ok(JsString::from(node_name_of(&doc, cap.node)).into())
+}
+
+fn el_get_local_name(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsString::from(cap.host.doc.borrow().element_name(cap.node).unwrap_or("")).into())
+}
+fn el_get_namespace_uri(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    let uri = doc.element_namespace(cap.node).map(Namespace::as_str).unwrap_or("");
+    if uri.is_empty() { Ok(JsValue::null()) } else { Ok(JsString::from(uri).into()) }
+}
+fn el_get_prefix(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    match doc.kind(cap.node) {
+        NodeKind::Element { prefix: Some(prefix), .. } => Ok(JsString::from(prefix.as_str()).into()),
+        _ => Ok(JsValue::null()),
+    }
 }
 
 fn el_get_text_content(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
@@ -718,11 +735,12 @@ fn node_name_of(doc: &Document, id: NodeId) -> String {
     match doc.kind(id) {
         NodeKind::Document => "#document".to_string(),
         NodeKind::Doctype { name, .. } => name.clone(),
-        NodeKind::Element { name, .. } => {
+        NodeKind::Element { name, prefix, namespace, .. } => {
             if name == "#document-fragment" {
                 name.clone()
             } else {
-                name.to_ascii_uppercase()
+                let qualified = prefix.as_ref().map_or_else(|| name.clone(), |p| format!("{p}:{name}"));
+                if *namespace == Namespace::Html && !doc.is_xml { qualified.to_ascii_uppercase() } else { qualified }
             }
         }
         NodeKind::Text { .. } => "#text".to_string(),
@@ -1467,6 +1485,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("getElementsByClassName", doc_get_elements_by_class_name)?;
         add("getElementsByName", doc_get_elements_by_name)?;
         add("createElement", doc_create_element)?;
+        add("createElementNS", doc_create_element_ns)?;
         add("createTextNode", doc_create_text_node)?;
         add("createComment", doc_create_comment)?;
         add("createDocumentFragment", doc_create_document_fragment)?;
@@ -2040,6 +2059,57 @@ fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
     let n = cap.host.doc.borrow_mut().create_element(&name, Namespace::Html);
     cap.host.mark_dirty();
     node_to_js(&cap.host, n, ctx)
+}
+
+fn invalid_namespace_name_char(c: char) -> bool {
+    matches!(c, '\0' | '\t' | '\n' | '\x0c' | '\r' | ' ' | '/' | '>')
+}
+fn valid_element_local_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => chars.all(|c| !invalid_namespace_name_char(c)),
+        Some(c) if c == ':' || c == '_' || !c.is_ascii() => chars.all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_') || !c.is_ascii()
+        }),
+        _ => false,
+    }
+}
+fn namespace_exception(ctx: &mut Context, name: &str, code: i32) -> JsError {
+    let error = JsNativeError::typ().with_message("Invalid qualified name or namespace").into_opaque(ctx);
+    let _ = error.set(js_string!("name"), JsString::from(name), true, ctx);
+    let _ = error.set(js_string!("code"), code, true, ctx);
+    JsError::from_opaque(error.into())
+}
+fn doc_create_element_ns(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if args.len() < 2 { return Err(JsNativeError::typ().with_message("Two arguments required").into()); }
+    let namespace = if args[0].is_null() || args[0].is_undefined() { String::new() }
+        else { args[0].to_string(ctx)?.to_std_string_escaped() };
+    let name = args[1].to_string(ctx)?.to_std_string_escaped();
+    let (prefix, local) = match name.split_once(':') {
+        Some((p, l)) if !p.is_empty() && !p.chars().any(invalid_namespace_name_char) => (Some(p.to_string()), l),
+        Some(_) => return Err(namespace_exception(ctx, "InvalidCharacterError", 5)),
+        None => (None, name.as_str()),
+    };
+    if !valid_element_local_name(local) { return Err(namespace_exception(ctx, "InvalidCharacterError", 5)); }
+    let xml = "http://www.w3.org/XML/1998/namespace";
+    let xmlns = "http://www.w3.org/2000/xmlns/";
+    if (prefix.is_some() && namespace.is_empty()) ||
+        (prefix.as_deref() == Some("xml") && namespace != xml) ||
+        ((name == "xmlns" || prefix.as_deref() == Some("xmlns")) != (namespace == xmlns)) {
+        return Err(namespace_exception(ctx, "NamespaceError", 14));
+    }
+    let ns = match namespace.as_str() {
+        "http://www.w3.org/1999/xhtml" => Namespace::Html,
+        "http://www.w3.org/2000/svg" => Namespace::Svg,
+        "http://www.w3.org/1998/Math/MathML" => Namespace::MathMl,
+        "http://www.w3.org/XML/1998/namespace" => Namespace::Xml,
+        "http://www.w3.org/2000/xmlns/" => Namespace::Xmlns,
+        "http://www.w3.org/1999/xlink" => Namespace::Xlink,
+        _ => Namespace::Other(namespace),
+    };
+    let node = cap.host.doc.borrow_mut().create_element_with_prefix(local, ns, prefix);
+    cap.host.mark_dirty();
+    node_to_js(&cap.host, node, ctx)
 }
 
 fn doc_create_text_node(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

@@ -65,6 +65,8 @@ pub enum NodeKind {
     Element {
         /// Tag name; lowercased for HTML elements, case-preserved for XML.
         name: String,
+        /// Namespace prefix of the element's qualified name, if present.
+        prefix: Option<String>,
         namespace: Namespace,
         attributes: Vec<Attribute>,
         /// True for XML self-closing elements (`<br/>` in XHTML).

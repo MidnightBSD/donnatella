@@ -616,7 +616,7 @@ fn pinned_wpt_table_span_idl_assertions() {
 #[ignore = "set DONNATELLA_WPT_TABLE_ELEMENT_DIR to the pinned the-table-element directory"]
 fn pinned_wpt_table_child_operations() {
     let root = std::path::PathBuf::from(std::env::var_os("DONNATELLA_WPT_TABLE_ELEMENT_DIR").unwrap());
-    for (file, expected_min) in [("caption-methods.html", 13), ("createTBody.html", 0), ("tHead.html", 2), ("tFoot.html", 1)] {
+    for (file, expected_min) in [("caption-methods.html", 17), ("createTBody.html", 15), ("tHead.html", 3), ("tFoot.html", 2)] {
         let source = std::fs::read_to_string(root.join(file)).unwrap();
         let script = source.rsplit_once("<script>").unwrap().1.split("</script>").next().unwrap();
         let mut engine = engine_with(&source);
@@ -647,6 +647,45 @@ fn pinned_wpt_table_child_operations() {
         println!("{file}: {report}");
         let count: usize = report.split(' ').next().unwrap().parse().unwrap();
         assert!(count >= expected_min, "WPT passing count regressed: {file}: {report}");
+    }
+}
+
+#[test]
+#[ignore = "set DONNATELLA_WPT_CREATE_ELEMENT_NS to the pinned Document-createElementNS.js"]
+fn pinned_wpt_namespace_creation_cases() {
+    let source = std::fs::read_to_string(std::env::var_os("DONNATELLA_WPT_CREATE_ELEMENT_NS").unwrap()).unwrap();
+    let script = format!(r#"{source}
+      var failed = [], passed = 0;
+      for (const [ns, name, expected] of createElementNS_tests) {{
+        try {{
+          const el = document.createElementNS(ns, name);
+          if (expected) throw Error('expected ' + expected);
+          const qname = String(name), pos = qname.indexOf(':');
+          const prefix = pos < 0 ? null : qname.slice(0, pos);
+          const local = pos < 0 ? qname : qname.slice(pos + 1);
+          if (el.prefix !== prefix || el.localName !== local || el.namespaceURI !== (ns || null) ||
+              el.tagName !== qname || el.nodeName !== qname || el.ownerDocument !== document)
+            throw Error('wrong element properties');
+          passed++;
+        }} catch (e) {{
+          const expectedName = expected === 'INVALID_CHARACTER_ERR' ? 'InvalidCharacterError' :
+            expected === 'NAMESPACE_ERR' ? 'NamespaceError' : null;
+          if (expectedName && e.name === expectedName) passed++;
+          else failed.push(String(name) + ': ' + e.name + ' expected ' + expected);
+        }}
+      }}
+      passed + '/' + createElementNS_tests.length + ' ' + failed.join('; ');
+    "#);
+    for doc in [
+        donnatella_html::parse(""),
+        donnatella_xml::parse("<root/>").unwrap(),
+        donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'/>").unwrap(),
+    ] {
+        let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+        let value = engine.eval(&script).unwrap();
+        let report = value.as_string().unwrap().to_std_string_escaped();
+        println!("{report}");
+        assert_eq!(report, "182/182 ");
     }
 }
 
@@ -709,6 +748,51 @@ fn xhtml_table_operations_use_html_namespace_and_ignore_foreign_children() {
         return wrong && caption instanceof HTMLTableCaptionElement && t.firstChild === caption &&
           foreign.parentNode === t && body instanceof HTMLTableSectionElement && t.tBodies[0] === body;
       })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn namespace_creation_validates_names_and_preserves_qualified_names() {
+    let mut e = engine_with("");
+    let result = e.eval(r#"
+      (() => {
+        const html = 'http://www.w3.org/1999/xhtml';
+        const svg = 'http://www.w3.org/2000/svg';
+        const x = document.createElementNS(html, 'h:table');
+        const s = document.createElementNS(svg, 's:linearGradient');
+        const plain = document.createElementNS(null, 'MixedCase');
+        if (!(x instanceof HTMLTableElement) || x.localName !== 'table' || x.prefix !== 'h' ||
+            x.namespaceURI !== html || x.tagName !== 'H:TABLE' || x.createTBody().prefix !== null ||
+            s.localName !== 'linearGradient' || s.prefix !== 's' || s.namespaceURI !== svg ||
+            s.tagName !== 's:linearGradient' || plain.namespaceURI !== null ||
+            plain.prefix !== null || plain.localName !== 'MixedCase' || plain.tagName !== 'MixedCase') return false;
+        for (const [ns, name, error] of [
+          ['', 'a:b', 'NamespaceError'],
+          ['urn:x', 'a:1', 'InvalidCharacterError'], ['urn:x', '1name', 'InvalidCharacterError'],
+          ['urn:x', 'bad name', 'InvalidCharacterError'], ['urn:x', 'xml:x', 'NamespaceError'],
+          ['urn:x', 'xmlns', 'NamespaceError'], ['http://www.w3.org/2000/xmlns/', 'x', 'NamespaceError']
+        ]) {
+          try { document.createElementNS(ns, name); return false; }
+          catch (e) { if (e.name !== error) return false; }
+        }
+        const permissive = document.createElementNS('urn:x', 'a:b:c');
+        if (permissive.prefix !== 'a' || permissive.localName !== 'b:c') return false;
+        return true;
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn xhtml_parsed_prefix_is_preserved_in_dom_and_serialization() {
+    let doc = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml' xmlns:x='urn:x'><body><x:Widget id='w'><x:Child/></x:Widget></body></html>").unwrap();
+    let mut e = donnatella_js::JsEngine::new(doc).unwrap();
+    let result = e.eval(r#"
+      const w = document.getElementById('w');
+      w.prefix === 'x' && w.localName === 'Widget' && w.namespaceURI === 'urn:x' &&
+        w.tagName === 'x:Widget' && w.nodeName === 'x:Widget' &&
+        w.outerHTML === '<x:Widget id="w"><x:Child></x:Child></x:Widget>';
     "#).unwrap();
     assert!(result.to_boolean());
 }

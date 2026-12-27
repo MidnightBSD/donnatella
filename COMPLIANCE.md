@@ -761,11 +761,15 @@ caption, head, and foot properties support creation, replacement and
 deletion, and `createTBody()` inserts after the last direct body. These
 operations preserve live collections and reject cyclic insertion; moving
 nodes across different documents is not implemented. Under a minimal WPT
-assertion shim, 13/17 synchronous caption tests, 2/3 head tests and 1/2
-foot tests pass; the others require `createElementNS`. Body tests also need
-the missing element `localName`, `namespaceURI`, and `prefix` bindings;
-their ordering is covered by focused HTML and XHTML tests. The asynchronous
-cross-document caption test was not run.
+assertion shim, all 17 synchronous caption tests, 15 body tests, 3 head
+tests and 2 foot tests pass. The asynchronous cross-document caption test
+was not run.
+
+`document.createElementNS` validates DOM names and namespace constraints;
+elements expose `localName`, `namespaceURI`, and `prefix`. XHTML and foreign
+element prefixes are retained in the DOM and serialization. All 182 pinned
+`Document-createElementNS.js` cases pass for HTML, XML, and XHTML documents
+under a focused assertion shim. Cross-document node adoption remains unsupported.
 
 ### Table accessibility
 

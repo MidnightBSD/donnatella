@@ -76,6 +76,7 @@ pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
         }
         NodeKind::Element {
             name,
+            prefix,
             attributes,
             ..
         } => {
@@ -86,6 +87,7 @@ pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
                 return;
             }
             out.push('<');
+            if let Some(prefix) = prefix { out.push_str(prefix); out.push(':'); }
             out.push_str(name);
             for a in attributes {
                 out.push(' ');
@@ -117,6 +119,7 @@ pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
                 serialize_node(doc, c, out);
             }
             out.push_str("</");
+            if let Some(prefix) = prefix { out.push_str(prefix); out.push(':'); }
             out.push_str(name);
             out.push('>');
         }

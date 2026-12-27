@@ -68,7 +68,7 @@ pub fn parse(input: &str) -> Result<Document> {
     let mut p = Parser {
         input: input.chars().collect(),
         pos: 0,
-        doc: Document::new(),
+        doc: { let mut doc = Document::new(); doc.is_xml = true; doc },
         stack: Vec::new(),
         ns_scopes: Vec::new(),
         entities: HashMap::new(),
@@ -624,7 +624,7 @@ impl<'a> Parser<'a> {
             None => Namespace::Other(String::new()), // no namespace
         };
 
-        let el = self.doc.create_element(&local, ns.clone());
+        let el = self.doc.create_element_with_prefix(&local, ns.clone(), prefix.clone());
         if let NodeKind::Element {
             attributes,
             self_closing: sc,
