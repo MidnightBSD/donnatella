@@ -3180,6 +3180,36 @@ fn inline_child_link(
         .then_some(action)
 }
 
+fn activate_nested_fragment(
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    hit: NodeId,
+    x: f64,
+    y: f64,
+) -> bool {
+    let states = {
+        let page = page.borrow();
+        [page.frames.clone(), page.iframe_frames.clone()]
+    };
+    for state in states {
+        let mut state = state.lock().unwrap();
+        let Some((path, url, token)) = state.nested_fragment_at(hit, x, y) else { continue };
+        let metrics = donnatella_render::PangoMetrics::new();
+        if !state.activate_nested_fragment(hit, &token, &path, &url, &metrics) { return false; }
+        let Some(scene) = state.scene.as_ref() else { return false };
+        let surfaces = match scene.render(&state.content, &metrics) {
+            Ok(surfaces) => surfaces,
+            Err(error) => {
+                eprintln!("[donnatella] nested fragment paint error: {error}");
+                return false;
+            }
+        };
+        drop(state);
+        return show_frame_repaint(widget, Some(surfaces));
+    }
+    false
+}
+
 fn scroll_position(controller: &gtk4::EventControllerScroll, widget: &WebView) -> Option<(f64, f64)> {
     let event = controller.current_event()?;
     let native = widget.native()?;
@@ -3969,6 +3999,8 @@ fn handle_click(
             }
             if let Some(control) = child_control_at(page, source, x, y) {
                 perform_child_control_action(control, page, widget, source, url_entry, status);
+            } else if activate_nested_fragment(page, widget, source.node(), x, y) {
+                return;
             } else if let Some(action) = action {
                 follow_child_link(page, source, action, url_entry, status);
             }
@@ -3991,6 +4023,10 @@ fn handle_click(
             false
         } else if let Some(control) = child_control_at(page, source, x, y) {
             perform_child_control_action(control, page, widget, source, url_entry, status)
+        } else if with_document(page, |doc| {
+            doc.dialog_allows_interaction(hit) && form_state::disclosure_visible(doc, hit)
+        }).unwrap_or(false) && activate_nested_fragment(page, widget, hit, x, y) {
+            true
         } else {
             action.is_some_and(|action| follow_child_link(page, source, action, url_entry, status))
         };

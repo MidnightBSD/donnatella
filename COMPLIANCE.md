@@ -1860,10 +1860,12 @@ own resources and frames; `srcdoc` retains its containing context's boundary.
 Successful nested responses are cached only for the retained top-level child
 document, with at most 128 responses and 16 MiB of cached bodies, and discarded
 when that child changes source.
-Interaction still routes only through the first-level child document, so
-links and controls inside a nested iframe do not yet have their own browsing
-context routing. Scripts in nested contexts are disabled until that deeper
-context can retain an independent runtime and history identity.
+Pointer activation of same-document fragment links in nested frames now
+scrolls and repaints that nested context, including nested contexts hosted by
+HTML objects. The current outer child must have scripts disabled. The link
+must use the default, empty, or `_self` target. Nested controls, scripts,
+history, and parent, named-target, and cross-document navigation remain open.
+Rebuilding the outer frame can reset the nested fragment position.
 [HTML embedded elements](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element).
 
 ### Top-level fragment navigation

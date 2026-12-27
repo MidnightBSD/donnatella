@@ -21,6 +21,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) document: Document,
     pub(crate) tree: BoxTree,
     pub(crate) image: Image,
+    pub(crate) nested: HashMap<NodeId, EmbeddedDocument>,
     offset: [f64; 2],
     paint: ChildPaint,
     source: Arc<str>,
@@ -29,6 +30,66 @@ pub(crate) struct EmbeddedDocument {
 }
 
 impl EmbeddedDocument {
+    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String)> {
+        if x < 0.0 || y < 0.0 || x >= f64::from(self.image.width) || y >= f64::from(self.image.height) {
+            return None;
+        }
+        let point = [x + self.offset[0], y + self.offset[1]];
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
+        if !self.document.dialog_allows_interaction(hit)
+            || !crate::form_state::disclosure_visible(&self.document, hit)
+        {
+            return None;
+        }
+        if let Some(child) = self.nested.get(&hit) {
+            let bounds = nested_iframe_bounds(&self.tree.root, hit)?;
+            if bounds[2] <= 0.0 || bounds[3] <= 0.0 { return None; }
+            let child_x = (point[0] - bounds[0]) * f64::from(child.image.width) / bounds[2];
+            let child_y = (point[1] - bounds[1]) * f64::from(child.image.height) / bounds[3];
+            let (mut path, url) = child.nested_fragment_at(child_x, child_y)?;
+            path.insert(0, hit);
+            return Some((path, url));
+        }
+        let (url, target) = link_for_hit(&self.document, hit)?;
+        if target.is_some_and(|target| !target.is_empty() && !target.eq_ignore_ascii_case("_self"))
+            || !url.contains('#')
+            || !crate::fragment::same_document(&self.url, &url)
+        {
+            return None;
+        }
+        Some((Vec::new(), url))
+    }
+
+    pub(crate) fn activate_nested_fragment(
+        &mut self,
+        path: &[NodeId],
+        url: &str,
+        metrics: &PangoMetrics,
+    ) -> bool {
+        if let Some((&node, rest)) = path.split_first() {
+            let Some(child) = self.nested.get_mut(&node) else { return false };
+            if !child.activate_nested_fragment(rest, url, metrics) { return false; }
+            self.paint.set_image(node, child.image.clone());
+            let Some(image) = self.paint.render(&self.tree, self.offset, metrics) else { return false };
+            self.image = image;
+            return true;
+        }
+        if !crate::fragment::same_document(&self.url, url) { return false; }
+        self.url = url.to_owned();
+        self.document.set_url(Some(url.to_owned()));
+        let fragment = url.split_once('#').map_or("", |(_, fragment)| fragment);
+        let tree = self.paint.layout(&self.document, metrics);
+        let extent = ChildPaint::extent(&tree);
+        let y = crate::fragment::scroll_y(&self.document, &tree.root, fragment).unwrap_or(0.0);
+        let offset = self.paint.constrain_to([self.offset[0], y], extent);
+        self.paint.set_extent(extent);
+        let Some(image) = self.paint.render(&tree, offset, metrics) else { return false };
+        self.tree = tree;
+        self.image = image;
+        self.offset = offset;
+        true
+    }
+
     pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
         let targets = crate::frames::child_focus_targets(&self.document, &self.tree);
         let scripted = self.runtime.is_some();
@@ -47,6 +108,7 @@ impl EmbeddedDocument {
             document: self.document,
             tree: self.tree,
             image: self.image,
+            nested: self.nested,
             paint: self.paint,
             offset: self.offset,
             scrolling: true,
@@ -306,8 +368,9 @@ fn paint_embedded_document_bounded(
     let y = scroll_url.split_once('#')
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
     let offset = paint.constrain([0.0, y]);
+    let mut nested = HashMap::new();
     if depth > 0 && budget.remaining > 0 {
-        load_nested_iframes(&mut paint.images, &doc, &tree, &effective_base, security_url, fetch, load, depth, budget, nested_responses);
+        load_nested_iframes(&mut paint.images, &mut nested, &doc, &tree, &effective_base, security_url, fetch, load, depth, budget, nested_responses);
     }
     let image = paint.render(&tree, offset, &metrics)?;
     Some(EmbeddedDocument {
@@ -316,6 +379,7 @@ fn paint_embedded_document_bounded(
         document: doc,
         tree,
         image,
+        nested,
         paint,
         offset,
         source,
@@ -326,6 +390,7 @@ fn paint_embedded_document_bounded(
 
 fn load_nested_iframes(
     images: &mut HashMap<NodeId, Image>,
+    nested: &mut HashMap<NodeId, EmbeddedDocument>,
     parent: &Document,
     tree: &BoxTree,
     parent_base: &str,
@@ -367,11 +432,12 @@ fn load_nested_iframes(
         budget.pixels -= pixels;
         let child_scroll_url = child.url.clone().unwrap_or_default();
         let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, &child_security_url, &child_scroll_url, fetch, load, depth - 1, budget, nested_responses) else { continue };
-        images.insert(node, child.image);
+        images.insert(node, child.image.clone());
+        nested.insert(node, child);
     }
 }
 
-fn nested_iframe_bounds(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<[f64; 4]> {
+pub(crate) fn nested_iframe_bounds(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<[f64; 4]> {
     if root.element == Some(node) && root.kind == donnatella_layout::BoxKind::Replaced {
         return Some([root.x, root.y, root.width, root.height]);
     }
@@ -390,6 +456,10 @@ pub(crate) struct ChildPaint {
 }
 
 impl ChildPaint {
+    pub(crate) fn set_image(&mut self, node: NodeId, image: Image) {
+        self.images.insert(node, image);
+    }
+
     pub(crate) fn content_extent(&self) -> [f64; 2] {
         self.extent
     }
@@ -973,6 +1043,40 @@ mod tests {
         assert_eq!(calls.get(), 1);
         let pixel = (10 * frame.image.width as usize + 10) * 4;
         assert_eq!(&frame.image.rgba[pixel..pixel + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn nested_same_document_fragment_link_scrolls_only_its_child_context() {
+        let mut parent = render_embedded_document(
+            "<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='/nested' width='80' height='30'></iframe>",
+            "https://example.test/parent", "text/html", 80, 30,
+            &|url| {
+                assert_eq!(url, "https://example.test/nested");
+                Some(b"<base target='_blank'><style>html,body{margin:0}a{display:block;height:20px}#spacer{height:100px}#target{height:24px;background:#00ff00}</style><a href='#target' target=''>jump</a><div id='spacer'></div><div id='target'></div>".to_vec())
+            },
+        ).expect("nested frame renders");
+        let iframe = parent.document.get_elements_by_tag_name("iframe")[0];
+        let (path, url) = parent.nested_fragment_at(5.0, 5.0).expect("nested anchor hit");
+        assert_eq!(path, vec![iframe]);
+        assert_eq!(url, "https://example.test/nested#target");
+        assert!(parent.activate_nested_fragment(&path, &url, &PangoMetrics::new()));
+        assert_eq!(parent.nested[&iframe].url, url);
+        assert!(parent.nested[&iframe].offset[1] > 0.0);
+        assert!(parent.nested[&iframe].image.rgba.chunks_exact(4).any(|pixel| pixel[1] > 220));
+    }
+
+    #[test]
+    fn nested_fragment_hit_testing_respects_ancestor_overflow_clips() {
+        let parent = render_embedded_document(
+            "<style>html,body{margin:0}div{width:10px;height:10px;overflow:hidden}iframe{display:block;border:0}</style><div><iframe src='/nested' width='40' height='30'></iframe></div>",
+            "https://example.test/parent", "text/html", 60, 50,
+            &|url| {
+                assert_eq!(url, "https://example.test/nested");
+                Some(b"<style>html,body{margin:0}a{display:block;height:20px}</style><a href='#target'>jump</a><div style='height:100px'></div><div id='target'></div>".to_vec())
+            },
+        ).expect("clipped nested frame renders");
+        assert!(parent.nested_fragment_at(5.0, 5.0).is_some());
+        assert!(parent.nested_fragment_at(20.0, 5.0).is_none());
     }
 
     #[test]

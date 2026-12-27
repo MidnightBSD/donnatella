@@ -535,6 +535,7 @@ pub(crate) struct FrameContent {
     pub scripted: bool,
     pub revision: u64,
     pub history_entry: Option<crate::child_history::Entry>,
+    pub nested: HashMap<NodeId, crate::embedded::EmbeddedDocument>,
 }
 
 /// Visible fragments of a sequentially focusable child element.
@@ -1060,6 +1061,28 @@ impl FrameState {
         let content = self.content.iter().find(|frame| frame.slot.node == hit)?;
         Some(content.link_at(&self.slots, x, y))
     }
+
+    pub(crate) fn nested_fragment_at(&self, hit: NodeId, x: f64, y: f64) -> Option<(Vec<NodeId>, String, Arc<()>)> {
+        if self.presented != self.generation { return None; }
+        let frame = self.child(hit)?;
+        if frame.scripted { return None; }
+        let (path, url) = frame.nested_fragment_at(x, y)?;
+        Some((path, url, frame.document_token.clone()))
+    }
+
+    pub(crate) fn activate_nested_fragment(
+        &mut self,
+        node: NodeId,
+        token: &Arc<()>,
+        path: &[NodeId],
+        url: &str,
+        metrics: &donnatella_render::PangoMetrics,
+    ) -> bool {
+        if self.presented != self.generation || !self.child_document_is_current(node, token) {
+            return false;
+        }
+        self.child_mut(node).is_some_and(|frame| frame.activate_nested_fragment(path, url, metrics))
+    }
 }
 
 pub(crate) type FormSnapshots = HashMap<NodeId, FormSnapshot>;
@@ -1110,6 +1133,39 @@ impl FrameContent {
     pub(crate) fn hit_at(&self, x: f64, y: f64) -> Option<NodeId> {
         let [cx, cy] = self.child_position(x, y)?;
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
+    }
+
+    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String)> {
+        let [cx, cy] = self.child_position(x, y)?;
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
+        if !self.document.dialog_allows_interaction(hit)
+            || !crate::form_state::disclosure_visible(&self.document, hit)
+        {
+            return None;
+        }
+        let child = self.nested.get(&hit)?;
+        let [left, top, width, height] = crate::embedded::nested_iframe_bounds(&self.tree.root, hit)?;
+        if width <= 0.0 || height <= 0.0 { return None; }
+        let nested_x = (cx - left) * f64::from(child.image.width) / width;
+        let nested_y = (cy - top) * f64::from(child.image.height) / height;
+        let (mut path, url) = child.nested_fragment_at(nested_x, nested_y)?;
+        path.insert(0, hit);
+        Some((path, url))
+    }
+
+    pub(crate) fn activate_nested_fragment(
+        &mut self,
+        path: &[NodeId],
+        url: &str,
+        metrics: &donnatella_render::PangoMetrics,
+    ) -> bool {
+        let Some((&node, rest)) = path.split_first() else { return false };
+        let Some(child) = self.nested.get_mut(&node) else { return false };
+        if !child.activate_nested_fragment(rest, url, metrics) { return false; }
+        self.paint.set_image(node, child.image.clone());
+        let Some(image) = self.paint.render(&self.tree, self.offset, metrics) else { return false };
+        self.image = image;
+        true
     }
 
     pub(crate) fn extent(&self) -> [f64; 2] {
@@ -1247,6 +1303,23 @@ impl FrameContent {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn nested_fragment_activation_is_bound_to_the_presented_child_token() {
+        let slot = FrameSlot { node: 9, name: None, src: None, bounds: [0.0, 0.0, 80.0, 30.0] };
+        let source = "<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe width='80' height='30' srcdoc=\"<style>html,body{margin:0}a{display:block;height:20px}#spacer{height:100px}</style><a href='#target'>jump</a><div id='spacer'></div><div id='target'>end</div>\"></iframe>";
+        let child = crate::embedded::render_embedded_document(
+            source, "https://example.test/outer", "text/html", 80, 30, &|_| None,
+        ).unwrap().into_frame(slot.clone());
+        let mut state = FrameState { slots: vec![slot], content: vec![child], generation: 1, presented: 1, ..Default::default() };
+        let (path, url, token) = state.nested_fragment_at(9, 5.0, 5.0).expect("nested fragment target");
+        let metrics = donnatella_render::PangoMetrics::new();
+        assert!(state.activate_nested_fragment(9, &token, &path, &url, &metrics));
+        assert_eq!(state.child(9).unwrap().nested.values().next().unwrap().url, url);
+        state.reset_scroll(9);
+        assert!(!state.activate_nested_fragment(9, &token, &path, &url, &metrics));
+    }
+
     #[test]
     fn child_fragments_update_the_retained_response_target_and_geometry() {
         let host = donnatella_html::parse("<iframe name=receipt></iframe>");
