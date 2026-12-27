@@ -97,6 +97,7 @@ pub enum NavigationRequest {
 pub struct JsEngine {
     pub ctx: Context,
     pub host: Rc<DomHost>,
+    completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
 }
 
 impl JsEngine {
@@ -149,7 +150,7 @@ impl JsEngine {
         observers::install(&host, &mut ctx)?;
         matrix::install(&mut ctx)?;
         bindings::schedule_dom_updates(&host, &mut ctx);
-        Ok(JsEngine { ctx, host })
+        Ok(JsEngine { ctx, host, completed_stylesheets: Default::default() })
     }
 
     /// Set the viewport that scripts measure the page against (800x600 by

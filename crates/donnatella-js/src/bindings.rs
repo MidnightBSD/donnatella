@@ -840,8 +840,10 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("height", el_get_image_height, Some(el_set_image_height))?;
             accessor("naturalWidth", el_get_natural_width, None)?;
             accessor("naturalHeight", el_get_natural_height, None)?;
-            accessor("onload", el_get_image_load, Some(el_set_image_load))?;
-            accessor("onerror", el_get_image_error, Some(el_set_image_error))?;
+        }
+        if is_image || matches!(metadata, Some(metadata::Interface::Link | metadata::Interface::Style)) {
+            accessor("onload", el_get_resource_load, Some(el_set_resource_load))?;
+            accessor("onerror", el_get_resource_error, Some(el_set_resource_error))?;
         }
 
         if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame | metadata::Interface::Applet
@@ -2364,20 +2366,20 @@ fn el_get_natural_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Contex
     Ok(JsValue::from(natural_image_size(cap).1))
 }
 
-fn el_get_image_load(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+fn el_get_resource_load(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(cap.host.element_handler(cap.node, "load"))
 }
 
-fn el_set_image_load(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+fn el_set_resource_load(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     cap.host.set_element_handler(cap.node, "load", args.first().cloned().unwrap_or_else(JsValue::null));
     Ok(JsValue::undefined())
 }
 
-fn el_get_image_error(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+fn el_get_resource_error(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     Ok(cap.host.element_handler(cap.node, "error"))
 }
 
-fn el_set_image_error(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+fn el_set_resource_error(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     cap.host.set_element_handler(cap.node, "error", args.first().cloned().unwrap_or_else(JsValue::null));
     Ok(JsValue::undefined())
 }

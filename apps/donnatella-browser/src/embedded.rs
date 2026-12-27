@@ -290,7 +290,7 @@ fn render_embedded_document_with_base(
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
     let mut nested_responses = NestedResponseCache::default();
-    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, fetch, load, &mut nested_responses)
+    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, None, fetch, load, &mut nested_responses)
 }
 
 pub(crate) fn parse_embedded_document(
@@ -327,12 +327,13 @@ pub(crate) fn paint_embedded_document(
     [width, height]: [u32; 2],
     security_url: &str,
     scroll_url: &str,
+    css: Option<String>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     nested_responses: &mut NestedResponseCache,
 ) -> Option<EmbeddedDocument> {
     let mut budget = NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS };
-    paint_embedded_document_bounded(doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, scroll_url, fetch, load, MAX_NESTED_EMBED_DEPTH, &mut budget, nested_responses)
+    paint_embedded_document_bounded(doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, scroll_url, css, fetch, load, MAX_NESTED_EMBED_DEPTH, &mut budget, nested_responses)
 }
 
 fn paint_embedded_document_bounded(
@@ -341,6 +342,7 @@ fn paint_embedded_document_bounded(
     [width, height]: [u32; 2],
     security_url: &str,
     scroll_url: &str,
+    css: Option<String>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     depth: usize,
@@ -357,9 +359,9 @@ fn paint_embedded_document_bounded(
         height: Some(f64::from(height)),
         device_pixel_ratio: 1.0,
     };
-    let css = donnatella_render::collect_author_css(&doc, viewport, &|url| {
+    let css = css.unwrap_or_else(|| donnatella_render::collect_author_css(&doc, viewport, &|url| {
         safe_load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-    });
+    }));
     let sources = donnatella_render::select_image_sources(&doc, viewport);
     let images = donnatella_render::load_selected_images(&sources, &|url| {
         safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes))
@@ -473,7 +475,7 @@ fn load_nested_iframes(
         budget.remaining -= 1;
         budget.pixels -= pixels;
         let child_scroll_url = child.url.clone().unwrap_or_default();
-        let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, &child_security_url, &child_scroll_url, fetch, load, depth - 1, budget, nested_responses) else { continue };
+        let Some(child) = paint_embedded_document_bounded(child, child_source, viewport, &child_security_url, &child_scroll_url, None, fetch, load, depth - 1, budget, nested_responses) else { continue };
         let mut child = child;
         child.embedding_source = Some(source_identity);
         images.insert(node, child.image.clone());

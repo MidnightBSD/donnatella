@@ -221,6 +221,10 @@ impl Child {
         let mut static_refresh = DeclarativeRefresh::default();
         let document = if let Some(mut engine) = engine {
             events.submissions.attach(&engine, key.scripts.forms_allowed);
+            let stylesheet_page = if key.scripts.opaque_origin { "about:blank".into() } else { committed_url.clone() };
+            engine.set_stylesheet_loader(Rc::new(move |url| {
+                crate::fetch_for_page(&stylesheet_page, url).and_then(donnatella_render::stylesheet_response_body)
+            }));
             let same_origin = donnatella_net::Url::parse(&key.parent_url).ok()
                 .zip(donnatella_net::Url::parse(&committed_url).ok())
                 .is_some_and(|(parent, child)| parent.same_http_origin(&child));
@@ -232,6 +236,7 @@ impl Child {
             let _ = engine.pump_jobs();
             let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
             let _ = engine.pump_jobs();
+            let _ = engine.pump_stylesheet_tasks();
             let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
             let _ = engine.pump_jobs();
             engine.refresh_document_loaded();
@@ -306,6 +311,7 @@ impl Child {
                 }
                 let _ = engine.pump_timers_until_quiet(50);
                 let _ = engine.pump_animation_frame();
+                let _ = engine.pump_stylesheet_tasks();
                 report(engine);
                 engine.take_dirty();
                 self.events.sync_script_values(engine);
@@ -535,12 +541,21 @@ impl ChildDocuments {
         let document = child.snapshot(viewport, margins);
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
+        let css = child.document.engine().map(|engine| {
+            let viewport = donnatella_render::ImageViewport {
+                width: f64::from(viewport[0]),
+                height: Some(f64::from(viewport[1])),
+                device_pixel_ratio: 1.0,
+            };
+            engine.author_stylesheets(&document, viewport)
+        });
         let mut snapshot = embedded::paint_embedded_document(
             document,
             body,
             viewport,
             &security_url,
             &child.committed_url,
+            css,
             fetch,
             load,
             &mut child.nested_responses,

@@ -2029,12 +2029,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
         let stylesheet_page_url = url.clone();
         engine.set_stylesheet_loader(Rc::new(move |url| {
-            let response = fetch_for_page(&stylesheet_page_url, url)
-                .filter(|response| (200..300).contains(&response.status));
-            if response.is_none() {
+            let body = fetch_for_page(&stylesheet_page_url, url)
+                .and_then(donnatella_render::stylesheet_response_body);
+            if body.is_none() {
                 eprintln!("[donnatella] css fetch {url} failed");
             }
-            response.map(|response| response.body)
+            body
         }));
         let submissions = Rc::new(ScriptSubmissions::default());
         submissions.attach(&engine, true);
@@ -2076,6 +2076,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_stylesheet_tasks();
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_image_tasks(viewport, &load_image);
         engine.refresh_document_loaded();
@@ -2247,6 +2248,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.pump_animation_frame();
         let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_stylesheet_tasks();
         report(&mut engine, tab_id, navigation);
         engine.take_dirty();
         // paint a copy; the live document stays with the scripts

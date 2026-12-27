@@ -88,6 +88,40 @@ impl crate::JsEngine {
         geometry.cache = None;
     }
 
+    /// Deliver the load result of each current author sheet at a document task
+    /// checkpoint. Handlers may replace or detach other sheets in the batch.
+    pub fn pump_stylesheet_tasks(&mut self) -> boa_engine::JsResult<()> {
+        for _ in 0..50 {
+            let sheets = donnatella_render::author_sheets(&self.host.doc.borrow());
+            let active: std::collections::HashSet<_> = sheets.iter().map(|(node, _)| *node).collect();
+            self.completed_stylesheets.retain(|node, _| active.contains(node));
+            let mut fired = false;
+            for (node, sheet) in sheets {
+                if self.completed_stylesheets.get(&node) == Some(&sheet)
+                    || donnatella_render::author_sheet(&self.host.doc.borrow(), node).as_ref() != Some(&sheet)
+                {
+                    continue;
+                }
+                let success = {
+                    let geometry = self.host.geometry.borrow();
+                    sheet.load(&|url| self.host.load_stylesheet(&geometry, url)).1
+                };
+                self.completed_stylesheets.insert(node, sheet);
+                let event = crate::UiEvent {
+                    kind: if success { "load" } else { "error" },
+                    bubbles: false,
+                    cancelable: false,
+                };
+                self.dispatch_ui_event(node, event)?;
+                fired = true;
+            }
+            if !fired {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Use the same resource cache for the rendered page and script measurements.
     pub fn author_stylesheets(&self, document: &Document, viewport: ImageViewport) -> String {
         self.host.stylesheets(document, &self.host.geometry.borrow(), viewport)
@@ -253,14 +287,17 @@ impl DomHost {
 
     /// The document's author CSS: `<style>` elements and linked sheets.
     fn stylesheets(&self, doc: &Document, geometry: &Geometry, viewport: ImageViewport) -> String {
-        let loader = geometry.stylesheet_loader.as_ref().or(self.loader.as_ref());
-        donnatella_render::collect_author_css(doc, viewport, &|url| {
-            geometry.sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
-                let bytes = loader?(url)?;
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            }).clone()
-        })
+        donnatella_render::collect_author_css(doc, viewport, &|url| self.load_stylesheet(geometry, url))
     }
+
+    fn load_stylesheet(&self, geometry: &Geometry, url: &str) -> Option<String> {
+        let loader = geometry.stylesheet_loader.as_ref().or(self.loader.as_ref());
+        geometry.sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
+            let bytes = loader?(url)?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }).clone()
+    }
+
 }
 
 fn element_boxes(doc: &Document, tree: &BoxTree) -> HashMap<NodeId, ElementBox> {

@@ -193,9 +193,11 @@ fn main() -> ExitCode {
     let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
 
     let mut canvas_bitmaps = Vec::new();
+    let mut scripted_css = None;
     if run_scripts && scripting {
         // run inline + external <script> elements (external resolved against --url)
         let page_url = doc.url.clone().unwrap_or_default();
+        let stylesheet_page_url = page_url.clone();
         let loader = move |u: &str| {
             let abs = donnatella_net::Url::parse(&page_url)
                 .and_then(|b| b.join(u))
@@ -215,33 +217,41 @@ fn main() -> ExitCode {
             }
         };
         engine.set_viewport(width, viewport_height.map(f64::from));
+        engine.set_stylesheet_loader(Rc::new(move |url| {
+            fetch_for_page(&stylesheet_page_url, url).and_then(donnatella_render::stylesheet_response_body)
+        }));
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[script error: {}]", e);
         }
         let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_stylesheet_tasks();
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_animation_frame();
         let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_stylesheet_tasks();
         for (level, text) in engine.host.take_console() {
             eprintln!("[console.{}] {}", level, text);
         }
         if render.is_some() {
             canvas_bitmaps = engine.canvas_bitmaps();
+            scripted_css = Some(engine.author_stylesheets(&engine.host.doc.borrow(), viewport));
         }
         doc = std::mem::replace(&mut engine.host.doc.borrow_mut(), Document::new());
     }
 
     if let Some(png) = render {
         let page_url = doc.url.clone().unwrap_or_default();
-        let mut css = donnatella_render::collect_author_css(&doc, viewport, &|url| {
-            let response = fetch_for_page(&page_url, url).filter(|response| (200..300).contains(&response.status));
-            if response.is_none() {
-                eprintln!("[css fetch {url} failed]");
-            }
-            response.map(|response| String::from_utf8_lossy(&response.body).into_owned())
+        let mut css = scripted_css.unwrap_or_else(|| {
+            donnatella_render::collect_author_css(&doc, viewport, &|url| {
+                let body = fetch_for_page(&page_url, url).and_then(donnatella_render::stylesheet_response_body);
+                if body.is_none() {
+                    eprintln!("[css fetch {url} failed]");
+                }
+                body.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            })
         });
         if let Some(f) = css_file {
             match std::fs::read_to_string(&f) {

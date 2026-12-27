@@ -304,3 +304,63 @@ fn stylesheet_elements_use_document_order_and_live_media_and_disabled_state() {
     assert_eq!(engine.eval("getComputedStyle(box).width").unwrap().as_string().unwrap().to_std_string_lossy(), "70px");
     assert_eq!(*fetched.borrow(), ["https://example.test/styles/external.css"]);
 }
+
+#[test]
+fn stylesheet_events_follow_current_sources_and_share_cached_responses() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut doc = donnatella_html::parse(
+        r#"<style id="inline" onload="events.push('inline')">body { color: red }</style>
+           <style id="imported" onerror="events.push('import error')">@import "missing.css";</style>
+           <link id="linked" rel="stylesheet" href="a.css" media="print">
+           <link id="stale" rel="stylesheet" href="stale.css">"#,
+    );
+    doc.set_url(Some("https://example.test/page".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    engine.set_stylesheet_loader({
+        let requests = requests.clone();
+        Rc::new(move |url| {
+            requests.borrow_mut().push(url.to_owned());
+            url.ends_with("/a.css").then(|| b"body { color: green }".to_vec())
+        })
+    });
+    engine.eval(r#"
+        const events = [];
+        const link = document.getElementById('linked');
+        document.addEventListener('load', () => events.push('bubbled'));
+        link.onload = function (event) {
+            if (event.isTrusted && event.target === this && !event.bubbles) {
+                events.push('linked');
+            }
+            const stale = document.getElementById('stale');
+            if (stale) stale.parentNode.removeChild(stale);
+        };
+        link.onerror = () => events.push('link error');
+    "#).unwrap();
+    assert_eq!(engine.eval("events.length").unwrap().as_number(), Some(0.0));
+    engine.pump_stylesheet_tasks().unwrap();
+    engine.eval(r#"
+        link.media = 'screen';
+        document.getElementById('inline').textContent = 'body { color: blue }';
+    "#).unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    let viewport = donnatella_render::ImageViewport {
+        width: 800.0,
+        height: Some(600.0),
+        device_pixel_ratio: 1.0,
+    };
+    let css = engine.author_stylesheets(&engine.host.doc.borrow(), viewport);
+    assert!(css.contains("green"));
+    engine.eval("link.href = 'next.css'").unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    assert_eq!(
+        engine.eval("events.join(',') === 'inline,import error,linked,inline,link error'")
+            .unwrap().as_boolean(),
+        Some(true)
+    );
+    assert_eq!(*requests.borrow(), [
+        "https://example.test/missing.css", "https://example.test/a.css", "https://example.test/next.css",
+    ]);
+}

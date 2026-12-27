@@ -1,10 +1,103 @@
 //! Author stylesheet selection shared by painting and scripted layout.
 
+use std::cell::Cell;
+
 use donnatella_css::{Tokenizer, expand_imports, matches_screen_media};
-use donnatella_dom::Document;
-use donnatella_net::Url;
+use donnatella_dom::{Document, NodeId};
+use donnatella_net::{FetchResponse, Url};
 
 use crate::{ImageViewport, resolve_document_base};
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthorSheet {
+    Inline { base: String, text: String },
+    Linked { url: String },
+}
+
+impl AuthorSheet {
+    /// The CSS that could be loaded and whether all its imports succeeded.
+    pub fn load(&self, load: &dyn Fn(&str) -> Option<String>) -> (String, bool) {
+        let linked;
+        let (base, text) = match self {
+            Self::Inline { base, text } => (base, text),
+            Self::Linked { url } => {
+                let Some(text) = load(url) else {
+                    return (String::new(), false);
+                };
+                linked = text;
+                (url, &linked)
+            }
+        };
+        let success = Cell::new(true);
+        let css = expand_imports(text, base, &join, &|url| {
+            let response = load(url);
+            if response.is_none() {
+                success.set(false);
+            }
+            response
+        });
+        (css, success.get())
+    }
+}
+
+fn join(base: &str, href: &str) -> String {
+    Url::parse(base)
+        .and_then(|base| base.join(href))
+        .map_or_else(|_| href.to_owned(), |url| url.to_string())
+}
+
+fn sheet_base(doc: &Document) -> String {
+    let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+    resolve_document_base(doc, document_url.as_ref())
+        .map_or_else(String::new, |url| url.to_string())
+}
+
+pub fn author_sheets(doc: &Document) -> Vec<(NodeId, AuthorSheet)> {
+    let base = sheet_base(doc);
+    doc.get_elements_by_tag_name("*")
+        .into_iter()
+        .filter_map(|node| author_sheet_with_base(doc, node, &base).map(|sheet| (node, sheet)))
+        .collect()
+}
+
+pub fn author_sheet(doc: &Document, node: NodeId) -> Option<AuthorSheet> {
+    if !doc.is_live_node(node) || doc.tree_root(node) != donnatella_dom::DOCUMENT_NODE {
+        return None;
+    }
+    author_sheet_with_base(doc, node, &sheet_base(doc))
+}
+
+fn author_sheet_with_base(doc: &Document, node: NodeId, base: &str) -> Option<AuthorSheet> {
+    if doc.is_css_style_element(node) {
+        return Some(AuthorSheet::Inline {
+            base: base.to_owned(),
+            text: doc.child_text_content(node),
+        });
+    }
+    if !doc.is_html_element(node, "link")
+        || !doc.accepts_css_type(node)
+        || doc.has_attribute(node, "disabled")
+    {
+        return None;
+    }
+    let mut rel = doc
+        .get_attribute(node, "rel")
+        .unwrap_or_default()
+        .split([' ', '\t', '\n', '\r', '\x0c']);
+    if !rel
+        .clone()
+        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+        || rel.any(|token| token.eq_ignore_ascii_case("alternate"))
+    {
+        return None;
+    }
+    let href = doc
+        .get_attribute(node, "href")
+        .filter(|href| !href.trim().is_empty())?;
+    Some(AuthorSheet::Linked {
+        url: join(base, href),
+    })
+}
 
 /// Collect active style and link sheets in document order. The caller supplies
 /// its resource loader, including the document's file-access policy and cache.
@@ -13,43 +106,84 @@ pub fn collect_author_css(
     viewport: ImageViewport,
     load: &dyn Fn(&str) -> Option<String>,
 ) -> String {
-    let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-    let base = resolve_document_base(doc, document_url.as_ref());
-    let join = |base: &str, href: &str| {
-        Url::parse(base).and_then(|base| base.join(href))
-            .map_or_else(|_| href.to_owned(), |url| url.to_string())
-    };
-    let base = base.as_ref().map_or_else(String::new, ToString::to_string);
     let mut css = String::new();
-    for node in doc.get_elements_by_tag_name("*") {
-        let inline = doc.is_css_style_element(node) && !doc.style_element_disabled(node);
-        let href = if doc.is_html_element(node, "link") && doc.accepts_css_type(node)
-            && !doc.has_attribute(node, "disabled")
-        {
-            let mut rel = doc.get_attribute(node, "rel").unwrap_or_default().split([' ', '\t', '\n', '\r', '\x0c']);
-            let stylesheet = rel.clone().any(|token| token.eq_ignore_ascii_case("stylesheet"));
-            let alternate = rel.any(|token| token.eq_ignore_ascii_case("alternate"));
-            doc.get_attribute(node, "href").filter(|href| stylesheet && !alternate && !href.trim().is_empty())
-        } else {
-            None
-        };
-        if !inline && href.is_none() {
+    for (node, sheet) in author_sheets(doc) {
+        if doc.style_element_disabled(node) {
             continue;
         }
-        let linked_sheet = href.and_then(|href| {
-            let url = join(&base, href);
-            load(&url).map(|text| (url, text))
-        });
         let media = doc.get_attribute(node, "media").unwrap_or_default();
         if !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height) {
+            if let AuthorSheet::Linked { url } = sheet {
+                load(&url);
+            }
             continue;
         }
-        if let Some((url, text)) = linked_sheet {
-            css.push_str(&expand_imports(&text, &url, &join, load));
-        } else if inline {
-            css.push_str(&expand_imports(&doc.text_content(node), &base, &join, load));
-        }
+        css.push_str(&sheet.load(load).0);
         css.push('\n');
     }
     css
+}
+
+/// Stylesheets with a valid non-CSS MIME type or a failed status are rejected.
+/// The stylesheet default applies when the response has no extractable type.
+pub fn stylesheet_response_body(response: FetchResponse) -> Option<Vec<u8>> {
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    let mime = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .flat_map(|(_, value)| mime_essences(value))
+        .last();
+    mime.is_none_or(|mime| mime.eq_ignore_ascii_case("text/css"))
+        .then_some(response.body)
+}
+
+fn mime_essences(value: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value
+        .split(move |ch| {
+            if escaped {
+                escaped = false;
+            } else if quoted && ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            } else if !quoted && ch == ',' {
+                return true;
+            }
+            false
+        })
+        .filter_map(|value| {
+            let essence = value.split(';').next()?.trim();
+            let (kind, subtype) = essence.split_once('/')?;
+            let valid = |token: &str| {
+                !token.is_empty()
+                    && token
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&ch))
+            };
+            (essence != "*/*" && valid(kind) && valid(subtype)).then_some(essence)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_stylesheet_content_type() {
+        for (value, expected) in [
+            ("*/*", None),
+            ("text/css; charset=utf-8", Some("text/css")),
+            (r#"text/css;x=",text/plain""#, Some("text/css")),
+            (r#"text/plain;x=",text/css""#, Some("text/plain")),
+            ("text/plain, text/css, invalid, */*", Some("text/css")),
+            ("text/css, text/html", Some("text/html")),
+        ] {
+            assert_eq!(mime_essences(value).last(), expected, "{value}");
+        }
+    }
 }

@@ -951,14 +951,32 @@ The desktop worker reuses fetched sheet text after a media change.
 `HTMLStyleElement.disabled` tracks the inline sheet state.
 `HTMLLinkElement.disabled` reflects the content attribute. Both affect
 rendering and `getComputedStyle()`. Linked elements expose live
-`relList` and `sizes` token lists. CSSOM sheet objects, stylesheet
-load events, and alternate stylesheet selection remain open.
+`relList` and `sizes` token lists.
+
+Scripted documents deliver trusted, non-bubbling `load` and `error` events
+for connected `style` and stylesheet `link` elements at document task
+checkpoints. Inline text changes and linked URL changes produce a new
+result. Media changes preserve the fetched sheet without repeating the
+event. Failed responses, unsupported response MIME types, and failed CSS
+imports signal `error`. The stylesheet cache is shared by event processing,
+script measurements, and painting in the tab, scripted embedded documents,
+and the headless CLI. CSSOM sheet objects, alternate sheets, full parser-time
+and render-blocking behavior, and MIME validation in static embedded previews
+remain open.
 
 At WPT `078ddfbdf`, the five assertions in the selected style disabled,
 media, and link relList fixtures passed under a headless assertion harness.
 The linked stylesheet media reftest matched its reference. A GTK smoke
 test toggled a linked sheet and disabled an inline sheet, verified the
 painted result, and observed one request each for the sheet and its import.
+
+Eleven assertions from eight adapted pinned WPT fixtures passed for
+stylesheet event timing, text changes, failed imports, failed HTTP status,
+bad MIME types, and media changes. These checks used loopback responses and
+a local testharness shim. The media-change case requested its sheet once.
+In GTK, a tab and a live iframe both received a stylesheet load event and
+painted the result. A dynamically attached sheet served as `text/plain`
+fired an error and left the painted CSS intact.
 
 ## Basic HTML text elements
 
