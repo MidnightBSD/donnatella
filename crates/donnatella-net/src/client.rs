@@ -30,6 +30,16 @@ pub struct Client {
     /// Cookie jar: `Set-Cookie` response headers are stored here and a
     /// `Cookie` request header is attached to matching requests.
     pub cookies: Option<Arc<donnatella_storage::Store>>,
+    /// Explicit `Referer` for requests made with this client. When None,
+    /// the thread referer set with [`set_thread_referer`] is used.
+    pub referer: Option<String>,
+    /// `Accept` header value; None sends `*/*`. Front ends set the
+    /// resource-appropriate value (e.g. `text/css,*/*;q=0.1` for
+    /// stylesheets, an image list for images) like browsers do.
+    pub accept: Option<String>,
+    /// `Accept-Language` header value. Sites negotiate localized content
+    /// on it, so a browser-like default is sent.
+    pub accept_language: String,
 }
 
 impl Default for Client {
@@ -41,8 +51,37 @@ impl Default for Client {
             h2c_prior_knowledge: false,
             forced_version: None,
             cookies: None,
+            referer: None,
+            accept: None,
+            accept_language: "en-US,en;q=0.9".to_string(),
         }
     }
+}
+
+thread_local! {
+    static THREAD_REFERER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Set the `Referer` header sent with requests on this thread when the
+/// client does not set [`Client::referer`] explicitly. Front ends set this
+/// to the page URL at the start of each page's worker thread (the browser
+/// runs one thread per page), so subresource fetches — stylesheets, fonts,
+/// images, scripts — carry a Referer the way CDNs expect (several, including
+/// apple.com's font endpoint, refuse requests without one). The fragment is
+/// stripped; `None` clears it. Navigation requests should clear or replace
+/// it with the previous page's URL.
+pub fn set_thread_referer(referer: Option<String>) {
+    THREAD_REFERER.with(|r| {
+        *r.borrow_mut() = referer.map(|u| u.split('#').next().unwrap_or(&u).to_string())
+    });
+}
+
+/// The Referer to send: the client's explicit value, else the thread's.
+pub(crate) fn effective_referer(client: &Client) -> Option<String> {
+    client
+        .referer
+        .clone()
+        .or_else(|| THREAD_REFERER.with(|r| r.borrow().clone()))
 }
 
 #[derive(Debug, Clone)]
@@ -421,7 +460,7 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
                 &authority,
                 "GET",
                 &target,
-                &client.user_agent,
+                client,
                 cookie.as_deref(),
                 url.clone(),
             ) {
@@ -449,7 +488,7 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
             &authority,
             "GET",
             &target,
-            &client.user_agent,
+            client,
             cookie.as_deref(),
             url.clone(),
         );
@@ -472,6 +511,15 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
         .and_then(|store| store.cookie_header(&url.to_string()));
     let mut req = http1_req("POST", &url.request_target(), version, client, cookie.as_deref());
     req.header("Content-Type", post.content_type);
+    // Browsers send the initiator's origin on POST; derive it from the
+    // page URL (the thread referer).
+    if let Some(referer) = effective_referer(client) {
+        if let Ok(page) = Url::parse(&referer) {
+            if matches!(page.scheme(), "http" | "https") {
+                req.header("Origin", &format!("{}://{}", page.scheme(), page.authority()));
+            }
+        }
+    }
     let authority = url.authority();
     let resp = if url.scheme() == "https" {
         // Select HTTP/1.1 before sending anything so we can transmit the
@@ -495,12 +543,49 @@ fn http1_req(method: &str, target: &str, version: Version, client: &Client, cook
     };
     if version != Version::Http09 {
         req.header("User-Agent", &client.user_agent);
-        req.header("Accept", "*/*");
+        req.header(
+            "Accept",
+            client.accept.as_deref().unwrap_or("*/*"),
+        );
+        req.header("Accept-Language", &client.accept_language);
+        if let Some(referer) = effective_referer(client) {
+            req.header("Referer", &referer);
+        }
         if let Some(c) = cookie {
             req.header("Cookie", c);
         }
     }
     req
+}
+
+/// Decode a response body per its `Content-Encoding` header. Servers
+/// occasionally send gzip even when it was not requested; handing the
+/// compressed bytes to callers would corrupt CSS, fonts and images.
+/// Unknown encodings are passed through unchanged.
+pub(crate) fn decode_content(headers: &[(String, String)], body: Vec<u8>) -> Vec<u8> {
+    use std::io::Read;
+    let encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase());
+    let mut decoded = Vec::new();
+    match encoding.as_deref() {
+        Some("gzip") | Some("x-gzip") => {
+            if flate2::read::GzDecoder::new(body.as_slice()).read_to_end(&mut decoded).is_ok() {
+                return decoded;
+            }
+        }
+        Some("deflate") => {
+            // deflate is ambiguous: zlib wrapper (RFC 1950) or raw (RFC 1951).
+            if flate2::read::ZlibDecoder::new(body.as_slice()).read_to_end(&mut decoded).is_ok()
+                || flate2::read::DeflateDecoder::new(body.as_slice()).read_to_end(&mut decoded).is_ok()
+            {
+                return decoded;
+            }
+        }
+        _ => {}
+    }
+    body
 }
 
 fn into_fetch(r: http1::Response, url: Url, _scheme: &str) -> FetchResponse {
@@ -510,8 +595,8 @@ fn into_fetch(r: http1::Response, url: Url, _scheme: &str) -> FetchResponse {
         status: r.status,
         reason: r.reason,
         version: r.version.as_str().to_string(),
-        headers: r.headers,
-        body: r.body,
+        headers: r.headers.clone(),
+        body: decode_content(&r.headers, r.body),
     }
 }
 

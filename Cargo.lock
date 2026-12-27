@@ -539,6 +539,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "donnatella-storage",
+ "flate2",
  "futures",
  "h2",
  "h3",

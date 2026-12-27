@@ -16,7 +16,7 @@ pub fn fetch<S: NonBlock + Send + 'static>(
     authority: &str,
     method: &str,
     target: &str,
-    user_agent: &str,
+    client: &crate::client::Client,
     cookie: Option<&str>,
     url: Url,
 ) -> Result<FetchResponse> {
@@ -24,7 +24,7 @@ pub fn fetch<S: NonBlock + Send + 'static>(
         .enable_all()
         .build()
         .map_err(|e| Error::H2(e.to_string()))?;
-    rt.block_on(fetch_async(stream, authority, method, target, user_agent, cookie, url))
+    rt.block_on(fetch_async(stream, authority, method, target, client, cookie, url))
 }
 
 async fn fetch_async<S: NonBlock + Send + 'static>(
@@ -32,7 +32,7 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
     authority: &str,
     method: &str,
     target: &str,
-    user_agent: &str,
+    client: &crate::client::Client,
     cookie: Option<&str>,
     url: Url,
 ) -> Result<FetchResponse> {
@@ -55,8 +55,12 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
         // NOTE: no `host` header — in HTTP/2 the authority is the `:authority`
         // pseudo-header derived from the URI; an explicit `host` header makes
         // some servers (e.g. Google frontends) reset the stream.
-        .header("user-agent", user_agent)
-        .header("accept", "*/*");
+        .header("user-agent", &client.user_agent)
+        .header("accept", client.accept.as_deref().unwrap_or("*/*"))
+        .header("accept-language", &client.accept_language);
+    if let Some(r) = crate::client::effective_referer(client) {
+        builder = builder.header("referer", r);
+    }
     if let Some(c) = cookie {
         builder = builder.header("cookie", c);
     }
@@ -91,6 +95,7 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
         _ = drive => Err(Error::H2("connection closed before response".into())),
     };
     let (status, headers, body) = work_res?;
+    let body = crate::client::decode_content(&headers, body);
 
     Ok(FetchResponse {
         final_url: url,
@@ -106,6 +111,10 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
 /// Fetch raw bytes of a resource over HTTP/2 (helper used by tests).
 pub fn get<S: NonBlock + Send + 'static>(stream: S, authority: &str, target: &str) -> Result<(u16, Vec<u8>)> {
     let url = Url::parse(&format!("http://{}{}", authority, target))?;
-    let resp = fetch(stream, authority, "GET", target, "donnatella-test", None, url)?;
+    let client = crate::client::Client {
+        user_agent: "donnatella-test".to_string(),
+        ..Default::default()
+    };
+    let resp = fetch(stream, authority, "GET", target, &client, None, url)?;
     Ok((resp.status, resp.body))
 }

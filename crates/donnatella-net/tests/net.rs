@@ -561,12 +561,16 @@ fn https_alpn_h2() {
     }
     assert_eq!(tls.conn.alpn_protocol(), Some(b"h2".as_slice()));
     let url = Url::parse(&format!("https://localhost:{}/secure-h2", port)).unwrap();
+    let client = donnatella_net::Client {
+        user_agent: "donnatella-test".to_string(),
+        ..Default::default()
+    };
     let resp = donnatella_net::h2client::fetch(
         tls,
         &url.authority(),
         "GET",
         "/secure-h2",
-        "donnatella-test",
+        &client,
         None,
         url,
     )
@@ -742,4 +746,110 @@ fn cookie_jar_roundtrip_over_http() {
     let _ = fetch_with(&client, &format!("{}get", base)).unwrap();
     let cookie = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(cookie.trim(), "Cookie: SID=xyz789", "server saw: {}", cookie);
+}
+
+/// Spawn a one-shot server that captures the request head and replies 200.
+/// Returns (base URL, receiver for the captured request text).
+fn spawn_capture_server() -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let _ = tx.send(head);
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        sock.flush().unwrap();
+    });
+    (format!("http://127.0.0.1:{}/", port), rx)
+}
+
+#[test]
+fn sends_browser_like_headers() {
+    donnatella_net::set_thread_referer(Some("https://example.com/page#fragment".to_string()));
+    let (base, rx) = spawn_capture_server();
+    let client = Client {
+        accept: Some("text/css,*/*;q=0.1".to_string()),
+        ..Default::default()
+    };
+    let _ = fetch_with(&client, &format!("{}style.css", base)).unwrap();
+    let head = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.contains("Accept-Language: en-US,en;q=0.9\r\n"), "{head}");
+    assert!(head.contains("Accept: text/css,*/*;q=0.1\r\n"), "{head}");
+    // Fragments are stripped from the Referer.
+    assert!(head.contains("Referer: https://example.com/page\r\n"), "{head}");
+    donnatella_net::set_thread_referer(None);
+}
+
+#[test]
+fn post_sends_origin_from_page_url() {
+    donnatella_net::set_thread_referer(Some("https://example.com:8443/dir/page".to_string()));
+    let (base, rx) = spawn_capture_server();
+    let _ = post_with(
+        &Client::default(),
+        &format!("{}submit", base),
+        "application/x-www-form-urlencoded",
+        b"a=b",
+    );
+    let head = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.contains("Origin: https://example.com:8443\r\n"), "{head}");
+    donnatella_net::set_thread_referer(None);
+}
+
+#[test]
+fn decodes_gzip_and_deflate_responses() {
+    use flate2::write::{GzEncoder, ZlibEncoder};
+    use flate2::Compression;
+    use std::io::Write as _;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(b"hello gzip world").unwrap();
+    let gz = gz.finish().unwrap();
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        gz.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&gz);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf);
+        sock.write_all(&response).unwrap();
+        sock.flush().unwrap();
+    });
+    let resp = fetch_with(&Client::default(), &format!("http://127.0.0.1:{}/", port)).unwrap();
+    assert_eq!(resp.body, b"hello gzip world");
+
+    // deflate with zlib wrapper
+    let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+    zl.write_all(b"hello deflate").unwrap();
+    let zl = zl.finish().unwrap();
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
+        zl.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&zl);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf);
+        sock.write_all(&response).unwrap();
+        sock.flush().unwrap();
+    });
+    let resp = fetch_with(&Client::default(), &format!("http://127.0.0.1:{}/", port)).unwrap();
+    assert_eq!(resp.body, b"hello deflate");
 }

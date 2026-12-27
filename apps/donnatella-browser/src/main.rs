@@ -1332,6 +1332,8 @@ fn load_request_with_history(
     url_entry.set_text(url);
     status.set_label(&format!("loading {url}…"));
     let requested_url = url.to_owned();
+    // Browsers send the previous page's URL as Referer on navigation.
+    let navigation_referer = page.borrow().url.clone();
     let seq = {
         let mut page = page.borrow_mut();
         page.navigation_seq += 1;
@@ -1339,6 +1341,9 @@ fn load_request_with_history(
         page.navigation_seq
     };
     spawn_worker(move || {
+        donnatella_net::set_thread_referer(Some(navigation_referer).filter(|u| {
+            donnatella_net::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
+        }));
         let failed = |url: &str| {
             inbox().lock().unwrap().push(InboxMsg::LoadError {
                 tab_id,
@@ -1569,6 +1574,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     let iframe_state = page.borrow().iframe_frames.clone();
 
     spawn_worker(move || {
+        // Subresource fetches in this render (CSS, fonts, images, scripts)
+        // carry the page URL as Referer.
+        donnatella_net::set_thread_referer(Some(url.clone()).filter(|u| {
+            donnatella_net::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
+        }));
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
         let mut is_xml = ctype.contains("xml")
             || url.ends_with(".xhtml")
@@ -1739,7 +1749,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             height: (vh > 0.0).then_some(vh),
             device_pixel_ratio: dpr,
         };
-        let image_client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
+        let image_client = donnatella_net::Client {
+        cookies: Some(store()),
+        // Browsers send an image-specific Accept; some CDNs negotiate on it.
+        accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
+        ..Default::default()
+    };
         let allow_file_images = donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file");
         let load_image = |url: &str| {
             if !allow_file_images && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {

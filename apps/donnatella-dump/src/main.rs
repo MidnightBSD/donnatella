@@ -147,6 +147,12 @@ fn main() -> ExitCode {
         }
     };
     doc.set_url(url);
+    // Subresource fetches (stylesheets, fonts, images, scripts) carry the
+    // page URL as Referer; several CDNs refuse font/CSS requests without
+    // one. Only http(s) pages produce a Referer.
+    donnatella_net::set_thread_referer(doc.url.clone().filter(|u| {
+        donnatella_net::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
+    }));
     doc.scripting_enabled = scripting;
 
     let viewport = donnatella_render::ImageViewport {
@@ -155,7 +161,12 @@ fn main() -> ExitCode {
         device_pixel_ratio,
     };
     let image_cache = std::cell::RefCell::new(std::collections::HashMap::new());
-    let image_client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
+    let image_client = donnatella_net::Client {
+        cookies: Some(store()),
+        // Browsers send an image-specific Accept; some CDNs negotiate on it.
+        accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
+        ..Default::default()
+    };
     let allow_file_images = doc.url.as_deref().is_none_or(|url| {
         donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file")
     });

@@ -2281,3 +2281,24 @@ customElements and MouseEvent/KeyboardEvent constructors.
   real values. em lengths there resolve against the default font size.
 - Tests: `crates/donnatella-layout/tests/transforms.rs` (9 tests: parsing,
   matrix math, origin handling, list composition, layout-unaffected).
+
+## Update: browser-like request headers and content decoding
+
+- `Referer` is sent on subresource fetches (stylesheets, fonts, images,
+  scripts) and on navigations (previous page URL). Front ends set it per
+  page worker thread via `donnatella_net::set_thread_referer`; fragments
+  are stripped. This unblocks CDNs that refuse requests without a
+  Referer — apple.com's `/wss/fonts` CSS endpoint 404s without one, which
+  was the root cause of the SF Pro webfont failure (45 SF Pro faces now
+  download and register).
+- `Accept-Language: en-US,en;q=0.9` is sent by default (Client field
+  `accept_language`); sites negotiate localized content on it.
+- `Accept` is configurable per client (`Client::accept`); image fetches
+  send a browser-like image list. Default remains `*/*`.
+- `Origin` is sent on POST, derived from the page URL.
+- `Content-Encoding: gzip`/`deflate` response bodies are decoded
+  (flate2), so servers that compress anyway no longer corrupt CSS, fonts
+  or images. `Accept-Encoding` is still not sent (identity requested).
+- Deliberately not sent: `Sec-Fetch-*` (bot-scoring speculative; wrong
+  values are riskier than none), `Upgrade-Insecure-Requests`,
+  `Connection: keep-alive` (we send `close`; connections are not reused).
