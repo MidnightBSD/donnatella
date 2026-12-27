@@ -19,6 +19,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) document: Document,
     pub(crate) tree: BoxTree,
     pub(crate) image: Image,
+    offset: [f64; 2],
     paint: ChildPaint,
     source: Arc<str>,
 }
@@ -37,7 +38,7 @@ impl EmbeddedDocument {
             tree: self.tree,
             image: self.image,
             paint: self.paint,
-            offset: [0.0; 2],
+            offset: self.offset,
             scrolling: true,
         }
     }
@@ -200,7 +201,10 @@ fn render_embedded_document_with_base(
         css,
         natural,
     };
-    let image = paint.render(&tree, [0.0; 2], &metrics)?;
+    let y = document_url.split_once('#')
+        .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
+    let offset = paint.constrain([0.0, y]);
+    let image = paint.render(&tree, offset, &metrics)?;
     Some(EmbeddedDocument {
         url: document_url,
         base_url: effective_base,
@@ -208,6 +212,7 @@ fn render_embedded_document_with_base(
         tree,
         image,
         paint,
+        offset,
         source: Arc::from(source),
     })
 }
@@ -329,7 +334,7 @@ pub(crate) fn load_iframe_documents(
                 let srcdoc_load = |url: &str| allowed_from(parent_url, url).then(|| load(url)).flatten();
                 render_embedded_document_with_base(
                     srcdoc,
-                    parent_url,
+                    parent_url.split('#').next().unwrap_or(parent_url),
                     &parent_base,
                     parent_url,
                     "text/html",
@@ -534,6 +539,45 @@ fn allowed_from(base_url: &str, target_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_child_fragments_scroll_without_inheriting_the_parent_hash() {
+        let markup = "<style>html,body{margin:0}</style><div style='height:210px'></div>
+                      <a name=legacy></a><div id=target style='height:170px'>content</div>";
+        let explicit = render_embedded_document(
+            markup, "https://example.test/child#legacy", "text/html", 220, 100, &|_| None,
+        ).unwrap();
+        assert_eq!(explicit.offset[1], 210.0);
+        assert!(explicit.document.fragment_target().is_some());
+
+        let mut parent = donnatella_html::parse(&format!(r#"<iframe srcdoc="{markup}"></iframe>"#));
+        parent.set_url(Some("https://example.test/container#target".into()));
+        let node = parent.get_elements_by_tag_name("iframe")[0];
+        let slot = crate::frames::FrameSlot { node, name: None, src: None, bounds: [0.0, 0.0, 300.0, 150.0] };
+        let render_local = |parent: &Document| {
+            load_iframe_documents(parent, &|_| None, &|_| None, &|_| None, &HashMap::new(), &HashMap::new())
+                .remove(&node).unwrap().into_frame(slot.clone())
+        };
+        let local = render_local(&parent);
+        assert_eq!(local.document.fragment_target(), None);
+        assert_eq!(local.offset, [0.0; 2]);
+        let mut state = crate::frames::FrameState::default();
+        state.content.push(local);
+        let metrics = PangoMetrics::new();
+        let (document, paint) = state.content[0]
+            .paint_fragment("https://example.test/container#target".into(), &metrics).unwrap();
+        state.install_fragment(node, document, paint);
+        let token = state.content[0].document_token.clone();
+
+        parent.set_url(Some("https://example.test/container#different".into()));
+        let mut resized = render_local(&parent);
+        resized.restore_forms(&state.form_states(), &metrics);
+        crate::frame_scroll::restore(&mut resized, &state.scroll_offsets(), &metrics);
+        assert!(Arc::ptr_eq(&token, &resized.document_token));
+        assert_eq!(resized.document.url.as_deref(), Some("https://example.test/container#target"));
+        assert!(resized.document.fragment_target().is_some());
+        assert!(resized.offset[1] > 0.0);
+    }
 
     #[test]
     fn iframe_body_margin_attributes_match_page_rendering_precedence() {

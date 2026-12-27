@@ -1546,8 +1546,21 @@ Twelve assertions from the pinned quirks-mode anchor matching and malformed
 UTF-8 fragment WPT fixtures passed with a local assertion shim and an
 `appendChild` substitution. GTK verified that assigning `location.hash`
 repainted the matching `:target` styles and scrolled without refetching.
-Hash-change events, arbitrary scroll position restoration, and embedded-
-document fragment scrolling remain open.
+Hash-change events and arbitrary history scroll position restoration remain
+open.
+
+Same-document fragments in frames, iframes and HTML objects update the
+retained child document's CSS `:target` and scroll the child viewport.
+Initial child URLs with fragments scroll after layout. Empty fragments return
+to the top. The viewport and target styles survive relayout of the same
+response and reset when its source changes. Child contexts retain the
+existing sandbox navigation rules. Child history and fragment events remain
+open.
+
+An isolated GTK fixture verified pointer and keyboard activation, initial
+iframe fragments, sandboxed `srcdoc`, HTML4 frames and HTML objects. Iframe
+and object POST receipts kept their target styles and offsets through resize,
+with exactly one POST and no GET to each receipt endpoint.
 [HTML fragment scrolling](https://html.spec.whatwg.org/multipage/browsing-the-web.html#scrolling-to-a-fragment).
 
 ## HTML bidi override

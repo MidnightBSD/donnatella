@@ -160,6 +160,36 @@ pub(crate) fn repaint(
     }
 }
 
+/// Commit the document location and its painted geometry together. The
+/// original response stays in the child navigation cache.
+pub(crate) fn repaint_fragments(
+    state: &mut FrameState,
+) -> Option<(ImageSurface, Option<ImageSurface>)> {
+    let pending = state.take_fragments();
+    if pending.is_empty() {
+        return None;
+    }
+    let metrics = PangoMetrics::new();
+    let mut painted = None;
+    for (node, (token, url)) in pending {
+        if !state.child_document_is_current(node, &token) {
+            continue;
+        }
+        let Some((document, paint)) = state.child(node).and_then(|frame| frame.paint_fragment(url, &metrics)) else {
+            continue;
+        };
+        let scene = state.scene.as_ref()?;
+        match scene.render_with_child_image(&state.content, &metrics, Some((node, &paint.image))) {
+            Ok(surfaces) => {
+                state.install_fragment(node, document, paint);
+                painted = Some(surfaces);
+            }
+            Err(error) => eprintln!("[donnatella] child fragment paint error: {error}"),
+        }
+    }
+    painted
+}
+
 pub(crate) fn restore(
     frame: &mut FrameContent,
     offsets: &Offsets,

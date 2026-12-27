@@ -470,6 +470,7 @@ pub(crate) struct FrameState {
     pub presented: u64,
     pub reset_on_render: HashSet<NodeId>,
     focused_element: Option<ChildElementFocus>,
+    pending_fragments: HashMap<NodeId, (Arc<()>, String)>,
 }
 
 /// The child document receiving viewport keys in a tab.
@@ -517,6 +518,36 @@ impl FrameState {
         self.inline_sources = next;
     }
 
+    /// A fragment stays in the current document and uses the retained render
+    /// scene. Defer until that scene is presented if the parent is resizing.
+    pub(crate) fn queue_fragment(&mut self, node: NodeId, url: &str) -> bool {
+        let Some(frame) = self.child(node) else { return false };
+        if !url.contains('#') || !frame.document.url.as_deref()
+            .is_some_and(|current| crate::fragment::same_document(current, url))
+        {
+            return false;
+        }
+        self.pending_fragments.insert(node, (frame.document_token.clone(), url.to_owned()));
+        true
+    }
+
+    pub(crate) fn take_fragments(&mut self) -> HashMap<NodeId, (Arc<()>, String)> {
+        if self.presented != self.generation {
+            return HashMap::new();
+        }
+        std::mem::take(&mut self.pending_fragments)
+    }
+
+    pub(crate) fn install_fragment(&mut self, node: NodeId, document: Document, paint: FormPaint) {
+        if let Some(focus) = self.focused_element.as_mut().filter(|focus| focus.frame == node) {
+            focus.url = document.url.clone();
+        }
+        if let Some(frame) = self.child_mut(node) {
+            frame.document = document;
+            frame.install_form_paint(paint);
+        }
+    }
+
     pub(crate) fn navigate_get(&mut self, node: NodeId, url: String) {
         self.inline_posts.clear_frame(node);
         self.reset_scroll(node);
@@ -525,6 +556,7 @@ impl FrameState {
 
     pub(crate) fn reset_scroll(&mut self, node: NodeId) {
         self.reset_on_render.insert(node);
+        self.pending_fragments.remove(&node);
         if self.focused_element.as_ref().is_some_and(|focus| focus.frame == node) {
             self.clear_element_focus();
         }
@@ -636,7 +668,7 @@ impl FrameState {
 
     pub(crate) fn scroll_offsets(&self) -> crate::frame_scroll::Offsets {
         self.content.iter().filter_map(|frame| {
-            if frame.offset == [0.0; 2] || self.reset_on_render.contains(&frame.slot.node) { return None; }
+            if self.reset_on_render.contains(&frame.slot.node) { return None; }
             Some((frame.slot.node, (frame.document.url.clone(), frame.offset)))
         }).collect()
     }
@@ -711,12 +743,32 @@ impl FrameContent {
     }
 
     pub(crate) fn paint_controls(&self, metrics: &donnatella_render::PangoMetrics) -> Option<FormPaint> {
-        let mut doc = self.document.clone();
+        self.paint_document(self.document.clone(), None, metrics)
+    }
+
+    pub(crate) fn paint_fragment(&self, url: String, metrics: &donnatella_render::PangoMetrics) -> Option<(Document, FormPaint)> {
+        let mut document = self.document.clone();
+        document.set_url(Some(url));
+        let fragment = document.url.as_deref()?.split_once('#')?.1;
+        let paint = self.paint_document(document.clone(), Some(fragment), metrics)?;
+        Some((document, paint))
+    }
+
+    fn paint_document(
+        &self,
+        mut doc: Document,
+        fragment: Option<&str>,
+        metrics: &donnatella_render::PangoMetrics,
+    ) -> Option<FormPaint> {
         self.forms.apply(&mut doc);
         self.forms.apply_output_resets(&mut doc);
         let tree = self.paint.layout(&doc, metrics);
         let extent = crate::embedded::ChildPaint::extent(&tree);
-        let offset = self.paint.constrain_to(self.offset, extent);
+        let mut offset = self.offset;
+        if let Some(y) = fragment.and_then(|name| crate::fragment::scroll_y(&doc, &tree.root, name)) {
+            offset[1] = y;
+        }
+        let offset = self.paint.constrain_to(offset, extent);
         let image = self.paint.render(&tree, offset, metrics)?;
         let targets = child_focus_targets(&doc, &tree);
         Some(FormPaint { tree, targets, image, offset, extent })
@@ -732,10 +784,19 @@ impl FrameContent {
 
     pub(crate) fn restore_forms(&mut self, snapshots: &FormSnapshots, metrics: &donnatella_render::PangoMetrics) {
         let Some(snapshot) = snapshots.get(&self.slot.node) else { return };
-        if self.document.url == snapshot.url && self.base_url == snapshot.base_url && self.source == snapshot.source {
+        let same_document = self.document.url == snapshot.url
+            || self.document.url.as_deref().zip(snapshot.url.as_deref())
+                .is_some_and(|(current, saved)| crate::fragment::same_document(current, saved));
+        let same_base = self.base_url == snapshot.base_url
+            || crate::fragment::same_document(&self.base_url, &snapshot.base_url);
+        if same_document && same_base && self.source == snapshot.source {
             self.document_token = snapshot.document_token.clone();
             self.forms = snapshot.forms.clone();
-            if !self.forms.is_empty() {
+            let location_changed = self.document.url != snapshot.url;
+            if location_changed {
+                self.document.set_url(snapshot.url.clone());
+            }
+            if location_changed || !self.forms.is_empty() {
                 if let Some(paint) = self.paint_controls(metrics) {
                     self.install_form_paint(paint);
                 }
@@ -769,6 +830,67 @@ impl FrameContent {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+    #[test]
+    fn child_fragments_update_the_retained_response_target_and_geometry() {
+        let host = donnatella_html::parse("<iframe name=receipt></iframe>");
+        let node = host.get_elements_by_tag_name("iframe")[0];
+        let slot = FrameSlot { node, name: Some("receipt".into()), src: None, bounds: [0.0, 0.0, 200.0, 100.0] };
+        let source = "<style>html,body{margin:0}section{height:30px} section:target{height:60px}</style>
+                      <div style='height:180px'></div><section id='résumé'>end</section>
+                      <div style='height:220px'><input name=kept></div>";
+        let make_child = |url: &str| {
+            crate::embedded::render_embedded_document(source, url, "text/html", 200, 100, &|_| None)
+                .unwrap().into_frame(slot.clone())
+        };
+        let url = "https://example.test/receipt";
+        let target_url = "https://example.test/receipt#r%C3%A9sum%C3%A9";
+        let mut frame = make_child(url);
+        let input = frame.document.get_elements_by_tag_name("input")[0];
+        assert!(frame.forms.set_value(&frame.document, input, "kept".into()));
+        let token = frame.document_token.clone();
+        let mut state = FrameState {
+            slots: vec![slot.clone()],
+            content: vec![frame],
+            scene: Some(crate::frame_scroll::Scene { width: 200, height: 100, page: None }),
+            ..Default::default()
+        };
+        state.inline_posts.update_targets(&host, std::slice::from_ref(&slot));
+        let (ticket, _) = state.inline_posts.start(node).unwrap();
+        assert!(state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
+            url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
+        })));
+        assert!(!state.queue_fragment(node, url));
+        assert!(!state.queue_fragment(node, "https://example.test/other#end"));
+        state.generation = 1;
+        assert!(state.queue_fragment(node, target_url));
+        assert!(crate::frame_scroll::repaint_fragments(&mut state).is_none());
+        state.presented = 1;
+        assert!(crate::frame_scroll::repaint_fragments(&mut state).is_some());
+        let child = &state.content[0];
+        let indicated = child.document.get_element_by_id("résumé").unwrap();
+        assert_eq!(child.document.fragment_target(), Some(indicated));
+        assert_eq!(child.offset[1], 180.0);
+        assert_eq!(child.forms.current_value(&child.document, input), "kept");
+        assert!(Arc::ptr_eq(&child.document_token, &token));
+        assert_eq!(state.inline_posts.snapshot().values().next().unwrap().url, url);
+
+        let metrics = donnatella_render::PangoMetrics::new();
+        let mut recreated = make_child(url);
+        recreated.restore_forms(&state.form_states(), &metrics);
+        crate::frame_scroll::restore(&mut recreated, &state.scroll_offsets(), &metrics);
+        assert_eq!(recreated.document.url.as_deref(), Some(target_url));
+        assert_eq!(recreated.document.fragment_target(), Some(indicated));
+        assert_eq!(recreated.offset[1], 180.0);
+
+        assert!(state.queue_fragment(node, "https://example.test/receipt#missing"));
+        assert!(crate::frame_scroll::repaint_fragments(&mut state).is_some());
+        assert_eq!(state.content[0].document.fragment_target(), None);
+        assert_eq!(state.content[0].offset[1], 180.0);
+        assert!(state.queue_fragment(node, "https://example.test/receipt#"));
+        assert!(crate::frame_scroll::repaint_fragments(&mut state).is_some());
+        assert_eq!(state.content[0].offset, [0.0; 2]);
+    }
+
     #[test]
     fn child_chooser_identity_survives_resize_and_expires_on_navigation() {
         let url = "https://example.test/upload";

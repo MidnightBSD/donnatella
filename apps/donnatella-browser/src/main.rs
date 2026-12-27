@@ -116,6 +116,10 @@ enum InboxMsg {
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, navigation: u64, url: String },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
+    ChildFragments {
+        tab_id: usize,
+        navigation: u64,
+    },
     InlinePostLoaded {
         scope: frames::Focus,
         tab_id: usize,
@@ -771,6 +775,14 @@ fn build_ui(app: &Application) {
                         }
                         rerender_page(&tab.page);
                     }
+                    InboxMsg::ChildFragments { tab_id, navigation } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        if let Some(tab) = tab {
+                            present_child_fragments(&tab);
+                        }
+                    }
                     InboxMsg::InlinePostLoaded { scope, tab_id, navigation, node, ticket, result } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
@@ -932,6 +944,7 @@ fn build_ui(app: &Application) {
                                 page.frames.lock().unwrap().presented = seq;
                                 page.iframe_frames.lock().unwrap().presented = seq;
                             }
+                            present_child_fragments(&tab);
                             let current_url = tab.page.borrow().url.clone();
                             with_document(&tab.page, |doc| {
                                 if doc.url.as_deref() != Some(current_url.as_str()) {
@@ -2708,7 +2721,17 @@ fn navigate_child_request(page: &Rc<RefCell<PageState>>, target: frames::Focus, 
     let node = target.node();
     match request {
         Submission::Get { url } => {
-            page.borrow().child_frames(target).lock().unwrap().navigate_get(node, url);
+            {
+                let page = page.borrow();
+                let mut state = page.child_frames(target).lock().unwrap();
+                if state.queue_fragment(node, &url) {
+                    inbox().lock().unwrap().push(InboxMsg::ChildFragments {
+                        tab_id: page.tab_id, navigation: page.navigation_seq,
+                    });
+                    return;
+                }
+                state.navigate_get(node, url);
+            }
             rerender_page(page);
         }
         Submission::Post { url, content_type, body } => {
@@ -2860,6 +2883,17 @@ fn scroll_focused_frame(tab: &Tab, focus: frames::Focus, motion: frame_scroll::M
         frame_scroll::repaint(&mut state, focus.node(), motion)
     };
     show_frame_repaint(&tab.webview, surfaces)
+}
+
+fn present_child_fragments(tab: &Tab) {
+    let (frames, iframes) = {
+        let page = tab.page.borrow();
+        (page.frames.clone(), page.iframe_frames.clone())
+    };
+    for state in [frames, iframes] {
+        let surfaces = frame_scroll::repaint_fragments(&mut state.lock().unwrap());
+        show_frame_repaint(&tab.webview, surfaces);
+    }
 }
 
 fn show_frame_repaint(
