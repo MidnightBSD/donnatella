@@ -140,6 +140,20 @@ pub(crate) fn element_native(method: ElementGetter, cap: &ElCap) -> NativeFuncti
     )
 }
 
+/// Like [`element_native`], but for methods every node has: they act on the
+/// node they are called on, so `a.matches.call(b, s)` asks about `b`.
+fn node_native(method: ElementGetter, cap: &ElCap) -> NativeFunction {
+    NativeFunction::from_copy_closure_with_captures(
+        move |this, args, cap: &ElementCapture, ctx| {
+            let cap = element_cap(this, ctx).unwrap_or_else(|| cap.resolved());
+            let result = method(this, args, &cap, ctx);
+            schedule_dom_updates(&cap.current().host, ctx);
+            result
+        },
+        cap.capture(),
+    )
+}
+
 pub(crate) fn schedule_dom_updates(host: &Rc<DomHost>, ctx: &mut Context) {
     if host.retired.get() {
         return;
@@ -754,7 +768,7 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
                        f: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>| {
             obj.create_data_property_or_throw(
                 js_string!(name),
-                nf(element_native(f, cap), ctx),
+                nf(node_native(f, cap), ctx),
                 ctx,
             )
         };

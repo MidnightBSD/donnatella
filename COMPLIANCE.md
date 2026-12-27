@@ -3913,3 +3913,10 @@ element before inheritance; percentages previously laid text out with no height.
   | `css/css-grid` without `grid-lanes` | 134 | 168 |
   | `css/css-grid` | 296/1465 | 303/1465 |
   | `css/css-flexbox` | 356/629 | 356/629 |
+
+## Update: node methods called on other nodes
+
+Common node methods (`matches`, `closest`, `getAttribute`, `querySelector` and
+the others shared by all nodes) act on their `this` value, so jQuery's
+`.is()` and `.filter()` work. YouTube embeds do not play: there is no Media
+Source Extensions support (`MediaSource`).

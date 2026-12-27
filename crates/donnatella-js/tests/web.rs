@@ -130,3 +130,18 @@ fn class_lists_animations_and_supports() {
         "#,
     );
 }
+
+#[test]
+fn node_methods_act_on_the_node_they_are_called_on() {
+    holds(
+        r#"
+        const root = document.documentElement, b = d.querySelector('b');
+        check('matches', root.matches.call(d, 'div') && !d.matches.call(b, 'div'));
+        check('closest', root.closest.call(b, 'div') === d);
+        check('attributes', root.getAttribute.call(d, 'id') === 'd');
+        check('query', root.querySelector.call(d, 'b') === b);
+        const bare = d.getAttribute;
+        check('unbound', bare('id') === 'd');
+        "#,
+    );
+}
