@@ -192,6 +192,7 @@ fn set_table_child(args: &[JsValue], cap: &ElCap, ctx: &mut Context, tag: &str) 
         if old != child { doc.remove_child(cap.node, old); }
     }
     insert_table_child(&mut doc, cap.node, child, tag);
+    cap.host.observe_refresh_subtrees(&doc, &[child]);
     drop(doc);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())

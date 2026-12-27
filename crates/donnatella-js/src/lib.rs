@@ -17,6 +17,8 @@
 pub mod bindings;
 mod blob;
 mod canvas;
+mod declarative_refresh;
+pub use declarative_refresh::DeclarativeRefresh;
 mod dom_exception;
 mod gauge;
 mod toggle_event;
@@ -838,6 +840,26 @@ impl JsEngine {
         self.host.picker_request.take()
     }
 
+    pub fn enable_declarative_refresh(&self, header: Option<&str>) {
+        let doc = self.host.doc.borrow();
+        let mut refresh = DeclarativeRefresh::default();
+        if let Some(header) = header {
+            refresh.observe_header(&doc, header);
+        }
+        refresh.observe_document(&doc);
+        self.host.declarative_refresh.replace(Some(refresh));
+    }
+
+    pub fn refresh_document_loaded(&self) {
+        if let Some(refresh) = self.host.declarative_refresh.borrow_mut().as_mut() {
+            refresh.document_loaded();
+        }
+    }
+
+    pub fn take_due_refresh(&self) -> Option<String> {
+        self.host.declarative_refresh.borrow_mut().as_mut()?.take_due()
+    }
+
     /// How long until the next timer is due, if any is pending.
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
         if bindings::text_tracks::list_events::pending(&self.ctx)
@@ -849,6 +871,7 @@ impl JsEngine {
         self.host.timers.borrow().iter()
             .map(|timer| timer.1.saturating_duration_since(now))
             .chain(bindings::text_tracks::loading::next_delay(&self.host))
+            .chain(self.host.declarative_refresh.borrow().as_ref().and_then(DeclarativeRefresh::next_delay))
             .min()
     }
 

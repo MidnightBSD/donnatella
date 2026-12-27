@@ -74,7 +74,6 @@ pub(crate) enum Effect {
 }
 
 pub(crate) struct Snapshot {
-    pub token: Arc<()>,
     pub forms: FormState,
     pub revision: u64,
 }

@@ -931,6 +931,7 @@ fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     // reflected accessor defined now (attributes present at wrap time were
     // handled in element_obj).
     let lowered = name.to_ascii_lowercase();
+    cap.host.observe_refresh_meta(cap.node, &lowered);
     if let Some(kind) = lowered.strip_prefix("on") {
         cap.host.clear_element_handler(cap.node, kind);
     } else if let Some(obj) = this.as_object() {
@@ -968,6 +969,7 @@ fn el_set_attribute_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     }
     drop(doc);
     if is_ordinary {
+        cap.host.observe_refresh_meta(cap.node, local);
         if let Some(kind) = local.strip_prefix("on") {
             cap.host.clear_element_handler(cap.node, kind);
         }
@@ -1092,11 +1094,13 @@ fn insert_node(
         transfer_nodes(&parent.host, child, is_fragment, ctx)?
     };
     let mut doc = parent.host.doc.borrow_mut();
+    let fragment_children = doc.is_document_fragment(node).then(|| doc.children(node).to_vec());
     if reference.is_none() {
         doc.append_child(parent.node, node);
     } else {
         doc.insert_before(parent.node, node, reference);
     }
+    parent.host.observe_refresh_subtrees(&doc, fragment_children.as_deref().unwrap_or(&[node]));
     drop(doc);
     parent.host.mark_dirty();
     schedule_dom_updates(&parent.host, ctx);
@@ -1381,6 +1385,8 @@ fn replace_inner_html(cap: &ElCap, html: &str, allow_shadow_roots: bool) {
     } else {
         donnatella_html::parse_fragment_into(&mut doc, cap.node, &name, html);
     }
+    cap.host.observe_refresh_subtrees(&doc, &[cap.node]);
+    drop(doc);
     cap.host.mark_dirty();
 }
 
@@ -3842,6 +3848,7 @@ fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
     if let Some(old) = old {
         doc.detach(old);
     }
+    cap.host.observe_refresh_subtrees(&doc, &[replacement]);
     drop(doc);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())

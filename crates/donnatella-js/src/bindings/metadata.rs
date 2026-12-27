@@ -724,6 +724,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                 if let Some((cap, source)) = track_source {
                     super::text_tracks::loading::source_changed(&cap, source, ctx)?;
                 }
+                host.observe_refresh_meta(node, attribute);
                 host.mark_dirty();
                 Ok(JsValue::undefined())
             });

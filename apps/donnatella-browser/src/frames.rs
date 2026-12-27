@@ -1417,6 +1417,7 @@ mod navigation_tests {
         state.inline_posts.update_targets(&host, std::slice::from_ref(&slot));
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         assert!(state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
+            refresh_header: None,
             url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
         })));
         assert!(!state.queue_fragment(node, url, crate::child_history::Update::Push));
@@ -1651,6 +1652,7 @@ mod inline_post_tests {
         let (old, _) = state.inline_posts.start(node).unwrap();
         let (latest, _) = state.inline_posts.start(node).unwrap();
         let response = || EmbeddedResponse {
+            refresh_header: None,
             url: "https://example.test/thanks".into(),
             content_type: "text/html".into(),
             body: b"<p>Submitted</p>".to_vec(),

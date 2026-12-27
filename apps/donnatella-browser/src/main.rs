@@ -68,6 +68,7 @@ or a local <a href=\"file:///tmp/demo.html\">file</a>.</p></body></html>";
 enum HistoryAction {
     Push,
     Traverse(usize),
+    Replace,
     Reload,
 }
 
@@ -87,6 +88,7 @@ enum InboxMsg {
         html: String,
         character_encoding: &'static str,
         content_type: String,
+        refresh_header: Option<String>,
     },
     LoadError {
         tab_id: usize,
@@ -136,6 +138,7 @@ enum InboxMsg {
     },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, navigation: u64, url: String },
+    Refresh { tab_id: usize, navigation: u64, url: String },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
     ChildFragments {
         tab_id: usize,
@@ -744,6 +747,7 @@ fn build_ui(app: &Application) {
                         html,
                         character_encoding,
                         content_type,
+                        refresh_header,
                     } => {
                         eprintln!("[donnatella] inbox Loaded tab={} url={} bytes={} ctype={}", tab_id, url, html.len(), content_type);
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
@@ -758,6 +762,7 @@ fn build_ui(app: &Application) {
                                 p.html = html;
                                 p.character_encoding = character_encoding;
                                 p.content_type = content_type;
+                                p.refresh_header = refresh_header;
                                 p.loading_document = false;
                                 p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
                                 record_history(&mut p, &url, history);
@@ -807,6 +812,15 @@ fn build_ui(app: &Application) {
                             .cloned();
                         if let Some(tab) = current {
                             load_url(tab.id, &tab.page, url, &url_entry, &status);
+                        }
+                    }
+                    InboxMsg::Refresh { tab_id, navigation, url } => {
+                        let tab = tabs.borrow().iter()
+                            .find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation)
+                            .cloned();
+                        if let Some(tab) = tab {
+                            load_request_with_history(tab.id, &tab.page, Submission::Get { url },
+                                HistoryAction::Replace, &url_entry, &status);
                         }
                     }
                     InboxMsg::FragmentNavigation { tab_id, navigation, url, history } => {
@@ -1253,6 +1267,7 @@ fn make_tab(
         html: String::new(),
         character_encoding: "UTF-8",
         content_type: String::new(),
+        refresh_header: None,
         last_width: Cell::new(0.0),
         viewport_height: Cell::new(0.0),
         device_pixel_ratio: Cell::new(f64::from(scrolled.scale_factor())),
@@ -1483,6 +1498,7 @@ fn load_request_with_history(
             && !p.html.is_empty()
             && matches!(request, Submission::Get { .. })
             && !matches!(history, HistoryAction::Reload)
+            && (!matches!(history, HistoryAction::Replace) || p.url != url)
             && (url.contains('#') || matches!(history, HistoryAction::Traverse(_)) && p.url.contains('#'))
             && fragment::same_document(&p.url, url)
     };
@@ -1522,6 +1538,7 @@ fn load_request_with_history(
                 inbox().lock().unwrap().push(InboxMsg::Loaded {
                     tab_id, seq, requested_url, history, url, html: html.into(), content_type: "text/html".into(),
                     character_encoding: "UTF-8",
+                    refresh_header: None,
                 });
                 return;
             }
@@ -1550,6 +1567,7 @@ fn load_request_with_history(
             html: decoded.text,
             character_encoding: decoded.encoding,
             content_type: content_type.into(),
+            refresh_header: response.header("refresh").map(str::to_owned),
         });
     });
 }
@@ -1571,7 +1589,7 @@ fn record_history(page: &mut PageState, url: &str, action: HistoryAction) {
             page.history_pos = position;
             page.history[position] = url.to_owned();
         }
-        HistoryAction::Reload => page.history[page.history_pos] = url.to_owned(),
+        HistoryAction::Reload | HistoryAction::Replace => page.history[page.history_pos] = url.to_owned(),
     }
 }
 
@@ -1645,6 +1663,8 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     }
     if let Some(url) = engine.take_navigation() {
         inbox().lock().unwrap().push(InboxMsg::Navigate { tab_id, navigation, url });
+    } else if let Some(url) = engine.take_due_refresh() {
+        inbox().lock().unwrap().push(InboxMsg::Refresh { tab_id, navigation, url });
     }
 }
 
@@ -1820,6 +1840,7 @@ fn close_page(page: &Rc<RefCell<PageState>>) {
     p.live = None;
     p.navigation_seq += 1;
     p.html.clear();
+    p.refresh_header = None;
 }
 
 fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) -> RenderRequest {
@@ -1852,7 +1873,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
 
 /// Paint a page, starting its thread (parse, scripts, load events) if needed.
 fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) {
-    if page.borrow().html.is_empty() {
+    if { let page = page.borrow(); page.html.is_empty() && page.refresh_header.is_none() } {
         return;
     }
     let mut request = render_request(page, width, icon_navigation);
@@ -1865,11 +1886,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
     }
     let (sender, receiver) = channel();
-    let (url, html, ctype, character_encoding, navigation) = {
+    let (url, html, ctype, character_encoding, refresh_header, navigation) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
-        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, navigation)
+        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, p.refresh_header.clone(), navigation)
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
@@ -1909,14 +1930,21 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut object_cache = embedded::ObjectDocumentCache::default();
         if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
             doc.set_url(Some(url.clone()));
+            let mut refresh = donnatella_js::DeclarativeRefresh::default();
+            if let Some(header) = refresh_header.as_deref() {
+                refresh.observe_header(&doc, header);
+            }
+            refresh.observe_document(&doc);
             let mut request = request;
             loop {
                 render_frameset(tab_id, request.seq, &doc, request.width, request.vh, &url,
                     &frame_state, &dom_slot, &tree_slot, &mut children);
                 report_child_navigations(tab_id, navigation, &doc, &frame_state, &mut children, frames::Focus::Frameset);
+                refresh.document_loaded();
                 let mut repaint = false;
                 loop {
-                    let wait = children.next_timer_delay().map(|delay| delay.max(Duration::from_millis(10)));
+                    let wait = children.next_timer_delay().into_iter().chain(refresh.next_delay())
+                        .min().map(|delay| delay.max(Duration::from_millis(10)));
                     let command = match wait {
                         Some(wait) => receiver.recv_timeout(wait),
                         None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -1939,6 +1967,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action, input_time);
                         }
                         Err(RecvTimeoutError::Timeout) => {
+                            if let Some(url) = refresh.take_due() {
+                                inbox().lock().unwrap().push(InboxMsg::Refresh { tab_id, navigation, url });
+                            }
                             let dirty = children.pump_timers();
                             report_child_navigations(tab_id, navigation, &doc, &frame_state, &mut children, frames::Focus::Frameset);
                             if dirty && !repaint {
@@ -2011,6 +2042,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         engine.set_requester(donnatella_js::network_requester(store()));
         #[cfg(feature = "media")]
         engine.enable_native_media();
+        engine.enable_declarative_refresh(refresh_header.as_deref());
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[donnatella] script error: {}", e);
         }
@@ -2046,6 +2078,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_image_tasks(viewport, &load_image);
+        engine.refresh_document_loaded();
         let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.pump_animation_frame();
         let _ = engine.pump_image_tasks(viewport, &load_image);
@@ -2263,11 +2296,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     _ => donnatella_net::fetch_with(&image_client, u),
                 }.ok()?;
                 if !(200..300).contains(&response.status) { return None; }
-                Some(embedded::EmbeddedResponse {
-                    url: response.final_url.to_string(),
-                    content_type: response.header("content-type").unwrap_or("").into(),
-                    body: response.body,
-                })
+                Some(embedded::EmbeddedResponse::from_fetch(response, ""))
             },
             &iframe_urls,
             &posted_responses,
@@ -2327,11 +2356,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 Some([width.ceil() as u32, height.ceil() as u32])
             },
             &|u| {
-                fetch_url(u).map(|response| embedded::EmbeddedResponse {
-                    url: response.final_url.to_string(),
-                    content_type: response.header("content-type").unwrap_or("text/html").into(),
-                    body: response.body,
-                })
+                fetch_url(u).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html"))
             },
             &|u| donnatella_render::fetch_paint_resource(&image_client, u),
             &iframe_urls,
@@ -2351,11 +2376,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 let Some(child) = iframe.or_else(|| object?.render_with_fetch(
                     node, doc.url.as_deref().unwrap_or("about:blank"),
                     [bounds[2].ceil() as u32, bounds[3].ceil() as u32],
-                    &|u| fetch_url(u).map(|response| embedded::EmbeddedResponse {
-                        url: response.final_url.to_string(),
-                        content_type: response.header("content-type").unwrap_or("text/html").into(),
-                        body: response.body,
-                    }),
+                    &|u| fetch_url(u).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html")),
                     &|u| donnatella_render::fetch_paint_resource(&image_client, u),
                     &mut children,
                 )) else { continue };
@@ -2596,11 +2617,7 @@ fn render_frameset(
             Source::Blank
         };
         let fetch = |url: &str| {
-            fetch_url(url).map(|response| embedded::EmbeddedResponse {
-                url: response.final_url.to_string(),
-                content_type: response.header("content-type").unwrap_or("text/html").into(),
-                body: response.body,
-            })
+            fetch_url(url).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html"))
         };
         let viewport = [sw.ceil() as u32, sh.ceil() as u32];
         let margins = (doc.get_attribute(slot.node, "marginwidth"), doc.get_attribute(slot.node, "marginheight"));
@@ -2611,7 +2628,7 @@ fn render_frameset(
                 .then_some(response.body)
         };
         let epoch = epochs.get(&slot.node).copied().unwrap_or_default();
-        let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true };
+        let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true };
         let child = children.render(slot.node, epoch, source, base_url, Some(doc.character_encoding), scripts,
             viewport, margins, &fetch, &load,
         ).or_else(|| embedded::render_embedded_document_with_frame_margins(
@@ -3873,11 +3890,7 @@ fn navigate_child_request(page: &Rc<RefCell<PageState>>, target: frames::Focus, 
                         if is_object && !(200..300).contains(&response.status) {
                             return Err("Embedded form target rejected the response");
                         }
-                        Ok(Some(embedded::EmbeddedResponse {
-                            url: response.final_url.to_string(),
-                            content_type: response.header("content-type").unwrap_or("text/html").to_owned(),
-                            body: response.body,
-                        }))
+                        Ok(Some(embedded::EmbeddedResponse::from_fetch(response, "text/html")))
                     });
                 inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
                     scope: target, tab_id, navigation, node, ticket, result,

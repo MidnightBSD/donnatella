@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{HistoryEdit, HistoryPosition, JsEngine, NavigationRequest, UiEvent};
+use donnatella_js::{DeclarativeRefresh, HistoryEdit, HistoryPosition, JsEngine, NavigationRequest, UiEvent};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
 use crate::{child_events, child_history};
@@ -52,6 +52,7 @@ pub(crate) struct ScriptSettings {
     pub(crate) enabled: bool,
     pub(crate) opaque_origin: bool,
     pub(crate) forms_allowed: bool,
+    pub(crate) meta_refresh_allowed: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -68,6 +69,7 @@ struct Child {
     source: Arc<str>,
     history_response: Arc<child_history::Response>,
     document: ChildDocument,
+    static_refresh: DeclarativeRefresh,
     viewport: [u32; 2],
     /// Last URL accepted by the browser. The live DOM may already have a
     /// different hash when a script assigns Location.hash.
@@ -120,15 +122,15 @@ impl Child {
         history: HistoryPosition,
     ) -> Option<Self> {
         let inherited_origin = matches!(source, Source::Blank | Source::Inline { .. });
-        let (document, markup) = if let Source::History(entry) = source {
+        let (document, markup, refresh_header) = if let Source::History(entry) = source {
             if !embedded::allowed_from(&key.parent_url, &entry.url) {
                 return None;
             }
             let mut document = entry.response.document.clone();
             document.set_url(Some(entry.url.clone()));
-            (document, entry.response.markup.clone())
+            (document, entry.response.markup.clone(), entry.response.refresh_header.clone())
         } else if let Source::Object(source) = source {
-            (source.document.clone(), source.markup.clone())
+            (source.document.clone(), source.markup.clone(), source.refresh_header.clone())
         } else {
             let parent = key.parent_url.as_str();
             let fetched;
@@ -184,13 +186,14 @@ impl Child {
                 margins,
             );
             document.character_encoding = encoding;
-            (document, markup)
+            (document, markup, response.and_then(|response| response.refresh_header.clone()))
         };
         let history_response = match source {
             Source::History(entry) => entry.response.clone(),
             _ => Arc::new(child_history::Response {
                 document: document.clone(),
                 markup: markup.clone(),
+                refresh_header: refresh_header.clone(),
             }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
@@ -215,6 +218,7 @@ impl Child {
             })
             .flatten();
         let events = child_events::State::default();
+        let mut static_refresh = DeclarativeRefresh::default();
         let document = if let Some(mut engine) = engine {
             events.submissions.attach(&engine, key.scripts.forms_allowed);
             let same_origin = donnatella_net::Url::parse(&key.parent_url).ok()
@@ -223,14 +227,23 @@ impl Child {
             engine.set_picker_same_origin(!key.scripts.opaque_origin && (inherited_origin || same_origin));
             let _ = engine.set_child_history_position(&history, key.scripts.opaque_origin);
             engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
+            engine.enable_declarative_refresh(refresh_header.as_deref());
             let _ = engine.run_document_scripts();
             let _ = engine.pump_jobs();
             let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
             let _ = engine.pump_jobs();
             let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
             let _ = engine.pump_jobs();
+            engine.refresh_document_loaded();
             ChildDocument::Scripted(engine)
         } else {
+            if let Some(header) = refresh_header.as_deref() {
+                static_refresh.observe_header(&document, header);
+            }
+            if key.scripts.meta_refresh_allowed {
+                static_refresh.observe_document(&document);
+            }
+            static_refresh.document_loaded();
             ChildDocument::Static(document)
         };
         Some(Self {
@@ -238,6 +251,7 @@ impl Child {
             source: markup,
             history_response,
             document,
+            static_refresh,
             viewport,
             committed_url,
             token: Arc::default(),
@@ -246,17 +260,20 @@ impl Child {
         })
     }
 
-    fn take_navigation(&self) -> Option<NavigationRequest> {
-        let engine = self.document.engine()?;
-        let request = engine.take_navigation_request()?;
+    fn take_navigation(&mut self) -> Option<NavigationRequest> {
+        let request = if let Some(engine) = self.document.engine() {
+            engine.take_navigation_request().or_else(|| engine.take_due_refresh()
+                .map(|url| NavigationRequest::Load { url, replace: true }))
+        } else {
+            self.static_refresh.take_due().map(|url| NavigationRequest::Load { url, replace: true })
+        }?;
         let NavigationRequest::Load { url, .. } = &request else {
             return Some(request);
         };
-        let doc = engine.host.doc.borrow();
         let security_url = if self.key.scripts.opaque_origin {
             "about:blank"
         } else {
-            doc.url.as_deref()?
+            &self.committed_url
         };
         embedded::allowed_from(security_url, url).then_some(request)
     }
@@ -345,15 +362,11 @@ impl ChildDocuments {
         self.slots
             .values()
             .filter_map(|child| {
-                let engine = child.document.engine()?;
-                let next_frame = engine
-                    .has_animation_frames()
-                    .then_some(Duration::from_millis(16));
-                engine
-                    .next_timer_delay()
-                    .into_iter()
-                    .chain(next_frame)
-                    .min()
+                let Some(engine) = child.document.engine() else {
+                    return child.static_refresh.next_delay();
+                };
+                let next_frame = engine.has_animation_frames().then_some(Duration::from_millis(16));
+                engine.next_timer_delay().into_iter().chain(next_frame).min()
             })
             .min()
     }
@@ -423,11 +436,21 @@ impl ChildDocuments {
         {
             return false;
         }
-        let Some(engine) = child.document.engine_mut() else {
-            return false;
-        };
         let old_url = std::mem::replace(&mut child.committed_url, change.url);
         let new_url = &child.committed_url;
+        let engine = match &mut child.document {
+            ChildDocument::Scripted(engine) => engine,
+            ChildDocument::Static(doc) => {
+                if !change.new_document {
+                    if change.update_fragment_target {
+                        doc.set_url(Some(new_url.clone()));
+                    } else {
+                        doc.url = Some(new_url.clone());
+                    }
+                }
+                return false;
+            }
+        };
         if !change.new_document {
             let mut doc = engine.host.doc.borrow_mut();
             if change.update_fragment_target {
@@ -522,9 +545,9 @@ impl ChildDocuments {
             load,
             &mut child.nested_responses,
         )?;
+        snapshot.document_token = child.token.clone();
         if child.document.engine().is_some() {
             snapshot.runtime = Some(child_events::Snapshot {
-                token: child.token.clone(),
                 forms: child.events.forms.clone(),
                 revision: child.events.revision,
             });
@@ -551,9 +574,11 @@ mod tests {
             enabled: true,
             opaque_origin: false,
             forms_allowed: true,
+            meta_refresh_allowed: true,
         };
         let fetch = |url: &str| {
             Some(EmbeddedResponse {
+                refresh_header: None,
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
                 body: br#"<div id=next></div><script>
@@ -579,7 +604,8 @@ mod tests {
                     &|_| None,
                 )
                 .unwrap();
-            snapshot.runtime.unwrap().token
+            assert!(snapshot.runtime.is_some());
+            snapshot.document_token
         };
         let fragment_commit = || child_history::Commit {
             url: "https://example.test/child#next".into(),
@@ -646,6 +672,7 @@ mod tests {
         let fetch = |url: &str| {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
+                refresh_header: None,
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
                 body: br#"<p id=status>initial</p><script>
@@ -671,6 +698,7 @@ mod tests {
                         enabled: scripting,
                         opaque_origin: false,
                         forms_allowed: true,
+                        meta_refresh_allowed: true,
                     },
                     [width, 150],
                     (None, None),
@@ -693,12 +721,50 @@ mod tests {
     }
 
     #[test]
+    fn sandboxed_child_accepts_header_refresh_with_its_document_token() {
+        let mut children = ChildDocuments::default();
+        let snapshot = children.render(
+            1,
+            0,
+            Source::Url("https://example.test/child"),
+            "https://example.test/parent",
+            None,
+            ScriptSettings {
+                enabled: false,
+                opaque_origin: true,
+                forms_allowed: false,
+                meta_refresh_allowed: false,
+            },
+            [120, 80],
+            (None, None),
+            &|url| Some(EmbeddedResponse {
+                url: url.to_owned(),
+                content_type: "text/html".into(),
+                body: b"<meta http-equiv=refresh content='0; url=/blocked'>".to_vec(),
+                refresh_header: Some("0; url=/redirect".into()),
+            }),
+            &|_| None,
+        ).unwrap();
+        assert!(snapshot.runtime.is_none());
+        let ready = children.take_navigations(|node, token| {
+            node == 1 && Arc::ptr_eq(token, &snapshot.document_token)
+        });
+        assert_eq!(ready.len(), 1);
+        assert!(matches!(
+            ready[0].output.request.as_ref(),
+            Some(NavigationRequest::Load { url, replace: true }) if url == "https://example.test/redirect"
+        ));
+        assert!(children.take_navigations(|_, _| true).is_empty());
+    }
+
+    #[test]
     fn nested_responses_are_cached_per_retained_child_source() {
         let mut children = ChildDocuments::default();
         let requests = std::cell::RefCell::new(HashMap::<String, usize>::new());
         let fetch = |url: &str| {
             *requests.borrow_mut().entry(url.to_owned()).or_default() += 1;
             Some(EmbeddedResponse {
+                refresh_header: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: b"<p>nested</p>".to_vec(),
@@ -712,7 +778,7 @@ mod tests {
                 Source::Inline { markup, inherited_base: "https://example.test/" },
                 "https://example.test/parent",
                 None,
-                ScriptSettings { enabled: false, opaque_origin: false, forms_allowed: true },
+                ScriptSettings { enabled: false, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true },
                 [120, 80],
                 (None, None),
                 &fetch,

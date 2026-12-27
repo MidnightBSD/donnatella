@@ -26,6 +26,7 @@ pub(crate) struct EmbeddedDocument {
     offset: [f64; 2],
     paint: ChildPaint,
     source: Arc<str>,
+    pub(crate) document_token: Arc<()>,
     pub(crate) runtime: Option<crate::child_events::Snapshot>,
     pub(crate) history_entry: Option<crate::child_history::Entry>,
 }
@@ -138,13 +139,13 @@ impl EmbeddedDocument {
     pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
         let targets = crate::frames::child_focus_targets(&self.document, &self.tree);
         let scripted = self.runtime.is_some();
-        let (document_token, forms, revision) = self.runtime
-            .map_or_else(Default::default, |snapshot| (snapshot.token, snapshot.forms, snapshot.revision));
+        let (forms, revision) = self.runtime
+            .map_or_else(Default::default, |snapshot| (snapshot.forms, snapshot.revision));
         crate::frames::FrameContent {
             slot,
             targets,
             source: self.source,
-            document_token,
+            document_token: self.document_token,
             scripted,
             forms,
             revision,
@@ -170,9 +171,19 @@ pub(crate) struct EmbeddedResponse {
     pub(crate) url: String,
     pub(crate) content_type: String,
     pub(crate) body: Vec<u8>,
+    pub(crate) refresh_header: Option<String>,
 }
 
 impl EmbeddedResponse {
+    pub(crate) fn from_fetch(response: donnatella_net::FetchResponse, default_type: &str) -> Self {
+        Self {
+            url: response.final_url.to_string(),
+            content_type: response.header("content-type").unwrap_or(default_type).into(),
+            refresh_header: response.header("refresh").map(str::to_owned),
+            body: response.body,
+        }
+    }
+
     pub(crate) fn decode_markup(
         &self, media_type: &str, parent: Option<(&str, &str)>, scripting: bool,
     ) -> donnatella_html::DecodedMarkup {
@@ -253,6 +264,7 @@ pub(crate) fn render_embedded_document_with_frame_margins(
 ) -> Option<EmbeddedDocument> {
     let fetch = |url: &str| {
         load(url).map(|body| EmbeddedResponse {
+            refresh_header: None,
             url: url.to_owned(),
             content_type: "text/html".to_owned(),
             body,
@@ -407,6 +419,7 @@ fn paint_embedded_document_bounded(
         paint,
         offset,
         source,
+        document_token: Arc::default(),
         runtime: None,
         history_entry: None,
     })
@@ -641,6 +654,7 @@ pub(crate) fn load_iframe_documents(
                 enabled: parent.scripting_enabled && permits("allow-scripts"),
                 opaque_origin: !permits("allow-same-origin"),
                 forms_allowed: permits("allow-forms"),
+                meta_refresh_allowed: permits("allow-scripts"),
             };
             let resolved;
             let source = if let Some(response) = posted_responses.get(&node) {
@@ -684,6 +698,7 @@ enum ObjectDocumentSource {
 }
 
 pub(crate) struct ObjectSource {
+    pub(crate) refresh_header: Option<String>,
     pub(crate) revision: u64,
     pub(crate) document: Document,
     pub(crate) markup: Arc<str>,
@@ -737,7 +752,7 @@ impl ObjectDocument {
                 (*epoch, Source::History(entry), &entry.response.document)
             }
         };
-        let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true };
+        let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true };
         children.render(
             node, epoch, source, parent_url, None,
             scripts, viewport, (None, None), fetch, load,
@@ -851,7 +866,9 @@ pub(crate) fn load_object_resources(
             document.character_encoding = decoded.encoding;
             let revision = cache.next_revision;
             cache.next_revision += 1;
-            let source = Arc::new(ObjectSource { revision, document, markup: Arc::from(decoded.text) });
+            let source = Arc::new(ObjectSource {
+                revision, document, markup: Arc::from(decoded.text), refresh_header: response.refresh_header.clone(),
+            });
             cache.entries.insert(node, (request, source.clone()));
             resources.documents.insert(node, ObjectDocument {
                 source: ObjectDocumentSource::Loaded(source),
@@ -1004,6 +1021,7 @@ mod tests {
                     "<!doctype html><body marginwidth=20 marginheight=20>support</body>"
                 };
                 Some(EmbeddedResponse {
+                    refresh_header: None,
                     url: url.to_owned(),
                     content_type: "text/html".into(),
                     body: body.as_bytes().to_vec(),
@@ -1032,6 +1050,7 @@ mod tests {
         parent.set_url(Some("https://example.test/index".into()));
         let frames = load_iframe_fixture(
             &parent, &|_| Some([96, 40]), &|url| Some(EmbeddedResponse {
+                refresh_header: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: child.as_bytes().to_vec(),
@@ -1059,11 +1078,13 @@ mod tests {
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
         let object = parent.get_elements_by_tag_name("object")[0];
         let framed = EmbeddedResponse {
+            refresh_header: None,
             url: "https://another.test/redirected/iframe".into(),
             content_type: "text/html".into(),
             body: b"<style>body { margin: 0 } div { background: #f00; height: 50px }</style><div></div>".to_vec(),
         };
         let object_document = EmbeddedResponse {
+            refresh_header: None,
             url: "https://example.test/redirected/object".into(),
             content_type: "text/html".into(),
             body: b"<style>body { margin: 0 } div { background: #00f; height: 50px }</style><div></div>".to_vec(),
@@ -1214,6 +1235,7 @@ mod tests {
         let _documents = load_iframe_fixture(&parent, &|_| None, &|url| {
             requested.borrow_mut().push(url.to_owned());
             Some(EmbeddedResponse {
+                refresh_header: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: b"<p>child</p>".to_vec(),
@@ -1352,6 +1374,7 @@ mod object_tests {
         let fetch = |url: &str| {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
+                refresh_header: None,
                 url: url.into(),
                 content_type: "text/html".into(),
                 body: br#"<p id=status>initial</p><script>
@@ -1381,7 +1404,7 @@ mod object_tests {
             let body = if url.ends_with("child.html") { b"<style>body{background:red}</style>child".to_vec() }
                 else if url.ends_with("image.svg") { b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>".to_vec() }
                 else { b"not valid content".to_vec() };
-            Some(EmbeddedResponse { url: url.into(), content_type: "application/octet-stream".into(), body })
+            Some(EmbeddedResponse { refresh_header: None, url: url.into(), content_type: "application/octet-stream".into(), body })
         }, &HashMap::new(), &HashMap::new());
         assert_eq!(resources.documents[&doc.get_element_by_id("html").unwrap()].natural_size, (96, 48));
         assert_eq!(resources.images[&doc.get_element_by_id("image").unwrap()].natural_size(), (7, 5));
@@ -1397,6 +1420,7 @@ mod object_tests {
         let mut doc = donnatella_html::parse("<object id='inferred' data='child.html'></object><object id='redirect' type='text/html' data='remote'></object>");
         doc.url = Some("https://example.test/page.html".into());
         let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
+            refresh_header: None,
             url: if url.ends_with("remote") { "file:///tmp/private".into() } else { url.into() },
             content_type: "text/html; charset=utf-8".into(), body: b"<p>hello</p>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -1415,6 +1439,7 @@ mod object_tests {
         doc.url = Some("https://example.test/page.html".into());
         let child = doc.get_element_by_id("child").unwrap();
         let fetch = |url: &str| Some(EmbeddedResponse {
+            refresh_header: None,
             url: url.into(),
             content_type: "text/html".into(),
             body: if url.ends_with("/start") {
@@ -1462,7 +1487,7 @@ mod object_tests {
         let url = "https://example.test/receipt";
         let document = parse_embedded_document(markup, url, url, "text/html", true, (None, None));
         let entry = child_history::Entry {
-            response: Arc::new(child_history::Response { document, markup: Arc::from(markup) }),
+            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None }),
             url: format!("{url}#receipt"),
             state: None,
         };
@@ -1498,6 +1523,7 @@ mod object_tests {
         let mut doc = donnatella_html::parse("<object id='x' type='application/xhtml+xml' data='child.xhtml' width='50' height='30'>fallback</object>");
         doc.url = Some("https://example.test/page".into());
         let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
+            refresh_header: None,
             url: url.into(), content_type: "application/xhtml+xml".into(),
             body: b"<html xmlns='http://www.w3.org/1999/xhtml'><body><p>child</p></body></html>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -1515,6 +1541,7 @@ mod object_tests {
         );
         parent.set_url(Some("https://example.test/page".into()));
         let objects = load_object_fixture(&parent, &|url| Some(EmbeddedResponse {
+            refresh_header: None,
             url: url.to_owned(), content_type: "text/html".into(),
             body: b"<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='nested.html' width='40' height='30'></iframe>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -1524,7 +1551,7 @@ mod object_tests {
             object, "https://example.test/page", [80, 50],
             &|url| {
                 assert_eq!(url, "https://example.test/nested.html");
-                Some(EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
+                Some(EmbeddedResponse { refresh_header: None, url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
             },
             &|_| None, &mut Default::default(),
         ).expect("object document renders");

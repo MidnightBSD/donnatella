@@ -20,6 +20,7 @@ pub(crate) enum Update {
 pub(crate) struct Response {
     pub document: Document,
     pub markup: Arc<str>,
+    pub refresh_header: Option<String>,
 }
 
 #[derive(Clone)]

@@ -890,8 +890,24 @@ element or creates one in the HTML head or SVG root. Detached documents
 created with `createHTMLDocument(title)` honor the initial title.
 
 `HTMLMetaElement` reflects `name`, `httpEquiv`, `content`, `media`,
-and the legacy `scheme`. Metadata directives such as refresh still need
-work.
+and the legacy `scheme`. The desktop browser handles
+`<meta http-equiv="refresh">` and HTTP `Refresh` on tabs and live child
+documents. The first valid directive schedules a navigation that replaces
+the current history entry. Connected meta elements can schedule it from
+script, and removal leaves an accepted refresh pending. Directives inside
+shadow roots are ignored. A sandbox that blocks scripts also blocks meta
+refresh. The response header can still refresh that child.
+
+All 133 meta and header inputs adapted from the WPT refresh parsing
+fixture at `078ddfbdf` matched the expected delay and destination. Native
+GTK smoke tests exercised top-level history replacement, XHTML,
+same-document fragments, an empty response with a refresh header,
+navigation away before the timer elapsed, iframe and frameset navigation,
+and an embedded HTML object. Nested iframes rendered as static previews
+have no refresh timer. Embedded refresh still uses the existing child
+navigation referrer behavior. Parser-time ordering of markup and scripts,
+legacy non-ASCII header URL bytes, and reloading inline `srcdoc` need
+further work.
 
 At WPT `078ddfbdf`, all 77 assertions from eight HTML and XHTML document
 title fixtures and four title-text fixtures passed in the headless

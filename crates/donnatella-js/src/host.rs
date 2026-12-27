@@ -157,6 +157,8 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) firing_submission_events: RefCell<HashSet<NodeId>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
+    #[unsafe_ignore_trace]
+    pub(crate) declarative_refresh: RefCell<Option<crate::DeclarativeRefresh>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
     #[unsafe_ignore_trace]
     pub(crate) navigated_to: RefCell<Option<crate::NavigationRequest>>,
@@ -338,6 +340,7 @@ impl DomHost {
             picker_request: Cell::new(None),
             firing_submission_events: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
+            declarative_refresh: RefCell::new(None),
             navigated_to: RefCell::new(None),
             child_history_length: Cell::new(None),
             child_history_index: Cell::new(0),
@@ -373,6 +376,22 @@ impl DomHost {
     pub fn mark_dirty(&self) {
         self.dirty.set(true);
         self.layout_stale.set(true);
+    }
+
+    pub(crate) fn observe_refresh_meta(&self, node: NodeId, attribute: &str) {
+        if matches!(attribute, "content" | "http-equiv") {
+            if let Some(refresh) = self.declarative_refresh.borrow_mut().as_mut() {
+                refresh.observe_meta(&self.doc.borrow(), node);
+            }
+        }
+    }
+
+    pub(crate) fn observe_refresh_subtrees(&self, doc: &Document, roots: &[NodeId]) {
+        if let Some(refresh) = self.declarative_refresh.borrow_mut().as_mut() {
+            for &root in roots {
+                refresh.observe_subtree(doc, root);
+            }
+        }
     }
 
     pub(crate) fn add_listener(&self, node: NodeId, kind: &str, callback: JsValue, capture: bool, once: bool) {
