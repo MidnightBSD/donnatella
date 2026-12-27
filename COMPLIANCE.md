@@ -1766,6 +1766,23 @@ rendered the prompt and submitted `?cats+and+dogs` after typing and Enter.
 and [XHTML 1.0 Transitional schema](https://www.w3.org/TR/xhtml1-schema/).
 
 
+## Preserved spaces in inline layout
+
+`white-space: break-spaces` preserves spaces and explicit line breaks
+in normal blocks and in text inherited through `display: contents`.
+Preserved spaces contribute their advance width, and the inline layout can
+wrap after each ASCII space or tab. Within words the layout and min-content
+measurement use Unicode line-break opportunities, including between CJK
+characters and around Unicode spacing characters. Nonbreaking spaces keep
+their normal joining behavior.
+
+At WPT revision `078ddfbdf`, `white-space-applies-to-text-001.html` and the
+figure-space and narrow nonbreaking-space cases
+`trailing-other-space-separators-break-spaces-009.html` and `-013.html`
+match their references pixel for pixel. Unicode break opportunities across
+styled run boundaries and the other whitespace modes remain partial.
+[CSS Text whitespace processing](https://www.w3.org/TR/css-text-3/#white-space-processing).
+
 ## Adjacent block margins
 
 The vertical margins of adjacent nonempty in-flow block siblings collapse to

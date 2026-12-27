@@ -518,7 +518,7 @@ impl WhiteSpace {
         matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces)
     }
     pub fn preserves_newlines(self) -> bool {
-        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine)
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces)
     }
     pub fn wraps(self) -> bool {
         !matches!(self, WhiteSpace::Nowrap | WhiteSpace::Pre)

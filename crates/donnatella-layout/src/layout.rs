@@ -3203,12 +3203,18 @@ impl PreferredInlineWidth {
                         if wrap {
                             for word in text.split_inclusive([' ', '\t']) {
                                 let break_after = word.ends_with([' ', '\t']);
-                                let visible = if b.props.white_space == crate::box_tree::WhiteSpace::PreWrap {
-                                    word.trim_end_matches([' ', '\t'])
+                                if b.props.white_space == crate::box_tree::WhiteSpace::BreakSpaces {
+                                    let mut start = 0;
+                                    let text = word.trim_end_matches([' ', '\t']);
+                                    for end in line_breaks_inside(text) {
+                                        self.push(width(&word[start..end]));
+                                        self.end_line();
+                                        start = end;
+                                    }
+                                    self.push(width(&word[start..]));
                                 } else {
-                                    word
-                                };
-                                self.push(width(visible));
+                                    self.push(width(word.trim_end_matches([' ', '\t'])));
+                                }
                                 if break_after {
                                     self.end_line();
                                 }
@@ -3636,6 +3642,7 @@ struct InlineItem {
     soft_break: bool,  // <wbr>
     inside_marker: bool,
     preserve_whitespace: bool,
+    break_spaces: bool,
     letter_spacing: f64,
     tab_size: f64,
     word_spacing: f64,
@@ -3665,6 +3672,7 @@ impl InlineItem {
             soft_break: false,
             inside_marker: self.inside_marker,
             preserve_whitespace: self.preserve_whitespace,
+            break_spaces: self.break_spaces,
             letter_spacing: self.letter_spacing,
             tab_size: self.tab_size,
             word_spacing: self.word_spacing,
@@ -3753,6 +3761,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                         soft_break: false,
                         inside_marker,
                         preserve_whitespace: true,
+                        break_spaces: false,
                         letter_spacing: 0.0,
                         tab_size: 8.0,
 
@@ -3782,6 +3791,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     soft_break: b.soft_break,
                     inside_marker,
                     preserve_whitespace: b.props.white_space_pre,
+                    break_spaces: b.props.white_space == crate::box_tree::WhiteSpace::BreakSpaces,
                     letter_spacing: spacing.0,
                     tab_size: b.props.tab_size,
 
@@ -3833,6 +3843,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
+                    break_spaces: false,
                     letter_spacing: 0.0,
                     tab_size: 8.0,
                     word_spacing: 0.0,
@@ -3885,6 +3896,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
+                    break_spaces: false,
                     letter_spacing: 0.0,
                     tab_size: 8.0,
                     word_spacing: 0.0,
@@ -3918,6 +3930,13 @@ fn collapse_ws(text: &str) -> String {
         }
     }
     collapsed
+}
+
+fn line_breaks_inside(text: &str) -> impl Iterator<Item = usize> + '_ {
+    // The end of a text run is not itself a break opportunity.
+    unicode_linebreak::linebreaks(text).filter_map(move |(offset, _)| {
+        (offset < text.len()).then_some(offset)
+    })
 }
 
 /// Reorder the already line-broken runs inside nested override scopes.
@@ -4203,9 +4222,6 @@ struct LineBuilder<'f> {
     break_all: bool,
     /// whether soft wraps are allowed (`white-space` nowrap/pre = false)
     can_wrap: bool,
-    /// white-space mode; `break-spaces` drops spaces at line edges instead
-    /// of letting them hang
-    white_space: crate::box_tree::WhiteSpace,
     floats: &'f [FloatRect],
     /// `text-indent`: extra space at the start of the first line only
     first_indent: f64,
@@ -4221,7 +4237,6 @@ impl<'f> LineBuilder<'f> {
         direction: crate::box_tree::Direction,
         break_all: bool,
         can_wrap: bool,
-        white_space: crate::box_tree::WhiteSpace,
         floats: &'f [FloatRect],
         first_indent: f64,
     ) -> Self {
@@ -4240,7 +4255,6 @@ impl<'f> LineBuilder<'f> {
             paragraph_bidi: false,
             break_all,
             can_wrap,
-            white_space,
             floats,
             first_indent,
         }
@@ -4314,28 +4328,6 @@ impl<'f> LineBuilder<'f> {
     fn flush_impl(&mut self, l: &Layout, cb: Cb, break_height: Option<f64>, is_last: bool) {
         if self.cur.is_empty() && break_height.is_none() {
             return;
-        }
-        if self.white_space == crate::box_tree::WhiteSpace::BreakSpaces {
-            // break-spaces: spaces at a line edge must not hang — trim them
-            // off the line's items (they still provided the break)
-            let mut w = 0.0;
-            self.cur.retain_mut(|(item, iw)| {
-                if let Some(t) = item.text.as_mut() {
-                    let trimmed = t.trim_matches(|c: char| c.is_whitespace()).to_owned();
-                    if trimmed.len() != t.len() {
-                        *iw = l.metrics.text_width_override(
-                            &trimmed, &item.font, item.letter_spacing, item.word_spacing, item.bidi_overrides.last().map(|scope| scope.1),
-                        );
-                    }
-                    if trimmed.is_empty() {
-                        return false;
-                    }
-                    *t = trimmed;
-                }
-                w += *iw;
-                true
-            });
-            self.cur_width = w;
         }
         let isolated = self.paragraph_bidi;
         if isolated {
@@ -4553,8 +4545,7 @@ impl<'f> LineBuilder<'f> {
 
     fn push_word(&mut self, item: &InlineItem, word: &str, pending: &mut Option<InlineItem>, l: &Layout, cb: Cb) {
         let piece = item.text_piece(word.to_owned());
-        let may_break_word = self.can_wrap
-            && (self.break_all || self.white_space == crate::box_tree::WhiteSpace::BreakSpaces);
+        let may_break_word = self.can_wrap && self.break_all;
         let width = piece.width(l);
         if !may_break_word {
             self.word.push((piece, width));
@@ -4649,7 +4640,7 @@ fn layout_inline_run_f(
     flatten_inline(run, l, width, cb, &mut items);
     let paragraph_bidi = resolve_bidi_paragraph(&mut items, l, direction);
     let can_wrap = white_space.wraps();
-    let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, white_space, floats, first_indent);
+    let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, floats, first_indent);
     lb.paragraph_bidi = paragraph_bidi;
     let mut pending_space = None;
     for item in items {
@@ -4680,43 +4671,47 @@ fn layout_inline_run_f(
                     // stops relative to the run origin (the line start)
                     lb.push(item.text_piece(text.to_owned()), l);
                 } else {
-                let mut word = String::new();
-                for ch in text.chars() {
-                    if ch == ' ' || ch == '\t' {
-                        if !word.is_empty() {
-                            lb.push_word(&item, &word, &mut pending_space, l, cb);
-                            word.clear();
-                        }
-                        lb.flush_word(&mut pending_space, l, cb);
-                        // a preserved space is a real item; it hangs at a
-                        // line edge (pre-wrap) or counts toward wrapping
-                        // (break-spaces) — either way it is never dropped.
-                        // tabs expand to the next tab stop (tab-size space
-                        // widths) from the current line position
-                        let sp_text = if ch == '\t' {
-                            let space_w = l
-                                .metrics
-                                .text_width_spacing(" ", &item.font, item.letter_spacing, item.word_spacing)
-                                .max(0.5);
-                            let col = (lb.x + lb.cur_width) / space_w;
-                            let ts = item.tab_size;
-                            let mut adv = ts - (col % ts);
-                            if adv <= 0.0 {
-                                adv = ts;
+                    for segment in text.split_inclusive([' ', '\t']) {
+                        let separator = segment.chars().last().filter(|ch| matches!(ch, ' ' | '\t'));
+                        let word = separator.map_or(segment, |ch| &segment[..segment.len() - ch.len_utf8()]);
+                        let mut start = 0;
+                        if item.break_spaces {
+                            for end in line_breaks_inside(word) {
+                                lb.push_word(&item, &word[start..end], &mut pending_space, l, cb);
+                                lb.flush_word(&mut pending_space, l, cb);
+                                start = end;
                             }
-                            " ".repeat(adv.round().max(1.0) as usize)
+                        }
+                        let word = &word[start..];
+                        if !word.is_empty() {
+                            lb.push_word(&item, word, &mut pending_space, l, cb);
+                        }
+                        let Some(separator) = separator else { continue };
+                        if !item.break_spaces {
+                            lb.flush_word(&mut pending_space, l, cb);
+                        }
+                        let space = if separator == '\t' {
+                            let space_width = l.metrics.text_width_spacing(
+                                " ", &item.font, item.letter_spacing, item.word_spacing,
+                            ).max(0.5);
+                            let word_width: f64 = lb.word.iter().map(|(_, width)| width).sum();
+                            let column = (lb.x + lb.cur_width + word_width) / space_width;
+                            let advance = item.tab_size - column % item.tab_size;
+                            " ".repeat(advance.round().max(1.0) as usize)
                         } else {
                             " ".to_owned()
                         };
-                        let sp = item.text_piece(sp_text);
-                        lb.push(sp, l);
-                    } else {
-                        word.push(ch);
+                        let space = item.text_piece(space);
+                        if item.break_spaces {
+                            // The wrap opportunity follows the preserved space.
+                            // Keep the space with the preceding word when fitting.
+                            let width = space.width(l);
+                            lb.word.push((space, width));
+                            lb.flush_word(&mut pending_space, l, cb);
+                        } else {
+                            lb.push(space, l);
+                        }
                     }
-                }
-                if !word.is_empty() {
-                    lb.push_word(&item, &word, &mut pending_space, l, cb);
-                }
                 }
             } else {
                 let mut words = text.split(' ').peekable();

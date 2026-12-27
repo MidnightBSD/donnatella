@@ -2333,6 +2333,22 @@ fn wbr_wraps_only_at_a_real_opportunity_and_has_no_glyph() {
 }
 
 #[test]
+fn break_spaces_keeps_spaces_and_newlines_through_display_contents() {
+    let css = "section {width:24px} div {white-space:break-spaces} .contents {display:contents}";
+    for class in ["", "contents"] {
+        let html = format!("<section><div class='{class}'>abc  d\n ef<br>xx\u{2007}ああ\u{2007}あ</div></section>");
+        let tree = layout(&html, css, 240.0);
+        let mut lines = Vec::new();
+        find_all(&tree.root, &|node| node.kind == BoxKind::Line, &mut lines);
+        let texts: Vec<String> = lines.iter().map(|line| {
+            line.children.iter().map(|item| item.text.as_str()).collect()
+        }).collect();
+        assert_eq!(texts, ["abc ", " d", " ef", "xx\u{2007}あ", "あ\u{2007}あ"], "{class}");
+        assert_eq!(lines[0].children.iter().map(|run| run.width).sum::<f64>(), 32.0);
+    }
+}
+
+#[test]
 fn wbr_limits_min_content_width_in_html_and_xhtml() {
     let html = "<html xmlns='http://www.w3.org/1999/xhtml'><body><p id='a'>ab<wbr/>cde</p><p id='b'>ab<span/>cde</p><p id='c'>ab<wbr/>cde</p><p id='d'>ab<wbr/>cde</p></body></html>";
     let css = "body {display:grid;grid-template-columns:min-content min-content min-content max-content} p {margin:0} #c {white-space:nowrap}";
