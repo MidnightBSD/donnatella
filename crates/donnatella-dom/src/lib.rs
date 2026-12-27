@@ -32,6 +32,7 @@ pub mod node;
 pub mod serialize;
 
 pub use document::Document;
+pub use dialog::DialogCloseMode;
 pub use directionality::Directionality;
 pub use fragment::IndicatedPart;
 pub use gauge::{Meter, MeterRegion, Progress};

@@ -654,6 +654,13 @@ impl JsEngine {
         Ok(canceled)
     }
 
+    /// Process a close request for a dialog after the UI checks its close policy.
+    pub fn request_dialog_close(&mut self, node: NodeId) -> JsResult<bool> {
+        let closed = bindings::request_dialog_close(&self.host, node, None, &mut self.ctx)?;
+        self.ctx.run_jobs()?;
+        Ok(closed)
+    }
+
     /// Deliver a native keyboard event with the DOM key value.
     pub fn dispatch_keyboard_event(&mut self, node: NodeId, event: UiEvent, key: &str) -> JsResult<bool> {
         let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, Some(key))?;

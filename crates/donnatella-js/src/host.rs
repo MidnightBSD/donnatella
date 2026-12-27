@@ -91,6 +91,10 @@ pub struct DomHost {
     pub(crate) canvas_contexts: GcRefCell<Vec<(NodeId, JsObject)>>,
     #[unsafe_ignore_trace]
     pub(crate) resetting_forms: RefCell<HashSet<NodeId>>,
+    #[unsafe_ignore_trace]
+    pub(crate) requesting_dialog_close: RefCell<HashSet<NodeId>>,
+    #[unsafe_ignore_trace]
+    pub(crate) has_browsing_context: Cell<bool>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     /// Set by `location.href = ...` / `location.assign(...)`.
     #[unsafe_ignore_trace]
@@ -153,6 +157,8 @@ impl DomHost {
             canvas_blob_tasks: GcRefCell::new(Vec::new()),
             canvas_contexts: GcRefCell::new(Vec::new()),
             resetting_forms: RefCell::new(HashSet::new()),
+            requesting_dialog_close: RefCell::new(HashSet::new()),
+            has_browsing_context: Cell::new(false),
             element_handlers: GcRefCell::new(Vec::new()),
             navigated_to: RefCell::new(None),
             child_history_length: Cell::new(None),

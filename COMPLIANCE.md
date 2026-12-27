@@ -963,27 +963,32 @@ handler attributes also remain incomplete. The `::details-content` pseudo-elemen
 
 ## HTML dialog elements
 
-Closed dialogs are hidden by default. JavaScript can reflect `open`, call
-`show()`, `showModal()` and `close()`, and read or write `returnValue`.
-`close()` queues an element-level close callback. CSS supports `:open`
-on dialogs and disclosures and `:modal` on modal dialogs.
+Closed dialogs are hidden by default. JavaScript can reflect `open` and
+`closedBy`, call `show()`, `showModal()`, `close()`, and `requestClose()`,
+and read or write `returnValue`. A close request dispatches a cancelable
+`cancel` event before closing and queues a `close` event after success.
+CSS supports `:open` on dialogs and disclosures and `:modal` on modal dialogs.
 
 Modal dialogs paint above ordinary document content in opening order.
 Their viewport backdrop accepts author size, position, and background
-styling. The GTK view limits pointer and Tab interaction to the top
-modal, prefers its autofocus control, and closes it on Escape unless
-`closedby="none"`. A `method="dialog"` form closes its dialog with the
-submitter's value instead of sending a request. Browser focus restoration,
-light dismiss, the full cancel/toggle event lifecycle, and scroll-aware
-fixed positioning remain open.
+styling. The GTK view limits pointer and Tab interaction to the top modal
+and prefers its autofocus control. Escape requests closure when allowed by
+the top open dialog's `closedBy` mode. With `closedby="any"`, an outside
+press and release at the same dialog depth also requests closure for a
+modal or modeless dialog. A `method="dialog"` form closes its dialog with
+the submitter's value. Browser focus restoration, the dialog toggle
+lifecycle, and scroll-aware fixed positioning remain open.
 
 The workspace suite covers dialog state, modal layout, backdrop
 stacking, and form activation. Seven pinned WPT dialog render pairs
 matched exactly, including the scripted backdrop update made in an
 animation frame. Each document render pumps one frame of callbacks before
 painting. Continuous animation across renders remains open.
-The original `dialog-return-value.html` assertions also passed with a
-minimal test-harness adapter. [HTML dialog elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element).
+The original `dialog-return-value.html` assertions and three selected
+`requestClose()` WPT cases passed with assertion adapters. Isolated GTK
+checks covered cancellation, pointer drag across a dialog boundary, Escape,
+`closedby="none"`, and an outside click on a modeless dialog.
+[HTML dialog elements](https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element).
 
 ## Responsive HTML images
 

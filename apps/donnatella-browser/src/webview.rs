@@ -60,6 +60,7 @@ pub struct PageState {
     pub(crate) iframe_frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) scrollbar_drag: Option<crate::frame_scroll::ScrollbarDrag>,
     pub(crate) divider_drag: Option<crate::frames::DividerDrag>,
+    pub(crate) dialog_pointer_down: Option<crate::dialog_input::PointerDown>,
 
 }
 
@@ -100,8 +101,8 @@ pub struct WebViewImp {
     pub resize_handler: RefCell<Option<Box<dyn Fn(i32)>>>,
     /// Click handler (widget coordinates), set by the app for link/form nav.
     pub click_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
-    /// Pointer-release handler, used to finish child scrollbar drags.
-    pub release_handler: RefCell<Option<Box<dyn Fn()>>>,
+    /// Pointer-release handler in widget coordinates.
+    pub release_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
     /// Pointer-motion handler (widget coordinates), set for hover previews.
     pub motion_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
 }
@@ -259,10 +260,10 @@ impl WebView {
                 }
             });
             let weak = obj.downgrade();
-            click.connect_released(move |_, _, _, _| {
+            click.connect_released(move |_, _, x, y| {
                 if let Some(w) = weak.upgrade() {
                     if let Some(handler) = &*w.imp().release_handler.borrow() {
-                        handler();
+                        handler(x, y);
                     }
                 }
             });
@@ -288,7 +289,7 @@ impl WebView {
         *self.imp().click_handler.borrow_mut() = Some(f);
     }
 
-    pub fn set_release_handler(&self, f: Box<dyn Fn()>) {
+    pub fn set_release_handler(&self, f: Box<dyn Fn(f64, f64)>) {
         *self.imp().release_handler.borrow_mut() = Some(f);
     }
 

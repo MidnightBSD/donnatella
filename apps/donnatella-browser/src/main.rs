@@ -26,6 +26,7 @@ mod form_state;
 mod media;
 mod form_widgets;
 mod page_runtime;
+mod dialog_input;
 mod forms;
 mod fragment;
 mod frames;
@@ -377,19 +378,8 @@ fn build_ui(app: &Application) {
                 tab.webview.grab_focus();
                 return glib::Propagation::Stop;
             }
-            if key == gtk4::gdk::Key::Escape {
-                let closed = with_document(&tab.page, |doc| {
-                    let modal = doc.active_modal_dialog()?;
-                    let allows_close = !doc.get_attribute(modal, "closedby")
-                        .is_some_and(|closed_by| closed_by.eq_ignore_ascii_case("none"));
-                    Some(allows_close && tab.page.borrow_mut().forms.close_dialog(doc, modal, None))
-                }).flatten();
-                if let Some(closed) = closed {
-                    if closed {
-                        rerender_page(&tab.page);
-                    }
-                    return glib::Propagation::Stop;
-                }
+            if key == gtk4::gdk::Key::Escape && dialog_input::escape(&tab.page) {
+                return glib::Propagation::Stop;
             }
             if key == gtk4::gdk::Key::Tab || key == gtk4::gdk::Key::ISO_Left_Tab {
                 close_datalist(&tab.page);
@@ -1116,6 +1106,7 @@ fn make_tab(
         iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         scrollbar_drag: None,
         divider_drag: None,
+        dialog_pointer_down: None,
         forms: FormState::default(),
         keyboard_tip: None,
         datalist: None,
@@ -1158,9 +1149,10 @@ fn make_tab(
     webview.set_release_handler(Box::new({
         let page = page.clone();
         let widget = webview.downgrade();
-        move || {
+        move |x, y| {
             page.borrow_mut().scrollbar_drag = None;
             page.borrow_mut().divider_drag = None;
+            dialog_input::release(&page, x, y);
             if let Some(widget) = widget.upgrade() {
                 widget.set_cursor_from_name(None);
             }
@@ -1489,6 +1481,7 @@ enum PageCmd {
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation),
+    RequestDialogClose(NodeId, dialog_input::CloseRequest),
     ChildInteraction(child_events::Target, child_events::Action),
 }
 
@@ -1602,7 +1595,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                                 inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
                             }
                         }
-                        Ok(PageCmd::Activate(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::RequestDialogClose(..)) => {}
                         Ok(PageCmd::ChildInteraction(target, action)) => {
                             dispatch_child_interaction(tab_id, navigation, &doc, &frame_state, &mut children, target, action);
                         }
@@ -1797,6 +1790,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         report(&mut engine, tab_id, navigation);
                         inbox().lock().unwrap().push(InboxMsg::Activated { tab_id, navigation, activation, canceled });
                         repaint |= engine.take_dirty();
+                        continue;
+                    }
+                    Ok(PageCmd::RequestDialogClose(dialog, reason)) => {
+                        if reason.allowed(&engine.host.doc.borrow(), dialog) {
+                            let _ = engine.request_dialog_close(dialog);
+                            let _ = engine.pump_timers();
+                            *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                            report(&mut engine, tab_id, navigation);
+                            repaint |= engine.take_dirty();
+                        }
                         continue;
                     }
                     Ok(PageCmd::ChildInteraction(target, action)) => {
@@ -3880,6 +3883,9 @@ fn handle_click(
     title_tooltip::dismiss_keyboard(page);
     close_datalist(page);
     page.borrow_mut().scrollbar_drag = None;
+    if dialog_input::press(page, x, y) {
+        return;
+    }
     if begin_child_scrollbar_action(page, widget, x, y) {
         return;
     }

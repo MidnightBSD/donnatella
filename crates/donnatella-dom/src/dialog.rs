@@ -1,5 +1,22 @@
 use crate::{DOCUMENT_NODE, Document, NodeId};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DialogCloseMode {
+    Any,
+    CloseRequest,
+    None,
+}
+
+impl DialogCloseMode {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::CloseRequest => "closerequest",
+            Self::None => "none",
+        }
+    }
+}
+
 impl Document {
     /// Connected ancestry, including the node itself.
     pub fn is_in_subtree(&self, mut node: NodeId, root: NodeId) -> bool {
@@ -25,6 +42,33 @@ impl Document {
 
     pub fn active_modal_dialog(&self) -> Option<NodeId> {
         self.modal_dialogs.last().copied()
+    }
+
+    pub fn top_open_dialog(&self) -> Option<NodeId> {
+        self.open_dialogs.last().copied()
+    }
+
+    pub fn dialog_close_mode(&self, node: NodeId) -> DialogCloseMode {
+        match self.get_attribute(node, "closedby") {
+            Some(value) if value.eq_ignore_ascii_case("any") => DialogCloseMode::Any,
+            Some(value) if value.eq_ignore_ascii_case("none") => DialogCloseMode::None,
+            Some(value) if value.eq_ignore_ascii_case("closerequest") => DialogCloseMode::CloseRequest,
+            _ if self.is_modal_dialog(node) => DialogCloseMode::CloseRequest,
+            _ => DialogCloseMode::None,
+        }
+    }
+
+    pub(crate) fn track_open_dialog(&mut self, node: NodeId) {
+        if self.is_html_element(node, "dialog") && self.has_attribute(node, "open")
+            && self.is_in_subtree(node, DOCUMENT_NODE) && !self.open_dialogs.contains(&node)
+        {
+            self.open_dialogs.push(node);
+        }
+    }
+
+    pub(crate) fn forget_open_dialog(&mut self, node: NodeId) {
+        self.open_dialogs.retain(|&dialog| dialog != node);
+        self.modal_dialogs.retain(|&dialog| dialog != node);
     }
 
     /// The top modal makes the rest of the document inert.
@@ -60,7 +104,6 @@ impl Document {
         if !self.is_html_element(node, "dialog") || !self.remove_attribute(node, "open") {
             return false;
         }
-        self.modal_dialogs.retain(|&dialog| dialog != node);
         if let Some(result) = result {
             self.set_dialog_return_value(node, result);
         }
@@ -79,7 +122,12 @@ impl Document {
         }
     }
 
-    pub(crate) fn remove_detached_modals(&mut self) {
+    pub(crate) fn remove_detached_dialogs(&mut self) {
+        if !self.open_dialogs.is_empty() {
+            let mut dialogs = std::mem::take(&mut self.open_dialogs);
+            dialogs.retain(|&node| self.is_in_subtree(node, DOCUMENT_NODE));
+            self.open_dialogs = dialogs;
+        }
         if !self.modal_dialogs.is_empty() {
             let mut dialogs = std::mem::take(&mut self.modal_dialogs);
             dialogs.retain(|&node| self.is_in_subtree(node, DOCUMENT_NODE));
@@ -92,6 +140,29 @@ impl Document {
 mod tests {
     use super::*;
     use crate::Namespace;
+
+    #[test]
+    fn open_order_and_close_mode_follow_connection_and_attribute_changes() {
+        let mut doc = Document::new();
+        let first = doc.create_element("dialog", Namespace::Html);
+        let second = doc.create_element("dialog", Namespace::Html);
+        doc.set_attribute(first, "open", "");
+        doc.set_attribute(first, "closedby", "ANY");
+        assert_eq!(doc.top_open_dialog(), None);
+        doc.append_child(DOCUMENT_NODE, first);
+        doc.append_child(DOCUMENT_NODE, second);
+        doc.show_dialog(second, true).unwrap();
+        assert_eq!(doc.top_open_dialog(), Some(second));
+        assert_eq!(doc.dialog_close_mode(first), DialogCloseMode::Any);
+        assert_eq!(doc.dialog_close_mode(second), DialogCloseMode::CloseRequest);
+        doc.remove_attribute(second, "open");
+        assert_eq!(doc.active_modal_dialog(), None);
+        assert_eq!(doc.top_open_dialog(), Some(first));
+        doc.show_dialog(second, false).unwrap();
+        assert_eq!(doc.dialog_close_mode(second), DialogCloseMode::None);
+        doc.detach(second);
+        assert_eq!(doc.top_open_dialog(), Some(first));
+    }
 
     #[test]
     fn modal_mode_connectivity_and_inertness() {

@@ -193,6 +193,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             add("show", el_dialog_show)?;
             add("showModal", el_dialog_show_modal)?;
             add("close", el_dialog_close)?;
+            add("requestClose", el_dialog_request_close)?;
         }
         add("addEventListener", el_add_event_listener)?;
         add("removeEventListener", el_remove_event_listener)?;
@@ -318,7 +319,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if is_dialog {
             accessor("returnValue", el_get_dialog_return, Some(el_set_dialog_return))?;
+            accessor("closedBy", el_get_dialog_closed_by, Some(el_set_dialog_closed_by))?;
             accessor("onclose", el_get_dialog_close, Some(el_set_dialog_close))?;
+            accessor("oncancel", el_get_dialog_cancel, Some(el_set_dialog_cancel))?;
         }
         if has_open {
             accessor("open", el_get_open, Some(el_set_open))?;
@@ -1234,23 +1237,74 @@ fn el_dialog_show_modal(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Conte
 }
 
 fn el_dialog_close(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let result = args.first().filter(|arg| !arg.is_undefined())
-        .map(|arg| arg.to_string(ctx).map(|value| value.to_std_string_escaped()))
-        .transpose()?;
-    if cap.host.doc.borrow_mut().close_dialog(cap.node, result) {
-        cap.host.mark_dirty();
-        let callback = NativeFunction::from_copy_closure_with_captures(
-            |_, _, cap, ctx| {
-                let mut listeners = cap.host.listeners_for(cap.node, "close");
-                listeners.push(cap.host.element_handler(cap.node, "close"));
-                crate::call_event_listeners(ctx, &cap.host, cap.node, "close", listeners)?;
-                Ok(JsValue::undefined())
-            },
-            cap.clone(),
-        );
-        cap.host.schedule_timer(0, nf(callback, ctx));
-    }
+    let result = dialog_result(args, ctx)?;
+    close_dialog(cap, result, ctx);
     Ok(JsValue::undefined())
+}
+
+fn el_dialog_request_close(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let result = dialog_result(args, ctx)?;
+    request_dialog_close(&cap.host, cap.node, result, ctx)?;
+    Ok(JsValue::undefined())
+}
+
+fn dialog_result(args: &[JsValue], ctx: &mut Context) -> JsResult2<Option<String>> {
+    args.first().filter(|arg| !arg.is_undefined())
+        .map(|arg| arg.to_string(ctx).map(|value| value.to_std_string_escaped()))
+        .transpose()
+}
+
+pub(crate) fn request_dialog_close(
+    host: &Rc<DomHost>, node: NodeId, result: Option<String>, ctx: &mut Context,
+) -> JsResult2<bool> {
+    if !host.has_browsing_context.get() {
+        return Ok(false);
+    }
+    {
+        let doc = host.doc.borrow();
+        if !doc.is_html_element(node, "dialog") || !doc.has_attribute(node, "open")
+            || !doc.is_in_subtree(node, DOCUMENT_NODE)
+        {
+            return Ok(false);
+        }
+    }
+    if !host.requesting_dialog_close.borrow_mut().insert(node) {
+        return Ok(false);
+    }
+    let canceled = crate::events::dispatch(ctx, host, node, crate::UiEvent {
+        kind: "cancel", bubbles: false, cancelable: true,
+    }, None);
+    host.requesting_dialog_close.borrow_mut().remove(&node);
+    if canceled? || !host.doc.borrow().is_in_subtree(node, DOCUMENT_NODE) {
+        return Ok(false);
+    }
+    Ok(close_dialog(&ElCap { host: host.clone(), node }, result, ctx))
+}
+
+fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Context) -> bool {
+    if !cap.host.doc.borrow_mut().close_dialog(cap.node, result) {
+        return false;
+    }
+    cap.host.mark_dirty();
+    let callback = NativeFunction::from_copy_closure_with_captures(
+        |_, _, cap, ctx| {
+            crate::events::dispatch(ctx, &cap.host, cap.node, crate::UiEvent {
+                kind: "close", bubbles: false, cancelable: false,
+            }, None)?;
+            Ok(JsValue::undefined())
+        },
+        cap.clone(),
+    );
+    cap.host.schedule_timer(0, nf(callback, ctx));
+    true
+}
+
+fn el_get_dialog_closed_by(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(JsValue::from(JsString::from(cap.host.doc.borrow().dialog_close_mode(cap.node).keyword())))
+}
+
+fn el_set_dialog_closed_by(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    el_set_attr_string("closedby", args, cap, ctx)
 }
 
 fn el_get_dialog_return(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -1270,6 +1324,15 @@ fn el_get_dialog_close(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context)
 
 fn el_set_dialog_close(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     cap.host.set_element_handler(cap.node, "close", args.first().cloned().unwrap_or_else(JsValue::null));
+    Ok(JsValue::undefined())
+}
+
+fn el_get_dialog_cancel(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.element_handler(cap.node, "cancel"))
+}
+
+fn el_set_dialog_cancel(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    cap.host.set_element_handler(cap.node, "cancel", args.first().cloned().unwrap_or_else(JsValue::null));
     Ok(JsValue::undefined())
 }
 
@@ -1599,6 +1662,7 @@ fn impl_create_html_document(_t: &JsValue, _args: &[JsValue], ctx: &mut Context)
 /// Build the global `document`, `console`, `location`, timers; register them
 /// on the context. Returns the `document` object.
 pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> JsResult2<JsObject> {
+    host.has_browsing_context.set(true);
     let document = document_object(host, ctx)?;
     let cap = Cap { host: host.clone() };
 

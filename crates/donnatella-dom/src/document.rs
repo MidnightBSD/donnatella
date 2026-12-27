@@ -13,6 +13,7 @@ pub struct Document {
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
     pub(crate) pending_details_toggles: Vec<(NodeId, bool, bool)>,
+    pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
     pub(crate) output_states: BTreeMap<NodeId, crate::forms::OutputState>,
     pub(crate) custom_form_errors: std::collections::BTreeSet<NodeId>,
@@ -56,6 +57,7 @@ impl Document {
             legacy_xhtml_transitional: false,
             template_contents: BTreeMap::new(),
             pending_details_toggles: Vec::new(),
+            open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
             output_states: BTreeMap::new(),
             custom_form_errors: std::collections::BTreeSet::new(),
@@ -209,7 +211,7 @@ impl Document {
             }
         }
         self.arena[child as usize].parent = None;
-        self.remove_detached_modals();
+        self.remove_detached_dialogs();
     }
 
     /// Append `child` to `parent`. Returns `child`.
@@ -225,7 +227,7 @@ impl Document {
         self.detach(child);
         self.arena[child as usize].parent = Some(parent);
         self.arena[parent as usize].children.push(child);
-        self.enforce_inserted_details(child);
+        self.inserted_subtree_steps(child);
         child
     }
 
@@ -247,7 +249,7 @@ impl Document {
             Some(pos) => children.insert(pos, child),
             None => children.push(child),
         }
-        self.enforce_inserted_details(child);
+        self.inserted_subtree_steps(child);
     }
 
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Option<NodeId> {
@@ -256,7 +258,7 @@ impl Document {
         let pos = children.iter().position(|&c| c == child)?;
         children.remove(pos);
         self.arena[child as usize].parent = None;
-        self.remove_detached_modals();
+        self.remove_detached_dialogs();
         Some(child)
     }
 
@@ -429,6 +431,7 @@ impl Document {
             self.queue_details_toggle(id, false, true);
         }
         if name_lc == "open" && !replaced {
+            self.track_open_dialog(id);
             self.enforce_details_group(id, true);
         } else if name_lc == "name" {
             self.enforce_details_group(id, false);
@@ -443,6 +446,9 @@ impl Document {
                 attributes.remove(pos);
                 if name_lc == "open" && self.is_html_element(id, "details") {
                     self.queue_details_toggle(id, true, false);
+                }
+                if name_lc == "open" && self.is_html_element(id, "dialog") {
+                    self.forget_open_dialog(id);
                 }
                 return true;
             }

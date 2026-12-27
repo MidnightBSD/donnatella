@@ -45,6 +45,7 @@ pub(crate) fn dispatch(
         .property(js_string!("bubbles"), event.bubbles, Attribute::all())
         .property(js_string!("cancelable"), event.cancelable, Attribute::all())
         .property(js_string!("defaultPrevented"), false, Attribute::all())
+        .property(js_string!("isTrusted"), true, Attribute::READONLY | Attribute::ENUMERABLE)
         .property(js_string!("cancelBubble"), false, Attribute::all())
         .property(js_string!("button"), 0, Attribute::all())
         .build();

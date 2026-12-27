@@ -72,10 +72,11 @@ impl Document {
         }
     }
 
-    pub(crate) fn enforce_inserted_details(&mut self, root: NodeId) {
+    pub(crate) fn inserted_subtree_steps(&mut self, root: NodeId) {
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
             self.enforce_details_group(node, false);
+            self.track_open_dialog(node);
             pending.extend(self.children(node).iter().rev());
         }
     }

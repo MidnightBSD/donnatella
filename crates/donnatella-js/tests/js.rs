@@ -1227,6 +1227,41 @@ fn dialog_bindings_reflect_state_and_deliver_queued_close() {
 }
 
 #[test]
+fn dialog_request_close_honors_cancellation_and_guards_reentry() {
+    let mut engine = engine_with("<dialog id=dialog><button>Accept</button></dialog>");
+    let value = engine.eval(r#"
+        var d = document.getElementById("dialog");
+        var events = [];
+        d.showModal();
+        var defaultMode = d.closedBy;
+        d.closedBy = "NoNe";
+        d.oncancel = function (event) {
+            events.push([this === d, event.bubbles, event.cancelable, event.isTrusted].join(":"));
+            d.requestClose("recursive");
+            if (events.length === 1) event.preventDefault();
+        };
+        d.onclose = event => events.push(event.type + ":" + event.bubbles + ":" + d.returnValue);
+        d.requestClose("discarded");
+        var stillOpen = d.open && d.returnValue === "";
+        d.requestClose("accepted");
+        d.requestClose("too late");
+
+        var inactive = document.implementation.createHTMLDocument("");
+        var detached = inactive.createElement("dialog");
+        inactive.body.appendChild(detached);
+        detached.open = true;
+        detached.requestClose();
+        stillOpen && defaultMode === "closerequest" && d.closedBy === "none" && !d.open &&
+          d.returnValue === "accepted" && detached.open && events.length === 2 &&
+          events[0] === "true:false:true:true" && events[1] === events[0]
+    "#).unwrap();
+    assert_eq!(value.as_boolean(), Some(true));
+    engine.pump_timers().unwrap();
+    assert_eq!(engine.eval(r#"events.length === 3 && events[2] === "close:false:accepted""#)
+        .unwrap().as_boolean(), Some(true));
+}
+
+#[test]
 fn animation_frames_share_a_timestamp_and_defer_nested_requests() {
     let mut engine = engine_with("<p>Animation</p>");
     engine.eval(r#"
