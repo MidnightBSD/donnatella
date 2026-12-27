@@ -676,13 +676,40 @@ impl Document {
             .find(|&c| self.is_element(c))
     }
 
-    /// `<head>` element, if present.
-    pub fn head(&self) -> Option<NodeId> {
-        self.get_elements_by_tag_name("head").into_iter().next()
+    /// Check the document's child sequence after a same-document append.
+    pub fn can_append_document_child(&self, child: NodeId) -> bool {
+        let appended = if self.is_document_fragment(child) {
+            self.children(child)
+        } else {
+            std::slice::from_ref(&child)
+        };
+        let mut element = false;
+        let mut doctype = false;
+        self.children(DOCUMENT_NODE).iter().copied().filter(|&node| node != child)
+            .chain(appended.iter().copied()).all(|node| match self.kind(node) {
+                NodeKind::Element { .. } if !element => {
+                    element = true;
+                    true
+                }
+                NodeKind::Doctype { .. } if !doctype && !element => {
+                    doctype = true;
+                    true
+                }
+                NodeKind::Comment { .. } | NodeKind::ProcessingInstruction { .. } => true,
+                _ => false,
+            })
     }
 
-    /// `<body>` element, if present.
+    /// First HTML head child of the document's HTML root element.
+    pub fn head(&self) -> Option<NodeId> {
+        let root = self.document_element().filter(|&node| self.is_html_element(node, "html"))?;
+        self.children(root).iter().copied().find(|&node| self.is_html_element(node, "head"))
+    }
+
+    /// First HTML body or frameset child of the document's HTML root element.
     pub fn body(&self) -> Option<NodeId> {
-        self.get_elements_by_tag_name("body").into_iter().next()
+        let root = self.document_element().filter(|&node| self.is_html_element(node, "html"))?;
+        self.children(root).iter().copied()
+            .find(|&node| self.is_html_element(node, "body") || self.is_html_element(node, "frameset"))
     }
 }

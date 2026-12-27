@@ -126,3 +126,74 @@ fn uses_html_metadata_interfaces_only_in_html_namespace() {
         Some(true)
     );
 }
+#[test]
+fn structural_elements_expose_their_html_interfaces_and_body_replacement() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse(
+        "<html><head></head><body text=maroon bgcolor=silver background='tile.png'></body></html>",
+    )).unwrap();
+    engine.eval(r#"
+        function check(expected, message) { if (!expected) throw Error(message); }
+        function throws(name, action) {
+            try { action(); } catch (error) {
+                check(error.name === name, error.name);
+                if (name !== 'TypeError') {
+                    check(error instanceof DOMException &&
+                          error.code === (name === 'NotFoundError' ? 8 : 3), 'DOMException brand and code');
+                }
+                return;
+            }
+            throw Error('expected ' + name);
+        }
+        const html = document.documentElement, head = document.head, body = document.body;
+        check(html instanceof HTMLHtmlElement && head instanceof HTMLHeadElement &&
+              body instanceof HTMLBodyElement, 'HTML element interfaces');
+        check(Object.prototype.toString.call(body) === '[object HTMLBodyElement]', 'body tag');
+        check(body.bgColor === 'silver' && body.text === 'maroon' && body.background === 'tile.png', 'body attributes');
+        body.vLink = 'purple'; body.aLink = null; html.version = '4.01'; head.profile = 'metadata';
+        check(body.getAttribute('vlink') === 'purple' && body.getAttribute('alink') === '' &&
+              html.getAttribute('version') === '4.01' && head.getAttribute('profile') === 'metadata', 'reflected attributes');
+
+        let nested = document.createElement('div');
+        nested.appendChild(document.createElement('head'));
+        nested.appendChild(document.createElement('body'));
+        html.insertBefore(nested, head);
+        const foreign = document.createElementNS('urn:foreign', 'body');
+        html.insertBefore(foreign, body);
+        check(document.head === head && document.body === body, 'only direct HTML elements qualify');
+        const prefixed = document.createElementNS('http://www.w3.org/1999/xhtml', 'x:head');
+        html.insertBefore(prefixed, head);
+        check(document.head === prefixed && prefixed instanceof HTMLHeadElement, 'prefixed XHTML head');
+
+        throws('TypeError', () => document.body = 'not an element');
+        throws('TypeError', () => document.body = foreign);
+        throws('HierarchyRequestError', () => document.body = null);
+        throws('HierarchyRequestError', () => document.body = nested);
+        check(document.body === body, 'failed assignments preserve the body');
+
+        const extra = document.createElement('body');
+        html.appendChild(extra);
+        const frameset = document.createElement('frameset');
+        document.body = frameset;
+        check(document.body === frameset && frameset instanceof HTMLFrameSetElement &&
+              body.parentNode === null && frameset.nextSibling === extra, 'replace body with frameset in place');
+        document.body = frameset;
+        document.body = extra;
+        check(document.body === extra && frameset.parentNode === null, 'move an existing replacement');
+        extra.remove();
+        document.body = body;
+        check(document.body === body, 'append when no prior body exists');
+        throws('HierarchyRequestError', () => document.appendChild(document.createTextNode('text')));
+        throws('HierarchyRequestError', () => document.appendChild(document.createElement('html')));
+        throws('NotFoundError', () => document.removeChild(body));
+        check(document.removeChild(html) === html, 'remove the document element');
+        check(document.head === null && document.body === null, 'no document root');
+        throws('HierarchyRequestError', () => document.body = body);
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(html);
+        fragment.appendChild(document.createElement('html'));
+        throws('HierarchyRequestError', () => document.appendChild(fragment));
+        check(fragment.firstChild === html && document.documentElement === null, 'append validation is atomic');
+        fragment.removeChild(fragment.lastChild);
+        check(document.appendChild(fragment) === fragment && document.body === body, 'append a document fragment');
+    "#).unwrap();
+}

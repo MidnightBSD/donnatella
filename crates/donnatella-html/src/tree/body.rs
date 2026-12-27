@@ -49,7 +49,7 @@ impl TreeBuilder {
             "html" => self.merge_attrs_on_html(attrs),
             "body" => {
                 self.frameset_ok = false;
-                if let Some(body) = self.doc.body() {
+                if let Some(body) = self.doc.body().filter(|&node| self.doc.is_html_element(node, "body")) {
                     for (n, v) in attrs {
                         if !self.doc.has_attribute(body, n) {
                             self.doc.set_attribute(body, n, v);

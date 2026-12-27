@@ -8,6 +8,9 @@ use super::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Interface {
+    Html,
+    Head,
+    Body,
     Base,
     Embed,
     Object,
@@ -57,6 +60,9 @@ impl Interface {
             return None;
         }
         match doc.element_name(node)? {
+            "html" => Some(Self::Html),
+            "head" => Some(Self::Head),
+            "body" => Some(Self::Body),
             "base" => Some(Self::Base),
             "embed" => Some(Self::Embed),
             "object" => Some(Self::Object),
@@ -254,6 +260,13 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     });
     let mut media_constructor = None;
     for (interface, name, attributes) in [
+        (Interface::Html, "HTMLHtmlElement", &[("version", "version", DomString)][..]),
+        (Interface::Head, "HTMLHeadElement", &[("profile", "profile", DomString)][..]),
+        (Interface::Body, "HTMLBodyElement", &[
+            bg_color, ("text", "text", NullAsEmptyString), ("link", "link", NullAsEmptyString),
+            ("vLink", "vlink", NullAsEmptyString), ("aLink", "alink", NullAsEmptyString),
+            ("background", "background", DomString),
+        ][..]),
         (Interface::Form, "HTMLFormElement", &[
             name, ("acceptCharset", "accept-charset", DomString), ("action", "action", FormActionUrl),
             ("autocomplete", "autocomplete", Enumerated(&["on", "off"], "on")),

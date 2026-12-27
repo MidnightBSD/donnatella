@@ -9,7 +9,15 @@ pub(crate) fn for_element(doc: &Document, node: NodeId) -> Vec<Declaration> {
         return Vec::new();
     }
     let (property, keyword) = match doc.element_name(node) {
-        Some("body") => return page_margins(doc, node),
+        Some("body") => return body_hints(doc, node),
+        Some("a" | "area") if doc.has_attribute(node, "href") => {
+            let color = doc.body().filter(|&body| doc.is_html_element(body, "body"))
+                .and_then(|body| doc.get_attribute(body, "link"))
+                .and_then(parse_legacy_color);
+            return color.map_or_else(Vec::new, |color| vec![Declaration {
+                name: "color".into(), value: vec![color_token(color)], important: false,
+            }]);
+        }
         Some("iframe") => return iframe_frameborder(doc, node),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
@@ -114,6 +122,23 @@ fn page_margins(doc: &Document, node: NodeId) -> Vec<Declaration> {
             name: property.into(),
             value: vec![Token::Dimension(value, "px".into())],
             important: false,
+        });
+    }
+    hints
+}
+
+fn body_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
+    let mut hints = page_margins(doc, node);
+    for (attribute, property) in [("bgcolor", "background-color"), ("text", "color")] {
+        if let Some(color) = doc.get_attribute(node, attribute).and_then(parse_legacy_color) {
+            hints.push(Declaration {
+                name: property.into(), value: vec![color_token(color)], important: false,
+            });
+        }
+    }
+    if let Some(url) = doc.get_attribute(node, "background").map(str::trim).filter(|url| !url.is_empty()) {
+        hints.push(Declaration {
+            name: "background-image".into(), value: vec![Token::Url(url.to_owned())], important: false,
         });
     }
     hints

@@ -2034,6 +2034,8 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("createTextNode", doc_create_text_node)?;
         add("createComment", doc_create_comment)?;
         add("createDocumentFragment", doc_create_document_fragment)?;
+        add("appendChild", doc_append_child)?;
+        add("removeChild", doc_remove_child)?;
         add("querySelector", doc_query_selector)?;
         add("querySelectorAll", doc_query_selector_all)?;
         add("write", doc_write)?;
@@ -2064,7 +2066,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
             }
             document.define_property_or_throw(js_string!(name), b.build(), ctx)
         };
-        accessor("body", doc_get_body, None)?;
+        accessor("body", doc_get_body, Some(doc_set_body))?;
         accessor("head", doc_get_head, None)?;
         accessor("documentElement", doc_get_document_element, None)?;
         accessor("activeElement", doc_get_active_element, None)?;
@@ -2473,6 +2475,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     // Node / Element / HTMLElement constructors (with the node-type
     // constants) and their prototype chain are installed by metadata::install.
     metadata::install(ctx, host.doc.borrow().legacy_html_compatibility)?;
+    crate::dom_exception::install(ctx)?;
     table::install_collection_interface(ctx)?;
     table::install_query_list_prototype(ctx)?;
     crate::canvas::install_gradient(ctx)?;
@@ -3044,7 +3047,7 @@ fn doc_writeln(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
 
 fn append_fragment_to_body(host: &Rc<DomHost>, html: &str) {
     let mut doc = host.doc.borrow_mut();
-    if let Some(body) = doc.body() {
+    if let Some(body) = doc.body().filter(|&node| doc.is_html_element(node, "body")) {
         donnatella_html::parse_fragment_into(&mut doc, body, "body", html);
     }
     drop(doc);
@@ -3077,6 +3080,85 @@ fn doc_get_body(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
         Some(b) => node_to_js(&cap.host, b, ctx),
         None => Ok(JsValue::null()),
     }
+}
+
+fn document_child_argument(args: &[JsValue], ctx: &mut Context) -> JsResult2<NodeLocation> {
+    let object = args.first().and_then(JsValue::as_object)
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
+    if object.is::<DocumentData>() {
+        return Err(crate::dom_exception::new_error("HierarchyRequestError", "A document cannot be a child", ctx));
+    }
+    let node = object.downcast_ref::<ElementData>()
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
+    Ok(node.identity.location())
+}
+
+fn doc_append_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let child = document_child_argument(args, ctx)?;
+    if !Rc::ptr_eq(&child.host, &cap.host) {
+        return Err(crate::dom_exception::new_error("WrongDocumentError", "The child belongs to another document", ctx));
+    }
+    let mut doc = cap.host.doc.borrow_mut();
+    if !doc.can_append_document_child(child.node) {
+        return Err(crate::dom_exception::new_error("HierarchyRequestError", "Invalid document child sequence", ctx));
+    }
+    doc.append_child(DOCUMENT_NODE, child.node);
+    drop(doc);
+    cap.host.mark_dirty();
+    Ok(args[0].clone())
+}
+
+fn doc_remove_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if args.first().and_then(JsValue::as_object).is_some_and(|object| object.is::<DocumentData>()) {
+        return Err(crate::dom_exception::new_error("NotFoundError", "A document cannot be a child", ctx));
+    }
+    let child = document_child_argument(args, ctx)?;
+    let mut doc = cap.host.doc.borrow_mut();
+    if !Rc::ptr_eq(&child.host, &cap.host) || doc.parent(child.node) != Some(DOCUMENT_NODE) {
+        return Err(crate::dom_exception::new_error("NotFoundError", "The node is not a child of the document", ctx));
+    }
+    doc.detach(child.node);
+    drop(doc);
+    cap.host.mark_dirty();
+    Ok(args[0].clone())
+}
+
+fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let replacement = match args.first().filter(|value| !value.is_null_or_undefined()) {
+        Some(value) => Some(value.as_object().and_then(|object| object.downcast_ref::<ElementData>()
+            .map(|data| data.identity.location()))
+            .filter(|location| location.host.doc.borrow().element_namespace(location.node) == Some(&Namespace::Html))
+            .ok_or_else(|| JsNativeError::typ().with_message("document.body requires an HTMLElement"))?),
+        None => None,
+    };
+    let Some(replacement) = replacement.filter(|location| {
+        let doc = location.host.doc.borrow();
+        doc.is_html_element(location.node, "body") || doc.is_html_element(location.node, "frameset")
+    }) else {
+        return Err(crate::dom_exception::new_error("HierarchyRequestError", "Expected a body or frameset", ctx));
+    };
+    let mut doc = cap.host.doc.borrow_mut();
+    let Some(root) = doc.document_element() else {
+        return Err(crate::dom_exception::new_error("HierarchyRequestError", "The document has no root element", ctx));
+    };
+    if !Rc::ptr_eq(&replacement.host, &cap.host) {
+        return Err(crate::dom_exception::new_error("WrongDocumentError", "The body belongs to another document", ctx));
+    }
+    let replacement = replacement.node;
+    if doc.is_in_subtree(root, replacement) {
+        return Err(crate::dom_exception::new_error("HierarchyRequestError", "Cannot use an ancestor as the body", ctx));
+    }
+    let old = doc.body();
+    if old == Some(replacement) {
+        return Ok(JsValue::undefined());
+    }
+    doc.insert_before(root, replacement, old);
+    if let Some(old) = old {
+        doc.detach(old);
+    }
+    drop(doc);
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
 }
 
 fn doc_get_document_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

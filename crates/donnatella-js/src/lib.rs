@@ -17,6 +17,7 @@
 pub mod bindings;
 mod blob;
 mod canvas;
+mod dom_exception;
 mod gauge;
 mod toggle_event;
 pub use canvas::CanvasBitmap;

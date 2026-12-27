@@ -845,6 +845,27 @@ results from obsolete navigations or closed tabs.
 Tests cover declaration ordering, data and local URL handling, ICO and
 SVG decoding, and the fallback request against a loopback server.
 
+## HTML document elements
+
+The HTML root, head, and body expose `HTMLHtmlElement`, `HTMLHeadElement`,
+and `HTMLBodyElement` in HTML 4, HTML5, and XHTML. `document.head` and
+`document.body` follow changes to the root's direct HTML children, with
+framesets eligible for `document.body`. Scripts can replace the body or
+frameset within the same document. The document also supports checked
+same-document child appends and removals. Invalid document mutations
+throw `DOMException` objects with the corresponding names and codes.
+Cross-document adoption through these setters and methods remains open.
+
+The body reflects the legacy color and background attributes. Its
+`bgcolor`, `text`, and `background` attributes supply presentation
+hints, and `link` sets the ordinary link color. Author CSS overrides
+these hints. Visited and active link color hints remain open.
+
+At WPT `078ddfbdf`, all 28 body and head accessor assertions and all
+100 DOMException constant and constructor assertions passed in the
+headless assertion harness. The scripted `body-bgcolor-attribute-change`
+reftest matched pixel for pixel.
+
 ## Basic HTML text elements
 
 Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically
@@ -1348,10 +1369,9 @@ matched 23. Both new matches cover border gaps.
   types, modification times, and Blob reads. A GTK smoke test read the
   selected file with `File.text()` before submitting it.
   At WPT `078ddfbdf`, the headless assertion shim passed all seven
-  `filelist.html` cases, 23 of 24 input `files.html` cases, and 49 of
-  51 `File-constructor.any.js` cases. The remaining cases depend on
-  `DataTransfer` and the `HTMLBodyElement` interface. Pattern and step
-  checks remain open.
+  `filelist.html` cases, 23 of 24 input `files.html` cases, and all 51
+  `File-constructor.any.js` cases. The remaining input case depends on
+  `DataTransfer`. Pattern and step checks remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or
