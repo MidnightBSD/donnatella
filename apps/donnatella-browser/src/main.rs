@@ -2070,11 +2070,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let w = surface.width();
         let pixels = packed_pixels(surface);
         let blink_pixels = blink_surface.map(packed_pixels);
-        let title = doc
-            .get_elements_by_tag_name("title")
-            .first()
-            .map(|&t| doc.text_content(t))
-            .unwrap_or_default();
+        let title = doc.document_title();
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         let tables = table_accessibility::tables(&doc, &tree);
         let disclosure_states = forms.disclosure_states(&doc);
@@ -2284,7 +2280,7 @@ fn render_frameset(
     }
     let scene = frame_scroll::Scene { width: w, height: h, page: None, dividers: dividers.clone() };
     let Ok((surface, _)) = scene.render(&content, &metrics) else { return };
-    let title = doc.get_elements_by_tag_name("title").first().map(|&id| doc.text_content(id)).unwrap_or_default();
+    let title = doc.document_title();
     {
         let mut state = state.lock().unwrap();
         if state.generation != seq { return; }

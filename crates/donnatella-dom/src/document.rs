@@ -605,6 +605,21 @@ impl Document {
         }
     }
 
+    /// Concatenated data of the node's immediate text children.
+    pub fn child_text_content(&self, id: NodeId) -> String {
+        self.children(id).iter().filter_map(|&child| match self.kind(child) {
+            NodeKind::Text { data } => Some(data.as_str()),
+            _ => None,
+        }).collect()
+    }
+
+    pub fn character_data(&self, id: NodeId) -> Option<&str> {
+        match self.kind(id) {
+            NodeKind::Text { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => Some(data),
+            _ => None,
+        }
+    }
+
     /// First element with the given `id` attribute (depth-first).
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
         self.get_element_by_id_in_tree(DOCUMENT_NODE, id)
@@ -655,8 +670,16 @@ impl Document {
             .collect()
     }
 
-    /// Replace all children of `id` with a single text node containing `text`.
+    /// Replace character data or replace an element's children with one text node.
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
+        match &mut self.arena[id as usize].kind {
+            NodeKind::Text { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => {
+                *data = text.to_owned();
+                return;
+            }
+            NodeKind::Element { .. } => {}
+            _ => return,
+        }
         let target = self.child_container(id);
         let children = self.children(target).to_vec();
         for c in children {
@@ -711,5 +734,47 @@ impl Document {
         let root = self.document_element().filter(|&node| self.is_html_element(node, "html"))?;
         self.children(root).iter().copied()
             .find(|&node| self.is_html_element(node, "body") || self.is_html_element(node, "frameset"))
+    }
+
+    fn title_element(&self, root: NodeId) -> Option<NodeId> {
+        if self.element_namespace(root) == Some(&Namespace::Svg) && self.element_name(root) == Some("svg") {
+            self.children(root).iter().copied().find(|&child| {
+                self.element_namespace(child) == Some(&Namespace::Svg) && self.element_name(child) == Some("title")
+            })
+        } else {
+            self.get_elements_by_tag_name("title").into_iter().find(|&id| self.is_html_element(id, "title"))
+        }
+    }
+
+    pub fn document_title(&self) -> String {
+        let Some(title) = self.document_element().and_then(|root| self.title_element(root)) else {
+            return String::new();
+        };
+        self.child_text_content(title).split(['\t', '\n', '\x0c', '\r', ' '])
+            .filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Update the document title and return whether its element was written.
+    pub fn set_document_title(&mut self, text: &str) -> bool {
+        let Some(root) = self.document_element() else { return false };
+        let svg = self.element_namespace(root) == Some(&Namespace::Svg) && self.element_name(root) == Some("svg");
+        if !svg && self.element_namespace(root) != Some(&Namespace::Html) {
+            return false;
+        }
+        let title = if let Some(title) = self.title_element(root) {
+            title
+        } else if svg {
+            let title = self.create_element("title", Namespace::Svg);
+            self.insert_before(root, title, self.children(root).first().copied());
+            title
+        } else if let Some(head) = self.head() {
+            let title = self.create_element("title", Namespace::Html);
+            self.append_child(head, title);
+            title
+        } else {
+            return false;
+        };
+        self.set_text_content(title, text);
+        true
     }
 }

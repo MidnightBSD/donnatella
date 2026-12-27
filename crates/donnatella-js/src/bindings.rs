@@ -568,6 +568,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("previousElementSibling", el_get_prev_element_sibling, None)?;
         accessor("nodeType", el_get_node_type, None)?;
         accessor("nodeName", el_get_node_name, None)?;
+        accessor("nodeValue", el_get_node_value, Some(el_set_node_value))?;
         accessor("ownerDocument", el_get_owner_document, None)?;
         accessor("baseURI", el_get_base_uri, None)?;
         accessor("classList", el_get_class_list, None)?;
@@ -984,11 +985,17 @@ fn el_get_prefix(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> Js
 fn el_get_text_content(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
     let target = doc.child_container(cap.node);
+    if let Some(data) = doc.character_data(target) {
+        return Ok(JsString::from(data).into());
+    }
     Ok(JsValue::from(JsString::from(doc.text_content(target))))
 }
 
 fn el_set_text_content(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let v = arg_string(args, 0, ctx)?;
+    let v = match args.first() {
+        Some(value) if value.is_null() => String::new(),
+        _ => arg_string(args, 0, ctx)?,
+    };
     cap.host.doc.borrow_mut().set_text_content(cap.node, &v);
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
@@ -1119,6 +1126,18 @@ fn el_get_node_type(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Contex
 fn el_get_node_name(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
     Ok(JsValue::from(JsString::from(node_name_of(&doc, cap.node))))
+}
+
+fn el_get_node_value(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().character_data(cap.node)
+        .map_or_else(JsValue::null, |data| JsString::from(data).into()))
+}
+
+fn el_set_node_value(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.host.doc.borrow().character_data(cap.node).is_some() {
+        el_set_text_content(&JsValue::undefined(), args, cap, ctx)?;
+    }
+    Ok(JsValue::undefined())
 }
 
 fn el_get_owner_document(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
@@ -2106,17 +2125,25 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
     Ok(document)
 }
 
-fn impl_create_html_document(_t: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+fn impl_create_html_document(_t: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     // A throwaway document for support detection / parsing; not attached to
     // the page's host, so mutations don't leak into the rendered DOM.
+    let title = args.first().filter(|value| !value.is_undefined())
+        .map(|value| value.to_string(ctx).map(|text| text.to_std_string_escaped())).transpose()?;
     let host = DomHost::new({
         let mut d = Document::new();
+        d.url = Some("about:blank".to_owned());
+        let doctype = d.create_doctype("html", None, None, false);
+        d.append_child(DOCUMENT_NODE, doctype);
         let html = d.create_element("html", Namespace::Html);
         d.append_child(DOCUMENT_NODE, html);
         let head = d.create_element("head", Namespace::Html);
         d.append_child(html, head);
         let body = d.create_element("body", Namespace::Html);
         d.append_child(html, body);
+        if let Some(title) = title {
+            d.set_document_title(&title);
+        }
         d
     });
     let obj = document_object(&host, ctx)?;
@@ -3169,31 +3196,14 @@ fn doc_get_document_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut C
 }
 
 fn doc_get_title(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    let t = doc
-        .get_elements_by_tag_name("title")
-        .first()
-        .map(|&n| doc.text_content(n))
-        .unwrap_or_default();
-    Ok(JsValue::from(JsString::from(t)))
+    Ok(JsString::from(cap.host.doc.borrow().document_title()).into())
 }
 
 fn doc_set_title(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let title = arg_string(args, 0, ctx)?;
-    let mut doc = cap.host.doc.borrow_mut();
-    let title_el = doc.get_elements_by_tag_name("title").first().copied();
-    match title_el {
-        Some(n) => doc.set_text_content(n, &title),
-        None => {
-            if let Some(head) = doc.head() {
-                let n = doc.create_element("title", Namespace::Html);
-                doc.append_child(head, n);
-                doc.set_text_content(n, &title);
-            }
-        }
+    if cap.host.doc.borrow_mut().set_document_title(&title) {
+        cap.host.mark_dirty();
     }
-    drop(doc);
-    cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
 

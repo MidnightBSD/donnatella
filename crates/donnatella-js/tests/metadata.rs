@@ -197,3 +197,65 @@ fn structural_elements_expose_their_html_interfaces_and_body_replacement() {
         check(document.appendChild(fragment) === fragment && document.body === body, 'append a document fragment');
     "#).unwrap();
 }
+
+#[test]
+fn title_text_metadata_and_document_title_follow_the_live_tree() {
+    let mut engine = JsEngine::new(donnatella_html::parse(
+        "<!doctype html><head><meta id=meta><title>  A   page  </title></head><body>\
+         <svg><title>Illustration</title></svg></body>",
+    )).unwrap();
+    engine.eval(r#"
+        function check(ok, message) { if (!ok) throw Error(message); }
+        const title = document.head.lastChild;
+        check(title instanceof HTMLTitleElement && title.text === '  A   page  ' &&
+              document.title === 'A page', 'title element versus document title');
+        title.appendChild(document.createComment('ignored'));
+        const nested = title.appendChild(document.createElement('span'));
+        nested.textContent = 'nested';
+        check(title.text === '  A   page  ' && title.textContent.endsWith('nested'), 'child text');
+        title.firstChild.nodeValue = 'two\n\tspaces';
+        check(document.title === 'two spaces' && title.firstChild.nodeValue === 'two\n\tspaces', 'live character data');
+        title.text = '\u00a0  keep nonbreaking space  ';
+        check(title.childNodes.length === 1 && document.title === '\u00a0 keep nonbreaking space', 'ASCII-only whitespace');
+        title.text = '';
+        check(!title.firstChild && document.title === '', 'empty title assignment');
+        document.head.removeChild(title);
+        check(document.title === '', 'ignore an embedded SVG title');
+        document.title = ' New title ';
+        check(document.head.lastChild.text === ' New title ' && document.title === 'New title', 'make a new title');
+
+        const meta = document.getElementById('meta');
+        check(meta instanceof HTMLMetaElement, 'meta interface');
+        for (const [property, attribute] of [['name','name'], ['httpEquiv','http-equiv'],
+            ['content','content'], ['media','media'], ['scheme','scheme']]) {
+            check(meta[property] === '', 'empty reflection ' + property);
+            meta[property] = 'value';
+            check(meta.getAttribute(attribute) === 'value', 'setter ' + property);
+            meta.setAttribute(attribute, 'markup');
+            check(meta[property] === 'markup', 'getter ' + property);
+        }
+        let created = document.implementation.createHTMLDocument(' detached\t title ');
+        check(created.title === 'detached title' && created.head.lastChild.text === ' detached\t title ',
+              'initial title of detached HTML document');
+        check(document.implementation.createHTMLDocument().head.firstChild === null, 'omitted factory title');
+    "#).unwrap();
+}
+
+#[test]
+fn standalone_svg_title_uses_a_direct_svg_child_and_preserves_other_titles() {
+    let source = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:h="http://www.w3.org/1999/xhtml">
+        <g><title>Nested SVG title</title></g><h:title>HTML title</h:title>
+    </svg>"#;
+    let mut engine = JsEngine::new(donnatella_xml::parse(source).unwrap()).unwrap();
+    engine.eval(r#"
+        if (document.title !== '') throw Error('only direct SVG title children');
+        const ignored = document.getElementsByTagName('title')[0];
+        document.title = ' SVG    page ';
+        const shown = document.documentElement.firstChild;
+        if (document.title !== 'SVG page' || shown.localName !== 'title' ||
+            shown.namespaceURI !== 'http://www.w3.org/2000/svg' ||
+            ignored.textContent !== 'Nested SVG title') throw Error('new SVG title');
+        document.title = '';
+        if (shown.firstChild !== null || document.title !== '') throw Error('clear SVG title');
+    "#).unwrap();
+}

@@ -11,6 +11,8 @@ pub(super) enum Interface {
     Html,
     Head,
     Body,
+    Title,
+    Meta,
     Base,
     Embed,
     Object,
@@ -63,6 +65,8 @@ impl Interface {
             "html" => Some(Self::Html),
             "head" => Some(Self::Head),
             "body" => Some(Self::Body),
+            "title" => Some(Self::Title),
+            "meta" => Some(Self::Meta),
             "base" => Some(Self::Base),
             "embed" => Some(Self::Embed),
             "object" => Some(Self::Object),
@@ -266,6 +270,11 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
             bg_color, ("text", "text", NullAsEmptyString), ("link", "link", NullAsEmptyString),
             ("vLink", "vlink", NullAsEmptyString), ("aLink", "alink", NullAsEmptyString),
             ("background", "background", DomString),
+        ][..]),
+        (Interface::Title, "HTMLTitleElement", &[][..]),
+        (Interface::Meta, "HTMLMetaElement", &[
+            name, ("httpEquiv", "http-equiv", DomString), ("content", "content", DomString),
+            ("media", "media", DomString), ("scheme", "scheme", DomString),
         ][..]),
         (Interface::Form, "HTMLFormElement", &[
             name, ("acceptCharset", "accept-charset", DomString), ("action", "action", FormActionUrl),
@@ -592,6 +601,17 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                 ctx,
             )?;
         }
+        if interface == Interface::Title {
+            let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(title_text))
+                .name(js_string!("get text")).build();
+            let set = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set_title_text))
+                .name(js_string!("set text")).length(1).build();
+            prototype.define_property_or_throw(
+                js_string!("text"),
+                PropertyDescriptor::builder().get(get).set(set).enumerable(true).configurable(true).build(),
+                ctx,
+            )?;
+        }
         ctx.register_global_property(
             name,
             constructor,
@@ -600,6 +620,20 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     }
     ctx.insert_data(Prototypes(prototypes));
     Ok(())
+}
+
+fn title_text(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
+    let (host, node) = receiver(this, Interface::Title)?;
+    let text = host.doc.borrow().child_text_content(node);
+    Ok(JsString::from(text).into())
+}
+
+fn set_title_text(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let (host, node) = receiver(this, Interface::Title)?;
+    let text = args.first().unwrap_or(&JsValue::undefined()).to_string(ctx)?.to_std_string_escaped();
+    host.doc.borrow_mut().set_text_content(node, &text);
+    host.mark_dirty();
+    Ok(JsValue::undefined())
 }
 
 fn parse_unsigned_large(value: &str) -> Option<u64> {

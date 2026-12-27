@@ -866,6 +866,28 @@ At WPT `078ddfbdf`, all 28 body and head accessor assertions and all
 headless assertion harness. The scripted `body-bgcolor-attribute-change`
 reftest matched pixel for pixel.
 
+## Document title and metadata
+
+`HTMLTitleElement.text` reads immediate text children without trimming.
+`document.title` and the GTK tab caption use the first HTML title and
+collapse ASCII whitespace. Standalone SVG documents use the first direct
+SVG title child of the root. Assigning the document title updates that
+element or creates one in the HTML head or SVG root. Detached documents
+created with `createHTMLDocument(title)` honor the initial title.
+
+`HTMLMetaElement` reflects `name`, `httpEquiv`, `content`, `media`,
+and the legacy `scheme`. This covers the element interface. Charset
+sniffing and processing of metadata directives such as refresh still need
+work.
+
+At WPT `078ddfbdf`, all 77 assertions from eight HTML and XHTML document
+title fixtures and four title-text fixtures passed in the headless
+harness. All 190 property assertions for the meta element passed from the
+metadata reflection suite. A standalone SVG regression exercised the
+direct-child behavior, and a GTK smoke test confirmed that the visible
+tab caption uses the normalized HTML title when an SVG title comes first
+in tree order.
+
 ## Basic HTML text elements
 
 Equivalent HTML 4.01, HTML5, and XHTML 1.0 fixtures rendered pixel-identically
