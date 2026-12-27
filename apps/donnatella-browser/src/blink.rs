@@ -94,21 +94,31 @@ mod tests {
             );
         }
 
-        fn color_counts(tree: &BoxTree) -> [usize; 3] {
+        // Compare areas, not colors: subpixel antialiasing gives the edges of
+        // green and blue glyphs reddish fringes on some systems.
+        let first = text_run(&visible.root, "Hide").unwrap();
+        let last = text_run(&visible.root, "this").unwrap();
+        // glyph edges of the neighbors may reach a pixel or two inside
+        let (left, right) = (first.x as usize + 2, (last.x + last.width) as usize - 2);
+        fn pixels(tree: &BoxTree) -> Vec<[u8; 4]> {
             let mut surface = donnatella_render::render_to_surface(320, 120, tree).unwrap();
             let data = surface.data().unwrap();
-            let mut counts = [0, 0, 0];
-            for pixel in data.chunks_exact(4) {
-                let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
-                counts[0] += usize::from(r > g.saturating_add(30) && r > b.saturating_add(30));
-                counts[1] += usize::from(g > r.saturating_add(30) && g > b.saturating_add(30));
-                counts[2] += usize::from(b > r.saturating_add(30) && b > g.saturating_add(30));
-            }
-            counts
+            data.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
         }
-        let [red, green, blue] = color_counts(&visible);
-        assert!(red > 0 && green > 0 && blue > 0);
-        assert_eq!(color_counts(&hidden), [0, green, blue]);
+        let (on, off) = (pixels(&visible), pixels(&hidden));
+        let mut painted_when_on = false;
+        for (i, (on, off)) in on.iter().zip(&off).enumerate() {
+            let x = i % 320;
+            if (left..right).contains(&x) {
+                painted_when_on |= *on != [255; 4];
+                assert_eq!(*off, [255; 4], "blink text still painted at {x},{}", i / 320);
+            } else if x + 4 < left || x > right + 4 {
+                assert_eq!(on, off, "adjacent text changed at {x},{}", i / 320);
+            }
+        }
+        assert!(painted_when_on);
+        assert!(on.iter().enumerate().any(|(i, p)| i % 320 < left - 4 && *p != [255; 4]));
+        assert!(on.iter().enumerate().any(|(i, p)| i % 320 > right + 4 && *p != [255; 4]));
     }
 
     #[test]
