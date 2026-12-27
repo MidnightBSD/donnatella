@@ -22,8 +22,15 @@ impl TreeBuilder {
     pub fn in_table(&mut self, tok: Token) {
         match tok {
             Token::Character(s) => {
-                self.pending_table_text.push_str(&s);
-                self.mode = InsertionMode::InTableText;
+                if self.current_node().is_some_and(|node| ["table", "tbody", "tfoot", "thead", "tr"]
+                    .iter().any(|name| self.doc.is_html_element(node, name)))
+                {
+                    self.pending_table_text.push_str(&s);
+                    self.original_mode = self.mode;
+                    self.mode = InsertionMode::InTableText;
+                } else {
+                    self.in_body(Token::Character(s));
+                }
             }
             Token::Comment(s) => self.insert_comment(&s),
             Token::Doctype { .. } => {}
@@ -98,8 +105,14 @@ impl TreeBuilder {
                     }
                 }
                 "form" => {
-                    let id = self.insert_element("form", &attributes);
-                    self.form = Some(id);
+                    let in_template = !self.template_modes.is_empty();
+                    if self.form.is_none() || in_template {
+                        let id = self.insert_element("form", &attributes);
+                        self.stack.pop();
+                        if !in_template {
+                            self.form = Some(id);
+                        }
+                    }
                 }
                 _ => {
                     self.foster = true;
@@ -133,36 +146,22 @@ impl TreeBuilder {
     }
 
     pub fn in_table_text(&mut self, tok: Token) {
-        match &tok {
-            Token::Character(s) => {
-                if s.chars().any(|c| !is_ws_char(c)) {
-                    let pending = std::mem::take(&mut self.pending_table_text);
-                    if !pending.is_empty() {
-                        self.foster = true;
-                        self.insert_text(&pending);
-                        self.foster = false;
-                    }
-                    self.mode = InsertionMode::InTable;
-                    self.process(tok);
-                } else {
-                    self.pending_table_text.push_str(s);
-                }
-            }
-            _ => {
-                let pending = std::mem::take(&mut self.pending_table_text);
-                if !pending.is_empty() {
-                    if pending.chars().all(is_ws_char) {
-                        self.insert_text(&pending);
-                    } else {
-                        self.foster = true;
-                        self.insert_text(&pending);
-                        self.foster = false;
-                    }
-                }
-                self.mode = InsertionMode::InTable;
-                self.process(tok);
+        if let Token::Character(text) = tok {
+            self.pending_table_text.push_str(&text);
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_table_text);
+        if !pending.is_empty() {
+            if pending.chars().all(is_ws_char) {
+                self.insert_text(&pending);
+            } else {
+                self.foster = true;
+                self.in_body(Token::Character(pending));
+                self.foster = false;
             }
         }
+        self.mode = self.original_mode;
+        self.process(tok);
     }
 
     pub fn in_caption(&mut self, tok: Token) {
@@ -261,8 +260,6 @@ impl TreeBuilder {
 
     pub fn in_table_body(&mut self, tok: Token) {
         match &tok {
-            // whitespace between rows is not foster-parented out of the table
-            Token::Character(s) if s.chars().all(is_ws_char) => {}
             Token::StartTag {
                 name, attributes, ..
             } if name == "tr" => {
@@ -315,9 +312,6 @@ impl TreeBuilder {
 
     pub fn in_row(&mut self, tok: Token) {
         match &tok {
-            // whitespace between cells stays in the row (must not drop the
-            // mode back to "in table", which would imply a new tbody per cell)
-            Token::Character(s) if s.chars().all(is_ws_char) => {}
             Token::StartTag {
                 name, attributes, ..
             } if name == "th" || name == "td" => {

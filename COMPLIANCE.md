@@ -1162,8 +1162,16 @@ includes its fragment contents. The JS bindings support content-aware
 `innerHTML` and `textContent`, deep template cloning, fragment child mutation,
 and appending a fragment by moving its children. Tests cover template parsing
 in the body and head, inert scripts, fragment queries, mutation, cloning, and
-serialization. Full template insertion-mode stack behavior for malformed and
-table-heavy template contents remains simplified.
+serialization. The parser tracks a separate insertion mode for each open
+template.
+Bare table rows, cells, and columns enter their appropriate modes in
+template contents and fragments, and closing a template restores the
+enclosing mode. Fostered table text stays inside the nearest template.
+
+The [pinned WPT template tree-builder data](https://github.com/web-platform-tests/wpt/blob/078ddfbdf50e1444e3de9f3f47de93bee84e28c0/html/syntax/parsing/resources/template.dat)
+matched in 250 of 254 runs across both scripting settings, up from 60.
+The two misnested formatting cases still differ with either setting.
+[HTML template insertion mode](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intemplate).
 
 ## HTML fieldset and legend rendering
 

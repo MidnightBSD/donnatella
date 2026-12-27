@@ -22,6 +22,9 @@ impl TreeBuilder {
     pub fn in_body(&mut self, tok: Token) {
         match tok {
             Token::Character(s) => {
+                if s.chars().any(|ch| !is_ws_char(ch)) {
+                    self.frameset_ok = false;
+                }
                 self.reconstruct_afe();
                 self.insert_text(&s);
             }
@@ -45,9 +48,21 @@ impl TreeBuilder {
     }
 
     fn in_body_start(&mut self, name: &str, attrs: &[(String, String)], self_closing: bool) {
+        if matches!(name, "applet" | "area" | "br" | "button" | "dd" | "dt" | "embed" | "hr"
+            | "iframe" | "img" | "keygen" | "li" | "listing" | "marquee" | "object" | "pre" | "select"
+            | "table" | "textarea" | "wbr" | "xmp")
+            || name == "input" && !attrs.iter().any(|(key, value)| {
+                key == "type" && value.eq_ignore_ascii_case("hidden")
+            })
+        {
+            self.frameset_ok = false;
+        }
         match name {
+            "body" | "caption" | "col" | "colgroup" | "frame" | "frameset" | "head" | "tbody"
+            | "td" | "tfoot" | "th" | "thead" | "tr" if !self.template_modes.is_empty() => {}
             "html" => self.merge_attrs_on_html(attrs),
             "body" => {
+                self.frameset_ok = false;
                 if let Some(body) = self.doc.body() {
                     for (n, v) in attrs {
                         if !self.doc.has_attribute(body, n) {
@@ -70,13 +85,18 @@ impl TreeBuilder {
                     self.insert_element(name, attrs);
                 }
             }
-            "template" => {
-                self.template_modes.push(self.mode);
-                self.insert_element(name, attrs);
-                self.mode = InsertionMode::InBody;
-            }
             "frameset" => {
-                self.insert_element(name, attrs);
+                if !self.frameset_ok {
+                    return;
+                }
+                if let &[html, body, ..] = self.stack.as_slice() {
+                    if self.doc.is_html_element(html, "html") && self.doc.is_html_element(body, "body") {
+                        self.doc.remove_child(html, body);
+                        self.stack.truncate(1);
+                        self.insert_element(name, attrs);
+                        self.mode = InsertionMode::InFrameset;
+                    }
+                }
             }
             n if BLOCK_CLOSES_P.contains(&n) => {
                 self.close_p();
@@ -142,9 +162,13 @@ impl TreeBuilder {
                 }
             }
             "form" => {
+                let in_template = !self.template_modes.is_empty();
+                if self.form.is_some() && !in_template {
+                    return;
+                }
                 self.close_p();
                 let id = self.insert_element(name, attrs);
-                if self.form.is_none() {
+                if !in_template {
                     self.form = Some(id);
                 }
             }
@@ -318,10 +342,13 @@ impl TreeBuilder {
                 }
             }
             "form" => {
-                if self.form.is_some() && self.in_scope(&["form"]) {
+                let in_template = !self.template_modes.is_empty();
+                if (self.form.is_some() || in_template) && self.in_scope(&["form"]) {
                     self.generate_implied_end_tags(None);
                     self.pop_until("form");
-                    self.form = None;
+                    if !in_template {
+                        self.form = None;
+                    }
                 }
             }
             "p" => {
@@ -390,15 +417,6 @@ impl TreeBuilder {
             "br" => {
                 self.reconstruct_afe();
                 self.insert_void("br", &[]);
-            }
-            "template" => {
-                if !self.in_scope(&["template"]) {
-                    return;
-                }
-                let return_mode = self.template_modes.pop();
-                self.clear_afe_to_marker();
-                self.pop_until("template");
-                self.mode = return_mode.unwrap_or(InsertionMode::InBody);
             }
             _ => {
                 for &id in self.stack.iter().rev() {

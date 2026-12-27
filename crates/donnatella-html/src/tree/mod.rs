@@ -30,6 +30,7 @@ pub enum InsertionMode {
     BeforeHead,
     InHead,
     InHeadNoscript,
+    InTemplate,
     AfterHead,
     InFrameset,
     AfterFrameset,
@@ -184,6 +185,7 @@ pub fn parse_with_scripting(input: &str, parser_mode: ParserMode, scripting: boo
         text_tag: String::new(),
         head: None,
         form: None,
+        frameset_ok: true,
         foster: false,
         pending_table_text: String::new(),
         template_modes: Vec::new(),
@@ -204,20 +206,22 @@ pub fn parse_fragment_into(
     input: &str,
 ) -> Vec<NodeId> {
     let context = doc.create_element(context_name, Namespace::Html);
+    let in_template = context_name == "template";
     let taken = std::mem::replace(doc, Document::new());
     let mut b = TreeBuilder {
         doc: taken,
         tok: Tokenizer::new(input),
         stack: vec![context],
         afe: Vec::new(),
-        mode: InsertionMode::InBody,
+        mode: if in_template { InsertionMode::InTemplate } else { InsertionMode::InBody },
         original_mode: InsertionMode::InBody,
         text_tag: String::new(),
         head: None,
         form: None,
+        frameset_ok: false,
         foster: false,
         pending_table_text: String::new(),
-        template_modes: Vec::new(),
+        template_modes: if in_template { vec![InsertionMode::InTemplate] } else { Vec::new() },
         parser_mode: ParserMode::Html5,
         seen_doctype: true,
     };
@@ -245,9 +249,10 @@ pub struct TreeBuilder {
     pub text_tag: String,
     pub head: Option<NodeId>,
     pub form: Option<NodeId>,
+    pub frameset_ok: bool,
     pub foster: bool,
     pub pending_table_text: String,
-    /// Insertion mode to restore when an open template is closed.
+    /// Current insertion mode for each open HTML template.
     pub template_modes: Vec<InsertionMode>,
     pub parser_mode: ParserMode,
     pub seen_doctype: bool,
@@ -259,6 +264,17 @@ impl TreeBuilder {
             self.tok.foreign_content = self.current_foreign();
             let tok = self.tok.next_token();
             if matches!(tok, Token::Eof) {
+                if self.mode == InsertionMode::InTableText {
+                    self.in_table_text(Token::Eof);
+                }
+                while self.stack.iter().skip(1).any(|&node| self.doc.is_html_element(node, "template")) {
+                    self.end_template();
+                }
+                if matches!(self.mode, InsertionMode::Initial | InsertionMode::BeforeHtml
+                    | InsertionMode::BeforeHead | InsertionMode::InHead | InsertionMode::AfterHead)
+                {
+                    self.process(Token::Eof);
+                }
                 break;
             }
             self.process(tok);
@@ -451,6 +467,14 @@ impl TreeBuilder {
                     };
                     return;
                 }
+                "template" if html => {
+                    self.mode = self.template_modes.last().copied().unwrap_or(InsertionMode::InTemplate);
+                    return;
+                }
+                "head" if html && self.head == Some(id) => {
+                    self.mode = InsertionMode::InHead;
+                    return;
+                }
                 "body" if html => {
                     self.mode = InsertionMode::InBody;
                     return;
@@ -471,45 +495,56 @@ impl TreeBuilder {
 
     // ---- insertion ------------------------------------------------------------
 
-    pub fn insert_node(&mut self, id: NodeId) {
-        if self.foster {
-            if let Some(cur) = self.current_node() {
-                let name = self.doc.element_name(cur).unwrap_or("");
-                if matches!(name, "table" | "tbody" | "tfoot" | "thead" | "tr") {
-                    if let Some(&tbl) = self
-                        .stack
-                        .iter()
-                        .rev()
-                        .find(|&&i| self.doc.element_name(i) == Some("table"))
-                    {
-                        let parent = self.doc.parent(tbl).unwrap_or(DOCUMENT_NODE);
-                        self.doc.insert_before(parent, id, Some(tbl));
-                        return;
-                    }
-                }
-            }
-        }
+    fn insertion_location(&self) -> (NodeId, Option<NodeId>) {
         let parent = self.current_node().unwrap_or(DOCUMENT_NODE);
-        self.doc.append_child(parent, id);
+        if self.foster && ["table", "tbody", "tfoot", "thead", "tr"].iter()
+            .any(|name| self.doc.is_html_element(parent, name))
+        {
+            let boundary = self.stack.iter().rposition(|&node| {
+                self.doc.is_html_element(node, "table") || self.doc.is_html_element(node, "template")
+            });
+            if let Some(index) = boundary {
+                let node = self.stack[index];
+                if self.doc.is_html_element(node, "template") {
+                    return (self.doc.child_container(node), None);
+                }
+                if let Some(parent) = self.doc.parent(node) {
+                    return (self.doc.child_container(parent), Some(node));
+                }
+                let parent = index.checked_sub(1).map_or(node, |index| self.stack[index]);
+                return (self.doc.child_container(parent), None);
+            }
+            let root = self.stack.first().copied().unwrap_or(DOCUMENT_NODE);
+            return (self.doc.child_container(root), None);
+        }
+        (self.doc.child_container(parent), None)
+    }
+
+    pub fn insert_node(&mut self, id: NodeId) {
+        let (parent, before) = self.insertion_location();
+        self.doc.insert_before(parent, id, before);
     }
 
     pub fn insert_text(&mut self, s: &str) {
         if s.is_empty() {
             return;
         }
-        if let Some(cur) = self.current_node() {
-            let insertion_parent = self.doc.child_container(cur);
-            if let Some(last) = self.doc.last_child(insertion_parent) {
-                if matches!(self.doc.kind(last), NodeKind::Text { .. }) {
-                    if let NodeKind::Text { data } = &mut self.doc.node_mut(last).kind {
-                        data.push_str(s);
-                        return;
-                    }
-                }
+        let (parent, before) = self.insertion_location();
+        let previous = if let Some(reference) = before {
+            self.doc.children(parent).iter().position(|&child| child == reference)
+                .and_then(|index| index.checked_sub(1))
+                .map(|index| self.doc.children(parent)[index])
+        } else {
+            self.doc.last_child(parent)
+        };
+        if let Some(previous) = previous {
+            if let NodeKind::Text { data } = &mut self.doc.node_mut(previous).kind {
+                data.push_str(s);
+                return;
             }
         }
-        let t = self.doc.create_text(s);
-        self.insert_node(t);
+        let text = self.doc.create_text(s);
+        self.doc.insert_before(parent, text, before);
     }
 
     pub fn insert_comment(&mut self, data: &str) {
@@ -728,9 +763,32 @@ impl TreeBuilder {
     // ---- token dispatch ---------------------------------------------------------
 
     pub fn process(&mut self, tok: Token) {
-        if self.mode != InsertionMode::Text && self.current_foreign() {
+        let svg_integration_point = self.current_node().is_some_and(|node| {
+            self.doc.element_namespace(node) == Some(&Namespace::Svg)
+                && matches!(self.doc.element_name(node), Some("foreignObject" | "desc" | "title"))
+        });
+        let html_token_at_integration_point = svg_integration_point
+            && matches!(&tok, Token::StartTag { .. } | Token::Character(_));
+        if self.mode != InsertionMode::Text && self.current_foreign() && !html_token_at_integration_point {
             if self.process_foreign(&tok) {
                 return;
+            }
+        }
+        if matches!(self.mode, InsertionMode::InHead | InsertionMode::InTemplate
+            | InsertionMode::InBody | InsertionMode::InTable | InsertionMode::InCaption
+            | InsertionMode::InColumnGroup | InsertionMode::InTableBody | InsertionMode::InRow
+            | InsertionMode::InCell | InsertionMode::InSelect | InsertionMode::InSelectInTable)
+        {
+            match &tok {
+                Token::StartTag { name, attributes, .. } if name == "template" => {
+                    self.start_template(attributes);
+                    return;
+                }
+                Token::EndTag { name } if name == "template" => {
+                    self.end_template();
+                    return;
+                }
+                _ => {}
             }
         }
         match self.mode {
@@ -739,6 +797,7 @@ impl TreeBuilder {
             InsertionMode::BeforeHead => self.before_head(tok),
             InsertionMode::InHead => self.in_head(tok),
             InsertionMode::InHeadNoscript => self.in_head_noscript(tok),
+            InsertionMode::InTemplate => self.in_template(tok),
             InsertionMode::AfterHead => self.after_head(tok),
             InsertionMode::InFrameset => self.in_frameset(tok),
             InsertionMode::AfterFrameset => self.after_frameset(tok),
@@ -756,6 +815,52 @@ impl TreeBuilder {
             InsertionMode::AfterBody => self.after_body(tok),
             InsertionMode::AfterAfterBody => self.after_after_body(tok),
         }
+    }
+
+    fn start_template(&mut self, attributes: &[(String, String)]) {
+        let node = self.insert_element("template", attributes);
+        self.afe.push(AfeEntry { node, marker: true });
+        self.template_modes.push(InsertionMode::InTemplate);
+        self.frameset_ok = false;
+        self.mode = InsertionMode::InTemplate;
+    }
+
+    fn end_template(&mut self) {
+        let Some(index) = self.stack.iter().rposition(|&node| self.doc.is_html_element(node, "template")) else {
+            return;
+        };
+        if index == 0 {
+            // Fragment parsing uses a synthetic template as its context.
+            return;
+        }
+        let template = self.stack[index];
+        self.stack.truncate(index);
+        if let Some(marker) = self.afe.iter().rposition(|entry| entry.marker && entry.node == template) {
+            self.afe.truncate(marker);
+        }
+        self.template_modes.pop();
+        self.reset_insertion_mode();
+    }
+
+    fn in_template(&mut self, tok: Token) {
+        let mode = match &tok {
+            Token::Character(_) | Token::Comment(_) | Token::Doctype { .. } => return self.in_body(tok),
+            Token::StartTag { name, .. } => match name.as_str() {
+                "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style"
+                | "title" => return self.in_head(tok),
+                "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => InsertionMode::InTable,
+                "col" => InsertionMode::InColumnGroup,
+                "tr" => InsertionMode::InTableBody,
+                "td" | "th" => InsertionMode::InRow,
+                _ => InsertionMode::InBody,
+            },
+            Token::EndTag { .. } | Token::Eof => return,
+        };
+        if let Some(template_mode) = self.template_modes.last_mut() {
+            *template_mode = mode;
+        }
+        self.mode = mode;
+        self.process(tok);
     }
 
     /// Returns true if the token was consumed by foreign-content rules.
@@ -929,6 +1034,9 @@ impl TreeBuilder {
     }
 
     pub fn merge_attrs_on_html(&mut self, attrs: &[(String, String)]) {
+        if !self.template_modes.is_empty() {
+            return;
+        }
         if let Some(&html) = self.stack.first() {
             for (n, v) in attrs {
                 if !self.doc.has_attribute(html, n) {
@@ -991,15 +1099,6 @@ impl TreeBuilder {
                     self.insert_element(name, &attrs);
                     self.mode = InsertionMode::InHeadNoscript;
                 }
-                return;
-            }
-            Token::StartTag {
-                name, attributes, ..
-            } if name == "template" => {
-                let attrs = attributes.clone();
-                self.template_modes.push(self.mode);
-                self.insert_element(name, &attrs);
-                self.mode = InsertionMode::InBody;
                 return;
             }
             Token::StartTag { name, .. } if name == "head" => return,
@@ -1090,6 +1189,7 @@ impl TreeBuilder {
             } if name == "body" => {
                 let attrs = attributes.clone();
                 self.insert_element("body", &attrs);
+                self.frameset_ok = false;
                 self.mode = InsertionMode::InBody;
                 return;
             }
@@ -1099,10 +1199,21 @@ impl TreeBuilder {
                 self.mode = InsertionMode::InFrameset;
                 return;
             }
+            Token::StartTag { name, attributes, .. } if name == "template" => {
+                if let Some(head) = self.head {
+                    let position = self.stack.len();
+                    self.stack.push(head);
+                    self.start_template(attributes);
+                    self.stack.remove(position);
+                }
+                return;
+            }
+            Token::EndTag { name } if name == "template" => return,
             Token::StartTag { name, .. } if name == "head" => return,
             _ => {}
         }
         self.insert_element("body", &[]);
+        self.frameset_ok = true;
         self.mode = InsertionMode::InBody;
         self.process(tok);
     }

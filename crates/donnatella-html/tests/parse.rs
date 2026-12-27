@@ -62,6 +62,43 @@ fn stray_template_end_tag_does_not_pop_the_document_stack() {
 }
 
 #[test]
+fn template_table_tokens_resume_the_enclosing_insertion_mode() {
+    let doc = parse("<table><template id='rows'><tr> <td>x</template><tr><td>outside</table>");
+    let template = doc.get_element_by_id("rows").unwrap();
+    let table = doc.get_elements_by_tag_name("table")[0];
+    let content = doc.template_content(template).unwrap();
+    assert_eq!(doc.parent(template), Some(table));
+    assert_eq!(doc.element_name(doc.children(content)[0]), Some("tr"));
+    assert_eq!(doc.text_content(content), " x");
+    assert_eq!(doc.element_name(doc.children(table)[1]), Some("tbody"));
+    assert_eq!(doc.text_content(table), "outside");
+}
+
+#[test]
+fn foster_parenting_stays_in_the_innermost_template() {
+    let doc = parse("<table><template id='outer'><template><table>A<tr><td>x</table></template><col></template></table>");
+    let outer = doc.get_element_by_id("outer").unwrap();
+    let outer_content = doc.template_content(outer).unwrap();
+    let inner = doc.children(outer_content)[0];
+    let content = doc.template_content(inner).unwrap();
+    assert_eq!(doc.text_content(doc.children(content)[0]), "A");
+    assert_eq!(doc.element_name(doc.children(content)[1]), Some("table"));
+    assert_eq!(doc.element_name(doc.children(outer_content)[1]), Some("col"));
+    assert_eq!(body_text(&doc), "");
+}
+
+#[test]
+fn template_fragment_uses_its_context_without_consuming_it() {
+    let mut doc = parse("<template id='t'></template>");
+    let template = doc.get_element_by_id("t").unwrap();
+    let content = doc.template_content(template).unwrap();
+    donnatella_html::parse_fragment_into(&mut doc, content, "template", "</template><td>first<td>second");
+    let names: Vec<_> = doc.children(content).iter().map(|&child| doc.element_name(child)).collect();
+    assert_eq!(names, [Some("td"), Some("td")]);
+    assert_eq!(doc.text_content(content), "firstsecond");
+}
+
+#[test]
 fn document_bom_is_removed_without_removing_an_interior_character() {
     let doc = parse("\u{FEFF}<!doctype html><title>Hi</title><p>A\u{FEFF}B</p>");
     assert_eq!(doc.quirks_mode, QuirksMode::NoQuirks);
