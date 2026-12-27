@@ -1122,3 +1122,21 @@ fn directionality_and_dir_reflection_follow_dom_mutations() {
     })()"#).unwrap();
     assert_eq!(value.as_boolean(), Some(true));
 }
+
+
+#[test]
+fn sandboxed_local_embedded_runtime_restricts_its_script_loader() {
+    let mut doc = donnatella_html::parse(
+        "<base href='file:///private/'><script src=private.js></script>",
+    );
+    doc.set_url(Some("file:///fixtures/sandbox.html".into()));
+    let mut engine = donnatella_js::JsEngine::for_embedded_document(
+        doc, Some(Box::new(|url| panic!("opaque sandbox attempted to load {url}"))), true,
+    ).unwrap();
+
+    engine.run_document_scripts().unwrap();
+    assert!(engine.eval(
+        "origin === 'null' && window === parent && window === top &&
+         document.cookie === '' && localStorage.getItem('value') === null",
+    ).unwrap().to_boolean());
+}

@@ -1556,7 +1556,7 @@ fn impl_create_html_document(_t: &JsValue, _args: &[JsValue], ctx: &mut Context)
 
 /// Build the global `document`, `console`, `location`, timers; register them
 /// on the context. Returns the `document` object.
-pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
+pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> JsResult2<JsObject> {
     let document = document_object(host, ctx)?;
     let cap = Cap { host: host.clone() };
 
@@ -1787,9 +1787,11 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
         NativeFunction::from_fn_ptr(prompt_fn),
     )?;
 
-    // window.origin (same-origin string)
+    // window.origin serializes opaque origins as "null".
     {
-        let origin = {
+        let origin = if opaque_origin {
+            "null".to_owned()
+        } else {
             let doc = host.doc.borrow();
             doc.url
                 .as_deref()

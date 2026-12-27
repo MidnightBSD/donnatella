@@ -469,6 +469,7 @@ pub(crate) struct FrameState {
     pub scene: Option<crate::frame_scroll::Scene>,
     pub presented: u64,
     pub reset_on_render: HashSet<NodeId>,
+    pub child_epochs: HashMap<NodeId, u64>,
     focused_element: Option<ChildElementFocus>,
     pending_fragments: HashMap<NodeId, (Arc<()>, String)>,
 }
@@ -555,6 +556,7 @@ impl FrameState {
     }
 
     pub(crate) fn reset_scroll(&mut self, node: NodeId) {
+        *self.child_epochs.entry(node).or_default() += 1;
         self.reset_on_render.insert(node);
         self.pending_fragments.remove(&node);
         if self.focused_element.as_ref().is_some_and(|focus| focus.frame == node) {

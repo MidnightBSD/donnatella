@@ -1358,7 +1358,22 @@ controls use native GTK popovers, retain choices for form submission, and
 support Up/Down selection for single selects. Isolated GTK fixtures verified
 repeated arrow-key selection in an iframe and keyboard selection in an HTML4
 frame's popover. Both skipped disabled options and submitted the chosen value.
-Child scripts, scrollbars, draggable borders, and frame history remain open.
+Each HTML iframe or legacy frame can run inline and external scripts in a
+separate Boa global scope. Script changes affect the rendered child. The
+child keeps its document, globals, and timers during parent repaint and
+resize, and an accepted child navigation starts a fresh runtime.
+`srcdoc` resolves relative scripts against its inherited document base.
+An iframe sandbox requires `allow-scripts` to execute scripts. A sandbox
+without `allow-same-origin` exposes an opaque origin and cannot load local
+scripts, even from a local page. Network documents cannot load local
+scripts. The child receives
+`DOMContentLoaded`, `load`, and viewport resize events. Isolated GTK
+fixtures verified sandboxed `srcdoc`, timers and resize in an HTML4 frame,
+and script execution from a POST receipt without replaying the request.
+Child inputs and links still use native browser handling. Child
+script-driven navigation,
+storage and network APIs, cross-frame window access, nested browsing
+contexts, scrollbars, draggable borders, and frame history remain open.
 
 Text inputs associated with a datalist inside a child frame use the shared
 GTK suggestion popup. Typing filters the choices and the arrow keys can open
@@ -1436,7 +1451,7 @@ in embedded documents navigate within the object by default and can target
 the parent or another named inline child. Parent links and controls remain
 interactive alongside inline objects and iframes. An isolated GTK/Xvfb test
 followed a relative link inside a CSS-scaled object and a parent link while
-an iframe was present. Child scripts, keyboard focus, history, and nested
+an iframe was present. Object document scripts, keyboard focus, history, and nested
 embedded content remain open.
 
 ## Quotation, edit, date and data DOM attributes

@@ -1,0 +1,366 @@
+//! Live documents for the iframe and frame slots owned by one page worker.
+//! Boa contexts stay on that worker alongside the parent context.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
+use donnatella_js::{JsEngine, UiEvent};
+
+use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse};
+
+pub(crate) enum Source<'a> {
+    Blank,
+    Inline {
+        markup: &'a str,
+        inherited_base: &'a str,
+    },
+    Url(&'a str),
+    Posted(&'a EmbeddedResponse),
+}
+
+#[derive(PartialEq, Eq)]
+enum SourceKey {
+    Blank,
+    Inline(String),
+    Url(String),
+    Posted,
+}
+
+impl From<&Source<'_>> for SourceKey {
+    fn from(source: &Source<'_>) -> Self {
+        match source {
+            Source::Blank => Self::Blank,
+            Source::Inline { markup, .. } => Self::Inline((*markup).to_owned()),
+            Source::Url(url) => Self::Url((*url).to_owned()),
+            Source::Posted(_) => Self::Posted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScriptSettings {
+    pub(crate) enabled: bool,
+    pub(crate) opaque_origin: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct ChildKey {
+    epoch: u64,
+    source: SourceKey,
+    scripts: ScriptSettings,
+    parent_url: String,
+}
+
+struct Child {
+    key: ChildKey,
+    source: Arc<str>,
+    document: ChildDocument,
+    viewport: [u32; 2],
+}
+
+enum ChildDocument {
+    Static(Document),
+    Scripted(JsEngine),
+}
+
+impl ChildDocument {
+    fn engine(&self) -> Option<&JsEngine> {
+        match self {
+            Self::Scripted(engine) => Some(engine),
+            Self::Static(_) => None,
+        }
+    }
+
+    fn engine_mut(&mut self) -> Option<&mut JsEngine> {
+        match self {
+            Self::Scripted(engine) => Some(engine),
+            Self::Static(_) => None,
+        }
+    }
+}
+
+impl Child {
+    fn new(
+        key: ChildKey,
+        source: Source<'_>,
+        margins: (Option<&str>, Option<&str>),
+        viewport: [u32; 2],
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    ) -> Option<Self> {
+        let parent = key.parent_url.as_str();
+        let fetched;
+        let response = match source {
+            Source::Url(url) => {
+                if !embedded::allowed_from(parent, url) {
+                    return None;
+                }
+                fetched = fetch(url)?;
+                Some(&fetched)
+            }
+            Source::Posted(response) => Some(response),
+            _ => None,
+        };
+        let (markup, url, base, security_url, content_type): (Arc<str>, _, _, _, _) =
+            if let Some(response) = response {
+                if !embedded::allowed_from(parent, &response.url) {
+                    return None;
+                }
+                (
+                    Arc::from(String::from_utf8_lossy(&response.body).as_ref()),
+                    response.url.as_str(),
+                    response.url.as_str(),
+                    response.url.as_str(),
+                    response.content_type.as_str(),
+                )
+            } else if let Source::Inline {
+                markup,
+                inherited_base,
+            } = source
+            {
+                (
+                    Arc::from(markup),
+                    parent,
+                    inherited_base,
+                    parent,
+                    "text/html",
+                )
+            } else {
+                (
+                    Arc::from("<!doctype html><html><body></body></html>"),
+                    "about:blank",
+                    "about:blank",
+                    "about:blank",
+                    "text/html",
+                )
+            };
+
+        let document = embedded::parse_embedded_document(
+            &markup,
+            url,
+            base,
+            content_type,
+            key.scripts.enabled,
+            margins,
+        );
+        let engine = key
+            .scripts
+            .enabled
+            .then(|| {
+                let security_url = security_url.to_owned();
+                JsEngine::for_embedded_document(
+                    document.clone(),
+                    Some(Box::new(move |url| {
+                        if !embedded::allowed_from(&security_url, url) {
+                            return None;
+                        }
+                        let response = crate::fetch_url(url)?;
+                        embedded::allowed_from(&security_url, &response.final_url.to_string())
+                            .then_some(response.body)
+                    })),
+                    key.scripts.opaque_origin,
+                )
+                .ok()
+            })
+            .flatten();
+        let document = if let Some(mut engine) = engine {
+            engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
+            let _ = engine.run_document_scripts();
+            let _ = engine.pump_jobs();
+            let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
+            let _ = engine.pump_jobs();
+            let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
+            let _ = engine.pump_jobs();
+            ChildDocument::Scripted(engine)
+        } else {
+            ChildDocument::Static(document)
+        };
+        Some(Self {
+            key,
+            source: markup,
+            document,
+            viewport,
+        })
+    }
+
+    fn snapshot(&mut self, viewport: [u32; 2], margins: (Option<&str>, Option<&str>)) -> Document {
+        let mut document = match &mut self.document {
+            ChildDocument::Scripted(engine) => {
+                if self.viewport != viewport {
+                    engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
+                    let _ =
+                        engine.dispatch_ui_event(DOCUMENT_NODE, UiEvent::notification("resize"));
+                }
+                let _ = engine.pump_timers_until_quiet(50);
+                let _ = engine.pump_animation_frame();
+                report(engine);
+                engine.take_dirty();
+                engine.host.doc.borrow().clone()
+            }
+            ChildDocument::Static(document) => document.clone(),
+        };
+        self.viewport = viewport;
+        document.container_frame_margin_width = margins.0.map(str::to_owned);
+        document.container_frame_margin_height = margins.1.map(str::to_owned);
+        document
+    }
+}
+
+fn report(engine: &JsEngine) {
+    let console = engine.host.take_console();
+    if !console.is_empty() {
+        crate::devtools::console_inbox()
+            .lock()
+            .unwrap()
+            .extend(console);
+    }
+}
+
+/// One slot keeps the same response and runtime until it navigates or its
+/// owning element changes source. The page worker drops this set on unload.
+#[derive(Default)]
+pub(crate) struct ChildDocuments {
+    slots: HashMap<NodeId, Child>,
+}
+
+impl ChildDocuments {
+    pub(crate) fn retain(&mut self, mut active: impl FnMut(NodeId) -> bool) {
+        self.slots.retain(|&node, _| active(node));
+    }
+
+    pub(crate) fn next_timer_delay(&self) -> Option<Duration> {
+        self.slots
+            .values()
+            .filter_map(|child| {
+                let engine = child.document.engine()?;
+                let next_frame = engine
+                    .has_animation_frames()
+                    .then_some(Duration::from_millis(16));
+                engine
+                    .next_timer_delay()
+                    .into_iter()
+                    .chain(next_frame)
+                    .min()
+            })
+            .min()
+    }
+
+    pub(crate) fn pump_timers(&mut self) -> bool {
+        let mut dirty = false;
+        for engine in self
+            .slots
+            .values_mut()
+            .filter_map(|child| child.document.engine_mut())
+        {
+            let _ = engine.pump_timers_until_quiet(50);
+            let _ = engine.pump_animation_frame();
+            report(engine);
+            dirty |= engine.take_dirty();
+        }
+        dirty
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        node: NodeId,
+        epoch: u64,
+        source: Source<'_>,
+        parent_url: &str,
+        scripts: ScriptSettings,
+        viewport: [u32; 2],
+        margins: (Option<&str>, Option<&str>),
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> Option<EmbeddedDocument> {
+        let viewport = viewport.map(|dimension| dimension.clamp(1, 4096));
+        let key = ChildKey {
+            epoch,
+            source: SourceKey::from(&source),
+            scripts,
+            parent_url: parent_url
+                .split('#')
+                .next()
+                .unwrap_or(parent_url)
+                .to_owned(),
+        };
+        let child = match self.slots.entry(node) {
+            std::collections::hash_map::Entry::Occupied(entry) if entry.get().key == key => {
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let Some(child) = Child::new(key, source, margins, viewport, fetch) else {
+                    entry.remove();
+                    return None;
+                };
+                entry.insert(child);
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Child::new(key, source, margins, viewport, fetch)?)
+            }
+        };
+        let document = child.snapshot(viewport, margins);
+        let body = child.source.clone();
+        let security_url = document.url.clone().unwrap_or_default();
+        embedded::paint_embedded_document(document, body, viewport, &security_url, load)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn runtime_and_fetched_document_survive_resize_but_restart_on_navigation() {
+        let mut children = ChildDocuments::default();
+        let fetches = Cell::new(0);
+        let fetch = |url: &str| {
+            fetches.set(fetches.get() + 1);
+            Some(EmbeddedResponse {
+                url: url.to_owned(),
+                content_type: "text/html".to_owned(),
+                body: br#"<p id=status>initial</p><script>
+                    const marker = document.getElementById('status');
+                    let counter = 1;
+                    marker.textContent = 'boot ' + counter;
+                    window.addEventListener('resize', () => {
+                        marker.textContent = 'resize ' + ++counter;
+                    });
+                </script>"#
+                    .to_vec(),
+            })
+        };
+        let mut render = |epoch, width, scripting| {
+            let child = children
+                .render(
+                    1,
+                    epoch,
+                    Source::Url("https://example.test/frame"),
+                    "https://example.test/parent",
+                    ScriptSettings {
+                        enabled: scripting,
+                        opaque_origin: false,
+                    },
+                    [width, 150],
+                    (None, None),
+                    &fetch,
+                    &|_| None,
+                )
+                .unwrap();
+            child
+                .document
+                .text_content(child.document.get_element_by_id("status").unwrap())
+        };
+
+        assert_eq!(render(0, 200, true), "boot 1");
+        assert_eq!(render(0, 250, true), "resize 2");
+        assert_eq!(render(0, 300, true), "resize 3");
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(render(1, 300, true), "boot 1");
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(render(1, 300, false), "initial");
+    }
+}

@@ -16,6 +16,7 @@ mod blink;
 mod bookmarks;
 mod datalist;
 mod devtools;
+mod child_runtime;
 mod embedded;
 mod favicon;
 mod form_state;
@@ -1415,6 +1416,7 @@ struct RenderRequest {
     icon_navigation: Option<u64>,
     iframe_urls: HashMap<NodeId, String>,
     inline_sources: HashMap<NodeId, frames::InlineSource>,
+    child_epochs: HashMap<NodeId, u64>,
     child_offsets: frame_scroll::Offsets,
     child_forms: frames::FormSnapshots,
     inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
@@ -1439,10 +1441,10 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     let seq = p.render_seq.get() + 1;
     p.render_seq.set(seq);
     p.frames.lock().unwrap().generation = seq;
-    let (iframe_urls, inline_sources, inline_posts, child_offsets, child_forms) = {
+    let (iframe_urls, inline_sources, inline_posts, child_epochs, child_offsets, child_forms) = {
         let mut state = p.iframe_frames.lock().unwrap();
         state.generation = seq;
-        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.scroll_offsets(), state.form_states())
+        (state.urls.clone(), state.inline_sources.clone(), state.inline_posts.snapshot(), state.child_epochs.clone(), state.scroll_offsets(), state.form_states())
     };
     RenderRequest {
         seq,
@@ -1453,6 +1455,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         iframe_urls,
         inline_sources,
         inline_posts,
+        child_epochs,
         child_offsets,
         child_forms,
         forms: p.forms.clone(),
@@ -1468,7 +1471,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     if let Some(live) = &page.borrow().live {
         match live.sender.send(PageCmd::Render(request)) {
             Ok(()) => return,
-            // framesets have no lasting thread; start again
+            // Restart if the previous worker is no longer available.
             Err(SendError(PageCmd::Render(returned))) => request = returned,
             Err(_) => return,
         }
@@ -1508,10 +1511,34 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
+        let mut children = child_runtime::ChildDocuments::default();
         if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
             doc.set_url(Some(url.clone()));
-            render_frameset(tab_id, seq, doc, width, vh, &url, &frame_state, &dom_slot, &tree_slot);
-            return;
+            let mut request = request;
+            loop {
+                render_frameset(tab_id, request.seq, &doc, request.width, request.vh, &url,
+                    &frame_state, &dom_slot, &tree_slot, &mut children);
+                let mut repaint = false;
+                loop {
+                    let wait = children.next_timer_delay().map(|delay| delay.max(Duration::from_millis(10)));
+                    let command = match wait {
+                        Some(wait) => receiver.recv_timeout(wait),
+                        None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match command {
+                        Ok(PageCmd::Render(next)) => { request = next; break; }
+                        Ok(PageCmd::FragmentUrl(url)) => doc.set_url(Some(url)),
+                        Ok(PageCmd::Activate(..)) => {}
+                        Err(RecvTimeoutError::Timeout) => {
+                            if children.pump_timers() && !repaint {
+                                repaint = true;
+                                inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
         }
         if let Some(fallback) = frames::fallback(&doc, is_xml) {
             doc = fallback;
@@ -1661,7 +1688,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let request = match pending.take() {
             Some(request) => request,
             None => {
-                let mut wait = engine.next_timer_delay().map(|d| d.max(Duration::from_millis(10)));
+                let mut wait = engine.next_timer_delay().into_iter().chain(children.next_timer_delay())
+                    .min().map(|d| d.max(Duration::from_millis(10)));
                 if repaint {
                     let due = Duration::from_millis(250).saturating_sub(asked.elapsed());
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
@@ -1690,7 +1718,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     Err(RecvTimeoutError::Timeout) => {
                         let _ = engine.pump_timers_until_quiet(50);
                         report(&mut engine, tab_id, navigation);
-                        repaint |= engine.take_dirty();
+                        repaint |= engine.take_dirty() | children.pump_timers();
                         if repaint && asked.elapsed() >= Duration::from_millis(250) {
                             repaint = false;
                             asked = Instant::now();
@@ -1704,7 +1732,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let RenderRequest {
             seq, width, vh, dpr, icon_navigation, mut iframe_urls, inline_sources, inline_posts,
-            mut child_offsets, mut child_forms, forms,
+            child_epochs, mut child_offsets, mut child_forms, forms,
         } = request;
         shown = seq;
         repaint = false;
@@ -1830,6 +1858,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &|u| donnatella_render::fetch_paint_resource(&image_client, u),
             &iframe_urls,
             &posted_responses,
+            &child_epochs,
+            &mut children,
         );
         child_documents.extend(object_documents);
         let mut child_slots = Vec::new();
@@ -1950,65 +1980,66 @@ fn scrolling_enabled(doc: &Document, node: NodeId) -> bool {
 
 /// Render each frame into its own viewport and composite the child bitmaps.
 fn render_frameset(
-    tab_id: usize, seq: u64, doc: Document, width: f64, height: f64, base_url: &str,
+    tab_id: usize, seq: u64, doc: &Document, width: f64, height: f64, base_url: &str,
     state: &std::sync::Arc<std::sync::Mutex<frames::FrameState>>,
     dom_slot: &std::sync::Arc<std::sync::Mutex<(u64, Option<Document>)>>,
     tree_slot: &std::sync::Arc<std::sync::Mutex<Option<Arc<donnatella_layout::BoxTree>>>>,
+    children: &mut child_runtime::ChildDocuments,
 ) {
     let w = (width.ceil() as i32).clamp(1, 4096);
     let h = (height.ceil() as i32).clamp(1, 4096);
-    let Some(slots) = frames::frame_slots(&doc, f64::from(w), f64::from(h)) else { return };
-    let (urls, offsets, posts, forms) = {
+    let Some(slots) = frames::frame_slots(doc, f64::from(w), f64::from(h)) else { return };
+    children.retain(|node| slots.iter().any(|slot| slot.node == node));
+    let (urls, offsets, posts, forms, epochs) = {
         let state = state.lock().unwrap();
-        (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.form_states())
+        (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.form_states(), state.child_epochs.clone())
     };
     let responses: HashMap<_, _> = posts.iter()
-        .filter_map(|(target, response)| Some((target.resolve(&doc)?, response)))
+        .filter_map(|(target, response)| Some((target.resolve(doc)?, response)))
         .collect();
+    let base = donnatella_net::Url::parse(base_url).ok();
     let metrics = donnatella_render::PangoMetrics::new();
     let mut content = Vec::new();
     for slot in &slots {
         let [_, _, sw, sh] = slot.bounds;
         if sw <= 0.0 || sh <= 0.0 { continue; }
+        use child_runtime::{ScriptSettings, Source};
+
         let selected = urls.get(&slot.node).map(String::as_str).or(slot.src.as_deref());
-        let base = donnatella_net::Url::parse(base_url).ok();
-        let requested = selected.and_then(|src| base.as_ref()?.join(src).ok());
-        let allowed = requested.as_ref().is_some_and(|u| {
-            matches!(u.scheme(), "http" | "https" | "data") ||
-            u.scheme() == "file" && base.as_ref().is_some_and(|b| b.scheme() == "file")
-        });
-        let posted = responses.get(&slot.node);
-        let response = if posted.is_none() && allowed {
-            requested.as_ref().and_then(|u| fetch_url(&u.to_string()).filter(|r| r.final_url.scheme() != "file" || u.scheme() == "file"))
+        let url = selected.and_then(|src| base.as_ref()?.join(src).ok()).map(|url| url.to_string());
+        let source = if let Some(response) = responses.get(&slot.node) {
+            Source::Posted(response)
+        } else if let Some(url) = &url {
+            Source::Url(url)
         } else {
-            None
+            Source::Blank
         };
-        let (child_url, ctype, source) = if let Some(response) = posted {
-            (response.url.clone(), response.content_type.clone(), String::from_utf8_lossy(&response.body).into_owned())
-        } else if let Some(response) = response {
-            let ctype = response.header("content-type").unwrap_or("text/html").to_owned();
-            (response.final_url.to_string(), ctype, String::from_utf8_lossy(&response.body).into_owned())
-        } else {
-            (base_url.to_owned(), "text/html".to_owned(), "<html><body></body></html>".to_owned())
+        let fetch = |url: &str| {
+            fetch_url(url).map(|response| embedded::EmbeddedResponse {
+                url: response.final_url.to_string(),
+                content_type: response.header("content-type").unwrap_or("text/html").into(),
+                body: response.body,
+            })
         };
-        let load = |u: &str| {
-            let resource = donnatella_net::Url::parse(u).ok()?;
-            let child_base = donnatella_net::Url::parse(&child_url).ok()?;
-            if resource.scheme() == "file" && child_base.scheme() != "file" { return None; }
-            fetch_url(u).map(|r| r.body)
+        let viewport = [sw.ceil() as u32, sh.ceil() as u32];
+        let margins = (doc.get_attribute(slot.node, "marginwidth"), doc.get_attribute(slot.node, "marginheight"));
+        let margins = (margins.0.as_deref(), margins.1.as_deref());
+        let load = |url: &str| {
+            let response = fetch_url(url)?;
+            (response.final_url.scheme() != "file" || donnatella_net::Url::parse(url).ok()?.scheme() == "file")
+                .then_some(response.body)
         };
-        if let Some(child) = embedded::render_embedded_document_with_frame_margins(
-            &source,
-            &child_url,
-            &ctype,
-            sw.ceil() as u32,
-            sh.ceil() as u32,
-            doc.get_attribute(slot.node, "marginwidth").as_deref(),
-            doc.get_attribute(slot.node, "marginheight").as_deref(),
-            &load,
-        ) {
+        let epoch = epochs.get(&slot.node).copied().unwrap_or_default();
+        let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false };
+        let child = children.render(slot.node, epoch, source, base_url, scripts,
+            viewport, margins, &fetch, &load,
+        ).or_else(|| embedded::render_embedded_document_with_frame_margins(
+            "<!doctype html><html><body></body></html>", base_url, "text/html",
+            viewport[0], viewport[1], margins.0, margins.1, &load,
+        ));
+        if let Some(child) = child {
             let mut frame = child.into_frame(slot.clone());
-            frame.scrolling = scrolling_enabled(&doc, slot.node);
+            frame.scrolling = scrolling_enabled(doc, slot.node);
             frame.restore_forms(&forms, &metrics);
             frame_scroll::restore(&mut frame, &offsets, &metrics);
             content.push(frame);
@@ -2020,13 +2051,13 @@ fn render_frameset(
     {
         let mut state = state.lock().unwrap();
         if state.generation != seq { return; }
-        state.inline_posts.update_targets(&doc, &slots);
+        state.inline_posts.update_targets(doc, &slots);
         state.slots = slots;
         state.reset_on_render.clear();
         state.scene = Some(scene);
         state.content = content;
     }
-    *dom_slot.lock().unwrap() = (seq, Some(doc));
+    *dom_slot.lock().unwrap() = (seq, Some(doc.clone()));
     *tree_slot.lock().unwrap() = None;
     inbox().lock().unwrap().push(InboxMsg::Rendered {
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: None,

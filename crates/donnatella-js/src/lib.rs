@@ -38,8 +38,8 @@ pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
 
 /// Keep a page that did not come from disk from loading local files through
 /// its scripts and stylesheets.
-fn confine_to_origin_kind(document_url: Option<&str>, loader: host::Loader) -> host::Loader {
-    if document_url.is_none_or(is_file_url) {
+fn confine_to_origin_kind(allow_local_files: bool, loader: host::Loader) -> host::Loader {
+    if allow_local_files {
         return loader;
     }
     Box::new(move |url: &str| if is_file_url(url) { None } else { loader(url) })
@@ -69,15 +69,34 @@ impl JsEngine {
     /// Engine for `doc` with a loader and a cookie/storage store backing
     /// `document.cookie`, `localStorage` and `sessionStorage`.
     pub fn with_storage(
-        mut doc: Document,
+        doc: Document,
         loader: Option<Loader>,
         store: Option<std::sync::Arc<donnatella_storage::Store>>,
     ) -> JsResult<JsEngine> {
+        Self::with_environment(doc, loader, store, false)
+    }
+
+    /// A document with an independent global and no backing web storage.
+    pub fn for_embedded_document(
+        doc: Document,
+        loader: Option<Loader>,
+        opaque_origin: bool,
+    ) -> JsResult<JsEngine> {
+        Self::with_environment(doc, loader, None, opaque_origin)
+    }
+
+    fn with_environment(
+        mut doc: Document,
+        loader: Option<Loader>,
+        store: Option<std::sync::Arc<donnatella_storage::Store>>,
+        opaque_origin: bool,
+    ) -> JsResult<JsEngine> {
         doc.refresh_fragment_target();
-        let loader = loader.map(|loader| confine_to_origin_kind(doc.url.as_deref(), loader));
+        let allow_local_files = !opaque_origin && doc.url.as_deref().is_none_or(is_file_url);
+        let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
         let host = DomHost::with_storage(doc, loader, store);
         let mut ctx = Context::default();
-        bindings::install(&host, &mut ctx)?;
+        bindings::install(&host, opaque_origin, &mut ctx)?;
         xhr::install(&host, &mut ctx)?;
         Ok(JsEngine { ctx, host })
     }
@@ -100,7 +119,7 @@ impl JsEngine {
 
     /// Run all `<script>` elements in document order: inline bodies, and
     /// `src` scripts fetched through the loader (resolved against the
-    /// document URL). Non-JS `type` attributes are skipped.
+    /// effective document base). Non-JS `type` attributes are skipped.
     pub fn run_document_scripts(&mut self) -> JsResult<()> {
         if !self.host.doc.borrow().scripting_enabled {
             return Ok(());
@@ -127,13 +146,10 @@ impl JsEngine {
             let code: Option<String> = if let Some(src) = src_attr {
                 let url = {
                     let doc = self.host.doc.borrow();
-                    match &doc.url {
-                        Some(base) => donnatella_net::Url::parse(base)
-                            .and_then(|b| b.join(&src))
-                            .map(|u| u.to_string())
-                            .unwrap_or(src),
-                        None => src,
-                    }
+                    let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+                    let base = donnatella_render::resolve_document_base(&doc, fallback.as_ref());
+                    donnatella_net::Url::parse_with_base(&src, base.as_ref())
+                        .map_or(src, |url| url.to_string())
                 };
                 match &self.host.loader {
                     Some(l) => l(&url).map(|b| String::from_utf8_lossy(&b).into_owned()),
@@ -349,6 +365,16 @@ impl JsEngine {
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
         let now = Instant::now();
         self.host.timers.borrow().iter().map(|timer| timer.1.saturating_duration_since(now)).min()
+    }
+
+    /// Whether a script has requested an animation callback for the next paint.
+    pub fn has_animation_frames(&self) -> bool {
+        !self.host.animation_frames.borrow().is_empty()
+    }
+
+    /// Run queued promise reactions, even if no timer is due.
+    pub fn pump_jobs(&mut self) -> JsResult<()> {
+        self.ctx.run_jobs()
     }
 
     /// Deliver a user's action to the page's handlers. Returns whether one of
