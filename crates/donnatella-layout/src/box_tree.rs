@@ -944,6 +944,10 @@ impl Overflow {
     pub fn user_scrollable(self) -> bool {
         matches!(self, Self::Auto | Self::Scroll)
     }
+
+    pub(crate) fn programmatically_scrollable(self) -> bool {
+        self.user_scrollable() || self == Self::Hidden
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

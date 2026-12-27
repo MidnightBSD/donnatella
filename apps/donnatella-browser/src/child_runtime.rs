@@ -420,6 +420,7 @@ pub(crate) struct ChildDocuments {
     image_client: Option<donnatella_net::Client>,
     dpr: Option<f64>,
     visible_images: crate::lazy_images::ChildVisibility,
+    viewport_offsets: crate::frame_scroll::Offsets,
 }
 
 impl ChildDocuments {
@@ -430,6 +431,20 @@ impl ChildDocuments {
     pub(crate) fn set_visible_images(&mut self, dpr: f64, visible: crate::lazy_images::ChildVisibility) {
         self.dpr = Some(dpr);
         self.visible_images = visible;
+    }
+
+    pub(crate) fn set_viewport_offsets(&mut self, offsets: crate::frame_scroll::Offsets) {
+        self.viewport_offsets = offsets;
+    }
+
+    pub(crate) fn sync_viewport_offsets(&self, offsets: crate::frame_scroll::Offsets) {
+        for (node, (_, token, offset)) in offsets {
+            if let Some(child) = self.slots.get(&node).filter(|child| Arc::ptr_eq(&child.token, &token)) {
+                if let Some(engine) = child.document.engine() {
+                    engine.sync_viewport_scroll(offset, None);
+                }
+            }
+        }
     }
     pub(crate) fn set_history(
         &mut self,
@@ -631,6 +646,13 @@ impl ChildDocuments {
             )?),
         };
         let image_viewport = image_viewport(viewport, dpr);
+        if let Some((_, token, offset)) = self.viewport_offsets.get(&node) {
+            if Arc::ptr_eq(token, &child.token) {
+                if let Some(engine) = child.document.engine() {
+                    engine.sync_viewport_scroll(*offset, None);
+                }
+            }
+        }
         let document = child.snapshot(viewport, margins, images, image_viewport, self.visible_images.get(&node));
         let body = child.source.clone();
         let security_url = document.url.clone().unwrap_or_default();
@@ -669,6 +691,11 @@ impl ChildDocuments {
         } else {
             None
         };
+        let viewport_scroll = engine.and_then(JsEngine::requested_viewport_scroll);
+        let scroll = embedded::EmbeddedScroll {
+            elements: engine.map_or_else(HashMap::new, JsEngine::element_scroll_offsets),
+            viewport: viewport_scroll.map(|request| request.offset),
+        };
         let mut snapshot = embedded::paint_embedded_document(
             document,
             body,
@@ -677,10 +704,14 @@ impl ChildDocuments {
             &child.committed_url,
             css,
             image_requests,
+            scroll,
             fetch,
             load,
             &mut child.nested_responses,
         )?;
+        if let (Some(engine), Some(request)) = (engine, viewport_scroll) {
+            engine.sync_viewport_scroll(snapshot.viewport_offset(), Some(request.revision));
+        }
         snapshot.document_token = child.token.clone();
         if child.document.engine().is_some() {
             snapshot.runtime = Some(child_events::Snapshot {

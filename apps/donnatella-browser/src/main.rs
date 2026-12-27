@@ -114,6 +114,7 @@ enum InboxMsg {
         title: String,
         deferred_images: Vec<lazy_images::DeferredImage>,
         scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
+        viewport_scroll: Option<donnatella_js::ViewportScroll>,
         disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
         disclosure_states: Vec<(NodePath, bool)>,
         /// Fields a script rewrote: (path, what was typed, what it is now).
@@ -776,6 +777,7 @@ fn build_ui(app: &Application) {
                                 p.js_cache = Default::default();
                                 p.img_cache = Default::default();
                                 p.element_scroll.clear();
+                                p.element_scroll_updates.clear();
                                 p.scrollports.clear();
                                 p.lazy_images = Default::default();
                                 p.dom = Default::default();
@@ -1107,6 +1109,7 @@ fn build_ui(app: &Application) {
                         title,
                         deferred_images,
                         scrollports,
+                        viewport_scroll,
                         disclosure_toggles,
                         disclosure_states,
                         script_values,
@@ -1160,7 +1163,9 @@ fn build_ui(app: &Application) {
                                 }).collect();
                                 page.scrollports = scrollports;
                             }
-                            if let Some(scroll) = pending_scroll {
+                            if let Some(scroll) = viewport_scroll {
+                                present_viewport_scroll(&tab, seq, [width, height], scroll);
+                            } else if let Some(scroll) = pending_scroll {
                                 scroll_to_fragment(&tab, height, scroll);
                             } else if let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
                                 .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok())
@@ -1300,6 +1305,7 @@ fn make_tab(
         resize_scheduled: Cell::new(false),
         lazy_images: Default::default(),
         element_scroll: Default::default(),
+        element_scroll_updates: Default::default(),
         scrollports: Default::default(),
         render_seq: Cell::new(0),
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
@@ -1684,6 +1690,37 @@ fn scroll_to_fragment(tab: &Tab, height: i32, scroll: FragmentScroll) {
     });
 }
 
+fn present_viewport_scroll(tab: &Tab, seq: u64, size: [i32; 2], request: donnatella_js::ViewportScroll) {
+    let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
+        .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok()) else { return };
+    let page = Rc::downgrade(&tab.page);
+    let viewport = scrolled.downgrade();
+    let mut remaining = 8;
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let (Some(page), Some(viewport)) = (page.upgrade(), viewport.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
+        if page.borrow().render_seq.get() != seq || page.borrow().loading_document {
+            return glib::ControlFlow::Break;
+        }
+        let adjustments = [viewport.hadjustment(), viewport.vadjustment()];
+        remaining -= 1;
+        if remaining > 0 && (0..2).any(|axis| adjustments[axis].upper() < f64::from(size[axis])) {
+            return glib::ControlFlow::Continue;
+        }
+        for (adjustment, offset) in adjustments.iter().zip(request.offset) {
+            adjustment.set_value(offset.clamp(adjustment.lower(),
+                (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
+        }
+        let rendered = adjustments.map(|adjustment| adjustment.value());
+        if let Some(live) = &page.borrow().live {
+            let _ = live.sender.send(PageCmd::ViewportScroll(rendered, Some(request.revision)));
+        }
+        resume_lazy_images(&page, &viewport);
+        glib::ControlFlow::Break
+    });
+}
+
 fn post_navigation(url: &str, content_type: &str, body: &[u8]) -> donnatella_net::Result<donnatella_net::FetchResponse> {
     let client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
     donnatella_net::post_with(&client, url, content_type, body)
@@ -1857,6 +1894,8 @@ enum PageCmd {
     SeekMediaControl(media::ControlSeek),
     FragmentUrl(String),
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
+    ViewportScroll([f64; 2], Option<u64>),
+    ChildViewportScroll(frame_scroll::Offsets),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation, Instant),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
@@ -1903,7 +1942,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         icon_navigation,
         visible_lazy_images: p.lazy_images.visible_requests.clone(),
         visible_child_lazy_images,
-        element_scroll: p.element_scroll.clone(),
+        element_scroll: std::mem::take(&mut p.element_scroll_updates),
         iframe_urls,
         inline_sources,
         inline_posts,
@@ -2012,6 +2051,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                         }
                         Ok(PageCmd::Activate(..) | PageCmd::RequestDialogClose(..)) => {}
+                        Ok(PageCmd::ViewportScroll(..)) => {}
+                        Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets),
                         #[cfg(feature = "media")]
                         Ok(PageCmd::MediaClock(..) | PageCmd::MediaResult(..) | PageCmd::SeekMediaControl(..)) => {}
                         Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
@@ -2222,6 +2263,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         engine.host.doc.borrow_mut().set_url(Some(url));
                         continue;
                     }
+                    Ok(PageCmd::ViewportScroll(offset, revision)) => {
+                        engine.sync_viewport_scroll(offset, revision);
+                        continue;
+                    }
+                    Ok(PageCmd::ChildViewportScroll(offsets)) => {
+                        children.sync_viewport_offsets(offsets);
+                        continue;
+                    }
                     Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
                         repaint |= commit_child_fragment(tab_id, navigation, &engine.host.doc.borrow(), &iframe_state,
                             &mut children, frames::Focus::Inline(node), token, change);
@@ -2298,6 +2347,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         shown = seq;
         repaint = false;
         engine.set_visible_lazy_images(visible_lazy_images);
+        engine.sync_element_scroll(element_scroll);
         children.set_visible_images(dpr, visible_child_lazy_images);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
         live.apply(&mut engine, &forms);
@@ -2420,8 +2470,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &loaded_objects,
             &|u| resource(u),
         );
-        let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &element_scroll);
+        let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &engine.element_scroll_offsets());
         children.set_history(child_history, &doc);
+        children.set_viewport_offsets(child_offsets.clone());
         let mut child_documents = embedded::load_iframe_documents(
             &doc,
             &loaded_objects,
@@ -2541,6 +2592,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             title,
             deferred_images,
             scrollports,
+            viewport_scroll: engine.requested_viewport_scroll(),
             disclosure_toggles: forms.pending_disclosure_toggles.clone(),
             disclosure_states,
             script_values,
@@ -2673,6 +2725,7 @@ fn render_frameset(
         (state.urls.clone(), state.scroll_offsets(), state.inline_posts.snapshot(), state.child_snapshots(), state.child_epochs.clone(), state.history.render_snapshot())
     };
     children.set_history(history, doc);
+    children.set_viewport_offsets(offsets.clone());
     let responses: HashMap<_, _> = posts.iter()
         .filter_map(|(target, response)| Some((target.resolve(doc)?, response)))
         .collect();
@@ -2740,7 +2793,7 @@ fn render_frameset(
     inbox().lock().unwrap().push(InboxMsg::Rendered {
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels),
         tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
-        script_values: Vec::new(), deferred_images: Vec::new(), scrollports: HashMap::new(),
+        script_values: Vec::new(), deferred_images: Vec::new(), scrollports: HashMap::new(), viewport_scroll: None,
     });
 }
 
@@ -2801,6 +2854,9 @@ fn resume_lazy_images(page: &Rc<RefCell<PageState>>, scrolled: &ScrolledWindow) 
         let mut state = page.borrow_mut();
         if state.loading_document || !state.live.as_ref().is_some_and(|live| live.navigation == state.navigation_seq) {
             return;
+        }
+        if let Some(live) = &state.live {
+            let _ = live.sender.send(PageCmd::ViewportScroll([viewport.0, viewport.1], None));
         }
         let mut changed = state.lazy_images.resume_near_viewport(viewport);
         for frames in [&state.frames, &state.iframe_frames] {
@@ -4101,10 +4157,15 @@ fn scroll_element(widget: &WebView, x: f64, y: f64, mut delta: [f64; 2]) -> bool
             if let Some(port) = state.scrollports.get(&id).copied() {
                 let offset = state.element_scroll.get(&id).copied().unwrap_or(port.offset);
                 let target = std::array::from_fn(|axis| {
-                    (offset[axis] + delta[axis]).clamp(0.0, port.maximum[axis])
+                    if port.user_axes[axis] {
+                        (offset[axis] + delta[axis]).clamp(0.0, port.maximum[axis])
+                    } else {
+                        offset[axis]
+                    }
                 });
                 if target != offset {
                     state.element_scroll.insert(id, target);
+                    state.element_scroll_updates.insert(id, target);
                     changed = true;
                     for axis in 0..2 {
                         delta[axis] -= target[axis] - offset[axis];
@@ -4399,6 +4460,20 @@ fn show_frame_repaint(
         if let (Some(page), Some(scrolled)) = (widget.page(), widget.ancestor(ScrolledWindow::static_type())
             .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok()))
         {
+            let state = page.borrow();
+            if let Some(live) = &state.live {
+                let mut offsets = HashMap::new();
+                for frames in [&state.frames, &state.iframe_frames] {
+                    let frames = frames.lock().unwrap();
+                    if frames.presented == frames.generation {
+                        offsets.extend(frames.scroll_offsets());
+                    }
+                }
+                if !offsets.is_empty() {
+                    let _ = live.sender.send(PageCmd::ChildViewportScroll(offsets));
+                }
+            }
+            drop(state);
             resume_lazy_images(&page, &scrolled);
         }
     });

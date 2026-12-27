@@ -21,6 +21,35 @@ fn eval_basic_js() {
 }
 
 #[test]
+fn cssom_scroll_preserves_offset_geometry_and_dispatches_one_event_per_target() {
+    let mut e = engine_with(
+        "<!doctype html><style>body{margin:0} .port{width:100px;height:80px}
+         #hidden{overflow:hidden} #clipped{overflow:clip} .target{height:20px}</style>
+         <div class=port id=hidden><div style='height:200px'></div><div class=target id=target></div></div>
+         <div class=port id=clipped><div style='height:200px'></div><div class=target></div></div>
+         <div style='height:900px'></div>",
+    );
+    let values = e.eval(r#"
+        const hidden = document.getElementById('hidden');
+        const clipped = document.getElementById('clipped');
+        const target = document.getElementById('target');
+        let events = 0;
+        hidden.addEventListener('scroll', () => events++);
+        const before = target.offsetTop;
+        hidden.scrollTo({top: 10});
+        hidden.scrollBy(0, 20);
+        clipped.scrollTop = 50;
+        window.scrollTo(0, 40);
+        JSON.stringify([hidden.scrollTop, hidden.scrollHeight, clipped.scrollTop,
+           target.offsetTop === before, target.getBoundingClientRect().top, scrollY,
+           document.scrollingElement.scrollTop])
+    "#).unwrap();
+    assert_eq!(values.as_string().unwrap().to_std_string_escaped(), "[30,220,0,true,130,40,40]");
+    e.pump_timers().unwrap();
+    assert_eq!(e.eval("events").unwrap().as_number(), Some(1.0));
+}
+
+#[test]
 fn document_get_element_by_id_and_text() {
     let mut e = engine_with("<html><body><p id='x'>hello</p></body></html>");
     let v = e

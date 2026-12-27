@@ -1281,9 +1281,22 @@ scrollports on either axis. Painting, hit testing, and image eligibility
 use the resulting child positions. GTK passed 11 adapted WPT fixtures
 at `078ddfbdf` for nearby, distant, nested, clipped, and zero-area
 targets. A GTK smoke test scrolled horizontally and vertically,
-checking a single request and painted pixels for each image. CSS
-scrollport controls and DOM scrolling APIs, and wheel scrolling
-within CSS scrollports in child documents, remain open.
+checking a single request and painted pixels for each image.
+
+Scripts can use `scrollTop`, `scrollLeft`, `scrollTo`, `scrollBy`, and
+`scrollIntoView` for instant scrolling in the top-level viewport, live
+child viewports, and ordinary CSS scrollports. `scrollIntoView` supports the
+physical-axis start, center, end, and nearest alignments, including the
+`container: "nearest"` option. Script positions and client rectangles
+reflect scrolling. Offset geometry remains layout-relative. Four
+same-document checks from `scrollIntoView-container.html` at `078ddfbdf`
+passed in GTK. In `scrollLeftTop.html`, two checks passed and four failed
+on negative offsets for reversed scroll origins. Loopback checks also
+verified script-triggered lazy loads and painted pixels in a CSS
+scrollport and a live iframe. Smooth scrolling, scroll snap, scroll
+margins and padding, cross-document propagation, CSS scrollbar controls,
+and wheel scrolling within CSS scrollports in child documents remain
+open.
 
 Lazy images that allow `sizes="auto"` use their laid-out content width
 for width-descriptor candidates. The image keeps size containment with

@@ -1,10 +1,15 @@
 //! Bindings for the measurements in `crate::geometry`.
 
-use super::{node_to_js, ElCap};
+use super::{Cap, ElCap, node_to_js};
 use crate::geometry::ElementBox;
-use boa_engine::object::builtins::JsArray;
+use crate::{
+    host::DomHost,
+    scroll::{Alignment, scrolling_element},
+};
 use boa_engine::object::JsObject;
-use boa_engine::{js_string, Context, JsResult, JsValue};
+use boa_engine::object::builtins::JsArray;
+use boa_engine::{Context, JsResult, JsValue, js_string};
+use donnatella_dom::{DOCUMENT_NODE, NodeId};
 
 fn measured(cap: &ElCap) -> Option<ElementBox> {
     cap.host.element_boxes().get(&cap.node).copied()
@@ -18,26 +23,54 @@ fn whole(value: f64) -> JsResult<JsValue> {
     Ok(JsValue::from(value.round()))
 }
 
-pub(super) fn offset_width(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult<JsValue> {
+pub(super) fn offset_width(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
     whole(measured(cap).map_or(0.0, |b| b.width))
 }
 
-pub(super) fn offset_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult<JsValue> {
+pub(super) fn offset_height(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
     whole(measured(cap).map_or(0.0, |b| b.height))
 }
 
-pub(super) fn client_width(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult<JsValue> {
+pub(super) fn client_width(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
     if is_named(cap, "html") {
         return whole(cap.host.viewport().0);
     }
-    whole(measured(cap).filter(|b| b.display.is_some()).map_or(0.0, |b| b.width - b.border[1] - b.border[3]))
+    whole(
+        measured(cap)
+            .filter(|b| b.display.is_some())
+            .map_or(0.0, |b| b.width - b.border[1] - b.border[3]),
+    )
 }
 
-pub(super) fn client_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult<JsValue> {
+pub(super) fn client_height(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
     if is_named(cap, "html") {
         return whole(cap.host.viewport().1);
     }
-    whole(measured(cap).filter(|b| b.display.is_some()).map_or(0.0, |b| b.height - b.border[0] - b.border[2]))
+    whole(
+        measured(cap)
+            .filter(|b| b.display.is_some())
+            .map_or(0.0, |b| b.height - b.border[0] - b.border[2]),
+    )
 }
 
 /// The nearest positioned ancestor, else the body.
@@ -49,7 +82,8 @@ fn containing_element(cap: &ElCap) -> Option<donnatella_dom::NodeId> {
     let doc = cap.host.doc.borrow();
     let mut parent = doc.parent(cap.node);
     while let Some(node) = parent {
-        if doc.element_name(node) == Some("body") || boxes.get(&node).is_some_and(|b| b.positioned) {
+        if doc.element_name(node) == Some("body") || boxes.get(&node).is_some_and(|b| b.positioned)
+        {
             return Some(node);
         }
         parent = doc.parent(node);
@@ -57,7 +91,12 @@ fn containing_element(cap: &ElCap) -> Option<donnatella_dom::NodeId> {
     None
 }
 
-pub(super) fn offset_parent(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
+pub(super) fn offset_parent(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
     match containing_element(cap) {
         Some(node) => node_to_js(&cap.host, node, ctx),
         None => Ok(JsValue::null()),
@@ -74,16 +113,29 @@ fn offset(cap: &ElCap) -> (f64, f64) {
         .and_then(|node| cap.host.element_boxes().get(&node).copied())
         .filter(|b| b.positioned);
     match parent {
-        Some(p) => (own.x - p.x - p.border[3], own.y - p.y - p.border[0]),
-        None => (own.x, own.y),
+        Some(p) => (
+            own.unscrolled[0] - p.unscrolled[0] - p.border[3],
+            own.unscrolled[1] - p.unscrolled[1] - p.border[0],
+        ),
+        None => (own.unscrolled[0], own.unscrolled[1]),
     }
 }
 
-pub(super) fn offset_left(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult<JsValue> {
+pub(super) fn offset_left(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
     whole(offset(cap).0)
 }
 
-pub(super) fn offset_top(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult<JsValue> {
+pub(super) fn offset_top(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
     whole(offset(cap).1)
 }
 
@@ -104,15 +156,244 @@ fn rect_object(rect: ElementBox, ctx: &mut Context) -> JsResult<JsObject> {
     Ok(object)
 }
 
-pub(super) fn bounding_client_rect(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(rect_object(measured(cap).unwrap_or_default(), ctx)?))
+pub(super) fn bounding_client_rect(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from(rect_object(
+        client_box(cap).unwrap_or_default(),
+        ctx,
+    )?))
+}
+
+fn client_box(cap: &ElCap) -> Option<ElementBox> {
+    let mut rect = measured(cap)?;
+    let [x, y] = cap.host.scroll_position(DOCUMENT_NODE);
+    rect.x -= x;
+    rect.y -= y;
+    Some(rect)
 }
 
 /// One rectangle for a rendered element, none otherwise.
-pub(super) fn client_rects(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
-    let rects = match measured(cap) {
+pub(super) fn client_rects(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let rects = match client_box(cap) {
         Some(rect) => vec![JsValue::from(rect_object(rect, ctx)?)],
         None => Vec::new(),
     };
     Ok(JsValue::from(JsArray::from_iter(rects, ctx)))
+}
+
+fn scrolling_box(cap: &ElCap) -> NodeId {
+    if scrolling_element(&cap.host.doc.borrow()) == Some(cap.node) {
+        DOCUMENT_NODE
+    } else {
+        cap.node
+    }
+}
+
+fn number(value: &JsValue, ctx: &mut Context) -> JsResult<f64> {
+    let value = value.to_number(ctx)?;
+    Ok(if value.is_finite() { value } else { 0.0 })
+}
+
+fn set_axis(
+    cap: &ElCap,
+    value: Option<&JsValue>,
+    axis: usize,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let value = number(value.unwrap_or(&JsValue::undefined()), ctx)?;
+    let node = scrolling_box(cap);
+    let mut position = cap.host.scroll_position(node);
+    position[axis] = value;
+    cap.host.scroll_to(node, position);
+    Ok(JsValue::undefined())
+}
+
+pub(super) fn scroll_left(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(cap.host.scroll_position(scrolling_box(cap))[0].into())
+}
+
+pub(super) fn scroll_top(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(cap.host.scroll_position(scrolling_box(cap))[1].into())
+}
+
+pub(super) fn set_scroll_left(
+    _: &JsValue,
+    args: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    set_axis(cap, args.first(), 0, ctx)
+}
+
+pub(super) fn set_scroll_top(
+    _: &JsValue,
+    args: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    set_axis(cap, args.first(), 1, ctx)
+}
+
+pub(super) fn scroll_width(
+    t: &JsValue,
+    args: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    whole(
+        client_width(t, args, cap, ctx)?.as_number().unwrap_or(0.0)
+            + cap.host.scroll_limit(scrolling_box(cap))[0],
+    )
+}
+
+pub(super) fn scroll_height(
+    t: &JsValue,
+    args: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    whole(
+        client_height(t, args, cap, ctx)?.as_number().unwrap_or(0.0)
+            + cap.host.scroll_limit(scrolling_box(cap))[1],
+    )
+}
+
+fn scroll(
+    host: &DomHost,
+    node: NodeId,
+    args: &[JsValue],
+    relative: bool,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let values = match args {
+        [x, y, ..] => [Some(number(x, ctx)?), Some(number(y, ctx)?)],
+        [value] if value.is_object() => {
+            let object = value.as_object().expect("checked object");
+            let mut values = [None; 2];
+            for (axis, name) in ["left", "top"].into_iter().enumerate() {
+                let value = object.get(js_string!(name), ctx)?;
+                if !value.is_undefined() {
+                    values[axis] = Some(number(&value, ctx)?);
+                }
+            }
+            values
+        }
+        _ => [None; 2],
+    };
+    let position = host.scroll_position(node);
+    let offset = std::array::from_fn(|axis| {
+        values[axis].map_or(position[axis], |value| {
+            if relative {
+                position[axis] + value
+            } else {
+                value
+            }
+        })
+    });
+    host.scroll_to(node, offset);
+    Ok(JsValue::undefined())
+}
+
+pub(super) fn element_scroll_to(
+    _: &JsValue,
+    args: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    scroll(&cap.host, scrolling_box(cap), args, false, ctx)
+}
+
+pub(super) fn element_scroll_by(
+    _: &JsValue,
+    args: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    scroll(&cap.host, scrolling_box(cap), args, true, ctx)
+}
+
+pub(super) fn window_scroll_to(
+    _: &JsValue,
+    args: &[JsValue],
+    cap: &Cap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    scroll(&cap.host, DOCUMENT_NODE, args, false, ctx)
+}
+
+pub(super) fn window_scroll_by(
+    _: &JsValue,
+    args: &[JsValue],
+    cap: &Cap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    scroll(&cap.host, DOCUMENT_NODE, args, true, ctx)
+}
+
+pub(super) fn scroll_into_view(
+    _: &JsValue,
+    args: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let mut alignment = [Alignment::Nearest, Alignment::Start];
+    let mut nearest = false;
+    if let Some(value) = args.first() {
+        if let Some(options) = value.as_object() {
+            for (axis, name) in ["inline", "block"].into_iter().enumerate() {
+                let value = options.get(js_string!(name), ctx)?;
+                alignment[axis] = match value
+                    .as_string()
+                    .map(|s| s.to_std_string_escaped())
+                    .as_deref()
+                {
+                    Some("start") => Alignment::Start,
+                    Some("center") => Alignment::Center,
+                    Some("end") => Alignment::End,
+                    Some("nearest") => Alignment::Nearest,
+                    _ => alignment[axis],
+                };
+            }
+            nearest = options
+                .get(js_string!("container"), ctx)?
+                .as_string()
+                .is_some_and(|value| value == js_string!("nearest"));
+        } else if value.as_boolean() == Some(false) {
+            alignment[1] = Alignment::End;
+        }
+    }
+    cap.host.scroll_into_view(cap.node, alignment, nearest);
+    Ok(JsValue::undefined())
+}
+
+pub(super) fn document_scrolling_element(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &Cap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let node = scrolling_element(&cap.host.doc.borrow());
+    match node {
+        Some(node) => node_to_js(&cap.host, node, ctx),
+        None => Ok(JsValue::null()),
+    }
 }

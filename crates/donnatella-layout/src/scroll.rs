@@ -10,6 +10,7 @@ use crate::{BoxKind, BoxNode, BoxTree, layout::translate};
 pub struct Scrollport {
     pub offset: [f64; 2],
     pub maximum: [f64; 2],
+    pub user_axes: [bool; 2],
 }
 
 /// Apply document-local scroll offsets to a freshly laid out tree. The
@@ -45,7 +46,7 @@ pub fn apply_scroll_offsets(
         ) {
             if let Some(id) = b.element {
                 let maximum = std::array::from_fn(|axis| {
-                    if b.props.overflow[axis].user_scrollable() {
+                    if b.props.overflow[axis].programmatically_scrollable() {
                         extent[axis] - edge[axis]
                     } else {
                         0.0
@@ -59,7 +60,14 @@ pub fn apply_scroll_offsets(
                             translate(child, -offset[0], -offset[1]);
                         }
                     }
-                    ports.insert(id, Scrollport { offset, maximum });
+                    ports.insert(
+                        id,
+                        Scrollport {
+                            offset,
+                            maximum,
+                            user_axes: b.props.overflow.map(|mode| mode.user_scrollable()),
+                        },
+                    );
                 }
             }
         }

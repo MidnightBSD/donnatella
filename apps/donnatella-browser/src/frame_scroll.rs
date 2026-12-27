@@ -506,6 +506,9 @@ pub(crate) fn restore(
     offsets: &Offsets,
     metrics: &PangoMetrics,
 ) {
+    if frame.paint.viewport_scroll_requested {
+        return;
+    }
     let Some((url, token, offset)) = offsets.get(&frame.slot.node) else { return };
     if *url == frame.document.url || Arc::ptr_eq(token, &frame.document_token) {
         move_to(frame, *offset, metrics);

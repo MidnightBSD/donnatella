@@ -29,6 +29,7 @@ pub(crate) struct ElementBox {
     /// `None` for inline elements, which have no box of their own.
     pub display: Option<Display>,
     pub positioned: bool,
+    pub unscrolled: [f64; 2],
 }
 
 impl ElementBox {
@@ -62,6 +63,13 @@ pub(crate) struct Geometry {
     cache: Option<Boxes>,
     styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     spent: Duration,
+    pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
+    pub(crate) scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
+    pub(crate) viewport_scroll: [f64; 2],
+    pub(crate) viewport_limit: [f64; 2],
+    pub(crate) requested_viewport: Option<crate::scroll::ViewportScroll>,
+    pub(crate) scroll_revision: u64,
+    pub(crate) scroll_events: std::collections::BTreeSet<NodeId>,
 }
 
 impl Default for Geometry {
@@ -75,6 +83,30 @@ impl Default for Geometry {
             cache: None,
             styles: BTreeMap::new(),
             spent: Duration::ZERO,
+            element_scroll: HashMap::new(),
+            scrollports: HashMap::new(),
+            viewport_scroll: [0.0; 2],
+            viewport_limit: [0.0; 2],
+            requested_viewport: None,
+            scroll_revision: 0,
+            scroll_events: Default::default(),
+        }
+    }
+}
+
+impl Geometry {
+    /// Scrolling changes visual coordinates without invalidating style or
+    /// the unscrolled layout used by offset geometry.
+    pub(crate) fn move_cached_descendants(&mut self, doc: &Document, node: NodeId, delta: [f64; 2]) {
+        let Some(cache) = &mut self.cache else { return };
+        let boxes = Rc::make_mut(cache);
+        let mut pending = doc.flat_children(node).into_owned();
+        while let Some(node) = pending.pop() {
+            if let Some(rect) = boxes.get_mut(&node) {
+                rect.x -= delta[0];
+                rect.y -= delta[1];
+            }
+            pending.extend_from_slice(&doc.flat_children(node));
         }
     }
 }
@@ -281,7 +313,7 @@ impl DomHost {
         let height = geometry.height;
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
         let page = donnatella_layout::style_page(&doc, &css, Some(width), Some(height));
-        let (tree, _) = donnatella_render::layout_styled_page(
+        let (mut tree, _) = donnatella_render::layout_styled_page(
             &doc,
             &page,
             width,
@@ -292,8 +324,26 @@ impl DomHost {
             &HashSet::new(),
             &|_| None,
         );
+        let mut boxes = element_boxes(&doc, &tree);
+        geometry.scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &geometry.element_scroll);
+        geometry.element_scroll = geometry.scrollports.iter().filter_map(|(&node, port)| {
+            (port.offset != [0.0; 2]).then_some((node, port.offset))
+        }).collect();
+        geometry.viewport_limit = [
+            (donnatella_render::content_width(&tree) - width).max(0.0),
+            (donnatella_render::content_height(&tree) - height).max(0.0),
+        ];
+        if !geometry.element_scroll.is_empty() {
+            let mut visual = element_boxes(&doc, &tree);
+            for (&id, rect) in &mut visual {
+                if let Some(original) = boxes.get(&id) {
+                    rect.unscrolled = [original.x, original.y];
+                }
+            }
+            boxes = visual;
+        }
         geometry.styles = page.elements;
-        element_boxes(&doc, &tree)
+        boxes
     }
 
     /// The document's author CSS: `<style>` elements and linked sheets.
@@ -316,6 +366,9 @@ fn element_boxes(doc: &Document, tree: &BoxTree) -> HashMap<NodeId, ElementBox> 
     let mut runs = HashMap::new();
     collect(&tree.root, 0.0, &mut own, &mut runs);
     include_inline(doc, donnatella_dom::DOCUMENT_NODE, &mut own, &runs);
+    for rect in own.values_mut() {
+        rect.unscrolled = [rect.x, rect.y];
+    }
     own
 }
 

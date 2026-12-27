@@ -26,6 +26,8 @@ pub use canvas::CanvasBitmap;
 pub mod host;
 mod style;
 mod geometry;
+mod scroll;
+pub use scroll::ViewportScroll;
 mod events;
 mod focus;
 mod image_loading;
@@ -344,6 +346,7 @@ impl JsEngine {
 
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         self.ctx.run_jobs()?;
+        self.pump_scroll_events()?;
         bindings::media_playback::announce_seeks(&self.host, &mut self.ctx)?;
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
@@ -481,6 +484,7 @@ impl JsEngine {
         }
         let boxes = self.host.element_boxes();
         let (vw, vh) = self.host.viewport();
+        let [scroll_x, scroll_y] = self.host.scroll_position(DOCUMENT_NODE);
         let time_ms = self.host.time_origin.elapsed().as_secs_f64() * 1000.0;
         let mut fired = 0;
         for i in 0..count {
@@ -496,7 +500,7 @@ impl JsEngine {
                         let location = root.location();
                         if !Rc::ptr_eq(&self.host, &location.host) { continue; }
                         boxes.get(&location.node).map(|b| observers::Rect {
-                            x: b.x, y: b.y, w: b.width, h: b.height,
+                            x: b.x - scroll_x, y: b.y - scroll_y, w: b.width, h: b.height,
                         })
                     }
                     None => Some(observers::Rect {
@@ -519,8 +523,8 @@ impl JsEngine {
                     let (bounding, intersection) = match boxes.get(&node) {
                         Some(b) => {
                             let bounding = observers::Rect {
-                                x: b.x,
-                                y: b.y,
+                                x: b.x - scroll_x,
+                                y: b.y - scroll_y,
                                 w: b.width,
                                 h: b.height,
                             };
@@ -914,7 +918,8 @@ impl JsEngine {
 
     /// How long until the next timer is due, if any is pending.
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
-        if bindings::text_tracks::list_events::pending(&self.ctx)
+        if !self.host.geometry.borrow().scroll_events.is_empty()
+            || bindings::text_tracks::list_events::pending(&self.ctx)
             || self.host.task_documents().iter().any(|host| host.doc.borrow().pending_toggle_count() > 0)
         {
             return Some(std::time::Duration::ZERO);

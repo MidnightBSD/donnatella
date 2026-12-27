@@ -675,6 +675,12 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         add("getBoundingClientRect", geometry::bounding_client_rect)?;
         add("getClientRects", geometry::client_rects)?;
+        if host.doc.borrow().is_element(node) {
+            add("scroll", geometry::element_scroll_to)?;
+            add("scrollTo", geometry::element_scroll_to)?;
+            add("scrollBy", geometry::element_scroll_by)?;
+            add("scrollIntoView", geometry::scroll_into_view)?;
+        }
         add("focus", el_focus)?;
         add("blur", el_blur)?;
         add("click", el_click)?;
@@ -879,11 +885,13 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             ("offsetParent", geometry::offset_parent),
             ("clientWidth", geometry::client_width),
             ("clientHeight", geometry::client_height),
-            ("scrollWidth", geometry::client_width),
-            ("scrollHeight", geometry::client_height),
+            ("scrollWidth", geometry::scroll_width),
+            ("scrollHeight", geometry::scroll_height),
         ] {
             accessor(name, get, None)?;
         }
+        accessor("scrollLeft", geometry::scroll_left, Some(geometry::set_scroll_left))?;
+        accessor("scrollTop", geometry::scroll_top, Some(geometry::set_scroll_top))?;
     }
     if matches!(host.doc.borrow().kind(node), NodeKind::Doctype { .. }) {
         install_doctype_properties(&obj, &cap, ctx)?;
@@ -2644,6 +2652,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("body", doc_get_body, Some(doc_set_body))?;
         accessor("head", doc_get_head, None)?;
         accessor("documentElement", doc_get_document_element, None)?;
+        accessor("scrollingElement", geometry::document_scrolling_element, None)?;
         accessor("rootElement", doc_get_svg_root, None)?;
         accessor("doctype", doc_get_doctype, None)?;
         accessor("activeElement", doc_get_active_element, None)?;
@@ -3062,8 +3071,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         NativeFunction::from_copy_closure_with_captures(cancel_raf, cap.clone()),
     )?;
     {
-        // performance.now()/timeOrigin, plus scroll stubs (no scrolling
-        // offset is tracked in the JS host yet).
+        // performance.now()/timeOrigin and viewport scrolling.
         let performance = JsObject::with_null_proto();
         performance.create_data_property_or_throw(
             js_string!("now"),
@@ -3084,15 +3092,29 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
             ctx,
         )?;
         ctx.register_global_property(js_string!("performance"), JsValue::from(performance), Attribute::all())?;
-        for name in ["scrollTo", "scrollBy", "scroll"] {
+        for (name, method) in [
+            ("scrollTo", geometry::window_scroll_to as DocumentMethod),
+            ("scroll", geometry::window_scroll_to),
+            ("scrollBy", geometry::window_scroll_by),
+        ] {
             ctx.register_global_callable(
                 js_string!(name),
-                0,
-                NativeFunction::from_fn_ptr(noop_fn),
+                2,
+                NativeFunction::from_copy_closure_with_captures(method, cap.clone()),
             )?;
         }
-        for (name, value) in [("scrollX", 0), ("scrollY", 0), ("pageXOffset", 0), ("pageYOffset", 0)] {
-            ctx.register_global_property(js_string!(name), JsValue::from(value), Attribute::all())?;
+        for (name, axis) in [("scrollX", 0), ("scrollY", 1), ("pageXOffset", 0), ("pageYOffset", 1)] {
+            global.define_property_or_throw(
+                js_string!(name),
+                PropertyDescriptor::builder()
+                    .get(nf(NativeFunction::from_copy_closure_with_captures(
+                        |_, _, (cap, axis): &(Cap, usize), _| {
+                            Ok(cap.host.scroll_position(DOCUMENT_NODE)[*axis].into())
+                        }, (cap.clone(), axis),
+                    ), ctx))
+                    .enumerable(true).configurable(true).build(),
+                ctx,
+            )?;
         }
         // AbortController stub: scripts use it to cancel fetches/observers;
         // nothing here actually aborts, but the shape must exist.
