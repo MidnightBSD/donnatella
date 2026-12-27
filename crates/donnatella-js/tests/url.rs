@@ -56,3 +56,22 @@ fn the_doctype_is_an_instance_of_document_type() {
         "#,
     );
 }
+
+#[test]
+fn url_setters_cannot_smuggle_another_component() {
+    holds(
+        r#"
+        const u = new URL('https://good.test/p?q=1');
+        const same = () => u.href === 'https://good.test/p?q=1';
+        u.port = '@evil.test'; u.port = '1@evil.test/'; check('port', u.hostname === 'good.test');
+        u.port = '';
+        u.hostname = 'a@evil.test'; u.hostname = 'evil.test:9'; u.hostname = ''; check('hostname', same());
+        u.host = 'user@evil.test'; check('host', same());
+        u.protocol = 'javascript:alert(1)'; u.protocol = 'ht tp'; check('protocol', same());
+        u.hostname = 'other.test/x?y'; u.port = '8x';
+        check('cut', u.href === 'https://other.test:8/p?q=1');
+        u.host = '[::1]:90';
+        check('ipv6', u.href === 'https://[::1]:90/p?q=1');
+        "#,
+    );
+}

@@ -3159,3 +3159,24 @@ Deviations: no IDNA or IPv4 normalization, percent-encoding is one common set
 for path, query and fragment, and there is no `URL.createObjectURL`.
 `DocumentType` is exposed and the doctype node inherits from it. The search
 textarea stand-in above remains as the default action of Enter.
+
+## Update: common script objects
+
+A probe of commonly used names led to these: `Intl` (boa's bundled ICU data,
+about 15 MB of binary), `atob`/`btoa`, `TextEncoder`/`TextDecoder` (UTF-8
+only), `structuredClone`, `crypto.getRandomValues`/`randomUUID`,
+`MessageChannel`, `requestIdleCallback`, `reportError`, `EventTarget`, the
+common event constructors, `fetch` with `Headers`, `Request` and
+`Response` (text bodies, same limits as `XMLHttpRequest`), and the DOM
+conveniences (`append`, `before`, `replaceWith`, `replaceChild`,
+`insertAdjacent*`, `toggleAttribute` and the like). `URL` setters now take
+only their own component.
+
+Still missing: `MutationObserver`, `customElements`, `Range`, `Selection`,
+`TreeWalker`, `WebSocket`, `EventSource`, `Worker`, `BroadcastChannel`,
+`window.postMessage`, streams, `indexedDB`, `caches`, `crypto.subtle`,
+`FileReader`, `AbortSignal`, the other `classList` members, text selection in
+inputs, and most per-tag `HTML*Element` interfaces.
+
+`calc()` in lengths now multiplies and divides by numbers; nested `calc()`,
+parentheses and mixed percentage arithmetic are still unsupported there.

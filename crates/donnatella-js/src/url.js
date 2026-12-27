@@ -18,6 +18,18 @@
       return at < 0 ? [decodeForm(part), ''] : [decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1))];
     });
 
+  // null for a value a setter ignores
+  const hostName = (value) => {
+    const name = String(value).split(/[\/?#\\]/)[0];
+    return /^(\[[0-9a-fA-F:.]+\]|[^\x00-\x20\x7f#%\/:<>?@\[\\\]^|]+)$/.test(name) ? name.toLowerCase() : null;
+  };
+  const portNumber = (value) => {
+    const text = String(value);
+    if (text === '') return '';
+    const digits = /^\d*/.exec(text)[0];
+    return digits && Number(digits) <= 65535 ? String(Number(digits)) : null;
+  };
+
   let attach;
 
   class URLSearchParams {
@@ -134,19 +146,35 @@
       return /^(https?|wss?|ftp):$/.test(this.protocol) ? this.protocol + '//' + this.host : 'null';
     }
     get protocol() { return this.#parts[0]; }
-    set protocol(value) { this.#rebuild([[0, String(value).replace(/:.*$/, '') + ':']]); }
+    // Setters take one component: nothing in the value may spill into another.
+    set protocol(value) {
+      const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*)(:|$)/.exec(String(value));
+      const special = (p) => /^(https?|wss?|ftp|file):$/.test(p);
+      if (scheme && special(scheme[1].toLowerCase() + ':') === special(this.protocol)) {
+        this.#rebuild([[0, scheme[1].toLowerCase() + ':']]);
+      }
+    }
     get username() { return this.#parts[1]; }
     set username(value) { this.#rebuild([[1, encodeURIComponent(value)]]); }
     get password() { return this.#parts[2]; }
     set password(value) { this.#rebuild([[2, encodeURIComponent(value)]]); }
     get hostname() { return this.#parts[3]; }
-    set hostname(value) { this.#rebuild([[3, String(value)]]); }
+    set hostname(value) {
+      const name = hostName(value);
+      if (name !== null) this.#rebuild([[3, name]]);
+    }
     get port() { return this.#parts[4]; }
-    set port(value) { this.#rebuild([[4, String(value)]]); }
+    set port(value) {
+      const port = portNumber(value);
+      if (port !== null) this.#rebuild([[4, port]]);
+    }
     get host() { return this.port ? this.hostname + ':' + this.port : this.hostname; }
     set host(value) {
-      const [name, port = ''] = String(value).split(/:(?=\d*$)/);
-      this.#rebuild([[3, name], [4, port]]);
+      const [given, port] = String(value).split(/[\/?#\\]/)[0].split(/:(?=[^\]]*$)/);
+      const name = hostName(given);
+      if (name === null) return;
+      const number = port === undefined ? null : portNumber(port);
+      this.#rebuild(number === null ? [[3, name]] : [[3, name], [4, number]]);
     }
     get pathname() { return this.#parts[5]; }
     set pathname(value) {

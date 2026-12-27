@@ -934,3 +934,12 @@ fn a_selector_list_ranks_by_the_selector_that_matched() {
     assert_eq!(color("ul"), Some("blue"));
     assert_eq!(color("p"), Some("red"));
 }
+
+#[test]
+fn calc_multiplies_and_divides_lengths_by_numbers() {
+    let px = |v: &str| parse_length_raw(&Tokenizer::tokenize(v));
+    assert_eq!(px("calc(8px/2 + 8px)"), Some(Length::Px(12.0)));
+    assert_eq!(px("calc(100px - 2 * 8px * 3 / 4)"), Some(Length::Px(88.0)));
+    assert_eq!(px("calc(8px / 0)"), None);
+    assert_eq!(px("calc(8px / 2px)"), None);
+}

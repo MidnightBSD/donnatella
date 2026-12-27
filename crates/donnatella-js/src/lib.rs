@@ -21,6 +21,7 @@ mod declarative_refresh;
 pub use declarative_refresh::DeclarativeRefresh;
 mod dom_exception;
 mod url;
+mod web;
 mod gauge;
 mod toggle_event;
 pub use canvas::CanvasBitmap;
@@ -157,6 +158,7 @@ impl JsEngine {
         xhr::install(&host, &mut ctx)?;
         observers::install(&host, &mut ctx)?;
         matrix::install(&mut ctx)?;
+        web::install(&mut ctx)?;
         bindings::schedule_dom_updates(&host, &mut ctx);
         Ok(JsEngine { ctx, host, lazy_images: None, auto_image_widths: Default::default(), completed_stylesheets: Default::default() })
     }

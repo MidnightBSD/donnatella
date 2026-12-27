@@ -17,7 +17,7 @@ donnatella-layout = { path = "../donnatella-layout" }
 donnatella-net = { path = "../donnatella-net" }
 donnatella-render = { path = "../donnatella-render" }
 donnatella-storage = { path = "../donnatella-storage" }
-boa_engine = { version = "0.22", features = ["annex-b"] }
+boa_engine = { version = "0.22", features = ["annex-b", "intl_bundled"] }
 boa_gc = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 png = "0.18"
