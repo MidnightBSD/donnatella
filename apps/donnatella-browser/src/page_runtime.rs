@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 
-use crate::form_state::{hit_control, node_path, path_to_node, FormState, NodePath};
-use crate::forms::{default_submitter, form_owner, is_disabled, is_submit_button, options};
+use crate::form_state::{disclosure_visible, hit_control, node_path, path_to_node, FormState, NodePath};
+use crate::forms::{form_owner, is_disabled, is_submit_button, options};
 
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]
@@ -19,40 +19,66 @@ pub(crate) enum Activation {
 
 /// Report an activation to the page. Returns whether its default was canceled.
 pub(crate) fn activate(engine: &mut JsEngine, activation: &Activation) -> bool {
-    let (target, button, form) = {
+    let (target, implicit) = {
         let doc = engine.host.doc.borrow();
         match activation {
             Activation::Click { hit, .. } => {
-                let control = hit_control(&doc, *hit);
-                if control.is_some_and(|control| is_disabled(&doc, control)) {
-                    return false;
+                if !visible_target(&doc, *hit)
+                    || hit_control(&doc, *hit).is_some_and(|node| is_disabled(&doc, node))
+                {
+                    return true;
                 }
-                let button = control.filter(|&control| is_submit_button(&doc, control));
-                (Some(*hit), None, button.and_then(|button| form_owner(&doc, button)))
+                (Some(*hit), None)
             }
             Activation::Keyboard { path } => {
-                let node = path_to_node(&doc, path).filter(|&node| !is_disabled(&doc, node));
-                let button = node.filter(|&node| is_submit_button(&doc, node));
-                (node, None, button.and_then(|button| form_owner(&doc, button)))
+                let node = path_to_node(&doc, path)
+                    .filter(|&node| visible_target(&doc, node) && !is_disabled(&doc, node));
+                let Some(node) = node else { return true };
+                (Some(node), None)
             }
             Activation::ImplicitSubmit { path } => {
-                let form = path_to_node(&doc, path).and_then(|node| form_owner(&doc, node));
-                let button = form.and_then(|form| default_submitter(&doc, form));
-                if button.is_some_and(|button| is_disabled(&doc, button)) {
-                    return false;
-                }
-                (None, button, form)
+                let Some(field) = path_to_node(&doc, path).filter(|&node| visible_target(&doc, node)) else {
+                    return true;
+                };
+                let Some((form, button)) = implicit_submission(&doc, field) else { return true };
+                (button, Some((field, (form, button))))
             }
         }
     };
-    let mut send = |node, kind| {
-        engine.dispatch_ui_event(node, UiEvent::cancelable(kind)).unwrap_or(false)
-    };
-    // Enter in a field clicks the form's default button first
-    if target.or(button).is_some_and(|node| send(node, "click")) {
+    if target.is_some_and(|node| engine.dispatch_ui_event(node, UiEvent::cancelable("click")).unwrap_or(false)) {
         return true;
     }
-    form.is_some_and(|form| send(form, "submit"))
+    let submission = |doc: &Document| {
+        if let Some((field, _)) = implicit {
+            return implicit_submission(doc, field);
+        }
+        let node = target.filter(|&node| visible_target(doc, node)).and_then(|node| hit_control(doc, node))?;
+        if is_disabled(doc, node) || !is_submit_button(doc, node) {
+            return None;
+        }
+        form_owner(doc, node).map(|form| (form, Some(node)))
+    };
+    let before = submission(&engine.host.doc.borrow());
+    if implicit.is_some_and(|(_, expected)| before != Some(expected)) {
+        return true;
+    }
+    before.is_some_and(|(form, button)| {
+        engine.dispatch_submit_event(form, button).unwrap_or(false)
+            || submission(&engine.host.doc.borrow()) != before
+    })
+}
+
+fn visible_target(doc: &Document, node: NodeId) -> bool {
+    (node as usize) < doc.node_count() && doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
+        && disclosure_visible(doc, node)
+}
+
+fn implicit_submission(doc: &Document, field: NodeId) -> Option<(NodeId, Option<NodeId>)> {
+    if !visible_target(doc, field) {
+        return None;
+    }
+    let (form, submitter) = crate::implicit_submitter(doc, field)?;
+    Some((form, submitter.map(|button| button.node)))
 }
 
 /// The form state already written into the live document, and what the
@@ -78,10 +104,26 @@ impl LiveForms {
     }
 
     fn apply_changes(&mut self, engine: &mut JsEngine, forms: &FormState, text_keyup: bool) {
+        let (old_focus, mut dialog_closes) = {
+            let doc = engine.host.doc.borrow();
+            let pending: Vec<_> = forms.closed_dialogs.iter()
+                .filter(|(path, close)| self.applied.closed_dialogs.get(*path) != Some(*close))
+                .filter_map(|(path, close)| {
+                    let node = path_to_node(&doc, path)?;
+                    doc.is_html_element(node, "dialog")
+                        .then(|| (close.sequence, node, close.value.clone()))
+                })
+                .collect();
+            (self.applied.focus_target(&doc), pending)
+        };
+        dialog_closes.sort_by_key(|&(sequence, _, _)| sequence);
+        for (_, node, value) in dialog_closes {
+            engine.close_submitted_dialog(node, value);
+        }
+
         let mut events: Vec<(NodeId, UiEvent)> = Vec::new();
         {
             let mut doc = engine.host.doc.borrow_mut();
-            let old_focus = self.applied.focus_target(&doc);
             let new_focus = forms.focus_target(&doc);
 
             // fields the user reset go back to what the page had
@@ -106,7 +148,7 @@ impl LiveForms {
             delta.checked.retain(|path, checked| self.applied.checked.get(path) != Some(checked));
             delta.selections.retain(|path, chosen| self.applied.selections.get(path) != Some(chosen));
             delta.files.retain(|path, _| !self.applied.files.contains_key(path));
-            delta.closed_dialogs.retain(|path, value| self.applied.closed_dialogs.get(path) != Some(value));
+            delta.closed_dialogs.clear();
             delta.disclosure_open.retain(|path, open| self.applied.disclosure_open.get(path) != Some(open));
 
             for path in delta.values.keys() {
@@ -236,7 +278,7 @@ mod tests {
     fn a_script_can_cancel_a_submit_and_a_link() {
         let mut page = engine(FORM, "var seen = [];
             document.getElementById('f').addEventListener('submit', function (e) {
-                e.preventDefault(); seen.push(this.id); });
+                e.preventDefault(); seen.push(this.id + ':' + e.submitter.id); });
             document.addEventListener('click', function (e) { seen.push(e.target.id); });");
         let go = click(&page, "go");
         assert!(activate(&mut page, &go));
@@ -246,7 +288,47 @@ mod tests {
         assert!(activate(&mut page, &link));
         let user = click(&page, "u");
         assert!(!activate(&mut page, &user));
-        assert_eq!(text(&mut page, "seen.join()"), "go,f,go,f,a,u");
+        assert_eq!(text(&mut page, "seen.join()"), "go,f:go,go,f:go,a,u");
+    }
+
+    #[test]
+    fn implicit_submission_reports_a_null_submitter_and_respects_blocking_fields() {
+        let mut page = engine("<form id=f><input id=one></form>", r#"
+            var seen = [];
+            document.getElementById('f').addEventListener('submit', e => seen.push(e.submitter === null));
+        "#);
+        let path = {
+            let doc = page.host.doc.borrow();
+            node_path(&doc, doc.get_element_by_id("one").unwrap())
+        };
+        assert!(!activate(&mut page, &Activation::ImplicitSubmit { path: path.clone() }));
+        page.eval("document.getElementById('f').appendChild(document.createElement('input'))").unwrap();
+        assert!(activate(&mut page, &Activation::ImplicitSubmit { path }));
+        assert_eq!(text(&mut page, "seen.join()"), "true");
+    }
+
+    #[test]
+    fn repeated_dialog_submissions_dispatch_close_even_with_the_same_value() {
+        let mut page = engine(
+            "<dialog id=d><form method=dialog><button value=ok>OK</button></form></dialog>",
+            "var d = document.getElementById('d'), closed = []; d.showModal();
+             d.addEventListener('close', e => closed.push(e.target.returnValue));
+             d.addEventListener('cancel', () => closed.push('cancel'));",
+        );
+        let dialog = page.host.doc.borrow().get_element_by_id("d").unwrap();
+        let mut forms = FormState::default();
+        let mut live = LiveForms::default();
+        for _ in 0..2 {
+            let mut snapshot = page.host.doc.borrow().clone();
+            assert!(forms.close_dialog(&mut snapshot, dialog, Some("ok".into())));
+            live.apply(&mut page, &forms);
+            assert!(!page.host.doc.borrow().has_attribute(dialog, "open"));
+            page.pump_timers().unwrap();
+            page.eval("d.showModal()").unwrap();
+            live.apply(&mut page, &forms);
+            assert!(page.host.doc.borrow().has_attribute(dialog, "open"));
+        }
+        assert_eq!(text(&mut page, "closed.join()"), "ok,ok");
     }
 
     #[test]

@@ -183,7 +183,8 @@ fn datalist_options_are_a_stable_live_collection_with_option_labels() {
     let value = e.eval(r#"
         const datalist = document.getElementById('numbers');
         const options = datalist.options;
-        const initial = options === datalist.options && options.length === 5 &&
+        const initial = options === datalist.options && options instanceof HTMLCollection &&
+            options.length === 5 &&
             options[0] === options.item(0) && options.item(5) === null &&
             options[0].label === 'zero' && options[1].label === 'one' &&
             options[2].label === 'two' && options[3].label === 'three' &&

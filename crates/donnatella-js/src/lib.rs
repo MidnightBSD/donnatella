@@ -649,7 +649,7 @@ impl JsEngine {
     /// Deliver a user's action to the page's handlers. Returns whether one of
     /// them canceled the default action.
     pub fn dispatch_ui_event(&mut self, node: NodeId, event: UiEvent) -> JsResult<bool> {
-        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, None)?;
+        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, events::EventDetail::None)?;
         self.ctx.run_jobs()?;
         Ok(canceled)
     }
@@ -661,9 +661,24 @@ impl JsEngine {
         Ok(closed)
     }
 
+    /// Close a dialog through the form's default action and queue its close event.
+    pub fn close_submitted_dialog(&mut self, node: NodeId, result: Option<String>) -> bool {
+        bindings::close_dialog(&bindings::ElCap::new(self.host.clone(), node), result, &mut self.ctx)
+    }
+
+    /// Fire the cancelable native submission event with its actual submitter.
+    pub fn dispatch_submit_event(&mut self, form: NodeId, submitter: Option<NodeId>) -> JsResult<bool> {
+        let canceled = events::dispatch(
+            &mut self.ctx, &self.host, form, UiEvent::cancelable("submit"),
+            events::EventDetail::Submit(submitter),
+        )?;
+        self.ctx.run_jobs()?;
+        Ok(canceled)
+    }
+
     /// Deliver a native keyboard event with the DOM key value.
     pub fn dispatch_keyboard_event(&mut self, node: NodeId, event: UiEvent, key: &str) -> JsResult<bool> {
-        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, Some(key))?;
+        let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, events::EventDetail::Keyboard(key))?;
         self.ctx.run_jobs()?;
         Ok(canceled)
     }

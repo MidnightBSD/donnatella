@@ -981,9 +981,11 @@ styling. The GTK view limits pointer and Tab interaction to the top modal
 and prefers its autofocus control. Escape requests closure when allowed by
 the top open dialog's `closedBy` mode. With `closedby="any"`, an outside
 press and release at the same dialog depth also requests closure for a
-modal or modeless dialog. A `method="dialog"` form closes its dialog with
-the submitter's value. Browser focus restoration, the dialog toggle
-lifecycle, and scroll-aware fixed positioning remain open.
+modal or modeless dialog. An uncanceled `method="dialog"` form submission
+closes the dialog with the submitter's value and queues a `close` event.
+Isolated GTK checks covered repeated submissions with the same value and
+a `close` handler that reopens an iframe dialog. Browser focus restoration,
+the dialog toggle lifecycle, and scroll-aware fixed positioning remain open.
 
 The workspace suite covers dialog state, modal layout, backdrop
 stacking, and form activation. Seven pinned WPT dialog render pairs
@@ -1248,8 +1250,7 @@ matched 23. Both new matches cover border gaps.
   the popup. A pointer click also accepts an option. An isolated GTK test
   submitted values selected through both paths. `input.list` resolves the
   associated datalist, and `datalist.options` is a stable live indexed
-  collection with `item()` and named lookup. The proxy lacks native
-  `HTMLCollection` branding.
+  `HTMLCollection` with `item()` and named lookup.
   Detached inputs resolve a list in their own tree, and the first matching ID
   determines the result. Option `label` and `value` use normalized text when
   their attributes are absent. A select inside a datalist reports
@@ -1262,6 +1263,10 @@ matched 23. Both new matches cover border gaps.
   GET and POST with URL-encoded, multipart, and plain-text POST bodies.
   POST uses HTTP/1.x, and redirects preserve or change the method according
   to the response status.
+- Native top-level and embedded submissions dispatch a cancelable `submit`
+  event with `submitter` set to the activating button or `null` when a single
+  field submits implicitly without a button. The GTK fixture verified both
+  paths and cancellation before a dialog closes.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or
@@ -1270,7 +1275,7 @@ matched 23. Both new matches cover border gaps.
   A POST dispatches once and the embedded renderer reuses its accepted
   response on resize or relayout. New navigation supersedes a pending reply.
   GET uses the existing embedded resource loader and may be re-fetched on
-  relayout. Forms inside embedded documents lack interactive submission.
+  relayout.
 - Verified in isolated GTK/Xvfb against a loopback server. Tests covered
   GET escaping, multipart POST, textarea edits, disabled/readonly state,
   labels, single-choice radio grouping, multiple selected values, and

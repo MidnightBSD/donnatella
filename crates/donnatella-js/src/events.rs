@@ -30,12 +30,18 @@ impl UiEvent {
     }
 }
 
+pub(crate) enum EventDetail<'a> {
+    None,
+    Keyboard(&'a str),
+    Submit(Option<NodeId>),
+}
+
 pub(crate) fn dispatch(
     ctx: &mut Context,
     host: &Rc<DomHost>,
     node: NodeId,
     event: UiEvent,
-    key: Option<&str>,
+    detail: EventDetail<'_>,
 ) -> JsResult<bool> {
     let target = target_object(ctx, host, node)?;
     let object = ObjectInitializer::new(ctx)
@@ -49,8 +55,21 @@ pub(crate) fn dispatch(
         .property(js_string!("cancelBubble"), false, Attribute::all())
         .property(js_string!("button"), 0, Attribute::all())
         .build();
-    if let Some(key) = key {
-        object.create_data_property_or_throw(js_string!("key"), JsString::from(key), ctx)?;
+    match detail {
+        EventDetail::None => {}
+        EventDetail::Keyboard(key) => {
+            object.create_data_property_or_throw(js_string!("key"), JsString::from(key), ctx)?;
+        }
+        EventDetail::Submit(submitter) => {
+            let submitter = submitter.map(|node| target_object(ctx, host, node))
+                .transpose()?.unwrap_or_else(JsValue::null);
+            object.define_property_or_throw(
+                js_string!("submitter"),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(submitter).enumerable(true).build(),
+                ctx,
+            )?;
+        }
     }
     for (name, method) in [
         ("preventDefault", NativeFunction::from_fn_ptr(|this, _, ctx| {

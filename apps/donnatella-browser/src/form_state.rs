@@ -130,6 +130,12 @@ fn initial_value(doc: &Document, node: NodeId) -> String {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct DialogClose {
+    pub sequence: u64,
+    pub value: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct FormState {
     pub focus: Option<NodePath>,
@@ -140,7 +146,8 @@ pub(crate) struct FormState {
     pub(crate) disclosure_open: HashMap<NodePath, bool>,
     pub(crate) pending_disclosure_toggles: Vec<(NodePath, bool, bool, u64)>,
     pub(crate) disclosure_toggle_sequence: u64,
-    pub(crate) closed_dialogs: HashMap<NodePath, String>,
+    pub(crate) closed_dialogs: HashMap<NodePath, DialogClose>,
+    dialog_close_sequence: u64,
     pub(crate) selections: HashMap<NodePath, HashSet<NodePath>>,
     pub files: HashMap<NodePath, Arc<[UploadedFile]>>,
 }
@@ -177,10 +184,14 @@ impl FormState {
     pub fn close_dialog(&mut self, doc: &mut Document, dialog: NodeId, result: Option<String>) -> bool {
         let map_image = self.focus.as_deref().and_then(|path| path_to_node(doc, path))
             .and_then(|area| self.map_area_image(doc, area));
-        if !doc.close_dialog(dialog, result) {
+        if !doc.close_dialog(dialog, result.clone()) {
             return false;
         }
-        self.closed_dialogs.insert(node_path(doc, dialog), doc.dialog_return_value(dialog).to_owned());
+        self.dialog_close_sequence += 1;
+        self.closed_dialogs.insert(node_path(doc, dialog), DialogClose {
+            sequence: self.dialog_close_sequence,
+            value: result,
+        });
         if self.focus.as_deref().and_then(|path| path_to_node(doc, path))
             .is_some_and(|node| {
                 doc.is_in_subtree(node, dialog)
@@ -385,10 +396,9 @@ impl FormState {
     }
 
     pub(crate) fn apply_other_controls(&self, doc: &mut Document) {
-        for (path, value) in &self.closed_dialogs {
+        for (path, close) in &self.closed_dialogs {
             if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "dialog")) {
-                doc.close_dialog(node, None);
-                doc.set_dialog_return_value(node, value.clone());
+                doc.close_dialog(node, close.value.clone());
             }
         }
         for (path, value) in &self.values {

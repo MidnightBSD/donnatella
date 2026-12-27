@@ -1338,7 +1338,7 @@ pub(crate) fn request_dialog_close(
     }
     let canceled = crate::events::dispatch(ctx, host, node, crate::UiEvent {
         kind: "cancel", bubbles: false, cancelable: true,
-    }, None);
+    }, crate::events::EventDetail::None);
     host.requesting_dialog_close.borrow_mut().remove(&node);
     if canceled? || !host.doc.borrow().is_in_subtree(node, DOCUMENT_NODE) {
         return Ok(false);
@@ -1346,7 +1346,7 @@ pub(crate) fn request_dialog_close(
     Ok(close_dialog(&ElCap::new(host.clone(), node), result, ctx))
 }
 
-fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Context) -> bool {
+pub(crate) fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Context) -> bool {
     if !cap.host.doc.borrow_mut().close_dialog(cap.node, result) {
         return false;
     }
@@ -1355,7 +1355,7 @@ fn close_dialog(cap: &ElCap, result: Option<String>, ctx: &mut Context) -> bool 
         |_, _, cap, ctx| {
             crate::events::dispatch(ctx, &cap.host, cap.node, crate::UiEvent {
                 kind: "close", bubbles: false, cancelable: false,
-            }, None)?;
+            }, crate::events::EventDetail::None)?;
             Ok(JsValue::undefined())
         },
         cap.clone(),

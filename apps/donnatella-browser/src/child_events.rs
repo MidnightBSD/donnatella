@@ -158,6 +158,10 @@ impl State {
             Action::Key { .. } => Effect::None,
         };
         self.live.apply_child(engine, &self.forms);
+        // A scripted child paints the live DOM after the close event. Applying
+        // the close request again to that snapshot would hide a dialog that an
+        // onclose handler reopened.
+        self.forms.closed_dialogs.clear();
         self.sync_script_values(engine);
         let _ = engine.pump_timers();
         self.sync_script_values(engine);
@@ -253,7 +257,12 @@ impl State {
         let Some((form, kind)) = event else {
             return false;
         };
-        if send(engine, form, kind) {
+        let canceled = if kind == "submit" {
+            engine.dispatch_submit_event(form, Some(node)).unwrap_or(false)
+        } else {
+            send(engine, form, kind)
+        };
+        if canceled {
             return true;
         }
         let doc = engine.host.doc.borrow();
@@ -288,7 +297,7 @@ impl State {
                 })
             };
             if !same_submission(&doc)
-                || send(engine, form, "submit")
+                || engine.dispatch_submit_event(form, button).unwrap_or(false)
                 || !same_submission(&engine.host.doc.borrow())
             {
                 return (Effect::None, false);
@@ -358,6 +367,33 @@ fn key_value(key: Key) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dialog_reopened_by_its_close_handler_stays_visible_in_child_snapshots() {
+        let doc = donnatella_html::parse(
+            "<dialog id=d><form method=dialog><button id=ok value=accept>Accept</button></form></dialog>
+             <script>var d = document.getElementById('d'), closed = [];
+                 d.onclose = () => { closed.push(d.returnValue); if (closed.length === 1) d.showModal(); };
+                 d.showModal();
+             </script>",
+        );
+        let dialog = doc.get_element_by_id("d").unwrap();
+        let button = doc.get_element_by_id("ok").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.run_document_scripts().unwrap();
+        let mut state = State::default();
+        for open in [true, false] {
+            let result = state.interact(&mut engine, Action::Click {
+                hit: button,
+                focus: Some(button),
+                coordinates: (0, 0),
+            });
+            let mut snapshot = result.document;
+            result.forms.apply(&mut snapshot);
+            assert_eq!(snapshot.has_attribute(dialog, "open"), open);
+        }
+        assert!(engine.eval("closed.join() === 'accept,accept'").unwrap().to_boolean());
+    }
 
     #[test]
     fn child_handlers_cancel_default_actions_and_see_live_form_values() {
