@@ -80,6 +80,15 @@ pub(crate) fn default_submitter(doc: &Document, form: NodeId) -> Option<NodeId> 
     form_controls(doc, form).find(|&node| is_submit_button(doc, node))
 }
 
+/// A textarea that says it is a search box. Sites send it on Enter from a
+/// `keydown` handler, which the main page does not receive yet.
+pub(crate) fn enter_submits(doc: &Document, control: NodeId) -> bool {
+    let says_search = ["enterkeyhint", "type"].iter().any(|name| {
+        doc.get_attribute(control, name).is_some_and(|value| value.eq_ignore_ascii_case("search"))
+    });
+    doc.is_html_element(control, "textarea") && says_search && form_owner(doc, control).is_some()
+}
+
 pub(crate) fn options(doc: &Document, select: NodeId) -> Vec<SelectOption> {
     doc.select_options(select)
 }
@@ -1046,5 +1055,16 @@ mod tests {
                     .into()
             })
         );
+    }
+
+    #[test]
+    fn only_a_search_textarea_in_a_form_submits_on_enter() {
+        let (doc, _) = document(
+            r#"<form><textarea id=a enterKeyHint=Search></textarea><textarea id=b type=search></textarea>
+               <textarea id=c></textarea><input id=d type=search></form>
+               <textarea id=e enterkeyhint=search></textarea>"#,
+        );
+        let submits = |id| enter_submits(&doc, doc.get_element_by_id(id).unwrap());
+        assert_eq!(["a", "b", "c", "d", "e"].map(submits), [true, true, false, false, false]);
     }
 }

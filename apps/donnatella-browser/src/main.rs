@@ -49,7 +49,7 @@ use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook,
 use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{Document, NodeId, TemporalInputKind};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
-use forms::{build_submission_with_files, default_submitter, dialog_submission, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
+use forms::{build_submission_with_files, default_submitter, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
 use donnatella_js::{JsEngine, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptSubmissions};
@@ -514,7 +514,13 @@ fn build_ui(app: &Application) {
                     if is_datalist_input { show_datalist_popup(&tab.page, &tab.webview, &path, None); }
                 }
                 gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
-                    if tag == "textarea" {
+                    let search = !mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+                        && with_document(&tab.page, |doc| {
+                            path_to_node(doc, &path).is_some_and(|node| enter_submits(doc, node))
+                        }).unwrap_or(false);
+                    if search {
+                        submit_implicitly(&tab.page, &path, &url_entry, &status);
+                    } else if tag == "textarea" {
                         edit_focused_value(&tab.page, &path, |value| value.push('\n'));
                     } else if is_text {
                         submit_implicitly(&tab.page, &path, &url_entry, &status);
@@ -4852,6 +4858,7 @@ fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, ke
     let text = text_like(doc, node);
     let path = node_path(doc, node);
     let action = match key {
+        Key::Return | Key::KP_Enter if enter_submits(doc, node) => implicit_form_action(doc, forms, node),
         Key::Return | Key::KP_Enter if doc.is_html_element(node, "textarea") => {
             forms.edit(doc, &path, |value| value.push('\n'));
             ControlAction::Refresh

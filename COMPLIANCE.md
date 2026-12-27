@@ -3120,3 +3120,11 @@ arcs), for SVG images too. An SVG with only a `viewBox` is at most 300px wide in
 container. A percentage height on a picture inside a flex container now resolves against
 the container's definite height. Content of a `<button>` is still not laid out, so icons inside
 buttons are missing.
+
+## Update: Enter in a search textarea
+
+bing.com and duckduckgo.com use a `<textarea>` as the search box and send it
+from a `keydown` handler. Main-page key events are not delivered to scripts
+yet, so as a stand-in (deviation from HTML) Enter submits the form of a
+textarea with `enterkeyhint="search"` or `type="search"`. Shift+Enter adds a
+line; in iframes it submits too.
