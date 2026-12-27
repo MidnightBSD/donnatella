@@ -30,13 +30,44 @@ pub fn decode_image(bytes: &[u8]) -> Option<Image> {
     if looks_like_svg(bytes) {
         return crate::svg::rasterize_svg(bytes);
     }
-    let img = image::load_from_memory(bytes).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
+    match image::load_from_memory(bytes) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            Some(Image {
+                width: w,
+                height: h,
+                rgba: rgba.into_raw().into(),
+            })
+        }
+        Err(_) => decode_lenient_gif(bytes),
+    }
+}
+
+/// Fallback for GIFs the `image` crate rejects — notably the color-table-less
+/// 1x1 transparent placeholders sites use for lazy loading (Apple's
+/// `data:image/gif;base64,R0lGODlh…` among them). There is no color table to
+/// map pixels through, so the only faithful rendering is a fully transparent
+/// bitmap of the logical screen size.
+fn decode_lenient_gif(bytes: &[u8]) -> Option<Image> {
+    if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if len > 64 * 1024 * 1024 {
+        return None;
+    }
     Some(Image {
-        width: w,
-        height: h,
-        rgba: rgba.into_raw().into(),
+        width,
+        height,
+        rgba: vec![0; len].into(),
     })
 }
 

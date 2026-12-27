@@ -89,6 +89,19 @@ fn pick_src(srcs: &[String]) -> Option<String> {
     srcs.iter().min_by_key(|u| score(u)).cloned()
 }
 
+/// True if `bytes` carry a recognized font signature (sfnt / WOFF / WOFF2).
+/// CDN error pages (404 HTML, Akamai "Access Denied") must never be written
+/// into the cache and handed to fontconfig as if they were fonts.
+fn looks_like_font(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    matches!(
+        &bytes[..4],
+        b"\x00\x01\x00\x00" | b"true" | b"ttcf" | b"OTTO" | b"wOFF" | b"wOF2"
+    )
+}
+
 /// Download and register every `@font-face` in `css`. `base_url` resolves
 /// relative `src` URLs; `loader` fetches absolute URLs. Returns how many
 /// font files were newly registered with fontconfig.
@@ -124,9 +137,17 @@ pub fn install_webfonts(
         let mut h = std::collections::hash_map::DefaultHasher::new();
         abs.hash(&mut h);
         let path = dir.join(format!("{:016x}.{}", h.finish(), ext_for(&abs)));
+        if path.exists() {
+            // drop corrupt or error-page files cached by earlier runs
+            let valid = std::fs::read(&path).map(|b| looks_like_font(&b)).unwrap_or(false);
+            if !valid {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
         if !path.exists() {
             let Some(bytes) = loader(&abs) else { continue };
-            if bytes.len() < 64 {
+            if bytes.len() < 64 || !looks_like_font(&bytes) {
+                eprintln!("[donnatella] webfont skipped (not a font file): {} <- {}", face.family, abs);
                 continue;
             }
             if std::fs::write(&path, &bytes).is_err() {
@@ -141,4 +162,21 @@ pub fn install_webfonts(
         }
     }
     installed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_font;
+
+    #[test]
+    fn font_signatures() {
+        assert!(looks_like_font(b"\x00\x01\x00\x00rest-of-ttf"));
+        assert!(looks_like_font(b"OTTO...."));
+        assert!(looks_like_font(b"ttcf...."));
+        assert!(looks_like_font(b"wOFF...."));
+        assert!(looks_like_font(b"wOF2...."));
+        assert!(!looks_like_font(b"<!DOCTYPE html><html>"));
+        assert!(!looks_like_font(b""));
+        assert!(!looks_like_font(b"\x00\x01"));
+    }
 }

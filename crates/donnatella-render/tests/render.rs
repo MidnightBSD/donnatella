@@ -167,6 +167,23 @@ fn decode_png_jpeg_gif() {
 }
 
 #[test]
+fn decode_color_table_less_gif_falls_back_to_transparent() {
+    // Apple's lazy-load placeholder (data:image/gif;base64,R0lGODlhAQABAHAA…):
+    // a 1x1 GIF89a with no global or local color table, which the `image`
+    // crate rejects. We fall back to a transparent bitmap of the logical
+    // screen size instead of dropping the image.
+    let bytes: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x70, 0x00, 0x00, 0x21, 0xf9,
+        0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+    ];
+    let img = donnatella_render::decode_image(bytes).expect("lenient gif decode");
+    assert_eq!((img.width, img.height), (1, 1));
+    assert_eq!(img.rgba.len(), 4);
+    assert!(img.rgba.iter().all(|&b| b == 0), "placeholder must be transparent");
+}
+
+#[test]
 fn decode_svg_rasterizes_shapes() {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect x="0" y="0" width="10" height="10" fill="#00ff00"/></svg>"##;
     let img = donnatella_render::decode_image(svg.as_bytes()).unwrap();
