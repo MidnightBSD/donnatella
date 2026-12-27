@@ -17,6 +17,11 @@ pub(crate) enum Interface {
     Style,
     Script,
     Base,
+    Anchor,
+    Area,
+    Map,
+    Div,
+    Pre,
     Embed,
     Object,
     Param,
@@ -85,6 +90,11 @@ impl Interface {
             "style" => Some(Self::Style),
             "script" => Some(Self::Script),
             "base" => Some(Self::Base),
+            "a" => Some(Self::Anchor),
+            "area" => Some(Self::Area),
+            "map" => Some(Self::Map),
+            "div" => Some(Self::Div),
+            "pre" => Some(Self::Pre),
             "embed" => Some(Self::Embed),
             "object" => Some(Self::Object),
             "param" => Some(Self::Param),
@@ -151,6 +161,7 @@ struct Prototypes([JsObject; Interface::Textarea as usize + 1]);
 #[derive(Clone, Copy)]
 enum Reflection {
     DomString,
+    UsvString,
     UsvUrl,
     DomUrl,
     FormActionUrl,
@@ -375,6 +386,17 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
     let form_method = ("formMethod", "formmethod", EnumeratedDefaults {
         keywords: form_methods, missing: Some(""), empty: "get", invalid: "get",
     });
+    let rel = ("rel", "rel", DomString);
+    let hyperlink_rel = ("relList", "rel", TokenList(token_list::HYPERLINK_REL));
+    let target = ("target", "target", DomString);
+    let download = ("download", "download", DomString);
+    let ping = ("ping", "ping", UsvString);
+    let coords = ("coords", "coords", DomString);
+    let shape = ("shape", "shape", DomString);
+    let referrer_policy = ("referrerPolicy", "referrerpolicy", Enumerated(&[
+        "no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin",
+        "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url",
+    ], ""));
     let mut media_constructor = None;
     for (interface, name, attributes) in [
         (Interface::Html, "HTMLHtmlElement", &[("version", "version", DomString)][..]),
@@ -396,6 +418,19 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             ("hreflang", "hreflang", DomString), ("target", "target", DomString),
             ("charset", "charset", DomString), ("rev", "rev", DomString),
         ][..]),
+        (Interface::Anchor, "HTMLAnchorElement", &[
+            target, download, ping, rel, hyperlink_rel, referrer_policy, name, coords, shape,
+            ("charset", "charset", DomString), ("rev", "rev", DomString),
+            ("hreflang", "hreflang", DomString), media_type,
+        ][..]),
+        (Interface::Area, "HTMLAreaElement", &[
+            target, download, ping, rel, hyperlink_rel, referrer_policy, coords, shape,
+            ("alt", "alt", DomString), ("noHref", "nohref", Boolean),
+            ("hreflang", "hreflang", DomString), media_type,
+        ][..]),
+        (Interface::Map, "HTMLMapElement", &[name][..]),
+        (Interface::Div, "HTMLDivElement", &[align][..]),
+        (Interface::Pre, "HTMLPreElement", &[("width", "width", Signed(0))][..]),
         (Interface::Style, "HTMLStyleElement", &[media, media_type][..]),
         (Interface::Script, "HTMLScriptElement", &[
             src, media_type, ("charset", "charset", DomString), ("language", "language", DomString),
@@ -649,6 +684,10 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             install_accessors(prototype, interface, &[("options", super::table::datalist_options, None)], ctx)?;
         } else if matches!(interface, Interface::Progress | Interface::Meter) {
             crate::gauge::install(prototype, interface, ctx)?;
+        } else if matches!(interface, Interface::Anchor | Interface::Area) {
+            super::hyperlink::install(prototype, interface, ctx)?;
+        } else if interface == Interface::Map {
+            install_accessors(prototype, interface, &[("areas", super::table::map_areas, None)], ctx)?;
         } else if interface == Interface::Textarea {
             super::textarea::install(prototype, ctx)?;
         }
@@ -726,7 +765,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                         Ok(number.into())
                     }
                     Signed(default) => Ok(value.and_then(donnatella_dom::parse_html_integer).unwrap_or(default).into()),
-                    DomString | NullAsEmptyString => Ok(JsString::from(value.unwrap_or("")).into()),
+                    DomString | NullAsEmptyString | UsvString => Ok(JsString::from(value.unwrap_or("")).into()),
                     Enumerated(keywords, fallback) => {
                         let keyword = value.and_then(|value| {
                             keywords.iter().copied().find(|keyword| keyword.eq_ignore_ascii_case(value))
@@ -764,7 +803,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                     }
                     LimitedUnsigned(_, _, _) => Some(input.to_u32(ctx)?.to_string()),
                     Signed(_) => Some(input.to_i32(ctx)?.to_string()),
-                    UsvUrl | FormActionUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
+                    UsvUrl | UsvString | FormActionUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
                     NullAsEmptyString if input.is_null() => Some(String::new()),
                     EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),

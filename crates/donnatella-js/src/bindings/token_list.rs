@@ -34,6 +34,11 @@ pub(super) const LINK_REL: Metadata = Metadata {
     supported: Some(&["alternate", "icon", "stylesheet"]),
 };
 
+pub(super) const HYPERLINK_REL: Metadata = Metadata {
+    name: "rel",
+    supported: Some(&["noopener", "noreferrer", "opener"]),
+};
+
 pub(super) const LINK_SIZES: Metadata = Metadata {
     name: "sizes",
     supported: None,

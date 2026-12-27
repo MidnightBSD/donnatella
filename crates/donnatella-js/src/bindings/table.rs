@@ -213,6 +213,11 @@ fn create_body(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> Js
     create_table_child(cap, ctx, "tbody")
 }
 
+pub(super) fn map_areas(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let element = element_obj(&cap.host, cap.node, ctx)?;
+    associated_collection(&element, cap, Collection::MapAreas, ctx)
+}
+
 pub(super) fn datalist_options(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let element = element_obj(&cap.host, cap.node, ctx)?;
     associated_collection(&element, cap, Collection::DatalistOptions, ctx)
@@ -234,6 +239,7 @@ enum Collection {
     Cells,
     Bodies,
     DatalistOptions,
+    MapAreas,
     SelectOptions,
     SelectElement,
     SelectedOptions,
@@ -315,6 +321,10 @@ impl Collection {
                     }))
                 }))
                 .collect();
+        }
+        if matches!(self, Self::MapAreas) {
+            return descendant_elements(doc, root).into_iter()
+                .filter(|&node| doc.is_html_element(node, "area")).collect();
         }
         if matches!(self, Self::DatalistOptions) {
             return doc.datalist_options(root);

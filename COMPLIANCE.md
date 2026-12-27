@@ -2592,6 +2592,27 @@ Event construction and dispatch remain incomplete, including capture-phase,
 passive and abort-signal options and precise listener-list mutation behavior;
 inline event-handler attributes and physical-click cancellation remain open.
 
+## HTML hyperlink and grouping interfaces
+
+HTML and XHTML anchors and image-map areas expose their dedicated DOM
+interfaces. The `href` stringifier and the individual URL properties read
+against the live document base. Assigning a writable URL component updates
+the link's content attribute, which browser link activation then uses.
+Anchors expose `text`, and both interfaces expose a live `relList`. The
+`HTMLMapElement.areas` collection tracks descendant areas in tree order.
+Link download behavior and script-triggered navigation remain open.
+
+Scripts can access the legacy `HTMLDivElement.align` and
+`HTMLPreElement.width` reflections. A `div align` attribute supplies a
+presentational text-alignment hint that author CSS can override.
+
+Isolated GTK/Xvfb clicks followed an anchor and an image-map area after
+script changed their paths and queries. All 37 assertions in seven focused
+WPT fixtures passed with a local testharness shim at `078ddfbdf5`. The broader
+anchor URL parsing, origin and anchor/area setter fixtures had 1,062 passes
+and 968 failures. Remaining gaps include special and non-special URL parsing,
+IPv4 normalization, percent encoding, and URL component setters.
+
 ## Hyperlink targets
 
 Browser navigation from `a` and image-map `area` honors the element's
@@ -2633,8 +2654,8 @@ relative child base is applied once.
 
 Thirteen assertions from six pinned WPT base fixtures at `078ddfbdf5`
 pass with a local assertion shim, loopback URLs, and substitutions for
-`URL()` and `prepend()` in the test harness. The generic URL constructor,
-cross-frame script access, and the full DOM attribute-node API remain open.
+`URL()` and `prepend()` in that test run. Cross-frame script access and the
+full DOM attribute-node API remain open.
 [HTML base URL rules](https://html.spec.whatwg.org/multipage/semantics.html#the-base-element).
 
 ### Embedded content DOM attributes

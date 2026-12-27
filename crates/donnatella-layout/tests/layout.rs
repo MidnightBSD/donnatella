@@ -72,10 +72,10 @@ fn content_block<'a>(tree: &'a donnatella_layout::BoxTree) -> &'a BoxNode {
 }
 
 #[test]
-fn paragraph_and_heading_alignment_hints_work_in_html_and_xhtml() {
+fn block_text_alignment_hints_work_in_html_and_xhtml() {
     use donnatella_layout::box_tree::TextAlign;
 
-    let body = "<p align='RIGHT'>P</p><h1 align='center'>H1</h1><h2 align='justify'>H2</h2>
+    let body = "<div align='center'>Div</div><p align='RIGHT'>P</p><h1 align='center'>H1</h1><h2 align='justify'>H2</h2>
         <h3 align='left' dir='rtl'>H3</h3><h4 align='invalid'>H4</h4>
         <h5 align='right' class='override'>H5</h5><h6 align='right'>H6</h6>";
     let html = format!("<!doctype html>{body}");
@@ -87,6 +87,7 @@ fn paragraph_and_heading_alignment_hints_work_in_html_and_xhtml() {
     ] {
         let tree = build_and_layout(&doc, ":where(.override) { text-align: center }", 300.0, &MockMetrics);
         for (tag, expected) in [
+            ("div", TextAlign::Center),
             ("p", TextAlign::Right),
             ("h1", TextAlign::Center),
             ("h2", TextAlign::Justify),

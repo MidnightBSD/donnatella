@@ -94,7 +94,8 @@
     const parts = parse(input, base);
     if (parts) return parts;
     // other schemes (mailto:, blob:, about:, ...) keep an opaque path
-    const opaque = /^\s*([a-zA-Z][a-zA-Z0-9+.-]*:)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(input);
+    const clean = input.replace(/[\t\r\n]/g, '').replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+    const opaque = /^([a-zA-Z][a-zA-Z0-9+.-]*:)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(clean);
     if (opaque && !/^(https?|wss?|ftp|file|data):$/i.test(opaque[1])) {
       const [, protocol, path, search = '', hash = ''] = opaque;
       return [protocol.toLowerCase(), '', '', '', '', path, search, hash];
@@ -102,9 +103,13 @@
     throw new TypeError('Invalid URL: ' + input);
   };
 
+  let partsOf;
+
   class URL {
     #parts;
     #params = new URLSearchParams();
+
+    static { partsOf = url => url.#parts; }
 
     constructor(url, base) {
       this.#load(split(String(url), base === undefined ? undefined : String(base)));
@@ -143,14 +148,15 @@
     }
     set href(value) { this.#load(split(String(value))); }
     get origin() {
-      return /^(https?|wss?|ftp):$/.test(this.protocol) ? this.protocol + '//' + this.host : 'null';
+      const [protocol, , , hostname, port] = this.#parts;
+      return /^(https?|wss?|ftp):$/.test(protocol) ? protocol + '//' + hostname + (port ? ':' + port : '') : 'null';
     }
     get protocol() { return this.#parts[0]; }
     // Setters take one component: nothing in the value may spill into another.
     set protocol(value) {
       const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*)(:|$)/.exec(String(value));
       const special = (p) => /^(https?|wss?|ftp|file):$/.test(p);
-      if (scheme && special(scheme[1].toLowerCase() + ':') === special(this.protocol)) {
+      if (scheme && special(scheme[1].toLowerCase() + ':') === special(this.#parts[0])) {
         this.#rebuild([[0, scheme[1].toLowerCase() + ':']]);
       }
     }
@@ -168,7 +174,10 @@
       const port = portNumber(value);
       if (port !== null) this.#rebuild([[4, port]]);
     }
-    get host() { return this.port ? this.hostname + ':' + this.port : this.hostname; }
+    get host() {
+      const [, , , hostname, port] = this.#parts;
+      return port ? hostname + ':' + port : hostname;
+    }
     set host(value) {
       const [given, port] = String(value).split(/[\/?#\\]/)[0].split(/:(?=[^\]]*$)/);
       const name = hostName(given);
@@ -199,4 +208,44 @@
   for (const [name, value] of [['URL', URL], ['URLSearchParams', URLSearchParams]]) {
     Object.defineProperty(globalThis, name, { value, writable: true, configurable: true });
   }
+
+  // Element URL properties use the installed URL implementation even if
+  // script replaces the public constructor or its property descriptors.
+  const descriptors = Object.getOwnPropertyDescriptors(URL.prototype);
+  const apply = Reflect.apply;
+  const read = (url, property) => apply(descriptors[property].get, url, []);
+  const parseLink = (href, base) => {
+    try { return new URL(href, base); } catch {}
+    // The networking parser omits opaque base schemes. An absolute URL
+    // still parses with such a base, as does a fragment-only reference.
+    try { return new URL(href); } catch {}
+    const clean = href.replace(/[\t\r\n]/g, '').replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+    if (clean.startsWith('#') && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(base)) {
+      try { return new URL(base.replace(/#.*$/, '') + clean); } catch {}
+    }
+    return null;
+  };
+
+  return function hyperlink(href, base, property, value) {
+    const url = parseLink(href, base);
+    if (!url) return null;
+    if (arguments.length === 3) {
+      if (property === 'origin' && read(url, 'protocol') === 'blob:') {
+        const nested = parseLink(read(url, 'pathname'), '');
+        return nested && /^(https?):$/.test(read(nested, 'protocol')) ? read(nested, 'origin') : 'null';
+      }
+      return read(url, property);
+    }
+    const parts = partsOf(url);
+    const protocol = parts[0];
+    const hasHost = parts[3] !== '';
+    const opaque = !hasHost && protocol !== 'file:';
+    if ((property === 'username' || property === 'password' || property === 'port')
+        && (!hasHost || protocol === 'file:')) return null;
+    if ((property === 'host' || property === 'hostname' || property === 'pathname') && opaque) return null;
+    if (property === 'protocol' && /^file(?::|$)/i.test(value) && (parts[1] || parts[2] || parts[4])) return null;
+    if (property === 'protocol' && protocol === 'file:' && !hasHost && !/^file(?::|$)/i.test(value)) return null;
+    apply(descriptors[property].set, url, [value]);
+    return partsOf(url) === parts ? null : read(url, 'href');
+  };
 })

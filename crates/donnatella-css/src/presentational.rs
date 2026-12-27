@@ -36,7 +36,7 @@ pub(crate) fn for_element(
                 _ => return Vec::new(),
             }
         }
-        Some("p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
+        Some("div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
             let value = doc.get_attribute(node, "align").unwrap_or_default().to_ascii_lowercase();
             match value.as_str() {
                 "left" | "right" | "center" | "justify" => ("text-align", value),

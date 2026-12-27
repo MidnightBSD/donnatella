@@ -3,6 +3,7 @@
 
 pub(crate) mod metadata;
 mod output;
+mod hyperlink;
 mod token_list;
 pub(crate) mod table;
 pub(crate) mod text_tracks;
@@ -865,7 +866,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::OptGroup | metadata::Interface::Option)) {
             accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
         }
-        if !matches!(metadata, Some(metadata::Interface::Base | metadata::Interface::Link)) {
+        if !matches!(metadata, Some(metadata::Interface::Base | metadata::Interface::Link
+            | metadata::Interface::Anchor | metadata::Interface::Area)) {
             accessor("href", el_get_href, Some(el_set_href))?;
         }
         if !matches!(metadata, Some(metadata::Interface::Embed | metadata::Interface::IFrame | metadata::Interface::Frame
@@ -894,7 +896,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
 
         if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame | metadata::Interface::Applet
-            | metadata::Interface::Form | metadata::Interface::Button | metadata::Interface::Fieldset | metadata::Interface::Output)) {
+            | metadata::Interface::Form | metadata::Interface::Button | metadata::Interface::Fieldset
+            | metadata::Interface::Output | metadata::Interface::Anchor | metadata::Interface::Map)) {
             accessor("name", el_get_name, Some(el_set_name))?;
         }
         if is_form {
@@ -904,7 +907,8 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("type", el_get_fieldset_type, None)?;
         } else if !is_textarea && !is_select && !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
             | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button
-            | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::Script | metadata::Interface::Output)) {
+            | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::Script
+            | metadata::Interface::Output | metadata::Interface::Anchor | metadata::Interface::Area)) {
             accessor("type", el_get_type, Some(el_set_type))?;
         }
         if host.doc.borrow().template_content(node).is_some() {
@@ -1937,9 +1941,6 @@ fn el_set_disabled(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 
 fn el_get_href(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    if doc.is_html_element(cap.node, "a") || doc.is_html_element(cap.node, "area") {
-        return reflect_url(&doc, cap.node, "href");
-    }
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, "href").unwrap_or(""),
     )))
@@ -2023,20 +2024,19 @@ fn reflect_validation_flag(cap: &ElCap, args: &[JsValue], attribute: &str) -> Js
     Ok(JsValue::undefined())
 }
 
-fn base_uri(doc: &Document) -> JsValue {
+fn base_uri(doc: &Document) -> String {
     let fallback = doc.inherited_base_url.as_deref().or(doc.url.as_deref()).unwrap_or("about:blank");
     let parsed = donnatella_net::Url::parse(fallback).ok();
-    let uri = donnatella_render::resolve_document_base(doc, parsed.as_ref())
-        .map_or_else(|| fallback.to_owned(), |url| url.to_string());
-    JsString::from(uri).into()
+    donnatella_render::resolve_document_base(doc, parsed.as_ref())
+        .map_or_else(|| fallback.to_owned(), |url| url.to_string())
 }
 
 fn el_get_base_uri(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(base_uri(&cap.host.doc.borrow()))
+    Ok(JsString::from(base_uri(&cap.host.doc.borrow())).into())
 }
 
 fn doc_get_base_uri(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(base_uri(&cap.host.doc.borrow()))
+    Ok(JsString::from(base_uri(&cap.host.doc.borrow())).into())
 }
 
 fn reflect_url(doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsValue> {
