@@ -899,3 +899,27 @@ fn logical_box_properties_follow_axes_and_cascade_with_physical_properties() {
     assert_eq!(value("vertical", "margin-right"), Some("5px"));
     assert_eq!(value("vertical", "margin-left"), Some("7px"));
 }
+
+#[test]
+fn viewport_lengths_resolve_after_custom_properties_and_logical_sizing() {
+    let doc = donnatella_html::parse(
+        "<main style='--spacing: 10vmin'><div id=target style='block-size: 1000vh;          width: 25vw; margin-left: var(--spacing); padding-top: 5VMAX'></div></main>",
+    );
+    let target = doc.get_element_by_id("target").unwrap();
+    let engine = donnatella_css::StyleEngine::new();
+    engine.set_viewport_width(800.0);
+    engine.set_viewport_height(500.0);
+    let styles = engine.compute_all(&doc);
+    let style = &styles[&target];
+    assert_eq!(style.get("height"), Some("5000px"));
+    assert_eq!(style.get("width"), Some("200px"));
+    assert_eq!(style.get("margin-left"), Some("50px"));
+    assert_eq!(style.get("padding-top"), Some("40px"));
+    assert_eq!(style.get("--spacing"), Some("10vmin"));
+
+    engine.set_viewport_width(360.0);
+    engine.set_viewport_height(700.0);
+    let styles = engine.compute_all(&doc);
+    assert_eq!(styles[&target].get("height"), Some("7000px"));
+    assert_eq!(styles[&target].get("margin-left"), Some("36px"));
+}

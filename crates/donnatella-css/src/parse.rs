@@ -52,6 +52,20 @@ pub fn parse_aspect_ratio(tokens: &[Token]) -> Option<AspectRatio> {
     Some(AspectRatio { auto, ratio })
 }
 
+pub(crate) fn viewport_length(
+    value: f64, unit: &str, width: Option<f64>, height: Option<f64>,
+) -> Option<f64> {
+    let base = match unit.to_ascii_lowercase().as_str() {
+        "vw" => width?,
+        "vh" => height?,
+        "vmin" => width?.min(height?),
+        "vmax" => width?.max(height?),
+        _ => return None,
+    };
+    let pixels = value / 100.0 * base;
+    pixels.is_finite().then_some(pixels)
+}
+
 /// A CSS length with its unit; `Percent` is resolved by the caller against
 /// the relevant base (containing block width for width/margins, font size
 /// for line-height, etc.).

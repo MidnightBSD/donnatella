@@ -326,6 +326,35 @@ impl StyleEngine {
         scopes
     }
 
+    fn resolve_viewport_lengths(&self, style: &mut ComputedStyle) {
+        let (width, height) = (self.viewport_width.get(), self.viewport_height.get());
+        if width.is_none() && height.is_none() {
+            return;
+        }
+        for (name, value) in &mut style.props {
+            // Custom property tokens are inherited as authored and resolved
+            // in the declaration that uses them.
+            if name.starts_with("--") || !value.as_bytes().windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case(&b'v') && matches!(pair[1].to_ascii_lowercase(), b'w' | b'h' | b'm')
+            }) {
+                continue;
+            }
+            let mut tokens = Tokenizer::tokenize(value);
+            let mut changed = false;
+            for token in &mut tokens {
+                if let Token::Dimension(amount, unit) = token {
+                    if let Some(px) = crate::parse::viewport_length(*amount, unit, width, height) {
+                        *token = Token::Dimension(px, "px".into());
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                *value = tokens_to_string(&tokens);
+            }
+        }
+    }
+
     /// Compute styles for every element in the document, in document order
     /// (so parents are resolved before children for inheritance).
     pub fn compute_all(&self, doc: &Document) -> BTreeMap<NodeId, ComputedStyle> {
@@ -505,6 +534,7 @@ impl StyleEngine {
                 ruby_inline_flows.insert(el);
             }
             apply_logical_box_properties(&mut cs, &matched, parent_style);
+            self.resolve_viewport_lengths(&mut cs);
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             compute_font_size(&mut cs, parent_style, root_px);
@@ -558,6 +588,7 @@ impl StyleEngine {
                                 | "font-style" | "font-weight" | "quotes" | "counter-reset" | "counter-increment" | "counter-set"
                         ) && !matches!(value.to_ascii_lowercase().as_str(), "inherit" | "unset")
                     });
+                    self.resolve_viewport_lengths(&mut pcs);
                     pseudo_out.insert((el, pe), pcs);
                     continue;
                 }
@@ -566,6 +597,7 @@ impl StyleEngine {
                     resolve_variables(&mut pcs.props, None);
                     resolve_inherited_keywords(&mut pcs, None);
                     apply_logical_box_properties(&mut pcs, &ms, None);
+                    self.resolve_viewport_lengths(&mut pcs);
                     compute_font_size(&mut pcs, None, root_px);
                     pseudo_out.insert((el, pe), pcs);
                     continue;
@@ -592,6 +624,7 @@ impl StyleEngine {
                     false,
                 );
                 apply_logical_box_properties(&mut pcs, &ms, element_style);
+                self.resolve_viewport_lengths(&mut pcs);
                 compute_font_size(&mut pcs, element_style, root_px);
                 if let Some(el_cs) = element_style {
                     for (k, v) in &el_cs.props {

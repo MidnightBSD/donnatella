@@ -116,13 +116,10 @@ fn parse_srcset(mut input: &str) -> Vec<Candidate<'_>> {
 
 fn source_length(tokens: &[Token], viewport: ImageViewport) -> Option<f64> {
     let length = match tokens {
-        [Token::Dimension(value, unit)] => match unit.to_ascii_lowercase().as_str() {
-            "vw" => value * viewport.width / 100.0,
-            "vh" => value * viewport.height? / 100.0,
-            "vmin" => value * viewport.width.min(viewport.height?) / 100.0,
-            "vmax" => value * viewport.width.max(viewport.height?) / 100.0,
-            _ => parse_length_raw(tokens)?.to_px(16.0, 16.0, None),
-        },
+        [Token::Dimension(value, unit)] => {
+            crate::parse::viewport_length(*value, unit, Some(viewport.width), viewport.height)
+                .or_else(|| parse_length_raw(tokens).map(|length| length.to_px(16.0, 16.0, None)))?
+        }
         [Token::Number(0.0)] => 0.0,
         _ => return None,
     };

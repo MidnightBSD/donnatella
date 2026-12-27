@@ -259,6 +259,11 @@ updating it takes a `cargo update -p psl` and a rebuild.
   tall as its width. The browser passes the scrolled-window's visible
   height; the paint surface is sized to `content_height()` so content
   overflowing a `height:100%` root still renders.
+- **Viewport units**. The cascade resolves `vw`, `vh`, `vmin`, and `vmax`
+  against the supplied CSS viewport dimensions. These units work in inline
+  and stylesheet declarations, including logical sizes and values supplied
+  through custom properties. Tests cover changing both viewport dimensions
+  and resolving the new lengths.
 - **Cookies + Web Storage** (new crate `donnatella-storage`, sqlite3):
   RFC 6265-style jar (Domain/Path/Expires/Max-Age/Secure/HttpOnly/SameSite,
   domain- and path-matching, expiry, `Cookie:` request headers, redirect
