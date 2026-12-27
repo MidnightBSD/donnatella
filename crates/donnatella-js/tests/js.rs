@@ -613,6 +613,107 @@ fn pinned_wpt_table_span_idl_assertions() {
 }
 
 #[test]
+#[ignore = "set DONNATELLA_WPT_TABLE_ELEMENT_DIR to the pinned the-table-element directory"]
+fn pinned_wpt_table_child_operations() {
+    let root = std::path::PathBuf::from(std::env::var_os("DONNATELLA_WPT_TABLE_ELEMENT_DIR").unwrap());
+    for (file, expected_min) in [("caption-methods.html", 13), ("createTBody.html", 0), ("tHead.html", 2), ("tFoot.html", 1)] {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        let script = source.rsplit_once("<script>").unwrap().1.split("</script>").next().unwrap();
+        let mut engine = engine_with(&source);
+        let shim = r#"
+          var failures = [], passed = 0;
+          function assert_equals(a, b) { if (a !== b) throw Error('not equal: ' + a + ' / ' + b); }
+          function assert_not_equals(a, b) { if (a === b) throw Error('unexpected equality'); }
+          function assert_true(a) { if (!a) throw Error('not true'); }
+          function assert_array_equals(a, b) {
+            if (a.length !== b.length) throw Error('wrong array length');
+            for (let i = 0; i < b.length; i++) assert_equals(a[i], b[i]);
+          }
+          function assert_throws_js(type, f) {
+            try { f(); } catch (e) { if (e instanceof type) return; throw e; }
+            throw Error('missing exception');
+          }
+          function assert_throws_dom(name, f) {
+            try { f(); } catch (e) { if (e.name === name) return; throw e; }
+            throw Error('missing DOM exception');
+          }
+          function test(f, name) {
+            try { f(); passed++; } catch (e) { failures.push(name + ': ' + e); }
+          }
+          function promise_test() {}
+        "#;
+        let value = engine.eval(&format!("{shim}\n{script}\npassed + ' passed; ' + failures.join('; ');")).unwrap();
+        let report = value.as_string().unwrap().to_std_string_escaped();
+        println!("{file}: {report}");
+        let count: usize = report.split(' ').next().unwrap().parse().unwrap();
+        assert!(count >= expected_min, "WPT passing count regressed: {file}: {report}");
+    }
+}
+
+#[test]
+fn table_caption_sections_and_bodies_follow_tree_mutations() {
+    let mut e = engine_with("");
+    let result = e.eval(r#"
+      (() => {
+        const table = document.createElement('table'), rows = table.rows, bodies = table.tBodies;
+        const foot = table.createTFoot();
+        const body = table.createTBody();
+        const head = table.createTHead();
+        const caption = table.createCaption();
+        if (table.children[0] !== caption || table.children[1] !== head ||
+            table.children[2] !== foot || table.children[3] !== body) return false;
+        if (table.createCaption() !== caption || table.createTHead() !== head ||
+            table.createTFoot() !== foot || bodies[0] !== body) return false;
+        const added = table.createTBody();
+        if (bodies.length !== 2 || bodies[1] !== added) return false;
+        const r = added.insertRow();
+        if (rows.length !== 1 || rows[0] !== r) return false;
+        const replacement = document.createElement('caption');
+        table.caption = replacement;
+        if (caption.parentNode !== null || table.caption !== replacement ||
+            table.firstChild !== replacement) return false;
+        table.caption = replacement;
+        const other = document.createElement('table'), newHead = other.createTHead();
+        table.tHead = newHead;
+        if (head.parentNode !== null || other.tHead !== null || table.tHead !== newHead) return false;
+        let wrong = false, hierarchy = false;
+        try { table.tHead = document.createElement('div'); } catch (e) { wrong = e.name === 'TypeError'; }
+        try { table.tHead = body; } catch (e) { hierarchy = e.name === 'HierarchyRequestError'; }
+        const outer = document.createElement('caption'); outer.appendChild(table);
+        let cycle = false;
+        try { table.caption = outer; } catch (e) { cycle = e.name === 'HierarchyRequestError'; }
+        table.tHead = null; table.deleteTFoot(); table.deleteCaption();
+        return wrong && hierarchy && cycle && table.tHead === null && table.tFoot === null &&
+          table.caption === null && rows === table.rows && bodies === table.tBodies && rows[0] === r;
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
+fn xhtml_table_operations_use_html_namespace_and_ignore_foreign_children() {
+    let mut doc = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><body><table id='t'/></body></html>").unwrap();
+    let table = doc.get_element_by_id("t").unwrap();
+    let foreign = doc.create_element("caption", donnatella_dom::Namespace::Other("urn:foreign".into()));
+    doc.set_attribute(foreign, "id", "foreign");
+    doc.append_child(table, foreign);
+    let mut e = donnatella_js::JsEngine::new(doc).unwrap();
+    let result = e.eval(r#"
+      (() => {
+        const t = document.getElementById('t'), foreign = document.getElementById('foreign');
+        if (t.caption !== null) return false;
+        t.deleteCaption();
+        const caption = t.createCaption(), body = t.createTBody();
+        let wrong = false;
+        try { t.caption = foreign; } catch (e) { wrong = e.name === 'TypeError'; }
+        return wrong && caption instanceof HTMLTableCaptionElement && t.firstChild === caption &&
+          foreign.parentNode === t && body instanceof HTMLTableSectionElement && t.tBodies[0] === body;
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn table_rows_and_cells_are_live_in_table_order() {
     let mut e = engine_with(
         "<table id='outer'><tfoot><tr id='foot'><td>footer</td></tr></tfoot>

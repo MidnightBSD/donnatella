@@ -756,8 +756,16 @@ IDL span assertions from the pinned WPT column and row span fixtures pass
 under a minimal assertion shim; their geometry assertions were not run.
 Native
 `HTMLCollection` branding and enumeration, the placement of existing
-collection and mutation operations on the prototypes, and the table
-caption, head, foot, and body creation and replacement APIs remain open.
+collection and mutation operations on the prototypes remain open. Table
+caption, head, and foot properties support creation, replacement and
+deletion, and `createTBody()` inserts after the last direct body. These
+operations preserve live collections and reject cyclic insertion; moving
+nodes across different documents is not implemented. Under a minimal WPT
+assertion shim, 13/17 synchronous caption tests, 2/3 head tests and 1/2
+foot tests pass; the others require `createElementNS`. Body tests also need
+the missing element `localName`, `namespaceURI`, and `prefix` bindings;
+their ordering is covered by focused HTML and XHTML tests. The asynchronous
+cross-document caption test was not run.
 
 ### Table accessibility
 

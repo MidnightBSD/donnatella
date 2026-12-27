@@ -1,6 +1,6 @@
 //! HTML table collections and index-based edits.
 
-use super::{arg_string, nf, node_to_js, ElCap, JsResult2};
+use super::{arg_string, nf, node_to_js, ElCap, ElementData, JsResult2};
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::{builtins::JsProxy, JsObject};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
@@ -54,6 +54,11 @@ pub(super) fn install(
             .build();
         object.define_property_or_throw(js_string!(name), descriptor, ctx)
     };
+    let writable_accessor = |name, get, set, ctx: &mut Context| {
+        let descriptor = PropertyDescriptor::builder()
+            .get(function(get, ctx)).set(function(set, ctx)).configurable(true).build();
+        object.define_property_or_throw(js_string!(name), descriptor, ctx)
+    };
     let method = |name, binding, ctx: &mut Context| {
         object.create_data_property_or_throw(js_string!(name), function(binding, ctx), ctx)
     };
@@ -69,6 +74,15 @@ pub(super) fn install(
         TablePart::Table | TablePart::Section => {
             let kind = if matches!(part, TablePart::Table) {
                 collection("tBodies", Collection::Bodies, ctx)?;
+                writable_accessor("caption", get_caption, set_caption, ctx)?;
+                writable_accessor("tHead", get_head, set_head, ctx)?;
+                writable_accessor("tFoot", get_foot, set_foot, ctx)?;
+                for (name, binding) in [
+                    ("createCaption", create_caption as Binding), ("deleteCaption", delete_caption),
+                    ("createTHead", create_head), ("deleteTHead", delete_head),
+                    ("createTFoot", create_foot), ("deleteTFoot", delete_foot),
+                    ("createTBody", create_body),
+                ] { method(name, binding, ctx)?; }
                 Collection::TableRows
             } else {
                 Collection::SectionRows
@@ -89,6 +103,109 @@ pub(super) fn install(
         }
     }
     Ok(())
+}
+
+fn table_child(doc: &Document, table: NodeId, tag: &str) -> Option<NodeId> {
+    doc.children(table).iter().copied().find(|&node| html_name(doc, node) == Some(tag))
+}
+
+fn hierarchy_error(ctx: &mut Context) -> JsResult2<JsValue> {
+    let error = JsNativeError::typ().with_message("invalid table child").into_opaque(ctx);
+    error.set(js_string!("name"), js_string!("HierarchyRequestError"), true, ctx)?;
+    error.set(js_string!("code"), 3, true, ctx)?;
+    Err(JsError::from_opaque(error.into()))
+}
+
+fn get_table_child(cap: &ElCap, ctx: &mut Context, tag: &str) -> JsResult2<JsValue> {
+    let node = table_child(&cap.host.doc.borrow(), cap.node, tag);
+    match node { Some(node) => node_to_js(&cap.host, node, ctx), None => Ok(JsValue::null()) }
+}
+
+fn insert_table_child(doc: &mut Document, table: NodeId, child: NodeId, tag: &str) {
+    let before = match tag {
+        "caption" => doc.children(table).first().copied(),
+        "thead" => doc.children(table).iter().copied().find(|&node| {
+            doc.is_element(node) && !matches!(html_name(doc, node), Some("caption" | "colgroup"))
+        }),
+        "tbody" => {
+            let children = doc.children(table);
+            children.iter().rposition(|&node| html_name(doc, node) == Some("tbody"))
+                .and_then(|index| children.get(index + 1).copied())
+        }
+        _ => None,
+    };
+    // insertBefore(node, node) is a no-op; the arena insertion primitive
+    // otherwise detaches the reference before locating it.
+    if before != Some(child) { doc.insert_before(table, child, before); }
+}
+
+fn create_table_child(cap: &ElCap, ctx: &mut Context, tag: &str) -> JsResult2<JsValue> {
+    let mut doc = cap.host.doc.borrow_mut();
+    if tag != "tbody" {
+        if let Some(node) = table_child(&doc, cap.node, tag) {
+            drop(doc);
+            return node_to_js(&cap.host, node, ctx);
+        }
+    }
+    let child = doc.create_element(tag, Namespace::Html);
+    insert_table_child(&mut doc, cap.node, child, tag);
+    drop(doc);
+    cap.host.mark_dirty();
+    node_to_js(&cap.host, child, ctx)
+}
+
+fn delete_table_child(cap: &ElCap, tag: &str) -> JsResult2<JsValue> {
+    let mut doc = cap.host.doc.borrow_mut();
+    if let Some(node) = table_child(&doc, cap.node, tag) {
+        doc.remove_child(cap.node, node);
+        drop(doc);
+        cap.host.mark_dirty();
+    }
+    Ok(JsValue::undefined())
+}
+
+fn set_table_child(args: &[JsValue], cap: &ElCap, ctx: &mut Context, tag: &str) -> JsResult2<JsValue> {
+    let value = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    if value.is_null() || value.is_undefined() { return delete_table_child(cap, tag); }
+    let object = value.as_object().ok_or_else(|| JsNativeError::typ().with_message("Expected a table element"))?;
+    let data = object.downcast_ref::<ElementData>().ok_or_else(|| JsNativeError::typ().with_message("Expected a table element"))?;
+    if !std::rc::Rc::ptr_eq(&data.host, &cap.host) {
+        return Err(JsNativeError::typ().with_message("Cross-document adoption is not supported").into());
+    }
+    let child = data.node;
+    let mut doc = cap.host.doc.borrow_mut();
+    let name = html_name(&doc, child);
+    let right_interface = if tag == "caption" { name == Some("caption") }
+        else { matches!(name, Some("thead" | "tbody" | "tfoot")) };
+    if !right_interface { return Err(JsNativeError::typ().with_message("Expected a table element").into()); }
+    if name != Some(tag) { drop(doc); return hierarchy_error(ctx); }
+    let mut ancestor = Some(cap.node);
+    while let Some(node) = ancestor {
+        if node == child { drop(doc); return hierarchy_error(ctx); }
+        ancestor = doc.parent(node);
+    }
+    if let Some(old) = table_child(&doc, cap.node, tag) {
+        if old != child { doc.remove_child(cap.node, old); }
+    }
+    insert_table_child(&mut doc, cap.node, child, tag);
+    drop(doc);
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+macro_rules! table_child_bindings {
+    ($get:ident, $set:ident, $create:ident, $delete:ident, $tag:literal) => {
+        fn $get(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> { get_table_child(cap, ctx, $tag) }
+        fn $set(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> { set_table_child(args, cap, ctx, $tag) }
+        fn $create(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> { create_table_child(cap, ctx, $tag) }
+        fn $delete(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> { delete_table_child(cap, $tag) }
+    };
+}
+table_child_bindings!(get_caption, set_caption, create_caption, delete_caption, "caption");
+table_child_bindings!(get_head, set_head, create_head, delete_head, "thead");
+table_child_bindings!(get_foot, set_foot, create_foot, delete_foot, "tfoot");
+fn create_body(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    create_table_child(cap, ctx, "tbody")
 }
 
 /// Install the stable live option collection exposed by HTMLDataListElement.
