@@ -69,5 +69,33 @@ fn range_track_uses_the_live_snapped_value_and_direction() {
     let range = control(&tree.root).unwrap();
     assert_eq!((range.width, range.height), (160.0, 16.0));
     assert_eq!(range.control_appearance.range_fraction, 0.75);
-    assert_eq!(range.range_track(), Some((range.x + 152.0, range.x + 8.0)));
+    let track = range.range_track().unwrap();
+    assert_eq!(track.start, [range.x + 152.0, range.y + 8.0]);
+    assert_eq!(track.end, [range.x + 8.0, range.y + 8.0]);
+
+    for (mode, direction, reversed) in [
+        ("vertical-rl", "ltr", false),
+        ("vertical-rl", "rtl", true),
+        ("vertical-lr", "ltr", false),
+        ("sideways-rl", "ltr", false),
+        ("sideways-lr", "ltr", true),
+        ("sideways-lr", "rtl", false),
+    ] {
+        let css = format!("body {{ writing-mode: {mode}; direction: {direction} }}");
+        let tree = build_and_layout(&doc, &css, 600.0, &MockMetrics);
+        let range = control(&tree.root).unwrap();
+        assert_eq!((range.width, range.height), (16.0, 129.0), "{mode} {direction}");
+        let track = range.range_track().unwrap();
+        let top = [range.x + 8.0, range.y + 8.0];
+        let bottom = [range.x + 8.0, range.y + 121.0];
+        assert_eq!((track.start, track.end), if reversed { (bottom, top) } else { (top, bottom) });
+        assert_eq!(track.position(track.start).unwrap().0, 0.0);
+        assert_eq!(track.position(track.end).unwrap().0, 1.0);
+    }
+
+    let tree = build_and_layout(&doc, "input { writing-mode: vertical-lr; inline-size: 90px;
+        max-inline-size: 70px; block-size: 10px; max-block-size: 8px; min-block-size: 15px }",
+        600.0, &MockMetrics);
+    let range = control(&tree.root).unwrap();
+    assert_eq!((range.width, range.height), (15.0, 70.0));
 }

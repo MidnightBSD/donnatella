@@ -510,20 +510,22 @@ fn paint_form_control(
     let accent = if disabled { (0.52, 0.52, 0.52) } else { (0.10, 0.45, 0.91) };
     let surface = if disabled { 0.93 } else { 1.0 };
 
-    if let Some((start, end)) = control.range_track() {
-        let center_y = y + h / 2.0;
-        let radius = control.range_thumb_radius();
-        let thumb = start + (end - start) * appearance.range_fraction;
+    if let Some(track) = control.range_track() {
+        let [start_x, start_y] = track.start;
+        let [end_x, end_y] = track.end;
+        let radius = track.radius;
+        let thumb_x = start_x + (end_x - start_x) * appearance.range_fraction;
+        let thumb_y = start_y + (end_y - start_y) * appearance.range_fraction;
         cr.set_line_width(radius.min(4.0));
         cr.set_source_rgb(0.74, 0.74, 0.74);
-        cr.move_to(start, center_y);
-        cr.line_to(end, center_y);
+        cr.move_to(start_x, start_y);
+        cr.line_to(end_x, end_y);
         cr.stroke().unwrap();
         cr.set_source_rgb(accent.0, accent.1, accent.2);
-        cr.move_to(start, center_y);
-        cr.line_to(thumb, center_y);
+        cr.move_to(start_x, start_y);
+        cr.line_to(thumb_x, thumb_y);
         cr.stroke().unwrap();
-        cr.arc(thumb, center_y, radius, 0.0, std::f64::consts::TAU);
+        cr.arc(thumb_x, thumb_y, radius, 0.0, std::f64::consts::TAU);
         cr.fill().unwrap();
         if focused {
             cr.rectangle(x - 1.0, y - 1.0, w + 2.0, h + 2.0);

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{Document, Namespace, NodeId};
 
 use crate::embedded::EmbeddedResponse;
@@ -1120,7 +1121,14 @@ impl FrameContent {
 
     fn child_position(&self, x: f64, y: f64) -> Option<[f64; 2]> {
         if !self.contains(x, y) { return None; }
+        self.child_point([x, y])
+    }
+
+    fn child_point(&self, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
         let [left, top, width, height] = self.slot.bounds;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
         Some([
             (x - left) * f64::from(self.image.width) / width + self.offset[0],
             (y - top) * f64::from(self.image.height) / height + self.offset[1],
@@ -1144,21 +1152,15 @@ impl FrameContent {
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
     }
 
-    pub(crate) fn range_position_at(&self, node: NodeId, x: f64) -> Option<(f64, f64)> {
-        let [left, _, width, _] = self.slot.bounds;
+    pub(crate) fn range_position_at(&self, node: NodeId, point: [f64; 2]) -> Option<(f64, f64)> {
         let control = crate::control_box(&self.tree.root, node)?;
-        let (start, end) = control.range_track()?;
-        if width <= 0.0 || start == end {
-            return None;
-        }
-        let cx = (x - left) * f64::from(self.image.width) / width + self.offset[0];
-        Some(((cx - start) / (end - start), control.range_thumb_radius() / (end - start).abs()))
+        control.range_track()?.position(self.child_point(point)?)
     }
 
-    pub(crate) fn range_rtl(&self, node: NodeId) -> bool {
+    pub(crate) fn range_start(&self, node: NodeId) -> PhysicalSide {
         crate::control_box(&self.tree.root, node)
-            .and_then(|control| control.range_track())
-            .is_some_and(|(start, end)| start > end)
+            .and_then(|control| control.control_appearance.range_start)
+            .unwrap_or(PhysicalSide::Left)
     }
 
     pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String, Vec<crate::embedded::NestedSource>)> {

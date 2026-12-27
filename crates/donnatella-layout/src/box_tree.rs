@@ -4,6 +4,7 @@
 mod ruby;
 
 use crate::counter_style::CounterStyles;
+use donnatella_css::logical::PhysicalSide;
 use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Tokenizer};
 use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind, DOCUMENT_NODE};
 use std::collections::BTreeMap;
@@ -952,6 +953,23 @@ pub struct ControlAppearance {
     pub placeholder: bool,
     /// Distance along a range track from the minimum to the maximum.
     pub range_fraction: f64,
+    pub range_start: Option<PhysicalSide>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RangeTrack {
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    pub radius: f64,
+}
+
+impl RangeTrack {
+    /// Returns the position and thumb radius in units of the track's length.
+    pub fn position(self, point: [f64; 2]) -> Option<(f64, f64)> {
+        let axis = usize::from(self.start[0] == self.end[0]);
+        let length = self.end[axis] - self.start[axis];
+        (length != 0.0).then(|| ((point[axis] - self.start[axis]) / length, self.radius / length.abs()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1152,19 +1170,25 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
-    /// Horizontal positions of a range thumb at its minimum and maximum.
-    pub fn range_track(&self) -> Option<(f64, f64)> {
-        if self.control_appearance.kind != ControlKind::Range || self.width <= 0.0 || self.height <= 0.0 {
+    pub fn range_track(&self) -> Option<RangeTrack> {
+        let side = self.control_appearance.range_start?;
+        if self.width <= 0.0 || self.height <= 0.0 {
             return None;
         }
-        let inset = self.range_thumb_radius();
-        let left = self.x + inset;
-        let right = self.x + self.width - inset;
-        Some(if self.props.direction == Direction::Rtl { (right, left) } else { (left, right) })
-    }
-
-    pub fn range_thumb_radius(&self) -> f64 {
-        self.width.min(self.height).min(16.0) / 2.0
+        let radius = self.width.min(self.height).min(16.0) / 2.0;
+        let center_x = self.x + self.width / 2.0;
+        let center_y = self.y + self.height / 2.0;
+        let left = [self.x + radius, center_y];
+        let right = [self.x + self.width - radius, center_y];
+        let top = [center_x, self.y + radius];
+        let bottom = [center_x, self.y + self.height - radius];
+        let (start, end) = match side {
+            PhysicalSide::Left => (left, right),
+            PhysicalSide::Right => (right, left),
+            PhysicalSide::Top => (top, bottom),
+            PhysicalSide::Bottom => (bottom, top),
+        };
+        Some(RangeTrack { start, end, radius })
     }
 
     pub fn paint_origin(&self) -> Option<NodeId> {
@@ -2797,6 +2821,7 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         disabled,
         placeholder,
         range_fraction: doc.input_range_fraction(node).unwrap_or(0.0),
+        range_start: None,
     };
     b.focused = !disabled && doc.has_attribute(node, "focused");
 }
@@ -3199,6 +3224,9 @@ fn build_children_with(
                     b.alt_text = Some(String::new());
                 } else if b.kind == BoxKind::Replaced && name != "img" && !loaded_object {
                     apply_control_appearance(doc, child, name, &mut b);
+                    if b.control_appearance.kind == ControlKind::Range {
+                        b.control_appearance.range_start = Some(style.inline_start());
+                    }
                 }
                 if loaded_object {
                     b.natural_size = images.replaced.get(&child).map(|&(w, h)| (f64::from(w), f64::from(h)));

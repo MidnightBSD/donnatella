@@ -3,6 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 use gtk4::gdk::Key;
@@ -37,7 +38,7 @@ pub(crate) enum Action {
     Key {
         node: NodeId,
         key: Key,
-        range_rtl: bool,
+        range_start: PhysicalSide,
     },
     Select {
         node: NodeId,
@@ -122,7 +123,7 @@ impl State {
             Action::RangeMove { id, position, released } => {
                 self.move_range(engine, id, position, released)
             }
-            Action::Key { node, key, range_rtl } if interactive(&engine.host.doc.borrow(), node) => {
+            Action::Key { node, key, range_start } if interactive(&engine.host.doc.borrow(), node) => {
                 let name = key_value(key);
                 let canceled = engine
                     .dispatch_keyboard_event(node, UiEvent::cancelable("keydown"), &name)
@@ -131,7 +132,7 @@ impl State {
                 let effect = if canceled {
                     Effect::None
                 } else {
-                    let (effect, edited) = self.key_default(engine, node, key, range_rtl);
+                    let (effect, edited) = self.key_default(engine, node, key, range_start);
                     suggest = edited;
                     effect
                 };
@@ -301,7 +302,7 @@ impl State {
             }
     }
 
-    fn key_default(&mut self, engine: &mut JsEngine, node: NodeId, key: Key, range_rtl: bool) -> (Effect, bool) {
+    fn key_default(&mut self, engine: &mut JsEngine, node: NodeId, key: Key, range_start: PhysicalSide) -> (Effect, bool) {
         let doc = engine.host.doc.borrow().clone();
         if !interactive(&doc, node) || is_disabled(&doc, node) {
             return (Effect::None, false);
@@ -349,7 +350,7 @@ impl State {
         }
         let previous = text.then(|| self.forms.current_value(&doc, node));
         let action = frames::form_control(&doc, node)
-            .then(|| child_key_default(&mut doc, &mut self.forms, node, key, range_rtl))
+            .then(|| child_key_default(&mut doc, &mut self.forms, node, key, range_start))
             .flatten();
         let changed = previous.is_some_and(|value| value != self.forms.current_value(&doc, node));
         let effect = action
@@ -523,7 +524,7 @@ mod tests {
             Action::Key {
                 node: field,
                 key: Key::x,
-                range_rtl: false,
+                range_start: PhysicalSide::Left,
             },
         );
         state.interact(
@@ -531,7 +532,7 @@ mod tests {
             Action::Key {
                 node: field,
                 key: Key::a,
-                range_rtl: false,
+                range_start: PhysicalSide::Left,
             },
         );
         assert!(matches!(
@@ -541,7 +542,7 @@ mod tests {
                     Action::Key {
                         node: field,
                         key: Key::Return,
-                        range_rtl: false,
+                        range_start: PhysicalSide::Left,
                     }
                 )
                 .effect,
@@ -641,7 +642,7 @@ mod tests {
         assert!(engine.eval("seen.join() === 'input8,input10'").unwrap().to_boolean());
         state.interact(&mut engine, Action::RangeMove { id: 2, position: None, released: true });
         for key in [Key::Down, Key::Right] {
-            state.interact(&mut engine, Action::Key { node, key, range_rtl: true });
+            state.interact(&mut engine, Action::Key { node, key, range_start: PhysicalSide::Right });
         }
         assert!(engine.eval("r.value === '8' && r.defaultValue === '6' && seen.join() === 'input8,input10,change10,input8,change8'")
             .unwrap().to_boolean());

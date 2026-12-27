@@ -3029,9 +3029,14 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     } else {
         b.props.height.and_then(|h| definite(h, l.containing_height))
     };
+    let limit = |length: Option<Length>, base| length.and_then(|v| definite(v, base));
     let control_size = match b.control_appearance.kind {
         ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => Some((13.0, 13.0)),
-        ControlKind::Range => Some((129.0, 16.0)),
+        ControlKind::Range => Some(match b.control_appearance.range_start {
+            Some(donnatella_css::logical::PhysicalSide::Top | donnatella_css::logical::PhysicalSide::Bottom) =>
+                (16.0, 129.0),
+            _ => (129.0, 16.0),
+        }),
         ControlKind::Textarea { cols, rows } => {
             let char_width = l.metrics.text_width("0", &b.props.font);
             Some((char_width * f64::from(cols) + 8.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0))
@@ -3069,7 +3074,17 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         }
     };
     if let Some((width, height)) = control_size {
-        return (css_w.unwrap_or(width), css_h.unwrap_or(height));
+        let width = css_w.unwrap_or(width);
+        let height = css_h.unwrap_or(height);
+        if b.control_appearance.kind == ControlKind::Range {
+            return (
+                width.min(limit(b.props.max_width, width_base).unwrap_or(f64::INFINITY))
+                    .max(limit(b.props.min_width, width_base).unwrap_or(0.0)),
+                height.min(limit(b.props.max_height, l.containing_height).unwrap_or(f64::INFINITY))
+                    .max(limit(b.props.min_height, l.containing_height).unwrap_or(0.0)),
+            );
+        }
+        return (width, height);
     }
     let attr = |value: f64| (value > 0.0).then_some(value);
     let attr_w = b.attr_size.and_then(|(w, _)| attr(w));
@@ -3090,7 +3105,6 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         .unwrap_or(natural_h);
 
     // min/max constraints; an unspecified other side keeps the aspect ratio
-    let limit = |length: Option<Length>, base| length.and_then(|v| definite(v, base));
     let max_w = limit(b.props.max_width, width_base).unwrap_or(f64::INFINITY);
     let min_w = limit(b.props.min_width, width_base).unwrap_or(0.0);
     let constrained = w.min(max_w).max(min_w);

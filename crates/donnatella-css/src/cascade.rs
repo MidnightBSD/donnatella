@@ -41,6 +41,10 @@ impl ComputedStyle {
         self.axes(None).physical(name)
     }
 
+    pub fn inline_start(&self) -> logical::PhysicalSide {
+        self.axes(None).inline_start()
+    }
+
     fn axes(&self, parent: Option<&Self>) -> logical::Axes {
         let value = |name| self.props.get(name)
             .or_else(|| parent.and_then(|parent| parent.props.get(name)))

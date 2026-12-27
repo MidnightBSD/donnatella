@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
+use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{Document, NodeId};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, default_submitter, dialog_submission, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
@@ -1189,7 +1190,7 @@ fn make_tab(
             page.borrow_mut().divider_drag = None;
             dialog_input::release(&page, x, y);
             if let Some(widget) = widget.upgrade() {
-                move_range_pointer(&page, &widget, x, true);
+                move_range_pointer(&page, &widget, [x, y], true);
                 widget.set_cursor_from_name(None);
             }
         }
@@ -3005,7 +3006,7 @@ enum RangeEdit {
 
 pub(crate) struct RangePointer {
     id: u64,
-    x: f64,
+    point: [f64; 2],
     pressed: bool,
     drag: Option<RangeDrag>,
     child: Option<ChildRangePointer>,
@@ -3074,21 +3075,17 @@ fn begin_range_pointer(
     page: &Rc<RefCell<PageState>>,
     doc: &mut Document,
     node: NodeId,
-    press_x: f64,
+    press: [f64; 2],
     pointer: u64,
 ) {
-    let Some((start, end, radius)) = with_control_box(page, node, |b| {
-        b.range_track().map(|(start, end)| (start, end, b.range_thumb_radius()))
-    }).flatten() else { return };
-    if start == end {
-        return;
-    }
+    let Some(track) = with_control_box(page, node, |b| b.range_track()).flatten() else { return };
+    let Some((position, radius)) = track.position(press) else { return };
     let mut state = page.borrow_mut();
     let current = state.range_pointer.as_ref().filter(|current| current.id == pointer);
-    let x = current.map_or(press_x, |current| current.x);
-    let position = |x| (x - start) / (end - start);
-    let Some(mut drag) = start_range_drag(doc, &mut state.forms, node, position(press_x), position(x),
-        radius / (end - start).abs()) else { return };
+    let point = current.map_or(press, |current| current.point);
+    let Some((current_position, _)) = track.position(point) else { return };
+    let Some(mut drag) = start_range_drag(doc, &mut state.forms, node, position, current_position,
+        radius) else { return };
     if let Some(current) = state.range_pointer.as_mut().filter(|current| current.id == pointer && current.pressed) {
         current.drag = Some(drag);
     } else {
@@ -3096,29 +3093,29 @@ fn begin_range_pointer(
     }
 }
 
-fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, released: bool) -> bool {
+fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f64; 2], released: bool) -> bool {
     let (drag, child, id, moved) = {
         let mut state = page.borrow_mut();
         let Some(pointer) = state.range_pointer.as_mut().filter(|pointer| pointer.pressed) else {
             return false;
         };
-        let moved = pointer.x != x;
-        pointer.x = x;
+        let moved = pointer.point != point;
+        pointer.point = point;
         pointer.pressed = !released;
         let drag = if released { pointer.drag.take() } else { pointer.drag };
         let child = if released { pointer.child.take() } else { pointer.child.clone() };
         (drag, child, pointer.id, moved)
     };
     if let Some(child) = child {
-        move_child_range_pointer(page, widget, child, id, moved.then_some(x), released);
+        move_child_range_pointer(page, widget, child, id, moved.then_some(point), released);
         return true;
     }
     let Some(mut drag) = drag else { return false };
     let track = with_control_box(page, drag.node, |b| b.range_track()).flatten();
     let changed = with_document(page, |doc| {
         let mut state = page.borrow_mut();
-        let position = track.filter(|(start, end)| moved && start != end)
-            .map(|(start, end)| (x - start) / (end - start));
+        let position = track.filter(|_| moved).and_then(|track| track.position(point))
+            .map(|(position, _)| position);
         let changed = update_range_drag(doc, &mut state.forms, &mut drag, position, released);
         if !released {
             if let Some(pointer) = &mut state.range_pointer {
@@ -3162,7 +3159,7 @@ fn adjust_range(doc: &mut Document, forms: &mut FormState, node: NodeId, edit: R
 }
 
 fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4::gdk::Key) -> bool {
-    if range_key_edit(key, false).is_none() {
+    if range_key_edit(key, PhysicalSide::Left).is_none() {
         return false;
     }
     let changed = with_document(page, |doc| {
@@ -3170,9 +3167,9 @@ fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4
         if !doc.is_input_type(node, "range") || is_disabled(doc, node) {
             return None;
         }
-        let rtl = with_control_box(page, node, |b| b.range_track().is_some_and(|(min, max)| min > max))
-            .unwrap_or(false);
-        let edit = range_key_edit(key, rtl)?;
+        let side = with_control_box(page, node, |b| b.control_appearance.range_start)
+            .flatten().unwrap_or(PhysicalSide::Left);
+        let edit = range_key_edit(key, side)?;
         let mut state = page.borrow_mut();
         let changed = adjust_range(doc, &mut state.forms, node, edit);
         if changed {
@@ -3186,7 +3183,7 @@ fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4
     changed.is_some()
 }
 
-fn range_key_edit(key: gtk4::gdk::Key, rtl: bool) -> Option<RangeEdit> {
+fn range_key_edit(key: gtk4::gdk::Key, side: PhysicalSide) -> Option<RangeEdit> {
     use gtk4::gdk::Key;
     Some(match key {
         Key::Home => RangeEdit::Fraction(0.0),
@@ -3194,7 +3191,12 @@ fn range_key_edit(key: gtk4::gdk::Key, rtl: bool) -> Option<RangeEdit> {
         Key::Page_Down => RangeEdit::Step { down: true, count: 10 },
         Key::Page_Up => RangeEdit::Step { down: false, count: 10 },
         Key::Up | Key::Down | Key::Left | Key::Right => RangeEdit::Step {
-            down: key == Key::Down || key == Key::Left && !rtl || key == Key::Right && rtl,
+            down: match key {
+                Key::Up => side == PhysicalSide::Top,
+                Key::Down => side != PhysicalSide::Top,
+                Key::Left => side != PhysicalSide::Right,
+                _ => side == PhysicalSide::Right,
+            },
             count: 1,
         },
         _ => return None,
@@ -3856,7 +3858,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let focus = control.map(|(node, _)| node).or_else(|| frame.link_node(hit));
         let coordinates = control.map_or((0, 0), |(_, coordinates)| coordinates);
         let range = if control.is_some_and(|(node, _)| hit == node) {
-            frame.range_position_at(hit, x).map(|(position, thumb_radius)| {
+            frame.range_position_at(hit, [x, y]).map(|(position, thumb_radius)| {
                 child_pointer = Some(ChildRangePointer {
                     source, node: hit, token: frame.document_token.clone(), local: None,
                 });
@@ -3881,7 +3883,7 @@ fn offer_child_key(page: &Rc<RefCell<PageState>>, source: frames::Focus, key: gt
     offer_child_interaction(page, source, |state, frame| {
         if !state.child_was_presented(frame) { return None; }
         let node = state.focused_node(source.node())?;
-        Some(child_events::Action::Key { node, key, range_rtl: frame.range_rtl(node) })
+        Some(child_events::Action::Key { node, key, range_start: frame.range_start(node) })
     })
 }
 
@@ -3890,10 +3892,10 @@ fn move_child_range_pointer(
     widget: &WebView,
     mut child: ChildRangePointer,
     id: u64,
-    x: Option<f64>,
+    point: Option<[f64; 2]>,
     released: bool,
 ) {
-    if x.is_none() && !released {
+    if point.is_none() && !released {
         return;
     }
     let source = child.source;
@@ -3905,7 +3907,7 @@ fn move_child_range_pointer(
                 return;
             }
             let Some(frame) = state.child_mut(source.node()) else { return };
-            let position = x.and_then(|x| frame.range_position_at(child.node, x)).map(|(position, _)| position);
+            let position = point.and_then(|point| frame.range_position_at(child.node, point)).map(|(position, _)| position);
             let mut doc = frame.document.clone();
             frame.forms.apply_to_snapshot(&mut doc, false);
             update_range_drag(&mut doc, &mut frame.forms, &mut drag, position, released)
@@ -3924,7 +3926,7 @@ fn move_child_range_pointer(
             if !state.has_child_document(source.node(), &child.token) {
                 return None;
             }
-            let position = x.and_then(|x| frame.range_position_at(child.node, x)).map(|(position, _)| position);
+            let position = point.and_then(|point| frame.range_position_at(child.node, point)).map(|(position, _)| position);
             Some(child_events::Action::RangeMove { id, position, released })
         });
     }
@@ -4033,20 +4035,20 @@ fn child_control_key(page: &Rc<RefCell<PageState>>, focus: frames::Focus, key: g
     }
     let node = state.focused_control(focus.node())?;
     let frame = state.child_mut(focus.node())?;
-    let range_rtl = frame.range_rtl(node);
+    let range_start = frame.range_start(node);
     let mut doc = frame.document.clone();
     if doc.is_input_type(node, "range") {
         frame.forms.apply_to_snapshot(&mut doc, false);
     }
-    let action = child_key_default(&mut doc, &mut frame.forms, node, key, range_rtl);
+    let action = child_key_default(&mut doc, &mut frame.forms, node, key, range_start);
     frame.forms.focus = None;
     action
 }
 
-fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, key: gtk4::gdk::Key, range_rtl: bool) -> Option<ControlAction> {
+fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, key: gtk4::gdk::Key, range_start: PhysicalSide) -> Option<ControlAction> {
     use gtk4::gdk::Key;
     if doc.is_input_type(node, "range") && !is_disabled(doc, node) {
-        if let Some(edit) = range_key_edit(key, range_rtl) {
+        if let Some(edit) = range_key_edit(key, range_start) {
             if adjust_range(doc, forms, node, edit) {
                 forms.commit_range_edit(doc, node);
             }
@@ -4089,7 +4091,7 @@ fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64,
     let frame = state.child(focus.node())?;
     let (node, coordinates) = frame.control_at(x, y)?;
     let range = (frame.hit_at(x, y) == Some(node))
-        .then(|| frame.range_position_at(node, x)).flatten();
+        .then(|| frame.range_position_at(node, [x, y])).flatten();
     state.select_element(focus.node(), node);
     let frame = state.child_mut(focus.node())?;
     let mut doc = frame.document.clone();
@@ -4323,7 +4325,7 @@ fn handle_click(
         let mut state = page.borrow_mut();
         state.pointer_sequence += 1;
         let id = state.pointer_sequence;
-        state.range_pointer = Some(RangePointer { id, x, pressed: true, drag: None, child: None });
+        state.range_pointer = Some(RangePointer { id, point: [x, y], pressed: true, drag: None, child: None });
         id
     };
     title_tooltip::dismiss_keyboard(page);
@@ -4449,7 +4451,7 @@ fn click_default(
             let image_coordinates = control_rect(page, control)
                 .map_or((0, 0), |(left, top, _, _)| ((x - left).max(0.0) as u32, (y - top).max(0.0) as u32));
             if hit == control {
-                begin_range_pointer(page, doc, control, x, pointer);
+                begin_range_pointer(page, doc, control, [x, y], pointer);
             }
             let mut state = page.borrow_mut();
             return activate_control(doc, &mut state.forms, control, image_coordinates);
@@ -4485,7 +4487,7 @@ fn click_default(
 
 /// Hover: show the link target in the status bar.
 fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, status: &Label) {
-    if move_range_pointer(page, widget, x, false) {
+    if move_range_pointer(page, widget, [x, y], false) {
         return;
     }
     if drag_frame_divider(page, widget, x, y) {

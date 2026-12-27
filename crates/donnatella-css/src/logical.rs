@@ -1,14 +1,14 @@
 //! Physical mappings for logical box sizes and margins.
 
-#[derive(Clone, Copy)]
-enum Side {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysicalSide {
     Top,
     Right,
     Bottom,
     Left,
 }
 
-impl Side {
+impl PhysicalSide {
     fn margin(self) -> &'static str {
         match self {
             Self::Top => "margin-top",
@@ -21,14 +21,14 @@ impl Side {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Axes {
-    block: [Side; 2],
-    inline: [Side; 2],
+    block: [PhysicalSide; 2],
+    inline: [PhysicalSide; 2],
     vertical: bool,
 }
 
 impl Axes {
     pub(crate) fn new(writing_mode: &str, direction: &str) -> Self {
-        use Side::{Bottom, Left, Right, Top};
+        use PhysicalSide::{Bottom, Left, Right, Top};
         let (block, mut inline, vertical) = match writing_mode {
             "vertical-rl" | "sideways-rl" => ([Right, Left], [Top, Bottom], true),
             "vertical-lr" => ([Left, Right], [Top, Bottom], true),
@@ -39,6 +39,10 @@ impl Axes {
             inline.reverse();
         }
         Self { block, inline, vertical }
+    }
+
+    pub(crate) fn inline_start(self) -> PhysicalSide {
+        self.inline[0]
     }
 
     pub(crate) fn physical(self, name: &str) -> Option<&'static str> {

@@ -1513,8 +1513,9 @@ matched 23. Both new matches cover border gaps.
   passed. The datetime-local fixture passed with an explicit element
   lookup in place of an unsupported window global named by element ID.
   GTK verified that assigning a UTC leap-day Date and stepping once
-  submitted March 1. Range inputs paint a horizontal track and thumb
-  from the live value, with the minimum on the right in RTL. In the
+  submitted March 1. Range inputs paint along the CSS inline axis, with
+  the minimum at inline start. This honors horizontal, vertical, and
+  sideways writing modes, direction, and logical size limits. In the
   top-level browser view, track clicks, thumb drags, and keyboard
   adjustments snap to the allowed step. GTK verified the submitted
   value and the event sequence for pointer and arrow-key adjustments.
@@ -1522,8 +1523,13 @@ matched 23. Both new matches cover border gaps.
   `change` on release when the final value differs from the starting
   value. GTK verified thumb drags, arrow-key adjustments, and form
   submission in scripted and sandboxed iframes and in an HTML 4
-  frameset. The scripted fixtures verified the event sequence. Vertical
-  range controls and native date pickers remain open.
+  frameset. The scripted fixtures verified the event sequence. GTK
+  also verified vertical dragging, keyboard adjustment, and form
+  submission with both directions, including inside an iframe. All 13
+  pinned native range reftest comparisons passed. Both logical sizing
+  fixtures passed their five writing-mode cases after using an explicit
+  element lookup and clearing the style attribute between cases.
+  Native date pickers remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit
   empty target uses the current tab. GET and POST can open a new tab or
