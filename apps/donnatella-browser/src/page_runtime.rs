@@ -714,6 +714,35 @@ mod tests {
     }
 
     #[test]
+    fn native_text_input_edits_preserve_default_value_and_script_changes() {
+        let mut page = engine(
+            "<form id=f><input id=i name=q value=seed></form>",
+            "var input = document.getElementById('i'), seen = [];
+             input.addEventListener('input', () => seen.push(input.value));",
+        );
+        let (form, field, path) = {
+            let doc = page.host.doc.borrow();
+            let field = doc.get_element_by_id("i").unwrap();
+            (doc.get_element_by_id("f").unwrap(), field, node_path(&doc, field))
+        };
+        let mut forms = FormState::default();
+        let mut live = LiveForms::default();
+
+        assert!(forms.edit(&page.host.doc.borrow(), &path, |value| value.push('!')));
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.join()"), "seed!");
+        assert_eq!(page.host.doc.borrow().get_attribute(field, "value"), Some("seed"));
+        page.eval("input.defaultValue = 'latest'; input.value = 'scripted';").unwrap();
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "input.value"), "scripted");
+        assert_eq!(text(&mut page, "seen.length"), "1");
+
+        forms.reset(&page.host.doc.borrow(), form);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "input.value"), "latest");
+    }
+
+    #[test]
     fn native_live_value_edits_and_resets_preserve_the_markup_default() {
         let mut page = engine(
             "<form id=f action=/result><textarea id=t name=note>seed</textarea><button id=reset type=reset>Reset</button></form>",

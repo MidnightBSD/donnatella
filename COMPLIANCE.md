@@ -1805,7 +1805,26 @@ matched 23. Both new matches cover border gaps.
   Local HTML 4 and XHTML tests covered markup defaults and reset, including
   parsed CDATA in XHTML. GTK verified typing, canceled reset, native and
   scripted reset, and the submitted value on a page and inside an iframe.
-  Selection and caret APIs remain open.
+- Textareas and text, search, telephone, URL, and password inputs expose
+  `selectionStart`, `selectionEnd`, `selectionDirection`, `select()`,
+  `setSelectionRange()`, and `setRangeText()`. Offsets count UTF-16 code
+  units. Scripted selection changes queue trusted events. Text input
+  values are kept separately from markup defaults, and validation,
+  painting, and submission use the current value. Native caret placement,
+  selection highlighting, and keyboard range editing remain open. A
+  replacement that splits a surrogate pair uses U+FFFD for the isolated
+  code unit because the DOM stores UTF-8 strings.
+  At WPT revision `078ddfbdf`, 496 assertions passed with the pinned
+  testharness, including both input-type applicability variants. All 270
+  `select-event.html` assertions passed with timer waits and smaller
+  groups. The original fixture waits for two animation frames and did
+  not finish in the headless CLI. In `selection.html`, indexing the body
+  collection in place of its unsupported `item()` method let 14 assertions
+  pass. Four scroll assertions remained pending. Both repaint reftests matched their
+  references pixel for pixel when adapted to a single frame. An isolated
+  GTK smoke test verified event delivery, painted replacements, GET
+  submission of live values, and submission of the defaults after reset.
+  [HTML text control selection APIs](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection).
 - Browser form state handles labels, Tab and Shift-Tab, readonly inputs,
   disabled controls including fieldset descendants, radio groups, and
   reset. File inputs use a GTK file chooser. Uploads carry the selected
@@ -3357,8 +3376,8 @@ only their own component.
 Still missing: `MutationObserver`, `customElements`, `Range`, `Selection`,
 `TreeWalker`, `WebSocket`, `EventSource`, `Worker`, `BroadcastChannel`,
 `window.postMessage`, streams, `indexedDB`, `caches`, `crypto.subtle`,
-`FileReader`, `AbortSignal`, the other `classList` members, text selection in
-inputs, and most per-tag `HTML*Element` interfaces.
+`FileReader`, `AbortSignal`, the other `classList` members, and most per-tag
+`HTML*Element` interfaces.
 
 `calc()` in lengths now multiplies and divides by numbers; nested `calc()`,
 parentheses and mixed percentage arithmetic are still unsupported there.

@@ -259,7 +259,7 @@ fn has_filled_password(doc: &Document, form: NodeId) -> bool {
             && field_type(doc, node) == "password"
             && !is_disabled(doc, node)
             && doc.get_attribute(node, "name").is_some_and(|name| !name.is_empty())
-            && doc.get_attribute(node, "value").is_some_and(|value| !value.is_empty())
+            && doc.text_control_value(node).is_some_and(|value| !value.is_empty())
     })
 }
 
@@ -797,11 +797,13 @@ mod tests {
 
     #[test]
     fn dirname_serializes_auto_direction_from_the_current_value() {
-        let (doc, form) = document(
+        let (mut doc, form) = document(
             r#"
-            <form><input name=q dirname=q.dir dir=auto value="123 שלום"></form>
+            <form><input id=q name=q dirname=q.dir dir=auto value="default"></form>
         "#,
         );
+        let field = doc.get_element_by_id("q").unwrap();
+        assert!(doc.set_text_control_value(field, "123 שלום"));
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Get {

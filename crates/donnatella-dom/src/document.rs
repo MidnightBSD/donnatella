@@ -50,6 +50,7 @@ pub struct Document {
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
+    pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::TextSelection>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
     pub(crate) option_states: BTreeMap<NodeId, crate::selection::OptionState>,
     pub(crate) empty_selects: BTreeSet<NodeId>,
@@ -125,6 +126,7 @@ impl Document {
             open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
             textarea_values: BTreeMap::new(),
+            text_selections: BTreeMap::new(),
             live_input_values: BTreeMap::new(),
             option_states: BTreeMap::new(),
             empty_selects: BTreeSet::new(),
@@ -840,6 +842,7 @@ impl Document {
                 self.text_track_modes.insert(mapped, mode);
             }
             if let Some(value) = source.textarea_values.remove(&id) { self.textarea_values.insert(mapped, value); }
+            if let Some(selection) = source.text_selections.remove(&id) { self.text_selections.insert(mapped, selection); }
             if let Some(value) = source.live_input_values.remove(&id) { self.live_input_values.insert(mapped, value); }
             if let Some(state) = source.option_states.remove(&id) { self.option_states.insert(mapped, state); }
             if source.empty_selects.remove(&id) { self.empty_selects.insert(mapped); }
@@ -1040,11 +1043,12 @@ impl Document {
         } else if name_lc == "name" {
             self.enforce_details_group(id, false);
         }
-        if name_lc == "type" && !self.is_input_type(id, "file") {
-            self.selected_files.remove(&id);
-        }
-        if name_lc == "type" && !self.has_numeric_input_value(id) && !self.is_input_type(id, "color") {
-            self.live_input_values.remove(&id);
+        if self.is_html_element(id, "input") {
+            match name_lc {
+                "type" => self.input_type_selection_changed(id),
+                "value" => self.clamp_text_selection(id),
+                _ => {}
+            }
         }
         if matches!(name_lc, "type" | "min" | "max" | "step" | "value")
             && self.live_input_values.contains_key(&id)
@@ -1088,9 +1092,14 @@ impl Document {
                 if matches!(name_lc.as_str(), "form" | "id") {
                     self.prune_past_form_names();
                 }
-                if name_lc == "type" {
-                    self.live_input_values.remove(&id);
-                } else if matches!(name_lc.as_str(), "min" | "max" | "step" | "value")
+                if self.is_html_element(id, "input") {
+                    match name_lc.as_str() {
+                        "type" => self.input_type_selection_changed(id),
+                        "value" => self.clamp_text_selection(id),
+                        _ => {}
+                    }
+                }
+                if matches!(name_lc.as_str(), "min" | "max" | "step" | "value")
                     && self.live_input_values.contains_key(&id)
                 {
                     self.refresh_numeric_range_value(id);
@@ -1101,9 +1110,6 @@ impl Document {
                 }
                 if name_lc == "open" && self.is_html_element(id, "dialog") {
                     self.forget_open_dialog(id);
-                }
-                if name_lc == "type" {
-                    self.selected_files.remove(&id);
                 }
                 self.finish_slot_assignment_change(slots);
                 return true;

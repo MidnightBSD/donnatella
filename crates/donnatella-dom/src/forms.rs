@@ -40,12 +40,16 @@ impl Document {
     /// the new value is identical to the default.
     pub fn set_textarea_value(&mut self, node: NodeId, raw: &str) {
         if self.is_html_element(node, "textarea") {
+            let before = self.textarea_value(node);
             self.textarea_values.insert(node, TextareaValue { raw: raw.to_owned(), dirty: true });
+            if self.textarea_value(node) != before { self.collapse_text_selection_to_end(node); }
         }
     }
 
     pub fn reset_textarea_value(&mut self, node: NodeId) {
-        self.textarea_values.remove(&node);
+        if self.textarea_values.remove(&node).is_some() {
+            self.clamp_text_selection(node);
+        }
     }
 
     pub fn reset_form_textareas(&mut self, form: NodeId) {
@@ -78,8 +82,9 @@ impl Document {
 
     pub(crate) fn textarea_children_changed(&mut self, parent: NodeId) {
         if self.textarea_values.get(&parent).is_some_and(|value| !value.dirty) {
-            self.reset_textarea_value(parent);
+            self.textarea_values.remove(&parent);
         }
+        self.clamp_text_selection(parent);
     }
 }
 

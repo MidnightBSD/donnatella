@@ -215,7 +215,9 @@ impl Document {
     }
 
     pub fn reset_live_input_value(&mut self, node: NodeId) {
-        self.live_input_values.remove(&node);
+        if self.live_input_values.remove(&node).is_some() {
+            self.clamp_text_selection(node);
+        }
     }
 
     pub fn reset_form_live_inputs(&mut self, form: NodeId) {

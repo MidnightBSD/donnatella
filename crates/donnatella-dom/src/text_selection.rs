@@ -1,0 +1,327 @@
+//! Text-control selections use UTF-16 code-unit offsets, as exposed by HTML.
+use crate::{Document, NodeId};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionDirection {
+    Forward,
+    Backward,
+    #[default]
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextSelection {
+    pub start: u32,
+    pub end: u32,
+    pub direction: SelectionDirection,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionMode {
+    Select,
+    Start,
+    End,
+    #[default]
+    Preserve,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSelectionError {
+    InvalidState,
+    IndexSize,
+}
+
+impl Document {
+    /// HTML selection APIs apply to textarea and input text, search, tel, url,
+    /// and password. Unknown input types use the text state.
+    pub fn text_selection_applies(&self, node: NodeId) -> bool {
+        if !self.is_live_node(node) {
+            return false;
+        }
+        if self.is_html_element(node, "textarea") {
+            return true;
+        }
+        if !self.is_html_element(node, "input") {
+            return false;
+        }
+        let kind = self
+            .content_attribute(node, "type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        !matches!(
+            kind.as_str(),
+            "hidden"
+                | "email"
+                | "date"
+                | "month"
+                | "week"
+                | "time"
+                | "datetime-local"
+                | "number"
+                | "range"
+                | "color"
+                | "checkbox"
+                | "radio"
+                | "file"
+                | "submit"
+                | "image"
+                | "reset"
+                | "button"
+        )
+    }
+
+    pub fn text_control_value(&self, node: NodeId) -> Option<String> {
+        if !self.text_selection_applies(node) {
+            return None;
+        }
+        if self.is_html_element(node, "textarea") {
+            return Some(self.textarea_value(node));
+        }
+        let raw = self
+            .live_input_values
+            .get(&node)
+            .map(String::as_str)
+            .or_else(|| self.content_attribute(node, "value"))
+            .unwrap_or("");
+        let value = raw.replace(['\r', '\n'], "");
+        Some(if self.is_input_type(node, "url") {
+            value
+                .trim_matches(['\t', '\n', '\x0c', '\r', ' '])
+                .to_owned()
+        } else {
+            value
+        })
+    }
+
+    /// Set the live value and dirty flag without changing the default value.
+    pub fn set_text_control_value(&mut self, node: NodeId, value: &str) -> bool {
+        let Some(before) = self.text_control_value(node) else {
+            return false;
+        };
+        if self.is_html_element(node, "textarea") {
+            self.set_textarea_value(node, value);
+        } else {
+            let value = value.replace(['\r', '\n'], "");
+            let value = if self.is_input_type(node, "url") {
+                value
+                    .trim_matches(['\t', '\n', '\x0c', '\r', ' '])
+                    .to_owned()
+            } else {
+                value
+            };
+            self.live_input_values.insert(node, value);
+            if self.text_control_value(node).as_deref() != Some(before.as_str()) {
+                self.collapse_text_selection_to_end(node);
+            }
+        }
+        true
+    }
+
+    pub fn text_selection(&self, node: NodeId) -> Option<TextSelection> {
+        let length = utf16_len(&self.text_control_value(node)?);
+        let mut selection = self.text_selections.get(&node).copied().unwrap_or_default();
+        selection.end = selection.end.min(length);
+        selection.start = selection.start.min(selection.end);
+        Some(selection)
+    }
+
+    /// Return false for unsupported controls. Reversed endpoints collapse to end.
+    pub fn set_text_selection(
+        &mut self,
+        node: NodeId,
+        start: u32,
+        end: u32,
+        direction: SelectionDirection,
+    ) -> bool {
+        let Some(value) = self.text_control_value(node) else {
+            return false;
+        };
+        let end = end.min(utf16_len(&value));
+        self.text_selections.insert(
+            node,
+            TextSelection {
+                start: start.min(end),
+                end,
+                direction,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn clamp_text_selection(&mut self, node: NodeId) {
+        if !self.text_selections.contains_key(&node) {
+            return;
+        }
+        if let Some(selection) = self.text_selection(node) {
+            self.text_selections.insert(node, selection);
+        }
+    }
+
+    pub(crate) fn input_type_selection_changed(&mut self, node: NodeId) {
+        if !self.is_input_type(node, "file") {
+            self.selected_files.remove(&node);
+        }
+        if self.text_selection_applies(node) {
+            self.clamp_text_selection(node);
+            return;
+        }
+        self.text_selections.remove(&node);
+        if self.has_numeric_input_value(node) || self.is_input_type(node, "color") {
+            return;
+        }
+        let value = self.live_input_values.remove(&node);
+        if let Some(value) =
+            value.filter(|value| !value.is_empty() && !self.is_input_type(node, "file"))
+        {
+            self.set_attribute(node, "value", &value);
+        }
+    }
+
+    pub(crate) fn collapse_text_selection_to_end(&mut self, node: NodeId) {
+        if let Some(value) = self.text_control_value(node) {
+            let end = utf16_len(&value);
+            self.text_selections.insert(
+                node,
+                TextSelection {
+                    start: end,
+                    end,
+                    direction: SelectionDirection::None,
+                },
+            );
+        }
+    }
+
+    /// Replace a code-unit range. A split surrogate is represented as U+FFFD
+    /// because DOM strings are presently stored as Rust UTF-8 strings.
+    pub fn replace_text_range(
+        &mut self,
+        node: NodeId,
+        replacement: &str,
+        start: u32,
+        end: u32,
+        mode: SelectionMode,
+    ) -> Result<(), TextSelectionError> {
+        let Some(value) = self.text_control_value(node) else {
+            return Err(TextSelectionError::InvalidState);
+        };
+        if start > end {
+            self.set_text_control_value(node, &value);
+            return Err(TextSelectionError::IndexSize);
+        }
+        let old = self.text_selection(node).expect("applicable control");
+        let units: Vec<u16> = value.encode_utf16().collect();
+        let start = start.min(units.len() as u32);
+        let end = end.min(units.len() as u32);
+        let inserted: Vec<u16> = replacement.encode_utf16().collect();
+        let mut result = Vec::with_capacity(units.len() + inserted.len());
+        result.extend_from_slice(&units[..start as usize]);
+        result.extend_from_slice(&inserted);
+        result.extend_from_slice(&units[end as usize..]);
+        let value = String::from_utf16_lossy(&result);
+        self.set_text_control_value(node, &value);
+        let replacement_end = start.saturating_add(inserted.len() as u32);
+        let adjust = |position: u32, inside: u32| {
+            if position > end {
+                (i64::from(position) + i64::from(replacement_end) - i64::from(end)).max(0) as u32
+            } else if position > start {
+                inside
+            } else {
+                position
+            }
+        };
+        let (new_start, new_end) = match mode {
+            SelectionMode::Select => (start, replacement_end),
+            SelectionMode::Start => (start, start),
+            SelectionMode::End => (replacement_end, replacement_end),
+            SelectionMode::Preserve => (adjust(old.start, start), adjust(old.end, replacement_end)),
+        };
+        self.set_text_selection(node, new_start, new_end, SelectionDirection::None);
+        Ok(())
+    }
+}
+
+fn utf16_len(value: &str) -> u32 {
+    u32::try_from(value.encode_utf16().count()).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Namespace;
+
+    #[test]
+    fn selection_is_utf16_and_value_changes_only_collapse_when_changed() {
+        let mut doc = Document::new();
+        let input = doc.create_element("input", Namespace::Html);
+        assert_eq!(doc.text_selection(input).unwrap().start, 0);
+        assert!(doc.set_text_control_value(input, "a😀b"));
+        assert_eq!(doc.text_selection(input).unwrap().start, 4);
+        assert!(doc.set_text_selection(input, 1, 3, SelectionDirection::Forward));
+        assert!(doc.set_text_control_value(input, "a😀b"));
+        assert_eq!(doc.text_selection(input).unwrap().start, 1);
+        doc.replace_text_range(input, "xy", 1, 3, SelectionMode::Select)
+            .unwrap();
+        assert_eq!(doc.text_control_value(input).as_deref(), Some("axyb"));
+        assert_eq!(
+            doc.text_selection(input).unwrap(),
+            TextSelection {
+                start: 1,
+                end: 3,
+                direction: SelectionDirection::None
+            }
+        );
+        assert_eq!(doc.get_attribute(input, "value"), None);
+        assert_eq!(
+            doc.replace_text_range(input, "", 4, 2, SelectionMode::Preserve),
+            Err(TextSelectionError::IndexSize)
+        );
+    }
+
+    #[test]
+    fn preserve_range_and_type_transitions() {
+        let mut doc = Document::new();
+        let input = doc.create_element("input", Namespace::Html);
+        doc.set_text_control_value(input, "foobar");
+        doc.set_text_selection(input, 0, 5, SelectionDirection::None);
+        doc.replace_text_range(input, "", 3, 6, SelectionMode::Preserve)
+            .unwrap();
+        assert_eq!(doc.text_control_value(input).as_deref(), Some("foo"));
+        assert_eq!(doc.text_selection(input).unwrap().end, 3);
+        doc.set_attribute(input, "type", "password");
+        assert_eq!(doc.text_selection(input).unwrap().end, 3);
+        doc.set_attribute(input, "type", "number");
+        assert!(doc.text_selection(input).is_none());
+        doc.set_attribute(input, "type", "text");
+        assert_eq!(doc.text_selection(input).unwrap().start, 0);
+    }
+
+    #[test]
+    fn textarea_default_mutations_clamp_and_transfer_retains_selection() {
+        let mut source = Document::new();
+        let node = source.create_element("textarea", Namespace::Html);
+        source.set_text_content(node, "abcdef");
+        source.set_text_selection(node, 3, 5, SelectionDirection::Backward);
+        source.set_text_content(node, "x");
+        assert_eq!(source.text_selection(node).unwrap().end, 0);
+        source.set_text_control_value(node, "a😀b");
+        source.set_text_selection(node, 1, 3, SelectionDirection::Backward);
+        let mut destination = Document::new();
+        let moved = destination
+            .transfer_subtree_from(&mut source, node)
+            .unwrap()
+            .root;
+        assert_eq!(
+            destination.text_control_value(moved).as_deref(),
+            Some("a😀b")
+        );
+        assert_eq!(
+            destination.text_selection(moved).unwrap(),
+            TextSelection {
+                start: 1,
+                end: 3,
+                direction: SelectionDirection::Backward
+            }
+        );
+        assert!(source.text_selection(node).is_none());
+    }
+}

@@ -18,6 +18,7 @@ mod script_element;
 mod input_numeric;
 mod picker;
 mod selection;
+pub(crate) mod text_selection;
 mod shadow;
 mod parser;
 mod ui_events;
@@ -1871,13 +1872,24 @@ fn el_get_value(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -
     if let Some(value) = donnatella_css::color_input_value(&doc, cap.node) {
         return Ok(JsString::from(value).into());
     }
+    if let Some(value) = doc.text_control_value(cap.node) {
+        return Ok(JsString::from(value).into());
+    }
     let default = if doc.is_input_type(cap.node, "radio") || doc.is_input_type(cap.node, "checkbox") { "on" } else { "" };
     Ok(JsString::from(doc.get_attribute(cap.node, "value").unwrap_or(default)).into())
 }
 
 fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let v = arg_string(args, 0, ctx)?;
+    let v = if args.first().is_some_and(JsValue::is_null)
+        && cap.host.doc.borrow().is_html_element(cap.node, "input")
+    {
+        String::new()
+    } else {
+        arg_string(args, 0, ctx)?
+    };
+    let cap = cap.current();
     let mut doc = cap.host.doc.borrow_mut();
+    let previous = doc.text_selection(cap.node);
     if doc.is_input_type(cap.node, "file") {
         if !v.is_empty() {
             let error = JsNativeError::error()
@@ -1891,10 +1903,12 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
     } else if doc.is_input_type(cap.node, "color") {
         let value = donnatella_css::sanitize_color_input_value(&doc, cap.node, &v);
         doc.set_color_input_value(cap.node, &value);
-    } else if !doc.set_numeric_input_value(cap.node, &v) {
+    } else if !doc.set_numeric_input_value(cap.node, &v) && !doc.set_text_control_value(cap.node, &v) {
         doc.set_attribute(cap.node, "value", &v);
     }
+    drop(doc);
     cap.host.mark_dirty();
+    text_selection::queue_if_changed(&cap, previous, false, ctx);
     Ok(JsValue::undefined())
 }
 

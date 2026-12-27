@@ -59,11 +59,14 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
                         };
                         let (host, node) = receiver(this, Interface::Textarea, ctx)?;
                         let mut doc = host.doc.borrow_mut();
+                        let previous = doc.text_selection(node);
                         if matches!(property, Property::Value) {
                             doc.set_textarea_value(node, &text);
                         } else {
                             doc.set_text_content(node, &text);
                         }
+                        drop(doc);
+                        super::text_selection::queue_if_changed(&super::ElCap::new(host, node), previous, false, ctx);
                     }
                     Property::Dimension(attribute, default) => {
                         let value = value.to_u32(ctx)?;

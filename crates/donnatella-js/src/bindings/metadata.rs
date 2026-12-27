@@ -706,6 +706,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         } else if interface == Interface::Input {
             super::validation::install_input_prototype(prototype, ctx)?;
             super::input_numeric::install(prototype, ctx)?;
+            super::text_selection::install(prototype, interface, ctx)?;
             super::picker::install(prototype, interface, ctx)?;
         } else if interface == Interface::Select {
             super::picker::install(prototype, interface, ctx)?;
@@ -731,6 +732,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             super::install_dialog_prototype(prototype, ctx)?;
         } else if interface == Interface::Textarea {
             super::textarea::install(prototype, ctx)?;
+            super::text_selection::install(prototype, interface, ctx)?;
         }
         let name = js_string!(name);
         let constructor = FunctionObjectBuilder::new(

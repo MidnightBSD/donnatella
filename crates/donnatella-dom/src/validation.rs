@@ -70,8 +70,8 @@ impl Document {
         {
             return false;
         }
-        let input = self.get_attribute(control, "value").unwrap_or_default();
-        value::pattern_mismatch(&kind, input, self.has_attribute(control, "multiple"), pattern)
+        let input = self.text_control_value(control).unwrap_or_else(|| self.get_attribute(control, "value").unwrap_or_default().to_owned());
+        value::pattern_mismatch(&kind, &input, self.has_attribute(control, "multiple"), pattern)
     }
 
     pub fn input_type_mismatch(&self, control: NodeId) -> bool {
@@ -82,8 +82,8 @@ impl Document {
         if !kind.eq_ignore_ascii_case("email") && !kind.eq_ignore_ascii_case("url") {
             return false;
         }
-        let input = self.get_attribute(control, "value").unwrap_or_default();
-        value::type_mismatch(kind, input, self.has_attribute(control, "multiple"))
+        let input = self.text_control_value(control).unwrap_or_else(|| self.get_attribute(control, "value").unwrap_or_default().to_owned());
+        value::type_mismatch(kind, &input, self.has_attribute(control, "multiple"))
     }
 
     pub fn input_range_validity(&self, control: NodeId) -> Option<RangeValidity> {
@@ -219,12 +219,12 @@ impl Document {
                     "hidden" | "button" | "reset" | "submit" | "image" | "color" | "range") {
                     return false;
                 }
-                let value = self.get_attribute(control, "value").unwrap_or_default();
+                let value = self.text_control_value(control).unwrap_or_else(|| self.get_attribute(control, "value").unwrap_or_default().to_owned());
                 if let Some(value) = self.numeric_input_value(control) {
                     return value.is_empty();
                 }
                 match kind.as_str() {
-                    "email" | "url" => trim_html_space(value).is_empty(),
+                    "email" | "url" => trim_html_space(&value).is_empty(),
                     _ => value.is_empty(),
                 }
             }

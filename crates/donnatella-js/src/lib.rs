@@ -300,6 +300,7 @@ impl JsEngine {
             }
         }
         let track_events = bindings::text_tracks::list_events::pump(&self.host, &mut self.ctx)?;
+        let selection_events = bindings::text_selection::pump(&mut self.ctx)?;
         let track_count = bindings::text_tracks::loading::pump(&self.host, &mut self.ctx)?;
         bindings::text_tracks::playback::refresh(&self.host, &mut self.ctx)?;
         let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
@@ -345,7 +346,7 @@ impl JsEngine {
             }
             self.ctx.run_jobs()?;
         }
-        Ok(n + toggle_count + track_count + track_events + scripts)
+        Ok(n + toggle_count + track_count + track_events + selection_events + scripts)
     }
 
     /// Re-evaluate registered MediaQueryLists and fire `change` listeners
@@ -869,6 +870,7 @@ impl JsEngine {
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
         if !self.host.geometry.borrow().scroll_events.is_empty()
             || bindings::text_tracks::list_events::pending(&self.ctx)
+            || bindings::text_selection::pending(&self.ctx)
             || !self.host.dynamic_script_tasks.borrow().is_empty()
             || self.host.task_documents().iter().any(|host| host.doc.borrow().pending_toggle_count() > 0)
         {

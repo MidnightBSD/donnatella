@@ -117,7 +117,10 @@ fn direction_from_text(value: &str) -> Option<&'static str> {
 fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
     match html_name(doc, node) {
         Some("input") => {
-            return direction_from_text(doc.get_attribute(node, "value").unwrap_or(""));
+            let live = doc.text_control_value(node);
+            return direction_from_text(
+                live.as_deref().or_else(|| doc.get_attribute(node, "value")).unwrap_or(""),
+            );
         }
         Some("textarea") => return direction_from_text(&doc.textarea_value(node)),
         _ => {}
@@ -269,12 +272,13 @@ pub fn collect_entries<'a>(
                         }
                     }
                     _ => {
-                        let current = doc.numeric_input_value(node);
+                        let numeric = doc.numeric_input_value(node);
+                        let text = doc.text_control_value(node);
                         let mut entry = FormEntry::text(
                             name,
                             normalized_input_value(
                                 &kind,
-                                current.as_deref().or(value).unwrap_or_default(),
+                                numeric.as_deref().or(text.as_deref()).or(value).unwrap_or_default(),
                                 doc.has_attribute(node, "multiple"),
                             ),
                         );

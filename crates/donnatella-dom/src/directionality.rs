@@ -71,11 +71,8 @@ impl Document {
             if name.eq_ignore_ascii_case("textarea")
                 || (name.eq_ignore_ascii_case("input") && !non_text)
             {
-                let value = if name.eq_ignore_ascii_case("textarea") {
-                    self.textarea_value(node)
-                } else {
-                    self.get_attribute(node, "value").unwrap_or("").to_owned()
-                };
+                let value = self.text_control_value(node)
+                    .unwrap_or_else(|| self.get_attribute(node, "value").unwrap_or("").to_owned());
                 return if value.is_empty() {
                     None
                 } else {

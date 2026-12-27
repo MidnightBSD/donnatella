@@ -612,7 +612,8 @@ mod tests {
         ));
         let result = state.interact(&mut engine, click(reset));
         assert!(matches!(result.effect, Effect::None));
-        assert_eq!(result.document.get_attribute(field, "value"), Some("a"));
+        assert_eq!(result.document.text_control_value(field).as_deref(), Some("a"));
+        assert_eq!(result.document.get_attribute(field, "value"), None);
         assert!(
             engine
                 .eval("seen.join() === 'a,submit,reset'")

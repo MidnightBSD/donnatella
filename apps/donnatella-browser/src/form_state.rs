@@ -50,15 +50,10 @@ pub(crate) fn input_type(doc: &Document, node: NodeId) -> String {
 }
 
 pub(crate) fn text_like(doc: &Document, node: NodeId) -> bool {
-    if doc.is_legacy_xhtml_isindex(node) { return true; }
-    match doc.element_name(node) {
-        Some("textarea") => true,
-        Some("input") => matches!(
-            input_type(doc, node).as_str(),
-            "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
-        ),
-        _ => false,
-    }
+    doc.is_legacy_xhtml_isindex(node)
+        || doc.text_selection_applies(node)
+        || doc.is_input_type(node, "email")
+        || doc.is_input_type(node, "number")
 }
 
 pub(crate) fn labelable(doc: &Document, node: NodeId) -> bool {
@@ -125,7 +120,9 @@ pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
 }
 
 pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
-    doc.is_html_element(node, "textarea") || doc.has_numeric_input_value(node) || doc.is_input_type(node, "color")
+    doc.text_selection_applies(node)
+        || doc.has_numeric_input_value(node)
+        || doc.is_input_type(node, "color")
 }
 
 pub(crate) fn temporal_picker_allowed(doc: &Document, node: NodeId) -> bool {
@@ -137,8 +134,8 @@ pub(crate) fn temporal_picker_allowed(doc: &Document, node: NodeId) -> bool {
 }
 
 pub(crate) fn initial_value(doc: &Document, node: NodeId) -> String {
-    if doc.is_html_element(node, "textarea") {
-        doc.textarea_value(node)
+    if let Some(value) = doc.text_control_value(node) {
+        value
     } else if let Some(value) = doc.numeric_input_edit_text(node) {
         value.into_owned()
     } else if let Some(value) = donnatella_css::color_input_value(doc, node) {
@@ -524,7 +521,7 @@ impl FormState {
                 } else if !preserve_live_values && !doc.edit_numeric_input_value(node, value)
                     && !doc.set_color_input_value(node, value)
                 {
-                    doc.set_textarea_value(node, value);
+                    doc.set_text_control_value(node, value);
                 }
             }
         }
