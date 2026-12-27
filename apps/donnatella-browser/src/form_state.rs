@@ -55,16 +55,6 @@ pub(crate) fn labelable(doc: &Document, node: NodeId) -> bool {
     }
 }
 
-fn first_labelable_descendant(doc: &Document, node: NodeId) -> Option<NodeId> {
-    doc.children(node).iter().find_map(|&child| {
-        if labelable(doc, child) {
-            Some(child)
-        } else {
-            first_labelable_descendant(doc, child)
-        }
-    })
-}
-
 /// The hit element, its form-control ancestor, or the control of an owning label.
 pub(crate) fn hit_control(doc: &Document, mut node: NodeId) -> Option<NodeId> {
     loop {
@@ -75,11 +65,8 @@ pub(crate) fn hit_control(doc: &Document, mut node: NodeId) -> Option<NodeId> {
         if doc.element_name(node) == Some("a") && doc.has_attribute(node, "href") {
             return None;
         }
-        if doc.element_name(node) == Some("label") {
-            return match doc.get_attribute(node, "for") {
-                Some(id) => doc.get_element_by_id(id).filter(|&control| labelable(doc, control)),
-                None => first_labelable_descendant(doc, node),
-            };
+        if doc.is_html_element(node, "label") {
+            return doc.labeled_control(node).filter(|&control| labelable(doc, control));
         }
         node = doc.parent(node)?;
     }

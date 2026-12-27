@@ -372,6 +372,63 @@ fn bubbling_keeps_original_ancestors_when_a_listener_moves_the_target() {
 }
 
 #[test]
+fn form_and_button_reflection_tracks_document_base_and_submitter_type() {
+    let mut doc = donnatella_html::parse("<!doctype html><base href='/base/'><form id=f><fieldset id=group><legend id=legend>Name</legend><button id=b>Send</button></fieldset></form>");
+    doc.set_url(Some("https://example.test/page/current.html".into()));
+    let mut e = JsEngine::new(doc).unwrap();
+    e.eval(r#"
+        function check(ok, message) { if (!ok) throw new Error(message); }
+        var f = document.getElementById('f'), b = document.getElementById('b');
+        var group = document.getElementById('group'), legend = document.getElementById('legend');
+        check(f instanceof HTMLFormElement && b instanceof HTMLButtonElement &&
+              group instanceof HTMLFieldSetElement && legend instanceof HTMLLegendElement, 'form prototypes');
+        check(b.form === f && group.form === f && legend.form === f && group.type === 'fieldset', 'form owners');
+        check(f.action === document.URL && b.formAction === document.URL, 'missing actions');
+        f.action = ''; b.formAction = '';
+        check(f.action === document.URL && b.formAction === document.URL, 'empty actions');
+        f.action = 'submit'; b.formAction = '../override';
+        check(f.action === 'https://example.test/base/submit' && b.formAction === 'https://example.test/override', 'relative actions');
+        check(f.method === 'get' && b.formMethod === '' && b.formEnctype === '', 'method and encoding defaults');
+        f.method = 'POST'; b.formMethod = 'DIALOG'; f.encoding = 'multipart/form-data';
+        check(f.method === 'post' && b.formMethod === 'dialog' && f.enctype === 'multipart/form-data', 'canonical reflection');
+        b.formMethod = 'bad'; b.formEnctype = 'bad';
+        check(b.formMethod === 'get' && b.formEnctype === 'application/x-www-form-urlencoded', 'invalid values');
+        f.noValidate = true; b.formNoValidate = true; b.formTarget = 'results'; b.value = 'save';
+        check(f.hasAttribute('novalidate') && b.hasAttribute('formnovalidate') &&
+              b.getAttribute('formtarget') === 'results' && b.getAttribute('value') === 'save', 'submission attributes');
+        check(b.type === 'submit', 'default submitter');
+        b.setAttribute('command', 'show-modal');
+        check(b.type === 'button', 'command button');
+        b.type = 'RESET';
+        check(b.type === 'reset' && b.getAttribute('type') === 'RESET', 'reset canonical type');
+    "#).unwrap();
+}
+
+#[test]
+fn label_control_and_form_follow_tree_order_and_live_association() {
+    let mut e = engine_with("<!doctype html><form id=f><label id=implicit><input type=hidden><output id=o></output><input id=later></label></form><label id=explicit for=first></label><b id=first></b><input id=first form=f>");
+    e.eval(r#"
+        function check(ok, message) { if (!ok) throw new Error(message); }
+        var implicit = document.getElementById('implicit'), explicit = document.getElementById('explicit');
+        var f = document.getElementById('f'), output = document.getElementById('o');
+        check(implicit instanceof HTMLLabelElement && implicit.control === output && implicit.form === f,
+              'implicit association skips hidden input');
+        check(explicit.control === null && explicit.form === null, 'first ID is not labelable');
+        document.getElementById('first').remove();
+        check(explicit.control === document.getElementById('first') && explicit.form === f, 'external control form owner');
+        explicit.htmlFor = '';
+        check(explicit.control === null && explicit.getAttribute('for') === '', 'empty association');
+        output.remove();
+        check(implicit.control === document.getElementById('later'), 'association updates after removal');
+        var root = document.createElement('div');
+        var label = document.createElement('label'), input = document.createElement('input');
+        label.htmlFor = 'first'; input.id = 'first';
+        root.appendChild(label); root.appendChild(input);
+        check(label.control === input && label.form === null, 'detached tree association');
+    "#).unwrap();
+}
+
+#[test]
 fn media_source_and_track_interfaces_reflect_content_attributes() {
     let mut e = engine_with("<!doctype html><base href='https://example.test/assets/'><audio id='a' controls preload='NONE'><source id='s' src='song.ogg'></audio><video id='v' poster='cover.png' width='320' playsinline><track id='t' kind='CAPTIONS' src='captions.vtt' srclang='en' label='English' default></video>");
     e.eval(r#"

@@ -43,6 +43,11 @@ pub(super) enum Interface {
     Video,
     Source,
     Track,
+    Form,
+    Button,
+    Label,
+    Fieldset,
+    Legend,
 }
 
 impl Interface {
@@ -85,6 +90,11 @@ impl Interface {
             "video" => Some(Self::Video),
             "source" => Some(Self::Source),
             "track" => Some(Self::Track),
+            "form" => Some(Self::Form),
+            "button" => Some(Self::Button),
+            "label" => Some(Self::Label),
+            "fieldset" => Some(Self::Fieldset),
+            "legend" => Some(Self::Legend),
             _ => None,
         }
     }
@@ -96,13 +106,15 @@ impl Interface {
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct Prototypes([JsObject; Interface::Track as usize + 1]);
+struct Prototypes([JsObject; Interface::Legend as usize + 1]);
 
 #[derive(Clone, Copy)]
 enum Reflection {
     DomString,
     UsvUrl,
     DomUrl,
+    FormActionUrl,
+    ButtonType,
     Boolean,
     Unsigned,
     LimitedUnsigned(u32, u32, u32),
@@ -201,7 +213,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
         element: element_proto,
         html_element: html_element_proto.clone(),
     });
-    let prototypes: [JsObject; Interface::Track as usize + 1] = std::array::from_fn(|_| {
+    let prototypes: [JsObject; Interface::Legend as usize + 1] = std::array::from_fn(|_| {
         JsObject::from_proto_and_data(html_element_proto.clone(), OrdinaryObject)
     });
     for interface in [Interface::Audio, Interface::Video] {
@@ -226,8 +238,33 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
     let ch_off = ("chOff", "charoff", DomString);
     let valign = ("vAlign", "valign", DomString);
     let bg_color = ("bgColor", "bgcolor", NullAsEmptyString);
+    let form_encodings = &["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
+    let form_methods = &["get", "post", "dialog"];
+    let disabled = ("disabled", "disabled", Boolean);
     let mut media_constructor = None;
     for (interface, name, attributes) in [
+        (Interface::Form, "HTMLFormElement", &[
+            name, ("acceptCharset", "accept-charset", DomString), ("action", "action", FormActionUrl),
+            ("autocomplete", "autocomplete", Enumerated(&["on", "off"], "on")),
+            ("enctype", "enctype", Enumerated(form_encodings, "application/x-www-form-urlencoded")),
+            ("encoding", "enctype", Enumerated(form_encodings, "application/x-www-form-urlencoded")),
+            ("method", "method", Enumerated(form_methods, "get")),
+            ("noValidate", "novalidate", Boolean), ("target", "target", DomString),
+        ][..]),
+        (Interface::Button, "HTMLButtonElement", &[
+            name, disabled, value, ("type", "type", ButtonType),
+            ("formAction", "formaction", FormActionUrl), ("formTarget", "formtarget", DomString),
+            ("formNoValidate", "formnovalidate", Boolean),
+            ("formEnctype", "formenctype", EnumeratedDefaults {
+                keywords: form_encodings, missing: Some(""), empty: "application/x-www-form-urlencoded", invalid: "application/x-www-form-urlencoded",
+            }),
+            ("formMethod", "formmethod", EnumeratedDefaults {
+                keywords: form_methods, missing: Some(""), empty: "get", invalid: "get",
+            }),
+        ][..]),
+        (Interface::Label, "HTMLLabelElement", &[("htmlFor", "for", DomString)][..]),
+        (Interface::Fieldset, "HTMLFieldSetElement", &[name, disabled][..]),
+        (Interface::Legend, "HTMLLegendElement", &[align][..]),
         (Interface::Media, "HTMLMediaElement", &[
             src, ("autoplay", "autoplay", Boolean), ("loop", "loop", Boolean),
             ("controls", "controls", Boolean), ("defaultMuted", "muted", Boolean),
@@ -445,6 +482,15 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                 match reflection {
                     TokenList(_) => unreachable!("token-list getter uses the live wrapper"),
                     UsvUrl | DomUrl => reflect_url(&doc, node, attribute),
+                    FormActionUrl if value.is_none_or(str::is_empty) => Ok(JsString::from(doc.url.as_deref().unwrap_or("")).into()),
+                    FormActionUrl => reflect_url(&doc, node, attribute),
+                    ButtonType => Ok(js_string!(if doc.is_submit_button(node) {
+                        "submit"
+                    } else if value.is_some_and(|value| value.eq_ignore_ascii_case("reset")) {
+                        "reset"
+                    } else {
+                        "button"
+                    }).into()),
                     Boolean => Ok(value.is_some().into()),
                     Unsigned => Ok(value.and_then(parse_unsigned).unwrap_or(0).into()),
                     LimitedUnsigned(default, min, max) => {
@@ -491,7 +537,7 @@ pub(super) fn install(ctx: &mut Context, legacy_html_compatibility: bool) -> JsR
                     }
                     LimitedUnsigned(_, _, _) => Some(input.to_u32(ctx)?.to_string()),
                     Signed(_) => Some(input.to_i32(ctx)?.to_string()),
-                    UsvUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
+                    UsvUrl | FormActionUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
                     NullAsEmptyString if input.is_null() => Some(String::new()),
                     EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),

@@ -1267,6 +1267,16 @@ matched 23. Both new matches cover border gaps.
   disabled controls including fieldset descendants, radio groups, and
   reset. File inputs use a GTK file chooser. Uploads carry the selected
   file's basename and contents.
+- JavaScript exposes the form, button, label, fieldset, and legend interfaces.
+  Reflected form and button submission attributes include URL resolution
+  against `<base>`, with empty or missing action attributes returning the
+  document URL. `label.control` uses the first matching ID in the label's
+  tree or the first labelable descendant. `label.form` follows that
+  control's form owner. Browser label activation uses the same association.
+  Six action reflection tests and seven label association and reflection
+  tests passed from WPT `078ddfbdf` using a headless test harness shim.
+  Live label lists, scripted submission, and general constraint validation
+  remain incomplete.
 - `input[list]` can show prefix-matched datalist options in a GTK popup;
   Up/Down moves the highlighted option, Enter accepts it, and Escape closes
   the popup. A pointer click also accepts an option. An isolated GTK test

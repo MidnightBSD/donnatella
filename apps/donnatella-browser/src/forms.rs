@@ -125,22 +125,7 @@ fn field_type(doc: &Document, control: NodeId) -> String {
 }
 
 pub(crate) fn is_submit_button(doc: &Document, control: NodeId) -> bool {
-    let kind = field_type(doc, control);
-    match html_name(doc, control) {
-        Some("input") => matches!(kind.as_str(), "submit" | "image"),
-        Some("button") => match kind.as_str() {
-            "submit" => true,
-            "reset" | "button" => false,
-            _ => {
-                !doc.has_attribute(control, "command")
-                    && !doc.has_attribute(control, "commandfor")
-                    && !doc
-                        .parent(control)
-                        .is_some_and(|node| html_name(doc, node) == Some("select"))
-            }
-        },
-        _ => false,
-    }
+    doc.is_submit_button(control)
 }
 
 /// The form's default button can be disabled. Callers should then do nothing

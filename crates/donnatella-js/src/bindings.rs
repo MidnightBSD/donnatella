@@ -411,11 +411,19 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         accessor("baseURI", el_get_base_uri, None)?;
         accessor("classList", el_get_class_list, None)?;
         accessor("style", el_get_style, None)?;
-        if !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param | metadata::Interface::ListItem)) {
+        if !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param
+            | metadata::Interface::ListItem | metadata::Interface::Button)) {
             accessor("value", el_get_value, Some(el_set_value))?;
         }
-        if metadata == Some(metadata::Interface::Object) {
+        if matches!(metadata, Some(metadata::Interface::Object | metadata::Interface::Button | metadata::Interface::Fieldset)) {
             accessor("form", output::form, None)?;
+        }
+        if is_label {
+            accessor("control", el_get_labeled_control, None)?;
+            accessor("form", el_get_label_form, None)?;
+        }
+        if metadata == Some(metadata::Interface::Legend) {
+            accessor("form", el_get_legend_form, None)?;
         }
         if is_input {
             accessor("list", el_get_datalist, None)?;
@@ -456,7 +464,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         if has_open && !is_dialog {
             accessor("ontoggle", el_get_toggle, Some(el_set_toggle))?;
         }
-        accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
+        if !matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset)) {
+            accessor("disabled", el_get_disabled, Some(el_set_disabled))?;
+        }
         if metadata != Some(metadata::Interface::Base) {
             accessor("href", el_get_href, Some(el_set_href))?;
         }
@@ -477,14 +487,17 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             accessor("onerror", el_get_image_error, Some(el_set_image_error))?;
         }
 
-        if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame | metadata::Interface::Applet)) {
+        if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame | metadata::Interface::Applet
+            | metadata::Interface::Form | metadata::Interface::Button | metadata::Interface::Fieldset)) {
             accessor("name", el_get_name, Some(el_set_name))?;
         }
         if is_form {
             accessor("onreset", output::get_reset_handler, Some(output::set_reset_handler))?;
         }
-        if !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
-            | metadata::Interface::ListItem | metadata::Interface::Source)) {
+        if metadata == Some(metadata::Interface::Fieldset) {
+            accessor("type", el_get_fieldset_type, None)?;
+        } else if !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
+            | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button)) {
             accessor("type", el_get_type, Some(el_set_type))?;
         }
         if host.doc.borrow().template_content(node).is_some() {
@@ -1246,6 +1259,31 @@ fn el_get_datalist(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context)
         Some(node) => node_to_js(&cap.host, node, ctx),
         None => Ok(JsValue::null()),
     }
+}
+
+fn el_get_labeled_control(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let control = cap.host.doc.borrow().labeled_control(cap.node);
+    control.map_or_else(|| Ok(JsValue::null()), |node| node_to_js(&cap.host, node, ctx))
+}
+
+fn el_get_label_form(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let form = {
+        let doc = cap.host.doc.borrow();
+        doc.labeled_control(cap.node).and_then(|node| doc.form_owner(node))
+    };
+    form.map_or_else(|| Ok(JsValue::null()), |node| node_to_js(&cap.host, node, ctx))
+}
+
+fn el_get_legend_form(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let form = {
+        let doc = cap.host.doc.borrow();
+        doc.parent(cap.node).filter(|&node| doc.is_html_element(node, "fieldset")).and_then(|node| doc.form_owner(node))
+    };
+    form.map_or_else(|| Ok(JsValue::null()), |node| node_to_js(&cap.host, node, ctx))
+}
+
+fn el_get_fieldset_type(_: &JsValue, _: &[JsValue], _: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(js_string!("fieldset").into())
 }
 
 fn el_get_option_label(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {

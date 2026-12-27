@@ -8,6 +8,54 @@ pub(crate) struct OutputState {
 }
 
 impl Document {
+    /// Whether this HTML element can be associated with a label.
+    pub fn is_labelable(&self, node: NodeId) -> bool {
+        if self.element_namespace(node) != Some(&Namespace::Html) {
+            return false;
+        }
+        match self.element_name(node) {
+            Some("input") => !self.get_attribute(node, "type").is_some_and(|value| value.eq_ignore_ascii_case("hidden")),
+            Some("button" | "meter" | "output" | "progress" | "select" | "textarea") => true,
+            _ => self.is_legacy_xhtml_isindex(node),
+        }
+    }
+
+    /// First labelable descendant, or the first matching ID in the label's tree.
+    pub fn labeled_control(&self, label: NodeId) -> Option<NodeId> {
+        if !self.is_html_element(label, "label") {
+            return None;
+        }
+        if let Some(id) = self.get_attribute(label, "for") {
+            if id.is_empty() {
+                return None;
+            }
+            return self.get_element_by_id_in_tree(self.tree_root(label), id).filter(|&node| self.is_labelable(node));
+        }
+        self.first_labelable_descendant(label)
+    }
+
+    fn first_labelable_descendant(&self, label: NodeId) -> Option<NodeId> {
+        let mut descendants: Vec<_> = self.children(label).iter().rev().copied().collect();
+        while let Some(node) = descendants.pop() {
+            if self.is_labelable(node) {
+                return Some(node);
+            }
+            descendants.extend(self.children(node).iter().rev().copied());
+        }
+        None
+    }
+
+    pub fn is_submit_button(&self, node: NodeId) -> bool {
+        let kind = self.get_attribute(node, "type").unwrap_or("");
+        if self.is_html_element(node, "input") {
+            return kind.eq_ignore_ascii_case("submit") || kind.eq_ignore_ascii_case("image");
+        }
+        self.is_html_element(node, "button") && (kind.eq_ignore_ascii_case("submit")
+            || (!kind.eq_ignore_ascii_case("reset") && !kind.eq_ignore_ascii_case("button")
+                && !self.has_attribute(node, "command") && !self.has_attribute(node, "commandfor")
+                && !self.parent(node).is_some_and(|parent| self.is_html_element(parent, "select"))))
+    }
+
     fn form_associated_name(&self, node: NodeId) -> Option<&str> {
         (self.element_namespace(node) == Some(&Namespace::Html))
             .then(|| self.element_name(node))
@@ -135,6 +183,9 @@ impl Document {
 impl Document {
     /// Snapshot of associated labels in tree order.
     pub fn labels_for(&self, node: NodeId) -> Vec<NodeId> {
+        if !self.is_labelable(node) {
+            return Vec::new();
+        }
         let root = self.tree_root(node);
         let mut nodes = vec![root];
         let mut labels = Vec::new();
@@ -157,23 +208,7 @@ impl Document {
             if let Some(target) = self.get_attribute(label, "for") {
                 return first_match == Some(node) && first_id_match == Some(target);
             }
-            let mut descendants: Vec<_> = self.children(label).iter().rev().copied().collect();
-            while let Some(child) = descendants.pop() {
-                if [
-                    "button", "meter", "output", "progress", "select", "textarea",
-                ]
-                .iter()
-                .any(|name| self.is_html_element(child, name))
-                    || (self.is_html_element(child, "input")
-                        && !self
-                            .get_attribute(child, "type")
-                            .is_some_and(|value| value.eq_ignore_ascii_case("hidden")))
-                {
-                    return child == node;
-                }
-                descendants.extend(self.children(child).iter().rev());
-            }
-            false
+            self.first_labelable_descendant(label) == Some(node)
         });
         labels
     }
