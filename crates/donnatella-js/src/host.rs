@@ -146,6 +146,7 @@ pub struct DomHost {
     pub image_requests: RefCell<HashMap<NodeId, ImageRequest>>,
     #[unsafe_ignore_trace]
     pub(crate) script_images: RefCell<BTreeSet<NodeId>>,
+    pub(crate) image_decodes: GcRefCell<Vec<crate::image_loading::DecodeTask>>,
     pub(crate) canvases: GcRefCell<HashMap<NodeId, crate::canvas::Canvas>>,
     pub(crate) canvas_blob_tasks: GcRefCell<Vec<crate::canvas::export::BlobTask>>,
     pub(crate) canvas_contexts: GcRefCell<Vec<(NodeId, JsObject)>>,
@@ -347,6 +348,7 @@ impl DomHost {
             dynamic_script_tasks: RefCell::default(),
             image_requests: RefCell::new(HashMap::new()),
             script_images: RefCell::new(BTreeSet::new()),
+            image_decodes: GcRefCell::new(Vec::new()),
             canvases: GcRefCell::new(HashMap::new()),
             canvas_blob_tasks: GcRefCell::new(Vec::new()),
             canvas_contexts: GcRefCell::new(Vec::new()),

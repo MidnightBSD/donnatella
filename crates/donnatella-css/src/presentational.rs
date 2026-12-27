@@ -1,6 +1,6 @@
 //! HTML attributes that supply low-priority presentational hints.
 
-use donnatella_dom::{Document, Namespace, NodeId};
+use donnatella_dom::{Document, Namespace, NodeId, QuirksMode};
 
 use crate::{Color, colors::NAMED_COLORS, tokenizer::{Token, Tokenizer}, values::Declaration};
 
@@ -22,7 +22,7 @@ pub(crate) fn for_element(
         }
         Some("img") => {
             let source = crate::responsive_image::image_dimension_source(doc, node, viewport_width, viewport_height);
-            return image_dimensions(doc, source);
+            return image_hints(doc, node, source);
         }
         Some("input") if doc.is_input_type(node, "image") => return image_dimensions(doc, node),
         Some("iframe") => return iframe_frameborder(doc, node),
@@ -46,6 +46,61 @@ pub(crate) fn for_element(
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+fn image_hints(doc: &Document, node: NodeId, source: NodeId) -> Vec<Declaration> {
+    let mut hints = image_dimensions(doc, source);
+    let mut add = |name: &str, value: Token| {
+        hints.push(Declaration { name: name.into(), value: vec![value], important: false });
+    };
+    let pixels = |value| Token::Dimension(value, "px".into());
+    let ident = |keyword: &str| Token::Ident(keyword.into());
+    let hspace = doc.content_attribute(node, "hspace").and_then(dimension);
+    let quirks_float_gap = doc.quirks_mode == QuirksMode::Quirks && hspace.is_none();
+
+    if let Some(align) = doc.content_attribute(node, "align") {
+        match align.to_ascii_lowercase().as_str() {
+            "left" => {
+                add("float", ident("left"));
+                if quirks_float_gap {
+                    add("margin-right", pixels(3.0));
+                }
+            }
+            "right" => {
+                add("float", ident("right"));
+                if quirks_float_gap {
+                    add("margin-left", pixels(3.0));
+                }
+            }
+            "top" => add("vertical-align", ident("top")),
+            "baseline" | "bottom" => add("vertical-align", ident("baseline")),
+            "texttop" => add("vertical-align", ident("text-top")),
+            "absmiddle" | "abscenter" => add("vertical-align", ident("middle")),
+            "absbottom" => add("vertical-align", ident("bottom")),
+            // Legacy middle aligns to the baseline without the x-height offset.
+            "middle" | "center" => add("vertical-align", ident("-webkit-baseline-middle")),
+            _ => {}
+        }
+    }
+    let vspace = doc.content_attribute(node, "vspace").and_then(dimension);
+    for (value, first, second) in [
+        (hspace, "margin-left", "margin-right"),
+        (vspace, "margin-top", "margin-bottom"),
+    ] {
+        if let Some(value) = value {
+            add(first, value.clone());
+            add(second, value);
+        }
+    }
+    if let Some(width) = doc.content_attribute(node, "border")
+        .and_then(nonnegative_integer).filter(|&width| width > 0.0)
+    {
+        for side in ["top", "right", "bottom", "left"] {
+            add(&format!("border-{side}-width"), pixels(width));
+            add(&format!("border-{side}-style"), ident("solid"));
+        }
+    }
+    hints
 }
 
 fn image_dimensions(doc: &Document, source: NodeId) -> Vec<Declaration> {
@@ -318,6 +373,42 @@ fn legacy_color(input: &str) -> Option<[u8; 3]> {
             .take(2)
             .fold(0, |value, digit| value * 16 + digit)
     }))
+}
+
+#[cfg(test)]
+mod image_hint_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_image_hints_are_ascii_case_insensitive_and_author_overridable() {
+        let doc = donnatella_html::parse(
+            "<!doctype html><img id=first align=LeFt hspace='8%' vspace='3' border='2%'>\
+            <img id=second align=AbSbOtToM><img id=third align=abſmiddle>",
+        );
+        let styles = crate::compute_styles(&doc, "#first { float: none; margin-left: 1px; border-top-style: dashed }");
+        let first = &styles[&doc.get_element_by_id("first").unwrap()];
+        assert_eq!(first.get("float"), Some("none"));
+        assert_eq!(first.get("margin-left"), Some("1px"));
+        assert_eq!(first.get("margin-right"), Some("8%"));
+        assert_eq!(first.get("margin-top"), Some("3px"));
+        assert_eq!(first.get("margin-bottom"), Some("3px"));
+        assert_eq!(first.get("border-top-width"), Some("2px"));
+        assert_eq!(first.get("border-top-style"), Some("dashed"));
+        assert_eq!(first.get("border-right-style"), Some("solid"));
+        let second = &styles[&doc.get_element_by_id("second").unwrap()];
+        assert_eq!(second.get("vertical-align"), Some("bottom"));
+        let third = &styles[&doc.get_element_by_id("third").unwrap()];
+        assert_ne!(third.get("vertical-align"), Some("middle"));
+    }
+
+    #[test]
+    fn quirks_image_float_gap_yields_to_hspace() {
+        let doc = donnatella_html::parse("<img align=left><img align=right hspace=0>");
+        let images = doc.get_elements_by_tag_name("img");
+        let styles = crate::compute_styles(&doc, "");
+        assert_eq!(styles[&images[0]].get("margin-right"), Some("3px"));
+        assert_eq!(styles[&images[1]].get("margin-left"), Some("0px"));
+    }
 }
 
 #[cfg(test)]

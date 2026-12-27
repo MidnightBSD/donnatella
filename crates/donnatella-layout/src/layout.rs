@@ -442,7 +442,7 @@ fn layout_block_with_child_height(
     child_height: Option<Option<f64>>,
     collapsing: Option<CollapsingMargins>,
 ) -> f64 {
-    set_image_button_insets(b, Some(containing_width), l);
+    set_replaced_image_insets(b, Some(containing_width), l);
     let props = b.props.clone();
     if matches!(props.display, Display::Table | Display::InlineTable) {
         return layout_table_f(b, x, y, containing_width, l, floats, cb);
@@ -3122,7 +3122,7 @@ fn layout_table_f(
             let extra = (spanned - cell.height).max(0.0);
             let dy = match cell.props.vertical_align {
                 VAlign::Top => 0.0,
-                VAlign::Baseline => baseline_offset(r, i),
+                VAlign::Baseline | VAlign::TextTop | VAlign::BaselineMiddle => baseline_offset(r, i),
                 VAlign::Middle => extra / 2.0,
                 VAlign::Bottom => extra,
             };
@@ -3287,11 +3287,24 @@ fn table_cell_backgrounds(
 /// Compute the (w, h) of a replaced box: CSS width/height > HTML width/height
 /// attrs > intrinsic size > 300x150, preserving aspect ratio when only one
 /// dimension is specified.
-fn set_image_button_insets(control: &mut BoxNode, width: Option<f64>, layout: &Layout) {
-    if control.control_appearance.kind == ControlKind::ImageButton {
-        control.control_appearance.image_insets = Some(crate::box_tree::image_button_insets(
-            &control.props, width, layout.root_font_size,
+fn set_replaced_image_insets(b: &mut BoxNode, width: Option<f64>, layout: &Layout) {
+    if b.control_appearance.kind == ControlKind::ImageButton {
+        b.control_appearance.image_insets = Some(crate::box_tree::image_button_insets(
+            &b.props, width, layout.root_font_size,
         ));
+    } else if b.props.image_insets.is_some() {
+        b.props.image_insets = Some(crate::box_tree::image_button_insets(
+            &b.props, width, layout.root_font_size,
+        ));
+    }
+}
+
+fn replaced_border_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
+    let (width, height) = replaced_size(b, l);
+    if let Some([top, right, bottom, left]) = b.props.image_insets {
+        (width + left + right, height + top + bottom)
+    } else {
+        (width, height)
     }
 }
 
@@ -3312,13 +3325,15 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         b.props.height.and_then(|h| definite(h, l.containing_height))
     };
     let image_button = b.control_appearance.kind == ControlKind::ImageButton;
-    let (horizontal_edges, vertical_edges) = if image_button {
+    let ordinary_image = b.props.image_insets.is_some();
+    let (horizontal_edges, vertical_edges) = if image_button || ordinary_image {
         let [top, right, bottom, left] = crate::box_tree::image_button_insets(&b.props, width_base, l.root_font_size);
         (left + right, top + bottom)
     } else {
         (0.0, 0.0)
     };
-    let border_box = image_button && b.props.box_sizing == crate::box_tree::BoxSizing::BorderBox;
+    let border_box = (image_button || ordinary_image)
+        && b.props.box_sizing == crate::box_tree::BoxSizing::BorderBox;
     if border_box {
         css_w = css_w.map(|width| (width - horizontal_edges).max(0.0));
         css_h = css_h.map(|height| (height - vertical_edges).max(0.0));
@@ -3413,8 +3428,10 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     }
 
     // min/max constraints; an unspecified other side keeps the aspect ratio
-    let max_w = limit(b.props.max_width, width_base).unwrap_or(f64::INFINITY);
-    let min_w = limit(b.props.min_width, width_base).unwrap_or(0.0);
+    let width_adjustment = if border_box && ordinary_image { horizontal_edges } else { 0.0 };
+    let height_adjustment = if border_box && ordinary_image { vertical_edges } else { 0.0 };
+    let max_w = limit(b.props.max_width, width_base).map_or(f64::INFINITY, |value| (value - width_adjustment).max(0.0));
+    let min_w = limit(b.props.min_width, width_base).map_or(0.0, |value| (value - width_adjustment).max(0.0));
     let constrained = w.min(max_w).max(min_w);
     if constrained != w {
         w = constrained;
@@ -3425,8 +3442,10 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let constrained = if l.inside_table_cell {
         l.clamp_height(h, &b.props, l.containing_height)
     } else {
-        let max_h = limit(b.props.max_height, l.containing_height).unwrap_or(f64::INFINITY);
-        let min_h = limit(b.props.min_height, l.containing_height).unwrap_or(0.0);
+        let max_h = limit(b.props.max_height, l.containing_height)
+            .map_or(f64::INFINITY, |value| (value - height_adjustment).max(0.0));
+        let min_h = limit(b.props.min_height, l.containing_height)
+            .map_or(0.0, |value| (value - height_adjustment).max(0.0));
         h.min(max_h).max(min_h)
     };
     if constrained != h {
@@ -3435,7 +3454,11 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
             w = h / ratio;
         }
     }
-    (w + horizontal_edges, h + vertical_edges)
+    if image_button {
+        (w + horizontal_edges, h + vertical_edges)
+    } else {
+        (w, h)
+    }
 }
 
 /// Place a floated box at (content_x, y) and record its float rect.
@@ -3475,8 +3498,8 @@ fn layout_float(
     let side = |i: usize| l.resolve_len(&b.props.margin[i], &b.props, Some(content_width));
     let (mt, mr, mb, ml) = (side(0), side(1), side(2), side(3));
     if b.kind == BoxKind::Replaced {
-        set_image_button_insets(b, l.containing_width, l);
-        let (w, h) = replaced_size(b, l);
+        set_replaced_image_insets(b, Some(content_width), l);
+        let (w, h) = replaced_border_size(b, l);
         let (x, y) = place_float(
             floats, b.props.float, content_x, content_width, y, ml + w + mr, mt + h + mb,
         );
@@ -3952,11 +3975,13 @@ fn layout_abs_with_static(
     let bottom = off(2, h_base);
 
     if b.kind == BoxKind::Replaced {
-        let (w, h) = if b.control_appearance.kind == ControlKind::ImageButton {
+        let (w, h) = if b.control_appearance.kind == ControlKind::ImageButton
+            || b.props.image_insets.is_some()
+        {
             let mut context = l.with_containing_height(h_base);
             context.containing_width = Some(cbw);
-            set_image_button_insets(b, Some(cbw), &context);
-            replaced_size(b, &context)
+            set_replaced_image_insets(b, Some(cbw), &context);
+            replaced_border_size(b, &context)
         } else {
             let (rw, rh) = replaced_size(b, l);
             (
@@ -4368,19 +4393,25 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 }
             }
             BoxKind::Replaced => {
-                set_image_button_insets(&mut b, l.containing_width, l);
-                let (w, h) = replaced_size(&b, l);
-                let margins: [f64; 2] = [3, 1].map(|side| {
-                    l.resolve_len(&b.props.margin[side], &b.props, l.containing_width.or(Some(avail)))
-                });
-                b.props.margin[3] = Length::Px(margins[0]);
-                b.props.margin[1] = Length::Px(margins[1]);
+                let width_base = l.containing_width.or(Some(avail));
+                set_replaced_image_insets(&mut b, width_base, l);
+                let (w, h) = replaced_border_size(&b, l);
+                let margin = b.props.margin.map(|length| l.resolve_len(&length, &b.props, width_base));
+                let vertical_margin = if b.props.image_insets.is_some() {
+                    b.props.margin[0] = Length::Px(margin[0]);
+                    b.props.margin[2] = Length::Px(margin[2]);
+                    margin[0] + margin[2]
+                } else {
+                    0.0
+                };
+                b.props.margin[3] = Length::Px(margin[3]);
+                b.props.margin[1] = Length::Px(margin[1]);
                 out.push(InlineItem {
                     text: None,
                     replaced: Some((w, h)),
                     inline_svg: b.inline_svg.clone(),
                     ibox: None,
-                    fixed_w: margins[0] + margins[1],
+                    fixed_w: margin[3] + margin[1],
                     element: b.element,
                     generated_from: b.generated_from,
                     alt_text: b.alt_text.clone(),
@@ -4388,7 +4419,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     style: Some(Box::new(b.props.clone())),
                     font: b.props.font.clone(),
                     color: b.props.color,
-                    line_height: l.line_height_px(&b.props).max(h),
+                    line_height: l.line_height_px(&b.props).max(h + vertical_margin),
                     break_clear: None,
                     soft_break: false,
                     inside_marker: false,
@@ -4841,6 +4872,73 @@ fn distribute_ruby_line(
     (if around { extra / 2.0 } else { 0.0 }, extra, gaps)
 }
 
+/// Reconcile the normal image margin boxes with the line's alignment edges.
+fn align_inline_images(
+    items: &mut [BoxNode], line_y: f64, height: f64, other_strut: f64, l: &Layout,
+) -> f64 {
+    if !items.iter().any(|item| item.props.image_insets.is_some()
+        && !matches!(item.props.vertical_align, VAlign::Baseline | VAlign::Top))
+    {
+        return height;
+    }
+
+    let text_baseline = items.iter().filter(|item| item.kind == BoxKind::TextRun)
+        .map(|item| l.metrics.text_baseline(&item.text, &item.props.font))
+        .reduce(f64::max);
+    let margin = |item: &BoxNode, side: usize| {
+        l.resolve_len(&item.props.margin[side], &item.props, None)
+    };
+    let mut top = line_y;
+    let mut bottom = line_y + other_strut;
+    let mut edge_height = 0.0f64;
+    for item in items.iter_mut() {
+        if item.props.image_insets.is_none() {
+            if matches!(item.kind, BoxKind::Replaced | BoxKind::InlineBlock) {
+                bottom = bottom.max(item.y + item.height);
+            }
+            continue;
+        }
+        let mt = margin(item, 0);
+        let mb = margin(item, 2);
+        let outer_height = item.height + mt + mb;
+        let align = item.props.vertical_align;
+        if matches!(align, VAlign::Top | VAlign::Bottom) {
+            edge_height = edge_height.max(outer_height);
+            continue;
+        }
+        let font_baseline = l.metrics.text_baseline("", &item.props.font);
+        let baseline = text_baseline.unwrap_or(font_baseline);
+        item.y = line_y + mt + match align {
+            VAlign::Middle => baseline - item.props.font.size_px / 4.0 - outer_height / 2.0,
+            VAlign::BaselineMiddle => baseline - outer_height / 2.0,
+            VAlign::TextTop => baseline - font_baseline,
+            _ => 0.0,
+        };
+        top = top.min(item.y - mt);
+        bottom = bottom.max(item.y + item.height + mb);
+    }
+
+    let shift = line_y - top;
+    let height = (bottom - top).max(edge_height);
+    for item in items {
+        if item.props.image_insets.is_some() {
+            match item.props.vertical_align {
+                VAlign::Top => {
+                    item.y = line_y + margin(item, 0);
+                    continue;
+                }
+                VAlign::Bottom => {
+                    item.y = line_y + height - item.height - margin(item, 2);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        item.y += shift;
+    }
+    height
+}
+
 struct LineBuilder<'f> {
     lines: Vec<BoxNode>,
     cur: Vec<(InlineItem, f64)>,
@@ -5016,6 +5114,10 @@ impl<'f> LineBuilder<'f> {
         let mut cx = line_x + offset.max(0.0);
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
+        let other_strut = self.cur.iter()
+            .filter(|(item, _)| item.style.as_ref().is_none_or(|props| props.image_insets.is_none()))
+            .map(|(item, _)| item.line_height)
+            .fold(break_height.unwrap_or(0.0), f64::max);
         for (index, (item, mut w)) in self.cur.drain(..).enumerate() {
             let ruby_gap = if ruby_gaps.get(index) == Some(&true) { ruby_extra } else { 0.0 };
             let is_space = item.text.as_deref().map_or(false, |t| !t.is_empty() && t.trim().is_empty());
@@ -5093,6 +5195,9 @@ impl<'f> LineBuilder<'f> {
                 b.inline_svg = item.inline_svg;
                 if let Some((rw, rh)) = item.replaced {
                     b.x += l.resolve_len(&b.props.margin[3], &b.props, None);
+                    if b.props.image_insets.is_some() {
+                        b.y += l.resolve_len(&b.props.margin[0], &b.props, None);
+                    }
                     b.width = rw;
                     b.height = rh;
                     if item.inside_marker {
@@ -5141,6 +5246,9 @@ impl<'f> LineBuilder<'f> {
                     item.y += (target - baseline).max(0.0);
                 }
             }
+        }
+        if !ruby {
+            h = align_inline_images(&mut placed, self.line_y, h, other_strut, l);
         }
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
         line.x = line_x;

@@ -23,6 +23,7 @@ pub(crate) enum Interface {
     Div,
     Pre,
     Canvas,
+    Image,
     Picture,
     Span,
     Details,
@@ -101,6 +102,7 @@ impl Interface {
             "div" => Some(Self::Div),
             "pre" => Some(Self::Pre),
             "canvas" => Some(Self::Canvas),
+            "img" => Some(Self::Image),
             "picture" => Some(Self::Picture),
             "span" => Some(Self::Span),
             "details" => Some(Self::Details),
@@ -444,6 +446,22 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Div, "HTMLDivElement", &[align][..]),
         (Interface::Pre, "HTMLPreElement", &[("width", "width", Signed(0))][..]),
         (Interface::Canvas, "HTMLCanvasElement", &[][..]),
+        (Interface::Image, "HTMLImageElement", &[
+            src, ("alt", "alt", DomString), ("srcset", "srcset", UsvString),
+            ("sizes", "sizes", DomString), ("useMap", "usemap", DomString),
+            ("isMap", "ismap", Boolean), ("controls", "controls", Boolean),
+            ("crossOrigin", "crossorigin", EnumeratedDefaults {
+                keywords: &["anonymous", "use-credentials"], missing: None,
+                empty: "anonymous", invalid: "anonymous",
+            }),
+            referrer_policy,
+            ("decoding", "decoding", Enumerated(&["sync", "async", "auto"], "auto")),
+            ("loading", "loading", Enumerated(&["eager", "lazy"], "eager")),
+            ("fetchPriority", "fetchpriority", Enumerated(&["high", "low", "auto"], "auto")),
+            name, ("lowsrc", "lowsrc", UsvUrl), long_desc, align,
+            ("hspace", "hspace", Unsigned), ("vspace", "vspace", Unsigned),
+            ("border", "border", NullAsEmptyString),
+        ][..]),
         (Interface::Picture, "HTMLPictureElement", &[][..]),
         (Interface::Span, "HTMLSpanElement", &[][..]),
         (Interface::Details, "HTMLDetailsElement", &[name, ("open", "open", Boolean)][..]),
@@ -707,6 +725,8 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             install_accessors(prototype, interface, &[("areas", super::table::map_areas, None)], ctx)?;
         } else if interface == Interface::Canvas {
             install_canvas(prototype, ctx)?;
+        } else if interface == Interface::Image {
+            super::install_image_prototype(prototype, ctx)?;
         } else if interface == Interface::Dialog {
             super::install_dialog_prototype(prototype, ctx)?;
         } else if interface == Interface::Textarea {
@@ -765,7 +785,11 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                     return token_list::cached(&ElCap::new(host, node), attribute, ctx).map(Into::into);
                 }
                 let doc = host.doc.borrow();
-                let value = doc.get_attribute(node, attribute);
+                let value = if interface == Interface::Image {
+                    doc.content_attribute(node, attribute)
+                } else {
+                    doc.get_attribute(node, attribute)
+                };
                 match reflection {
                     TokenList(_) => unreachable!("token-list getter uses the live wrapper"),
                     UsvUrl | DomUrl => reflect_url(&doc, node, attribute),
@@ -829,7 +853,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                     EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),
                 };
-                let (host, node) = if interface == Interface::Script {
+                let (host, node) = if matches!(interface, Interface::Script | Interface::Image) {
                     receiver(this, interface, ctx)?
                 } else {
                     (host, node)
@@ -842,7 +866,13 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                 {
                     let mut doc = host.doc.borrow_mut();
                     if let Some(value) = value {
-                        doc.set_attribute(node, attribute, &value);
+                        if interface == Interface::Image {
+                            doc.set_attribute_ns(node, donnatella_dom::Attribute {
+                                name: attribute.to_owned(), value, namespace: None, prefix: None,
+                            });
+                        } else {
+                            doc.set_attribute(node, attribute, &value);
+                        }
                     } else {
                         doc.remove_attribute(node, attribute);
                     }
@@ -851,7 +881,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                 if matches!(attribute, "slot" | "name") {
                     super::shadow::schedule_slot_changes(&host, ctx);
                 }
-                if matches!(interface, Interface::Source | Interface::Input) {
+                if matches!(interface, Interface::Source | Interface::Input | Interface::Image) {
                     invalidate_image_request(&ElCap::new(host.clone(), node), attribute);
                 }
                 if let Some((cap, source)) = track_source {

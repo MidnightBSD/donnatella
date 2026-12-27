@@ -588,9 +588,6 @@ fn el_dataset(_t: &JsValue, _args: &[JsValue], cap: &ElCap, ctx: &mut Context) -
 #[derive(Default)]
 struct StableNodes(RefCell<BTreeMap<usize, JsObject>>);
 
-#[derive(Trace, Finalize, JsData)]
-struct ImagePrototype(JsObject);
-
 /// Wrap a DOM node (element or text) as a JS object with element methods.
 pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsObject> {
     if !host.doc.borrow().is_live_node(node) {
@@ -605,7 +602,7 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let is_textarea = host.doc.borrow().is_html_element(node, "textarea");
     let (
-        is_dialog, has_open, is_image,
+        is_dialog, has_open,
         is_form, is_label, is_input, is_select, has_labels,
     ) = {
         let doc = host.doc.borrow();
@@ -613,7 +610,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         (
             is_dialog,
             is_dialog || doc.is_html_element(node, "details"),
-            doc.is_html_element(node, "img"),
             doc.is_html_element(node, "form"),
             doc.is_html_element(node, "label"),
             doc.is_html_element(node, "input"),
@@ -621,6 +617,9 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
             doc.is_labelable(node) || doc.is_html_element(node, "input"),
         )
     };
+    if metadata == Some(metadata::Interface::Image) {
+        host.script_images.borrow_mut().insert(node);
+    }
     let is_fragment = host.doc.borrow().is_document_fragment(node);
     let prototype = if is_fragment {
         let prototypes = ctx.get_data::<shadow::Prototypes>().expect("fragment prototypes");
@@ -629,9 +628,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         } else {
             prototypes.fragment.clone()
         })
-    } else if is_image {
-        host.script_images.borrow_mut().insert(node);
-        ctx.get_data::<ImagePrototype>().map(|prototype| prototype.0.clone())
     } else {
         metadata
             .and_then(|interface| interface.prototype(ctx))
@@ -843,32 +839,22 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
         }
         if !matches!(metadata, Some(metadata::Interface::Embed | metadata::Interface::IFrame | metadata::Interface::Frame
             | metadata::Interface::Audio | metadata::Interface::Video | metadata::Interface::Source | metadata::Interface::Track
-            | metadata::Interface::Input | metadata::Interface::Script)) {
+            | metadata::Interface::Input | metadata::Interface::Script | metadata::Interface::Image)) {
             accessor("src", el_get_src, Some(el_set_src))?;
         }
-        if is_image {
-            accessor("loading", el_get_image_loading, Some(el_set_image_loading))?;
-            accessor("crossOrigin", el_get_image_cross_origin, Some(el_set_image_cross_origin))?;
-            accessor("referrerPolicy", el_get_image_referrer_policy, Some(el_set_image_referrer_policy))?;
-            accessor("srcset", el_get_srcset, Some(el_set_srcset))?;
-            accessor("sizes", el_get_sizes, Some(el_set_sizes))?;
-            accessor("currentSrc", el_get_current_src, None)?;
-            accessor("complete", el_get_complete, None)?;
-            accessor("naturalWidth", el_get_natural_width, None)?;
-            accessor("naturalHeight", el_get_natural_height, None)?;
-        }
-        if is_image || metadata == Some(metadata::Interface::Input) {
+        if metadata == Some(metadata::Interface::Input) {
             accessor("width", el_get_image_width, Some(el_set_image_width))?;
             accessor("height", el_get_image_height, Some(el_set_image_height))?;
         }
-        if is_image || matches!(metadata, Some(metadata::Interface::Input | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::IFrame)) {
+        if matches!(metadata, Some(metadata::Interface::Input | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::IFrame)) {
             accessor("onload", el_get_resource_load, Some(el_set_resource_load))?;
             accessor("onerror", el_get_resource_error, Some(el_set_resource_error))?;
         }
 
         if !matches!(metadata, Some(metadata::Interface::IFrame | metadata::Interface::Frame | metadata::Interface::Applet
             | metadata::Interface::Form | metadata::Interface::Button | metadata::Interface::Fieldset
-            | metadata::Interface::Output | metadata::Interface::Anchor | metadata::Interface::Map | metadata::Interface::Details)) {
+            | metadata::Interface::Output | metadata::Interface::Anchor | metadata::Interface::Map
+            | metadata::Interface::Details | metadata::Interface::Image)) {
             accessor("name", el_get_name, Some(el_set_name))?;
         }
         if is_form {
@@ -1951,9 +1937,6 @@ fn el_get_href(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) ->
 
 fn el_get_src(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    if doc.is_html_element(cap.node, "img") {
-        return reflect_url(&doc, cap.node, "src");
-    }
     Ok(JsValue::from(JsString::from(
         doc.get_attribute(cap.node, "src").unwrap_or(""),
     )))
@@ -2044,7 +2027,7 @@ fn doc_get_base_uri(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> J
 
 fn reflect_url(doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsValue> {
     let is_base = attribute == "href" && doc.is_html_element(node, "base");
-    let value = match doc.get_attribute(node, attribute) {
+    let value = match doc.content_attribute(node, attribute) {
         Some(value) => value,
         None if is_base => "",
         None => return Ok(js_string!("").into()),
@@ -2362,66 +2345,36 @@ fn el_set_dialog_cancel(_: &JsValue, args: &[JsValue], cap: &ElCap, _: &mut Cont
     Ok(JsValue::undefined())
 }
 
-fn el_get_srcset(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    el_get_attr(t, a, cap, "srcset")
-}
-
-fn el_set_srcset(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    el_set_attr_string("srcset", a, cap, ctx)
-}
-
-fn el_get_sizes(t: &JsValue, a: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    el_get_attr(t, a, cap, "sizes")
-}
-
-fn el_set_sizes(_: &JsValue, a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    el_set_attr_string("sizes", a, cap, ctx)
-}
-
-fn el_get_image_loading(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    let value = if doc.get_attribute(cap.node, "loading").is_some_and(|attr| attr.eq_ignore_ascii_case("lazy")) {
-        "lazy"
-    } else {
-        "eager"
-    };
-    Ok(JsString::from(value).into())
-}
-
-fn el_set_image_loading(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    el_set_attr_string("loading", args, cap, ctx)
-}
-
-fn el_get_image_cross_origin(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    Ok(doc.get_attribute(cap.node, "crossorigin").map_or_else(JsValue::null, |value| {
-        let keyword = if value.eq_ignore_ascii_case("use-credentials") { "use-credentials" } else { "anonymous" };
-        JsString::from(keyword).into()
-    }))
-}
-
-fn el_set_image_cross_origin(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if args.first().is_none_or(JsValue::is_null_or_undefined) {
-        cap.host.doc.borrow_mut().remove_attribute(cap.node, "crossorigin");
-        invalidate_image_request(cap, "crossorigin");
-        cap.host.mark_dirty();
-        return Ok(JsValue::undefined());
-    }
-    el_set_attr_string("crossorigin", args, cap, ctx)
-}
-
-fn el_get_image_referrer_policy(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    let raw = doc.get_attribute(cap.node, "referrerpolicy").unwrap_or_default();
-    let policy = [
-        "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin",
-        "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url",
-    ].into_iter().find(|value| raw.eq_ignore_ascii_case(value)).unwrap_or("");
-    Ok(JsString::from(policy).into())
-}
-
-fn el_set_image_referrer_policy(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    el_set_attr_string("referrerpolicy", args, cap, ctx)
+fn install_image_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    let interface = metadata::Interface::Image;
+    metadata::install_accessors(
+        prototype,
+        interface,
+        &[
+            ("width", el_get_image_width, Some(el_set_image_width)),
+            ("height", el_get_image_height, Some(el_set_image_height)),
+            ("complete", el_get_complete, None),
+            ("currentSrc", el_get_current_src, None),
+            ("naturalWidth", el_get_natural_width, None),
+            ("naturalHeight", el_get_natural_height, None),
+            ("onload", el_get_resource_load, Some(el_set_resource_load)),
+            ("onerror", el_get_resource_error, Some(el_set_resource_error)),
+        ],
+        ctx,
+    )?;
+    let method = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(
+        |this, args, ctx| match metadata::receiver(this, metadata::Interface::Image, ctx) {
+            Ok((host, node)) => crate::image_loading::decode(this, args, &ElCap::new(host, node), ctx),
+            Err(error) => Ok(boa_engine::object::builtins::JsPromise::reject(error, ctx)?.into()),
+        },
+    )).name(js_string!("decode")).build();
+    prototype.define_property_or_throw(
+        js_string!("decode"),
+        PropertyDescriptor::builder().value(method)
+            .writable(true).enumerable(true).configurable(true).build(),
+        ctx,
+    )?;
+    Ok(())
 }
 
 fn invalidate_image_request(cap: &ElCap, attr: &str) {
@@ -2443,7 +2396,7 @@ fn invalidate_image_request(cap: &ElCap, attr: &str) {
 
 fn el_get_complete(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    let no_source = ["src", "srcset"].iter().all(|name| doc.get_attribute(cap.node, name).is_none_or(str::is_empty))
+    let no_source = ["src", "srcset"].iter().all(|name| doc.content_attribute(cap.node, name).is_none_or(str::is_empty))
         && !doc.parent(cap.node).is_some_and(|node| doc.is_html_element(node, "picture"));
     Ok((no_source || cap.host.image_requests.borrow().contains_key(&cap.node)).into())
 }
@@ -2453,7 +2406,7 @@ fn image_dimension(cap: &ElCap, attr: &str) -> u32 {
     if doc.is_html_element(cap.node, "input") && !doc.is_input_type(cap.node, "image") {
         return 0;
     }
-    let raw = doc.get_attribute(cap.node, attr).map(str::to_owned);
+    let raw = doc.content_attribute(cap.node, attr).map(str::to_owned);
     drop(doc);
 
     let width = attr == "width";
@@ -2485,7 +2438,10 @@ fn el_get_image_height(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context)
 
 fn set_image_dimension(cap: &ElCap, attr: &str, value: &JsValue, ctx: &mut Context) -> JsResult2<JsValue> {
     let dimension = value.to_u32(ctx)?;
-    cap.host.doc.borrow_mut().set_attribute(cap.node, attr, &dimension.to_string());
+    let cap = cap.current();
+    cap.host.doc.borrow_mut().set_attribute_ns(cap.node, donnatella_dom::Attribute {
+        name: attr.to_owned(), value: dimension.to_string(), namespace: None, prefix: None,
+    });
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -3264,28 +3220,13 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     file_list::install(ctx)?;
     data_transfer::install(host, ctx)?;
 
-    let image_prototype = ctx
-        .get_data::<metadata::DomPrototypes>()
-        .map(|p| {
-            JsObject::from_proto_and_data(
-                p.html_element.clone(),
-                boa_engine::builtins::object::OrdinaryObject,
-            )
-        })
-        .unwrap_or_else(|| JsObject::with_object_proto(ctx.intrinsics()));
+    let image_prototype = metadata::Interface::Image.prototype(ctx).expect("image prototype installed");
     let image_ctor = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure_with_captures(image_ctor, cap.clone()))
         .name(js_string!("Image"))
         .constructor(true)
         .build();
-    image_ctor.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(image_prototype.clone()).build(), ctx)?;
-    let interface = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(|_, _, _| {
-        Err(JsNativeError::typ().with_message("Illegal constructor").into())
-    })).name(js_string!("HTMLImageElement")).constructor(true).build();
-    interface.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(image_prototype.clone()).build(), ctx)?;
-    image_prototype.define_property_or_throw(js_string!("constructor"), PropertyDescriptor::builder().value(interface.clone()).writable(true).configurable(true).build(), ctx)?;
-    ctx.insert_data(ImagePrototype(image_prototype));
+    image_ctor.define_property_or_throw(js_string!("prototype"), PropertyDescriptor::builder().value(image_prototype).build(), ctx)?;
     ctx.register_global_property(js_string!("Image"), image_ctor, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
-    ctx.register_global_property(js_string!("HTMLImageElement"), interface, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
     selection::install_option_constructor(&cap, ctx)?;
 
     // Event/CustomEvent constructors with real prototypes (installed before

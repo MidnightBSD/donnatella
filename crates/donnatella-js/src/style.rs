@@ -245,9 +245,15 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
             .and_then(|value| donnatella_css::parse_aspect_ratio(&donnatella_css::Tokenizer::tokenize(&value)))
             .map_or_else(|| "auto".into(), |ratio| ratio.to_string());
     }
-    if name == "ruby-align" {
-        return cap.host.computed_cascaded_value(cap.node, name, "space-around")
-            .unwrap_or_else(|| "space-around".into());
+    let initial_keyword = match name {
+        "ruby-align" => Some("space-around"),
+        "float" => Some("none"),
+        "vertical-align" => Some("baseline"),
+        _ => None,
+    };
+    if let Some(initial) = initial_keyword {
+        return cap.host.computed_cascaded_value(cap.node, name, initial)
+            .unwrap_or_else(|| initial.into());
     }
     let Some(rect) = cap.host.element_boxes().get(&cap.node).copied() else {
         if name == "display" {

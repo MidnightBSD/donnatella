@@ -552,13 +552,15 @@ impl BorderStyle {
     }
 }
 
-/// `vertical-align` for table cells.
+/// Alignment for table cells and inline images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VAlign {
     Baseline,
     Top,
     Middle,
     Bottom,
+    TextTop,
+    BaselineMiddle,
 }
 
 /// `table-layout`.
@@ -792,6 +794,8 @@ pub struct ResolvedProps {
     pub height_auto: bool,
     /// Preferred aspect ratio of replaced content.
     pub aspect_ratio: Option<donnatella_css::AspectRatio>,
+    /// Physical content insets for a normal HTML image, resolved in layout.
+    pub image_insets: Option<[f64; 4]>,
     pub size_containment: bool,
     pub contain_intrinsic_size: [Option<Length>; 2],
     pub margin: [Length; 4],      // top right bottom left
@@ -931,6 +935,7 @@ impl Default for ResolvedProps {
             width_auto: false,
             height_auto: false,
             aspect_ratio: None,
+            image_insets: None,
             size_containment: false,
             contain_intrinsic_size: [None; 2],
             margin: [Length::Px(0.0); 4],
@@ -1358,6 +1363,17 @@ impl BoxNode {
             return [false; 2];
         }
         self.props.overflow.map(|mode| mode != Overflow::Visible)
+    }
+
+    /// Content rectangle of a normal HTML image, excluding border and padding.
+    pub fn image_content_rect(&self) -> Option<[f64; 4]> {
+        let [top, right, bottom, left] = self.props.image_insets?;
+        Some([
+            self.x + left,
+            self.y + top,
+            (self.width - left - right).max(0.0),
+            (self.height - top - bottom).max(0.0),
+        ])
     }
 
     /// Image submission and painting share the content edges of a loaded button.
@@ -3653,6 +3669,12 @@ fn build_children_with(
                     b.attr_size = Some((dimension("width"), dimension("height")));
                 }
                 if is_img {
+                    b.props.image_insets = Some([0.0; 4]);
+                    b.props.vertical_align = match style.get("vertical-align") {
+                        Some("text-top") => VAlign::TextTop,
+                        Some("-webkit-baseline-middle") => VAlign::BaselineMiddle,
+                        _ => b.props.vertical_align,
+                    };
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
                     } else if fallback == Some("") {
@@ -3663,14 +3685,6 @@ fn build_children_with(
                     if let Some(alt) = doc.get_attribute(child, "alt") {
                         if !alt.is_empty() {
                             b.alt_text = Some(alt.to_string());
-                        }
-                    }
-                    // HTML presentational align="left|right" on images floats them
-                    if b.props.float == FloatSide::None {
-                        match doc.get_attribute(child, "align").map(|a| a.to_ascii_lowercase()) {
-                            Some(a) if a == "left" => b.props.float = FloatSide::Left,
-                            Some(a) if a == "right" => b.props.float = FloatSide::Right,
-                            _ => {}
                         }
                     }
                 }

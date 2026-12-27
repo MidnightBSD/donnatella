@@ -546,6 +546,39 @@ fn img_attr_width_height_used() {
 }
 
 #[test]
+fn image_legacy_spacing_and_border_preserve_the_content_dimensions() {
+    let html = "<!doctype html><body><img src='x.png' width=80 height=40 hspace=7 vspace=3 border=2>X</body>";
+    let tree = layout(html, "body { margin: 0 } img { padding: 1px }", 400.0);
+    let image = find(&tree.root, &|b| b.kind == BoxKind::Replaced).unwrap();
+    let line = find(&tree.root, &|b| b.kind == BoxKind::Line).unwrap();
+    let text = find(&tree.root, &|b| b.text == "X").unwrap();
+    assert_eq!((image.x, image.y, image.width, image.height), (7.0, 3.0, 86.0, 46.0));
+    assert_eq!(image.image_content_rect(), Some([10.0, 6.0, 80.0, 40.0]));
+    assert_eq!(line.height, 52.0);
+    assert_eq!(text.x, 100.0);
+}
+
+#[test]
+fn image_legacy_float_yields_to_an_explicit_none() {
+    let html = "<!doctype html><body><img src='x.png' width=20 height=30 align=left>X</body>";
+    let tree = layout(html, "body { margin: 0 } img { float: none }", 400.0);
+    let image = find(&tree.root, &|b| b.kind == BoxKind::Replaced).unwrap();
+    let line = find(&tree.root, &|b| b.kind == BoxKind::Line).unwrap();
+    assert_eq!(image.props.float, donnatella_layout::FloatSide::None);
+    assert!(line.children.iter().any(|child| child.element == image.element));
+}
+
+#[test]
+fn image_legacy_absolute_bottom_aligns_margin_box_to_line_bottom() {
+    let html = "<!doctype html><body><img width=20 height=40 src='big.png' align=top>\
+        <img width=20 height=10 src='small.png' align=absbottom vspace=2></body>";
+    let tree = layout(html, "body { margin: 0 }", 400.0);
+    let line = find(&tree.root, &|b| b.kind == BoxKind::Line).unwrap();
+    let small = find(&line, &|b| b.kind == BoxKind::Replaced && b.height == 10.0).unwrap();
+    assert_eq!((line.height, small.y + small.height + 2.0), (40.0, 40.0));
+}
+
+#[test]
 fn img_natural_size_and_aspect() {
     let doc = donnatella_html::parse("<body><img src=\"x.png\"></body>");
     let el = img_element(&doc);

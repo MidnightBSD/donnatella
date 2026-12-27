@@ -1237,6 +1237,26 @@ accepts `--device-pixel-ratio` for selection tests. Supported source sizes
 include CSS lengths, viewport units, media conditions, and additive
 `calc()` expressions.
 
+HTML and XHTML images expose reflected attributes and request state through
+`HTMLImageElement.prototype`, shared with the legacy `Image` constructor.
+`decode()` returns a promise that follows the selected request through image
+loading, including `picture` selection. It rejects broken and superseded
+requests with `EncodingError`. The `decoding` and `fetchPriority` properties
+reflect their attributes. Decode and fetch prioritization hints are not yet
+applied to scheduling.
+
+Legacy `align`, `hspace`, `vspace`, and `border` attributes supply CSS
+presentational hints that author rules can override. Borders and padding
+surround the painted image. Image map coordinates follow the content edges.
+
+At WPT revision `078ddfbdf`, 64 assertions across seven fixtures passed in
+the headless runner with loopback resources and a local testharness shim.
+The fixtures cover construction, `fetchPriority`, decode results and
+settlement, and legacy alignment. The XHTML percentage-border reftest
+matched pixel for pixel. An isolated GTK smoke test verified decoded image
+painting and image map activation inside the content edges of a bordered image.
+[HTML image decoding](https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode).
+
 The selected picture source supplies the image's HTML width and height hints
 when it declares either dimension. A source without either attribute uses
 the image's own hints. Absolute width and height supply a provisional

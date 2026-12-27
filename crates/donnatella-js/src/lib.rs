@@ -723,6 +723,9 @@ impl JsEngine {
                 );
                 if let Some(lazy) = &mut self.lazy_images {
                     lazy.preserve_auto_selections(&doc, viewport, &mut selected, &requests);
+                }
+                crate::image_loading::prepare_decodes(&self.host, &selected);
+                if let Some(lazy) = &mut self.lazy_images {
                     lazy.filter_requests(&doc, &mut selected, &requests);
                 }
                 let url = if self.host.opaque_origin.get() {
@@ -741,9 +744,10 @@ impl JsEngine {
                 let natural_size = bitmap.as_ref().map(|image| source.intrinsic_size(image.width, image.height));
                 (node, ImageRequest { url: source.url, natural_size, bitmap, origin_clean })
             }))?;
+            let decoded = crate::image_loading::settle_decodes(&self.host, &mut self.ctx)?;
             // Run image selection again after load handlers and their promise
             // jobs, before a timer can resume the newly selected lazy request.
-            if count == 0 && self.pump_timers()? == 0 {
+            if count == 0 && decoded == 0 && self.pump_timers()? == 0 {
                 break;
             }
         }

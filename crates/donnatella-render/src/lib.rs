@@ -1081,9 +1081,10 @@ fn paint_box_inner(
             return;
         }
         if let Some(img) = b.element.and_then(|el| images.elements.get(&el)) {
-            let button_rect = b.image_button_content_rect();
             if b.control_appearance.kind != donnatella_layout::box_tree::ControlKind::ImageButtonFallback {
-                let [x, y, width, height] = button_rect.unwrap_or([b.x, b.y, b.width, b.height]);
+                let [x, y, width, height] = b.image_button_content_rect()
+                    .or_else(|| b.image_content_rect())
+                    .unwrap_or([b.x, b.y, b.width, b.height]);
                 paint_image(cr, img, x, y, width, height);
                 if clip {
                     cr.restore().unwrap();
@@ -1096,7 +1097,8 @@ fn paint_box_inner(
             if !alt.is_empty() {
                 let layout = make_layout(cr, alt, &b.props.font, 0.0, 0.0);
                 set_color(cr, b.props.color);
-                cr.move_to(b.x, b.y);
+                let [x, y, ..] = b.image_content_rect().unwrap_or([b.x, b.y, b.width, b.height]);
+                cr.move_to(x, y);
                 pangocairo::functions::show_layout(cr, &layout);
             }
             if clip {
