@@ -241,6 +241,16 @@ impl<'a> Layout<'a> {
         }
         h
     }
+
+    /// Clamp a content height. Under `box-sizing: border-box`, `min-height`
+    /// and `max-height` include `edges`, the vertical padding and borders.
+    fn clamp_content_height(&self, h: f64, props: &ResolvedProps, pct_base: Option<f64>, edges: f64) -> f64 {
+        if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
+            (self.clamp_height(h + edges, props, pct_base) - edges).max(0.0)
+        } else {
+            self.clamp_height(h, props, pct_base)
+        }
+    }
 }
 
 /// Containing block for absolutely positioned descendants:
@@ -525,7 +535,7 @@ fn layout_block_with_child_height(
         }
         table_height_value(props.height, &props, l.containing_height, l)
             .map(content_box_height)
-            .map(|height| l.clamp_height(height, &props, l.containing_height))
+            .map(|height| l.clamp_content_height(height, &props, l.containing_height, padding[0] + padding[2] + border[0] + border[2]))
     });
     let mut child_context = l.with_containing_height(child_height.map(|height| (height - legend_extra).max(0.0)));
     child_context.containing_width = Some(content_width);
@@ -658,10 +668,11 @@ fn layout_block_with_child_height(
         .filter(|height| b.fieldset.is_none() || *height != Length::Auto)
         .and_then(|h| l.resolve_height(&h, &props, containing_width))
         .map(content_box_height);
-    let used_height = l.clamp_height(
+    let used_height = l.clamp_content_height(
         specified_height.unwrap_or(content_height + legend_extra),
         &props,
         l.percentage_height(),
+        padding[0] + padding[2] + border[0] + border[2],
     ).max(legend_extra);
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
 
@@ -1322,10 +1333,11 @@ fn layout_flex_f(
     b.children.extend(abs);
 
     let content_height = if row { container_cross.max(sum_lines.min(container_cross)) } else { content_main_total };
-    let used_height = l.clamp_height(
+    let used_height = l.clamp_content_height(
         specified_content_height.unwrap_or(content_height),
         &props,
         l.viewport_height.get(),
+        padding[0] + padding[2] + border[0] + border[2],
     );
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
     (b.y - y) + b.height + margin[2]
@@ -1963,10 +1975,11 @@ fn layout_grid_f(
     } else {
         total_row + ac_off + ac_gap * row_sizes.len().saturating_sub(1) as f64
     };
-    let used_height = l.clamp_height(
+    let used_height = l.clamp_content_height(
         specified_content_height.unwrap_or(content_height),
         &props,
         l.viewport_height.get(),
+        padding[0] + padding[2] + border[0] + border[2],
     );
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
     (b.y - y) + b.height + margin[2]

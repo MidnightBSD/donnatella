@@ -63,3 +63,15 @@ fn dom_conveniences_edit_the_tree() {
         "#,
     );
 }
+
+#[test]
+fn per_tag_interfaces_answer_instanceof() {
+    holds(
+        r#"
+        check('div', d instanceof HTMLDivElement && d instanceof HTMLElement && d instanceof Element);
+        check('other', !(d instanceof HTMLSpanElement) && !(d instanceof SVGElement) && !({} instanceof SVGElement));
+        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        check('svg', circle instanceof SVGElement && !(circle instanceof HTMLDivElement));
+        "#,
+    );
+}

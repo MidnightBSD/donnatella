@@ -2249,7 +2249,11 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         if v.eq_ignore_ascii_case("auto") {
             None
         } else {
-            v.parse::<i32>().ok()
+            v.parse::<i32>().ok().or_else(|| match parse_length_raw(&Tokenizer::tokenize(v)) {
+                // `calc(100 + 1)`, which the length parser reads as pixels
+                Some(Length::Px(z)) if v.starts_with("calc(") => Some(z.round() as i32),
+                _ => None,
+            })
         }
     });
     p.list_style_type = get("list-style-type")

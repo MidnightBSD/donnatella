@@ -3428,6 +3428,10 @@ Still missing: `MutationObserver`, `customElements`, `Range`, `Selection`,
 `FileReader`, `AbortSignal`, the other `classList` members, and most per-tag
 `HTML*Element` interfaces.
 
+`FileReader`, `AbortSignal`, the other `classList` members, text selection in
+inputs, and per-tag properties on the `HTML*Element` and `SVGElement` interfaces (they
+answer `instanceof` only).
+
 `calc()` in lengths now multiplies and divides by numbers; nested `calc()`,
 parentheses and mixed percentage arithmetic are still unsupported there.
 
@@ -3457,3 +3461,8 @@ Clean-baseline A/B using `tools/wpt/run_reftests.sh` at an 800px viewport
 |---|---:|---:|---:|---:|
 | `css/css-flexbox` | 168/629 | 329/629 | 161 | 0 |
 | `css/css-grid` | 288/1465 | 291/1465 | 3 | 0 |
+
+A box with no `z-index` of its own now rises with its highest descendant, so a
+nested `z-index` is honoured against an ancestor's siblings; this is not full
+stacking-context painting. `z-index` accepts `calc()`, and `min-height` and
+`max-height` respect `box-sizing: border-box`.

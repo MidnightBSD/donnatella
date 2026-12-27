@@ -439,6 +439,41 @@
     define(performance, 'clearMeasures', () => {});
   }
 
+  // ---- per-tag element interfaces ----
+  // Elements share one prototype, so these answer `instanceof` from the
+  // namespace and tag name.
+  if (typeof global.Element === 'function') {
+    const HTML = 'http://www.w3.org/1999/xhtml';
+    const SVG = 'http://www.w3.org/2000/svg';
+    const face = (name, parent, matches) => {
+      if (name in global) return global[name];
+      const type = function () { throw new TypeError('Illegal constructor'); };
+      type.prototype = Object.create(parent.prototype, { constructor: { value: type, configurable: true } });
+      Object.defineProperty(type, 'name', { value: name, configurable: true });
+      Object.defineProperty(type, Symbol.hasInstance, {
+        value: (node) => node instanceof global.Element && matches(node.namespaceURI, node.localName),
+      });
+      define(global, name, type);
+      return type;
+    };
+    const html = global.HTMLElement || face('HTMLElement', global.Element, (ns) => ns === HTML);
+    const svg = face('SVGElement', global.Element, (ns) => ns === SVG);
+    face('SVGSVGElement', svg, (ns, tag) => ns === SVG && tag === 'svg');
+    const tags = {
+      Anchor: 'a', Area: 'area', Audio: 'audio', Body: 'body', BR: 'br', Button: 'button',
+      Canvas: 'canvas', Div: 'div', DList: 'dl', Form: 'form', Head: 'head', Heading: 'h1 h2 h3 h4 h5 h6',
+      HR: 'hr', Html: 'html', IFrame: 'iframe', Image: 'img', Input: 'input', Label: 'label', LI: 'li',
+      Link: 'link', Meta: 'meta', OList: 'ol', Option: 'option', Paragraph: 'p', Pre: 'pre',
+      Script: 'script', Select: 'select', Source: 'source', Span: 'span', Style: 'style', Table: 'table',
+      TableCell: 'td th', TableRow: 'tr', Template: 'template', TextArea: 'textarea', Title: 'title',
+      UList: 'ul', Video: 'video',
+    };
+    for (const [name, list] of Object.entries(tags)) {
+      const set = new Set(list.split(' '));
+      face(`HTML${name}Element`, html, (ns, tag) => ns === HTML && set.has(tag));
+    }
+  }
+
   // ---- fetch ----
   class Headers {
     #map = new Map();

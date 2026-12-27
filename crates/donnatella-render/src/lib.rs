@@ -1097,28 +1097,17 @@ fn paint_box_inner(
         }
         return;
     }
-    // Children are painted in z-index order, with DOM order breaking ties.
-    let mut order: Vec<usize> = (0..b.children.len()).collect();
-    order.sort_by_key(|&i| {
-        let c = &b.children[i];
-        if c.props.position == donnatella_layout::Position::Static {
-            0
-        } else {
-            c.props.z_index.unwrap_or(0)
-        }
-    });
+    let order = donnatella_layout::paint_order(b);
     let collapsed = !b.collapsed_borders.is_empty();
     if collapsed {
-        for &index in &order {
-            let child = &b.children[index];
+        for &child in &order {
             if table_border::is_background_child(b, child) {
                 table_border::paint_part_backgrounds(cr, child, images);
             }
         }
         table_border::paint(cr, b);
     }
-    for &index in &order {
-        let child = &b.children[index];
+    for &child in &order {
         let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
         if prepainted {
             paint_transformed(cr, child, || paint_box_inner(cr, child, b.width, images, metrics, false));

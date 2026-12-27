@@ -291,6 +291,24 @@ pub fn hit_test_visible_overflow(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> 
     hit_test_box(b, x, y, true)
 }
 
+/// The children of a box from bottom to top: by stack level, then tree order.
+pub fn paint_order(b: &BoxNode) -> Vec<&BoxNode> {
+    let mut order: Vec<&BoxNode> = b.children.iter().collect();
+    order.sort_by_cached_key(|child| stack_level(child));
+    order
+}
+
+/// Where a box sorts among its siblings. A positioned box with a `z-index`
+/// uses it. Any other box rises with its highest descendant, so that one
+/// nested `z-index` still wins over a lower sibling of an ancestor. (A full
+/// implementation would paint that descendant alone, not its whole subtree.)
+fn stack_level(b: &BoxNode) -> i32 {
+    match b.props.z_index {
+        Some(z) if b.props.position != Position::Static => z,
+        _ => b.children.iter().map(stack_level).fold(0, i32::max),
+    }
+}
+
 fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<NodeId> {
     let in_x = x >= b.x && x <= b.x + b.width;
     let in_y = y >= b.y && y <= b.y + b.height;
@@ -310,7 +328,7 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
     }
     // later children paint on top, so the last matching descendant wins
     let mut found = None;
-    for c in &b.children {
+    for c in paint_order(b) {
         if let Some(n) = hit_test_box(c, x, y, visible_overflow) {
             found = Some(n);
         }
