@@ -268,6 +268,13 @@ impl FormState {
         true
     }
 
+    pub(crate) fn record_range_edit(&mut self, doc: &Document, node: NodeId, value: String) {
+        let path = node_path(doc, node);
+        self.record_live_value_edit(doc, node, &path);
+        self.values.insert(path, value);
+        self.clear_output_resets_for_control(doc, node);
+    }
+
     pub fn edit(&mut self, doc: &Document, path: &[usize], edit: impl FnOnce(&mut String)) -> bool {
         let Some(node) = path_to_node(doc, path) else { return false };
         if !text_like(doc, node) || is_disabled(doc, node) || doc.has_attribute(node, "readonly") {

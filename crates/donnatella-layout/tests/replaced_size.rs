@@ -49,3 +49,25 @@ fn percentage_heights_need_a_definite_containing_block() {
     // the containing height depends on content, so the percentage means `auto`
     assert_eq!(image_size("img { height: 100%; width: auto }", img), (100.0, 50.0));
 }
+
+#[test]
+fn range_track_uses_the_live_snapped_value_and_direction() {
+    let mut doc = donnatella_html::parse("<input id=r type=range min=-2 max=6 step=2 value=-2>");
+    let node = doc.get_element_by_id("r").unwrap();
+    assert!(doc.set_input_range_fraction(node, 0.66));
+    assert_eq!(doc.numeric_input_value(node).as_deref(), Some("4"));
+    assert_eq!(doc.get_attribute(node, "value"), Some("-2"));
+
+    fn control(b: &BoxNode) -> Option<&BoxNode> {
+        if b.range_track().is_some() {
+            Some(b)
+        } else {
+            b.children.iter().find_map(control)
+        }
+    }
+    let tree = build_and_layout(&doc, "input { direction: rtl; width: 160px }", 600.0, &MockMetrics);
+    let range = control(&tree.root).unwrap();
+    assert_eq!((range.width, range.height), (160.0, 16.0));
+    assert_eq!(range.control_appearance.range_fraction, 0.75);
+    assert_eq!(range.range_track(), Some((range.x + 152.0, range.x + 8.0)));
+}

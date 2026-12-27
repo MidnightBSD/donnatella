@@ -275,6 +275,41 @@ impl Document {
         self.set_numeric_input_value(node, value.as_deref().unwrap_or_default())
     }
 
+    /// Position along a range control's track, from its minimum to its maximum.
+    pub fn input_range_fraction(&self, node: NodeId) -> Option<f64> {
+        if self.numeric_input_type(node)? != NumericType::Range {
+            return None;
+        }
+        let value = self.numeric_input_as_number(node)?;
+        let (min, max) = range_bounds(self, node);
+        Some(if min == max {
+            0.0
+        } else if (max - min).is_finite() {
+            (value - min) / (max - min)
+        } else {
+            // Scale wide intervals before subtracting their endpoints.
+            (value / 2.0 - min / 2.0) / (max / 2.0 - min / 2.0)
+        })
+    }
+
+    pub fn set_input_range_fraction(&mut self, node: NodeId, fraction: f64) -> bool {
+        if self.numeric_input_type(node) != Some(NumericType::Range) || !fraction.is_finite() {
+            return false;
+        }
+        let (min, max) = range_bounds(self, node);
+        let fraction = fraction.clamp(0.0, 1.0);
+        let value = if fraction == 0.0 {
+            min
+        } else if fraction == 1.0 {
+            max
+        } else if (max - min).is_finite() {
+            (max - min).mul_add(fraction, min).clamp(min, max)
+        } else {
+            (min * (1.0 - fraction) + max * fraction).clamp(min, max)
+        };
+        self.set_numeric_input_as_number(node, value)
+    }
+
     /// Returns None if stepping is unavailable, or whether the value was set.
     pub fn step_numeric_input(&mut self, node: NodeId, down: bool, count: i32) -> Option<bool> {
         let kind = self.numeric_input_type(node)?;
@@ -364,7 +399,7 @@ fn step_remainder(delta: BigInt, step: &BigInt) -> BigInt {
     }
 }
 
-fn range_value(doc: &Document, node: NodeId, raw: &str) -> String {
+fn range_bounds(doc: &Document, node: NodeId) -> (f64, f64) {
     let min = doc
         .get_attribute(node, "min")
         .and_then(parse_number_prefix)
@@ -374,6 +409,11 @@ fn range_value(doc: &Document, node: NodeId, raw: &str) -> String {
         .and_then(parse_number_prefix)
         .unwrap_or(100.0)
         .max(min);
+    (min, max)
+}
+
+fn range_value(doc: &Document, node: NodeId, raw: &str) -> String {
+    let (min, max) = range_bounds(doc, node);
     let value = NumericType::Range
         .parse(raw)
         .unwrap_or_else(|| min.midpoint(max))

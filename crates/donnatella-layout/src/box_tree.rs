@@ -939,6 +939,7 @@ pub enum ControlKind {
     Field { size: u32 },
     Checkbox { checked: bool },
     Radio { checked: bool },
+    Range,
     Textarea { cols: u32, rows: u32 },
     Select { rows: u32, dropdown: bool },
 }
@@ -949,6 +950,8 @@ pub struct ControlAppearance {
     pub disabled: bool,
     /// The label is the field's `placeholder`, not its value.
     pub placeholder: bool,
+    /// Distance along a range track from the minimum to the maximum.
+    pub range_fraction: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1149,6 +1152,21 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
+    /// Horizontal positions of a range thumb at its minimum and maximum.
+    pub fn range_track(&self) -> Option<(f64, f64)> {
+        if self.control_appearance.kind != ControlKind::Range || self.width <= 0.0 || self.height <= 0.0 {
+            return None;
+        }
+        let inset = self.range_thumb_radius();
+        let left = self.x + inset;
+        let right = self.x + self.width - inset;
+        Some(if self.props.direction == Direction::Rtl { (right, left) } else { (left, right) })
+    }
+
+    pub fn range_thumb_radius(&self) -> f64 {
+        self.width.min(self.height).min(16.0) / 2.0
+    }
+
     pub fn paint_origin(&self) -> Option<NodeId> {
         self.element.or(self.generated_from)
     }
@@ -2730,6 +2748,7 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
             match doc.get_attribute(node, "type").unwrap_or("").to_ascii_lowercase().as_str() {
                 "checkbox" => (ControlKind::Checkbox { checked }, String::new()),
                 "radio" => (ControlKind::Radio { checked }, String::new()),
+                "range" => (ControlKind::Range, String::new()),
                 "password" => (ControlKind::Field { size: 20 }, "\u{2022}".repeat(value.chars().count())),
                 kind @ ("button" | "submit" | "reset") => {
                     let fallback = match kind {
@@ -2773,7 +2792,12 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         }
     }
     b.control_label = Some(label);
-    b.control_appearance = ControlAppearance { kind, disabled, placeholder };
+    b.control_appearance = ControlAppearance {
+        kind,
+        disabled,
+        placeholder,
+        range_fraction: doc.input_range_fraction(node).unwrap_or(0.0),
+    };
     b.focused = !disabled && doc.has_attribute(node, "focused");
 }
 

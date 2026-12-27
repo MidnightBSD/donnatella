@@ -461,6 +461,9 @@ fn build_ui(app: &Application) {
             let Some((tag, is_text)) = control else {
                 return glib::Propagation::Proceed;
             };
+            if adjust_focused_range(&tab.page, &path, key) {
+                return glib::Propagation::Stop;
+            }
             let is_datalist_input = with_document(&tab.page, |doc| {
                 path_to_node(doc, &path).is_some_and(|node| datalist::is_suggestible_input(doc, node))
             }).unwrap_or(false);
@@ -2787,17 +2790,25 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     }
 }
 
-fn control_rect(page: &Rc<RefCell<PageState>>, node: NodeId) -> Option<(f64, f64, f64, f64)> {
-    fn find(box_node: &donnatella_layout::BoxNode, id: NodeId) -> Option<(f64, f64, f64, f64)> {
+fn with_control_box<T>(
+    page: &Rc<RefCell<PageState>>,
+    node: NodeId,
+    action: impl FnOnce(&donnatella_layout::BoxNode) -> T,
+) -> Option<T> {
+    fn find(box_node: &donnatella_layout::BoxNode, id: NodeId) -> Option<&donnatella_layout::BoxNode> {
         if box_node.element == Some(id) && box_node.width > 0.0 && box_node.height > 0.0 {
-            Some((box_node.x, box_node.y, box_node.width, box_node.height))
+            Some(box_node)
         } else {
             box_node.children.iter().find_map(|child| find(child, id))
         }
     }
     let slot = page.borrow().tree.clone();
     let guard = slot.lock().unwrap();
-    guard.as_ref().and_then(|tree| find(&tree.root, node))
+    find(&guard.as_ref()?.root, node).map(action)
+}
+
+fn control_rect(page: &Rc<RefCell<PageState>>, node: NodeId) -> Option<(f64, f64, f64, f64)> {
+    with_control_box(page, node, box_rect)
 }
 
 fn box_rect(node: &donnatella_layout::BoxNode) -> (f64, f64, f64, f64) {
@@ -2979,6 +2990,69 @@ fn move_select(tab: &Tab, path: &[usize], forward: bool) {
         step_select(doc, &mut page.borrow_mut().forms, select, forward);
     });
     rerender_page(page);
+}
+
+enum RangeEdit {
+    Fraction(f64),
+    Step { down: bool, count: i32 },
+}
+
+fn adjust_range(doc: &mut Document, forms: &mut FormState, node: NodeId, edit: RangeEdit) -> bool {
+    if !doc.is_input_type(node, "range") || is_disabled(doc, node) {
+        return false;
+    }
+    let before = doc.numeric_input_value(node).map(|value| value.into_owned());
+    match edit {
+        RangeEdit::Fraction(fraction) => {
+            doc.set_input_range_fraction(node, fraction);
+        }
+        RangeEdit::Step { down, count } => {
+            if doc.step_numeric_input(node, down, count).is_none() {
+                if let Some(fraction) = doc.input_range_fraction(node) {
+                    let direction = if down { -0.01 } else { 0.01 };
+                    doc.set_input_range_fraction(node, fraction + direction * f64::from(count));
+                }
+            }
+        }
+    }
+    let Some(after) = doc.numeric_input_value(node).map(|value| value.into_owned()) else {
+        return false;
+    };
+    if before.as_ref() == Some(&after) {
+        return false;
+    }
+    forms.record_range_edit(doc, node, after);
+    true
+}
+
+fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4::gdk::Key) -> bool {
+    use gtk4::gdk::Key;
+    if !matches!(key, Key::Home | Key::End | Key::Left | Key::Right | Key::Up | Key::Down | Key::Page_Up | Key::Page_Down) {
+        return false;
+    }
+    let changed = with_document(page, |doc| {
+        let node = path_to_node(doc, path)?;
+        if !doc.is_input_type(node, "range") || is_disabled(doc, node) {
+            return None;
+        }
+        let rtl = with_control_box(page, node, |b| b.range_track().is_some_and(|(min, max)| min > max))
+            .unwrap_or(false);
+        let edit = match key {
+            Key::Home => RangeEdit::Fraction(0.0),
+            Key::End => RangeEdit::Fraction(1.0),
+            Key::Page_Down => RangeEdit::Step { down: true, count: 10 },
+            Key::Page_Up => RangeEdit::Step { down: false, count: 10 },
+            _ => RangeEdit::Step {
+                down: key == Key::Down || key == Key::Left && !rtl || key == Key::Right && rtl,
+                count: 1,
+            },
+        };
+        Some(adjust_range(doc, &mut page.borrow_mut().forms, node, edit))
+    }).flatten();
+    if changed == Some(true) {
+        rerender_page(page);
+    }
+    changed.is_some()
 }
 
 fn step_select(doc: &mut Document, forms: &mut FormState, select: NodeId, forward: bool) {
@@ -4130,7 +4204,14 @@ fn click_default(
         if let Some(control) = hit_control(doc, hit) {
             let image_coordinates = control_rect(page, control)
                 .map_or((0, 0), |(left, top, _, _)| ((x - left).max(0.0) as u32, (y - top).max(0.0) as u32));
-            return activate_control(doc, &mut page.borrow_mut().forms, control, image_coordinates);
+            let track = (hit == control)
+                .then(|| with_control_box(page, control, |b| b.range_track()).flatten())
+                .flatten();
+            let mut state = page.borrow_mut();
+            if let Some((start, end)) = track.filter(|(start, end)| start != end) {
+                adjust_range(doc, &mut state.forms, control, RangeEdit::Fraction((x - start) / (end - start)));
+            }
+            return activate_control(doc, &mut state.forms, control, image_coordinates);
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();
         match image_map_hit(page, doc, hit, x, y) {

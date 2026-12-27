@@ -216,11 +216,15 @@ impl LiveForms {
             }
             for path in delta.values.keys() {
                 if let Some(node) = path_to_node(&doc, path) {
-                    let before = value_of(&doc, node);
-                    self.values.entry(path.clone()).or_insert(before);
                     events.push((node, UiEvent::notification("input")));
-                    if text_keyup {
-                        events.push((node, UiEvent::notification("keyup")));
+                    if doc.is_input_type(node, "range") {
+                        events.push((node, UiEvent::notification("change")));
+                    } else {
+                        let before = value_of(&doc, node);
+                        self.values.entry(path.clone()).or_insert(before);
+                        if text_keyup {
+                            events.push((node, UiEvent::notification("keyup")));
+                        }
                     }
                 }
             }

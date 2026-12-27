@@ -3031,6 +3031,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     };
     let control_size = match b.control_appearance.kind {
         ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => Some((13.0, 13.0)),
+        ControlKind::Range => Some((129.0, 16.0)),
         ControlKind::Textarea { cols, rows } => {
             let char_width = l.metrics.text_width("0", &b.props.font);
             Some((char_width * f64::from(cols) + 8.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0))
