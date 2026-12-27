@@ -9,7 +9,7 @@ use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 
 use crate::child_events;
-use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse};
+use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
 
 pub(crate) enum Source<'a> {
     Blank,
@@ -19,6 +19,7 @@ pub(crate) enum Source<'a> {
     },
     Url(&'a str),
     Posted(&'a EmbeddedResponse),
+    Object(&'a ObjectSource),
 }
 
 #[derive(PartialEq, Eq)]
@@ -27,6 +28,7 @@ enum SourceKey {
     Inline(String),
     Url(String),
     Posted,
+    Object(u64),
 }
 
 impl From<&Source<'_>> for SourceKey {
@@ -36,6 +38,7 @@ impl From<&Source<'_>> for SourceKey {
             Source::Inline { markup, .. } => Self::Inline((*markup).to_owned()),
             Source::Url(url) => Self::Url((*url).to_owned()),
             Source::Posted(_) => Self::Posted,
+            Source::Object(source) => Self::Object(source.revision),
         }
     }
 }
@@ -92,66 +95,68 @@ impl Child {
         viewport: [u32; 2],
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     ) -> Option<Self> {
-        let parent = key.parent_url.as_str();
-        let fetched;
-        let response = match source {
-            Source::Url(url) => {
-                if !embedded::allowed_from(parent, url) {
-                    return None;
+        let (document, markup) = if let Source::Object(source) = source {
+            (source.document.clone(), source.markup.clone())
+        } else {
+            let parent = key.parent_url.as_str();
+            let fetched;
+            let response = match source {
+                Source::Url(url) => {
+                    if !embedded::allowed_from(parent, url) {
+                        return None;
+                    }
+                    fetched = fetch(url)?;
+                    Some(&fetched)
                 }
-                fetched = fetch(url)?;
-                Some(&fetched)
-            }
-            Source::Posted(response) => Some(response),
-            _ => None,
-        };
-        let (markup, url, base, security_url, content_type): (Arc<str>, _, _, _, _) =
-            if let Some(response) = response {
-                if !embedded::allowed_from(parent, &response.url) {
-                    return None;
-                }
-                (
-                    Arc::from(String::from_utf8_lossy(&response.body).as_ref()),
-                    response.url.as_str(),
-                    response.url.as_str(),
-                    response.url.as_str(),
-                    response.content_type.as_str(),
-                )
-            } else if let Source::Inline {
-                markup,
-                inherited_base,
-            } = source
-            {
-                (
-                    Arc::from(markup),
-                    parent,
-                    inherited_base,
-                    parent,
-                    "text/html",
-                )
-            } else {
-                (
-                    Arc::from("<!doctype html><html><body></body></html>"),
-                    "about:blank",
-                    "about:blank",
-                    "about:blank",
-                    "text/html",
-                )
+                Source::Posted(response) => Some(response),
+                _ => None,
             };
+            let (markup, url, base, content_type): (Arc<str>, _, _, _) =
+                if let Some(response) = response {
+                    if !embedded::allowed_from(parent, &response.url) {
+                        return None;
+                    }
+                    (
+                        Arc::from(String::from_utf8_lossy(&response.body).as_ref()),
+                        response.url.as_str(),
+                        response.url.as_str(),
+                        response.content_type.as_str(),
+                    )
+                } else if let Source::Inline {
+                    markup,
+                    inherited_base,
+                } = source
+                {
+                    (
+                        Arc::from(markup),
+                        parent,
+                        inherited_base,
+                        "text/html",
+                    )
+                } else {
+                    (
+                        Arc::from("<!doctype html><html><body></body></html>"),
+                        "about:blank",
+                        "about:blank",
+                        "text/html",
+                    )
+                };
 
-        let document = embedded::parse_embedded_document(
-            &markup,
-            url,
-            base,
-            content_type,
-            key.scripts.enabled,
-            margins,
-        );
+            let document = embedded::parse_embedded_document(
+                &markup,
+                url,
+                base,
+                content_type,
+                key.scripts.enabled,
+                margins,
+            );
+            (document, markup)
+        };
+        let security_url = document.url.clone().unwrap_or_default();
         let engine = key
             .scripts
             .enabled
             .then(|| {
-                let security_url = security_url.to_owned();
                 JsEngine::for_embedded_document(
                     document.clone(),
                     Some(Box::new(move |url| {

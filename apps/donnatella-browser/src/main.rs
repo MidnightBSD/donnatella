@@ -1526,6 +1526,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         let mut children = child_runtime::ChildDocuments::default();
+        let mut object_cache = embedded::ObjectDocumentCache::default();
         if frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()) && vh > 0.0 {
             doc.set_url(Some(url.clone()));
             let mut request = request;
@@ -1822,6 +1823,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             },
             &iframe_urls,
             &posted_responses,
+            &child_epochs,
+            &mut object_cache,
         );
         let loaded_objects = object_images.keys().chain(object_documents.keys()).copied().collect();
         images.extend(object_images);
@@ -1883,6 +1886,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &child_epochs,
             &mut children,
         );
+        children.retain(|node| child_documents.contains_key(&node) || object_documents.contains_key(&node));
         let mut child_slots = Vec::new();
         let mut child_content = Vec::new();
         if !child_documents.is_empty() || !object_documents.is_empty() {
@@ -1892,8 +1896,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 if iframe.is_none() && object.is_none() { continue; }
                 let Some(bounds) = embedded_box_bounds(&tree.root, node) else { continue };
                 let Some(child) = iframe.or_else(|| object?.render(
+                    node, doc.url.as_deref().unwrap_or("about:blank"),
                     [bounds[2].ceil() as u32, bounds[3].ceil() as u32],
                     &|u| donnatella_render::fetch_paint_resource(&image_client, u),
+                    &mut children,
                 )) else { continue };
                 let slot = frames::FrameSlot {
                     node,

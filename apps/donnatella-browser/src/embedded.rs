@@ -338,7 +338,6 @@ pub(crate) fn load_iframe_documents(
 ) -> HashMap<NodeId, EmbeddedDocument> {
     use crate::child_runtime::{ScriptSettings, Source};
     let nodes = parent.get_elements_by_tag_name("iframe");
-    children.retain(|node| nodes.contains(&node) && parent.is_html_element(node, "iframe"));
     let parent_url = parent.url.as_deref().unwrap_or("about:blank");
     let parent_base = document_base_url(parent);
     nodes.into_iter()
@@ -393,19 +392,49 @@ pub(crate) struct ObjectResources {
 }
 
 pub(crate) struct ObjectDocument {
-    document: Document,
-    source: Arc<str>,
+    source: Arc<ObjectSource>,
     pub(crate) natural_size: (u32, u32),
+}
+
+pub(crate) struct ObjectSource {
+    pub(crate) revision: u64,
+    pub(crate) document: Document,
+    pub(crate) markup: Arc<str>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ObjectRequest {
+    url: String,
+    declared_type: String,
+    epoch: u64,
+    posted: bool,
+    scripting: bool,
+}
+
+/// A successfully parsed document remains the response to its request for
+/// the lifetime of this page worker. Image and failed loads use the normal
+/// resource path.
+#[derive(Default)]
+pub(crate) struct ObjectDocumentCache {
+    entries: HashMap<NodeId, (ObjectRequest, Arc<ObjectSource>)>,
+    next_revision: u64,
 }
 
 impl ObjectDocument {
     pub(crate) fn render(
         self,
+        node: NodeId,
+        parent_url: &str,
         viewport: [u32; 2],
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        children: &mut crate::child_runtime::ChildDocuments,
     ) -> Option<EmbeddedDocument> {
-        let url = self.document.url.clone().unwrap_or_default();
-        paint_embedded_document(self.document, self.source, viewport.map(|side| side.clamp(1, 4096)), &url, load)
+        use crate::child_runtime::{ScriptSettings, Source};
+        let scripts = ScriptSettings { enabled: self.source.document.scripting_enabled, opaque_origin: false };
+        children.render(
+            node, self.source.revision, Source::Object(&self.source), parent_url,
+            scripts, viewport, (None, None), &|_| None, load,
+        )
     }
 }
 
@@ -416,6 +445,8 @@ pub(crate) fn load_object_resources(
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     navigated_urls: &HashMap<NodeId, String>,
     posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
+    epochs: &HashMap<NodeId, u64>,
+    cache: &mut ObjectDocumentCache,
 ) -> ObjectResources {
     let base_url = parent.url.as_deref().unwrap_or("about:blank");
     let effective_base = document_base_url(parent);
@@ -440,26 +471,43 @@ pub(crate) fn load_object_resources(
         let Some(src) = parent.get_attribute(node, "data").filter(|src| !src.trim().is_empty()) else { continue };
         let navigated_url = navigated_urls.get(&node);
         let posted = posted_responses.get(&node).copied();
+        let url = if let Some(response) = posted {
+            response.url.clone()
+        } else if let Some(url) = navigated_url {
+            url.clone()
+        } else {
+            let Ok(url) = donnatella_net::Url::parse(&effective_base)
+                .and_then(|base| base.join(src.trim())) else { continue };
+            url.to_string()
+        };
+        if !allowed_from(base_url, &url) { continue; }
+        let request = ObjectRequest {
+            url, declared_type: declared, epoch: epochs.get(&node).copied().unwrap_or_default(),
+            posted: posted.is_some(), scripting: parent.scripting_enabled,
+        };
+        let natural_size = (
+            dimension(parent.get_attribute(node, "width"), 300),
+            dimension(parent.get_attribute(node, "height"), 150),
+        );
+        if let Some((_, source)) = cache.entries.get(&node).filter(|(previous, _)| previous == &request) {
+            if allowed_from(base_url, source.document.url.as_deref().unwrap_or_default()) {
+                resources.documents.insert(node, ObjectDocument { source: source.clone(), natural_size });
+                continue;
+            }
+        }
+
         let fetched;
         let response = if let Some(response) = posted {
             response
         } else {
-            let url = if let Some(url) = navigated_url {
-                url.clone()
-            } else {
-                let Ok(url) = donnatella_net::Url::parse(&effective_base)
-                    .and_then(|base| base.join(src.trim())) else { continue };
-                url.to_string()
-            };
-            if !allowed_from(base_url, &url) { continue; }
-            let Some(response) = fetch(&url) else { continue; };
+            let Some(response) = fetch(&request.url) else { continue };
             fetched = response;
             &fetched
         };
         if !allowed_from(base_url, &response.url) { continue; }
         let navigated = posted.is_some() || navigated_url.is_some();
         let response_type = response.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        let declared = if navigated { "" } else { &declared };
+        let declared = if navigated { "" } else { &request.declared_type };
         let inferred = if declared.is_empty() && response_type.is_empty() {
             donnatella_net::Url::parse(&response.url).ok().and_then(|url| {
                 let path = url.path.to_ascii_lowercase();
@@ -475,18 +523,19 @@ pub(crate) fn load_object_resources(
             if kind == "application/xhtml+xml" && donnatella_xml::parse(&source).is_err() {
                 continue;
             }
-            let width = dimension(parent.get_attribute(node, "width"), 300);
-            let height = dimension(parent.get_attribute(node, "height"), 150);
-            let document = parse_embedded_document(&source, &response.url, &response.url, kind, true, (None, None));
-            resources.documents.insert(node, ObjectDocument {
-                document, source: Arc::from(source.as_ref()), natural_size: (width, height),
-            });
+            let document = parse_embedded_document(&source, &response.url, &response.url, kind, request.scripting, (None, None));
+            let revision = cache.next_revision;
+            cache.next_revision += 1;
+            let source = Arc::new(ObjectSource { revision, document, markup: Arc::from(source.as_ref()) });
+            cache.entries.insert(node, (request, source.clone()));
+            resources.documents.insert(node, ObjectDocument { source, natural_size });
         } else if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
             if let Some(image) = donnatella_render::decode_image(&response.body) {
                 resources.images.insert(node, image);
             }
         }
     }
+    cache.entries.retain(|node, _| resources.documents.contains_key(node));
     resources
 }
 
@@ -532,6 +581,16 @@ pub(crate) fn allowed_from(base_url: &str, target_url: &str) -> bool {
         return matches!(target.scheme(), "http" | "https" | "data" | "about");
     }
     donnatella_net::Url::parse(base_url).is_ok_and(|base| base.scheme() == "file")
+}
+
+#[cfg(test)]
+fn load_object_fixture(
+    parent: &Document,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    navigated_urls: &HashMap<NodeId, String>,
+    posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
+) -> ObjectResources {
+    load_object_resources(parent, fetch, navigated_urls, posted_responses, &HashMap::new(), &mut Default::default())
 }
 
 #[cfg(test)]
@@ -677,8 +736,8 @@ mod tests {
             let frames = load_iframe_fixture(&parent, &|_| None, &fetch, &|_| None, &HashMap::new(), &cached);
             assert_eq!(frames[&iframe].document.url.as_deref(), Some(framed.url.as_str()));
             assert_eq!(&frames[&iframe].image.rgba[..4], &[255, 0, 0, 255]);
-            let mut objects = load_object_resources(&parent, &fetch, &HashMap::new(), &cached);
-            let child = objects.documents.remove(&object).unwrap().render([100, 50], &|_| None).unwrap();
+            let mut objects = load_object_fixture(&parent, &fetch, &HashMap::new(), &cached);
+            let child = objects.documents.remove(&object).unwrap().render(object, "https://example.test/", [100, 50], &|_| None, &mut Default::default()).unwrap();
             assert_eq!(child.document.url.as_deref(), Some(object_document.url.as_str()));
             assert_eq!(&child.image.rgba[..4], &[0, 0, 255, 255]);
         }
@@ -835,12 +894,43 @@ mod tests {
 #[cfg(test)]
 mod object_tests {
     use super::*;
+
+    #[test]
+    fn object_document_keeps_the_response_and_script_state_until_navigation() {
+        let mut doc = donnatella_html::parse("<object data='/child'></object>");
+        doc.set_url(Some("https://example.test/page".into()));
+        let node = doc.get_elements_by_tag_name("object")[0];
+        let mut cache = ObjectDocumentCache::default();
+        let mut children = crate::child_runtime::ChildDocuments::default();
+        let fetches = std::cell::Cell::new(0);
+        let fetch = |url: &str| {
+            fetches.set(fetches.get() + 1);
+            Some(EmbeddedResponse {
+                url: url.into(),
+                content_type: "text/html".into(),
+                body: br#"<p id=status>initial</p><script>
+                    let visits = 0;
+                    function update() {document.getElementById('status').textContent=String(++visits)}
+                    update(); addEventListener('resize', update);
+                </script>"#.to_vec(),
+            })
+        };
+        for (epoch, width, visits, expected_fetches) in [(0, 100, "1", 1), (0, 120, "2", 1), (1, 120, "1", 2)] {
+            let mut resources = load_object_resources(&doc, &fetch, &HashMap::new(), &HashMap::new(), &HashMap::from([(node, epoch)]), &mut cache);
+            let child = resources.documents.remove(&node).unwrap()
+                .render(node, "https://example.test/page", [width, 100], &|_| None, &mut children).unwrap();
+            let status = child.document.get_element_by_id("status").unwrap();
+            assert_eq!(child.document.text_content(status), visits);
+            assert_eq!(fetches.get(), expected_fetches);
+        }
+    }
+
     #[test]
     fn supported_documents_and_images_load_while_failures_keep_fallback() {
         let mut doc = donnatella_html::parse("<base href='/assets/'><object id='html' type='text/html' data='child.html' width='96' height='48'>fallback</object><object id='image' type='image/svg+xml' data='image.svg'>fallback</object><object id='bad' type='image/png' data='bad.png'><a href='fallback'>fallback</a></object><object id='xml' type='application/xhtml+xml' data='broken.xhtml'>bad xml fallback</object><object id='media' type='video/webm' data='movie.webm'>media</object><object id='file' type='text/html' data='file:///tmp/secret'>private</object>");
         doc.url = Some("https://example.test/path/page.html".into());
         let requested = std::cell::RefCell::new(Vec::new());
-        let resources = load_object_resources(&doc, &|url| {
+        let resources = load_object_fixture(&doc, &|url| {
             requested.borrow_mut().push(url.to_owned());
             let body = if url.ends_with("child.html") { b"<style>body{background:red}</style>child".to_vec() }
                 else if url.ends_with("image.svg") { b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>".to_vec() }
@@ -860,7 +950,7 @@ mod object_tests {
     fn inferred_content_type_and_failed_redirect_do_not_expose_local_files() {
         let mut doc = donnatella_html::parse("<object id='inferred' data='child.html'></object><object id='redirect' type='text/html' data='remote'></object>");
         doc.url = Some("https://example.test/page.html".into());
-        let resources = load_object_resources(&doc, &|url| Some(EmbeddedResponse {
+        let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
             url: if url.ends_with("remote") { "file:///tmp/private".into() } else { url.into() },
             content_type: "text/html; charset=utf-8".into(), body: b"<p>hello</p>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -888,14 +978,14 @@ mod object_tests {
             },
         });
         let load = |_: &str| None;
-        let mut resources = load_object_resources(&doc, &fetch, &HashMap::new(), &HashMap::new());
+        let mut resources = load_object_fixture(&doc, &fetch, &HashMap::new(), &HashMap::new());
         let slot = FrameSlot {
             node: child,
             name: Some("child".into()),
             src: None,
             bounds: [20.0, 30.0, 200.0, 100.0],
         };
-        let frame = resources.documents.remove(&child).unwrap().render([200, 100], &load).unwrap().into_frame(slot.clone());
+        let frame = resources.documents.remove(&child).unwrap().render(child, "https://example.test/page.html", [200, 100], &load, &mut Default::default()).unwrap().into_frame(slot.clone());
         let mut state = FrameState::default();
         state.slots.push(slot);
         state.content.push(frame);
@@ -908,24 +998,24 @@ mod object_tests {
         assert_eq!(target, child);
         assert_eq!(url, "https://example.test/paths/next");
         state.urls.insert(target, url);
-        let resources = load_object_resources(&doc, &fetch, &state.urls, &HashMap::new());
+        let resources = load_object_fixture(&doc, &fetch, &state.urls, &HashMap::new());
         let loaded = &resources.documents[&child];
-        assert_eq!(loaded.document.url.as_deref(), Some("https://example.test/paths/next"));
-        assert!(loaded.document.text_content(donnatella_dom::DOCUMENT_NODE).contains("destination"));
+        assert_eq!(loaded.source.document.url.as_deref(), Some("https://example.test/paths/next"));
+        assert!(loaded.source.document.text_content(donnatella_dom::DOCUMENT_NODE).contains("destination"));
     }
 
     #[test]
     fn xhtml_object_document_renders() {
         let mut doc = donnatella_html::parse("<object id='x' type='application/xhtml+xml' data='child.xhtml' width='50' height='30'>fallback</object>");
         doc.url = Some("https://example.test/page".into());
-        let resources = load_object_resources(&doc, &|url| Some(EmbeddedResponse {
+        let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
             url: url.into(), content_type: "application/xhtml+xml".into(),
             body: b"<html xmlns='http://www.w3.org/1999/xhtml'><body><p>child</p></body></html>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
         let mut documents = resources.documents;
         let child = documents.remove(&doc.get_element_by_id("x").unwrap()).unwrap();
         assert_eq!(child.natural_size, (50, 30));
-        let image = child.render([80, 40], &|_| None).unwrap().image;
+        let image = child.render(1, "https://example.test/page", [80, 40], &|_| None, &mut Default::default()).unwrap().image;
         assert_eq!((image.width, image.height), (80, 40));
     }
 }

@@ -1464,8 +1464,17 @@ Its width/height attributes, or 300×150 defaults, still supply sizing hints
 to the parent layout. The browser resolves child media queries after that
 layout. An isolated GTK fixture changed an object's width through CSS,
 verified that its child switched media queries, and followed a child link
-at the new coordinates. Links
-in embedded documents navigate within the object by default and can target
+at the new coordinates.
+
+HTML object documents run inline and external scripts in the retained child
+runtime. They keep their response, globals, and timers through resize and
+repaint. A new `data` value or accepted navigation starts a fresh child
+runtime. These contexts use the same local-file restrictions and isolated
+storage and network environment as frame scripts. An isolated GTK fixture
+verified one external script fetch, a timer and resize callback, and a fresh
+script after replacing `object.data`.
+
+Links in embedded documents navigate within the object by default and can target
 the parent or another named inline child. Parent links and controls remain
 interactive alongside inline objects and iframes. An isolated GTK/Xvfb test
 followed a relative link inside a CSS-scaled object and a parent link while
@@ -1476,8 +1485,8 @@ object viewport. The object can also take focus by pointer. Fallback
 controls remain in the parent tab order when the resource fails to load
 and are skipped when the object is replaced. An isolated GTK fixture
 verified both directions of Tab traversal, independent object scrolling,
-link activation, child GET forms, and fallback access. Object document
-scripts, history, and nested embedded content remain open.
+link activation, child GET forms, and fallback access. Object history and
+nested embedded content remain open.
 
 ## Quotation, edit, date and data DOM attributes
 
