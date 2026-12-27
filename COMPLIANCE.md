@@ -1520,7 +1520,9 @@ matched 23. Both new matches cover border gaps.
   value and the event sequence for pointer and arrow-key adjustments.
   Dragging fires `input` as the value changes and commits with a single
   `change` on release when the final value differs from the starting
-  value. Embedded-document slider interaction, vertical range controls,
+  value. GTK verified track clicks, repeated arrow-key adjustments,
+  and form submission in scripted and sandboxed iframes and in an
+  HTML 4 frameset. Embedded thumb dragging, vertical range controls,
   and native date pickers remain open.
 - Form navigation honors the activated submitter's `formtarget`, the form's
   `target`, and the first HTML `base target`, in that order. An explicit

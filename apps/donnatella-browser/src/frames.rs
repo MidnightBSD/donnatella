@@ -564,7 +564,7 @@ fn form_control_enabled(doc: &Document, node: NodeId) -> bool {
         && (text_like(doc, node) || is_submit_button(doc, node)
             || doc.is_html_element(node, "button")
             || doc.is_html_element(node, "select")
-            || doc.is_html_element(node, "input") && matches!(kind.as_str(), "checkbox" | "radio" | "reset" | "file"))
+            || doc.is_html_element(node, "input") && matches!(kind.as_str(), "checkbox" | "radio" | "reset" | "file" | "range"))
 }
 
 fn control_boxes(doc: &Document, root: &donnatella_layout::BoxNode, bounds: &mut HashMap<NodeId, Vec<crate::link_focus::Rect>>) {
@@ -1142,6 +1142,22 @@ impl FrameContent {
     pub(crate) fn hit_at(&self, x: f64, y: f64) -> Option<NodeId> {
         let [cx, cy] = self.child_position(x, y)?;
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
+    }
+
+    pub(crate) fn range_fraction_at(&self, node: NodeId, x: f64) -> Option<f64> {
+        let [left, _, width, _] = self.slot.bounds;
+        let (start, end) = crate::control_box(&self.tree.root, node)?.range_track()?;
+        if width <= 0.0 || start == end {
+            return None;
+        }
+        let cx = (x - left) * f64::from(self.image.width) / width + self.offset[0];
+        Some((cx - start) / (end - start))
+    }
+
+    pub(crate) fn range_rtl(&self, node: NodeId) -> bool {
+        crate::control_box(&self.tree.root, node)
+            .and_then(|control| control.range_track())
+            .is_some_and(|(start, end)| start > end)
     }
 
     pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String, Vec<crate::embedded::NestedSource>)> {

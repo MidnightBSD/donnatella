@@ -2795,21 +2795,22 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     }
 }
 
+fn control_box(box_node: &donnatella_layout::BoxNode, id: NodeId) -> Option<&donnatella_layout::BoxNode> {
+    if box_node.element == Some(id) && box_node.width > 0.0 && box_node.height > 0.0 {
+        Some(box_node)
+    } else {
+        box_node.children.iter().find_map(|child| control_box(child, id))
+    }
+}
+
 fn with_control_box<T>(
     page: &Rc<RefCell<PageState>>,
     node: NodeId,
     action: impl FnOnce(&donnatella_layout::BoxNode) -> T,
 ) -> Option<T> {
-    fn find(box_node: &donnatella_layout::BoxNode, id: NodeId) -> Option<&donnatella_layout::BoxNode> {
-        if box_node.element == Some(id) && box_node.width > 0.0 && box_node.height > 0.0 {
-            Some(box_node)
-        } else {
-            box_node.children.iter().find_map(|child| find(child, id))
-        }
-    }
     let slot = page.borrow().tree.clone();
     let guard = slot.lock().unwrap();
-    find(&guard.as_ref()?.root, node).map(action)
+    control_box(&guard.as_ref()?.root, node).map(action)
 }
 
 fn control_rect(page: &Rc<RefCell<PageState>>, node: NodeId) -> Option<(f64, f64, f64, f64)> {
@@ -3119,8 +3120,7 @@ fn adjust_range(doc: &mut Document, forms: &mut FormState, node: NodeId, edit: R
 }
 
 fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4::gdk::Key) -> bool {
-    use gtk4::gdk::Key;
-    if !matches!(key, Key::Home | Key::End | Key::Left | Key::Right | Key::Up | Key::Down | Key::Page_Up | Key::Page_Down) {
+    if range_key_edit(key, false).is_none() {
         return false;
     }
     let changed = with_document(page, |doc| {
@@ -3130,16 +3130,7 @@ fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4
         }
         let rtl = with_control_box(page, node, |b| b.range_track().is_some_and(|(min, max)| min > max))
             .unwrap_or(false);
-        let edit = match key {
-            Key::Home => RangeEdit::Fraction(0.0),
-            Key::End => RangeEdit::Fraction(1.0),
-            Key::Page_Down => RangeEdit::Step { down: true, count: 10 },
-            Key::Page_Up => RangeEdit::Step { down: false, count: 10 },
-            _ => RangeEdit::Step {
-                down: key == Key::Down || key == Key::Left && !rtl || key == Key::Right && rtl,
-                count: 1,
-            },
-        };
+        let edit = range_key_edit(key, rtl)?;
         let mut state = page.borrow_mut();
         let changed = adjust_range(doc, &mut state.forms, node, edit);
         if changed {
@@ -3151,6 +3142,36 @@ fn adjust_focused_range(page: &Rc<RefCell<PageState>>, path: &[usize], key: gtk4
         rerender_page(page);
     }
     changed.is_some()
+}
+
+fn range_key_edit(key: gtk4::gdk::Key, rtl: bool) -> Option<RangeEdit> {
+    use gtk4::gdk::Key;
+    Some(match key {
+        Key::Home => RangeEdit::Fraction(0.0),
+        Key::End => RangeEdit::Fraction(1.0),
+        Key::Page_Down => RangeEdit::Step { down: true, count: 10 },
+        Key::Page_Up => RangeEdit::Step { down: false, count: 10 },
+        Key::Up | Key::Down | Key::Left | Key::Right => RangeEdit::Step {
+            down: key == Key::Down || key == Key::Left && !rtl || key == Key::Right && rtl,
+            count: 1,
+        },
+        _ => return None,
+    })
+}
+
+fn click_child_control(
+    doc: &mut Document,
+    forms: &mut FormState,
+    node: NodeId,
+    coordinates: (u32, u32),
+    range_fraction: Option<f64>,
+) -> ControlAction {
+    if let Some(fraction) = range_fraction {
+        if adjust_range(doc, forms, node, RangeEdit::Fraction(fraction)) {
+            forms.commit_range_edit(doc, node);
+        }
+    }
+    activate_control(doc, forms, node, coordinates)
 }
 
 fn step_select(doc: &mut Document, forms: &mut FormState, select: NodeId, forward: bool) {
@@ -3806,9 +3827,10 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let control = frame.control_at(x, y);
         let focus = control.map(|(node, _)| node).or_else(|| frame.link_node(hit));
         let coordinates = control.map_or((0, 0), |(_, coordinates)| coordinates);
+        let range_fraction = frame.range_fraction_at(hit, x);
         let nested_fragment = state.nested_fragment_at(source.node(), x, y)
             .map(|(fragment, _)| fragment);
-        Some(child_events::Action::Click { hit, focus, coordinates, nested_fragment })
+        Some(child_events::Action::Click { hit, focus, coordinates, range_fraction, nested_fragment })
     });
     true
 }
@@ -3816,7 +3838,8 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
 fn offer_child_key(page: &Rc<RefCell<PageState>>, source: frames::Focus, key: gtk4::gdk::Key) -> bool {
     offer_child_interaction(page, source, |state, frame| {
         if !state.child_was_presented(frame) { return None; }
-        Some(child_events::Action::Key { node: state.focused_node(source.node())?, key })
+        let node = state.focused_node(source.node())?;
+        Some(child_events::Action::Key { node, key, range_rtl: frame.range_rtl(node) })
     })
 }
 
@@ -3923,13 +3946,26 @@ fn child_control_key(page: &Rc<RefCell<PageState>>, focus: frames::Focus, key: g
     }
     let node = state.focused_control(focus.node())?;
     let frame = state.child_mut(focus.node())?;
-    let action = child_key_default(&mut frame.document.clone(), &mut frame.forms, node, key);
+    let range_rtl = frame.range_rtl(node);
+    let mut doc = frame.document.clone();
+    if doc.is_input_type(node, "range") {
+        frame.forms.apply_to_snapshot(&mut doc, false);
+    }
+    let action = child_key_default(&mut doc, &mut frame.forms, node, key, range_rtl);
     frame.forms.focus = None;
     action
 }
 
-fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, key: gtk4::gdk::Key) -> Option<ControlAction> {
+fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, key: gtk4::gdk::Key, range_rtl: bool) -> Option<ControlAction> {
     use gtk4::gdk::Key;
+    if doc.is_input_type(node, "range") && !is_disabled(doc, node) {
+        if let Some(edit) = range_key_edit(key, range_rtl) {
+            if adjust_range(doc, forms, node, edit) {
+                forms.commit_range_edit(doc, node);
+            }
+            return Some(ControlAction::Refresh);
+        }
+    }
     let text = text_like(doc, node);
     let path = node_path(doc, node);
     let action = match key {
@@ -3963,10 +3999,17 @@ fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64,
     if state.presented != state.generation {
         return None;
     }
-    let (node, coordinates) = state.child(focus.node())?.control_at(x, y)?;
+    let frame = state.child(focus.node())?;
+    let (node, coordinates) = frame.control_at(x, y)?;
+    let range_fraction = (frame.hit_at(x, y) == Some(node))
+        .then(|| frame.range_fraction_at(node, x)).flatten();
     state.select_element(focus.node(), node);
     let frame = state.child_mut(focus.node())?;
-    let action = activate_control(&mut frame.document.clone(), &mut frame.forms, node, coordinates);
+    let mut doc = frame.document.clone();
+    if range_fraction.is_some() {
+        frame.forms.apply_to_snapshot(&mut doc, false);
+    }
+    let action = click_child_control(&mut doc, &mut frame.forms, node, coordinates, range_fraction);
     frame.forms.focus = None;
     Some(action)
 }

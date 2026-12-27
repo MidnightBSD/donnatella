@@ -11,7 +11,7 @@ use crate::form_state::{FormState, hit_control, input_type, node_path, text_like
 use crate::forms::{UploadedFile, form_owner, is_disabled, is_submit_button};
 use crate::frames;
 use crate::page_runtime::{LiveForms, ScriptSubmissions};
-use crate::{ControlAction, activate_control, child_key_default, implicit_submitter};
+use crate::{ControlAction, child_key_default, click_child_control, implicit_submitter};
 
 pub(crate) struct Target {
     pub source: frames::Focus,
@@ -25,11 +25,13 @@ pub(crate) enum Action {
         hit: NodeId,
         focus: Option<NodeId>,
         coordinates: (u32, u32),
+        range_fraction: Option<f64>,
         nested_fragment: Option<frames::NestedFragment>,
     },
     Key {
         node: NodeId,
         key: Key,
+        range_rtl: bool,
     },
     Select {
         node: NodeId,
@@ -92,16 +94,17 @@ impl State {
                 hit,
                 focus,
                 coordinates,
+                range_fraction,
                 nested_fragment,
             } => {
-                let effect = self.click(engine, hit, coordinates, nested_fragment);
+                let effect = self.click(engine, hit, coordinates, range_fraction, nested_fragment);
                 if effect.is_some() {
                     self.focus(engine, focus);
                     focus_update = Some(focus);
                 }
                 effect.unwrap_or(Effect::None)
             }
-            Action::Key { node, key } if interactive(&engine.host.doc.borrow(), node) => {
+            Action::Key { node, key, range_rtl } if interactive(&engine.host.doc.borrow(), node) => {
                 let name = key_value(key);
                 let canceled = engine
                     .dispatch_keyboard_event(node, UiEvent::cancelable("keydown"), &name)
@@ -110,7 +113,7 @@ impl State {
                 let effect = if canceled {
                     Effect::None
                 } else {
-                    let (effect, edited) = self.key_default(engine, node, key);
+                    let (effect, edited) = self.key_default(engine, node, key, range_rtl);
                     suggest = edited;
                     effect
                 };
@@ -190,6 +193,7 @@ impl State {
         engine: &mut JsEngine,
         hit: NodeId,
         coordinates: (u32, u32),
+        range_fraction: Option<f64>,
         nested_fragment: Option<frames::NestedFragment>,
     ) -> Option<Effect> {
         {
@@ -219,11 +223,12 @@ impl State {
         self.sync_script_values(engine);
         let mut doc = engine.host.doc.borrow().clone();
         Some(if interactive(&doc, node) {
-            Effect::Control(activate_control(
+            Effect::Control(click_child_control(
                 &mut doc,
                 &mut self.forms,
                 node,
                 coordinates,
+                range_fraction.filter(|_| hit == node),
             ))
         } else {
             Effect::None
@@ -267,7 +272,7 @@ impl State {
             }
     }
 
-    fn key_default(&mut self, engine: &mut JsEngine, node: NodeId, key: Key) -> (Effect, bool) {
+    fn key_default(&mut self, engine: &mut JsEngine, node: NodeId, key: Key, range_rtl: bool) -> (Effect, bool) {
         let doc = engine.host.doc.borrow().clone();
         if !interactive(&doc, node) || is_disabled(&doc, node) {
             return (Effect::None, false);
@@ -296,7 +301,7 @@ impl State {
             }
         } else if enter && !text || key == Key::space && frames::form_control(&doc, node) && !text {
             return (
-                self.click(engine, node, (0, 0), None).unwrap_or(Effect::None),
+                self.click(engine, node, (0, 0), None, None).unwrap_or(Effect::None),
                 false,
             );
         } else if text
@@ -315,7 +320,7 @@ impl State {
         }
         let previous = text.then(|| self.forms.current_value(&doc, node));
         let action = frames::form_control(&doc, node)
-            .then(|| child_key_default(&mut doc, &mut self.forms, node, key))
+            .then(|| child_key_default(&mut doc, &mut self.forms, node, key, range_rtl))
             .flatten();
         let changed = previous.is_some_and(|value| value != self.forms.current_value(&doc, node));
         let effect = action
@@ -346,6 +351,8 @@ fn key_value(key: Key) -> String {
         Key::Right => "ArrowRight".into(),
         Key::Up => "ArrowUp".into(),
         Key::Down => "ArrowDown".into(),
+        Key::Page_Up => "PageUp".into(),
+        Key::Page_Down => "PageDown".into(),
         Key::BackSpace => "Backspace".into(),
         _ => key
             .to_unicode()
@@ -448,6 +455,7 @@ mod tests {
                 hit: button,
                 focus: Some(button),
                 coordinates: (0, 0),
+                range_fraction: None,
                 nested_fragment: None,
             });
             let mut snapshot = result.document;
@@ -486,6 +494,7 @@ mod tests {
             Action::Key {
                 node: field,
                 key: Key::x,
+                range_rtl: false,
             },
         );
         state.interact(
@@ -493,6 +502,7 @@ mod tests {
             Action::Key {
                 node: field,
                 key: Key::a,
+                range_rtl: false,
             },
         );
         assert!(matches!(
@@ -501,7 +511,8 @@ mod tests {
                     &mut engine,
                     Action::Key {
                         node: field,
-                        key: Key::Return
+                        key: Key::Return,
+                        range_rtl: false,
                     }
                 )
                 .effect,
@@ -511,6 +522,7 @@ mod tests {
             hit,
             focus: Some(hit),
             coordinates: (0, 0),
+            range_fraction: None,
             nested_fragment: None,
         };
         assert!(matches!(
@@ -557,6 +569,7 @@ mod tests {
             hit: iframe,
             focus: None,
             coordinates: (0, 0),
+            range_fraction: None,
             nested_fragment: Some(fragment.clone()),
         };
         let result = state.interact(&mut engine, click());
@@ -565,5 +578,37 @@ mod tests {
         let result = state.interact(&mut engine, click());
         assert!(matches!(result.effect, Effect::None));
         assert!(engine.eval("clicks === 2").unwrap().to_boolean());
+    }
+
+    #[test]
+    fn scripted_child_range_clicks_and_keys_commit_only_when_allowed() {
+        let doc = donnatella_html::parse("<input id=r type=range min=0 max=10 step=2 value=6>");
+        let node = doc.get_element_by_id("r").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            const r = document.getElementById('r');
+            let cancel = true, seen = [];
+            r.addEventListener('click', e => { if (cancel) e.preventDefault(); });
+            r.addEventListener('keydown', e => { if (e.key === 'ArrowDown') e.preventDefault(); });
+            for (const type of ['input', 'change']) r.addEventListener(type, () => seen.push(type + r.value));
+        "#).unwrap();
+        let click = || Action::Click {
+            hit: node,
+            focus: Some(node),
+            coordinates: (0, 0),
+            range_fraction: Some(0.79),
+            nested_fragment: None,
+        };
+        let mut state = State::default();
+        let result = state.interact(&mut engine, click());
+        assert_eq!(result.document.numeric_input_value(node).as_deref(), Some("6"));
+        engine.eval("cancel = false").unwrap();
+        let result = state.interact(&mut engine, click());
+        assert_eq!(result.document.numeric_input_value(node).as_deref(), Some("8"));
+        for key in [Key::Down, Key::Right] {
+            state.interact(&mut engine, Action::Key { node, key, range_rtl: true });
+        }
+        assert!(engine.eval("r.value === '6' && r.defaultValue === '6' && seen.join() === 'input8,change8,input6,change6'")
+            .unwrap().to_boolean());
     }
 }
