@@ -101,10 +101,9 @@ impl ScriptActions {
         }));
     }
 
-    pub(crate) fn has_post(&self) -> bool {
-        matches!(&*self.pending.borrow(), Some(ControlAction::Navigate {
-            request: crate::forms::Submission::Post { .. }, ..
-        }))
+    pub(crate) fn has_navigation(&self) -> bool {
+        matches!(&*self.pending.borrow(),
+            Some(ControlAction::Navigate { .. } | ControlAction::FollowLink(_)))
     }
 
     pub(crate) fn take(&self) -> Option<ControlAction> {
@@ -615,9 +614,9 @@ mod tests {
         actions.attach(&page, true, LinkPolicy::Unrestricted);
         page.eval("setTimeout(() => document.getElementById('f').requestSubmit(), 0)").unwrap();
         page.pump_timers_until_quiet(50).unwrap();
-        assert!(actions.has_post());
+        assert!(actions.has_navigation());
         assert!(matches!(actions.take(), Some(ControlAction::Navigate { request: crate::forms::Submission::Post { .. }, .. })));
-        assert!(!actions.has_post());
+        assert!(!actions.has_navigation());
     }
 
     #[test]

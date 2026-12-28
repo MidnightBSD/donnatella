@@ -262,7 +262,7 @@ fn take_picker(effect: &mut Effect) -> Option<NestedPicker> {
     }
 }
 
-fn default_request(
+pub(super) fn default_request(
     effect: &Effect,
     host: &DomHost,
     initiator: NavigationInitiator,

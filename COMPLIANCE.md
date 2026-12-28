@@ -200,6 +200,7 @@ Gaps:
 
 - `object` and `embed` load HTML, XHTML, XML, SVG and raster images in the top-level and live child documents, with scripts, `contentDocument`, `getSVGDocument()`, `load`/`error` events and object fallback. Objects also have `contentWindow`; embeds add plain text.
 - Live nested objects and embeds accept pointer and keyboard input, native pickers, GET/POST submission and their own history. `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents while preserving the current history entry, its state and the WindowProxy.
+- Same-context scripted links and GET forms also work when triggered by timers.
 - Static iframe previews paint objects and embeds without scripts.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it.
 

@@ -681,7 +681,7 @@ impl ChildDocuments {
     pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
         self.slots.values_mut().filter_map(|child| {
             if child.pending_repaint || child.nested_navigation.post_completed()
-                || child.events.script_actions.has_post() {
+                || child.events.script_actions.has_navigation() {
                 return Some(Duration::ZERO);
             }
             let pending_post = child.nested_navigation.post_pending().then_some(Duration::from_millis(20));
@@ -703,7 +703,7 @@ impl ChildDocuments {
         let dpr = self.dpr.unwrap_or(1.0);
         for child in self.slots.values_mut() {
             dirty |= child.pending_repaint || child.nested_navigation.post_completed()
-                || child.events.script_actions.has_post();
+                || child.events.script_actions.has_navigation();
             dirty |= child.document.with_engine(agent.as_deref_mut(), |engine| {
                 let _ = engine.pump_animation_frame();
                 if images.is_none() {
@@ -717,7 +717,7 @@ impl ChildDocuments {
                 }
                 let nested_dirty = child.embedded_objects.pump_timers(Some(engine));
                 report(engine);
-                engine.take_dirty() | nested_dirty | child.events.script_actions.has_post()
+                engine.take_dirty() | nested_dirty | child.events.script_actions.has_navigation()
                     | engine.has_pending_child_navigation()
                     | engine.next_timer_delay().is_some_and(|delay| delay.is_zero())
             }).unwrap_or_else(|| child.static_refresh.next_delay().is_some_and(|delay| delay.is_zero()));
@@ -1692,6 +1692,49 @@ mod tests {
         let completed = render(&mut children);
         assert_eq!(completed.nested[&child].url, "https://example.test/step/10");
         assert_eq!(children.next_timer_delay(None), None);
+    }
+
+    #[test]
+    fn timer_driven_nested_get_actions_share_the_leaf_navigation_policy() {
+        let parent = "https://example.test/parent";
+        let initial = "https://example.test/first";
+        let cases = [
+            ("", "document.getElementById('form').requestSubmit()", Some("https://example.test/second?entry=filled")),
+            ("", "document.getElementById('link').click()", Some("https://example.test/second?kind=link")),
+            ("_blank", "document.getElementById('form').requestSubmit()", None),
+        ];
+        for (target, action, expected) in cases {
+            let calls = Cell::new(0);
+            let fetch = |url: &str| {
+                let markup = if url == parent {
+                    "<!doctype html><embed id=child src=/first>".to_owned()
+                } else if url == initial {
+                    format!("<!doctype html><body>
+                        <form id=form action=/second target='{target}'><input name=entry value=filled></form>
+                        <a id=link href='/second?kind=link'>Next</a>
+                        <script>window.onload=()=>setTimeout(()=>{action},0)</script>")
+                } else {
+                    assert_eq!(Some(url), expected);
+                    calls.set(calls.get() + 1);
+                    "<!doctype html><p>Destination</p>".to_owned()
+                };
+                Some(EmbeddedResponse {
+                    url: url.into(),
+                    content_type: "text/html".into(),
+                    body: markup.into_bytes(),
+                    refresh_header: None,
+                    default_style: None,
+                })
+            };
+            let mut children = ChildDocuments::default();
+            let child = children.render(
+                1, 0, Source::Url(parent), "https://example.test/", None,
+                ScriptSettings::for_frame(true, None), [240, 100], (None, None), &fetch, &|_| None,
+            ).unwrap();
+            let owner = child.document.get_element_by_id("child").unwrap();
+            assert_eq!(child.nested[&owner].url, expected.unwrap_or(initial));
+            assert_eq!(calls.get(), usize::from(expected.is_some()));
+        }
     }
 
     #[test]

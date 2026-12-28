@@ -194,6 +194,42 @@ impl NestedNavigation {
             {
                 continue;
             }
+            // Scripted links and GET forms may originate in a timer or job
+            // instead of a native interaction. Use the same leaf policy.
+            if navigation.output.request.is_none() {
+                let is_get = matches!(
+                    &navigation.output.action,
+                    Some(
+                        ControlAction::FollowLink(_)
+                            | ControlAction::Navigate {
+                                request: Submission::Get { .. },
+                                ..
+                            }
+                    )
+                );
+                if is_get {
+                    let Some((action, child)) = navigation
+                        .output
+                        .action
+                        .take()
+                        .zip(children.slots.get_mut(&node))
+                    else {
+                        continue;
+                    };
+                    navigation.output.request = child
+                        .document
+                        .with_engine(agent.as_deref_mut(), |engine| {
+                            super::nested_input::default_request(
+                                &crate::child_events::Effect::Control(action),
+                                &engine.host,
+                                engine.navigation_initiator(),
+                                &child.security_url,
+                                child.scripts.forms_allowed,
+                            )
+                        })
+                        .flatten();
+                }
+            }
             // A later navigation supersedes an outstanding POST response.
             if navigation.output.request.is_some() {
                 self.posts.remove(&node);
@@ -217,7 +253,6 @@ impl NestedNavigation {
                     };
                     if allowed_target
                         && child.scripts.forms_allowed
-                        && Arc::ptr_eq(&child.token, &navigation.token)
                         && embedded::allowed_from(security_url, &url)
                         && embedded::allowed_from(&child.security_url, &url)
                     {
