@@ -1006,9 +1006,12 @@ result. Media changes preserve the fetched sheet without repeating the
 event. Failed responses, unsupported response MIME types, and failed CSS
 imports signal `error`. The stylesheet cache is shared by event processing,
 script measurements, and painting in the tab, scripted embedded documents,
-and the headless CLI. Parser scripts can see preceding linked sheets once
-their responses have loaded. Full parser and render-blocking behavior and
-MIME validation in static embedded previews remain open.
+and the headless CLI. Static embedded previews validate stylesheet status
+and MIME for linked sheets and CSS imports. An isolated GTK fixture
+verified valid linked and imported CSS, a missing Content-Type, and
+rejection of HTML, image, and failed responses. Parser scripts can see
+preceding linked sheets once their responses have loaded. Full parser
+and render-blocking behavior remains open.
 
 HTML and XHTML style elements and loaded stylesheet links expose `sheet`.
 `document.styleSheets` is a live, indexed `StyleSheetList` in document order.
@@ -2736,7 +2739,7 @@ navigation, cross-origin Location writes, event ordering for HTML children
 and failed images, repaint deduplication, and events after activating a
 legacy declaration.
 
-In top-level HTML 4 and XHTML documents, `<object declare>` remains dormant
+In HTML 4 and XHTML documents, `<object declare>` remains dormant
 until the browser follows a same-document fragment reference to its ID or
 opens the document at that fragment. The browser skips the object's request
 while dormant and omits its fallback from layout and focus. Activation
@@ -2755,8 +2758,11 @@ fresh document while the HTML response was fetched once. A child document
 opened at a legacy object fragment also activates the referenced declaration.
 A runtime test and an isolated GTK render for each of HTML 4 and XHTML
 verified activation and confirmed that the sibling declaration was never
-requested. Same-document activation in child contexts, `standby` text,
-and references from plugin `param` elements remain open.
+requested. Same-document references in live iframe and nested object contexts
+also activate declarations. An isolated GTK fixture covered both HTML 4 and
+XHTML, canceled links, repeated references with one fetch and fresh instances,
+and no duplicate history entry. Same-document activation in static previews,
+`standby` text, and references from plugin `param` elements remain open.
 
 In top-level HTML 4 and XHTML documents, an image-backed object can use a
 same-document `usemap` fragment. Pointer hit testing, link previews and

@@ -776,48 +776,76 @@ impl ChildDocuments {
         let Some(child) = self.slots.get_mut(&node) else {
             return false;
         };
-        if !Arc::ptr_eq(&child.token, token)
-            || !change.traversal && child.committed_url == change.url
-        {
+        if !Arc::ptr_eq(&child.token, token) {
             return false;
         }
+        let same_url = child.committed_url == change.url;
         let old_url = std::mem::replace(&mut child.committed_url, change.url);
         let new_url = &child.committed_url;
-        let runtime = match &mut child.document {
-            ChildDocument::Scripted(runtime) => runtime,
+        let activate = !change.new_document && !change.traversal && change.update_fragment_target;
+        let (dirty, declaration) = match &mut child.document {
             ChildDocument::Static(doc) => {
-                if !change.new_document {
+                let declaration = activate
+                    .then(|| crate::fragment::activate_declared_object(doc, new_url))
+                    .flatten()
+                    .map(|node| (node, doc.object_resource_revision(node)));
+                if (!same_url || change.traversal) && !change.new_document {
                     if change.update_fragment_target {
                         doc.set_url(Some(new_url.clone()));
                     } else {
                         doc.url = Some(new_url.clone());
                     }
                 }
-                return false;
+                (declaration.is_some(), declaration)
             }
-        };
-        runtime.with_engine(agent, |engine| {
-            if !change.new_document {
-                let mut doc = engine.host.doc.borrow_mut();
-                if change.update_fragment_target {
-                    doc.set_url(Some(new_url.clone()));
-                } else {
-                    doc.url = Some(new_url.clone());
+            ChildDocument::Scripted(runtime) => runtime.with_engine(agent, |engine| {
+                let declaration = {
+                    let mut doc = engine.host.doc.borrow_mut();
+                    let declaration = activate
+                        .then(|| crate::fragment::activate_declared_object(&mut doc, new_url))
+                        .flatten()
+                        .map(|node| (node, doc.object_resource_revision(node)));
+                    if (!same_url || change.traversal) && !change.new_document {
+                        if change.update_fragment_target {
+                            doc.set_url(Some(new_url.clone()));
+                        } else {
+                            doc.url = Some(new_url.clone());
+                        }
+                    }
+                    declaration
+                };
+                if same_url && !change.traversal && declaration.is_none() {
+                    return (false, None);
                 }
-            }
-            if !change.new_document {
-                let _ = engine
-                    .set_child_history_position(&change.position, child.scripts.opaque_origin);
-            }
-            if change.traversal {
-                let _ = engine.dispatch_popstate();
-            }
-            if !change.new_document && fragment(&old_url) != fragment(new_url) {
-                let _ = engine.dispatch_hashchange(&old_url, new_url);
-            }
-            report(engine);
-            engine.take_dirty()
-        })
+                if !change.new_document {
+                    let _ = engine.set_child_history_position(&change.position, child.scripts.opaque_origin);
+                }
+                if change.traversal {
+                    let _ = engine.dispatch_popstate();
+                }
+                if !change.new_document && fragment(&old_url) != fragment(new_url) {
+                    let _ = engine.dispatch_hashchange(&old_url, new_url);
+                }
+                // Hashchange listeners can remove, retarget or replace the
+                // declaration before the queued restart is applied.
+                let declaration = declaration.filter(|&(node, revision)| {
+                    let doc = engine.host.doc.borrow();
+                    let fragment = new_url.split_once('#').map(|(_, fragment)| fragment);
+                    doc.is_connected(node) && doc.is_legacy_object_declaration(node)
+                        && doc.object_resource_revision(node) == revision
+                        && fragment.and_then(|fragment| doc.indicated_part(fragment))
+                            == Some(donnatella_dom::IndicatedPart::Element(node))
+                });
+                report(engine);
+                (engine.take_dirty() || declaration.is_some(), declaration)
+            }),
+        };
+        if let Some((node, revision)) = declaration {
+            let epoch = child.nested_navigation.restart_declaration(node, revision);
+            child.object_cache.restart(node, epoch);
+            child.pending_repaint = true;
+        }
+        dirty
     }
 
     #[cfg(test)]
@@ -1060,8 +1088,7 @@ impl ChildDocuments {
         );
         let css = css.unwrap_or_else(|| {
             donnatella_render::collect_author_css(&document, image_viewport, &|url| {
-                embedded::allowed_from(security_url, url).then(|| load(url)).flatten()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                embedded::fetch_stylesheet_text(security_url, url)
             })
         });
         let image_requests = if images_from_script.is_some() {
@@ -1154,6 +1181,7 @@ impl ChildDocuments {
             scroll,
             fetch,
             load,
+            &embedded::fetch_stylesheet_text,
             &mut child.nested_responses,
             &mut child.nested_iframes,
             child.scripts.enabled && images.is_some(),
@@ -1316,6 +1344,86 @@ mod tests {
             assert_eq!(snapshot.nested.get(&requested).map(|child| child.url.as_str()), Some(instance));
             assert_eq!(fetches.get(), 1);
         }
+    }
+
+    #[test]
+    fn legacy_child_fragment_references_restart_only_the_declared_instance() {
+        let html = r#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">
+            <object declare id=target data=/instance></object>
+            <object declare id=dormant data=/unexpected></object>"#;
+        let xhtml = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"
+            "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+            <html xmlns="http://www.w3.org/1999/xhtml"><body>
+              <object declare="declare" id="target" data="/instance"></object>
+              <object declare="declare" id="dormant" data="/unexpected"></object>
+            </body></html>"#;
+        for (mime, markup) in [("text/html", html), ("application/xhtml+xml", xhtml)] {
+            let fetches = Cell::new(0);
+            let fetch = |url: &str| {
+                let (content_type, body) = match url {
+                    "https://example.test/child" => (mime, markup),
+                    "https://example.test/instance" => { fetches.set(fetches.get() + 1); ("text/html", "<p>instance</p>") },
+                    _ => panic!("unexpected resource {url}"),
+                };
+                Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.as_bytes().into(), refresh_header: None, default_style: None })
+            };
+            let mut children = ChildDocuments::default();
+            let render = |children: &mut ChildDocuments| children.render(
+                1, 0, Source::Url("https://example.test/child"), "https://example.test/",
+                None, ScriptSettings::for_frame(true, None), [320, 180], (None, None), &fetch, &|_| None,
+            ).expect("child renders");
+            let initial = render(&mut children);
+            let target = initial.document.get_element_by_id("target").unwrap();
+            let dormant = initial.document.get_element_by_id("dormant").unwrap();
+            assert!(initial.document.is_dormant_object_declaration(target));
+            let token = initial.document_token.clone();
+            let change = || child_history::Commit {
+                url: "https://example.test/child#target".into(),
+                position: HistoryPosition { length: 2, index: 1, state: None },
+                traversal: false, new_document: false, update_fragment_target: true,
+            };
+            assert!(children.commit_fragment(1, &token, change(), None));
+            let activated = render(&mut children);
+            assert!(!activated.document.is_dormant_object_declaration(target));
+            assert!(activated.document.is_dormant_object_declaration(dormant));
+            let instance = activated.nested.get(&target).expect("activated instance");
+            let first_token = instance.document_token.clone();
+            assert_eq!(fetches.get(), 1);
+            assert!(children.commit_fragment(1, &token, change(), None));
+            let repeated = render(&mut children);
+            assert!(!Arc::ptr_eq(&first_token, &repeated.nested[&target].document_token));
+            assert_eq!(fetches.get(), 1, "repeat activation reuses response");
+            assert!(!children.commit_fragment(1, &Arc::new(()), change(), None));
+            assert_eq!(fetches.get(), 1);
+        }
+    }
+
+    #[test]
+    fn child_hashchange_can_cancel_a_stale_declaration_restart() {
+        let fetches = Cell::new(0);
+        let fetch = |url: &str| {
+            let body: &[u8] = if url.ends_with("/child") {
+                br#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">
+                    <object declare id=target data=/instance></object>"#
+            } else { fetches.set(fetches.get() + 1); b"<p>instance</p>" };
+            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.into(), refresh_header: None, default_style: None })
+        };
+        let mut children = ChildDocuments::default();
+        let render = |children: &mut ChildDocuments| children.render(
+            1, 0, Source::Url("https://example.test/child"), "https://example.test/", None,
+            ScriptSettings::for_frame(true, None), [320,180], (None,None), &fetch, &|_| None,
+        ).unwrap();
+        let initial = render(&mut children);
+        let token = initial.document_token.clone();
+        children.slots.get_mut(&1).unwrap().document.engine_mut().unwrap()
+            .eval("window.onhashchange = () => document.getElementById('target').remove()").unwrap();
+        let change = child_history::Commit { url: "https://example.test/child#target".into(),
+            position: HistoryPosition { length: 2, index: 1, state: None }, traversal: false,
+            new_document: false, update_fragment_target: true };
+        assert!(children.commit_fragment(1, &token, change, None));
+        let after = render(&mut children);
+        assert!(after.document.get_element_by_id("target").is_none());
+        assert_eq!(fetches.get(), 0);
     }
 
     #[test]
