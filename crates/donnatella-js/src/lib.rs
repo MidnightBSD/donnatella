@@ -964,6 +964,11 @@ impl JsEngine {
         self.host.picker_same_origin.set(same_origin);
     }
 
+    /// Consume interactive constraint-validation feedback for the front end.
+    pub fn take_validation_feedback(&self) -> Option<NodeId> {
+        self.host.validation_feedback.take()
+    }
+
     pub fn take_picker_request(&self) -> Option<NodeId> {
         self.host.picker_request.take()
     }

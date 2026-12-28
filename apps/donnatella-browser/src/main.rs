@@ -950,7 +950,7 @@ fn build_ui(app: &Application) {
                                 activate_focused_default(&tab, &path, &url_entry, &status);
                             }
                             Activation::ImplicitSubmit { path } => {
-                                submit_implicitly_default(&tab.page, &path, &url_entry, &status);
+                                submit_implicitly_default(&tab.page, &tab.webview, &path, &url_entry, &status);
                             }
                             Activation::KeyDown { path, key, shift, control } => {
                                 if let Some(changed) = text_key {
@@ -978,7 +978,23 @@ fn build_ui(app: &Application) {
                                 navigate_child_request(&tab.page, target.source, post.request, &status, None, Some(post.source));
                             }
                             if let Some(action) = output.action.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
-                                perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status);
+                                let current = if matches!(&action, ControlAction::Validation { .. }) {
+                                    output.validation_snapshot.is_some_and(|(revision, mut document)| {
+                                        let page = tab.page.borrow();
+                                        let mut state = page.child_frames(target.source).lock().unwrap();
+                                        let Some(frame) = state.child_mut(target.source.node()) else { return false };
+                                        if !Arc::ptr_eq(&frame.document_token, &target.token) || revision < frame.revision { return false; }
+                                        if frame.document.url.as_deref().zip(document.url.as_deref())
+                                            .is_some_and(|(current, worker)| fragment::same_document(current, worker)) {
+                                            document.set_url(frame.document.url.clone());
+                                        }
+                                        frame.base_url = embedded::document_base_url(&document);
+                                        frame.document = document;
+                                        frame.revision = revision;
+                                        true
+                                    })
+                                } else { true };
+                                if current { perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status); }
                             }
                         }
                     }
@@ -1987,8 +2003,16 @@ impl LiveCaptions {
     }
 }
 
-fn report_scripted_action(engine: &JsEngine, script_actions: &ScriptActions, tab_id: usize, navigation: u64) -> Option<NodeId> {
+fn report_scripted_action(engine: &JsEngine, script_actions: &ScriptActions, tab_id: usize, navigation: u64,
+    dom_slot: &std::sync::Arc<std::sync::Mutex<(u64, Option<Document>)>>,
+) -> Option<NodeId> {
     let picker = engine.take_picker_request();
+    if let Some(node) = engine.take_validation_feedback() {
+        dom_slot.lock().unwrap().1 = Some(engine.host.doc.borrow().clone());
+        inbox().lock().unwrap().push(InboxMsg::ScriptAction {
+            tab_id, navigation, action: ControlAction::Validation { node },
+        });
+    }
     let action = script_actions.take()
         .or_else(|| script_picker_action(&engine.host.doc.borrow(), picker?));
     if let Some(action) = action {
@@ -2391,7 +2415,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 let focus = frames::Focus::Frameset;
                 report_child_navigations(tab_id, navigation, &mut engine, &frame_state, &mut children, focus);
                 report(&mut engine, tab_id, navigation);
-                report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                 let mut repaint_requested = engine.take_dirty();
                 if repaint_requested {
                     inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
@@ -2444,7 +2468,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                     report(&mut engine, tab_id, navigation);
-                    report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                    report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                     if (engine.take_dirty() || dirty) && !repaint_requested {
                         repaint_requested = true;
                         inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
@@ -2531,7 +2555,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             inbox().lock().unwrap().push(InboxMsg::NativeSeek { tab_id, navigation, request, seek });
                             let _ = engine.pump_timers();
                             report(&mut engine, tab_id, navigation);
-                            report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                             repaint |= engine.take_dirty();
                         }
                         continue;
@@ -2541,7 +2565,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         finish_media_command(&mut engine, result);
                         let _ = engine.pump_timers();
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -2557,7 +2581,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let _ = engine.pump_timers();
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -2649,7 +2673,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         // the default action reads the document the handlers left
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
-                        let picker = report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        let picker = report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         let canceled = canceled || picker.is_some_and(|node| {
                             page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, node)
                         });
@@ -2665,7 +2689,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let _ = engine.pump_timers();
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -2677,7 +2701,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             captions.publish(&mut engine, tab_id, navigation);
                             *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                             report(&mut engine, tab_id, navigation);
-                            report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                             repaint |= engine.take_dirty();
                         }
                         continue;
@@ -2696,7 +2720,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let _ = engine.pump_timers();
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -2704,7 +2728,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         dispatch_child_interaction(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, target, action, input_time);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.host.dirty.get();
                         continue;
                     }
@@ -2727,7 +2751,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         #[cfg(feature = "media")]
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= children.pump_timers(Some(&mut engine)) | engine.take_dirty();
                         report_child_navigations(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, frames::Focus::Inline);
@@ -3103,7 +3127,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             inbox().lock().unwrap().push(InboxMsg::AutoloadMedia { tab_id, navigation });
             captions.publish(&mut engine, tab_id, navigation);
         }
-        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
         report_child_navigations(tab_id, navigation, &mut engine,
             &iframe_state, &mut children, frames::Focus::Inline);
         // Async scripts, often large ones for analytics, and load handlers
@@ -3113,7 +3137,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             iframe_loads.window_loaded = true;
             eprintln!("[donnatella] render tab={} phase=loaded", tab_id);
             report(&mut engine, tab_id, navigation);
-            report_scripted_action(&engine, &script_actions, tab_id, navigation);
+            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
             repaint = true;
         }
         }
@@ -3531,10 +3555,10 @@ fn submit_form(
     // dispatching the submit event.
     if !doc.scripting_enabled {
         state.apply_selected_files(doc);
-        if !doc.form_submission_skips_validation(form, submitter.map(|button| button.node))
-            && doc.form_controls(form).any(|node| doc.control_validation_fails(node))
-        {
-            return ControlAction::None;
+        if !doc.form_submission_skips_validation(form, submitter.map(|button| button.node)) {
+            if let Some(node) = doc.form_controls(form).find(|&node| doc.control_validation_fails(node)) {
+                return ControlAction::Validation { node };
+            }
         }
     }
     if let Some((dialog, value)) = dialog_submission(doc, form, submitter) {
@@ -3675,11 +3699,11 @@ fn apply_key(
                     path_to_node(doc, path).is_some_and(|node| enter_submits(doc, node))
                 }).unwrap_or(false);
             if search {
-                submit_implicitly(&tab.page, path, url_entry, status);
+                submit_implicitly(&tab.page, &tab.webview, path, url_entry, status);
             } else if tag == "textarea" {
                 edit_focused_value(&tab.page, path, |value| value.push('\n'));
             } else if is_text {
-                submit_implicitly(&tab.page, path, url_entry, status);
+                submit_implicitly(&tab.page, &tab.webview, path, url_entry, status);
             } else {
                 activate_focused_control(tab, path, url_entry, status);
             }
@@ -3706,22 +3730,19 @@ fn apply_key(
     true
 }
 
-fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
+fn submit_implicitly(page: &Rc<RefCell<PageState>>, widget: &WebView, path: &[usize], entry: &Entry, status: &Label) {
     if !offer_to_page(page, Activation::ImplicitSubmit { path: path.to_vec() }) {
-        submit_implicitly_default(page, path, entry, status);
+        submit_implicitly_default(page, widget, path, entry, status);
     }
 }
 
-fn submit_implicitly_default(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
+fn submit_implicitly_default(page: &Rc<RefCell<PageState>>, widget: &WebView, path: &[usize], entry: &Entry, status: &Label) {
     let action = with_document(page, |doc| {
         let control = path_to_node(doc, path)?;
         Some(implicit_form_action(doc, &mut page.borrow_mut().forms, control))
     }).flatten();
-    match action {
-        Some(ControlAction::Navigate { request, target }) => follow_target(page, request, target, entry, status),
-        Some(ControlAction::Refresh) => rerender_page(page),
-        Some(ControlAction::Blocked(reason)) => status.set_label(reason),
-        _ => {}
+    if let Some(action) = action {
+        perform_control_action(action, page, widget, 0.0, 0.0, entry, status);
     }
 }
 
@@ -4212,6 +4233,7 @@ enum ControlAction {
     FollowLink(page_runtime::ScriptedLink),
     Download(downloads::Request),
     Refresh,
+    Validation { node: NodeId },
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
     Suggestions { node: NodeId },
     TemporalPicker { node: NodeId, kind: TemporalInputKind, value: String },
@@ -4317,6 +4339,29 @@ fn perform_control_action(
     match action {
         ControlAction::None => {}
         ControlAction::Blocked(reason) => status.set_label(reason),
+        ControlAction::Validation { node } => {
+            let message = with_document(page, |doc| {
+                if !doc.is_connected(node) || !doc.control_validation_fails(node) { return None; }
+                let message = doc.validation_message(node);
+                page.borrow_mut().forms.focus_control(doc, node);
+                Some(message)
+            }).flatten();
+            if let Some(message) = message {
+                set_frame_focus(page, widget, None);
+                status.set_label(&message);
+                if let Some((left, top, width, height)) = control_rect(page, node) {
+                    if let Some(scrolled) = widget.ancestor(ScrolledWindow::static_type()).and_then(|w| w.downcast::<ScrolledWindow>().ok()) {
+                        let adjustment = scrolled.vadjustment();
+                        if top < adjustment.value() { adjustment.set_value(top); }
+                        else if top + height > adjustment.value() + adjustment.page_size() {
+                            adjustment.set_value(top + height - adjustment.page_size());
+                        }
+                    }
+                    form_widgets::show_validation(widget, left + width / 2.0, top + height, &message);
+                }
+                widget.queue_draw();
+            }
+        },
         ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status),
         ControlAction::FollowLink(link) => {
             follow_target(page, Submission::Get { url: link.url }, link.target, entry, status);
@@ -6270,6 +6315,27 @@ fn perform_child_control_action(
     match action {
         ControlAction::Blocked(reason) => status.set_label(reason),
         ControlAction::Refresh => repaint_child_controls(page, widget, source),
+        ControlAction::Validation { node } => {
+            let details = {
+                let page = page.borrow();
+                let mut state = page.child_frames(source).lock().unwrap();
+                let Some(frame) = state.child(source.node()).filter(|frame| state.child_was_presented(frame)) else { return false };
+                if !frame.document.is_connected(node) || !frame.document.control_validation_fails(node) { return false; }
+                let message = frame.document.validation_message(node);
+                let rect = frame.targets.iter().find(|target| target.node == node).and_then(|target| target.rects.first()).copied();
+                state.select_element(source.node(), node);
+                let surfaces = rect.and_then(|rect| frame_scroll::repaint(&mut state, source.node(), frame_scroll::Motion::Reveal(rect)));
+                let anchor = state.child(source.node()).and_then(|frame| frame.control_anchor(node));
+                (message, anchor, surfaces)
+            };
+            set_frame_focus(page, widget, Some(source));
+            status.set_label(&details.0);
+            show_frame_repaint(widget, details.2);
+            if let Some([left, top, width, height]) = details.1 {
+                form_widgets::show_validation(widget, left + width / 2.0, top + height, &details.0);
+            }
+            widget.queue_draw();
+        }
         ControlAction::Upload { node, multiple, accept, .. } => {
             choose_child_files(page, widget, source, node, multiple, accept.as_deref(), status);
         }
@@ -6898,4 +6964,23 @@ fn show_source(window: &ApplicationWindow, tabs: &Rc<RefCell<Vec<Tab>>>, noteboo
     vbox.append(&sw);
     win.set_child(Some(&vbox));
     win.present();
+}
+
+#[cfg(test)]
+mod validation_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn native_invalid_submission_targets_the_control_and_honors_formnovalidate() {
+        let mut doc = donnatella_html::parse("<form id=f action='/ok'><input id=i required><button id=b formnovalidate>Go</button></form>");
+        doc.url = Some("https://example.test/".into());
+        doc.scripting_enabled = false;
+        let form = doc.get_element_by_id("f").unwrap();
+        let input = doc.get_element_by_id("i").unwrap();
+        let button = doc.get_element_by_id("b").unwrap();
+        let mut state = FormState::default();
+        assert!(matches!(submit_form(&mut doc, &mut state, form, None), ControlAction::Validation { node } if node == input));
+        let submitter = Submitter { node: button, image_coordinates: (0, 0) };
+        assert!(matches!(submit_form(&mut doc, &mut state, form, Some(submitter)), ControlAction::Navigate { .. }));
+    }
 }

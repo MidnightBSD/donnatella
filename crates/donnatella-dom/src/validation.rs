@@ -87,6 +87,30 @@ impl Document {
             .is_some_and(|(length, limit)| length > limit)
     }
 
+    /// Human-readable validation feedback for a candidate control.
+    pub fn validation_message(&self, control: NodeId) -> String {
+        if !self.will_validate(control) { return String::new(); }
+        if let Some(message) = self.custom_form_error(control) { return message.to_owned(); }
+        let message = if self.input_bad_numeric_value(control) {
+            "Please enter a valid value."
+        } else if self.required_value_missing(control) {
+            "Please fill out this field."
+        } else if self.text_length_too_short(control) {
+            "Please lengthen this text."
+        } else if self.text_length_too_long(control) {
+            "Please shorten this text."
+        } else if self.input_type_mismatch(control) {
+            if self.is_input_type(control, "url") { "Please enter a URL." } else { "Please enter an email address." }
+        } else if self.input_range_validity(control).is_some_and(RangeValidity::out_of_range) {
+            "Please enter a value within the allowed range."
+        } else if self.input_pattern_mismatch(control) {
+            "Please match the requested format."
+        } else if self.input_step_mismatch(control) {
+            "Please enter a value that matches the allowed step."
+        } else { "" };
+        message.to_owned()
+    }
+
     pub fn input_pattern_mismatch(&self, control: NodeId) -> bool {
         if !self.is_html_element(control, "input") {
             return false;

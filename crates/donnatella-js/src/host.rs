@@ -221,6 +221,7 @@ pub struct DomHost {
     pub(crate) picker_same_origin: Cell<bool>,
     #[unsafe_ignore_trace]
     pub(crate) picker_request: Cell<Option<NodeId>>,
+    pub(crate) validation_feedback: Cell<Option<NodeId>>,
     #[unsafe_ignore_trace]
     pub(crate) firing_submission_events: RefCell<HashSet<NodeId>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
@@ -348,6 +349,9 @@ impl DomHost {
         if source.picker_request.get().is_some_and(|node| nodes.contains_key(&node)) {
             source.picker_request.set(None);
         }
+        if source.validation_feedback.get().is_some_and(|node| nodes.contains_key(&node)) {
+            source.validation_feedback.set(None);
+        }
     }
 
     pub(crate) fn register_detached_document(&self, document: &Rc<DomHost>) {
@@ -425,6 +429,7 @@ impl DomHost {
             sticky_activation: Cell::new(false),
             picker_same_origin: Cell::new(true),
             picker_request: Cell::new(None),
+            validation_feedback: Cell::new(None),
             firing_submission_events: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             declarative_refresh: RefCell::new(None),
@@ -561,6 +566,7 @@ impl DomHost {
         self.link_activation.borrow_mut().take();
         self.declarative_refresh.borrow_mut().take();
         self.picker_request.set(None);
+        self.validation_feedback.set(None);
         self.navigated_to.borrow_mut().take();
         self.history_edits.borrow_mut().clear();
         self.child_documents.borrow_mut().clear();

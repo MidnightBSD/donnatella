@@ -4359,3 +4359,35 @@ fn popover_dismissal_preserves_nested_ancestors_and_manual_popups() {
     engine.eval("manual.remove()").unwrap();
     assert!(engine.host.doc.borrow().top_layer().is_empty());
 }
+
+#[test]
+fn interactive_validation_reports_only_uncanceled_invalid_controls() {
+    let mut engine = engine_with("<!doctype html><form id=f><input id=a required><input id=b required></form>");
+    let (a, b) = {
+        let doc = engine.host.doc.borrow();
+        (doc.get_element_by_id("a").unwrap(), doc.get_element_by_id("b").unwrap())
+    };
+    engine.eval("var f=document.getElementById('f'), a=document.getElementById('a'), b=document.getElementById('b');
+        var seen=[]; a.addEventListener('invalid', e => { seen.push('a'); e.preventDefault(); });
+        b.addEventListener('invalid', () => seen.push('b'));").unwrap();
+    assert_eq!(engine.eval("f.checkValidity()").unwrap().as_boolean(), Some(false));
+    assert_eq!(engine.take_validation_feedback(), None);
+    assert_eq!(engine.eval("f.reportValidity()").unwrap().as_boolean(), Some(false));
+    assert_eq!(engine.take_validation_feedback(), Some(b));
+    assert_eq!(engine.eval("document.activeElement === b").unwrap().as_boolean(), Some(true));
+    assert_eq!(engine.eval("a.reportValidity()").unwrap().as_boolean(), Some(false));
+    assert_eq!(engine.take_validation_feedback(), None, "canceled invalid event suppresses feedback");
+    assert_eq!(engine.eval("seen.join() === 'a,b,a,b,a'").unwrap().as_boolean(), Some(true));
+    assert_eq!(engine.host.doc.borrow().validation_message(a), "Please fill out this field.");
+    let form = engine.host.doc.borrow().get_element_by_id("f").unwrap();
+    assert!(engine.dispatch_submit_event(form, None).unwrap());
+    assert_eq!(engine.take_validation_feedback(), Some(b));
+    engine.eval("f.setAttribute('novalidate', '')").unwrap();
+    assert!(!engine.dispatch_submit_event(form, None).unwrap());
+    assert_eq!(engine.take_validation_feedback(), None);
+
+    let mut fixed = engine_with("<!doctype html><input id=i required>");
+    fixed.eval("var i=document.getElementById('i'); i.addEventListener('invalid', () => { i.value = 'fixed'; });").unwrap();
+    assert_eq!(fixed.eval("i.reportValidity()").unwrap().as_boolean(), Some(false));
+    assert_eq!(fixed.take_validation_feedback(), None, "a repaired control must not receive stale feedback");
+}

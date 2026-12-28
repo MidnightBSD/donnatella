@@ -27,7 +27,7 @@ pub(super) fn install_output_prototype(prototype: &JsObject, ctx: &mut Context) 
     ], ctx)?;
     for (name, length, method) in [
         ("checkValidity", 0, check_control as ElementGetter),
-        ("reportValidity", 0, check_control),
+        ("reportValidity", 0, report_control),
         ("setCustomValidity", 1, set_custom_validity),
     ] {
         let method = FunctionObjectBuilder::new(ctx.realm(), metadata::bound_method(Interface::Output, method))
@@ -62,7 +62,7 @@ pub(super) fn install(object: &JsObject, cap: &ElCap, is_input: bool, ctx: &mut 
     live(object, "validationMessage", validation_message, cap, ctx)?;
     for (name, method) in [
         ("checkValidity", check_control as ElementGetter),
-        ("reportValidity", check_control),
+        ("reportValidity", report_control),
         ("setCustomValidity", set_custom_validity),
     ] {
         let method = nf(element_native(method, cap), ctx);
@@ -143,33 +143,7 @@ fn valid(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<
 }
 
 fn validation_message(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    let doc = cap.host.doc.borrow();
-    if !doc.will_validate(cap.node) {
-        return Ok(js_string!("").into());
-    }
-    if let Some(message) = doc.custom_form_error(cap.node) {
-        return Ok(JsString::from(message).into());
-    }
-    let message = if doc.input_bad_numeric_value(cap.node) {
-        "Please enter a valid value."
-    } else if doc.required_value_missing(cap.node) {
-        "Please fill out this field."
-    } else if doc.text_length_too_short(cap.node) {
-        "Please lengthen this text."
-    } else if doc.text_length_too_long(cap.node) {
-        "Please shorten this text."
-    } else if doc.input_type_mismatch(cap.node) {
-        if doc.is_input_type(cap.node, "url") { "Please enter a URL." } else { "Please enter an email address." }
-    } else if doc.input_range_validity(cap.node).is_some_and(donnatella_dom::RangeValidity::out_of_range) {
-        "Please enter a value within the allowed range."
-    } else if doc.input_pattern_mismatch(cap.node) {
-        "Please match the requested format."
-    } else if doc.input_step_mismatch(cap.node) {
-        "Please enter a value that matches the allowed step."
-    } else {
-        ""
-    };
-    Ok(JsString::from(message).into())
+    Ok(JsString::from(cap.host.doc.borrow().validation_message(cap.node)).into())
 }
 
 fn set_custom_validity(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -180,31 +154,61 @@ fn set_custom_validity(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     Ok(JsValue::undefined())
 }
 
-fn notify_invalid(cap: &ElCap, node: donnatella_dom::NodeId, ctx: &mut Context) -> JsResult2<()> {
+fn notify_invalid(cap: &ElCap, node: donnatella_dom::NodeId, ctx: &mut Context) -> JsResult2<bool> {
     let event = crate::UiEvent { kind: "invalid", bubbles: false, cancelable: true };
-    crate::events::dispatch(ctx, &cap.host, node, event, crate::events::EventDetail::None)?;
+    crate::events::dispatch(ctx, &cap.host, node, event, crate::events::EventDetail::None)
+}
+
+fn show_feedback(cap: &ElCap, node: donnatella_dom::NodeId, ctx: &mut Context) -> JsResult2<()> {
+    if !cap.host.doc.borrow().is_connected(node) || !cap.host.doc.borrow().control_validation_fails(node) {
+        return Ok(());
+    }
+    crate::focus::focus_element(&cap.host, node, ctx)?;
+    let current = {
+        let doc = cap.host.doc.borrow();
+        cap.host.focused.get() == Some(node) && doc.is_connected(node) && doc.control_validation_fails(node)
+    };
+    if current {
+        cap.host.validation_feedback.set(Some(node));
+        cap.host.mark_dirty();
+    }
     Ok(())
 }
 
 fn check_control(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let invalid = cap.host.doc.borrow().control_validation_fails(cap.node);
-    if invalid {
-        notify_invalid(cap, cap.node, ctx)?;
-    }
+    if invalid { notify_invalid(cap, cap.node, ctx)?; }
+    Ok((!invalid).into())
+}
+
+fn report_control(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let invalid = cap.host.doc.borrow().control_validation_fails(cap.node);
+    if invalid && !notify_invalid(cap, cap.node, ctx)? { show_feedback(cap, cap.node, ctx)?; }
     Ok((!invalid).into())
 }
 
 pub(super) fn check_form(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(validate_form(cap, ctx)?.into())
+    Ok(validate_form(cap, ctx, false)?.into())
 }
 
-pub(super) fn validate_form(cap: &ElCap, ctx: &mut Context) -> JsResult2<bool> {
+pub(super) fn report_form(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(validate_form(cap, ctx, true)?.into())
+}
+
+pub(super) fn validate_form(cap: &ElCap, ctx: &mut Context, interactive: bool) -> JsResult2<bool> {
     let invalid = {
         let doc = cap.host.doc.borrow();
         doc.form_controls(cap.node).filter(|&node| doc.control_validation_fails(node)).collect::<Vec<_>>()
     };
+    let mut unhandled = Vec::new();
     for &node in &invalid {
-        notify_invalid(cap, node, ctx)?;
+        if !notify_invalid(cap, node, ctx)? { unhandled.push(node); }
+    }
+    if interactive {
+        for node in unhandled {
+            show_feedback(cap, node, ctx)?;
+            if cap.host.validation_feedback.get() == Some(node) { break; }
+        }
     }
     Ok(invalid.is_empty())
 }

@@ -184,6 +184,7 @@ pub(crate) struct HistoryOutput {
     pub(crate) edits: Vec<HistoryEdit>,
     pub(crate) request: Option<NavigationRequest>,
     pub(crate) action: Option<crate::ControlAction>,
+    pub(crate) validation_snapshot: Option<(u64, Document)>,
     pub(crate) parent_post: Option<ParentPost>,
 }
 
@@ -512,7 +513,12 @@ impl Child {
 
     fn take_history_output(&mut self, agent: Option<&mut JsEngine>) -> HistoryOutput {
         let mut parent_post = None;
+        let mut validation_snapshot = None;
         let (edits, request, picker) = self.document.with_engine(agent, |engine| {
+            let validation = engine.take_validation_feedback().map(|node| {
+                validation_snapshot = Some((self.events.revision, engine.host.doc.borrow().clone()));
+                crate::ControlAction::Validation { node }
+            });
             let parent_request = match self.nested_navigation.take_parent_request(
                 &engine.host.doc.borrow(), &self.embedded_objects,
             ) {
@@ -527,9 +533,9 @@ impl Child {
                         initiator: embedded::is_about_blank(&url).then(|| engine.navigation_initiator()),
                         url, replace: true,
                     })).or(parent_request),
-                engine.take_picker_request().and_then(|node| {
+                validation.or_else(|| engine.take_picker_request().and_then(|node| {
                     crate::script_picker_action(&engine.host.doc.borrow(), node)
-                }),
+                })),
             )
         }).unwrap_or_else(|| (
             Vec::new(),
@@ -543,7 +549,7 @@ impl Child {
             NavigationRequest::Load { url, .. } => embedded::allowed_from(&self.security_url, url),
             NavigationRequest::Traverse(_) | NavigationRequest::Reload => true,
         });
-        HistoryOutput { edits, request, action: self.events.script_actions.take().or(picker), parent_post }
+        HistoryOutput { edits, request, action: self.events.script_actions.take().or(picker), validation_snapshot, parent_post }
     }
 
     fn snapshot(

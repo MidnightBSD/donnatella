@@ -210,7 +210,7 @@ fn install_form_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<
         ("submit", el_form_submit),
         ("requestSubmit", el_form_request_submit),
         ("checkValidity", validation::check_form),
-        ("reportValidity", validation::check_form),
+        ("reportValidity", validation::report_form),
     ] {
         let function = FunctionObjectBuilder::new(ctx.realm(), bind(method)).name(js_string!(name)).build();
         prototype.define_property_or_throw(
@@ -2247,7 +2247,7 @@ pub(crate) fn submission_canceled(cap: &ElCap, submitter: Option<NodeId>, ctx: &
     }
     let result = (|| {
         let skip = cap.host.doc.borrow().form_submission_skips_validation(cap.node, submitter);
-        if !skip && !validation::validate_form(cap, ctx)? {
+        if !skip && !validation::validate_form(cap, ctx, true)? {
             return Ok(true);
         }
         crate::events::dispatch(ctx, &cap.host, cap.node, crate::UiEvent::cancelable("submit"),
