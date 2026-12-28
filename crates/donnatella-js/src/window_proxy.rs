@@ -19,13 +19,13 @@ use donnatella_dom::NodeId;
 
 use crate::{
     DomHost, Origin,
-    bindings::child_document::Container,
+    bindings::child_document::{self, Container},
     dom_exception,
     origin::{caller_origin, caller_realm},
 };
 
 const CROSS_ORIGIN_KEYS: &[&str] = &[
-    "window", "self", "frames", "closed", "location", "parent", "top",
+    "window", "self", "frames", "length", "closed", "location", "parent", "top",
 ];
 
 #[derive(Default)]
@@ -64,7 +64,7 @@ struct WindowTarget {
     owner: Option<WindowOwner>,
     #[unsafe_ignore_trace]
     container: Cell<Option<(NodeId, Container)>>,
-    ancestor_getters: GcRefCell<Option<AncestorGetters>>,
+    cross_origin_getters: GcRefCell<Option<CrossOriginGetters>>,
 }
 
 struct WindowOwner {
@@ -73,9 +73,10 @@ struct WindowOwner {
 }
 
 #[derive(Trace, Finalize)]
-struct AncestorGetters {
+struct CrossOriginGetters {
     parent: JsObject,
     top: JsObject,
+    length: JsObject,
 }
 
 #[derive(Clone, Trace, Finalize)]
@@ -83,6 +84,8 @@ struct Window {
     global: JsObject,
     origin: Origin,
     location: Option<location::Location>,
+    #[unsafe_ignore_trace]
+    host: Weak<DomHost>,
 }
 
 impl WindowTarget {
@@ -144,6 +147,12 @@ impl WindowTarget {
         self.connected()
             .then(|| self.window.borrow().clone())
             .flatten()
+    }
+
+    fn child_window_count(&self) -> usize {
+        self.current_window()
+            .and_then(|window| window.host.upgrade())
+            .map_or(0, |host| child_document::window_count(&host))
     }
 }
 
@@ -216,7 +225,7 @@ impl WindowProxy {
                 reflect,
                 owner,
                 container: Cell::new(None),
-                ancestor_getters: GcRefCell::new(None),
+                cross_origin_getters: GcRefCell::new(None),
             },
         )
         .downcast::<WindowTarget>()
@@ -248,12 +257,24 @@ impl WindowProxy {
             .build()
             .into()
         };
-        let getters = AncestorGetters {
+        let length = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, target: &JsObject<WindowTarget>, _| {
+                    Ok((target.borrow().data().child_window_count() as u32).into())
+                },
+                target.clone(),
+            ),
+        )
+        .name(js_string!("get length"))
+        .build();
+        let getters = CrossOriginGetters {
             parent: ancestor_getter("get parent", false),
             top: ancestor_getter("get top", true),
+            length: length.into(),
         };
         *target.borrow().data().proxy.borrow_mut() = Some(object.clone());
-        *target.borrow().data().ancestor_getters.borrow_mut() = Some(getters);
+        *target.borrow().data().cross_origin_getters.borrow_mut() = Some(getters);
         Ok(Self { target, object })
     }
 
@@ -354,6 +375,7 @@ impl WindowProxy {
             global,
             origin,
             location: None,
+            host: Weak::new(),
         });
     }
 
@@ -373,6 +395,7 @@ impl WindowProxy {
         let location = location::Location::new(owner, origin, host, ctx)?;
         if let Some(window) = self.target.borrow().data().window.borrow_mut().as_mut() {
             window.location = Some(location);
+            window.host = Rc::downgrade(host);
         }
         Ok(())
     }
@@ -494,6 +517,7 @@ fn cross_origin_value(target: &JsObject<WindowTarget>, key: &JsValue) -> Option<
     match key.as_string()?.to_std_string_escaped().as_str() {
         "window" | "self" | "frames" => state.proxy.borrow().clone().map(Into::into),
         "closed" => Some(state.current_window().is_none().into()),
+        "length" => Some((state.child_window_count() as u32).into()),
         "parent" => Some(state.ancestor(false)),
         "top" => Some(state.ancestor(true)),
         "location" => state
@@ -501,6 +525,30 @@ fn cross_origin_value(target: &JsObject<WindowTarget>, key: &JsValue) -> Option<
             .and_then(|window| window.location.clone())
             .map(|location| location.object.clone().into()),
         _ => None,
+    }
+}
+
+fn array_index(key: &JsValue) -> Option<u32> {
+    let key = key.as_string()?;
+    if key.len() > 10 {
+        return None;
+    }
+    let text = key.to_std_string().ok()?;
+    if (text.len() > 1 && text.starts_with('0')) || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|&index| index != u32::MAX)
+}
+
+fn indexed_window(
+    target: &JsObject<WindowTarget>,
+    index: u32,
+    ctx: &mut Context,
+) -> JsResult<Option<JsObject>> {
+    let host = target.borrow().data().current_window().and_then(|window| window.host.upgrade());
+    match host {
+        Some(host) => child_document::window_at(&host, index, ctx),
+        None => Ok(None),
     }
 }
 
@@ -520,6 +568,21 @@ fn reflect(
 
 fn get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let target = target(args);
+    if let Some(index) = array_index(&args[1]) {
+        if let Some(window) = indexed_window(&target, index, ctx)? {
+            return Ok(window.into());
+        }
+        if let Some(mut window) = same_origin_window(&target, ctx) {
+            // An absent index has no own property, but normal lookup can
+            // still find it on the Window's prototype chain.
+            let Some(prototype) = window.global.prototype() else {
+                return Ok(JsValue::undefined());
+            };
+            window.global = prototype;
+            return reflect(&target, window, |reflect| &reflect.get, &args[1..], ctx);
+        }
+        return Err(security_error(ctx));
+    }
     if let Some(window) = same_origin_window(&target, ctx) {
         reflect(&target, window, |reflect| &reflect.get, &args[1..], ctx)
     } else {
@@ -530,6 +593,9 @@ fn get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
 fn set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let target = target(args);
     if let Some(window) = same_origin_window(&target, ctx) {
+        if array_index(&args[1]).is_some() {
+            return Ok(false.into());
+        }
         return reflect(&target, window, |reflect| &reflect.set, &args[1..], ctx);
     }
     if args[1] == JsValue::from(js_string!("location")) {
@@ -549,6 +615,19 @@ fn set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
 
 fn has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let target = target(args);
+    if let Some(index) = array_index(&args[1]) {
+        if (index as usize) < target.borrow().data().child_window_count() {
+            return Ok(true.into());
+        }
+        let Some(mut window) = same_origin_window(&target, ctx) else {
+            return Err(security_error(ctx));
+        };
+        let Some(prototype) = window.global.prototype() else {
+            return Ok(false.into());
+        };
+        window.global = prototype;
+        return reflect(&target, window, |reflect| &reflect.has, &args[1..], ctx);
+    }
     if let Some(window) = same_origin_window(&target, ctx) {
         reflect(&target, window, |reflect| &reflect.has, &args[1..], ctx)
     } else {
@@ -570,6 +649,21 @@ fn set_prototype(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
 
 fn descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let target = target(args);
+    if let Some(index) = array_index(&args[1]) {
+        if let Some(window) = indexed_window(&target, index, ctx)? {
+            let descriptor = JsObject::with_null_proto();
+            descriptor.create_data_property_or_throw(js_string!("value"), window, ctx)?;
+            descriptor.create_data_property_or_throw(js_string!("writable"), false, ctx)?;
+            descriptor.create_data_property_or_throw(js_string!("enumerable"), true, ctx)?;
+            descriptor.create_data_property_or_throw(js_string!("configurable"), true, ctx)?;
+            return Ok(descriptor.into());
+        }
+        return if same_origin_window(&target, ctx).is_some() {
+            Ok(JsValue::undefined())
+        } else {
+            Err(security_error(ctx))
+        };
+    }
     if let Some(window) = same_origin_window(&target, ctx) {
         let result = reflect(
             &target,
@@ -596,16 +690,17 @@ fn descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             .ok_or_else(|| security_error(ctx))?;
         descriptor.create_data_property_or_throw(js_string!("get"), location.read.clone(), ctx)?;
         descriptor.create_data_property_or_throw(js_string!("set"), location.write.clone(), ctx)?;
-    } else if args[1] == js_string!("parent").into() || args[1] == js_string!("top").into() {
-        let parent = args[1] == js_string!("parent").into();
+    } else if ["parent", "top", "length"].iter().any(|name| args[1] == js_string!(*name).into()) {
         let getter = {
             let target = target.borrow();
-            let getters = target.data().ancestor_getters.borrow();
-            let getters = getters.as_ref().expect("ancestor getters installed");
-            if parent {
+            let getters = target.data().cross_origin_getters.borrow();
+            let getters = getters.as_ref().expect("cross-origin getters installed");
+            if args[1] == js_string!("parent").into() {
                 getters.parent.clone()
-            } else {
+            } else if args[1] == js_string!("top").into() {
                 getters.top.clone()
+            } else {
+                getters.length.clone()
             }
         };
         descriptor.create_data_property_or_throw(js_string!("get"), getter, ctx)?;
@@ -620,6 +715,9 @@ fn descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
 fn define_property(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let target = target(args);
     let window = same_origin_window(&target, ctx).ok_or_else(|| security_error(ctx))?;
+    if array_index(&args[1]).is_some() {
+        return Ok(false.into());
+    }
     let descriptor = args[2].as_object().expect("proxy descriptor");
     if descriptor
         .get(js_string!("configurable"), ctx)?
@@ -640,6 +738,9 @@ fn define_property(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
 fn delete_property(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let target = target(args);
     let window = same_origin_window(&target, ctx).ok_or_else(|| security_error(ctx))?;
+    if let Some(index) = array_index(&args[1]) {
+        return Ok((index as usize >= target.borrow().data().child_window_count()).into());
+    }
     reflect(
         &target,
         window,
@@ -651,13 +752,21 @@ fn delete_property(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
 
 fn own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let target = target(args);
+    let mut keys: Vec<JsValue> = (0..target.borrow().data().child_window_count())
+        .map(|index| js_string!(index.to_string()).into())
+        .collect();
     if let Some(window) = same_origin_window(&target, ctx) {
-        reflect(&target, window, |reflect| &reflect.own_keys, &[], ctx)
+        let result = reflect(&target, window, |reflect| &reflect.own_keys, &[], ctx)?;
+        let ordinary_keys = JsArray::from_object(result.as_object().expect("Reflect.ownKeys array"))?;
+        for index in 0..ordinary_keys.length(ctx)? {
+            let key = ordinary_keys.at(index as i64, ctx)?;
+            if array_index(&key).is_none() {
+                keys.push(key);
+            }
+        }
     } else {
-        let keys = CROSS_ORIGIN_KEYS
-            .iter()
-            .map(|name| JsValue::from(js_string!(*name)))
-            .chain(fallback_keys());
-        Ok(JsArray::from_iter(keys, ctx).into())
+        keys.extend(CROSS_ORIGIN_KEYS.iter().map(|name| JsValue::from(js_string!(*name))));
+        keys.extend(fallback_keys());
     }
+    Ok(JsArray::from_iter(keys, ctx).into())
 }

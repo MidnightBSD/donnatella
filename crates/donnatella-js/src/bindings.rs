@@ -3885,13 +3885,14 @@ fn install_window_relationships(global: &JsObject, cap: &Cap, ctx: &mut Context)
         ("parent", window_parent as Getter),
         ("top", window_top),
         ("frameElement", window_frame_element),
+        ("length", window_length),
     ] {
         let get = nf(NativeFunction::from_copy_closure_with_captures(getter, cap.clone()), ctx);
         let mut descriptor = PropertyDescriptor::builder().get(get)
             .configurable(name != "top").enumerable(true);
-        if name == "parent" {
+        if matches!(name, "parent" | "length") {
             let set = nf(NativeFunction::from_copy_closure_with_captures(
-                replace_window_parent, cap.clone(),
+                replace_window_relationship, (cap.clone(), name),
             ), ctx);
             descriptor = descriptor.set(set);
         }
@@ -3917,9 +3918,15 @@ fn window_frame_element(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context
     in_document_realm(&owner, ctx, |ctx| node_to_js(&owner, node, ctx))
 }
 
-fn replace_window_parent(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+fn window_length(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok((child_document::window_count(&cap.host) as u32).into())
+}
+
+fn replace_window_relationship(
+    _: &JsValue, args: &[JsValue], (cap, name): &(Cap, &'static str), ctx: &mut Context,
+) -> JsResult2<JsValue> {
     if let Some(global) = document_global(&cap.host) {
-        global.create_data_property_or_throw(js_string!("parent"), args.first().cloned().unwrap_or_default(), ctx)?;
+        global.create_data_property_or_throw(js_string!(*name), args.first().cloned().unwrap_or_default(), ctx)?;
     }
     Ok(JsValue::undefined())
 }

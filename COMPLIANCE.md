@@ -40,7 +40,7 @@ or test-run logs; git history and commit messages hold those.
 
 - IDs and legacy `name`s (`embed`, `form`, `img`, `object`) resolve on `window` and as bare identifiers; child frame names come from the container's `name`.
 - `parent`, `top`, `frameElement`, initial `about:blank` documents and cross-origin `SecurityError`s work.
-- Open: names set via `window.name`, indexed child access, cross-origin access to named child windows, `window.open` and opener relationships, cross-origin child `location` writes to an ancestor.
+- Indexed child access is described under Framesets. Open: names set via `window.name`, cross-origin access to named child windows, `window.open` and opener relationships, cross-origin child `location` writes to an ancestor.
 
 ### Meta refresh and `Refresh` header
 
@@ -215,14 +215,16 @@ Gaps:
 
 - Children support `location` assignment, `assign`, `replace`, `hash`, `hashchange`, `popstate`, per-context session history (including POST receipts without resubmission), `pushState`/`replaceState` with structured state.
 - Live child history restores viewport and in-page CSS scroll region positions on traversal and reload for direct iframe, frame, object, and embed documents and nested live iframe, object, and embed documents. Each entry's `history.scrollRestoration` mode selects automatic or manual restoration. Live scroll regions keep element identity. Recreated documents resolve regions by verified ID or DOM path and clamp offsets to their new scroll ranges.
-- Cross-origin parents can navigate a child and read `closed`; other access throws `SecurityError`.
+- `window[index]` and `frames[index]` expose the live child windows in connection order. `window.length` counts child browsing contexts in the document tree, excluding shadow-tree frames and fallback-only objects. Numeric indices participate in property reflection and stay stable across navigation of the same child.
+- Cross-origin parents can navigate a child, read its `closed` and frame count, and reach its indexed child proxies. The child documents and unrelated window properties remain protected by the origin checks.
+- At WPT revision `078ddfbdf`, the headless runner passes 23/23 assertions from `window-indexed-properties.html`, `window-indexed-properties-strict.html`, and `window-indexed-access-vs-named-access.html` (previously 13/23). The two inherited-base tests `base_about_blank.html` and `base_srcdoc.html` also pass in the headless runner and in the GTK browser with a minimal assertion reporter.
 - Scripted reload revalidates HTTP(S) GET documents in direct iframe, frame, object, and embed browsing contexts and in nested live iframe, object, and embed documents. Scripted reload also recreates live iframe `srcdoc` documents from their retained source. The current history entry retains its state.
 
 Gaps:
 
 - History traversal across documents does not restore script or form state.
 - Scripted reload of other non-network documents and POST responses is unsupported.
-- No indexed window access, messages between windows, or cross-origin `focus`/`blur`/`close`.
+- Messages between windows and cross-origin `focus`/`blur`/`close` remain unsupported.
 - A cross-origin child cannot write an ancestor's location.
 - Window proxies keep reflected properties configurable and reject non-configurable definitions.
 

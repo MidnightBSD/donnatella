@@ -1,6 +1,7 @@
 //! Live child documents committed for HTML embedding elements.
 
-use std::rc::Weak;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use boa_engine::{
     Context, JsObject, JsValue, js_string, object::FunctionObjectBuilder,
@@ -49,9 +50,37 @@ pub(crate) struct ChildDocument {
 }
 
 impl ChildDocument {
-    fn is_current(&self, cap: &ElCap) -> bool {
-        self.lifetime.upgrade().is_some()
-            && self.container.is_current(&cap.host.doc.borrow(), cap.node)
+    fn is_current(&self, doc: &Document, node: NodeId) -> bool {
+        self.lifetime.upgrade().is_some() && self.container.is_current(doc, node)
+    }
+}
+
+fn window_nodes<'a>(
+    doc: &'a Document,
+    documents: &'a HashMap<NodeId, ChildDocument>,
+) -> impl Iterator<Item = NodeId> + 'a {
+    doc.document_tree_navigable_containers()
+        .filter(move |&node| {
+            doc.is_frame_element(node)
+                || documents.get(&node).is_some_and(|child| {
+                    child.window.is_some() && child.is_current(doc, node)
+                })
+        })
+}
+
+pub(crate) fn window_count(host: &DomHost) -> usize {
+    window_nodes(&host.doc.borrow(), &host.child_documents.borrow()).count()
+}
+
+pub(crate) fn window_at(
+    host: &Rc<DomHost>,
+    index: u32,
+    ctx: &mut Context,
+) -> JsResult2<Option<JsObject>> {
+    let node = window_nodes(&host.doc.borrow(), &host.child_documents.borrow()).nth(index as usize);
+    match node {
+        Some(node) => child_window(host, node, ctx),
+        None => Ok(None),
     }
 }
 
@@ -97,13 +126,19 @@ fn content_window(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
-    crate::document_realm::ensure_initial_frame(&cap.host, cap.node, ctx)?;
-    let documents = cap.host.child_documents.borrow();
-    let window = documents
-        .get(&cap.node)
-        .filter(|child| child.is_current(cap))
-        .and_then(|child| child.window.clone());
-    Ok(window.map_or_else(JsValue::null, Into::into))
+    Ok(child_window(&cap.host, cap.node, ctx)?.map_or_else(JsValue::null, Into::into))
+}
+
+fn child_window(
+    host: &Rc<DomHost>,
+    node: NodeId,
+    ctx: &mut Context,
+) -> JsResult2<Option<JsObject>> {
+    crate::document_realm::ensure_initial_frame(host, node, ctx)?;
+    let doc = host.doc.borrow();
+    Ok(host.child_documents.borrow().get(&node)
+        .filter(|child| child.is_current(&doc, node))
+        .and_then(|child| child.window.clone()))
 }
 
 fn content_document(
@@ -130,7 +165,7 @@ fn committed_document(
     let child = documents
         .get(&cap.node)
         .filter(|child| {
-            child.is_current(cap)
+            child.is_current(&cap.host.doc.borrow(), cap.node)
                 && child.owner_origin.same_origin(&child.origin)
                 && origin.same_origin(&child.origin)
                 && matches_type(child)

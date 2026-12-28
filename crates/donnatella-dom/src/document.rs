@@ -74,6 +74,7 @@ pub struct Document {
     selected_stylesheet_set: Option<String>,
     stylesheet_media_overrides: BTreeMap<NodeId, String>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
+    connected_navigable_containers: Vec<NodeId>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     popover_target_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
@@ -206,6 +207,7 @@ impl Document {
             selected_stylesheet_set: None,
             stylesheet_media_overrides: BTreeMap::new(),
             frame_connections: BTreeMap::new(),
+            connected_navigable_containers: Vec::new(),
             commandfor_revisions: BTreeMap::new(),
             popover_target_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
@@ -583,6 +585,21 @@ impl Document {
             && matches!(self.element_name(node), Some("frame" | "iframe"))
     }
 
+    /// Potential child browsing-context containers in connection order.
+    pub fn document_tree_navigable_containers(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.connected_navigable_containers.iter().copied()
+            .filter(|&node| self.tree_root(node) == DOCUMENT_NODE)
+    }
+
+    pub(crate) fn record_navigable_container_connection(&mut self, node: NodeId) {
+        if matches!(self.element_name(node), Some("frame" | "iframe" | "object" | "embed"))
+            && self.element_namespace(node) == Some(&Namespace::Html)
+            && self.is_connected(node)
+        {
+            self.connected_navigable_containers.push(node);
+        }
+    }
+
     /// Complete parser-created frame records after the document URL is assigned.
     pub fn bootstrap_frame_initializations(&mut self) {
         let fallback = self.inherited_base_url.as_ref().or(self.url.as_ref());
@@ -828,6 +845,11 @@ impl Document {
                 self.textarea_children_changed(p);
             }
             self.arena[child as usize].parent = None;
+            if !self.connected_navigable_containers.is_empty() {
+                let mut containers = std::mem::take(&mut self.connected_navigable_containers);
+                containers.retain(|&node| self.is_connected(node));
+                self.connected_navigable_containers = containers;
+            }
             self.refresh_frozen_base(None);
             if let Some(previous) = previous_prolog {
                 self.update_stylesheet_prolog(&previous);

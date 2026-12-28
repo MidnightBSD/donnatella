@@ -545,6 +545,74 @@ mod tests {
     }
 
     #[test]
+    fn indexed_windows_follow_live_connections_in_insertion_order() {
+        let mut engine = JsEngine::new(page(
+            "<iframe id='first'></iframe><div id='shadowHost'></div><object></object>",
+            "https://example.test/",
+        ))
+        .unwrap();
+        let result = engine.eval(r#"
+            const first = document.getElementById('first');
+            const second = document.createElement('iframe');
+            document.body.prepend(second);
+            const shadow = document.getElementById('shadowHost').attachShadow({mode: 'open'});
+            shadow.append(document.createElement('iframe'));
+            const saved = frames[0];
+            const descriptor = Object.getOwnPropertyDescriptor(window, '0');
+            const indexed = length === 2 && window.length === 2 &&
+                saved === first.contentWindow && window[1] === second.contentWindow &&
+                descriptor.value === saved && !descriptor.writable &&
+                descriptor.enumerable && descriptor.configurable &&
+                Reflect.ownKeys(window).slice(0, 2).join() === '0,1' &&
+                0 in window && !(2 in window) && window[2] === undefined &&
+                !Reflect.set(window, '2', 42) && !Reflect.defineProperty(window, '0', {value: 42}) &&
+                !Reflect.deleteProperty(window, '0') && Reflect.deleteProperty(window, '2') &&
+                Reflect.set(window, '01', 42) && window['01'] === 42;
+            document.body.moveBefore(first, second);
+            const atomic = window[0] === saved && window[1] === second.contentWindow;
+            first.remove();
+            const removed = saved.closed && length === 1 && window[0] === second.contentWindow;
+            document.body.prepend(first);
+            indexed && atomic && removed && length === 2 &&
+                window[0] === second.contentWindow && window[1] === first.contentWindow &&
+                window[1] !== saved;
+        "#).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn indexed_foreign_windows_expose_only_protected_proxies() {
+        let mut engine = JsEngine::new(page(
+            "<iframe id='outer'></iframe>",
+            "https://example.test/",
+        ))
+        .unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("outer").unwrap();
+        let foreign = engine.create_window_document_realm(
+            page("<iframe></iframe>", "https://other.test/"),
+            None, false, None, None,
+        ).unwrap();
+        engine.set_frame_document(node, Some(&foreign));
+        let result = engine.eval(r#"
+            const outerWindow = frames[0];
+            const nested = outerWindow[0];
+            function denied(fn) {
+                try { fn(); } catch (error) { return error.name === 'SecurityError'; }
+                return false;
+            }
+            outerWindow === document.getElementById('outer').contentWindow &&
+                outerWindow.length === 1 && outerWindow.frames[0] === nested &&
+                Reflect.ownKeys(outerWindow)[0] === '0' &&
+                Object.getOwnPropertyDescriptor(outerWindow, '0').value === nested &&
+                Object.getOwnPropertyDescriptor(outerWindow, 'length').get.call(outerWindow) === 1 &&
+                nested.parent === outerWindow && denied(() => nested.document) &&
+                denied(() => outerWindow.document) && denied(() => outerWindow[1]) &&
+                denied(() => Reflect.set(outerWindow, '0', {}));
+        "#).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
+    }
+
+    #[test]
     fn frame_hierarchy_uses_the_same_proxy_and_active_embedding_element() {
         let mut engine = JsEngine::new(page(
             "<iframe id='outer'></iframe>",
@@ -1295,6 +1363,7 @@ mod object_tests {
             const receiver = {};
             const descriptor = Object.getOwnPropertyDescriptor(retained, 'document');
             retained.receiver === retained && Reflect.get(retained, 'receiver', receiver) === receiver &&
+                length === 1 && frames[0] === retained &&
                 retained === retained.globalThis && Object.getPrototypeOf(retained) === retained.Window.prototype &&
                 !Reflect.preventExtensions(retained) && Object.isExtensible(retained) &&
                 descriptor.value === oldDoc && descriptor.configurable;
@@ -1318,6 +1387,7 @@ mod object_tests {
               try { action(); return false; } catch (e) { return e.name === 'SecurityError'; }
             };
             retained === object.contentWindow && object.contentDocument === null &&
+                length === 1 && frames[0] === retained &&
                 retained.window === retained && !retained.closed && retained.then === undefined &&
                 retained[Symbol.toStringTag] === undefined && Object.getPrototypeOf(retained) === null &&
                 !Reflect.setPrototypeOf(retained, {}) &&
