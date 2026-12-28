@@ -18,6 +18,7 @@ pub(crate) struct ChildRequests {
     pub(crate) token: Arc<()>,
     pub(crate) images: VisibleImages,
     pub(crate) iframes: HashSet<u64>,
+    pub(crate) nested: Arc<ChildVisibility>,
 }
 
 // Preload distance in CSS pixels at a document viewport.
@@ -201,35 +202,41 @@ fn resume_document_loads(
 }
 
 pub(crate) fn child_visibility(state: &FrameState) -> ChildVisibility {
-    fn collect(
+    fn collect_iframes(
         paint: &ChildPaint,
         nested: &HashMap<NodeId, EmbeddedDocument>,
         iframes: &mut HashSet<u64>,
     ) {
         iframes.extend(paint.lazy_iframes.visible_requests.values().copied());
-        for child in nested.values() {
-            collect(&child.paint, &child.nested, iframes);
+        for child in nested.values().filter(|child| child.runtime.is_none()) {
+            collect_iframes(&child.paint, &child.nested, iframes);
         }
     }
-    state
-        .content
-        .iter()
-        .filter_map(|frame| {
-            let images = &frame.paint.lazy_images.visible_requests;
-            let mut iframes = HashSet::new();
-            collect(&frame.paint, &frame.nested, &mut iframes);
-            (!images.is_empty() || !iframes.is_empty()).then(|| {
-                (
-                    frame.slot.node,
-                    ChildRequests {
-                        token: frame.document_token.clone(),
-                        images: images.clone(),
-                        iframes,
-                    },
-                )
-            })
+
+    fn requests(
+        token: &Arc<()>,
+        paint: &ChildPaint,
+        nested: &HashMap<NodeId, EmbeddedDocument>,
+    ) -> Option<ChildRequests> {
+        let images = &paint.lazy_images.visible_requests;
+        let mut iframes = HashSet::new();
+        collect_iframes(paint, nested, &mut iframes);
+        let nested: ChildVisibility = nested.iter()
+            .filter(|(_, child)| child.runtime.is_some())
+            .filter_map(|(&node, child)| requests(&child.document_token, &child.paint, &child.nested)
+                .map(|requests| (node, requests)))
+            .collect();
+        (!images.is_empty() || !iframes.is_empty() || !nested.is_empty()).then(|| ChildRequests {
+            token: token.clone(),
+            images: images.clone(),
+            iframes,
+            nested: Arc::new(nested),
         })
-        .collect()
+    }
+
+    state.content.iter().filter_map(|frame| {
+        requests(&frame.document_token, &frame.paint, &frame.nested).map(|requests| (frame.slot.node, requests))
+    }).collect()
 }
 
 pub(crate) fn laid_out_loads<T>(

@@ -750,7 +750,7 @@ pub(crate) struct ChildDocuments {
     image_client: Option<donnatella_net::Client>,
     object_wake: Option<embedded::ObjectWake>,
     dpr: Option<f64>,
-    visible_images: crate::lazy_images::ChildVisibility,
+    visible_images: Arc<crate::lazy_images::ChildVisibility>,
     viewport_offsets: crate::frame_scroll::Offsets,
 }
 
@@ -765,7 +765,7 @@ impl ChildDocuments {
 
     pub(crate) fn set_visible_images(&mut self, dpr: f64, visible: crate::lazy_images::ChildVisibility) {
         self.dpr = Some(dpr);
-        self.visible_images = visible;
+        self.visible_images = Arc::new(visible);
     }
 
     pub(crate) fn set_viewport_offsets(&mut self, offsets: crate::frame_scroll::Offsets) {
@@ -1337,6 +1337,7 @@ impl ChildDocuments {
         let preview_wake = child.embedded_objects.object_wake.clone();
         let embedded_objects = &mut child.embedded_objects;
         embedded_objects.dpr = Some(dpr);
+        embedded_objects.visible_images = visible.map_or_else(Arc::default, |requests| requests.nested.clone());
         let parent_runtime = &mut child.document;
         let mut render_object = |node, object: embedded::ObjectDocument, viewport| {
             if let ChildDocument::Scripted(runtime) = parent_runtime {
@@ -2306,7 +2307,7 @@ mod tests {
         let id = first.document.get_element_by_id("target").unwrap();
         assert_eq!(first.document.get_attribute(id, "loaded"), None);
         let visible = |token| HashMap::from([(1, crate::lazy_images::ChildRequests {
-            token, images: HashMap::from([(id, image.into())]), iframes: Default::default(),
+            token, images: HashMap::from([(id, image.into())]), iframes: Default::default(), nested: Arc::default(),
         })]);
         let old_visibility = visible(first.document_token);
         children.set_visible_images(1.0, old_visibility);
@@ -2316,6 +2317,56 @@ mod tests {
         children.set_visible_images(1.0, visible(second.document_token));
         let loaded = render(&mut children, 1);
         assert_eq!(loaded.document.get_attribute(id, "loaded"), Some("1"));
+    }
+
+    #[test]
+    fn lazy_image_visibility_is_discarded_when_a_nested_object_replaces_its_document() {
+        let image = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let source = |version| {
+            let markup = format!("<img id=target width=24 height=24 loading=lazy src='{image}'
+                onload=\"this.setAttribute('data-loaded', String(this.naturalWidth))\"><!-- {version} -->");
+            let encoded: String = markup.bytes().map(|byte| format!("%{byte:02X}")).collect();
+            format!("data:text/html,{encoded}")
+        };
+        let markup = format!("<object id=inner width=120 height=66 data='{}'></object>", source(1));
+        let base = "https://example.test/";
+        let mut children = ChildDocuments::with_image_client(donnatella_net::Client::default());
+        let render = |children: &mut ChildDocuments| children.render(
+            1, 0, Source::Inline { markup: &markup, inherited_base: base },
+            base, None, ScriptSettings::for_frame(true, None), [200, 100],
+            (None, None), &|_| None, &|_| None,
+        ).unwrap();
+        let first = render(&mut children);
+        let inner = first.document.get_element_by_id("inner").unwrap();
+        let outer_token = first.document_token.clone();
+        let verify_image = |snapshot: &EmbeddedDocument, loaded: Option<&str>| {
+            let leaf = &snapshot.nested[&inner];
+            let img = leaf.document.get_element_by_id("target").unwrap();
+            assert_eq!(leaf.paint.lazy_images.deferred.is_empty(), loaded.is_some());
+            assert_eq!(leaf.document.get_attribute(img, "data-loaded"), loaded);
+        };
+        let visible = |snapshot: EmbeddedDocument| {
+            let slot = crate::frames::FrameSlot { node: 1, name: None, src: None, bounds: [0., 0., 200., 100.] };
+            let mut frame_state = crate::frames::FrameState::default();
+            frame_state.content.push(snapshot.into_frame(slot));
+            assert!(crate::lazy_images::resume_child_loads(&mut frame_state, (0., 0., 200., 100.)));
+            let visible = crate::lazy_images::child_visibility(&frame_state);
+            assert_eq!(visible[&1].nested[&inner].images.len(), 1);
+            visible
+        };
+        verify_image(&first, None);
+        let first_token = first.nested[&inner].document_token.clone();
+        let stale = visible(first);
+        children.slots.get_mut(&1).unwrap().document.with_engine(None, |engine| {
+            engine.host.doc.borrow_mut().set_attribute(inner, "data", &source(2));
+        }).unwrap();
+        children.set_visible_images(1.0, stale);
+        let second = render(&mut children);
+        assert!(Arc::ptr_eq(&second.document_token, &outer_token));
+        assert!(!Arc::ptr_eq(&second.nested[&inner].document_token, &first_token));
+        verify_image(&second, None);
+        children.set_visible_images(1.0, visible(second));
+        verify_image(&render(&mut children), Some("1"));
     }
 
     #[test]

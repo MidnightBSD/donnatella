@@ -86,8 +86,8 @@ or test-run logs; git history and commit messages hold those.
 
 ### Images
 
-- `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs and first-level frames).
-- Open: `decoding`/`fetchPriority` do not affect scheduling; lazy loading and image events in deeper embedded documents; full asynchronous request lifecycle; two-dimensional `sizes` selection with `object-fit`/height descriptors.
+- `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs, live frames and live nested object/embed documents).
+- Open: `decoding`/`fetchPriority` do not affect scheduling; lazy loading in static embedded previews; full asynchronous request lifecycle; two-dimensional `sizes` selection with `object-fit`/height descriptors.
 - The headless dump loads images eagerly.
 
 ### Scrolling
