@@ -6443,8 +6443,8 @@ fn resolve_bidi_paragraph(
                 (BidiScopeKind::Isolate, Direction::Rtl) => "\u{2067}",
                 (BidiScopeKind::Override, Direction::Ltr) => "\u{202d}",
                 (BidiScopeKind::Override, Direction::Rtl) => "\u{202e}",
-                (BidiScopeKind::IsolateOverride, Direction::Ltr) => "\u{2066}\u{202d}",
-                (BidiScopeKind::IsolateOverride, Direction::Rtl) => "\u{2067}\u{202e}",
+                (BidiScopeKind::IsolateOverride, Direction::Ltr) => "\u{2068}\u{202d}",
+                (BidiScopeKind::IsolateOverride, Direction::Rtl) => "\u{2068}\u{202e}",
                 (BidiScopeKind::Plaintext, _) => "\u{2068}",
             });
             open.push(*scope);

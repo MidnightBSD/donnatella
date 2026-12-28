@@ -377,6 +377,29 @@ fn br_forces_line_break() {
 }
 
 #[test]
+fn html_directional_elements_supply_overridable_bidi_defaults() {
+    let markup = "<span id='isolated' dir='rTL'>א</span><bdo id='override' dir='ltr'>ב</bdo>                  <bdi id='auto'>ג</bdi><pre id='pre' dir='auto'>ד</pre>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");
+    for doc in [donnatella_html::parse(markup), donnatella_xml::parse(&xhtml).unwrap()] {
+        let bidi_value = |styles: &std::collections::BTreeMap<_, donnatella_css::ComputedStyle>, id| {
+            styles[&doc.get_element_by_id(id).unwrap()].get("unicode-bidi").map(str::to_owned)
+        };
+        let defaults = donnatella_layout::style_document(&doc, "");
+        for (id, expected) in [
+            ("isolated", "isolate"),
+            ("override", "isolate-override"),
+            ("auto", "isolate"),
+            ("pre", "plaintext"),
+        ] {
+            assert_eq!(bidi_value(&defaults, id).as_deref(), Some(expected));
+        }
+        let overridden = donnatella_layout::style_document(&doc, "span, bdo { unicode-bidi: normal }");
+        assert_eq!(bidi_value(&overridden, "isolated").as_deref(), Some("normal"));
+        assert_eq!(bidi_value(&overridden, "override").as_deref(), Some("normal"));
+    }
+}
+
+#[test]
 fn plaintext_bidi_uses_each_forced_paragraphs_first_unisolated_character() {
     let tree = layout(
         "<div dir=rtl>First<br><span>אב</span>\n<bdi dir=rtl>א</bdi> Last</div>",

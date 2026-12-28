@@ -391,7 +391,7 @@ Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-t
 #### Bidi and directionality
 
 - The bidi algorithm is not run over every paragraph (see below).
-- HTML `dir` (`ltr`, `rtl`, `auto`), implicit auto direction on `bdi`, first-strong detection, `:dir()` and the `dir` IDL attribute.
+- HTML `dir` (`ltr`, `rtl`, `auto`), implicit auto direction on `bdi`, first-strong detection, `:dir()` and the `dir` IDL attribute. Inline elements with a valid `dir` and the `bdi` element isolate their text. `bdo` defaults to an isolated override, and `pre[dir=auto]` defaults to plaintext. Author CSS can override these defaults.
 - Pango resolves paragraph bidi order for right-to-left text, RTL paragraph bases, `bdi`, inline `unicode-bidi` styles and Unicode directional controls. This positions generated `q` marks correctly across styled runs in the Arabic, Farsi, and Hebrew WPT references. Line-end reset still covers only ASCII whitespace and isolate controls.
 - Block `unicode-bidi: plaintext` derives direction from each paragraph's first strong character outside isolates. The direction restarts at `br` and preserved newlines, including breaks inside a styled inline. Soft wraps retain the paragraph's direction.
 - Shadow-tree directionality is not implemented.

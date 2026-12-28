@@ -3839,12 +3839,6 @@ fn build_children_with(
                     Some("bidi-override") if props.display == Display::Inline => Some(BidiScopeKind::Override),
                     Some("isolate-override") if props.display == Display::Inline => Some(BidiScopeKind::IsolateOverride),
                     Some("plaintext") if props.display == Display::Inline => Some(BidiScopeKind::Plaintext),
-                    None if doc.is_html_element(child, "bdi") => Some(BidiScopeKind::Isolate),
-                    None if doc.is_html_element(child, "bdo") && doc.get_attribute(child, "dir")
-                        .is_some_and(|dir| dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl")) =>
-                    {
-                        Some(BidiScopeKind::Override)
-                    }
                     _ => None,
                 };
                 if let Some(kind) = bidi_scope {

@@ -773,9 +773,25 @@ impl StyleEngine {
             if doc.hides_noscript(el) {
                 cs.props.insert("display".into(), "none".into());
             }
-            if doc.element_namespace(el) == Some(&Namespace::Html) && cs.get("direction").is_none() {
-                if let Some(direction) = doc.directionality_hint(el) {
-                    cs.props.insert("direction".into(), direction.as_str().into());
+            if doc.element_namespace(el) == Some(&Namespace::Html) {
+                if cs.get("direction").is_none() {
+                    if let Some(direction) = doc.directionality_hint(el) {
+                        cs.props.insert("direction".into(), direction.as_str().into());
+                    }
+                }
+                if cs.get("unicode-bidi").is_none() {
+                    let dir = doc.content_attribute(el, "dir");
+                    let bidi = match doc.element_name(el) {
+                        Some("bdo") => Some("isolate-override"),
+                        Some("pre") if dir.is_some_and(|value| value.eq_ignore_ascii_case("auto")) => Some("plaintext"),
+                        Some("bdi") => Some("isolate"),
+                        _ if dir.is_some_and(|value| ["ltr", "rtl", "auto"].iter()
+                            .any(|keyword| value.eq_ignore_ascii_case(keyword))) => Some("isolate"),
+                        _ => None,
+                    };
+                    if let Some(bidi) = bidi {
+                        cs.props.insert("unicode-bidi".into(), bidi.into());
+                    }
                 }
             }
             let parent = flat_parent;
