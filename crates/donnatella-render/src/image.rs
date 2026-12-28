@@ -153,6 +153,12 @@ pub struct DecodedImageResource {
 }
 
 impl DecodedImageResource {
+    /// The decoded body of a navigation belongs to the new document's final
+    /// URL. Reusing it as the document's image does not make a second request.
+    pub fn from_navigation(image: Image, final_url: donnatella_net::Url) -> Self {
+        Self { image, final_url, crossed_origin: false }
+    }
+
     pub fn origin_clean(&self, document_url: Option<&donnatella_net::Url>) -> bool {
         !self.crossed_origin && (self.final_url.scheme() == "data"
             || document_url.is_some_and(|document| document.same_http_origin(&self.final_url)))

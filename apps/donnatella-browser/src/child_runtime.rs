@@ -303,6 +303,10 @@ impl Child {
                 refresh_header: refresh_header.clone(),
                 inherited_origin,
                 blank_initiator: key.blank_initiator.clone(),
+                navigation_image: match source {
+                    Source::Object(source) => source.navigation_image.clone(),
+                    _ => None,
+                },
                 network_get: match source {
                     Source::Object(source) => source.network_get,
                     Source::Url(_) => document.url.as_deref().is_some_and(embedded::is_http_url),
@@ -370,7 +374,8 @@ impl Child {
         drop(initial_window);
         let events = child_events::State::default();
         let mut static_refresh = DeclarativeRefresh::default();
-        let mut image_cache = HashMap::new();
+        let mut image_cache: HashMap<_, _> = history_response.navigation_image.clone()
+            .into_iter().map(|(url, image)| (url, Some(image))).collect();
         let mut pending_window_load = false;
         let document = if let Some(mut runtime) = runtime {
             runtime.with_engine(agent, |engine| {
@@ -556,7 +561,7 @@ fn pump_images(
     security_url: &str,
     cache: &mut HashMap<String, Option<DecodedImageResource>>,
 ) {
-    let Some(client) = client else { return };
+    if client.is_none() && cache.is_empty() { return; }
     let cache = std::cell::RefCell::new(cache);
     let _ = engine.pump_image_tasks(viewport, &|url| {
         cached_image(&mut cache.borrow_mut(), client, security_url, url)
@@ -565,7 +570,7 @@ fn pump_images(
 
 fn cached_image(
     cache: &mut HashMap<String, Option<DecodedImageResource>>,
-    client: &donnatella_net::Client,
+    client: Option<&donnatella_net::Client>,
     security_url: &str,
     url: &str,
 ) -> Option<DecodedImageResource> {
@@ -574,7 +579,7 @@ fn cached_image(
     }
     cache.entry(url.to_owned()).or_insert_with(|| {
         let allow_file = donnatella_net::Url::parse(security_url).is_ok_and(|url| url.scheme() == "file");
-        donnatella_render::fetch_decoded_image(client, url, allow_file)
+        donnatella_render::fetch_decoded_image(client?, url, allow_file)
     }).clone()
 }
 
@@ -1100,11 +1105,12 @@ impl ChildDocuments {
         let document = child.snapshot(viewport, margins, images, image_viewport, visible, agent.as_deref_mut());
         let body = child.source.clone();
         let security_url = &child.security_url;
+        let load_images = images.is_some() || child.history_response.navigation_image.is_some();
         let script = child.document.with_engine(agent.as_deref_mut(), |engine| {
             let css = engine.author_stylesheets(&document, image_viewport);
             let viewport_scroll = engine.requested_viewport_scroll();
             let elements = engine.element_scroll_offsets();
-            let images = images.map(|_| {
+            let images = load_images.then(|| {
                 let sources = engine.selected_images(&document, image_viewport);
                 let deferred = engine.deferred_images(&document, &sources);
                 let requests = engine.host.image_requests.borrow();
@@ -1133,13 +1139,13 @@ impl ChildDocuments {
         });
         let image_requests = if images_from_script.is_some() {
             images_from_script
-        } else if let Some(client) = images {
+        } else if load_images {
             let sources = donnatella_render::select_images_for_layout(
                 &document, &css, image_viewport, &donnatella_render::PangoMetrics::new(),
             );
             let cache = std::cell::RefCell::new(&mut child.image_cache);
             let decoded = donnatella_render::load_selected_images(&sources, &|url| {
-                cached_image(&mut cache.borrow_mut(), client, security_url, url)
+                cached_image(&mut cache.borrow_mut(), images, security_url, url)
                     .map(|resource| resource.image)
             });
             let natural = donnatella_render::image_intrinsic_sizes(&decoded, &sources);
@@ -1581,6 +1587,64 @@ mod tests {
         let displayed = &snapshot.nested[&preview];
         assert_eq!(displayed.url, "https://example.test/second.svg");
         assert_eq!((displayed.image.width, displayed.image.height), (70, 20));
+    }
+
+    #[test]
+    fn nested_raster_navigation_reuses_pixels_in_session_history() {
+        const PARENT: &str = "https://example.test/parent";
+        const FIRST: &str = "https://example.test/first";
+        const IMAGE: &str = "https://example.test/raster";
+        let raster_fetches = Cell::new(0);
+        let fetch = |url: &str| {
+            let (content_type, body) = match url {
+                PARENT => ("text/html", b"<!doctype html><object id=child data=/first width=80 height=80></object>".to_vec()),
+                FIRST => ("text/html", br#"<!doctype html><script>
+                    if (history.length === 1) addEventListener('load', () => location.assign('/raster'));
+                    </script>"#.to_vec()),
+                IMAGE => {
+                    raster_fetches.set(raster_fetches.get() + 1);
+                    let png = [
+                        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+                        0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0,
+                        12, 73, 68, 65, 84, 120, 156, 99, 16, 124, 104, 4, 0, 2, 43, 1,
+                        37, 57, 222, 207, 83, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+                    ];
+                    ("image/png", png.to_vec())
+                }
+                _ => panic!("unexpected fetch: {url}"),
+            };
+            Some(EmbeddedResponse {
+                url: url.into(), content_type: content_type.into(), body,
+                refresh_header: None, default_style: None,
+            })
+        };
+        let mut children = ChildDocuments::default();
+        for command in ["", "history.back()", "history.forward()"] {
+            if !command.is_empty() {
+                children.slots.get_mut(&1).unwrap().document.with_engine(None, |engine| {
+                    engine.eval(&format!("document.getElementById('child').contentWindow.{command}")).unwrap();
+                });
+            }
+            let snapshot = children.render(
+                1, 0, Source::Url(PARENT), PARENT, None, ScriptSettings::for_frame(true, None),
+                [240, 120], (None, None), &fetch, &|_| panic!("image navigation must not fetch a second time"),
+            ).unwrap();
+            let node = snapshot.document.get_element_by_id("child").unwrap();
+            let child = &snapshot.nested[&node];
+            if command == "history.back()" {
+                assert_eq!(child.url, FIRST);
+                continue;
+            }
+            assert_eq!(child.url, IMAGE);
+            assert_eq!(child.document.content_type, Some("image/png"));
+            let img = child.document.get_elements_by_tag_name("img")[0];
+            assert_eq!(child.document.get_attribute(img, "src"), Some(IMAGE));
+            assert_eq!(&child.image.rgba[..4], &[17, 225, 50, 255]);
+            children.slots.get_mut(&1).unwrap().document.with_engine(None, |engine| {
+                assert!(engine.eval("document.getElementById('child').contentDocument.querySelector('img').naturalWidth === 1").unwrap().to_boolean());
+            });
+        }
+        assert_eq!(raster_fetches.get(), 1);
     }
 
     #[test]

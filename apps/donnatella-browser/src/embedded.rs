@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_layout::BoxTree;
-use donnatella_render::{Image, ImageResources, PangoMetrics};
+use donnatella_render::{DecodedImageResource, Image, ImageResources, PangoMetrics};
 
 use crate::child_history;
 
@@ -1276,6 +1276,7 @@ pub(crate) struct ObjectSource {
     pub(crate) document: Document,
     pub(crate) markup: Arc<str>,
     pub(crate) network_get: bool,
+    pub(crate) navigation_image: Option<(String, DecodedImageResource)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1595,8 +1596,43 @@ fn fetch_object(
     } else {
         inferred
     };
-    let plain_text = is_embed && kind == "text/plain" && !binary;
-    if plain_text || is_object_document(kind) || navigated && kind.is_empty() && !binary {
+    let raster_candidate = !is_object_document(kind)
+        && (kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream");
+    let image = raster_candidate.then(|| donnatella_render::decode_image(&response.body)).flatten();
+    let navigation_image = match image {
+        Some(image) if navigated => {
+            let Ok(url) = donnatella_net::Url::parse(&response.url) else { return CachedObject::Error };
+            Some((url.to_string(), DecodedImageResource::from_navigation(image, url)))
+        }
+        Some(image) => return CachedObject::Image { image, response_url: response.url.clone() },
+        None => None,
+    };
+    let plain_text = (is_embed || navigated) && kind == "text/plain" && !binary;
+    if navigation_image.is_none() && !plain_text && !is_object_document(kind)
+        && !(navigated && kind.is_empty() && !binary)
+    {
+        return if kind.starts_with("image/") { CachedObject::Error } else { CachedObject::Fallback };
+    }
+
+    let (document, markup, encoding) = if let Some((url, _)) = &navigation_image {
+        let mut document = donnatella_html::parse_document_with_scripting(
+            "<!doctype html><body style='margin:0'><img alt=''>", request.scripting,
+        );
+        let img = document.get_elements_by_tag_name("img")[0];
+        document.set_attribute(img, "src", url);
+        document.content_type = match response_type.as_str() {
+            "image/png" => Some("image/png"),
+            "image/jpeg" => Some("image/jpeg"),
+            "image/gif" => Some("image/gif"),
+            "image/webp" => Some("image/webp"),
+            "image/bmp" => Some("image/bmp"),
+            "image/x-icon" => Some("image/x-icon"),
+            "image/vnd.microsoft.icon" => Some("image/vnd.microsoft.icon"),
+            _ => None,
+        };
+        let markup = donnatella_dom::serialize_document(&document);
+        (document, markup, "UTF-8")
+    } else {
         let decoded = response.decode_markup(kind, Some((base_url, parent.character_encoding)), request.scripting);
         let document = if plain_text {
             let mut document = donnatella_html::parse_document_with_scripting("<!doctype html><pre></pre>", request.scripting);
@@ -1614,27 +1650,21 @@ fn fetch_object(
         } else {
             donnatella_html::parse_document_with_scripting(&decoded.text, request.scripting)
         };
-        let inherited_base = if is_about_blank(&response.url) { document_base_url(parent) } else { response.url.clone() };
-        let mut document = finish_embedded_document(
-            document, &response.url, &inherited_base, request.scripting, (None, None),
-        );
-        document.character_encoding = decoded.encoding;
-        document.initialize_preferred_stylesheet_set(response.default_style.clone());
-        let revision = *next_revision;
-        *next_revision += 1;
-        CachedObject::Document(Arc::new(ObjectSource {
-            revision, document, markup: Arc::from(decoded.text), refresh_header: response.refresh_header.clone(),
-            network_get: posted.is_none() && is_http_url(&response.url),
-        }))
-    } else if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
-        match donnatella_render::decode_image(&response.body) {
-            Some(image) => CachedObject::Image { image, response_url: response.url.clone() },
-            None if kind.starts_with("image/") => CachedObject::Error,
-            None => CachedObject::Fallback,
-        }
-    } else {
-        CachedObject::Fallback
-    }
+        (document, decoded.text, decoded.encoding)
+    };
+    let inherited_base = if is_about_blank(&response.url) { document_base_url(parent) } else { response.url.clone() };
+    let mut document = finish_embedded_document(
+        document, &response.url, &inherited_base, request.scripting, (None, None),
+    );
+    document.character_encoding = encoding;
+    document.initialize_preferred_stylesheet_set(response.default_style.clone());
+    let revision = *next_revision;
+    *next_revision += 1;
+    CachedObject::Document(Arc::new(ObjectSource {
+        revision, document, markup: Arc::from(markup), refresh_header: response.refresh_header.clone(),
+        network_get: posted.is_none() && is_http_url(&response.url),
+        navigation_image,
+    }))
 }
 
 /// Obtain a parsed document for a live embedded context's GET navigation.
@@ -1661,6 +1691,7 @@ pub(crate) fn load_nested_navigation(
         inherited_origin,
         blank_initiator: initiator,
         network_get: source.network_get,
+        navigation_image: source.navigation_image.clone(),
     });
     Some(child_history::Entry { response, url, state: None, viewport_offset: None })
 }
@@ -1683,6 +1714,7 @@ pub(crate) fn load_nested_post_response(
         document: source.document.clone(), markup: source.markup.clone(),
         refresh_header: source.refresh_header.clone(), inherited_origin: false, blank_initiator: None,
         network_get: false,
+        navigation_image: source.navigation_image.clone(),
     });
     Some(child_history::Entry { response, url, state: None, viewport_offset: None })
 }
@@ -2588,6 +2620,30 @@ mod object_tests {
     }
 
     #[test]
+    fn nested_object_post_renders_plain_text_without_parsing_markup() {
+        let url = "https://example.test/result";
+        let page = donnatella_html::parse("<object data='/start'></object>");
+        let text = "<script>unexpected()</script>\ncafé";
+        let response = EmbeddedResponse {
+            url: url.into(),
+            content_type: "text/plain; charset=utf-8".into(),
+            body: text.as_bytes().to_vec(),
+            refresh_header: None,
+            default_style: None,
+        };
+        let entry = load_nested_post_response(
+            &page, "https://example.test/start", EmbeddedKind::Object, &response,
+        ).unwrap();
+        let doc = &entry.response.document;
+        assert_eq!(entry.url, url);
+        assert!(!entry.response.network_get);
+        assert_eq!(doc.content_type, Some("text/plain"));
+        let pre = doc.get_elements_by_tag_name("pre")[0];
+        assert_eq!(doc.text_content(pre), text);
+        assert!(doc.get_elements_by_tag_name("script").is_empty());
+    }
+
+    #[test]
     fn supported_documents_and_images_load_while_failures_keep_fallback() {
         let mut doc = donnatella_html::parse("<base href='/assets/'><object id='html' type='text/html' data='child.html' width='96' height='48'>fallback</object><object id='image' type='image/svg+xml' data='image.svg'>fallback</object><object id='bad' type='image/png' data='bad.png'><a href='fallback'>fallback</a></object><object id='xml' type='application/xhtml+xml' data='broken.xhtml'>bad xml fallback</object><object id='media' type='video/webm' data='movie.webm'>media</object><object id='file' type='text/html' data='file:///tmp/secret'>private</object>");
         doc.url = Some("https://example.test/path/page.html".into());
@@ -2809,7 +2865,7 @@ mod object_tests {
         let url = "https://example.test/receipt";
         let document = parse_embedded_document(markup, url, url, "text/html", true, (None, None));
         let entry = child_history::Entry {
-            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false, blank_initiator: None, network_get: false }),
+            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false, blank_initiator: None, network_get: false, navigation_image: None }),
             url: format!("{url}#receipt"),
             state: None,
             viewport_offset: None,

@@ -25,6 +25,7 @@ pub(crate) struct Response {
     pub inherited_origin: bool,
     pub blank_initiator: Option<NavigationInitiator>,
     pub network_get: bool,
+    pub navigation_image: Option<(String, donnatella_render::DecodedImageResource)>,
 }
 
 #[derive(Clone)]
