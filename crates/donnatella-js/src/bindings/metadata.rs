@@ -175,6 +175,8 @@ struct Prototypes([JsObject; Interface::Textarea as usize + 1]);
 #[derive(Clone, Copy)]
 enum Reflection {
     DomString,
+    /// `autocomplete` on a control: the autofill tokens, or "" if they make none.
+    Autofill,
     UsvString,
     UsvUrl,
     DomUrl,
@@ -552,7 +554,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             ("colorSpace", "colorspace", Enumerated(&["limited-srgb", "display-p3"], "limited-srgb")),
             ("min", "min", DomString), ("max", "max", DomString), ("pattern", "pattern", DomString),
             ("step", "step", DomString), ("defaultValue", "value", DomString),
-            ("accept", "accept", DomString), ("autocomplete", "autocomplete", DomString),
+            ("accept", "accept", DomString), ("autocomplete", "autocomplete", Autofill),
             ("defaultChecked", "checked", Boolean), ("maxLength", "maxlength", NonNegative),
             ("minLength", "minlength", NonNegative), ("size", "size", Positive(20)),
             ("useMap", "usemap", DomString), ("switch", "switch", Boolean), align,
@@ -565,7 +567,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         ][..]),
         (Interface::Select, "HTMLSelectElement", &[
             name, disabled, ("required", "required", Boolean), ("multiple", "multiple", Boolean),
-            ("size", "size", Unsigned), ("autocomplete", "autocomplete", DomString),
+            ("size", "size", Unsigned), ("autocomplete", "autocomplete", Autofill),
         ][..]),
         (Interface::Option, "HTMLOptionElement", &[
             disabled, ("defaultSelected", "selected", Boolean),
@@ -588,7 +590,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Slot, "HTMLSlotElement", &[name][..]),
         (Interface::Textarea, "HTMLTextAreaElement", &[
             name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),
-            ("dirName", "dirname", DomString), ("autocomplete", "autocomplete", DomString),
+            ("dirName", "dirname", DomString), ("autocomplete", "autocomplete", Autofill),
             ("maxLength", "maxlength", NonNegative), ("minLength", "minlength", NonNegative),
             ("cols", "cols", PositiveFallback(20)), ("rows", "rows", PositiveFallback(2)),
             ("required", "required", Boolean), ("readOnly", "readonly", Boolean),
@@ -897,6 +899,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                     UnsignedDefault(default) => Ok(value.and_then(parse_unsigned)
                         .and_then(|n| u32::try_from(n).ok()).unwrap_or(default).into()),
                     DomString | NullAsEmptyString | UsvString => Ok(JsString::from(value.unwrap_or("")).into()),
+                    Autofill => Ok(JsString::from(autofill_value(value.unwrap_or_default()).as_str()).into()),
                     Enumerated(keywords, fallback) => {
                         let keyword = value.and_then(|value| {
                             keywords.iter().copied().find(|keyword| keyword.eq_ignore_ascii_case(value))
@@ -1159,4 +1162,43 @@ fn install_canvas(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
             .value(function).writable(true).enumerable(true).configurable(true).build(), ctx)?;
     }
     Ok(())
+}
+
+/// HTML's "autofill detail tokens": an optional `section-*`, `shipping` or
+/// `billing`, a contact type and the field name, optionally before `webauthn`.
+fn autofill_value(attribute: &str) -> String {
+    const CONTACT: [&str; 9] = [
+        "tel", "tel-country-code", "tel-national", "tel-area-code", "tel-local",
+        "tel-local-prefix", "tel-local-suffix", "tel-extension", "email",
+    ];
+    const FIELDS: &str = "name honorific-prefix given-name additional-name family-name honorific-suffix \
+        nickname username new-password current-password one-time-code organization-title organization \
+        street-address address-line1 address-line2 address-line3 address-level4 address-level3 \
+        address-level2 address-level1 country country-name postal-code cc-name cc-given-name \
+        cc-additional-name cc-family-name cc-number cc-exp cc-exp-month cc-exp-year cc-csc cc-type \
+        transaction-currency transaction-amount language bday bday-day bday-month bday-year sex url photo";
+    let lower = attribute.to_ascii_lowercase();
+    let mut rest: Vec<&str> = lower.split_ascii_whitespace().collect();
+    let joined = rest.join(" ");
+    if matches!(joined.as_str(), "on" | "off" | "webauthn") {
+        return joined;
+    }
+    if rest.last() == Some(&"webauthn") {
+        rest.pop();
+    }
+    let Some(field) = rest.pop() else { return String::new() };
+    if CONTACT.contains(&field) || field == "impp" {
+        if matches!(rest.last(), Some(&("home" | "work" | "mobile" | "fax" | "pager"))) {
+            rest.pop();
+        }
+    } else if !FIELDS.split_ascii_whitespace().any(|known| known == field) {
+        return String::new();
+    }
+    if matches!(rest.last(), Some(&("shipping" | "billing"))) {
+        rest.pop();
+    }
+    if rest.last().is_some_and(|token| token.starts_with("section-")) {
+        rest.pop();
+    }
+    if rest.is_empty() { joined } else { String::new() }
 }
