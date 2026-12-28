@@ -34,6 +34,11 @@ toolkit-free.
 
 ## Build & test
 
+**Rust version cap: 1.99.1** (what MidnightBSD ships). Code and dependencies
+must build with it, even when the local stable toolchain is newer. Do not use
+newer language or library features, or `cargo update` to a crate whose
+`rust-version` is above 1.99.1.
+
 ```sh
 cargo build --workspace
 cargo test --workspace --no-fail-fast     # full suite (currently 243 tests)
