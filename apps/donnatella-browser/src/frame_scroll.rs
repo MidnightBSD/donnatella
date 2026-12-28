@@ -477,11 +477,15 @@ pub(crate) fn repaint_fragments(
             continue;
         }
         let traversal = matches!(update, crate::child_history::Update::Traverse(_));
+        let restored_offset = match update {
+            crate::child_history::Update::Traverse(index) => state.history.viewport_offset_at(node, index),
+            _ => None,
+        };
         let Some((document, paint, update_fragment_target)) = state.child(node).and_then(|frame| {
             let old = frame.document.url.as_deref().and_then(|url| url.split_once('#').map(|(_, hash)| hash));
             let new = url.split_once('#').map(|(_, hash)| hash);
             let update_fragment_target = !traversal || old != new;
-            let (document, paint) = frame.paint_history_url(url.clone(), update_fragment_target, &metrics)?;
+            let (document, paint) = frame.paint_history_url(url.clone(), update_fragment_target, restored_offset, &metrics)?;
             Some((document, paint, update_fragment_target))
         }) else {
             continue;
@@ -489,6 +493,7 @@ pub(crate) fn repaint_fragments(
         let scene = state.scene.as_ref()?;
         match scene.render_with_child_update(&state.content, &metrics, Some((node, &paint))) {
             Ok(surfaces) => {
+                state.save_presented_viewport(node);
                 state.install_fragment(node, document, paint);
                 state.history.commit_fragment(node, url.clone(), update);
                 let change = crate::child_history::Commit {

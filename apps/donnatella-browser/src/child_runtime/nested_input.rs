@@ -257,13 +257,13 @@ fn interact_in_child(
 
 fn apply_reveal(child: &mut Child, offset: Option<[f64; 2]>, agent: &mut JsEngine) -> bool {
     let Some(offset) = offset else { return false };
-    if child.nested_scroll_offset == Some(offset) { return false; }
+    if child.viewport_offset == Some(offset) { return false; }
     let applied = child.document.with_engine(Some(agent), |engine| {
         if engine.requested_viewport_scroll().is_some() { return false; }
         engine.sync_viewport_scroll(offset, None);
         true
     }).unwrap_or(false);
-    if applied { child.nested_scroll_offset = Some(offset); }
+    if applied { child.viewport_offset = Some(offset); }
     applied
 }
 

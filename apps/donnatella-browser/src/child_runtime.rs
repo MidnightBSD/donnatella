@@ -116,7 +116,7 @@ struct Child {
     object_cache: embedded::ObjectResourceCache,
     embedded_objects: ChildDocuments,
     nested_navigation: nested_navigation::NestedNavigation,
-    nested_scroll_offset: Option<[f64; 2]>,
+    viewport_offset: Option<[f64; 2]>,
     nested_responses: embedded::NestedResponseCache,
     nested_iframes: crate::nested_iframes::NestedIframes,
     image_cache: HashMap<String, Option<DecodedImageResource>>,
@@ -470,8 +470,8 @@ impl Child {
             static_refresh.document_loaded();
             ChildDocument::Static(document)
         };
-        let nested_scroll_offset = match source {
-            Source::History(entry) if key.nested_context => entry.viewport_offset,
+        let viewport_offset = match source {
+            Source::History(entry) => entry.viewport_offset,
             _ => None,
         };
         Some(Self {
@@ -496,7 +496,7 @@ impl Child {
                 ChildDocuments::default()
             },
             nested_navigation: nested_navigation::NestedNavigation::default(),
-            nested_scroll_offset,
+            viewport_offset,
             nested_responses: embedded::NestedResponseCache::default(),
             nested_iframes: crate::nested_iframes::NestedIframes::default(),
             image_cache,
@@ -777,11 +777,17 @@ impl ChildDocuments {
         &mut self, offsets: crate::frame_scroll::Offsets, mut agent: Option<&mut JsEngine>,
     ) {
         for (node, (_, token, offset)) in offsets {
-            if let Some(child) = self.slots.get_mut(&node).filter(|child| Arc::ptr_eq(&child.token, &token)) {
-                child.document.with_engine(agent.as_deref_mut(), |engine| engine.sync_viewport_scroll(offset, None));
-            }
+            self.sync_viewport_offset(node, &token, offset, agent.as_deref_mut());
         }
     }
+    pub(crate) fn sync_viewport_offset(
+        &mut self, node: NodeId, token: &Arc<()>, offset: [f64; 2], agent: Option<&mut JsEngine>,
+    ) {
+        if let Some(child) = self.slots.get_mut(&node).filter(|child| Arc::ptr_eq(&child.token, token)) {
+            child.document.with_engine(agent, |engine| engine.sync_viewport_scroll(offset, None));
+        }
+    }
+
     pub(crate) fn restored_document_matches(&self, node: NodeId, document: &Document) -> bool {
         self.history.get(&node).is_some_and(|history| history.restored.is_some()
             && history.host.resolve(document) == Some(node))
@@ -1219,10 +1225,9 @@ impl ChildDocuments {
         budget: &mut LiveEmbedBudget,
     ) -> Option<(Box<EmbeddedDocument>, bool)> {
         let image_viewport = image_viewport(viewport, dpr);
-        if let Some((_, token, offset)) = viewport_offset {
-            if Arc::ptr_eq(token, &child.token) {
-                child.document.with_engine(agent.as_deref_mut(), |engine| engine.sync_viewport_scroll(*offset, None));
-            }
+        let presented_offset = viewport_offset.filter(|(_, token, _)| Arc::ptr_eq(token, &child.token));
+        if let Some((_, _, offset)) = presented_offset {
+            child.document.with_engine(agent.as_deref_mut(), |engine| engine.sync_viewport_scroll(*offset, None));
         }
         let visible = visible.filter(|requests| Arc::ptr_eq(&requests.token, &child.token));
         let document = child.snapshot(viewport, margins, images, image_viewport, visible, agent.as_deref_mut());
@@ -1276,9 +1281,10 @@ impl ChildDocuments {
         } else {
             None
         };
+        let restored_offset = child.viewport_offset.filter(|_| presented_offset.is_none());
         let scroll = embedded::EmbeddedScroll {
             elements,
-            viewport: viewport_scroll.map(|request| request.offset).or(child.nested_scroll_offset),
+            viewport: viewport_scroll.map(|request| request.offset).or(restored_offset),
         };
         child.nested_iframes.begin_paint(visible.map_or_else(Default::default, |requests| requests.iframes.clone()));
         let safe_fetch = |url: &str| {
@@ -1375,7 +1381,7 @@ impl ChildDocuments {
             embedded::PreviewPolicy { allow_meta_refresh: scripts.meta_refresh_allowed, opaque_origin: scripts.opaque_origin },
         )?;
         if child.key.nested_context {
-            child.nested_scroll_offset = Some(snapshot.viewport_offset());
+            child.viewport_offset = Some(snapshot.viewport_offset());
         }
         let completed_frames = child.nested_iframes.take_completed();
         child.embedded_objects.retain(|node| snapshot.nested.contains_key(&node));
@@ -1432,7 +1438,7 @@ impl ChildDocuments {
             } else {
                 false
             };
-            if viewport_scroll.is_some() || child.key.nested_context {
+            if viewport_scroll.is_some() || restored_offset.is_some() || child.key.nested_context {
                 engine.sync_viewport_scroll(
                     snapshot.viewport_offset(), viewport_scroll.map(|request| request.revision),
                 );
@@ -1480,7 +1486,7 @@ impl ChildDocuments {
             response: child.history_response.clone(),
             url: child.committed_url.clone(),
             state: None,
-            viewport_offset: child.nested_scroll_offset,
+            viewport_offset: child.viewport_offset,
         });
         Some((snapshot, dirty))
     }

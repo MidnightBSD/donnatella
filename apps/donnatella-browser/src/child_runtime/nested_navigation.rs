@@ -445,7 +445,7 @@ impl NestedNavigation {
                 continue;
             };
             let node = destination;
-            self.history.save_viewport_offset(node, children.slots[&node].nested_scroll_offset);
+            self.history.save_viewport_offset(node, children.slots[&node].viewport_offset);
             match request {
                 NavigationRequest::Reload => {
                     let Some((_, current, _)) = self.history.traversal(node, 0) else {
@@ -537,7 +537,7 @@ impl NestedNavigation {
                             agent.as_deref_mut(),
                         );
                         if let Some(child) = children.slots.get_mut(&node) {
-                            child.nested_scroll_offset = entry.viewport_offset;
+                            child.viewport_offset = entry.viewport_offset;
                         }
                     } else {
                         self.begin_document(node, Update::Traverse(index), entry);
@@ -591,7 +591,7 @@ impl NestedNavigation {
             };
             let token_matches = Arc::ptr_eq(&child.token, &pending.token);
             let child_security = child.security_url.clone();
-            let viewport_offset = child.nested_scroll_offset;
+            let viewport_offset = child.viewport_offset;
             self.posts.remove(&result.node);
             let Some(response) = result.response else {
                 continue;
@@ -650,7 +650,7 @@ impl NestedNavigation {
         );
         if update_fragment_target && (!same_url || changed) {
             if let Some(child) = children.slots.get_mut(&node) {
-                child.nested_scroll_offset = None;
+                child.viewport_offset = None;
             }
         }
         changed

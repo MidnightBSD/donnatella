@@ -3482,16 +3482,19 @@ fn commit_child_fragment(
     change: child_history::Commit,
 ) -> bool {
     let node = source.node();
-    {
+    let offset = {
         let state = state.lock().unwrap();
-        if !state.has_child_document(node, &token)
-            || !state.inline_posts.target(node).is_some_and(|host| {
-                host.resolve(&engine.host.doc.borrow()) == Some(node)
-            })
-        {
+        let Some(frame) = state.child(node).filter(|frame| {
+            Arc::ptr_eq(&frame.document_token, &token) && state.child_was_presented(frame)
+        }) else { return false };
+        if !state.inline_posts.target(node).is_some_and(|host| {
+            host.resolve(&engine.host.doc.borrow()) == Some(node)
+        }) {
             return false;
         }
-    }
+        frame.offset
+    };
+    children.sync_viewport_offset(node, &token, offset, Some(engine));
     let dirty = children.commit_fragment(node, &token, change, Some(engine));
     let make_source = match source {
         frames::Focus::Frameset(_) => frames::Focus::Frameset as fn(NodeId) -> frames::Focus,

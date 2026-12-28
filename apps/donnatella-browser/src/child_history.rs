@@ -226,6 +226,10 @@ impl Histories {
         }
     }
 
+    pub fn viewport_offset_at(&self, node: NodeId, index: usize) -> Option<[f64; 2]> {
+        self.slots.get(&node)?.entries.get(index)?.viewport_offset
+    }
+
     pub fn traversal(&self, node: NodeId, delta: i32) -> Option<(usize, Entry, bool)> {
         let timeline = self.slots.get(&node)?;
         let index = timeline.current.checked_add_signed(delta as isize)?;
