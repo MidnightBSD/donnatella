@@ -162,8 +162,8 @@ fn replace(target: &JsObject, queries: Vec<String>, ctx: &mut Context) -> JsResu
         (list.owner.clone(), previous.queries.len())
     };
     let text = queries.join(", ");
+    stylesheet::set_associated_media_text(&owner, text.clone(), ctx)?;
     indexed_list::set_indices(target, &strings(&queries), old_len, ctx)?;
-    stylesheet::set_associated_media_text(&owner, text.clone());
     let list = target
         .downcast_ref::<MediaList>()
         .expect("MediaList target");

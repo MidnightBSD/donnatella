@@ -195,3 +195,32 @@ fn associated_media_list_updates_cascade_and_follows_attribute_changes() {
             throw Error('sheet media override survived reassociation');
     "#).unwrap();
 }
+
+#[test]
+fn media_rule_queries_update_paint_without_replacing_rules() {
+    let doc = donnatella_html::parse(
+        "<style id=owner>p { color: blue; } @media print { p { color: red; } }</style>
+         <p id=sample>sample</p>",
+    );
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.eval(r#"
+        const owner = document.getElementById('owner'), sheet = owner.sheet, original = owner.textContent;
+        const rules = sheet.cssRules, rule = rules[1], media = rule.media;
+        const color = () => getComputedStyle(document.getElementById('sample')).color;
+        if (!(rule instanceof CSSMediaRule) || !(media instanceof MediaList) ||
+            media.mediaText !== 'print' || rule.conditionText !== 'print' || color() !== 'rgb(0, 0, 255)')
+            throw Error('initial media rule');
+        rule.media = 'screen';
+        if (rules[1] !== rule || rule.media !== media || media[0] !== 'screen' ||
+            rule.conditionText !== 'screen' || !rule.cssText.startsWith('@media screen {') ||
+            owner.textContent !== original || color() !== 'rgb(255, 0, 0)')
+            throw Error('media update or paint');
+        rule.media.appendMedium('invalid$');
+        if (media.mediaText !== 'screen, not all' || media.length !== 2)
+            throw Error('media invalid query recovery');
+        sheet.deleteRule(1);
+        media.mediaText = 'all';
+        if (rule.parentStyleSheet !== null || rule.media[0] !== 'all' || color() !== 'rgb(0, 0, 255)')
+            throw Error('edits to an orphaned media rule');
+    "#).unwrap();
+}

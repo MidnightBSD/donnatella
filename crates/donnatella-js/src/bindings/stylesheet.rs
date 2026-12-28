@@ -1,11 +1,12 @@
 //! CSSOM objects for stylesheets associated with document elements.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use boa_engine::gc::GcRefCell;
 use boa_engine::object::builtins::JsArray;
-use donnatella_css::{Rule, parse_stylesheet, tokens_to_string, values};
+use donnatella_css::{AtRule, Rule, Token, Tokenizer, parse_stylesheet, tokens_to_string, values};
 use donnatella_dom::NodeId;
 use donnatella_render::AuthorSheet;
 
@@ -51,9 +52,12 @@ struct Sheet {
 #[derive(Trace, Finalize, JsData)]
 struct RuleData {
     sheet: GcRefCell<Option<JsObject>>,
-    css: String,
+    css: GcRefCell<String>,
     kind: u32,
     selector: Option<String>,
+    #[unsafe_ignore_trace]
+    media_rule: Option<RefCell<AtRule>>,
+    media: GcRefCell<Option<JsObject>>,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -136,12 +140,9 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     )?;
     getter(&base, "title", sheet_title, ctx)?;
     getter(&base, "ownerNode", sheet_owner, ctx)?;
-    let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(sheet_media))
-        .name(js_string!("get media")).build();
-    let set = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set_sheet_media))
-        .name(js_string!("set media")).length(1).build();
-    super::define_accessor(&base, "media", get.into(), Some(set.into()), ctx)?;
-
+    install_media_accessor(&base, sheet_media, set_sheet_media, ctx)?;
+    install_media_accessor(&media_rule, rule_media, set_rule_media, ctx)?;
+    getter(&media_rule, "conditionText", rule_condition_text, ctx)?;
     getter(
         &base,
         "parentStyleSheet",
@@ -212,7 +213,9 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     getter(
         &rule,
         "cssText",
-        |this, _, _| Ok(JsString::from(rule_object(this)?.borrow().data().css.as_str()).into()),
+        |this, _, _| {
+            Ok(JsString::from(rule_object(this)?.borrow().data().css.borrow().as_str()).into())
+        },
         ctx,
     )?;
     getter(
@@ -380,13 +383,78 @@ fn sheet_media(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<Js
     Ok(media.into())
 }
 
+fn install_media_accessor(
+    prototype: &JsObject,
+    get: boa_engine::native_function::NativeFunctionPointer,
+    set: boa_engine::native_function::NativeFunctionPointer,
+    ctx: &mut Context,
+) -> JsResult2<()> {
+    let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(get))
+        .name(js_string!("get media"))
+        .build();
+    let set = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set))
+        .name(js_string!("set media"))
+        .length(1)
+        .build();
+    super::define_accessor(prototype, "media", get.into(), Some(set.into()), ctx)
+}
+
 fn set_sheet_media(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let media = sheet_media(this, &[], ctx)?.as_object().expect("sheet MediaList");
-    media.set(js_string!("mediaText"), args.first().cloned().unwrap_or_default(), true, ctx)?;
+    let media = sheet_media(this, &[], ctx)?;
+    forward_media_text(media, args, ctx)
+}
+
+fn rule_media(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let object = rule_object(this)?;
+    let borrowed = object.borrow();
+    let rule = borrowed.data();
+    let source = rule
+        .media_rule
+        .as_ref()
+        .ok_or_else(|| JsNativeError::typ().with_message("Invalid CSSMediaRule receiver"))?;
+    if let Some(media) = rule.media.borrow().clone() {
+        return Ok(media.into());
+    }
+    let text = tokens_to_string(&source.borrow().prelude);
+    drop(borrowed);
+    let media = super::media_list::create(this.as_object().expect("CSSMediaRule"), text, ctx)?;
+    *object.borrow().data().media.borrow_mut() = Some(media.clone());
+    Ok(media.into())
+}
+
+fn rule_condition_text(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
+    let object = rule_object(this)?;
+    let borrowed = object.borrow();
+    let source = borrowed
+        .data()
+        .media_rule
+        .as_ref()
+        .ok_or_else(|| JsNativeError::typ().with_message("Invalid CSSMediaRule receiver"))?;
+    let text = tokens_to_string(&source.borrow().prelude);
+    Ok(JsString::from(donnatella_css::serialize_media_queries(&text).join(", ")).into())
+}
+
+fn set_rule_media(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let media = rule_media(this, &[], ctx)?;
+    forward_media_text(media, args, ctx)
+}
+
+fn forward_media_text(media: JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let media = media.as_object().expect("MediaList");
+    media.set(
+        js_string!("mediaText"),
+        args.first().cloned().unwrap_or_default(),
+        true,
+        ctx,
+    )?;
     Ok(JsValue::undefined())
 }
 
 pub(super) fn associated_media_text(owner: &JsObject) -> Option<String> {
+    if let Some(rule) = owner.downcast_ref::<RuleData>() {
+        let source = rule.media_rule.as_ref().expect("CSSMediaRule");
+        return Some(tokens_to_string(&source.borrow().prelude));
+    }
     let sheet = owner.downcast_ref::<Sheet>().expect("media owner");
     let host = document_host(&sheet.document);
     if !sheet.current(&host) {
@@ -396,13 +464,40 @@ pub(super) fn associated_media_text(owner: &JsObject) -> Option<String> {
     Some(text)
 }
 
-pub(super) fn set_associated_media_text(owner: &JsObject, text: String) {
+pub(super) fn set_associated_media_text(
+    owner: &JsObject,
+    text: String,
+    ctx: &mut Context,
+) -> JsResult2<()> {
+    if let Some(rule) = owner.downcast_ref::<RuleData>() {
+        let source = rule.media_rule.as_ref().expect("CSSMediaRule");
+        let mut prelude = Tokenizer::tokenize(&text);
+        if matches!(prelude.last(), Some(Token::Eof)) {
+            prelude.pop();
+        }
+        let mut source = source.borrow_mut();
+        source.prelude = prelude;
+        let mut css = String::new();
+        values::serialize_rule(&Rule::At(source.clone()), &mut css);
+        *rule.css.borrow_mut() = css.trim_end().to_owned();
+        let sheet = rule.sheet.borrow().clone();
+        drop(source);
+        drop(rule);
+        if let Some(sheet) = sheet {
+            let value = JsValue::from(sheet);
+            let list = sheet_rules(&value, &[], ctx)?;
+            let target = indexed_list::target(&list, ctx)?.expect("rule list");
+            update_rule_cascade(&value, &rule_entries(&target))?;
+        }
+        return Ok(());
+    }
     let sheet = owner.downcast_ref::<Sheet>().expect("media owner");
     let host = document_host(&sheet.document);
     if sheet.current(&host) {
         host.doc.borrow_mut().set_stylesheet_media(sheet.node, text);
         host.mark_dirty();
     }
+    Ok(())
 }
 
 fn sheet_disabled(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
@@ -733,13 +828,19 @@ fn make_rule(
         values::serialize_rule(item, &mut css);
         css.trim().to_owned()
     };
+    let media_rule = match item {
+        Rule::At(at) if kind == 4 => Some(RefCell::new(at.clone())),
+        _ => None,
+    };
     JsObject::from_proto_and_data(
         prototype.clone(),
         RuleData {
             sheet: GcRefCell::new(Some(parent.clone())),
-            css,
+            css: GcRefCell::new(css),
             kind,
             selector,
+            media_rule,
+            media: GcRefCell::default(),
         },
     )
 }
@@ -815,27 +916,38 @@ fn mutate_rules(
 ) -> JsResult2<()> {
     let list = sheet_rules(this, &[], ctx)?;
     let target = indexed_list::target(&list, ctx)?.expect("rule list");
-    let mut entries = {
-        let data = target.downcast_ref::<List>().expect("rule list");
-        match &*data {
-            List::Rules(entries) => entries.borrow().clone(),
-            _ => unreachable!(),
-        }
-    };
+    let mut entries = rule_entries(&target);
     let old_len = entries.len();
     edit(&mut entries, &this.as_object().expect("sheet"), ctx)?;
     indexed_list::set_indices(&target, &entries, old_len, ctx)?;
+    update_rule_cascade(this, &entries)?;
+    let data = target.downcast_ref::<List>().expect("rule list");
+    if let List::Rules(items) = &*data {
+        *items.borrow_mut() = entries;
+    }
+    Ok(())
+}
+
+fn rule_entries(target: &JsObject) -> Vec<JsObject> {
+    let data = target.downcast_ref::<List>().expect("rule list");
+    match &*data {
+        List::Rules(entries) => entries.borrow().clone(),
+        _ => unreachable!(),
+    }
+}
+
+fn update_rule_cascade(this: &JsValue, entries: &[JsObject]) -> JsResult2<()> {
     let css = entries
         .iter()
-        .map(|rule| rule.downcast_ref::<RuleData>().expect("rule").css.clone())
+        .map(|rule| {
+            rule.downcast_ref::<RuleData>()
+                .expect("rule")
+                .css
+                .borrow()
+                .clone()
+        })
         .collect::<Vec<_>>()
         .join("\n");
-    {
-        let data = target.downcast_ref::<List>().expect("rule list");
-        if let List::Rules(items) = &*data {
-            *items.borrow_mut() = entries;
-        }
-    }
     let sheet = sheet_object(this)?;
     let borrowed = sheet.borrow();
     let data = borrowed.data();

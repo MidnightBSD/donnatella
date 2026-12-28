@@ -1006,21 +1006,24 @@ the rendered cascade without changing the owner element's text. Unverified
 linked responses throw `SecurityError` for rule access and mutations. The
 origin check accounts for every HTTP redirect hop. CSS rule parsing uses the
 engine's current CSS parser, with incomplete selector and at-rule validation.
-`StyleSheet.media` exposes a stable `MediaList`. Setting its query text or
-adding and deleting queries updates the cascade without rewriting the owner
-attribute. Changes to the owner attribute replace the query list. The five
-cases in pinned `MediaList2.xhtml` passed with the headless assertion shim.
-Rule-level media lists, imported sheet objects, shadow-root sheet lists,
-CORS stylesheet requests, and constructed sheets remain open.
+`StyleSheet.media` and `CSSMediaRule.media` expose stable `MediaList`
+objects. Setting query text or adding and deleting queries updates the cascade
+without rewriting the owner element's attributes or text. Owner `media`
+attribute changes replace the sheet's query list. The three pinned
+`MediaList` fixtures passed all 19 cases with the original WPT test harness
+and a console reporter. Advanced media query evaluation, nested rule lists,
+imported sheet objects, shadow-root sheet lists, CORS stylesheet requests,
+and constructed sheets remain open.
 [CSSOM stylesheet interfaces](https://drafts.csswg.org/cssom/#the-cssstylesheet-interface).
 
 Pinned `StyleSheetList.html` and both link title cases passed with a local
 assertion shim. The title cases used empty local CSS resources for the fixture
-URLs. All 17 cases from `CSSStyleSheet.html` passed with a local assertion
-shim, including rule mutations and retained object identities. A headless
-pixel check confirmed that an inserted rule changes painting. A two-origin loopback check
-verified readable same-origin rules, opaque cross-origin rules, and denial
-after a redirect that crossed origins and returned to the first origin.
+URLs. All 17 cases from `CSSStyleSheet.html` passed with the original WPT
+test harness and a console reporter, including rule mutations and retained
+object identities. A headless pixel check confirmed that an inserted rule
+changes painting. A two-origin loopback check verified readable same-origin
+rules, opaque cross-origin rules, and denial after a redirect that crossed
+origins and returned to the first origin.
 
 At WPT `078ddfbdf`, the five assertions in the selected style disabled,
 media, and link relList fixtures passed under a headless assertion harness.
