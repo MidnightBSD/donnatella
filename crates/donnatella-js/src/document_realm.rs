@@ -369,10 +369,15 @@ fn register_child_document(
     child: &DocumentRealm,
 ) {
     let window = child.window_proxy();
-    if window
-        .is_some_and(|window| !window.belongs_to(owner) || !window.bind_container(node, container))
-    {
-        return;
+    if let Some(window) = window {
+        let doc = owner.doc.borrow();
+        let initial_name = match container {
+            Container::Frame(_) => None,
+            Container::Object(_) | Container::Embed(_) => doc.content_attribute(node, "name"),
+        };
+        if !window.belongs_to(owner) || !window.bind_container(node, container, initial_name) {
+            return;
+        }
     }
     owner.child_documents.borrow_mut().insert(
         node,
@@ -1528,7 +1533,7 @@ mod object_tests {
     #[test]
     fn object_window_retargets_without_giving_out_the_raw_global() {
         let mut engine = JsEngine::new(page(
-            "<object id='embedded' data='/first'></object>",
+            "<object id='embedded' name='initialName' data='/first'></object>",
             "https://example.test/",
         ))
         .unwrap();
@@ -1568,7 +1573,12 @@ mod object_tests {
             Object.defineProperty(retained, 'receiver', {configurable: true, get() {return this}});
             const receiver = {};
             const descriptor = Object.getOwnPropertyDescriptor(retained, 'document');
-            retained.receiver === retained && Reflect.get(retained, 'receiver', receiver) === receiver &&
+            const initiallyNamed = retained.name === 'initialName' && window.initialName === retained;
+            object.name = 'renamedAttribute';
+            const retainedName = retained.name === 'initialName';
+            retained.name = 'scriptName';
+            initiallyNamed && retainedName && retained.receiver === retained &&
+                Reflect.get(retained, 'receiver', receiver) === receiver &&
                 length === 1 && frames[0] === retained &&
                 retained === retained.globalThis && Object.getPrototypeOf(retained) === retained.Window.prototype &&
                 !Reflect.preventExtensions(retained) && Object.isExtensible(retained) &&
@@ -1658,7 +1668,8 @@ mod object_tests {
             .unwrap();
         engine.set_object_document(node, revision, Some(&last));
         let result = engine.eval(r#"
-            object.contentWindow === retained && retained.document.URL === 'https://example.test/last'
+            object.contentWindow === retained && retained.name === 'scriptName' &&
+              retained.document.URL === 'https://example.test/last'
               && retained.document.defaultView === retained &&
                 (() => {
                   try { foreignLocation.href = '/stale'; return false; }

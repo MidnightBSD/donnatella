@@ -454,11 +454,19 @@ impl Child {
         } else {
             None
         };
-        if let (Some(engine), Some(ScriptRuntime::Shared(realm)), Some(connection)) =
-            (agent.as_deref_mut(), runtime.as_ref(), key.frame_connection)
+        // A child script can call into its parent during its first evaluation.
+        // The container's getters must already see the committed child then.
+        if let (Some(engine), Some(ScriptRuntime::Shared(realm))) =
+            (agent.as_deref_mut(), runtime.as_ref())
         {
-            if engine.host.doc.borrow().frame_connection_epoch(node) == connection {
-                engine.set_frame_document(node, Some(realm));
+            if let Some(connection) = key.frame_connection {
+                if engine.host.doc.borrow().frame_connection_epoch(node) == connection {
+                    engine.set_frame_document(node, Some(realm));
+                }
+            } else if let Some(revision) = key.object_revision {
+                engine.set_object_document(node, revision, Some(realm));
+            } else if let Some(revision) = key.embed_revision {
+                engine.set_embed_document(node, revision, Some(realm));
             }
         }
         drop(initial_window);

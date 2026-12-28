@@ -305,7 +305,9 @@ impl WindowProxy {
             && state.connected()
     }
 
-    pub(crate) fn bind_container(&self, node: NodeId, container: Container) -> bool {
+    pub(crate) fn bind_container(
+        &self, node: NodeId, container: Container, initial_name: Option<&str>,
+    ) -> bool {
         let target = self.target.borrow();
         let link = &target.data().container;
         match (link.get(), container) {
@@ -320,6 +322,9 @@ impl WindowProxy {
                 true
             }
             (None, _) => {
+                if let Some(name) = initial_name {
+                    *target.data().local_name.borrow_mut() = js_string!(name);
+                }
                 link.set(Some((node, container)));
                 true
             }
