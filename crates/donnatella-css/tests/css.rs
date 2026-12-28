@@ -184,6 +184,42 @@ fn selector_matches(d: &donnatella_dom::Document, el: donnatella_dom::NodeId, se
 }
 
 #[test]
+fn default_matches_current_form_owners_and_authored_default_states() {
+    let mut doc = doc(r#"
+        <input id=external type=image form=f disabled>
+        <form id=f><button id=internal>Submit</button></form>
+        <button id=orphan type=submit>Unowned</button>
+        <input id=checkbox type=checkbox checked>
+        <input id=radio type=radio checked>
+        <input id=text type=text checked>
+        <select><option id=first>First</option><option id=second selected>Second</option></select>
+    "#);
+    let node = |doc: &donnatella_dom::Document, id| doc.get_element_by_id(id).unwrap();
+    let selectors = parse_selector_list(&Tokenizer::tokenize(":default")).unwrap();
+    let is_default = |doc: &donnatella_dom::Document, id| {
+        selector_matches(doc, node(doc, id), &selectors, &PseudoState::default())
+    };
+    for id in ["external", "checkbox", "radio", "second"] {
+        assert!(is_default(&doc, id), "{id}");
+    }
+    for id in ["internal", "orphan", "text", "first"] {
+        assert!(!is_default(&doc, id), "{id}");
+    }
+
+    doc.set_input_checked(node(&doc, "checkbox"), false);
+    doc.set_option_selected(node(&doc, "first"), true);
+    assert!(is_default(&doc, "checkbox"));
+    assert!(is_default(&doc, "second"));
+    assert!(!is_default(&doc, "first"));
+
+    doc.remove_attribute(node(&doc, "checkbox"), "checked");
+    doc.set_attribute(node(&doc, "f"), "id", "new");
+    assert!(!is_default(&doc, "checkbox"));
+    assert!(!is_default(&doc, "external"));
+    assert!(is_default(&doc, "internal"));
+}
+
+#[test]
 fn match_attribute_selectors() {
     let d = doc(r#"<a href="https://example.com/x" lang="en-US">x</a><a>y</a>"#);
     let links = d.get_elements_by_tag_name("a");

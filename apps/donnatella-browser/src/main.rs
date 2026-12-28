@@ -63,7 +63,7 @@ use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook,
 use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{Document, NodeId, TemporalInputKind};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
-use forms::{build_submission_with_files, default_submitter, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
+use forms::{build_submission_with_files, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
 use donnatella_js::{JsEngine, PointerClick, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptActions};
@@ -4293,7 +4293,7 @@ fn implicit_submitter(doc: &Document, control: NodeId) -> Option<(NodeId, Option
         return None;
     }
     let form = form_owner(doc, control)?;
-    let submitter = if let Some(node) = default_submitter(doc, form) {
+    let submitter = if let Some(node) = doc.default_form_submitter(form) {
         if is_disabled(doc, node) {
             return None;
         }

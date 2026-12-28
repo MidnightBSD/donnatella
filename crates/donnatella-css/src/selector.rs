@@ -96,6 +96,7 @@ pub enum PseudoClass {
     Target,
     Link,
     Visited,
+    Default,
     Checked,
     Indeterminate,
     Valid,
@@ -664,6 +665,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "target" => PseudoClass::Target,
         "link" => PseudoClass::Link,
         "visited" => PseudoClass::Visited,
+        "default" => PseudoClass::Default,
         "checked" => PseudoClass::Checked,
         "indeterminate" => PseudoClass::Indeterminate,
         "valid" => PseudoClass::Valid,
@@ -1103,6 +1105,13 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                 && doc.has_attribute(el, "href")
         }
         PseudoClass::Visited => state.visited,
+        PseudoClass::Default => {
+            doc.is_html_element(el, "option") && doc.has_attribute(el, "selected")
+                || (doc.is_input_type(el, "checkbox") || doc.is_input_type(el, "radio"))
+                    && doc.has_attribute(el, "checked")
+                || doc.is_submit_button(el) && doc.form_owner(el)
+                    .is_some_and(|form| doc.default_form_submitter(form) == Some(el))
+        }
         PseudoClass::Indeterminate => doc.progress(el).is_some_and(|progress| progress.value.is_none())
             || doc.is_input_type(el, "checkbox") && doc.input_indeterminate(el)
             || doc.is_input_type(el, "radio") && !doc.input_checked(el) && doc.checked_radio_peer(el).is_none(),

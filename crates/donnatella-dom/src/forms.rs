@@ -518,6 +518,11 @@ impl Document {
         self.associated_form_elements(form).filter(|&node| self.is_listed_form_control(node))
     }
 
+    /// The first submit button with this form owner, even when it is disabled.
+    pub fn default_form_submitter(&self, form: NodeId) -> Option<NodeId> {
+        self.form_controls(form).find(|&control| self.is_submit_button(control))
+    }
+
     pub fn form_images(&self, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         self.associated_form_elements(form).filter(|&node| self.is_html_element(node, "img"))
     }

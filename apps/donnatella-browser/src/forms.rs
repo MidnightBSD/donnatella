@@ -65,12 +65,6 @@ pub(crate) fn is_submit_button(doc: &Document, control: NodeId) -> bool {
     doc.is_submit_button(control)
 }
 
-/// The form's default button can be disabled. Callers should then do nothing
-/// on implicit activation rather than choose a later submit button.
-pub(crate) fn default_submitter(doc: &Document, form: NodeId) -> Option<NodeId> {
-    form_controls(doc, form).find(|&node| is_submit_button(doc, node))
-}
-
 /// A textarea that says it is a search box. Sites send it on Enter from a
 /// `keydown` handler, which the main page does not receive yet.
 pub(crate) fn enter_submits(doc: &Document, control: NodeId) -> bool {
@@ -698,7 +692,7 @@ mod tests {
         );
         let external = Some(submitter(&doc, "override"));
         let empty = Some(submitter(&doc, "empty"));
-        assert_eq!(default_submitter(&doc, form), external.map(|button| button.node));
+        assert_eq!(doc.default_form_submitter(form), external.map(|button| button.node));
         assert_eq!(submission_target(&doc, form, None), Some("first"));
         doc.set_attribute(form, "target", "FormTab");
         assert_eq!(submission_target(&doc, form, None), Some("FormTab"));
@@ -736,7 +730,7 @@ mod tests {
         "#,
         );
         let first = submitter(&doc, "first");
-        assert_eq!(default_submitter(&doc, form), Some(first.node));
+        assert_eq!(doc.default_form_submitter(form), Some(first.node));
         assert_eq!(build_submission(&doc, form, Some(first)), None);
         let scripted = build_submission_with_files(&doc, form, Some(first), true, |_| None).unwrap();
         assert_eq!(scripted.url(), "https://example.test/override?");
