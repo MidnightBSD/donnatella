@@ -195,6 +195,7 @@ impl NestedNavigation {
         children: &mut ChildDocuments,
         document: &Document,
         security_url: &str,
+        containing_name: Option<&str>,
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         cache: &ObjectResourceCache,
         mut agent: Option<&mut JsEngine>,
@@ -210,7 +211,7 @@ impl NestedNavigation {
             },
             agent.as_deref_mut(),
         );
-        self.apply_outputs(children, document, security_url, fetch, outputs, agent)
+        self.apply_outputs(children, document, security_url, containing_name, fetch, outputs, agent)
     }
 
     pub(super) fn apply_outputs(
@@ -218,6 +219,7 @@ impl NestedNavigation {
         children: &mut ChildDocuments,
         document: &Document,
         security_url: &str,
+        containing_name: Option<&str>,
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         outputs: impl IntoIterator<Item = super::Navigation>,
         mut agent: Option<&mut JsEngine>,
@@ -248,7 +250,9 @@ impl NestedNavigation {
             let sibling = navigation.output.request.is_none().then(|| {
                 let action = navigation.output.action.as_ref()?;
                 let resolve = |doc: &Document| {
-                    super::nested_targets::sibling_target(self, children, doc, node, security_url, action)
+                    super::nested_targets::sibling_target(
+                        self, children, doc, node, security_url, containing_name, action,
+                    )
                 };
                 if let Some(engine) = agent.as_ref() {
                     resolve(&engine.host.doc.borrow())
@@ -258,8 +262,8 @@ impl NestedNavigation {
             }).flatten();
             let destination = sibling.as_ref().map_or(node, |target| target.node);
             let destination_token = sibling.as_ref().map_or(&navigation.token, |target| &target.token);
-            let context_name = sibling.as_ref().map(|target| target.name.clone())
-                .or_else(|| self.context_names.get(&node).cloned().flatten());
+            let source_name = self.context_names.get(&node).cloned().flatten();
+            let context_name = sibling.as_ref().map(|target| target.name.as_str()).or(source_name.as_deref());
             // Scripted links and GET forms may originate in a timer or job
             // instead of a native interaction. Use the same leaf policy.
             if navigation.output.request.is_none() {
@@ -286,10 +290,11 @@ impl NestedNavigation {
                     let (request, parent) = child.document.with_engine(agent.as_deref_mut(), |engine| {
                         (super::nested_input::default_request(
                             &effect, &engine.host, engine.navigation_initiator(), &child.security_url,
-                            child.scripts.forms_allowed, context_name.as_deref(),
+                            child.scripts.forms_allowed, context_name,
                         ), super::nested_input::parent_request(
                             &effect, &engine.host, engine.navigation_initiator(), &child.security_url,
                             child.scripts.forms_allowed, child.scripts.link_policy,
+                            source_name.as_deref(), containing_name,
                         ))
                     }).unwrap_or((None, None));
                     navigation.output.request = request;
@@ -319,7 +324,7 @@ impl NestedNavigation {
                 }) = navigation.output.action.take()
                 {
                     let allowed_target = super::nested_input::targets_current_context(
-                        target.as_deref(), context_name.as_deref(),
+                        target.as_deref(), context_name,
                     );
                     let Some(child) = children.slots.get_mut(&node) else {
                         continue;
@@ -327,7 +332,9 @@ impl NestedNavigation {
                     if post_source.as_ref().is_some_and(|source| !child.parent_post_source_is_current(source, agent.as_deref_mut())) {
                         continue;
                     }
-                    let parent_target = target.as_deref().is_some_and(|target| target.eq_ignore_ascii_case("_parent"));
+                    let parent_target = super::nested_targets::targets_parent_context(
+                        target.as_deref(), source_name.as_deref(), containing_name,
+                    );
                     if parent_target && child.scripts.forms_allowed
                         && child.scripts.link_policy == crate::page_runtime::LinkPolicy::Unrestricted
                         && embedded::allowed_from(security_url, &url)

@@ -164,7 +164,7 @@ enum InboxMsg {
         navigation: u64,
         node: NodeId,
         ticket: u64,
-        nested_source: Option<(Arc<()>, child_runtime::ParentPostSource, String)>,
+        nested_source: Option<(Arc<()>, child_runtime::ParentPostSource)>,
         result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
     },
     /// A picture of the page to look at while its scripts load and run.
@@ -883,7 +883,7 @@ fn build_ui(app: &Application) {
                         {
                             let page = tab.page.borrow();
                             let mut state = page.child_frames(scope).lock().unwrap();
-                            if let Some((token, source, _)) = &nested_source {
+                            if let Some((token, source)) = &nested_source {
                                 if !state.child(node).is_some_and(|frame| Arc::ptr_eq(&frame.document_token, token)
                                     && nested_post_source_current(frame, source)) {
                                     state.inline_posts.finish(node, ticket, None);
@@ -2039,6 +2039,13 @@ enum PageCmd {
     SeekMediaControl(media::ControlSeek),
     FragmentUrl { url: String, activate_declaration: bool },
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
+    NestedPostLoaded {
+        node: NodeId,
+        ticket: u64,
+        token: Arc<()>,
+        source: child_runtime::ParentPostSource,
+        result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
+    },
     StaticDeclaration(NodeId, Arc<()>, frames::NestedFragment),
     ViewportScroll([f64; 2], Option<u64>),
     ChildViewportScroll(frame_scroll::Offsets),
@@ -2405,6 +2412,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             dirty = commit_child_fragment(tab_id, navigation, &mut engine, &frame_state, &mut children,
                                 focus(node), token, change);
                         }
+                        Ok(PageCmd::NestedPostLoaded { node, ticket, token, source, result }) => {
+                            report_nested_post(tab_id, navigation, focus(node), ticket, token, source, result,
+                                &mut engine, &frame_state, &mut children);
+                        }
                         Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                             dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
                         }
@@ -2570,6 +2581,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= commit_child_fragment(tab_id, navigation, &mut engine, &iframe_state,
                             &mut children, frames::Focus::Inline(node), token, change);
                         repaint |= engine.host.dirty.get();
+                        continue;
+                    }
+                    Ok(PageCmd::NestedPostLoaded { node, ticket, token, source, result }) => {
+                        report_nested_post(tab_id, navigation, frames::Focus::Inline(node), ticket, token, source, result,
+                            &mut engine, &iframe_state, &mut children);
                         continue;
                     }
                     Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
@@ -3193,6 +3209,34 @@ fn commit_child_fragment(
     };
     report_child_navigations(tab_id, navigation, engine, state, children, make_source);
     dirty
+}
+
+fn report_nested_post(
+    tab_id: usize,
+    navigation: u64,
+    scope: frames::Focus,
+    ticket: u64,
+    token: Arc<()>,
+    source: child_runtime::ParentPostSource,
+    result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
+    engine: &mut donnatella_js::JsEngine,
+    state: &Mutex<frames::FrameState>,
+    children: &mut child_runtime::ChildDocuments,
+) {
+    let node = scope.node();
+    let current = {
+        let state = state.lock().unwrap();
+        state.has_child_document(node, &token) && state.inline_posts.target(node)
+            .is_some_and(|host| host.resolve(&engine.host.doc.borrow()) == Some(node))
+    };
+    // The source can change before the next raster is published to GTK.
+    if !current || !children.parent_post_source_is_current(node, &token, &source, engine) {
+        state.lock().unwrap().inline_posts.finish(node, ticket, None);
+        return;
+    }
+    inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
+        scope, tab_id, navigation, node, ticket, nested_source: Some((token, source)), result,
+    });
 }
 
 fn report_child_navigations(
@@ -4827,7 +4871,9 @@ fn navigate_child_request(
                 let nested_source = if let Some(source) = source {
                     let Some(frame) = state.child(node).filter(|frame| state.child_was_presented(frame)
                         && nested_post_source_current(frame, &source)) else { return };
-                    Some((frame.document_token.clone(), source, frame.security_url.clone()))
+                    let Some(worker) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq)
+                        .map(|live| live.sender.clone()) else { return };
+                    Some((frame.document_token.clone(), source, frame.security_url.clone(), worker))
                 } else { None };
                 let Some((ticket, is_object)) = state.inline_posts.start(node) else {
                     status.set_label("Embedded form target is no longer available");
@@ -4843,7 +4889,7 @@ fn navigate_child_request(
                         if matches!(response.status, 204 | 205) {
                             return Ok(None);
                         }
-                        if nested_source.as_ref().is_some_and(|(_, source, destination)| {
+                        if nested_source.as_ref().is_some_and(|(_, source, destination, _)| {
                             let url = response.final_url.to_string();
                             !embedded::allowed_from(&source.security_url, &url) || !embedded::allowed_from(destination, &url)
                         }) {
@@ -4854,9 +4900,13 @@ fn navigate_child_request(
                         }
                         Ok(Some(embedded::EmbeddedResponse::from_fetch(response, "text/html")))
                     });
-                inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
-                    scope: target, tab_id, navigation, node, ticket, nested_source, result,
-                });
+                if let Some((token, source, _, worker)) = nested_source {
+                    let _ = worker.send(PageCmd::NestedPostLoaded { node, ticket, token, source, result });
+                } else {
+                    inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
+                        scope: target, tab_id, navigation, node, ticket, nested_source: None, result,
+                    });
+                }
             });
         }
     }

@@ -27,12 +27,24 @@ pub(super) fn is_other_context_name(name: &str, source_name: Option<&str>) -> bo
     !name.is_empty() && !name.starts_with('_') && source_name != Some(name)
 }
 
+pub(super) fn targets_parent_context(
+    name: Option<&str>,
+    source_name: Option<&str>,
+    parent_name: Option<&str>,
+) -> bool {
+    name.is_some_and(|name| {
+        name.eq_ignore_ascii_case("_parent")
+            || parent_name == Some(name) && is_other_context_name(name, source_name)
+    })
+}
+
 pub(super) fn sibling_target(
     navigation: &NestedNavigation,
     children: &ChildDocuments,
     document: &Document,
     source: NodeId,
     containing_security: &str,
+    containing_name: Option<&str>,
     action: &ControlAction,
 ) -> Option<SiblingTarget> {
     let name = match action {
@@ -42,7 +54,9 @@ pub(super) fn sibling_target(
         ControlAction::Navigate { target, .. } => target.as_deref()?,
         _ => return None,
     };
-    if !is_other_context_name(name, navigation.context_name(source)) {
+    if !is_other_context_name(name, navigation.context_name(source))
+        || containing_name == Some(name)
+    {
         return None;
     }
     let source_child = children.slots.get(&source)?;

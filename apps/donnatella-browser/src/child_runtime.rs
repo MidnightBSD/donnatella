@@ -85,6 +85,7 @@ struct ChildKey {
     epoch: u64,
     frame_connection: Option<u64>,
     embed_revision: Option<u64>,
+    object_revision: Option<u64>,
     nested_context: bool,
     blank_initiator: Option<NavigationInitiator>,
     source: SourceKey,
@@ -105,6 +106,7 @@ struct Child {
     /// different hash when a script assigns Location.hash.
     committed_url: String,
     security_url: String,
+    context_name: Option<String>,
     token: Arc<()>,
     events: child_events::State,
     pending_window_load: bool,
@@ -198,6 +200,7 @@ impl Child {
         dpr: f64,
         mut agent: Option<&mut JsEngine>,
         window: Option<WindowProxy>,
+        context_name: Option<String>,
     ) -> Option<Self> {
         let inherited_origin = match source {
             Source::Blank { .. } | Source::InitialBlank { .. } | Source::Inline { .. } => true,
@@ -455,6 +458,7 @@ impl Child {
             viewport,
             committed_url,
             security_url,
+            context_name,
             token: Arc::default(),
             events,
             pending_window_load,
@@ -815,6 +819,13 @@ impl ChildDocuments {
         Some((result, child.take_history_output(agent)))
     }
 
+    pub(crate) fn parent_post_source_is_current(
+        &mut self, node: NodeId, token: &Arc<()>, source: &ParentPostSource, agent: &mut JsEngine,
+    ) -> bool {
+        self.slots.get_mut(&node).filter(|child| Arc::ptr_eq(&child.token, token))
+            .is_some_and(|child| child.parent_post_source_is_current(source, Some(agent)))
+    }
+
     pub(crate) fn take_navigations(
         &mut self,
         mut accepted: impl FnMut(NodeId, &Arc<()>) -> bool,
@@ -1004,16 +1015,24 @@ impl ChildDocuments {
             }
             _ => None,
         };
-        let embed_revision = agent.as_ref().and_then(|engine| {
-            let doc = engine.host.doc.borrow();
-            (doc.is_live_node(node) && doc.is_html_element(node, "embed"))
-                .then(|| doc.embed_resource_revision(node))
-        });
+        let (embed_revision, object_revision, context_name) = agent.as_ref().map_or_else(
+            || (None, None, None),
+            |engine| {
+                let doc = engine.host.doc.borrow();
+                if !doc.is_live_node(node) { return (None, None, None); }
+                (
+                    doc.is_html_element(node, "embed").then(|| doc.embed_resource_revision(node)),
+                    doc.is_html_element(node, "object").then(|| doc.object_resource_revision(node)),
+                    nested_input::current_context_name(&doc, node),
+                )
+            },
+        );
         let key = ChildKey {
             epoch,
             blank_initiator,
             frame_connection,
             embed_revision,
+            object_revision,
             nested_context: budget.is_nested(),
             source: SourceKey::from(&source),
             scripts,
@@ -1031,8 +1050,13 @@ impl ChildDocuments {
             });
             let window = same_connection.then(|| self.document_realm(node))
                 .flatten().and_then(DocumentRealm::window_proxy).cloned();
+            // Retain the creation name across navigations of the same embedding source.
+            let context_name = self.slots.get(&node)
+                .filter(|child| same_connection && child.key.object_revision == object_revision)
+                .map_or(context_name, |child| child.context_name.clone());
             let child = Child::new(
-                node, key, source, margins, viewport, fetch, history_position, images, dpr, agent.as_deref_mut(), window,
+                node, key, source, margins, viewport, fetch, history_position, images, dpr,
+                agent.as_deref_mut(), window, context_name,
             )?;
             self.slots.insert(node, child);
         }
@@ -1318,7 +1342,8 @@ impl ChildDocuments {
             let navigated = if child.nested_navigation.has_documents() {
                 let live_parent = engine.host.doc.borrow().clone();
                 child.nested_navigation.process(
-                    &mut child.embedded_objects, &live_parent, security_url, &safe_fetch, &child.object_cache, Some(engine),
+                    &mut child.embedded_objects, &live_parent, security_url, child.context_name.as_deref(),
+                    &safe_fetch, &child.object_cache, Some(engine),
                 )
             } else {
                 false
@@ -1354,7 +1379,8 @@ impl ChildDocuments {
         }).unwrap_or_else(|| {
             child.nested_navigation.publish(&snapshot, &mut child.embedded_objects, None);
             child.nested_navigation.process(
-                &mut child.embedded_objects, &snapshot.document, security_url, &safe_fetch, &child.object_cache, None,
+                &mut child.embedded_objects, &snapshot.document, security_url, child.context_name.as_deref(),
+                &safe_fetch, &child.object_cache, None,
             )
         });
         snapshot.document_token = child.token.clone();
@@ -1990,6 +2016,115 @@ mod tests {
             let owner = child.document.get_element_by_id("child").unwrap();
             assert_eq!(child.nested[&owner].url, expected.unwrap_or(initial));
             assert_eq!(calls.get(), usize::from(expected.is_some()));
+        }
+    }
+
+    #[test]
+    fn nested_parent_post_source_validation_sees_mutation_before_the_next_paint() {
+        let origin = "https://example.test/";
+        let mut document = donnatella_html::parse("<iframe id=ancestor src=/parent></iframe>");
+        document.set_url(Some(origin.to_owned()));
+        let ancestor = document.get_element_by_id("ancestor").unwrap();
+        let mut engine = JsEngine::new(document).unwrap();
+        let fetch = |url: &str| {
+            let markup = match url.strip_prefix(origin).unwrap() {
+                "parent" => "<embed id=sender src=/sender width=70 height=60>",
+                "sender" => "<p>Submitting child</p>",
+                _ => panic!("unexpected resource {url}"),
+            };
+            Some(EmbeddedResponse {
+                url: url.to_owned(), content_type: "text/html".into(), body: markup.as_bytes().to_vec(),
+                refresh_header: None, default_style: None,
+            })
+        };
+        let mut children = ChildDocuments::default();
+        let displayed = children.render_with_agent(
+            ancestor, 0, None, Source::Url("https://example.test/parent"), origin, None,
+            ScriptSettings::for_frame(true, None), [200, 120], (None, None), &fetch, &|_| None, Some(&mut engine),
+        ).unwrap();
+        let sender = displayed.document.get_element_by_id("sender").unwrap();
+        let source = ParentPostSource {
+            node: sender, revision: displayed.document.embed_resource_revision(sender),
+            token: displayed.nested[&sender].document_token.clone(), security_url: origin.to_owned(),
+        };
+        assert!(children.parent_post_source_is_current(ancestor, &displayed.document_token, &source, &mut engine));
+        children.slots.get_mut(&ancestor).unwrap().document.with_engine(Some(&mut engine), |engine| {
+            engine.host.doc.borrow_mut().set_attribute(sender, "src", "/replacement");
+        }).unwrap();
+        assert_eq!(displayed.document.content_attribute(sender, "src"), Some("/sender"));
+        assert!(!children.parent_post_source_is_current(ancestor, &displayed.document_token, &source, &mut engine));
+    }
+
+    #[test]
+    fn nested_named_parent_precedes_its_other_children_and_keeps_its_history() {
+        let outer = "https://example.test/outer";
+        let initial = "https://example.test/initial";
+        let result = "https://example.test/result?entry=sent";
+        let cases = [
+            ("receiver", "", "link", None, true, false),
+            ("receiver", "", "form", None, true, false),
+            ("receiver", "receiver", "link", None, false, true),
+            ("Receiver", "", "form", None, false, false),
+            ("receiver", "", "link", Some("allow-scripts allow-same-origin allow-forms"), false, false),
+        ];
+        for (name, sender_name, trigger, sandbox, replace_parent, replace_sender) in cases {
+            let calls = Cell::new(0);
+            let fetch = |url: &str| {
+                let markup = match url.strip_prefix("https://example.test/").unwrap() {
+                    "outer" => "<!doctype html><object id=ancestor name=receiver data=/initial width=240 height=140></object>".into(),
+                    "initial" => format!(r#"
+                        <!doctype html><embed id=sender name="{sender_name}" src=/sender width=80 height=65>
+                        <object id=other name=receiver data=/other width=80 height=65></object>"#),
+                    "sender" => format!(r#"
+                        <!doctype html><a id=link href="/result?entry=sent" target="{name}">Link</a>
+                        <form id=form action="/result" target="{name}"><input name=entry value=sent></form>
+                        <script>onload = () => {{
+                            if (parent.history.length === 1) setTimeout(() => {{
+                                const element = document.getElementById("{trigger}");
+                                if (element.localName === "form") element.requestSubmit();
+                                else element.click();
+                            }}, 0);
+                        }};</script>"#),
+                    "other" => "<p>Sibling receiver</p>".into(),
+                    "result?entry=sent" => {
+                        assert!(replace_parent || replace_sender);
+                        calls.set(calls.get() + 1);
+                        "<p>Named response</p>".into()
+                    }
+                    _ => panic!("unexpected request {url}"),
+                };
+                Some(EmbeddedResponse {
+                    url: url.to_owned(), content_type: "text/html".into(), body: markup.into_bytes(),
+                    refresh_header: None, default_style: None,
+                })
+            };
+            let render = |children: &mut ChildDocuments| {
+                children.render(1, 0, Source::Url(outer), outer, None, ScriptSettings::for_frame(true, sandbox),
+                    [300, 160], (None, None), &fetch, &|_| None,
+                ).unwrap()
+            };
+            let mut children = ChildDocuments::default();
+            let snapshot = render(&mut children);
+            let ancestor = snapshot.document.get_element_by_id("ancestor").unwrap();
+            let parent = &snapshot.nested[&ancestor];
+            assert_eq!(parent.url, if replace_parent { result } else { initial });
+            if replace_parent {
+                let traverse = |children: &mut ChildDocuments, method: &str| {
+                    children.slots.get_mut(&1).unwrap().document.with_engine(None, |engine| {
+                        engine.eval(&format!("document.getElementById('ancestor').contentWindow.history.{method}()")).unwrap();
+                    });
+                };
+                traverse(&mut children, "back");
+                assert_eq!(render(&mut children).nested[&ancestor].url, initial);
+                traverse(&mut children, "forward");
+                assert_eq!(render(&mut children).nested[&ancestor].url, result);
+            } else {
+                let sender = parent.document.get_element_by_id("sender").unwrap();
+                let other = parent.document.get_element_by_id("other").unwrap();
+                assert_eq!(parent.nested[&sender].url, if replace_sender { result } else { "https://example.test/sender" });
+                assert_eq!(parent.nested[&other].url, "https://example.test/other");
+            }
+            assert_eq!(calls.get(), usize::from(replace_parent || replace_sender));
         }
     }
 

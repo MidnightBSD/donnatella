@@ -113,7 +113,7 @@ fn interact_in_child(
                 }
                 _ => None,
             };
-            let (mut result, request, named_action, focused) =
+            let (mut result, request, targeted_get, focused) =
                 leaf.document.with_engine(Some(engine), |leaf_engine| {
                     let result = leaf.events.interact_at(leaf_engine, action, input_time);
                     let request = default_request(
@@ -124,16 +124,17 @@ fn interact_in_child(
                         leaf.scripts.forms_allowed,
                         context_name.as_deref(),
                     );
-                    let named_action = request.is_none().then(|| {
+                    let targeted_get = request.is_none().then(|| {
                         let (url, target) = navigation_destination(
                             &result.effect, &leaf_engine.host, leaf.scripts.forms_allowed,
                         )?;
-                        let target = target.filter(|name| super::nested_targets::is_other_context_name(
-                            name, context_name.as_deref(),
-                        ))?;
+                        let target = target.filter(|name| {
+                            name.eq_ignore_ascii_case("_parent")
+                                || super::nested_targets::is_other_context_name(name, context_name.as_deref())
+                        })?;
                         Some(ControlAction::Navigate { request: Submission::Get { url }, target: Some(target) })
                     }).flatten();
-                    (result, request, named_action, leaf_engine.focused_node())
+                    (result, request, targeted_get, leaf_engine.focused_node())
                 })?;
             let mut output = leaf.take_history_output(Some(engine));
             if !route_current() {
@@ -148,7 +149,6 @@ fn interact_in_child(
             // An explicit Location write or scripted action takes precedence.
             let mut picker = None;
             let mut fragment_changed = false;
-            let mut parent_queued = false;
             if output.request.is_none() {
                 let scripted = output.action.is_some();
                 let mut effect = output.action.take().map_or_else(
@@ -200,18 +200,6 @@ fn interact_in_child(
                                 require_focus,
                             })
                         });
-                        let parent = leaf.document.with_engine(Some(engine), |leaf_engine| {
-                            parent_request(&effect, &leaf_engine.host, leaf_engine.navigation_initiator(),
-                                &leaf.security_url, leaf.scripts.forms_allowed, leaf.scripts.link_policy)
-                        }).flatten();
-                        if let Some(parent) = parent {
-                            let allowed = matches!(&parent, NavigationRequest::Load { url, .. }
-                                if embedded::allowed_from(&containing.security_url, url));
-                            if allowed {
-                                containing.nested_navigation.queue_parent_request(hop.node, hop.token.clone(), parent);
-                                parent_queued = true;
-                            }
-                        }
                         output.request = if scripted {
                             leaf.document
                                 .with_engine(Some(engine), |leaf_engine| {
@@ -226,7 +214,7 @@ fn interact_in_child(
                                 })
                                 .flatten()
                         } else {
-                            output.action = named_action;
+                            output.action = targeted_get;
                             request
                         };
                     }
@@ -245,6 +233,7 @@ fn interact_in_child(
                 children,
                 &doc,
                 &containing.security_url,
+                containing.context_name.as_deref(),
                 &fetch,
                 [Navigation {
                     node: hop.node,
@@ -255,7 +244,7 @@ fn interact_in_child(
             );
             Some(InputResult {
                 focus: result.focus,
-                dirty: result.dirty || changed || revealed || fragment_changed || parent_queued,
+                dirty: result.dirty || changed || revealed || fragment_changed,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
             })
         })
@@ -321,28 +310,28 @@ pub(super) fn default_request(
     forms_allowed: bool,
     context_name: Option<&str>,
 ) -> Option<NavigationRequest> {
-    request_for_target(effect, host, initiator, security_url, forms_allowed, context_name, false)
+    request_for_target(effect, host, initiator, security_url, forms_allowed, |target| {
+        targets_current_context(target, context_name)
+    })
 }
 
 pub(super) fn parent_request(
     effect: &Effect, host: &DomHost, initiator: NavigationInitiator, security_url: &str,
     forms_allowed: bool, link_policy: crate::page_runtime::LinkPolicy,
+    source_name: Option<&str>, parent_name: Option<&str>,
 ) -> Option<NavigationRequest> {
     if link_policy != crate::page_runtime::LinkPolicy::Unrestricted { return None; }
-    request_for_target(effect, host, initiator, security_url, forms_allowed, None, true)
+    request_for_target(effect, host, initiator, security_url, forms_allowed, |target| {
+        super::nested_targets::targets_parent_context(target, source_name, parent_name)
+    })
 }
 
 fn request_for_target(
     effect: &Effect, host: &DomHost, initiator: NavigationInitiator, security_url: &str,
-    forms_allowed: bool, context_name: Option<&str>, parent: bool,
+    forms_allowed: bool, matches_target: impl FnOnce(Option<&str>) -> bool,
 ) -> Option<NavigationRequest> {
     let (url, target) = navigation_destination(effect, host, forms_allowed)?;
-    let matches_target = if parent {
-        target.as_deref().is_some_and(|target| target.eq_ignore_ascii_case("_parent"))
-    } else {
-        targets_current_context(target.as_deref(), context_name)
-    };
-    if !matches_target || !embedded::allowed_from(security_url, &url) {
+    if !matches_target(target.as_deref()) || !embedded::allowed_from(security_url, &url) {
         return None;
     }
     Some(NavigationRequest::Load {
@@ -416,7 +405,7 @@ mod tests {
         let engine = JsEngine::new(doc).unwrap();
         let effect = Effect::Link(link);
         let request = |policy| parent_request(&effect, &engine.host, engine.navigation_initiator(),
-            "https://example.test/child", true, policy);
+            "https://example.test/child", true, policy, None, None);
         assert!(matches!(request(crate::page_runtime::LinkPolicy::Unrestricted),
             Some(NavigationRequest::Load { url, .. }) if url == "https://example.test/next"));
         assert!(request(crate::page_runtime::LinkPolicy::from_sandbox(Some("allow-scripts allow-forms"))).is_none());
