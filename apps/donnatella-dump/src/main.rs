@@ -316,9 +316,7 @@ fn main() -> ExitCode {
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
         let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         images.extend(canvas_bitmaps.into_iter().map(|(node, bitmap)| {
-            (node, donnatella_render::Image {
-                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
-            })
+            (node, donnatella_render::Image::from_rgba(bitmap.width, bitmap.height, bitmap.rgba))
         }));
         let page_styles = donnatella_layout::style_page_for_layout(&doc, &css, width, viewport.height, &metrics);
         for (el, img) in donnatella_render::collect_styled_background_images(&doc, &page_styles.elements, &|u| {

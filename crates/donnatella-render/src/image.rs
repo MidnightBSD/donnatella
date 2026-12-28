@@ -16,9 +16,23 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
+    svg: Option<Arc<crate::svg::SvgImage>>,
 }
 
 impl Image {
+    pub fn from_rgba(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Self {
+        Self { width, height, rgba: rgba.into(), svg: None }
+    }
+
+    pub(crate) fn with_svg(mut self, svg: crate::svg::SvgImage) -> Self {
+        self.svg = Some(Arc::new(svg));
+        self
+    }
+
+    pub(crate) fn svg(&self) -> Option<&crate::svg::SvgImage> {
+        self.svg.as_deref()
+    }
+
     pub fn natural_size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -34,11 +48,7 @@ pub fn decode_image(bytes: &[u8]) -> Option<Image> {
         Ok(img) => {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
-            Some(Image {
-                width: w,
-                height: h,
-                rgba: rgba.into_raw().into(),
-            })
+            Some(Image::from_rgba(w, h, rgba.into_raw()))
         }
         Err(_) => decode_lenient_gif(bytes),
     }
@@ -64,11 +74,7 @@ fn decode_lenient_gif(bytes: &[u8]) -> Option<Image> {
     if len > 64 * 1024 * 1024 {
         return None;
     }
-    Some(Image {
-        width,
-        height,
-        rgba: vec![0; len].into(),
-    })
+    Some(Image::from_rgba(width, height, vec![0; len]))
 }
 
 /// Decode a tab icon into a small, aspect-preserving bitmap. Bound raster
@@ -93,7 +99,7 @@ pub fn decode_favicon(bytes: &[u8], size: u32) -> Option<Image> {
         image.into_rgba8()
     };
     let (width, height) = rgba.dimensions();
-    (width > 0 && height > 0).then(|| Image { width, height, rgba: rgba.into_raw().into() })
+    (width > 0 && height > 0).then(|| Image::from_rgba(width, height, rgba.into_raw()))
 }
 
 /// SVG detection: leading whitespace/XML decl followed by an `<svg` tag
@@ -268,7 +274,7 @@ pub(crate) fn paint_fitted_image(
 ) {
     use donnatella_css::ObjectFit;
 
-    let [left, top, width, height] = content;
+    let [_, _, width, height] = content;
     let raster = [f64::from(img.width), f64::from(img.height)];
     if width <= 0.0 || height <= 0.0 || raster.contains(&0.0) {
         return;
@@ -291,19 +297,69 @@ pub(crate) fn paint_fitted_image(
             }
         }
     };
-    let [x, y] = style.position.0;
-    let em = box_node.props.font.size_px;
-    let object = [
-        left + x.resolve(width - object_width, em, style.root_font_size),
-        top + y.resolve(height - object_height, em, style.root_font_size),
-        object_width,
-        object_height,
-    ];
+    let object = positioned_image(content, [object_width, object_height], box_node, Some(style));
     if let Some(surface) = background_surface(img) {
         paint_background_pattern(
             cr, surface.as_ref(), raster, object, content, donnatella_layout::BgRepeat::NoRepeat,
         );
     }
+}
+
+fn positioned_image(
+    [left, top, width, height]: [f64; 4],
+    [object_width, object_height]: [f64; 2],
+    box_node: &donnatella_layout::BoxNode,
+    style: Option<&donnatella_layout::box_tree::ImageObjectStyle>,
+) -> [f64; 4] {
+    let free = [width - object_width, height - object_height];
+    let offset = style.map_or_else(|| [free[0] / 2.0, free[1] / 2.0], |style| {
+        let [x, y] = style.position.0;
+        let em = box_node.props.font.size_px;
+        [x.resolve(free[0], em, style.root_font_size), y.resolve(free[1], em, style.root_font_size)]
+    });
+    [left + offset[0], top + offset[1], object_width, object_height]
+}
+
+pub(crate) fn paint_svg_image(
+    cr: &Context,
+    svg: &crate::svg::SvgImage,
+    box_node: &donnatella_layout::BoxNode,
+    content: [f64; 4],
+) {
+    use donnatella_css::ObjectFit;
+
+    let [_, _, width, height] = content;
+    if ![width, height].into_iter().all(|side| side > 0.0 && side.is_finite()) {
+        return;
+    }
+    let natural = svg.intrinsic_size();
+    let natural_width = natural.width.map(|value| box_node.natural_size.map_or(value, |size| size.0));
+    let natural_height = natural.height.map(|value| box_node.natural_size.map_or(value, |size| size.1));
+    let constraint = |cover| match natural.ratio {
+        Some(ratio) if (width / height < ratio) == cover => [height * ratio, height],
+        Some(ratio) => [width, width / ratio],
+        None => [width, height],
+    };
+    let default_size = || match (natural_width, natural_height) {
+        (Some(width), Some(height)) => [width, height],
+        (Some(width), None) => [width, natural.ratio.map_or(height, |ratio| width / ratio)],
+        (None, Some(height)) => [natural.ratio.map_or(width, |ratio| height * ratio), height],
+        (None, None) => constraint(false),
+    };
+    let style = box_node.image_object_style.as_deref();
+    let fit = style.map_or(ObjectFit::Fill, |style| style.fit);
+    let size = match fit {
+        ObjectFit::Fill => [width, height],
+        ObjectFit::Contain => constraint(false),
+        ObjectFit::Cover => constraint(true),
+        ObjectFit::None => default_size(),
+        ObjectFit::ScaleDown | ObjectFit::CoverScaleDown => {
+            let bounded = constraint(fit == ObjectFit::CoverScaleDown);
+            let natural = default_size();
+            if bounded[0] <= natural[0] && bounded[1] <= natural[1] { bounded } else { natural }
+        }
+    };
+    svg.paint_clipped(cr, positioned_image(content, size, box_node, style), content);
 }
 
 /// Paint `img` as a CSS background inside (x, y, w, h) with the given
@@ -334,6 +390,28 @@ pub(crate) fn background_surface(image: &Image) -> Option<ImageSurface> {
         i32::try_from(image.height).ok()?,
         i32::try_from(image.width).ok()?.checked_mul(4)?,
     ).ok()
+}
+
+pub(crate) fn paint_element_background_image(
+    cr: &Context,
+    image: &Image,
+    area: [f64; 4],
+    clip: [f64; 4],
+    repeat: donnatella_layout::BgRepeat,
+    position: [donnatella_css::Length; 2],
+    size: donnatella_layout::box_tree::BackgroundSize,
+    em: f64,
+) {
+    if let Some(svg) = image.svg().filter(|_| repeat == donnatella_layout::BgRepeat::NoRepeat) {
+        let natural = [f64::from(image.width), f64::from(image.height)];
+        if natural[0] > 0.0 && natural[1] > 0.0 {
+            if let Some(tile) = background_tile(area, position, size, em, Some(natural)) {
+                svg.paint_clipped(cr, tile, clip);
+            }
+        }
+    } else if let Some(surface) = background_surface(image) {
+        paint_positioned_background(cr, &surface, area, clip, repeat, position, size, em);
+    }
 }
 
 pub(crate) fn paint_positioned_background(

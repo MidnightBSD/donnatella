@@ -68,11 +68,7 @@ fn sizes_and_pixel_ratio_select_candidates_without_fetching_fallbacks() {
     let requested = RefCell::new(Vec::new());
     let loaded = load_selected_images(&high_density, &|url| {
         requested.borrow_mut().push(url.to_owned());
-        Some(Image {
-            width: 800,
-            height: 400,
-            rgba: Vec::new().into(),
-        })
+        Some(Image::from_rgba(800, 400, Vec::new()))
     });
     assert_eq!(
         &*requested.borrow(),
@@ -189,7 +185,7 @@ fn fitted_picture_paints_in_the_content_box_using_css_natural_size() {
     let sources = select_image_sources(&doc, viewport(100.0, 2.0));
     let images = load_selected_images(&sources, &|url| {
         assert!(url.ends_with("/photo.png"));
-        Some(Image { width: 24, height: 12, rgba: pixels.clone().into() })
+        Some(Image::from_rgba(24, 12, pixels.clone()))
     });
     let natural = image_intrinsic_sizes(&images, &sources);
     assert_eq!(natural[&node], (12, 6));
@@ -232,5 +228,50 @@ fn fitted_picture_paints_in_the_content_box_using_css_natural_size() {
         for (x, y, expected) in [first, second] {
             assert_eq!(at(x, y), expected, "{style} at ({x}, {y}), {:?}", target.image_object_style);
         }
+    }
+}
+
+#[test]
+fn svg_picture_uses_the_object_viewport_and_its_own_viewbox_alignment() {
+    let doc = page("<picture><source srcset='vector.svg 2x'><img id=photo src=fallback.png></picture>");
+    let node = image(&doc, "photo");
+    let sources = select_image_sources(&doc, viewport(120.0, 2.0));
+    let images = load_selected_images(&sources, &|url| {
+        assert!(url.ends_with("/vector.svg"));
+        donnatella_render::decode_image(br#"<svg xmlns="http://www.w3.org/2000/svg"
+            width="20" height="20" viewBox="0 0 20 20" preserveAspectRatio="xMaxYMin meet">
+            <rect width="50%" height="100%" fill="blue"/>
+        </svg>"#)
+    });
+    let natural = image_intrinsic_sizes(&images, &sources);
+    assert_eq!(natural[&node], (10, 10));
+    let metrics = donnatella_render::PangoMetrics::new();
+    let blue = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let cases = [
+        ("", (10, 20, green), (70, 20, blue)),
+        ("object-fit: cover; object-position: right top;", (15, 20, blue), (70, 20, green)),
+        ("object-fit: none; object-position: right top;", (92, 3, blue), (97, 3, green)),
+    ];
+    for (style, first, second) in cases {
+        let css = format!("body {{ margin: 0 }} img {{
+            display: block; width: 100px; height: 40px; background: lime; {style}
+        }}");
+        let (tree, markers) = donnatella_render::layout_with_responsive_images(
+            &doc, &css, 120.0, None, &metrics, &natural, &Default::default(), &|_| None,
+        );
+        let resources = donnatella_render::ImageResources {
+            elements: &images, markers: &markers, posters: &Default::default(),
+        };
+        let mut surface = donnatella_render::render_to_surface_with_resources(
+            120, 105, &tree, resources, &metrics,
+        ).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let pixel = |x: usize, y: usize| &data[y * stride + x * 4..y * stride + x * 4 + 4];
+        for (x, y, expected) in [first, second] {
+            assert_eq!(pixel(x, y), expected, "{style} at ({x}, {y})");
+        }
+        assert_eq!(pixel(10, 42), [255; 4], "{style} painted beyond the content box");
     }
 }

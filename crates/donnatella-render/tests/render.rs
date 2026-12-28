@@ -312,11 +312,7 @@ fn list_marker_images_use_distinct_resources_and_fall_back() {
         .override::marker { content: "literal " }
     "#;
     let items = doc.get_elements_by_tag_name("li");
-    let element_images = HashMap::from([(items[1], Image {
-        width: 1,
-        height: 1,
-        rgba: vec![255, 0, 0, 255].into(),
-    })]);
+    let element_images = HashMap::from([(items[1], Image::from_rgba(1, 1, vec![255, 0, 0, 255]))]);
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7" fill="blue"/></svg>"#;
     let good_loads = Cell::new(0);
     let bad_loads = Cell::new(0);

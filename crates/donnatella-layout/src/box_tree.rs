@@ -911,6 +911,7 @@ pub struct ResolvedProps {
     pub aspect_ratio: Option<donnatella_css::AspectRatio>,
     /// Physical content insets for an HTML image or image-backed object.
     pub image_insets: Option<[f64; 4]>,
+    pub is_html_image: bool,
     /// Embedded boxes use their margin box for inline vertical alignment.
     pub(crate) inline_embedded_alignment: bool,
     pub size_containment: bool,
@@ -1075,6 +1076,7 @@ impl Default for ResolvedProps {
             height_auto: false,
             aspect_ratio: None,
             image_insets: None,
+            is_html_image: false,
             inline_embedded_alignment: false,
             size_containment: false,
             inline_size_containment: false,
@@ -4038,6 +4040,7 @@ fn build_children_with(
                 }
                 if is_img {
                     b.props.image_insets = Some([0.0; 4]);
+                    b.props.is_html_image = true;
                     let fit = style.get("object-fit").and_then(ObjectFit::parse);
                     let position = style.get("object-position")
                         .and_then(|value| ObjectPosition::parse(&Tokenizer::tokenize(value)));

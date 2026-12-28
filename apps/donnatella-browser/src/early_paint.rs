@@ -302,8 +302,8 @@ mod tests {
         let (sender, receiver) = channel();
         let (painter, reports) = Painter::new(move |paint| sender.send(paint).unwrap());
         // It may finish before the page is ready to be painted.
-        let green = Image { width: 1, height: 1, rgba: vec![0, 255, 0, 255].repeat(1600).into() };
-        reports.report("http://example.test/a.png", Some(Image { width: 40, height: 40, ..green }));
+        let green = Image::from_rgba(1, 1, vec![0, 255, 0, 255].repeat(1600));
+        reports.report("http://example.test/a.png", Some(Image::from_rgba(40, 40, green.rgba)));
         painter.start(snapshot);
         let paint = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(!paint.first);

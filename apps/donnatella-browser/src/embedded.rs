@@ -1389,7 +1389,7 @@ pub(crate) fn rgba_image(mut surface: cairo::ImageSurface, width: u32, height: u
             ]);
         }
     }
-    Some(Image { width, height, rgba: rgba.into() })
+    Some(Image::from_rgba(width, height, rgba))
 }
 
 pub(crate) fn is_about_blank(url: &str) -> bool {

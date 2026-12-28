@@ -92,7 +92,8 @@ or test-run logs; git history and commit messages hold those.
 - `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs, live frames and live nested object/embed documents).
 - Image and picture source selection supports the tentative two-dimensional `contain`/`cover` sizes syntax and paired width and height descriptors. Lazy `sizes=auto` selection uses the CSS content box and computed `object-fit`.
 - HTML images, including `picture` sources, paint `object-fit` and `object-position` inside the content box. Natural-size fitting uses density-adjusted dimensions, and positioning supports lengths, percentages, and physical edge offsets.
-- Open: responsive image preload selection, iframe CSS zoom in source selection, sizing the external SVG viewport to the fitted rectangle, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
+- External SVG images use the fitted rectangle as their viewport, with optional natural dimensions, `viewBox`, and `preserveAspectRatio`. Nonrepeating SVG element backgrounds draw into their resolved background tiles.
+- Open: responsive image preload selection, iframe CSS zoom in source selection, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
 - The headless dump loads images eagerly.
 
 ### Scrolling
@@ -451,7 +452,7 @@ Remaining layout gaps include collapsed-border T-junctions and crossings, some c
 - A GIF the decoder rejects becomes a transparent bitmap of its logical screen size.
 - Inline `<svg>` is sized from `width`/`height`/`viewBox` and painted with the page's `color`, `fill`, `stroke` and `fill-rule`; full path grammar.
 - The SVG rasterizer (inline and image) draws basic shapes and paths only: no text, gradients, masks or `<use>`.
-- An SVG with only a `viewBox` is at most 300px wide.
+- The default intrinsic width of an SVG with only a `viewBox` is capped at 300px.
 
 ### Scrolling and large pages
 

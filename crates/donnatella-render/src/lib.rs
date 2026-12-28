@@ -881,10 +881,8 @@ fn paint_box_background_image(
     let size = b.props.background_size;
     let em = b.props.font.size_px;
     if let Some((_, repeat)) = b.props.background_image.as_ref() {
-        let surface = b.element.and_then(|node| images.elements.get(&node))
-            .and_then(image::background_surface);
-        if let Some(surface) = surface {
-            image::paint_positioned_background(cr, &surface, area, clip, *repeat, position, size, em);
+        if let Some(resource) = b.element.and_then(|node| images.elements.get(&node)) {
+            image::paint_element_background_image(cr, resource, area, clip, *repeat, position, size, em);
         }
     }
     if let Some((tokens, repeat)) = b.props.background_gradient.as_ref() {
@@ -1215,7 +1213,9 @@ fn paint_box_inner(
                 let content = b.image_button_content_rect()
                     .or_else(|| b.image_content_rect())
                     .unwrap_or([b.x, b.y, b.width, b.height]);
-                if let Some(style) = &b.image_object_style {
+                if let Some(svg) = img.svg().filter(|_| b.props.is_html_image) {
+                    image::paint_svg_image(cr, svg, b, content);
+                } else if let Some(style) = &b.image_object_style {
                     image::paint_fitted_image(cr, img, b, content, style);
                 } else {
                     let [x, y, width, height] = content;

@@ -3114,9 +3114,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let loaded_objects: HashSet<_> = object_images.keys().chain(object_documents.keys()).copied().collect();
         images.extend(object_images);
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
-            (node, donnatella_render::Image {
-                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
-            })
+            (node, donnatella_render::Image::from_rgba(bitmap.width, bitmap.height, bitmap.rgba))
         }));
         eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
         // CSS background-image: url(...) per element
