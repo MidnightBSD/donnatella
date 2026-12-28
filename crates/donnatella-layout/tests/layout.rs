@@ -1159,19 +1159,49 @@ fn table_layout_fixed_excess_goes_to_absolute_widths_before_percentages() {
 }
 
 #[test]
-fn table_layout_fixed_auto_width_fills_containing_block() {
-    let doc = donnatella_html::parse(
-        "<body><table style=\"table-layout: fixed\"><tr><td>a</td><td>b</td></tr></table></body>",
-    );
-    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut table = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table, &mut table);
-    // body margin 8px each side -> containing width 384
-    assert!((table[0].width - 384.0).abs() < 0.01, "fixed+auto table fills 384, got {}", table[0].width);
-    let mut cells = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    assert!((cells[0].width - 192.0).abs() < 0.01, "cols split evenly: {}, {}", cells[0].width, cells[1].width);
-    assert!((cells[1].width - 192.0).abs() < 0.01);
+fn table_layout_fixed_uses_the_algorithm_for_its_width() {
+    let cases = [
+        ("", 800.0, 324.0, [200.0, 100.0]),
+        ("width:auto", 800.0, 324.0, [200.0, 100.0]),
+        ("width:max-content", 160.0, 324.0, [200.0, 100.0]),
+        ("width:min-content", 800.0, 224.0, [200.0, 0.0]),
+        ("width:min-content;min-width:350px", 800.0, 350.0, [200.0, 126.0]),
+    ];
+    for display in ["table", "inline-table"] {
+        for (width, viewport, expected_table, expected_cells) in cases {
+            let html = format!(
+                concat!(
+                    "<!doctype html><table style='display:{};table-layout:fixed;border-spacing:8px;{}'>",
+                    "<tr><td style='width:200px'></td><td><div style='width:100px'></div></td></tr></table>",
+                ),
+                display,
+                width,
+            );
+            let tree = layout(&html, "body { margin:0 } td { padding:0 }", viewport);
+            let table = find(&tree.root, &|b| {
+                use donnatella_layout::Display;
+                matches!(b.props.display, Display::Table | Display::InlineTable)
+            }).unwrap();
+            let mut cells = Vec::new();
+            collect(table, &|b| b.kind == BoxKind::TableCell, &mut cells);
+            assert_eq!(table.width, expected_table, "{display} {width}");
+            assert_eq!([cells[0].width, cells[1].width], expected_cells, "{display} {width}");
+        }
+    }
+}
+
+#[test]
+fn table_intrinsic_width_includes_column_hints_and_definite_cell_contents() {
+    let tree = layout(concat!(
+        "<!doctype html><table id=cols style='table-layout:fixed;border-collapse:collapse'>",
+        "<col style='width:50px'><tr><td colspan=2></td></tr></table>",
+        "<table id=minimum style='width:min-content;border-spacing:8px'>",
+        "<tr><td style='width:200px'></td><td><div style='width:100px'></div></td></tr></table>",
+    ), "td { padding:0 } #cols td { border:10px solid green }", 800.0);
+    let mut tables = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::Table, &mut tables);
+    assert_eq!(tables[0].width, 70.0);
+    assert_eq!(tables[1].width, 124.0);
 }
 
 #[test]

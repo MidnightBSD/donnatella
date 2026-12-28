@@ -671,6 +671,13 @@ pub enum TableLayout {
     Fixed,
 }
 
+/// Intrinsic width keyword on a table grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntrinsicTableWidth {
+    MinContent,
+    MaxContent,
+}
+
 /// `caption-side`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptionSide {
@@ -958,6 +965,7 @@ pub struct ResolvedProps {
     pub vertical_align: VAlign,
     /// `table-layout` (table boxes)
     pub table_layout: TableLayout,
+    pub(crate) intrinsic_table_width: Option<IntrinsicTableWidth>,
     /// `caption-side` (caption boxes)
     pub caption_side: CaptionSide,
     /// `text-decoration` flags
@@ -1092,6 +1100,7 @@ impl Default for ResolvedProps {
             border_spacing: [Length::Px(0.0); 2],
             vertical_align: VAlign::Baseline,
             table_layout: TableLayout::Auto,
+            intrinsic_table_width: None,
             caption_side: CaptionSide::Top,
             text_decoration: TextDecoration::default(),
             text_indent: Length::Px(0.0),
@@ -2187,6 +2196,15 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.width_auto = width == Some(Length::Auto);
     p.height_auto = height == Some(Length::Auto);
     p.width = width.filter(|width| *width != Length::Auto);
+    if matches!(p.display, Display::Table | Display::InlineTable) {
+        p.intrinsic_table_width = get("width").and_then(|value| {
+            match value.to_ascii_lowercase().as_str() {
+                "min-content" => Some(IntrinsicTableWidth::MinContent),
+                "max-content" => Some(IntrinsicTableWidth::MaxContent),
+                _ => None,
+            }
+        });
+    }
     p.height = height.filter(|height| *height != Length::Auto);
     p.aspect_ratio = get("aspect-ratio")
         .and_then(|value| donnatella_css::parse_aspect_ratio(&Tokenizer::tokenize(value)));

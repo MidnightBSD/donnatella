@@ -7,6 +7,7 @@
 //! static/relative/absolute/fixed, table layout, and partial adjoining block
 //! margin collapse (remaining deviations are documented in COMPLIANCE.md).
 
+use crate::box_tree::IntrinsicTableWidth::{MaxContent, MinContent};
 use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
@@ -3132,6 +3133,26 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
     }
 }
 
+/// A cell's intrinsic minimum includes definite boxes in its contents, even
+/// when those boxes have no unbreakable text of their own.
+fn table_descendant_width_floor(b: &BoxNode, l: &Layout) -> f64 {
+    let content = if b.props.inline_size_containment {
+        0.0
+    } else {
+        b.children.iter()
+            .filter(|child| !matches!(child.props.position, Position::Absolute | Position::Fixed))
+            .map(|child| {
+                if child.kind != BoxKind::Inline && fixed_width(&child.props).is_some() {
+                    outer_max_content_width(child, l)
+                } else {
+                    table_descendant_width_floor(child, l) + horizontal_margins(child, l)
+                }
+            })
+            .fold(0.0, f64::max)
+    };
+    content + inline_padding_and_border(&b.props, l)
+}
+
 struct TableRows {
     rows: Vec<BoxNode>,
     groups: Vec<std::ops::Range<usize>>,
@@ -3475,16 +3496,11 @@ fn layout_table_f(
 
     let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
     let inline_table = props.display == Display::InlineTable;
-    let mut specified = props
-        .width
-        .filter(|width| !inline_table || !matches!(width, Length::Auto))
+    let intrinsic_width = props.intrinsic_table_width;
+    let specified = props.width.filter(|width| *width != Length::Auto)
         .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
-    let fixed = props.table_layout == TableLayout::Fixed && (!inline_table || specified.is_some());
-    // Preserve block tables' fixed-width fallback. An inline-table with
-    // width:auto uses the automatic algorithm to find its inline size.
-    if fixed && specified.is_none() {
-        specified = Some(avail);
-    }
+    let fixed = props.table_layout == TableLayout::Fixed
+        && (specified.is_some() || intrinsic_width == Some(MinContent));
 
     let TableRows { mut rows, groups, captions } =
         collect_table_rows(std::mem::take(&mut b.children));
@@ -3631,16 +3647,12 @@ fn layout_table_f(
 
     // pass 2: column widths
     let spacing_total = (ncols + 1) as f64 * hs;
-    let content_w = match specified {
-        Some(w) => (w - padding[1] - padding[3] - border[1] - border[3]).max(0.0),
-        None => 0.0,
-    };
-    // space available for the columns themselves (border-spacing eats the rest)
-    let col_space = match specified {
-        Some(_) => (content_w - spacing_total).max(0.0),
-        None => (avail - spacing_total).max(0.0),
-    };
+    let table_edges = spacing_total + padding[1] + padding[3] + border[1] + border[3];
     let mut cols: Vec<f64> = if fixed {
+        // A min-content table starts with no space assigned to its tracks.
+        // Definite column and first-row cell widths establish its minimum.
+        let width = specified.unwrap_or_else(|| l.clamp_width(table_edges, &props, containing_width));
+        let col_space = (width - table_edges).max(0.0);
         // Keep the resolved length and percentage contributions separate:
         // percentage widths yield to length widths if the budget is tight.
         let hint = |width: Length, style: &ResolvedProps, resolved: f64| {
@@ -3702,16 +3714,33 @@ fn layout_table_f(
             absolute + percentage * percentage_scale + growth
         }).collect()
     } else {
-        // automatic layout: <col> widths first, then preferred/min content widths
+        // Automatic layout uses column hints and the cells' intrinsic widths.
         let mut pref = vec![0.0f64; ncols];
         let mut minw = vec![0.0f64; ncols];
-        for r in 0..nrows {
-            for (i, &(col, cs, _rs)) in placements[r].iter().enumerate() {
-                if cs == 1 && col < ncols {
-                    let cell = &rows[r].children[i];
-                    pref[col] = pref[col].max(max_content_width(cell, l));
-                    minw[col] = minw[col].max(min_content_width(cell, l));
+        let intrinsic_sizing = specified.is_none()
+            && (intrinsic_width.is_some() || props.table_layout == TableLayout::Fixed);
+        for (r, (row, placement)) in rows.iter().zip(&placements).enumerate() {
+            for (cell, &(col, span, row_span)) in row.children.iter().zip(placement) {
+                if span != 1 {
+                    continue;
                 }
+                let mut maximum = max_content_width(cell, l);
+                if intrinsic_sizing && fixed_width(&cell.props).is_some()
+                    && cell.props.box_sizing != BoxSizing::BorderBox
+                {
+                    maximum += inline_padding_and_border(&cell.props, l);
+                    if let Some(grid) = &collapsed_grid {
+                        let physical_col = if props.direction_rtl { ncols - col - 1 } else { col };
+                        maximum += grid.outer_inline_insets(r..r + row_span, physical_col..physical_col + 1);
+                    }
+                }
+                pref[col] = pref[col].max(maximum);
+                let minimum = min_content_width(cell, l);
+                minw[col] = minw[col].max(if intrinsic_width == Some(MinContent) {
+                    minimum.max(table_descendant_width_floor(cell, l))
+                } else {
+                    minimum
+                });
             }
         }
         // A spanned width includes its internal gutters. Contribute any
@@ -3734,17 +3763,29 @@ fn layout_table_f(
                 }
             }
         }
-        let auto_content: f64 = pref.iter().sum::<f64>().min(avail);
-        let content_w = match specified {
-            Some(w) => (w - padding[1] - padding[3] - border[1] - border[3]).max(0.0),
-            None => auto_content,
-        };
-        let col_space = match specified {
-            Some(_) => (content_w - spacing_total).max(0.0),
-            None if inline_table => content_w
-                .min((avail - spacing_total).max(0.0))
-                .max(minw.iter().sum::<f64>()),
-            None => content_w.min((avail - spacing_total).max(0.0)),
+        if specified.is_none() {
+            for ((preferred, minimum), &width) in pref.iter_mut().zip(&mut minw).zip(&b.col_widths) {
+                if width != Length::Auto && !width.has_percent() {
+                    let width = l.resolve_len(&width, &props, None);
+                    *preferred = preferred.max(width);
+                    *minimum = minimum.max(width);
+                }
+            }
+        }
+        let preferred: f64 = pref.iter().sum();
+        let minimum: f64 = minw.iter().sum();
+        let available = (avail - spacing_total).max(0.0);
+        let col_space = match (specified, intrinsic_width) {
+            (Some(width), _) => (width - table_edges).max(0.0),
+            (None, Some(keyword)) => {
+                let tracks = match keyword {
+                    MinContent => minimum,
+                    MaxContent => preferred.max(minimum),
+                };
+                (l.clamp_width(tracks + table_edges, &props, containing_width) - table_edges).max(0.0)
+            }
+            (None, None) if inline_table => preferred.min(available).max(minimum),
+            (None, None) => preferred.min(available),
         };
         let mut col_w = vec![None; ncols];
         for (track, &width) in col_w.iter_mut().zip(&b.col_widths) {

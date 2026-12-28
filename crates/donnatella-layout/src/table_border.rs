@@ -172,6 +172,20 @@ impl CollapsedGrid {
         Self::apply(table, winners, 1.0);
     }
 
+    pub(crate) fn outer_inline_insets(&self, rows: Range<usize>, cols: Range<usize>) -> f64 {
+        let left = cols.start == 0;
+        let right = cols.end == self.vertical.len() - 1;
+        if !left && !right {
+            return 0.0;
+        }
+        let winners = self.side_props(rows, cols);
+        [(left, winners[3]), (right, winners[1])]
+            .into_iter()
+            .filter_map(|(outer, winner)| outer.then_some(winner).flatten())
+            .map(|winner| winner.paint_width() * 0.5)
+            .sum()
+    }
+
     pub(crate) fn apply_cell(&self, cell: &mut BoxNode, rows: Range<usize>, cols: Range<usize>) {
         let outer = [
             rows.start == 0,

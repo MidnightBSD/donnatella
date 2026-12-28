@@ -399,14 +399,14 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 
 Supported:
 
-- CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering. Fixed layout divides definite first-row cell widths across spanned columns, with explicit column widths taking precedence.
+- CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering. Fixed layout divides definite first-row cell widths across spanned columns, with explicit column widths taking precedence. Tables with `width: auto` or `max-content` use automatic column sizing. In fixed mode `width: min-content` uses definite first-row and column widths.
 - `border-collapse` with per-segment conflict resolution, joins and relief shading; `border-spacing`; `empty-cells`; captions with `caption-side`; RTL column order.
 - `vertical-align` including baseline; percentage row, group and cell heights in definite tables.
 - Table, group, column, row and cell background layers (colors, images, gradients).
 - `visibility: collapse` on rows, columns and groups.
 - HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `align`, `valign`, `bgcolor`.
 
-Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, inline-table baselines. `rules=groups` draws only between row groups. Fixed-layout block tables use a containing-block fallback for `width: auto` and intrinsic width keywords.
+Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, inline-table baselines. `rules=groups` draws only between row groups. `width: fit-content` still uses the automatic width fallback.
 
 #### Table DOM
 
