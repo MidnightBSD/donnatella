@@ -5416,7 +5416,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 set_replaced_image_insets(&mut b, width_base, l);
                 let (w, h) = replaced_border_size(&b, l);
                 let margin = b.props.margin.map(|length| l.resolve_len(&length, &b.props, width_base));
-                let vertical_margin = if b.props.image_insets.is_some() {
+                let vertical_margin = if b.props.inline_embedded_alignment {
                     b.props.margin[0] = Length::Px(margin[0]);
                     b.props.margin[2] = Length::Px(margin[2]);
                     margin[0] + margin[2]
@@ -5897,11 +5897,11 @@ fn distribute_ruby_line(
     (if around { extra / 2.0 } else { 0.0 }, extra, gaps)
 }
 
-/// Reconcile the normal image margin boxes with the line's alignment edges.
-fn align_inline_images(
+/// Reconcile embedded margin boxes with the line's alignment edges.
+fn align_inline_embedded(
     items: &mut [BoxNode], line_y: f64, height: f64, other_strut: f64, l: &Layout,
 ) -> f64 {
-    if !items.iter().any(|item| item.props.image_insets.is_some()
+    if !items.iter().any(|item| item.props.inline_embedded_alignment
         && !matches!(item.props.vertical_align, VAlign::Baseline | VAlign::Top))
     {
         return height;
@@ -5917,7 +5917,7 @@ fn align_inline_images(
     let mut bottom = line_y + other_strut;
     let mut edge_height = 0.0f64;
     for item in items.iter_mut() {
-        if item.props.image_insets.is_none() {
+        if !item.props.inline_embedded_alignment {
             if matches!(item.kind, BoxKind::Replaced | BoxKind::InlineBlock) {
                 bottom = bottom.max(item.y + item.height);
             }
@@ -5933,33 +5933,32 @@ fn align_inline_images(
         }
         let font_baseline = l.metrics.text_baseline("", &item.props.font);
         let baseline = text_baseline.unwrap_or(font_baseline);
-        item.y = line_y + mt + match align {
+        let y = line_y + mt + match align {
             VAlign::Middle => baseline - item.props.font.size_px / 4.0 - outer_height / 2.0,
             VAlign::BaselineMiddle => baseline - outer_height / 2.0,
             VAlign::TextTop => baseline - font_baseline,
             _ => 0.0,
         };
-        top = top.min(item.y - mt);
-        bottom = bottom.max(item.y + item.height + mb);
+        translate(item, 0.0, y - item.y);
+        top = top.min(y - mt);
+        bottom = bottom.max(y + item.height + mb);
     }
 
     let shift = line_y - top;
     let height = (bottom - top).max(edge_height);
     for item in items {
-        if item.props.image_insets.is_some() {
+        let dy = if item.props.inline_embedded_alignment {
             match item.props.vertical_align {
-                VAlign::Top => {
-                    item.y = line_y + margin(item, 0);
-                    continue;
-                }
-                VAlign::Bottom => {
-                    item.y = line_y + height - item.height - margin(item, 2);
-                    continue;
-                }
-                _ => {}
+                VAlign::Top => line_y + margin(item, 0) - item.y,
+                VAlign::Bottom => line_y + height - item.height - margin(item, 2) - item.y,
+                _ => shift,
             }
+        } else {
+            shift
+        };
+        if dy != 0.0 {
+            translate(item, 0.0, dy);
         }
-        item.y += shift;
     }
     height
 }
@@ -6141,7 +6140,10 @@ impl<'f> LineBuilder<'f> {
         let mut placed: Vec<BoxNode> = Vec::new();
         let run_heights: Vec<f64> = self.cur.iter().map(|(item, _)| item.line_height).collect();
         let other_strut = self.cur.iter()
-            .filter(|(item, _)| item.style.as_ref().is_none_or(|props| props.image_insets.is_none()))
+            .filter(|(item, _)| {
+                let props = item.style.as_deref().or_else(|| item.ibox.as_ref().map(|b| &b.props));
+                props.is_none_or(|props| !props.inline_embedded_alignment)
+            })
             .map(|(item, _)| item.line_height)
             .fold(break_height.unwrap_or(0.0), f64::max);
         for (index, (item, mut w)) in self.cur.drain(..).enumerate() {
@@ -6181,6 +6183,10 @@ impl<'f> LineBuilder<'f> {
                     }
                     let mut tmp_floats = Vec::new();
                     layout_block_f(&mut ib, cx + left, self.line_y + top, inner, l, &mut tmp_floats, cb);
+                    if ib.props.inline_embedded_alignment {
+                        ib.props.margin[0] = Length::Px(top);
+                        ib.props.margin[2] = Length::Px(bottom);
+                    }
                 }
                 ib.kind = BoxKind::InlineBlock;
                 ib.x = cx + left;
@@ -6226,7 +6232,7 @@ impl<'f> LineBuilder<'f> {
                 b.inline_svg = item.inline_svg;
                 if let Some((rw, rh)) = item.replaced {
                     b.x += l.resolve_len(&b.props.margin[3], &b.props, None);
-                    if b.props.image_insets.is_some() {
+                    if b.props.inline_embedded_alignment {
                         b.y += l.resolve_len(&b.props.margin[0], &b.props, None);
                     }
                     b.width = rw;
@@ -6282,7 +6288,7 @@ impl<'f> LineBuilder<'f> {
             }
         }
         if !ruby {
-            h = align_inline_images(&mut placed, self.line_y, h, other_strut, l);
+            h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, l);
         }
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
         line.x = line_x;

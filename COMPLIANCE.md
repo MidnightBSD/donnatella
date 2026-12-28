@@ -118,7 +118,7 @@ Supported:
 - Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, rich option markup and `selectedcontent` parsing and mirroring.
 - Datalist: prefix-matched popup (keyboard and pointer) in top-level and live child documents, including nested objects and embeds. `input.list` and `datalist.options` are exposed.
 - File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists.
-- Image submit buttons with click coordinates, image sizing and `alt` fallback.
+- Image submit buttons with click coordinates, image sizing and `alt` fallback. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
 - `showPicker()` for temporal, color, file, datalist and select (needs user activation; origin checks apply).
 
 Gaps:
@@ -170,6 +170,7 @@ Gaps:
 - Scripts run in a separate global per frame, kept across resize and repaint. `sandbox` controls scripts, origin, forms, popups, downloads and top navigation. Network documents cannot load local files.
 - Child interaction: links, targets, form controls and submission, file, select, datalist and picker popups, focus, keyboard and wheel scrolling, overlay scrollbars (`scrolling`), `:target` and fragments.
 - `frameborder=0` (or an invalid value) removes the border; author CSS overrides.
+- Legacy `align` sets float or inline vertical alignment.
 - `loading=lazy` defers loading until near the viewport (nested included); eager frames load before the parent's `load`.
 
 Gaps:
@@ -204,6 +205,7 @@ Gaps:
 - Same-context scripted links and GET forms also work when triggered by timers. Nested links and forms can target the embedding context by its own non-reserved creation-time name, including POST. Unsandboxed nested links and GET/POST forms can navigate their immediate parent through `_parent` or the parent context’s creation-time name, including from timers. Unsandboxed links and GET/POST forms can target an existing live object or embed sibling by its creation-time name in the same containing document. Back and forward traversal restore the viewport offset of each live nested document history entry.
 - Navigation inside live nested objects and embeds can display supported raster images and plain text. Raster history entries retain the decoded response for traversal.
 - Static iframe previews paint objects and embeds without scripts.
+- `object` and `embed` apply legacy `align`, `hspace` and `vspace` as overridable presentation hints. `object` also applies `border`.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
 - HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute. A nonempty legacy `classid` selects fallback for the unsupported implementation, including when `data` is present. HTML5 ignores `classid`.
 - In the browser, HTML4 and XHTML `object standby` can replace fallback during initial top-level object fetches and HTTP(S) object loads in child documents, including script-disabled sandboxed frames and retained static iframe previews. Later HTTP(S) source changes also show standby in live documents. Asynchronous fetches leave the page interactive and defer dependent load events.

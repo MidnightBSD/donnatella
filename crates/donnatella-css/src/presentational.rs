@@ -22,10 +22,21 @@ pub(crate) fn for_element(
         }
         Some("img") => {
             let source = crate::responsive_image::image_dimension_source(doc, node, viewport_width, viewport_height);
-            return image_hints(doc, node, source);
+            let mut hints = image_dimensions(doc, source);
+            hints.extend(embedded_hints(doc, node, "img"));
+            return hints;
         }
-        Some("input") if doc.is_input_type(node, "image") => return image_dimensions(doc, node),
-        Some("iframe") => return iframe_frameborder(doc, node),
+        Some("input") if doc.is_input_type(node, "image") => {
+            let mut hints = image_dimensions(doc, node);
+            hints.extend(embedded_hints(doc, node, "input"));
+            return hints;
+        }
+        Some("iframe") => {
+            let mut hints = iframe_frameborder(doc, node);
+            hints.extend(embedded_hints(doc, node, "iframe"));
+            return hints;
+        }
+        Some(tag @ ("object" | "embed")) => return embedded_hints(doc, node, tag),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
         Some("br") => {
@@ -48,15 +59,22 @@ pub(crate) fn for_element(
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
 }
 
-fn image_hints(doc: &Document, node: NodeId, source: NodeId) -> Vec<Declaration> {
-    let mut hints = image_dimensions(doc, source);
+fn embedded_hints(doc: &Document, node: NodeId, tag: &str) -> Vec<Declaration> {
+    let mut hints = Vec::new();
     let mut add = |name: &str, value: Token| {
         hints.push(Declaration { name: name.into(), value: vec![value], important: false });
     };
     let pixels = |value| Token::Dimension(value, "px".into());
     let ident = |keyword: &str| Token::Ident(keyword.into());
-    let hspace = doc.content_attribute(node, "hspace").and_then(dimension);
-    let quirks_float_gap = doc.quirks_mode == QuirksMode::Quirks && hspace.is_none();
+    let space = |name| {
+        if tag == "iframe" {
+            None
+        } else {
+            doc.content_attribute(node, name).and_then(dimension)
+        }
+    };
+    let hspace = space("hspace");
+    let quirks_float_gap = tag == "img" && doc.quirks_mode == QuirksMode::Quirks && hspace.is_none();
 
     if let Some(align) = doc.content_attribute(node, "align") {
         match align.to_ascii_lowercase().as_str() {
@@ -73,19 +91,21 @@ fn image_hints(doc: &Document, node: NodeId, source: NodeId) -> Vec<Declaration>
                 }
             }
             "top" => add("vertical-align", ident("top")),
-            "baseline" | "bottom" => add("vertical-align", ident("baseline")),
+            "baseline" => add("vertical-align", ident("baseline")),
+            "bottom" if tag == "img" || doc.legacy_html_compatibility => {
+                add("vertical-align", ident("baseline"));
+            }
             "texttop" => add("vertical-align", ident("text-top")),
             "absmiddle" | "abscenter" => add("vertical-align", ident("middle")),
-            "absbottom" => add("vertical-align", ident("bottom")),
+            "bottom" | "absbottom" => add("vertical-align", ident("bottom")),
             // Legacy middle aligns to the baseline without the x-height offset.
             "middle" | "center" => add("vertical-align", ident("-webkit-baseline-middle")),
             _ => {}
         }
     }
-    let vspace = doc.content_attribute(node, "vspace").and_then(dimension);
     for (value, first, second) in [
         (hspace, "margin-left", "margin-right"),
-        (vspace, "margin-top", "margin-bottom"),
+        (space("vspace"), "margin-top", "margin-bottom"),
     ] {
         if let Some(value) = value {
             add(first, value.clone());
@@ -93,7 +113,9 @@ fn image_hints(doc: &Document, node: NodeId, source: NodeId) -> Vec<Declaration>
         }
     }
     if let Some(width) = doc.content_attribute(node, "border")
-        .and_then(nonnegative_integer).filter(|&width| width > 0.0)
+        .filter(|_| matches!(tag, "img" | "object" | "input"))
+        .and_then(nonnegative_integer)
+        .filter(|&width| width > 0.0)
     {
         for side in ["top", "right", "bottom", "left"] {
             add(&format!("border-{side}-width"), pixels(width));

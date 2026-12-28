@@ -904,6 +904,8 @@ pub struct ResolvedProps {
     pub aspect_ratio: Option<donnatella_css::AspectRatio>,
     /// Physical content insets for an HTML image or image-backed object.
     pub image_insets: Option<[f64; 4]>,
+    /// Embedded boxes use their margin box for inline vertical alignment.
+    pub(crate) inline_embedded_alignment: bool,
     pub size_containment: bool,
     /// The contents do not contribute to the intrinsic width.
     pub inline_size_containment: bool,
@@ -1056,6 +1058,7 @@ impl Default for ResolvedProps {
             height_auto: false,
             aspect_ratio: None,
             image_insets: None,
+            inline_embedded_alignment: false,
             size_containment: false,
             inline_size_containment: false,
             contain_intrinsic_size: [None; 2],
@@ -2369,7 +2372,9 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.max_height = offset_len("max-height");
     p.vertical_align = match get("vertical-align").unwrap_or("baseline") {
         "top" => VAlign::Top,
+        "text-top" => VAlign::TextTop,
         "middle" => VAlign::Middle,
+        "-webkit-baseline-middle" => VAlign::BaselineMiddle,
         "bottom" => VAlign::Bottom,
         _ => VAlign::Baseline,
     };
@@ -3886,6 +3891,8 @@ fn build_children_with(
                     }
                 }
                 let image_button = b.kind == BoxKind::Replaced && doc.is_input_type(child, "image");
+                b.props.inline_embedded_alignment = is_img || image_button || embed
+                    || doc.is_html_element(child, "iframe") || doc.is_html_element(child, "object");
                 if image_button && !images.unavailable.contains(&child) {
                     b.natural_size = images.replaced.get(&child).map(|&(w, h)| (f64::from(w), f64::from(h)));
                     b.attr_size = style.image_attr_size;
@@ -3944,11 +3951,6 @@ fn build_children_with(
                 }
                 if is_img {
                     b.props.image_insets = Some([0.0; 4]);
-                    b.props.vertical_align = match style.get("vertical-align") {
-                        Some("text-top") => VAlign::TextTop,
-                        Some("-webkit-baseline-middle") => VAlign::BaselineMiddle,
-                        _ => b.props.vertical_align,
-                    };
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
                     } else if fallback == Some("") {

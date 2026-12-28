@@ -628,6 +628,47 @@ fn image_legacy_absolute_bottom_aligns_margin_box_to_line_bottom() {
 }
 
 #[test]
+fn embedded_alignment_and_spacing_place_the_margin_box_on_the_line() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><body><iframe id=frame width=40 height=40 align=top></iframe>",
+        "<embed id=embedded src='empty.png' width=20 height=10 align=absbottom hspace=5 vspace=2>",
+        "<object id=fallback align=absbottom hspace=4 vspace=3 border=2>X</object></body>",
+    ));
+    let tree = build_and_layout(
+        &doc,
+        "body { margin: 0 } iframe { border: 0 } object { line-height: 10px }",
+        400.0,
+        &MockMetrics,
+    );
+    let by_id = |id| {
+        let element = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(element)).unwrap()
+    };
+    let frame = by_id("frame");
+    let embedded = by_id("embedded");
+    let fallback = by_id("fallback");
+    assert_eq!((frame.x, frame.y, frame.width, frame.height), (0.0, 0.0, 40.0, 40.0));
+    assert_eq!((embedded.x, embedded.y, embedded.width, embedded.height), (45.0, 28.0, 20.0, 10.0));
+    assert_eq!(fallback.x, 74.0);
+    assert_eq!(fallback.y + fallback.height + 3.0, 40.0);
+    let fallback_line = find(fallback, &|b| b.kind == BoxKind::Line).unwrap();
+    assert_eq!(fallback_line.y, fallback.y + 2.0);
+}
+
+#[test]
+fn embedded_presentational_hints_are_overridden_by_author_css() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><body><iframe id=frame align=right></iframe><object id=obj align=middle border=5>Fallback</object>",
+    );
+    let styles = donnatella_layout::style_document(&doc, "iframe { float: none } object { border: 0 }");
+    let frame = &styles[&doc.get_element_by_id("frame").unwrap()];
+    let object = &styles[&doc.get_element_by_id("obj").unwrap()];
+    assert_eq!(frame.get("float"), Some("none"));
+    assert_eq!(object.get("vertical-align"), Some("-webkit-baseline-middle"));
+    assert_eq!(object.get("border-left-width"), Some("0"));
+}
+
+#[test]
 fn img_natural_size_and_aspect() {
     let doc = donnatella_html::parse("<body><img src=\"x.png\"></body>");
     let el = img_element(&doc);
