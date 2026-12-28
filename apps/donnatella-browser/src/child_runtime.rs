@@ -469,7 +469,7 @@ impl Child {
         let preload_urls = history_response.image_preloads.urls(&history_response.document, initial_image_viewport);
         let preload = |cache: &mut HashMap<_, _>| {
             if !preload_urls.is_empty() {
-                let client = image_client_for_document(images, &history_response.document);
+                let client = image_client_for_document(images, &history_response.document, scripts.opaque_origin);
                 if client.is_some() {
                     for url in &preload_urls {
                         let _ = cached_image(cache, client.as_deref(), &security_url, url);
@@ -514,7 +514,7 @@ impl Child {
                 }
                 let _ = engine.pump_jobs();
                 preload(&mut image_cache);
-                pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
+                pump_images(engine, image_viewport, images, &security_url, scripts.opaque_origin, &mut image_cache);
                 let _ = engine.pump_stylesheet_tasks();
                 pending_window_load = !adopt_initial && {
                     let doc = engine.host.doc.borrow();
@@ -522,7 +522,7 @@ impl Child {
                         || doc.get_elements_by_tag_name("iframe").into_iter().any(|node| doc.is_html_element(node, "iframe"))
                 };
                 if !pending_window_load {
-                    finish_window_load(engine, !adopt_initial, image_viewport, images, &security_url, &mut image_cache);
+                    finish_window_load(engine, !adopt_initial, image_viewport, images, &security_url, scripts.opaque_origin, &mut image_cache);
                 }
                 history.scroll_restoration = engine.history_scroll_restoration().unwrap_or_default();
             });
@@ -706,7 +706,7 @@ impl Child {
                 let _ = engine.pump_animation_frame();
                 let _ = engine.pump_stylesheet_tasks();
                 pump_images(engine, image_viewport, images, &self.security_url,
-                    &mut self.image_cache);
+                    self.scripts.opaque_origin, &mut self.image_cache);
                 report(engine);
                 engine.take_dirty();
                 self.events.sync_script_values(engine);
@@ -734,10 +734,11 @@ fn pump_images(
     viewport: ImageViewport,
     client: Option<&donnatella_net::Client>,
     security_url: &str,
+    opaque: bool,
     cache: &mut HashMap<String, Option<DecodedImageResource>>,
 ) {
     if client.is_none() && cache.is_empty() { return; }
-    let client = image_client_for_document(client, &engine.host.doc.borrow());
+    let client = image_client_for_document(client, &engine.host.doc.borrow(), opaque);
     let cache = std::cell::RefCell::new(cache);
     let _ = engine.pump_image_tasks(viewport, &|url| {
         cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url)
@@ -749,10 +750,14 @@ fn pump_images(
 pub(crate) fn image_client_for_document<'a>(
     client: Option<&'a donnatella_net::Client>,
     document: &Document,
+    opaque: bool,
 ) -> Option<std::borrow::Cow<'a, donnatella_net::Client>> {
     let client = client?;
-    let Some(url) = document.url.as_deref().filter(|url| embedded::is_http_url(url)) else {
-        return Some(std::borrow::Cow::Borrowed(client));
+    let url = document.url.as_deref().filter(|url| !opaque && embedded::is_http_url(url));
+    let Some(url) = url else {
+        // srcdoc and about:blank frames inherit, sandboxed ones send nothing;
+        // neither borrows the worker's referrer
+        return Some(std::borrow::Cow::Owned(RefreshReferrer::capture(document, opaque).client(client)));
     };
     Some(std::borrow::Cow::Owned(donnatella_net::Client {
         referer: Some(url.to_owned()),
@@ -798,14 +803,14 @@ fn has_nested_objects(document: &Document) -> bool {
 
 fn finish_window_load(
     engine: &mut JsEngine, fire_load: bool, viewport: ImageViewport,
-    images: Option<&donnatella_net::Client>, security_url: &str,
+    images: Option<&donnatella_net::Client>, security_url: &str, opaque: bool,
     cache: &mut HashMap<String, Option<DecodedImageResource>>,
 ) {
     if fire_load {
         let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
     }
     engine.finish_initial_image_loading();
-    pump_images(engine, viewport, images, security_url, cache);
+    pump_images(engine, viewport, images, security_url, opaque, cache);
     let _ = engine.pump_jobs();
     engine.refresh_document_loaded();
 }
@@ -961,7 +966,7 @@ impl ChildDocuments {
                 }
                 if engine.host.dirty.get() {
                     pump_images(engine, image_viewport(child.viewport, dpr), images,
-                        &child.security_url, &mut child.image_cache);
+                        &child.security_url, child.scripts.opaque_origin, &mut child.image_cache);
                 }
                 let nested_dirty = child.embedded_objects.pump_timers(Some(engine));
                 report(engine);
@@ -1400,7 +1405,7 @@ impl ChildDocuments {
             let sources = donnatella_render::select_images_for_layout(
                 &document, &css, image_viewport, &donnatella_render::PangoMetrics::new(),
             );
-            let client = image_client_for_document(images, &document);
+            let client = image_client_for_document(images, &document, child.scripts.opaque_origin);
             let cache = std::cell::RefCell::new(&mut child.image_cache);
             let decoded = donnatella_render::load_selected_images(&sources, &|url| {
                 cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url)
@@ -1625,7 +1630,7 @@ impl ChildDocuments {
                 if waiting_for_children || navigated || engine.host.dirty.get() {
                     child.pending_window_load = true;
                 } else {
-                    finish_window_load(engine, true, image_viewport, images, security_url, &mut child.image_cache);
+                    finish_window_load(engine, true, image_viewport, images, security_url, child.scripts.opaque_origin, &mut child.image_cache);
                 }
             }
             navigated || engine.host.dirty.get()
@@ -1662,6 +1667,28 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+
+    #[test]
+    fn frames_without_an_http_address_keep_the_inherited_referrer_policy() {
+        let base = donnatella_net::Client::default();
+        let mut document = donnatella_html::parse("");
+        document.url = Some("about:srcdoc".into());
+        document.set_referrer_metadata(Some("no-referrer".into()), Some("http://example.test/private".into()));
+        let client = image_client_for_document(Some(&base), &document, false).unwrap();
+        assert_eq!(client.referrer_policy, donnatella_net::ReferrerPolicy::NoReferrer);
+
+        // a sandboxed frame sends nothing, whatever it or its parent asks for
+        document.set_referrer_metadata(Some("unsafe-url".into()), Some("http://example.test/private".into()));
+        for url in ["about:srcdoc", "http://example.test/frame"] {
+            document.url = Some(url.into());
+            let client = image_client_for_document(Some(&base), &document, true).unwrap();
+            assert_eq!(client.referrer_policy, donnatella_net::ReferrerPolicy::NoReferrer, "{url}");
+        }
+
+        // with nothing to inherit, the page worker's address is not borrowed
+        let client = image_client_for_document(Some(&base), &donnatella_html::parse(""), false).unwrap();
+        assert_eq!(client.referrer_policy, donnatella_net::ReferrerPolicy::NoReferrer);
+    }
 
     #[test]
     fn script_disabled_frame_ancestors_keep_live_child_documents() {
