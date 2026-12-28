@@ -154,7 +154,10 @@ const PRELUDE: &str = r#"(function (global, send) {
   });
   var proto = XMLHttpRequest.prototype;
   proto.open = function (method, url, async) {
-    if (async === false) { throw new Error('synchronous XMLHttpRequest is not supported'); }
+    if (arguments.length < 2) { throw new TypeError('open requires a method and a URL'); }
+    try { new global.URL(String(url), global.document.baseURI); }
+    catch (error) { throw new global.DOMException('Invalid URL', 'SyntaxError'); }
+    this._sync = arguments.length > 2 && !async;
     this._method = String(method); this._url = String(url); this._headers = [];
     this._pending = null; this.status = 0; this.responseText = this.response = '';
     this._change(1);
@@ -180,7 +183,7 @@ const PRELUDE: &str = r#"(function (global, send) {
   proto.send = function (body) {
     var xhr = this, token = {};
     xhr._pending = token;
-    setTimeout(function () {
+    var run = function () {
       if (xhr._pending !== token) { return; }
       xhr._pending = null;
       var headers = xhr._headers;
@@ -190,6 +193,10 @@ const PRELUDE: &str = r#"(function (global, send) {
       }
       var result = send(xhr._method, xhr._url, headers, body);
       if (result === null) {
+        if (xhr._sync) {
+          xhr.readyState = 4;
+          throw new global.DOMException('The request failed', 'NetworkError');
+        }
         xhr._change(4); xhr._fire('error'); xhr._fire('loadend');
         return;
       }
@@ -200,8 +207,10 @@ const PRELUDE: &str = r#"(function (global, send) {
       if (xhr.responseType === 'json') {
         try { xhr.response = JSON.parse(result.body); } catch (error) { xhr.response = null; }
       }
-      xhr._change(2); xhr._change(4); xhr._fire('load'); xhr._fire('loadend');
-    }, 0);
+      if (!xhr._sync) { xhr._change(2); }
+      xhr._change(4); xhr._fire('load'); xhr._fire('loadend');
+    };
+    if (xhr._sync) { run(); } else { setTimeout(run, 0); }
   };
   proto.abort = function () {
     var active = this._pending !== null && this._pending !== undefined;

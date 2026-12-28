@@ -1395,8 +1395,10 @@ fn selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
         ":has(", ":focus-", ":scope", ":host", ":fullscreen", ":-webkit-", ":-moz-",
         "::-webkit-", "::-moz-", "::placeholder", "::part(", "::slotted(", "|",
     ];
-    if donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(&text)).is_err()
-        && !UNSUPPORTED.iter().any(|known| text.contains(known))
+    let invalid = text.trim_ascii_end().ends_with(',')
+        || (donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(&text)).is_err()
+            && !UNSUPPORTED.iter().any(|known| text.contains(known)));
+    if invalid
     {
         return Err(crate::dom_exception::new_error("SyntaxError", "Not a valid selector", ctx));
     }

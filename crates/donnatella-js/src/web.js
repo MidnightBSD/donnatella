@@ -589,6 +589,14 @@
     },
   });
 
+  // ---- legacy selector matching ----
+  if (global.Element) {
+    define(global.Element.prototype, 'webkitMatchesSelector', function webkitMatchesSelector(selectors) {
+      if (arguments.length < 1) throw new TypeError('A selector is required');
+      return this.matches(selectors);
+    });
+  }
+
   // ---- legacy Event members ----
   if (global.Event) {
     getter(global.Event.prototype, 'srcElement', function () { return this.target; });

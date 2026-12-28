@@ -262,3 +262,23 @@ fn popovers_show_and_hide() {
         "#,
     );
 }
+
+#[test]
+fn storage_keys_are_properties() {
+    let mut doc = donnatella_html::parse("<p id=p></p>");
+    doc.url = Some("https://example.com/".into());
+    let store = std::sync::Arc::new(donnatella_storage::Store::in_memory().unwrap());
+    let mut engine = donnatella_js::JsEngine::with_storage(doc, None, Some(store)).unwrap();
+    engine.eval(r#"
+        const fail = (what) => { throw new Error(what); };
+        localStorage.a = 1;
+        localStorage['b'] = 'two';
+        if (localStorage.getItem('a') !== '1' || localStorage.b !== 'two' || localStorage.length !== 2) fail('set');
+        if (!('a' in localStorage) || Object.keys(localStorage).join() !== 'a,b') fail('keys ' + Object.keys(localStorage));
+        delete localStorage.a;
+        if (localStorage.getItem('a') !== null || localStorage.a !== undefined) fail('delete');
+        localStorage.setItem('getItem', 'x');
+        if (typeof localStorage.getItem !== 'function' || !(localStorage instanceof Storage)) fail('hidden');
+        if (document.getElementById('p').webkitMatchesSelector('p') !== true) fail('matches');
+    "#).unwrap();
+}

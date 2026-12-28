@@ -565,4 +565,4 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 | `hr-time` | 10/21 |
 | `console` | 7/29 |
 
-The counts are dominated by files with thousands of generated subtests (ranges, character encodings), and a file that stops early does not count the subtests it never ran. Streams and synchronous `XMLHttpRequest` are the main missing script features.
+The counts are dominated by files with thousands of generated subtests (ranges, character encodings), and a file that stops early does not count the subtests it never ran. Streams are the main missing script feature.

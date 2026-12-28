@@ -561,8 +561,57 @@
     areas.set(storage, own);
     adopt(storage, 'Storage');
   }
-  for (const name of ['getItem', 'setItem', 'removeItem', 'clear', 'key']) {
-    define(Storage.prototype, name, function (...args) { return area(this)[name](...args); });
+  for (const [name, needed] of [['getItem', 1], ['setItem', 2], ['removeItem', 1], ['clear', 0], ['key', 1]]) {
+    define(Storage.prototype, name, function (...args) {
+      const own = area(this);
+      if (args.length < needed) throw new TypeError(`${name} requires ${needed} arguments`);
+      if (name === 'key') return own.key(args[0] >>> 0);
+      return own[name](...args.map((value) => `${value}`));
+    });
+  }
+  // stored keys are also properties of the storage area
+  const named = (object) => {
+    const own = areas.get(object);
+    // a property of the object or its prototypes hides a key of the same name
+    const item = (key) => (typeof key === 'string' && !(key in object) ? own.getItem(key) : null);
+    const proxy = new Proxy(object, {
+      get: (target, key) => {
+        const value = item(key);
+        return value === null ? Reflect.get(target, key) : value;
+      },
+      set: (target, key, value) => {
+        if (typeof key !== 'string') return Reflect.set(target, key, value);
+        own.setItem(key, `${value}`);
+        return true;
+      },
+      has: (target, key) => item(key) !== null || Reflect.has(target, key),
+      deleteProperty: (target, key) => {
+        if (item(key) === null) return Reflect.deleteProperty(target, key);
+        own.removeItem(key);
+        return true;
+      },
+      defineProperty: (target, key, descriptor) => {
+        if (typeof key !== 'string') return Reflect.defineProperty(target, key, descriptor);
+        if (!('value' in descriptor)) return false;
+        own.setItem(key, `${descriptor.value}`);
+        return true;
+      },
+      getOwnPropertyDescriptor: (target, key) => {
+        const value = item(key);
+        return value === null ? Reflect.getOwnPropertyDescriptor(target, key)
+          : { value, writable: true, enumerable: true, configurable: true };
+      },
+      ownKeys: (target) => {
+        const keys = Array.from({ length: own.length() }, (_, index) => own.key(index))
+          .filter((key) => key !== null && !(key in target));
+        return keys.concat(Reflect.ownKeys(target));
+      },
+    });
+    areas.set(proxy, own);
+    return proxy;
+  };
+  for (const name of ['localStorage', 'sessionStorage']) {
+    if (global[name]) global[name] = named(global[name]);
   }
   getter(Storage.prototype, 'length', function () { return area(this).length(); });
 
