@@ -279,7 +279,7 @@ The browser keeps each page's script engine and live document until navigation. 
 
 | Area | Supported | Limits |
 |---|---|---|
-| Built-ins | ECMAScript via boa with legacy built-ins and `Intl`; `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues`/`randomUUID`, `requestIdleCallback`, `reportError` | `TextEncoder`/`TextDecoder` are UTF-8 only |
+| Built-ins | ECMAScript via boa with legacy built-ins and `Intl`; `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues`/`randomUUID`, `requestIdleCallback`, `reportError` | `TextEncoder` is UTF-8 only; a link query is written in the page's character set, a form submission always in UTF-8 |
 | DOM | Interface prototype chain, attribute reflection, `dataset`, `classList`, `append`/`before`/`replaceWith`/`insertAdjacent*`, `MutationObserver`, `attachShadow` | Many per-tag `HTML*Element`/`SVGElement` interfaces only answer `instanceof` |
 | Observers | `IntersectionObserver`, `ResizeObserver`, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
 | Network | `XMLHttpRequest`, `fetch` with `Headers`/`Request`/`Response` | Same origin only (no CORS, cross-origin redirects refused), asynchronous only, `fetch` bodies are text |

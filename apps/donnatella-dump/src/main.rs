@@ -82,16 +82,21 @@ fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> 
         return None;
     }
     let essence = response.header("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let text = String::from_utf8_lossy(&response.body);
-    match essence.as_str() {
-        "text/html" => Some(donnatella_html::parse_with_scripting(&text, donnatella_html::ParserMode::Html5, scripting)),
-        "application/xhtml+xml" | "text/xml" | "application/xml" | "image/svg+xml" => {
-            let mut doc = donnatella_xml::parse(&text).ok()?;
-            doc.scripting_enabled = scripting;
-            Some(doc)
-        }
-        _ => None,
+    let content_type = response.header("content-type").unwrap_or("");
+    let xml = matches!(essence.as_str(), "application/xhtml+xml" | "text/xml" | "application/xml" | "image/svg+xml");
+    if !xml && essence != "text/html" {
+        return None;
     }
+    let decoded = donnatella_html::decode_markup_with_scripting(&response.body, content_type, xml, None, scripting);
+    let mut doc = if xml {
+        let mut doc = donnatella_xml::parse(&decoded.text).ok()?;
+        doc.scripting_enabled = scripting;
+        doc
+    } else {
+        donnatella_html::parse_with_scripting(&decoded.text, donnatella_html::ParserMode::Html5, scripting)
+    };
+    doc.character_encoding = decoded.encoding;
+    Some(doc)
 }
 
 /// The live documents of the page's frames, so scripts can reach them.

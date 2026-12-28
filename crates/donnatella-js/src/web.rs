@@ -27,10 +27,11 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     let random = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(random)).build();
     let supports = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(supports))
         .name(boa_engine::js_string!("supports")).length(1).build();
+    let decoder = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(crate::text_decoder::decoder)).build();
     let mutations: JsValue = crate::mutation::source(host, ctx)?.into();
     let define = ctx.eval(Source::from_bytes(include_str!("web.js")))?;
     if let Some(define) = define.as_callable() {
-        define.call(&JsValue::undefined(), &[random.into(), supports.into(), mutations.clone()], ctx)?;
+        define.call(&JsValue::undefined(), &[random.into(), supports.into(), mutations.clone(), decoder.into()], ctx)?;
     }
     let attributes = ctx.eval(Source::from_bytes(include_str!("attributes.js")))?;
     if let Some(attributes) = attributes.as_callable() {

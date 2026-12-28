@@ -217,3 +217,23 @@ fn onerror_is_muted_after_fetched_scripts() {
     let log: Vec<String> = engine.host.console_log.lock().unwrap().iter().map(|entry| entry.1.clone()).collect();
     assert!(log.iter().any(|line| line == "Script error. true"), "{log:?}");
 }
+
+#[test]
+fn legacy_character_encodings() {
+    let mut doc = donnatella_html::parse("<a id=a></a><p id=out></p>");
+    doc.url = Some("https://example.com/".into());
+    doc.character_encoding = "Shift_JIS";
+    let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+    engine.eval(r#"
+        const a = document.getElementById('a');
+        a.href = '?\u3042\u00e9';
+        const stream = new TextDecoder('Shift_JIS');
+        const split = stream.decode(new Uint8Array([0x82]), { stream: true }) + stream.decode(new Uint8Array([0xa0]));
+        let refused;
+        try { new TextDecoder('nope'); } catch (e) { refused = e.name; }
+        if (a.search !== '?%82%A0%26%23233%3B') throw new Error(a.search);
+        if (split !== '\u3042' || refused !== 'RangeError') throw new Error(split + refused);
+        if (new URL('?\u3042', 'https://example.com/').search !== '?%E3%81%82') throw new Error('URL');
+        if (new TextDecoder('utf-16le').decode(new Uint8Array([0xff, 0xfe, 65, 0])) !== 'A') throw new Error('utf-16');
+    "#).unwrap();
+}

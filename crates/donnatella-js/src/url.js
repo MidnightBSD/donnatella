@@ -78,8 +78,11 @@
     value: URLSearchParams.prototype.entries, writable: true, configurable: true,
   });
 
+  // set only while a link's `href` is parsed
+  let encoding;
+
   const split = (input, base) => {
-    const parts = parse(input, base);
+    const parts = parse(input, base, encoding);
     if (parts) return parts;
     throw new TypeError('Invalid URL: ' + input);
   };
@@ -147,10 +150,12 @@
     return null;
   };
 
-  return function hyperlink(href, base, property, value) {
+  return function hyperlink(href, base, property, charset, value) {
+    encoding = charset;
     const url = parseLink(href, base);
+    encoding = undefined;
     if (!url) return null;
-    if (arguments.length === 3) return read(url, property);
+    if (arguments.length === 4) return read(url, property);
     const before = read(url, 'href');
     apply(descriptors[property].set, url, [value]);
     const after = read(url, 'href');

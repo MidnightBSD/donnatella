@@ -1,7 +1,8 @@
 // Common web platform objects that need nothing from the engine beyond the DOM
 // bindings already installed. `random(n)` returns n random bytes; `supports` is
-// `CSS.supports`; `mutations` is the log of DOM changes (see mutation.rs).
-(function (random, supports, mutations) {
+// `CSS.supports`; `mutations` is the log of DOM changes (see mutation.rs);
+// `decoder` makes the decoder behind a `TextDecoder` (see text_decoder.rs).
+(function (random, supports, mutations, decoder) {
   'use strict';
   const global = globalThis;
   const define = (target, name, value) => {
@@ -74,55 +75,24 @@
       return { read, written };
     }
   }
-  // UTF-8 only; a sequence split across `stream` calls is held back
   class TextDecoder {
-    #held = [];
-    #bom = false;
+    #decoder;
     constructor(label = 'utf-8', options = {}) {
-      if (!/^\s*(utf-?8|unicode-1-1-utf-8)\s*$/i.test(label)) throw new RangeError('Unsupported encoding: ' + label);
-      this.fatal = !!options.fatal;
-      this.ignoreBOM = !!options.ignoreBOM;
+      const fatal = !!(options && options.fatal);
+      const ignoreBOM = !!(options && options.ignoreBOM);
+      this.#decoder = decoder(`${label}`, fatal, ignoreBOM);
+      Object.defineProperties(this, {
+        fatal: { value: fatal, enumerable: true },
+        ignoreBOM: { value: ignoreBOM, enumerable: true },
+      });
     }
-    get encoding() { return 'utf-8'; }
+    get encoding() { return this.#decoder.encoding; }
     decode(input, options = {}) {
-      let view = new Uint8Array(0);
-      if (input !== undefined) {
-        view = ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : new Uint8Array(input);
+      if (input !== undefined && !ArrayBuffer.isView(input) && !(input instanceof ArrayBuffer)
+          && Object.prototype.toString.call(input) !== '[object SharedArrayBuffer]') {
+        throw new TypeError('Expected an ArrayBuffer or a view of one');
       }
-      const bytes = this.#held.concat(Array.from(view));
-      this.#held = [];
-      let out = '';
-      const bad = () => {
-        if (this.fatal) throw new TypeError('The encoded data was not valid utf-8');
-        out += '\ufffd';
-      };
-      for (let i = 0; i < bytes.length;) {
-        const a = bytes[i];
-        const length = a < 0x80 ? 1 : a >= 0xc2 && a < 0xe0 ? 2 : a >= 0xe0 && a < 0xf0 ? 3 : a >= 0xf0 && a < 0xf5 ? 4 : 0;
-        if (!length) { bad(); i += 1; continue; }
-        let c = length === 1 ? a : a & (0x7f >> length);
-        let k = 1;
-        for (; k < length && i + k < bytes.length; k++) {
-          const b = bytes[i + k];
-          const low = k === 1 && a === 0xe0 ? 0xa0 : k === 1 && a === 0xf0 ? 0x90 : 0x80;
-          const high = k === 1 && a === 0xed ? 0x9f : k === 1 && a === 0xf4 ? 0x8f : 0xbf;
-          if (b < low || b > high) break;
-          c = (c << 6) | (b & 63);
-        }
-        if (k < length) {
-          if (i + k >= bytes.length && options.stream) { this.#held = bytes.slice(i); break; }
-          bad();
-        } else {
-          out += String.fromCodePoint(c);
-        }
-        i += k;
-      }
-      if (!this.#bom && out.length) {
-        if (!this.ignoreBOM && out[0] === '\ufeff') out = out.slice(1);
-        this.#bom = true;
-      }
-      if (!options.stream) this.#bom = false;
-      return out;
+      return this.#decoder.decode(input, !!(options && options.stream));
     }
   }
   define(global, 'TextEncoder', TextEncoder);

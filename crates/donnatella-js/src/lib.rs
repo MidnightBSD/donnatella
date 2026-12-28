@@ -20,6 +20,7 @@ mod canvas;
 mod declarative_refresh;
 pub use declarative_refresh::DeclarativeRefresh;
 mod dom_exception;
+mod text_decoder;
 mod url;
 mod web;
 mod gauge;

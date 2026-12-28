@@ -261,7 +261,7 @@ fn mime_type(value: Option<&JsValue>, ctx: &mut Context) -> JsResult<String> {
     }
 }
 
-fn append_part(
+pub(crate) fn append_part(
     bytes: &mut Vec<u8>,
     part: &JsValue,
     native_endings: bool,

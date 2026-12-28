@@ -36,7 +36,7 @@ pub(super) fn install(
                     write_href(&cap, &value);
                 } else if let Some((href, base)) = href_and_base(&cap) {
                     if let Some(href) =
-                        crate::url::hyperlink(&href, &base, property, Some(value), ctx)?.as_string()
+                        crate::url::hyperlink(&href, &base, property, Some(value), encoding(&cap), ctx)?.as_string()
                     {
                         write_href(&cap, &href);
                     }
@@ -89,6 +89,10 @@ pub(super) fn install(
     Ok(())
 }
 
+fn encoding(cap: &ElCap) -> &'static str {
+    cap.host.doc.borrow().character_encoding
+}
+
 fn href_and_base(cap: &ElCap) -> Option<(String, String)> {
     let doc = cap.host.doc.borrow();
     let href = doc.content_attribute(cap.node, "href")?.to_owned();
@@ -97,7 +101,7 @@ fn href_and_base(cap: &ElCap) -> Option<(String, String)> {
 
 fn get(cap: &ElCap, property: &str, ctx: &mut Context) -> JsResult2<JsValue> {
     if let Some((href, base)) = href_and_base(cap) {
-        let value = crate::url::hyperlink(&href, &base, property, None, ctx)?;
+        let value = crate::url::hyperlink(&href, &base, property, None, encoding(cap), ctx)?;
         if !value.is_null() {
             return Ok(value);
         }

@@ -5,6 +5,8 @@ use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::{Context, JsData, JsResult, JsString, JsValue, NativeFunction, Source, js_string};
+use encoding_rs::{Encoding, EncoderResult, UTF_8};
+use std::borrow::Cow;
 use url::{Url, quirks};
 
 fn argument(args: &[JsValue], index: usize, ctx: &mut Context) -> JsResult<String> {
@@ -32,7 +34,30 @@ fn parts(url: &Url, ctx: &mut Context) -> JsValue {
     JsArray::from_iter(values, ctx).into()
 }
 
-/// `parse(input, base)`; null when either is not a URL.
+/// Encode a query in a document's character set, writing what it cannot hold
+/// as a percent-encoded numeric character reference.
+fn encode_query(encoding: &'static Encoding, query: &str) -> Vec<u8> {
+    let mut encoder = encoding.new_encoder();
+    let (mut out, mut rest) = (Vec::with_capacity(query.len() + 16), query);
+    loop {
+        out.reserve(rest.len() + 16);
+        let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, true);
+        rest = &rest[read..];
+        match result {
+            EncoderResult::InputEmpty => return out,
+            EncoderResult::OutputFull => {}
+            EncoderResult::Unmappable(c) => out.extend(format!("%26%23{}%3B", u32::from(c)).bytes()),
+        }
+    }
+}
+
+/// Gives a closure the signature the parser's encoding override needs.
+fn query_encoder<F: Fn(&str) -> Cow<'_, [u8]>>(encode: F) -> F {
+    encode
+}
+
+/// `parse(input, base, encoding)`; null when either is not a URL. A link's
+/// query is written in its document's `encoding`.
 fn parse(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let input = argument(args, 0, ctx)?;
     let base = match args.get(1).filter(|value| !value.is_undefined()) {
@@ -42,7 +67,17 @@ fn parse(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
         },
         None => None,
     };
-    Ok(Url::options().base_url(base.as_ref()).parse(&input)
+    let encoding = match args.get(2).filter(|value| !value.is_undefined()) {
+        Some(_) => Encoding::for_label(argument(args, 2, ctx)?.as_bytes())
+            .map(Encoding::output_encoding)
+            .filter(|&encoding| encoding != UTF_8),
+        None => None,
+    };
+    let encode = encoding.map(|encoding| {
+        query_encoder(move |query: &str| Cow::Owned(encode_query(encoding, query)))
+    });
+    let encode = encode.as_ref().map(|encode| encode as &dyn Fn(&str) -> Cow<'_, [u8]>);
+    Ok(Url::options().base_url(base.as_ref()).encoding_override(encode).parse(&input)
         .map_or_else(|_| JsValue::null(), |url| parts(&url, ctx)))
 }
 
@@ -76,6 +111,7 @@ pub(crate) fn hyperlink(
     base: &str,
     property: &str,
     value: Option<JsString>,
+    encoding: &str,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let accessor = ctx
@@ -87,6 +123,7 @@ pub(crate) fn hyperlink(
         JsString::from(href).into(),
         JsString::from(base).into(),
         JsString::from(property).into(),
+        JsString::from(encoding).into(),
     ];
     args.extend(value.map(JsValue::from));
     accessor.call(&JsValue::undefined(), &args, ctx)
