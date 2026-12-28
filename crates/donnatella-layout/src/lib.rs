@@ -64,6 +64,7 @@ dialog:modal {
 }
 dialog::backdrop { background: rgba(0, 0, 0, 0.1); }
 [popover]:not(:popover-open):not(dialog[open]) { display: none }
+dialog:popover-open { display: block }
 [popover] {
     position: fixed;
     top: 0;

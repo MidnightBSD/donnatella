@@ -25,14 +25,15 @@ pub(super) fn change(
     if kind.is_none() {
         return fail("NotSupportedError", "The element has no popover attribute", ctx);
     }
+    // asking for the state it is already in does nothing, wherever it is
+    if show == open {
+        return Ok(());
+    }
     if !connected {
         return fail("InvalidStateError", "The popover is not in a document", ctx);
     }
     if cap.host.doc.borrow().is_modal_dialog(cap.node) {
         return fail("InvalidStateError", "A modal dialog cannot be a popover", ctx);
-    }
-    if show == open {
-        return Ok(());
     }
     let allowed = crate::toggle_event::fire(
         &cap.host, cap.node, "beforetoggle", (open, show, show), source, ctx,
@@ -86,24 +87,31 @@ fn queue_toggle(cap: &ElCap, old: bool, new: bool, ctx: &mut Context) -> JsResul
     Ok(())
 }
 
-/// The popover a button or input invokes.
-fn invoked(cap: &ElCap) -> Option<NodeId> {
+/// The element named by `popovertarget` or `popoverTargetElement`.
+fn named_target(cap: &ElCap) -> Option<NodeId> {
     let explicit = cap.identity.popover_target.borrow().clone();
     let doc = cap.host.doc.borrow();
-    let button = doc.is_html_element(cap.node, "button")
-        || ["button", "submit", "reset", "image"].iter().any(|kind| doc.is_input_type(cap.node, kind));
-    if !button || doc.form_control_disabled(cap.node) {
-        return None;
-    }
     let id = doc.content_attribute(cap.node, "popovertarget")?;
-    let target = match explicit.and_then(|target| target.upgrade()) {
+    match explicit.and_then(|target| target.upgrade()) {
         Some(target) if id.is_empty() => {
             let location = target.location();
             (Rc::ptr_eq(&cap.host, &location.host) && doc.is_connected(location.node)).then_some(location.node)
         }
         _ => (!id.is_empty()).then(|| doc.get_element_by_id_in_tree(doc.tree_root(cap.node), id)).flatten(),
-    };
-    target.filter(|&target| doc.popover_kind(target).is_some())
+    }
+}
+
+/// The popover clicking a button or button-like input invokes.
+fn invoked(cap: &ElCap) -> Option<NodeId> {
+    {
+        let doc = cap.host.doc.borrow();
+        let button = doc.is_html_element(cap.node, "button")
+            || ["button", "submit", "reset", "image"].iter().any(|kind| doc.is_input_type(cap.node, kind));
+        if !button || doc.form_control_disabled(cap.node) {
+            return None;
+        }
+    }
+    named_target(cap).filter(|&target| cap.host.doc.borrow().popover_kind(target).is_some())
 }
 
 /// What clicking a button with a popover target does; false if it has none.
@@ -258,7 +266,7 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult<()> {
 pub(super) fn install_invoker(prototype: &JsObject, ctx: &mut Context) -> JsResult<()> {
     let get = NativeFunction::from_fn_ptr(|this, _, ctx| {
         let cap = receiver(this, ctx)?;
-        match invoked(&cap) {
+        match named_target(&cap) {
             Some(target) => Ok(element_obj(&cap.host, target, ctx)?.into()),
             None => Ok(JsValue::null()),
         }
