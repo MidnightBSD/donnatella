@@ -116,3 +116,38 @@ fn foster_parented_radio_does_not_join_the_ownerless_group() {
     assert!(doc.input_checked(inside));
     assert!(doc.input_checked(outside));
 }
+
+#[test]
+fn scripted_labels_forward_click_and_focus_to_the_current_control() {
+    let doc = donnatella_html::parse(
+        "<label id=label for=a><span id=caption>Pick</span><button id=inside>Other</button></label>
+         <input id=a type=checkbox><input id=b type=checkbox>",
+    );
+    let mut engine = JsEngine::new(doc).unwrap();
+    let result = engine.eval(r#"
+        const label = document.getElementById("label");
+        const caption = document.getElementById("caption");
+        const inside = document.getElementById("inside");
+        const a = document.getElementById("a"), b = document.getElementById("b");
+
+        label.addEventListener("click", () => label.htmlFor = "b", {once:true});
+        caption.dispatchEvent(new MouseEvent("click", {bubbles:true, cancelable:true}));
+        const followedNewTarget = !a.checked && b.checked;
+
+        inside.click();
+        caption.dispatchEvent(new MouseEvent("click"));
+        label.addEventListener("click", event => event.preventDefault(), {once:true});
+        label.click();
+        const prevented = b.checked;
+        label.click();
+        const toggled = !b.checked;
+
+        label.focus();
+        const forwardedFocus = document.activeElement === b;
+        label.tabIndex = -1;
+        label.focus();
+        const ownFocus = document.activeElement === label;
+        [followedNewTarget, prevented, toggled, forwardedFocus, ownFocus].join(",");
+    "#).unwrap();
+    assert_eq!(result.as_string().unwrap().to_std_string_escaped(), "true,true,true,true,true");
+}

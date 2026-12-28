@@ -1873,14 +1873,20 @@ fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsR
 }
 
 fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let link = {
+    let (label, link) = {
         let doc = cap.host.doc.borrow();
-        click_hyperlink_target(&doc, cap.node)
-    }.map(|node| ElCap::new(cap.host.clone(), node));
+        (doc.label_click_target(cap.node), click_hyperlink_target(&doc, cap.node))
+    };
+    let label = label.map(|node| ElCap::new(cap.host.clone(), node));
+    let link = link.map(|node| ElCap::new(cap.host.clone(), node));
     if crate::dispatch_click(ctx, &cap.host, cap.node)? {
         return Ok(JsValue::undefined());
     }
     let cap = &cap.current();
+    if let Some(label) = label {
+        forward_label_click(&label, ctx)?;
+        return Ok(JsValue::undefined());
+    }
     if let Some(link) = link {
         follow_clicked_hyperlink(&link.current());
         return Ok(JsValue::undefined());
@@ -1915,6 +1921,16 @@ fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
         }
     }
     Ok(JsValue::undefined())
+}
+
+pub(crate) fn forward_label_click(label: &ElCap, ctx: &mut Context) -> JsResult2<()> {
+    let label = label.current();
+    let control = label.host.doc.borrow().labeled_control(label.node);
+    if let Some(node) = control {
+        let cap = ElCap::new(label.host.clone(), node);
+        el_click(&JsValue::undefined(), &[], &cap, ctx)?;
+    }
+    Ok(())
 }
 
 fn click_hyperlink_target(doc: &Document, node: NodeId) -> Option<NodeId> {

@@ -185,6 +185,30 @@ impl Document {
         self.first_labelable_descendant(label)
     }
 
+    /// The label whose click default can run for this target. Interactive
+    /// descendants handle their own activation instead of forwarding it.
+    pub fn label_click_target(&self, target: NodeId) -> Option<NodeId> {
+        for node in std::iter::successors(Some(target), |&node| self.parent(node)) {
+            if self.element_namespace(node) != Some(&Namespace::Html) {
+                continue;
+            }
+            let interactive = match self.element_name(node) {
+                Some("label") => return Some(node),
+                Some("button" | "details" | "embed" | "iframe" | "select" | "summary" | "textarea") => true,
+                Some("a") => self.content_attribute(node, "href").is_some(),
+                Some("audio" | "video") => self.content_attribute(node, "controls").is_some(),
+                Some("img") => self.content_attribute(node, "usemap").is_some()
+                    || self.content_attribute(node, "controls").is_some(),
+                Some("input") => !self.is_input_type(node, "hidden"),
+                _ => false,
+            };
+            if interactive {
+                return None;
+            }
+        }
+        None
+    }
+
     fn first_labelable_descendant(&self, label: NodeId) -> Option<NodeId> {
         let mut descendants: Vec<_> = self.children(label).iter().rev().copied().collect();
         while let Some(node) = descendants.pop() {

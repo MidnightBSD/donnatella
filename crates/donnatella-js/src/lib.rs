@@ -1294,7 +1294,17 @@ pub fn dispatch_event_object(
         .is_some_and(|kind| kind == js_string!("click"))
     {
         let cap = bindings::ElCap::new(host.clone(), target);
-        checkable_activation::dispatch(&cap, ctx, |ctx| events::dispatch_object(ctx, host, target, event))
+        let bubbles = event.get(js_string!("bubbles"), ctx)?.to_boolean();
+        let label = host.doc.borrow().label_click_target(target)
+            .filter(|&label| bubbles || label == target)
+            .map(|node| bindings::ElCap::new(host.clone(), node));
+        let allowed = checkable_activation::dispatch(&cap, ctx, |ctx| {
+            events::dispatch_object(ctx, host, target, event)
+        })?;
+        if let Some(label) = label.filter(|_| allowed) {
+            bindings::forward_label_click(&label, ctx)?;
+        }
+        Ok(allowed)
     } else {
         events::dispatch_object(ctx, host, target, event)
     }

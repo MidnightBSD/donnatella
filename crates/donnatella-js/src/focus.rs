@@ -34,8 +34,11 @@ pub(crate) fn focus_element(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context)
         if doc.shadow_root(node).is_some_and(|root| root.options.delegates_focus) {
             host.focused.get().filter(|&focused| doc.is_shadow_including_descendant(focused, node))
                 .or_else(|| doc.focus_delegate(node, &visible))
+        } else if doc.is_focusable(node) && visible(node) {
+            Some(node)
         } else {
-            (doc.is_focusable(node) && visible(node)).then_some(node)
+            doc.labeled_control(node)
+                .filter(|&control| doc.is_focusable(control) && doc.focus_allowed(control) && visible(control))
         }
     };
     if candidate.is_some() {
