@@ -1,0 +1,561 @@
+//! Dispatch native input in the retained live document beneath an embedded slot.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use donnatella_dom::NodeId;
+use donnatella_js::{DomHost, JsEngine, NavigationInitiator, NavigationRequest};
+
+use crate::child_events::{Action, Effect, NestedTarget, SelectPicker};
+use crate::embedded::{self, LiveHop};
+use crate::{ControlAction, Submission};
+
+use super::{Child, ChildDocuments, Navigation};
+
+pub(crate) struct InputResult {
+    pub(crate) focus: Option<Option<NodeId>>,
+    pub(crate) dirty: bool,
+    pub(crate) select: Option<SelectPicker>,
+}
+
+impl ChildDocuments {
+    pub(crate) fn interact_nested(
+        &mut self,
+        target: &NestedTarget,
+        action: Action,
+        input_time: Instant,
+        agent: &mut JsEngine,
+    ) -> Option<InputResult> {
+        let outer = self.slots.get_mut(&target.outer.source.node())?;
+        if !Arc::ptr_eq(&outer.token, &target.outer.token) {
+            return None;
+        }
+        let host = agent.host.clone();
+        let root_current = || {
+            let doc = host.doc.borrow();
+            let node = target.outer.source.node();
+            target.outer.host.resolve(&doc) == Some(node)
+                && embedded::EmbeddedKind::of(&doc, node).map(|kind| kind.revision(&doc, node))
+                    == target.outer_resource
+                && doc.dialog_allows_interaction(node)
+                && crate::form_state::disclosure_visible(&doc, node)
+        };
+        if !root_current() {
+            return None;
+        }
+        interact_in_child(
+            outer,
+            &target.path,
+            action,
+            input_time,
+            agent,
+            &root_current,
+        )
+    }
+}
+
+fn interact_in_child(
+    containing: &mut Child,
+    path: &[LiveHop],
+    action: Action,
+    input_time: Instant,
+    agent: &mut JsEngine,
+    ancestors_current: &dyn Fn() -> bool,
+) -> Option<InputResult> {
+    let (hop, remaining) = path.split_first()?;
+    containing
+        .document
+        .with_engine(Some(agent), |engine| {
+            let host = engine.host.clone();
+            let current = {
+                let doc = host.doc.borrow();
+                hop.matches(&doc) && containing.nested_navigation.current(&doc, hop.node)
+            };
+            if !current {
+                return None;
+            }
+            let route_current = || ancestors_current() && hop.matches(&host.doc.borrow());
+            let children = &mut containing.embedded_objects;
+            let leaf = children.slots.get_mut(&hop.node)?;
+            if !Arc::ptr_eq(&leaf.token, &hop.token) {
+                return None;
+            }
+            if !remaining.is_empty() {
+                return interact_in_child(
+                    leaf,
+                    remaining,
+                    action,
+                    input_time,
+                    engine,
+                    &route_current,
+                );
+            }
+
+            // Capture a native default in the leaf realm after its listeners. The
+            // containing resource may have changed while those listeners ran.
+            let (mut result, request) = leaf.document.with_engine(Some(engine), |leaf_engine| {
+                let result = leaf.events.interact_at(leaf_engine, action, input_time);
+                let request = default_request(
+                    &result.effect,
+                    &leaf_engine.host,
+                    leaf_engine.navigation_initiator(),
+                    &leaf.security_url,
+                    leaf.scripts.forms_allowed,
+                );
+                (result, request)
+            })?;
+            let mut output = leaf.take_history_output(Some(engine));
+            if !route_current() {
+                return Some(InputResult {
+                    focus: Some(None),
+                    dirty: true,
+                    select: None,
+                });
+            }
+
+            // An explicit Location write or scripted action takes precedence.
+            let mut select = None;
+            if output.request.is_none() {
+                let scripted = output.action.is_some();
+                let mut effect = output.action.take().map_or_else(
+                    || std::mem::replace(&mut result.effect, Effect::None),
+                    Effect::Control,
+                );
+                match effect {
+                    Effect::Control(
+                        action @ ControlAction::Navigate {
+                            request: Submission::Post { .. },
+                            ..
+                        },
+                    ) => output.action = Some(action),
+                    _ => {
+                        select = take_select_picker(&mut effect);
+                        output.request = if scripted {
+                            leaf.document
+                                .with_engine(Some(engine), |leaf_engine| {
+                                    default_request(
+                                        &effect,
+                                        &leaf_engine.host,
+                                        leaf_engine.navigation_initiator(),
+                                        &leaf.security_url,
+                                        leaf.scripts.forms_allowed,
+                                    )
+                                })
+                                .flatten()
+                        } else {
+                            request
+                        };
+                    }
+                }
+            }
+            let doc = host.doc.borrow().clone();
+            let fetch = |url: &str| {
+                if !embedded::allowed_from(&containing.security_url, url) {
+                    return None;
+                }
+                let response = crate::fetch_url(url)?;
+                let response = embedded::EmbeddedResponse::from_fetch(response, "text/html");
+                embedded::allowed_from(&containing.security_url, &response.url).then_some(response)
+            };
+            let changed = containing.nested_navigation.apply_outputs(
+                children,
+                &doc,
+                &containing.security_url,
+                &fetch,
+                [Navigation {
+                    node: hop.node,
+                    token: hop.token.clone(),
+                    output,
+                }],
+                Some(engine),
+            );
+            Some(InputResult {
+                focus: result.focus,
+                dirty: result.dirty || changed,
+                select: select.filter(|picker| {
+                    crate::child_events::select_picker_current(
+                        &result.document,
+                        picker.node,
+                        picker.multiple,
+                    )
+                }),
+            })
+        })
+        .flatten()
+}
+
+fn take_select_picker(effect: &mut Effect) -> Option<SelectPicker> {
+    let Effect::Control(ControlAction::Select {
+        node,
+        choices,
+        multiple,
+        ..
+    }) = effect
+    else {
+        return None;
+    };
+    Some(SelectPicker {
+        node: *node,
+        choices: std::mem::take(choices),
+        multiple: *multiple,
+    })
+}
+
+fn default_request(
+    effect: &Effect,
+    host: &DomHost,
+    initiator: NavigationInitiator,
+    security_url: &str,
+    forms_allowed: bool,
+) -> Option<NavigationRequest> {
+    let (url, target) = match effect {
+        Effect::Link(hit) => {
+            let doc = host.doc.borrow();
+            let link = std::iter::successors(Some(*hit), |&node| doc.parent(node))
+                .find(|&node| crate::link_focus::is_link(&doc, node))?;
+            if doc.content_attribute(link, "download").is_some() {
+                return None;
+            }
+            let (url, target) = embedded::link_for_hit(&doc, *hit)?;
+            (url, target)
+        }
+        Effect::Control(ControlAction::FollowLink(link)) => (link.url.clone(), link.target.clone()),
+        Effect::Control(ControlAction::Navigate {
+            request: Submission::Get { url },
+            target,
+        }) if forms_allowed => (url.clone(), target.clone()),
+        _ => return None,
+    };
+    if target
+        .as_deref()
+        .is_some_and(|name| !name.is_empty() && !name.eq_ignore_ascii_case("_self"))
+        || !embedded::allowed_from(security_url, &url)
+    {
+        return None;
+    }
+    Some(NavigationRequest::Load {
+        initiator: embedded::is_about_blank(&url).then_some(initiator),
+        url,
+        replace: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::child_events::{RangePress, Target};
+    use crate::child_runtime::{ScriptSettings, Source};
+    use crate::frames::{Focus, FrameSlot, InlineTarget};
+
+    #[test]
+    fn retained_nested_route_edits_leaf_and_rejects_a_changed_owner() {
+        let mut root = donnatella_html::parse("<iframe id=frame></iframe>");
+        root.set_url(Some("https://example.test/".into()));
+        let frame = root.get_element_by_id("frame").unwrap();
+        let host = InlineTarget::from_document(&root, frame).unwrap();
+        let mut engine = JsEngine::new(root).unwrap();
+        let fetch = |url: &str| {
+            let html = match url {
+                "https://example.test/outer" => {
+                    "<style>body{margin:12px}object{width:170.5px;height:100px}</style><object id=owner data=/middle></object>"
+                }
+                "https://example.test/middle" => {
+                    "<style>body{margin:9px}embed{width:115.5px;height:60.5px}</style><embed id=owner src=/leaf>"
+                }
+                "https://example.test/leaf" => {
+                    r#"
+                    <style>body{margin:6px}input{display:block}#slider{width:80px;direction:rtl}
+                    select{position:absolute;top:36px;right:0;width:55px;height:22px}</style>
+                    <input id=entry size=5><input id=slider type=range min=0 max=10 value=5>
+                    <select id=picker onchange="document.body.setAttribute('data-choice',this.value)">
+                    <option value=first>First</option><option id=disabled disabled>Disabled</option>
+                    <option id=chosen value=chosen>Chosen</option></select>
+                    <script>
+                    const slider = document.getElementById('slider');
+                    let events = '';
+                    for (const type of ['input', 'change']) {
+                        slider.addEventListener(type, () => {
+                            events += type[0] + slider.value;
+                            document.body.setAttribute('data-events', events);
+                        });
+                    }
+                    </script>
+                "#
+                }
+                _ => panic!("unexpected fixture request: {url}"),
+            };
+            Some(embedded::EmbeddedResponse {
+                url: url.into(),
+                content_type: "text/html".into(),
+                body: html.as_bytes().into(),
+                refresh_header: None,
+                default_style: None,
+            })
+        };
+        let mut children = ChildDocuments::default();
+        let snapshot = children
+            .render_with_agent(
+                frame,
+                0,
+                None,
+                Source::Url("https://example.test/outer"),
+                "https://example.test/",
+                None,
+                ScriptSettings::for_frame(true, None),
+                [240, 125],
+                (None, None),
+                &fetch,
+                &|_| None,
+                Some(&mut engine),
+            )
+            .unwrap();
+        let object = snapshot.document.get_element_by_id("owner").unwrap();
+        let middle = &snapshot.nested[&object];
+        let embed = middle.document.get_element_by_id("owner").unwrap();
+        let leaf = &middle.nested[&embed];
+        let entry = leaf.document.get_element_by_id("entry").unwrap();
+        let select = leaf.document.get_element_by_id("picker").unwrap();
+        let disabled = leaf.document.get_element_by_id("disabled").unwrap();
+        let chosen = leaf.document.get_element_by_id("chosen").unwrap();
+        let slider = leaf.document.get_element_by_id("slider").unwrap();
+        let slider_box = crate::control_box(&leaf.tree.root, slider).unwrap();
+        let track = slider_box.range_track().unwrap();
+        let range_start = slider_box.control_appearance.range_start.unwrap();
+        assert_eq!(range_start, donnatella_css::logical::PhysicalSide::Right);
+        let input = crate::control_box(&leaf.tree.root, entry).unwrap();
+        let child_point = |parent: &embedded::EmbeddedDocument,
+                           node,
+                           child: &embedded::EmbeddedDocument,
+                           point: [f64; 2]| {
+            let [x, y, w, h] = embedded::nested_iframe_bounds(&parent.tree.root, node).unwrap();
+            let offset = child.viewport_offset();
+            [
+                x + (point[0] - offset[0]) * w / f64::from(child.image.width),
+                y + (point[1] - offset[1]) * h / f64::from(child.image.height),
+            ]
+        };
+        let point = [input.x + input.width / 2.0, input.y + input.height / 2.0];
+        let point = child_point(middle, embed, leaf, point);
+        let point = child_point(&snapshot, object, middle, point);
+        let hit = embedded::live_nested_hit(
+            &snapshot.document,
+            &snapshot.tree,
+            &snapshot.nested,
+            object,
+            point,
+        )
+        .unwrap();
+        assert_eq!((hit.path.len(), hit.node), (2, entry));
+        let target = NestedTarget {
+            outer: Target {
+                source: Focus::Inline(frame),
+                host,
+                token: snapshot.document_token.clone(),
+            },
+            outer_resource: None,
+            path: hit.path,
+        };
+        let click = Action::Click {
+            hit: entry,
+            focus: Some(entry),
+            coordinates: (0, 0),
+            range: None,
+            nested_fragment: None,
+            caret: Some((entry, 0)),
+        };
+        let result = children
+            .interact_nested(&target, click, Instant::now(), &mut engine)
+            .unwrap();
+        assert_eq!(result.focus, Some(Some(entry)));
+        let key = || Action::Key {
+            node: entry,
+            key: gtk4::gdk::Key::g,
+            shift: false,
+            control: false,
+            range_start: donnatella_css::logical::PhysicalSide::Left,
+        };
+        assert!(
+            children
+                .interact_nested(&target, key(), Instant::now(), &mut engine)
+                .unwrap()
+                .dirty
+        );
+
+        // Drag well beyond the containing frame without re-hit-testing.
+        let past_end = [track.end[0] - 300.0, track.end[1]];
+        let point = child_point(middle, embed, leaf, past_end);
+        let point = child_point(&snapshot, object, middle, point);
+        let bounds = [40.0, 30.0, 300.0, 180.0];
+        let chooser = crate::control_box(&leaf.tree.root, select).unwrap();
+        let anchor = [chooser.x + chooser.width / 2.0, chooser.y + chooser.height];
+        let anchor = child_point(middle, embed, leaf, anchor);
+        let anchor = child_point(&snapshot, object, middle, anchor);
+        let anchor = [
+            bounds[0] + anchor[0] * bounds[2] / f64::from(snapshot.image.width),
+            bounds[1] + anchor[1] * bounds[3] / f64::from(snapshot.image.height),
+        ];
+        let point = [
+            bounds[0] + point[0] * bounds[2] / f64::from(snapshot.image.width),
+            bounds[1] + point[1] * bounds[3] / f64::from(snapshot.image.height),
+        ];
+        let displayed = snapshot.into_frame(FrameSlot {
+            node: frame,
+            name: None,
+            src: None,
+            bounds,
+        });
+        let projected_anchor = displayed.live_control_anchor(&target.path, select).unwrap();
+        assert!((projected_anchor[0] - anchor[0]).abs() < 0.01);
+        assert!((projected_anchor[1] - anchor[1]).abs() < 0.01);
+        let (_, projected) = displayed.live_leaf_at(&target.path, Some(point)).unwrap();
+        let projected = projected.unwrap();
+        assert!((projected[0] - past_end[0]).abs() < 0.01);
+        let (position, thumb_radius) = track.position(projected).unwrap();
+        assert!(position > 1.0);
+        let press = Action::Click {
+            hit: slider,
+            focus: Some(slider),
+            coordinates: (0, 0),
+            range: Some(RangePress {
+                id: 7,
+                position: 0.5,
+                thumb_radius,
+            }),
+            nested_fragment: None,
+            caret: None,
+        };
+        for action in [
+            press,
+            Action::RangeMove {
+                id: 7,
+                position: Some(position),
+                released: false,
+            },
+            Action::RangeMove {
+                id: 7,
+                position: None,
+                released: true,
+            },
+            Action::Key {
+                node: slider,
+                key: gtk4::gdk::Key::Right,
+                shift: false,
+                control: false,
+                range_start,
+            },
+            Action::Key {
+                node: slider,
+                key: gtk4::gdk::Key::Left,
+                shift: false,
+                control: false,
+                range_start,
+            },
+        ] {
+            children
+                .interact_nested(&target, action, Instant::now(), &mut engine)
+                .unwrap();
+        }
+        let picker = children
+            .interact_nested(
+                &target,
+                Action::Click {
+                    hit: select,
+                    focus: Some(select),
+                    coordinates: (0, 0),
+                    range: None,
+                    nested_fragment: None,
+                    caret: None,
+                },
+                Instant::now(),
+                &mut engine,
+            )
+            .unwrap()
+            .select
+            .unwrap();
+        assert_eq!(picker.node, select);
+        assert!(
+            picker
+                .choices
+                .iter()
+                .any(|choice| choice.node == disabled && choice.disabled)
+        );
+        let choose = |option| Action::Select {
+            node: select,
+            option,
+            active: true,
+        };
+        assert!(
+            !children
+                .interact_nested(&target, choose(disabled), Instant::now(), &mut engine)
+                .unwrap()
+                .dirty
+        );
+        assert!(
+            children
+                .interact_nested(&target, choose(chosen), Instant::now(), &mut engine)
+                .unwrap()
+                .dirty
+        );
+        let outer = children.slots.get_mut(&frame).unwrap();
+        let middle = outer.embedded_objects.slots.get_mut(&object).unwrap();
+        let leaf = middle.embedded_objects.slots.get_mut(&embed).unwrap();
+        let choice = leaf
+            .document
+            .with_engine(Some(&mut engine), |engine| {
+                let doc = engine.host.doc.borrow();
+                doc.content_attribute(doc.get_elements_by_tag_name("body")[0], "data-choice")
+                    .map(str::to_owned)
+            })
+            .flatten();
+        assert_eq!(choice.as_deref(), Some("chosen"));
+        assert_eq!(
+            leaf.document
+                .with_engine(Some(&mut engine), |engine| {
+                    engine.host.doc.borrow().text_control_value(entry)
+                })
+                .flatten()
+                .as_deref(),
+            Some("g")
+        );
+        let events = leaf
+            .document
+            .with_engine(Some(&mut engine), |engine| {
+                let doc = engine.host.doc.borrow();
+                doc.content_attribute(doc.get_elements_by_tag_name("body")[0], "data-events")
+                    .map(str::to_owned)
+            })
+            .flatten();
+        assert_eq!(events.as_deref(), Some("i10c10i9c9i10c10"));
+        middle.document.with_engine(Some(&mut engine), |engine| {
+            engine
+                .host
+                .doc
+                .borrow_mut()
+                .set_attribute(embed, "src", "/leaf");
+        });
+        assert!(
+            children
+                .interact_nested(&target, key(), Instant::now(), &mut engine)
+                .is_none()
+        );
+        assert!(
+            children
+                .interact_nested(&target, choose(chosen), Instant::now(), &mut engine)
+                .is_none()
+        );
+        assert!(
+            children
+                .interact_nested(
+                    &target,
+                    Action::RangeMove {
+                        id: 7,
+                        position: None,
+                        released: true
+                    },
+                    Instant::now(),
+                    &mut engine
+                )
+                .is_none()
+        );
+    }
+}

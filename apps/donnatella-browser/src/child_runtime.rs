@@ -2,6 +2,8 @@
 //! Inline object documents can share the parent context on that worker.
 
 mod nested_navigation;
+mod nested_input;
+
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -673,9 +675,11 @@ impl ChildDocuments {
 
     pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
         self.slots.values_mut().filter_map(|child| {
-            if child.pending_repaint {
+            if child.pending_repaint || child.nested_navigation.post_completed()
+                || child.events.script_actions.has_post() {
                 return Some(Duration::ZERO);
             }
+            let pending_post = child.nested_navigation.post_pending().then_some(Duration::from_millis(20));
             child.document.with_engine(agent.as_deref_mut(), |engine| {
                 if engine.host.dirty.get() || engine.has_pending_child_navigation() {
                     return Some(Duration::ZERO);
@@ -683,8 +687,8 @@ impl ChildDocuments {
                 let next_frame = engine.has_animation_frames().then_some(Duration::from_millis(16));
                 let current = engine.next_timer_delay();
                 let nested = child.embedded_objects.next_timer_delay(Some(engine));
-                current.into_iter().chain(next_frame).chain(nested).min()
-            }).unwrap_or_else(|| child.static_refresh.next_delay())
+                current.into_iter().chain(next_frame).chain(nested).chain(pending_post).min()
+            }).unwrap_or_else(|| child.static_refresh.next_delay().into_iter().chain(pending_post).min())
         }).min()
     }
 
@@ -693,7 +697,8 @@ impl ChildDocuments {
         let images = self.image_client.as_ref();
         let dpr = self.dpr.unwrap_or(1.0);
         for child in self.slots.values_mut() {
-            dirty |= child.pending_repaint;
+            dirty |= child.pending_repaint || child.nested_navigation.post_completed()
+                || child.events.script_actions.has_post();
             dirty |= child.document.with_engine(agent.as_deref_mut(), |engine| {
                 let _ = engine.pump_animation_frame();
                 if images.is_none() {
@@ -707,7 +712,8 @@ impl ChildDocuments {
                 }
                 let nested_dirty = child.embedded_objects.pump_timers(Some(engine));
                 report(engine);
-                engine.take_dirty() | nested_dirty | engine.has_pending_child_navigation()
+                engine.take_dirty() | nested_dirty | child.events.script_actions.has_post()
+                    | engine.has_pending_child_navigation()
                     | engine.next_timer_delay().is_some_and(|delay| delay.is_zero())
             }).unwrap_or_else(|| child.static_refresh.next_delay().is_some_and(|delay| delay.is_zero()));
         }
@@ -1265,6 +1271,52 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn legacy_child_initial_fragment_activates_only_the_referenced_object() {
+        let html = r#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">
+            <object declare id=target data=/instance></object>
+            <object declare id=dormant data=/unexpected></object>"#;
+        let xhtml = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"
+            "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+            <html xmlns="http://www.w3.org/1999/xhtml"><body>
+              <object declare="declare" id="target" data="/instance"></object>
+              <object declare="declare" id="dormant" data="/unexpected"></object>
+            </body></html>"#;
+        for (mime, markup) in [("text/html", html), ("application/xhtml+xml", xhtml)] {
+            let instance = "https://example.test/instance";
+            let child_url = "https://example.test/child#target";
+            let fetches = Cell::new(0);
+            let fetch = |url: &str| {
+                let (content_type, body) = if url == child_url {
+                    (mime, markup)
+                } else {
+                    assert_eq!(url, instance);
+                    fetches.set(fetches.get() + 1);
+                    ("text/html", "<p>Instantiated</p>")
+                };
+                Some(EmbeddedResponse {
+                    url: url.into(),
+                    content_type: content_type.into(),
+                    body: body.as_bytes().to_vec(),
+                    refresh_header: None,
+                    default_style: None,
+                })
+            };
+            let mut children = ChildDocuments::default();
+            let snapshot = children.render(
+                1, 0, Source::Url(child_url), "https://example.test/",
+                None, ScriptSettings::for_frame(true, None), [320, 180],
+                (None, None), &fetch, &|_| None,
+            ).expect("legacy child renders");
+            let requested = snapshot.document.get_element_by_id("target").unwrap();
+            let dormant = snapshot.document.get_element_by_id("dormant").unwrap();
+            assert!(!snapshot.document.is_dormant_object_declaration(requested));
+            assert!(snapshot.document.is_dormant_object_declaration(dormant));
+            assert_eq!(snapshot.nested.get(&requested).map(|child| child.url.as_str()), Some(instance));
+            assert_eq!(fetches.get(), 1);
+        }
+    }
 
     #[test]
     fn nested_embed_retargeting_completes_before_the_containing_window_load() {

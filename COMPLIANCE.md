@@ -2751,8 +2751,12 @@ Isolated GTK tests verified dormant and canceled links, direct fragment
 navigation, inline image and document activation, retry and fallback, and
 eager loading in HTML5. In
 both HTML 4 and XHTML, a repeated reference ran the child's scripts in a
-fresh document while the HTML response was fetched once. `standby` text and
-references from plugin `param` elements remain open.
+fresh document while the HTML response was fetched once. A child document
+opened at a legacy object fragment also activates the referenced declaration.
+A runtime test and an isolated GTK render for each of HTML 4 and XHTML
+verified activation and confirmed that the sibling declaration was never
+requested. Same-document activation in child contexts, `standby` text,
+and references from plugin `param` elements remain open.
 
 In top-level HTML 4 and XHTML documents, an image-backed object can use a
 same-document `usemap` fragment. Pointer hit testing, link previews and
@@ -3045,9 +3049,36 @@ events, pushState, back navigation, document replacement, and authored
 resource changes in both elements. Runtime tests cover cached response
 traversal with a stable WindowProxy, load ordering while the containing
 document changes, and navigation chains that span multiple paints.
-Native interaction and form submission, static iframe preview embedding,
-non-document navigation destinations, per-entry scroll restoration,
-network reload, Blob URLs, and obsolete plugins remain open.
+
+Static iframe previews also paint supported object and embed documents and
+raster images with scripting disabled. They share the nested request and
+pixel limits, and oversized objects retain fallback content. An isolated GTK
+fixture verified PNG and SVG pixels in a static nested iframe, one request
+per resource, and suppression of hidden resources and scripts.
+
+Pointer clicks and keyboard editing can reach live nested object and embed
+documents. Native `_self` links and GET form submissions use the leaf
+document's navigation and history. GTK loopback tests covered canceled
+clicks, link navigation and return, and an Enter submission with the
+typed value in each element. A runtime test verified coordinate scaling
+through two nested documents and rejected input after a source revision
+changed. Nesting also preserves range pointer capture outside the embedding
+viewport. GTK tests verified LTR and RTL dragging in both elements, one
+change event per edited release, and RTL arrow-key adjustment.
+
+Nested object and embed documents can submit same-context POST forms
+through native or scripted activation. History retains the response, and
+superseded or stale responses are discarded. Loopback GTK tests covered
+native and timer-driven submission, formdata edits, Back and Forward
+without resubmission, 204 responses, stale replacement, and sandboxed
+form denial.
+
+Native GTK select choosers anchor to the leaf control. GTK tests in both
+element types covered skipping disabled options, selection and form
+submission, and ignoring a chooser result after its embedding source
+changes. Other navigation targets, other native pickers, non-document
+navigation destinations, per-entry scroll restoration, network reload,
+Blob URLs, and obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
 
 ### Window named element access

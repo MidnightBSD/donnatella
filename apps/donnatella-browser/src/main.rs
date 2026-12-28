@@ -177,6 +177,8 @@ enum InboxMsg {
         submission: Option<(Option<NodeId>, ControlAction)>,
     },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
+    NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
+    NestedSelect { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::SelectPicker },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
     ScriptAction { tab_id: usize, navigation: u64, action: ControlAction },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
@@ -458,6 +460,9 @@ fn build_ui(app: &Application) {
                 let path = state.forms.focus_target(doc).map(|node| node_path(doc, node));
                 (path, doc.active_modal_dialog().is_some())
             }).unwrap_or_default();
+            if offer_nested_key(&tab.page, key, shift, control) {
+                return glib::Propagation::Stop;
+            }
             if let Some(focus) = focused_frame(&tab.page) {
                 if control && !focused_child_text_control(&tab.page, focus) {
                     return glib::Propagation::Proceed;
@@ -775,6 +780,7 @@ fn build_ui(app: &Application) {
                                 p.frames = Default::default();
                                 p.iframe_frames = Default::default();
                                 p.frame_focus = None;
+                                p.nested_focus = None;
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
                                 p.range_pointer = None;
@@ -986,6 +992,18 @@ fn build_ui(app: &Application) {
                         }).cloned();
                         if let Some(tab) = tab {
                             finish_child_interaction(&tab, target, result, output, &url_entry, &status);
+                        }
+                    }
+                    InboxMsg::NestedFocus { tab_id, navigation, pointer, target, focus } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation) {
+                            record_nested_focus(&tab.page, pointer, target, focus);
+                        }
+                    }
+                    InboxMsg::NestedSelect { tab_id, navigation, pointer, target, picker } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation) {
+                            if pointer.is_none_or(|pointer| tab.page.borrow().pointer_sequence == pointer) {
+                                show_nested_select(tab, navigation, target, picker);
+                            }
                         }
                     }
                     InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
@@ -1361,6 +1379,7 @@ fn make_tab(
         tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
         frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         frame_focus: None,
+        nested_focus: None,
         iframe_frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
         scrollbar_drag: None,
         divider_drag: None,
@@ -1968,6 +1987,7 @@ enum PageCmd {
     PlaceCaret(FormState, NodeId, u32),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
     ChildInteraction(child_events::Target, child_events::Action, Instant),
+    NestedInteraction(child_events::NestedTarget, child_events::Action, Instant, Option<u64>),
 }
 
 /// Handle to the thread that owns a page's scripts and live document.
@@ -2284,6 +2304,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
                             dispatch_child_interaction(tab_id, navigation, &mut engine, &frame_state, &mut children, target, action, input_time);
                         }
+                        Ok(PageCmd::NestedInteraction(target, action, time, pointer)) => {
+                            dirty = dispatch_nested_interaction(tab_id, navigation, &mut engine, &frame_state,
+                                &mut children, target, action, time, pointer);
+                        }
                         Err(RecvTimeoutError::Timeout) => {
                             let _ = engine.pump_animation_frame();
                             let _ = engine.pump_timers();
@@ -2528,6 +2552,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         report(&mut engine, tab_id, navigation);
                         report_scripted_action(&engine, &script_actions, tab_id, navigation);
                         repaint |= engine.host.dirty.get();
+                        continue;
+                    }
+                    Ok(PageCmd::NestedInteraction(target, action, time, pointer)) => {
+                        repaint |= dispatch_nested_interaction(tab_id, navigation, &mut engine, &iframe_state,
+                            &mut children, target, action, time, pointer);
                         continue;
                     }
                     Err(RecvTimeoutError::Timeout) => {
@@ -2963,6 +2992,26 @@ fn dispatch_child_interaction(
     if let Some((result, output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
         inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
     }
+}
+
+fn dispatch_nested_interaction(
+    tab_id: usize, navigation: u64, engine: &mut JsEngine, state: &Mutex<frames::FrameState>,
+    children: &mut child_runtime::ChildDocuments, target: child_events::NestedTarget,
+    action: child_events::Action, time: Instant, pointer: Option<u64>,
+) -> bool {
+    if !state.lock().unwrap().has_child_document(target.outer.source.node(), &target.outer.token) {
+        return false;
+    }
+    let Some(result) = children.interact_nested(&target, action, time, engine) else {
+        return false;
+    };
+    if let (Some(pointer), Some(focus)) = (pointer, result.focus) {
+        inbox().lock().unwrap().push(InboxMsg::NestedFocus { tab_id, navigation, pointer, target: target.clone(), focus });
+    }
+    if let Some(picker) = result.select {
+        inbox().lock().unwrap().push(InboxMsg::NestedSelect { tab_id, navigation, pointer, target, picker });
+    }
+    result.dirty
 }
 
 fn commit_child_fragment(
@@ -4200,7 +4249,7 @@ pub(crate) struct RangePointer {
     point: [f64; 2],
     pressed: bool,
     drag: Option<RangeDrag>,
-    child: Option<ChildRangePointer>,
+    child: Option<ChildRangeCapture>,
 }
 
 #[derive(Clone, Copy)]
@@ -4217,6 +4266,12 @@ struct ChildRangePointer {
     node: NodeId,
     token: Arc<()>,
     local: Option<RangeDrag>,
+}
+
+#[derive(Clone)]
+enum ChildRangeCapture {
+    Direct(ChildRangePointer),
+    Nested { target: child_events::NestedTarget, node: NodeId },
 }
 
 fn start_range_drag(
@@ -4298,7 +4353,11 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
         (drag, child, pointer.id, moved)
     };
     if let Some(child) = child {
-        move_child_range_pointer(page, widget, child, id, moved.then_some(point), released);
+        let point = moved.then_some(point);
+        match child {
+            ChildRangeCapture::Direct(child) => move_child_range_pointer(page, widget, child, id, point, released),
+            ChildRangeCapture::Nested { target, node } => move_nested_range_pointer(page, target, node, id, point, released),
+        }
         return true;
     }
     let Some(mut drag) = drag else { return false };
@@ -5072,7 +5131,10 @@ fn set_frame_focus(page: &Rc<RefCell<PageState>>, widget: &WebView, focus: Optio
         let previous = std::mem::replace(&mut state.frame_focus, focus);
         (previous, focus.is_some() && state.forms.focus.take().is_some())
     };
-    if previous != focus { clear_frame_element_focus(page, previous); }
+    if previous != focus {
+        clear_nested_focus(page);
+        clear_frame_element_focus(page, previous);
+    }
     if previous.is_some() || focus.is_some() {
         widget.queue_draw();
     }
@@ -5170,7 +5232,158 @@ fn offer_child_interaction(
     live.sender.send(PageCmd::ChildInteraction(target, action, Instant::now())).is_ok()
 }
 
+fn send_nested_input(
+    page: &Rc<RefCell<PageState>>, target: child_events::NestedTarget,
+    action: child_events::Action, pointer: Option<u64>,
+) -> bool {
+    let page = page.borrow();
+    page.live.as_ref().is_some_and(|live| {
+        live.navigation == page.navigation_seq
+            && live.sender.send(PageCmd::NestedInteraction(target, action, Instant::now(), pointer)).is_ok()
+    })
+}
+
+fn clear_nested_focus(page: &Rc<RefCell<PageState>>) {
+    let focus = page.borrow_mut().nested_focus.take();
+    if let Some(focus) = focus {
+        send_nested_input(page, focus.target, child_events::Action::Focus(None), None);
+    }
+}
+
+fn record_nested_focus(
+    page: &Rc<RefCell<PageState>>, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId>,
+) {
+    let mut page = page.borrow_mut();
+    if page.pointer_sequence != pointer || page.frame_focus != Some(target.outer.source) {
+        return;
+    }
+    page.nested_focus = focus.map(|node| child_events::NestedFocus { target, node });
+}
+
+fn with_nested_select<R>(
+    page: &Rc<RefCell<PageState>>, navigation: u64, target: &child_events::NestedTarget,
+    node: NodeId, multiple: bool, action: impl FnOnce(&frames::FrameContent) -> R,
+) -> Option<R> {
+    let source = target.outer.source;
+    let owner = source.node();
+    let valid = with_document(page, |doc| {
+        target.outer.host.resolve(doc) == Some(owner)
+            && embedded::EmbeddedKind::of(doc, owner).map(|kind| kind.revision(doc, owner)) == target.outer_resource
+            && doc.dialog_allows_interaction(owner) && disclosure_visible(doc, owner)
+    }).unwrap_or(false);
+    let page = page.borrow();
+    if !valid || page.navigation_seq != navigation { return None; }
+    let frames = page.child_frames(source).lock().unwrap();
+    let frame = frames.child(owner)?;
+    if !frames.child_was_presented(frame) || !Arc::ptr_eq(&target.outer.token, &frame.document_token) {
+        return None;
+    }
+    let (leaf, _) = frame.live_leaf_at(&target.path, None)?;
+    let doc = &leaf.document;
+    child_events::select_picker_current(doc, node, multiple).then(|| action(frame))
+}
+
+fn show_nested_select(tab: &Tab, navigation: u64, target: child_events::NestedTarget, picker: child_events::SelectPicker) {
+    let child_events::SelectPicker { node, choices, multiple } = picker;
+    let Some([x, y]) = with_nested_select(&tab.page, navigation, &target, node, multiple, |frame| {
+        frame.live_control_anchor(&target.path, node)
+    }).flatten() else { return; };
+    let page = Rc::downgrade(&tab.page);
+    form_widgets::show_select(&tab.webview, x, y, choices, multiple, move |option, active| {
+        let Some(page) = page.upgrade() else { return; };
+        if with_nested_select(&page, navigation, &target, node, multiple, |_| ()).is_some() {
+            send_nested_input(&page, target.clone(), child_events::Action::Select { node, option, active }, None);
+        }
+    });
+}
+
+fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: bool, control: bool) -> bool {
+    let input = {
+        let state = page.borrow();
+        let Some(focus) = &state.nested_focus else { return false; };
+        let frames = state.child_frames(focus.target.outer.source).lock().unwrap();
+        let Some(frame) = frames.child(focus.target.outer.source.node()) else { return false; };
+        if !Arc::ptr_eq(&frame.document_token, &focus.target.outer.token) || !frames.child_was_presented(frame) {
+            return false;
+        }
+        let Some((leaf, _)) = frame.live_leaf_at(&focus.target.path, None) else { return false; };
+        let doc = &leaf.document;
+        if !doc.is_live_node(focus.node) || !doc.is_connected(focus.node)
+            || control && !doc.text_selection_applies(focus.node)
+        {
+            return false;
+        }
+        let range_start = control_box(&leaf.tree.root, focus.node)
+            .and_then(|control| control.control_appearance.range_start)
+            .unwrap_or(PhysicalSide::Left);
+        (focus.target.clone(), child_events::Action::Key { node: focus.node, key, shift, control, range_start })
+    };
+    send_nested_input(page, input.0, input.1, None)
+}
+
+fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64) -> bool {
+    let Some((host, outer_resource)) = with_document(page, |doc| {
+        let node = source.node();
+        let host = frames::InlineTarget::from_document(doc, node)?;
+        let revision = embedded::EmbeddedKind::of(doc, node).map(|kind| kind.revision(doc, node));
+        Some((host, revision))
+    }).flatten() else {
+        return false;
+    };
+    let (target, action, previous, range_node) = {
+        let state = page.borrow();
+        let frames = state.child_frames(source).lock().unwrap();
+        if frames.presented != frames.generation
+            && frames.child(source.node()).is_some_and(|frame| !frame.nested.is_empty())
+        {
+            return true;
+        }
+        let Some(frame) = frames.child(source.node()).filter(|frame| frames.child_was_presented(frame)) else {
+            return false;
+        };
+        let Some(hit) = frame.live_hit_at(x, y) else { return false; };
+        let leaf = hit.document;
+        let doc = &leaf.document;
+        let control = hit_control(doc, hit.node).filter(|&node| !is_disabled(doc, node));
+        let control_geometry = control.and_then(|node| control_box(&leaf.tree.root, node));
+        let coordinates = control_geometry.map_or((0, 0), |geometry| image_submit_coordinates(geometry, hit.point));
+        let caret = control.zip(control_geometry).and_then(|(node, geometry)| {
+            doc.text_selection_applies(node).then(|| text_caret_at(doc, node, geometry, hit.point))
+                .flatten().map(|offset| (node, offset))
+        });
+        let focus = control.or_else(|| std::iter::successors(Some(hit.node), |&node| doc.parent(node))
+            .find(|&node| link_focus::is_link(doc, node)));
+        let range = control_geometry.filter(|_| control == Some(hit.node))
+            .and_then(|geometry| geometry.range_track())
+            .and_then(|track| track.position(hit.point))
+            .map(|(position, thumb_radius)| child_events::RangePress { id: pointer, position, thumb_radius });
+        let previous = state.nested_focus.as_ref().and_then(|focus| focus.target.path.last())
+            .zip(hit.path.last()).is_some_and(|(old, new)| !Arc::ptr_eq(&old.token, &new.token));
+        (child_events::NestedTarget {
+            outer: child_events::Target { source, host, token: frame.document_token.clone() },
+            outer_resource,
+            path: hit.path,
+        }, child_events::Action::Click { hit: hit.node, focus, coordinates, range, nested_fragment: None, caret },
+            previous, range.map(|_| hit.node))
+    };
+    if previous {
+        clear_nested_focus(page);
+    }
+    let capture = range_node.map(|node| ChildRangeCapture::Nested { target: target.clone(), node });
+    let offered = send_nested_input(page, target, action, Some(pointer));
+    if offered && capture.is_some() {
+        if let Some(state) = page.borrow_mut().range_pointer.as_mut().filter(|state| state.id == pointer && state.pressed) {
+            state.child = capture;
+        }
+    }
+    offered
+}
+
 fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64) -> bool {
+    if offer_nested_click(page, source, x, y, pointer) {
+        return true;
+    }
+    clear_nested_focus(page);
     let scripted = {
         let page = page.borrow();
         let state = page.child_frames(source).lock().unwrap();
@@ -5203,7 +5416,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
     });
     if offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
-            current.child = child_pointer;
+            current.child = child_pointer.map(ChildRangeCapture::Direct);
         }
     }
     true
@@ -5226,6 +5439,26 @@ fn offer_child_key(page: &Rc<RefCell<PageState>>, source: frames::Focus, key: gt
             .or_else(|| FormState::default().focus_target(&frame.document))?;
         Some(child_events::Action::Key { node, key, range_start: frame.range_start(node), shift, control })
     })
+}
+
+fn move_nested_range_pointer(
+    page: &Rc<RefCell<PageState>>, target: child_events::NestedTarget, node: NodeId,
+    id: u64, point: Option<[f64; 2]>, released: bool,
+) {
+    if point.is_none() && !released { return; }
+    let position = point.and_then(|point| {
+        let page = page.borrow();
+        let source = target.outer.source;
+        let state = page.child_frames(source).lock().unwrap();
+        if !state.has_child_document(source.node(), &target.outer.token) { return None; }
+        let frame = state.child(source.node())?;
+        let (leaf, point) = frame.live_leaf_at(&target.path, Some(point))?;
+        control_box(&leaf.tree.root, node)?.range_track()?.position(point?)
+            .map(|(position, _)| position)
+    });
+    if position.is_some() || released {
+        send_nested_input(page, target, child_events::Action::RangeMove { id, position, released }, None);
+    }
 }
 
 fn move_child_range_pointer(
@@ -5256,7 +5489,7 @@ fn move_child_range_pointer(
         if !released {
             child.local = Some(drag);
             if let Some(pointer) = page.borrow_mut().range_pointer.as_mut().filter(|pointer| pointer.id == id) {
-                pointer.child = Some(child);
+                pointer.child = Some(ChildRangeCapture::Direct(child));
             }
         }
         if changed {
@@ -5449,7 +5682,7 @@ fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64,
     drop(state);
     drop(outer);
     if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
-        current.child = child;
+        current.child = child.map(ChildRangeCapture::Direct);
     }
     Some(action)
 }

@@ -16,10 +16,35 @@ use crate::page_runtime::{LiveForms, ScriptActions};
 use crate::{ControlAction, RangeDrag, activate_control, child_key_default, implicit_submitter,
     start_range_drag, update_range_drag};
 
+#[derive(Clone)]
 pub(crate) struct Target {
     pub source: frames::Focus,
     pub host: frames::InlineTarget,
     pub token: Arc<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NestedTarget {
+    pub outer: Target,
+    pub outer_resource: Option<u64>,
+    pub path: Vec<crate::embedded::LiveHop>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NestedFocus {
+    pub target: NestedTarget,
+    pub node: NodeId,
+}
+
+pub(crate) struct SelectPicker {
+    pub node: NodeId,
+    pub choices: Vec<crate::forms::SelectOption>,
+    pub multiple: bool,
+}
+
+pub(crate) fn select_picker_current(doc: &Document, node: NodeId, multiple: bool) -> bool {
+    interactive(doc, node) && doc.is_html_element(node, "select")
+        && doc.has_attribute(node, "multiple") == multiple && !is_disabled(doc, node)
 }
 
 pub(crate) enum Action {
@@ -320,7 +345,9 @@ impl State {
             return Effect::None;
         };
         let mut doc = engine.host.doc.borrow().clone();
-        if !interactive(&doc, drag.node) || is_disabled(&doc, drag.node) {
+        if !interactive(&doc, drag.node) || !doc.is_input_type(drag.node, "range")
+            || is_disabled(&doc, drag.node)
+        {
             self.range_drag = None;
             return Effect::None;
         }

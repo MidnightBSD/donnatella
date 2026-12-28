@@ -33,6 +33,56 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) initiator: Option<donnatella_js::NavigationInitiator>,
 }
 
+/// An embedding element and the particular live document it displayed.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveHop {
+    pub node: NodeId,
+    kind: EmbeddedKind,
+    revision: u64,
+    pub token: Arc<()>,
+}
+
+impl LiveHop {
+    pub(crate) fn matches(&self, doc: &Document) -> bool {
+        doc.is_live_node(self.node) && doc.is_connected(self.node)
+            && EmbeddedKind::of(doc, self.node) == Some(self.kind)
+            && self.kind.revision(doc, self.node) == self.revision
+            && !doc.in_dormant_object_declaration(self.node)
+            && (self.kind != EmbeddedKind::Embed || !doc.embed_represents_nothing(self.node))
+            && doc.dialog_allows_interaction(self.node)
+            && crate::form_state::disclosure_visible(doc, self.node)
+    }
+}
+
+pub(crate) struct LiveHit<'a> {
+    pub path: Vec<LiveHop>,
+    pub document: &'a EmbeddedDocument,
+    pub node: NodeId,
+    pub point: [f64; 2],
+}
+
+/// Enter the exact live bitmap under the hit, preserving every viewport transform.
+pub(crate) fn live_nested_hit<'a>(
+    doc: &Document, tree: &BoxTree, nested: &'a HashMap<NodeId, EmbeddedDocument>,
+    hit: NodeId, point: [f64; 2],
+) -> Option<LiveHit<'a>> {
+    let child = nested.get(&hit)?;
+    let kind = EmbeddedKind::of(doc, hit)?;
+    let hop = LiveHop { node: hit, kind, revision: kind.revision(doc, hit), token: child.document_token.clone() };
+    if child.runtime.is_none() || !hop.matches(doc) { return None; }
+    let point = child.point_from_parent(tree, hit, point)?;
+    let [px, py] = [point[0] - child.offset[0], point[1] - child.offset[1]];
+    if !(0.0..f64::from(child.image.width)).contains(&px) || !(0.0..f64::from(child.image.height)).contains(&py) {
+        return None;
+    }
+    let node = donnatella_layout::hit_test_visible_overflow(&child.tree.root, point[0], point[1])?;
+    if let Some(mut deeper) = live_nested_hit(&child.document, &child.tree, &child.nested, node, point) {
+        deeper.path.insert(0, hop);
+        return Some(deeper);
+    }
+    Some(LiveHit { path: vec![hop], document: child, node, point })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NestedSource {
     pub(crate) src: Option<String>,
@@ -66,6 +116,31 @@ impl NestedSource {
 impl EmbeddedDocument {
     pub(crate) fn viewport_offset(&self) -> [f64; 2] {
         self.offset
+    }
+
+    /// Project a parent point into this document. Captured pointers may be
+    /// outside the embedded viewport, so callers decide whether to clip.
+    pub(crate) fn point_from_parent(
+        &self, tree: &BoxTree, node: NodeId, point: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        let [left, top, width, height] = nested_iframe_bounds(&tree.root, node)?;
+        if width <= 0.0 || height <= 0.0 { return None; }
+        Some([
+            (point[0] - left) * f64::from(self.image.width) / width + self.offset[0],
+            (point[1] - top) * f64::from(self.image.height) / height + self.offset[1],
+        ])
+    }
+
+    pub(crate) fn point_to_parent(
+        &self, tree: &BoxTree, node: NodeId, point: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        let [left, top, width, height] = nested_iframe_bounds(&tree.root, node)?;
+        let [raster_width, raster_height] = [self.image.width, self.image.height].map(f64::from);
+        if width <= 0.0 || height <= 0.0 || raster_width == 0.0 || raster_height == 0.0 { return None; }
+        Some([
+            left + (point[0] - self.offset[0]).clamp(0.0, raster_width) * width / raster_width,
+            top + (point[1] - self.offset[1]).clamp(0.0, raster_height) * height / raster_height,
+        ])
     }
 
     pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String)> {
@@ -360,6 +435,7 @@ fn finish_embedded_document(
     doc.container_frame_margin_height = margin_height.map(str::to_owned);
     let document_url = document_url.to_owned();
     doc.set_url(Some(document_url.clone()));
+    crate::fragment::activate_declared_object(&mut doc, &document_url);
     if inherited_base != document_url {
         doc.inherited_base_url = Some(inherited_base.to_owned());
     }
@@ -471,17 +547,68 @@ fn paint_embedded_document_bounded(
     );
     natural.retain(|&node, _| !doc.is_html_element(node, "video"));
     natural.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
-    let (loaded_objects, object_images) = if let Some(objects) = &mut objects {
-        let object_images: HashSet<_> = objects.resources.images.keys().copied().collect();
-        let loaded = object_images.iter().copied().chain(objects.resources.documents.keys().copied()).collect();
-        natural.extend(objects.resources.images.iter().map(|(&node, image)| (node, image.natural_size())));
-        natural.extend(objects.resources.documents.iter().map(|(&node, child)| (node, child.natural_size)));
-        images.extend(objects.resources.images.drain());
+    // Static iframe previews do not have a child runtime. Load their object
+    // and embed resources through the same eligibility and MIME rules as live
+    // children, while retaining the preview's network boundary and budget.
+    let mut static_objects = if objects.is_none() && depth > 0 && nested_paint.budget.remaining > 0 {
+        let styles = donnatella_layout::style_page(&doc, &css, Some(viewport.width), viewport.height);
+        let mut cache = ObjectResourceCache::default();
+        cache.set_nested_request_limit(nested_paint.budget.remaining);
+        let responses = std::cell::RefCell::new(&mut *nested_paint.responses);
+        let raster_pixels = std::cell::Cell::new(nested_paint.budget.pixels);
+        let safe_fetch = |_: EmbeddedKind, url: &str| {
+            if !allowed_from(security_url, url) { return None; }
+            let cached = responses.borrow().get(url);
+            let response = if let Some(response) = &cached { (**response).clone() } else { fetch(url)? };
+            if !allowed_from(security_url, &response.url) { return None; }
+            // Refuse oversized raster resources before the decoder allocates.
+            // SVG and other document resources are bounded when laid out.
+            let mime = object_mime(&response.content_type);
+            let raster_type = mime.starts_with("image/") && mime != "image/svg+xml";
+            let dimensions = donnatella_render::image::image_dimensions(&response.body).or_else(|| {
+                // Match the renderer's lenient GIF fallback, whose header may
+                // be readable even when the general image parser rejects it.
+                let bytes = &response.body;
+                if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+                    return None;
+                }
+                Some((u16::from_le_bytes([bytes[6], bytes[7]]) as u32,
+                      u16::from_le_bytes([bytes[8], bytes[9]]) as u32))
+            });
+            if let Some((width, height)) = dimensions {
+                let pixels = (width as usize).checked_mul(height as usize)?;
+                if pixels > raster_pixels.get() { return None; }
+                raster_pixels.set(raster_pixels.get() - pixels);
+            } else if raster_type {
+                return None;
+            }
+            if cached.is_none() {
+                responses.borrow_mut().insert(url.to_owned(), Arc::new(response.clone()));
+            }
+            Some(response)
+        };
+        let resources = load_object_resources(
+            &doc, Some(&styles), &safe_fetch, &HashMap::new(), &HashMap::new(),
+            &HashMap::new(), &HashMap::new(), &mut cache,
+        );
+        nested_paint.budget.remaining = nested_paint.budget.remaining.saturating_sub(cache.entries.len());
+        nested_paint.budget.pixels = raster_pixels.get();
+        Some(resources)
+    } else {
+        None
+    };
+    let resources = objects.as_mut().map(|objects| &mut objects.resources).or(static_objects.as_mut());
+    let (mut loaded_objects, object_images) = if let Some(resources) = resources {
+        let object_images: HashSet<_> = resources.images.keys().copied().collect();
+        let loaded = object_images.iter().copied().chain(resources.documents.keys().copied()).collect();
+        natural.extend(resources.images.iter().map(|(&node, image)| (node, image.natural_size())));
+        natural.extend(resources.documents.iter().map(|(&node, child)| (node, child.natural_size)));
+        images.extend(resources.images.drain());
         (loaded, object_images)
     } else {
         (HashSet::new(), HashSet::new())
     };
-    let (mut tree, markers) = donnatella_render::layout_with_embedded_objects(
+    let (mut tree, mut markers) = donnatella_render::layout_with_embedded_objects(
         &doc,
         &css,
         viewport.width,
@@ -493,6 +620,35 @@ fn paint_embedded_document_bounded(
         &object_images,
         &|url| safe_load(url),
     );
+    // Reserve each static document's actual laid-out viewport before treating
+    // its object as loaded. Relayout after budget rejections so fallback is
+    // visible and later viewport measurements reflect that fallback.
+    if let Some(resources) = &mut static_objects {
+        loop {
+            let mut remaining = nested_paint.budget.pixels;
+            let mut rejected = Vec::new();
+            for node in doc.get_elements_by_tag_name("*") {
+                if !resources.documents.contains_key(&node) { continue; }
+                let Some([_, _, width, height]) = nested_iframe_bounds(&tree.root, node) else { continue };
+                let viewport = [width, height].map(|size| size.ceil().clamp(1.0, 4096.0) as usize);
+                let pixels = viewport[0] * viewport[1];
+                if pixels > remaining { rejected.push(node); } else { remaining -= pixels; }
+            }
+            if rejected.is_empty() {
+                nested_paint.budget.pixels = remaining;
+                break;
+            }
+            for node in rejected {
+                resources.documents.remove(&node);
+                loaded_objects.remove(&node);
+                natural.remove(&node);
+            }
+            (tree, markers) = donnatella_render::layout_with_embedded_objects(
+                &doc, &css, viewport.width, viewport.height, &metrics, &natural,
+                &unavailable, &loaded_objects, &object_images, &|url| safe_load(url),
+            );
+        }
+    }
     donnatella_layout::apply_scroll_offsets(&mut tree, &scroll.elements);
     let mut paint = ChildPaint {
         viewport: [width, height],
@@ -523,6 +679,31 @@ fn paint_embedded_document_bounded(
             let Some([_, _, width, height]) = nested_iframe_bounds(&tree.root, node) else { continue };
             let viewport = [width, height].map(|dimension| dimension.ceil().clamp(1.0, 4096.0) as u32);
             if let Some(child) = (objects.render)(node, document, viewport) {
+                paint.images.insert(node, child.image.clone());
+                nested.insert(node, child);
+            }
+        }
+    }
+    if let Some(mut resources) = static_objects {
+        for node in doc.get_elements_by_tag_name("*") {
+            let Some(object) = resources.documents.remove(&node) else { continue };
+            let Some([_, _, width, height]) = nested_iframe_bounds(&tree.root, node) else { continue };
+            let viewport = [width, height].map(|dimension| dimension.ceil().clamp(1.0, 4096.0) as u32);
+            let ObjectDocumentSource::Loaded(source) = object.source else { continue };
+            let child_url = source.document.url.as_deref().unwrap_or("about:blank");
+            let child_security = if is_about_blank(child_url) { security_url } else { child_url };
+            let child_identity = NestedSource {
+                src: Some(child_url.to_owned()), srcdoc: None,
+                base_url: effective_base.clone(), sandbox: None,
+            };
+            let Some(request) = nested_paint.iframes.select(owner, node, child_identity, false).render else { continue };
+            let mut child_doc = source.document.clone();
+            child_doc.scripting_enabled = false;
+            if let Some(child) = paint_embedded_document_bounded(
+                child_doc, source.markup.clone(), viewport, child_security, child_url,
+                None, None, Default::default(), fetch, load, depth - 1, nested_paint,
+                Some(request.id), false, None,
+            ) {
                 paint.images.insert(node, child.image.clone());
                 nested.insert(node, child);
             }
@@ -860,7 +1041,7 @@ pub(crate) struct ObjectResources {
     pub(crate) completions: Vec<ObjectCompletion>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EmbeddedKind {
     Object,
     Embed,
@@ -1302,6 +1483,27 @@ pub(crate) fn load_nested_navigation(
     Some(child_history::Entry { response, url, state: None })
 }
 
+/// Parse a completed POST response without reissuing its request.
+pub(crate) fn load_nested_post_response(
+    parent: &Document, parent_security_url: &str, kind: EmbeddedKind,
+    response: &EmbeddedResponse,
+) -> Option<child_history::Entry> {
+    if !allowed_from(parent_security_url, &response.url) { return None; }
+    let request = ObjectRequest {
+        kind, url: Some(response.url.clone()), declared_type: String::new(),
+        epoch: 0, revision: 0, posted: true, scripting: parent.scripting_enabled,
+    };
+    let CachedObject::Document(source) = fetch_object(
+        parent, parent_security_url, &request, Some(response), true, &|_, _| None, &mut 0,
+    ) else { return None };
+    let url = source.document.url.clone()?;
+    let response = Arc::new(child_history::Response {
+        document: source.document.clone(), markup: source.markup.clone(),
+        refresh_header: source.refresh_header.clone(), inherited_origin: false, blank_initiator: None,
+    });
+    Some(child_history::Entry { response, url, state: None })
+}
+
 fn is_object_document(mime: &str) -> bool {
     mime == "text/html" || object_xml_type(mime).is_some()
 }
@@ -1514,6 +1716,25 @@ mod tests {
     }
 
     #[test]
+    fn nested_post_response_is_parsed_and_rejects_file_origin_escape() {
+        let mut parent = donnatella_html::parse("<iframe></iframe>");
+        parent.set_url(Some("https://example.test/container".into()));
+        let response = EmbeddedResponse {
+            url: "https://example.test/result".into(), content_type: "text/html".into(),
+            body: b"<!doctype html><p>posted response</p>".to_vec(),
+            refresh_header: None, default_style: None,
+        };
+        for kind in [EmbeddedKind::Object, EmbeddedKind::Embed] {
+            let entry = load_nested_post_response(&parent, "https://example.test/container", kind, &response).unwrap();
+            assert_eq!(entry.url, "https://example.test/result");
+            let node = entry.response.document.get_elements_by_tag_name("p")[0];
+            assert_eq!(entry.response.document.child_text_content(node), "posted response");
+            let mut escaped = response.clone(); escaped.url = "file:///tmp/secret".into();
+            assert!(load_nested_post_response(&parent, "https://example.test/container", kind, &escaped).is_none());
+        }
+    }
+
+    #[test]
     fn inline_post_responses_render_by_element_without_fetching_the_sources() {
         let mut parent = donnatella_html::parse(
             "<iframe name=frame src='/iframe-old'></iframe>
@@ -1582,6 +1803,114 @@ mod tests {
         assert_eq!(calls.get(), 1);
         let pixel = (10 * frame.image.width as usize + 10) * 4;
         assert_eq!(&frame.image.rgba[pixel..pixel + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn static_iframe_preview_loads_nested_embed_and_object_without_scripts() {
+        const PNG: &[u8] = &[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,16,124,104,4,0,2,43,1,37,57,222,207,83,0,0,0,0,73,69,78,68,174,66,96,130];
+        let requested = std::cell::RefCell::new(Vec::new());
+        let fetch = |url: &str| {
+            requested.borrow_mut().push(url.to_owned());
+            let (mime, body): (&str, &[u8]) = match url {
+                "https://example.test/inner" => ("text/html", br#"<!doctype html>
+                    <style>html,body{margin:0}embed,object{display:block;width:30px;height:30px}</style>
+                    <embed src='/green.png' type='image/png'>
+                    <object data='/blue.svg' type='image/svg+xml'></object>
+                    <embed src='/hidden.png' hidden><embed src='file:///tmp/private.png'>
+                    <script>window.bad = true</script>"#),
+                "https://example.test/green.png" => ("image/png", PNG),
+                "https://example.test/blue.svg" => ("image/svg+xml", br##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="#1122ee"/></svg>"##),
+                _ => panic!("unexpected or blocked request: {url}"),
+            };
+            Some(EmbeddedResponse { url: url.to_owned(), content_type: mime.into(), body: body.to_vec(), refresh_header: None, default_style: None })
+        };
+        let doc = parse_embedded_document(
+            "<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='/inner' width='60' height='70'></iframe>",
+            "https://example.test/outer", "https://example.test/outer", "text/html", false, (None,None),
+        );
+        let mut responses = NestedResponseCache::default();
+        let mut iframes = crate::nested_iframes::NestedIframes::default();
+        for _ in 0..2 {
+            let frame = paint_embedded_document(
+                doc.clone(), Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
+                None, None, Default::default(), &fetch, &|_| None, &mut responses, &mut iframes, false, None,
+            ).expect("static preview renders");
+            let inner = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
+            assert!(!inner.document.scripting_enabled);
+            assert!(inner.image.rgba.chunks_exact(4).any(|p| p[0] < 120 && p[1] > 180 && p[2] < 150), "PNG embed not painted");
+            assert!(inner.image.rgba.chunks_exact(4).any(|p| p[0] < 80 && p[1] < 80 && p[2] > 180), "SVG object not painted");
+        }
+        assert_eq!(requested.borrow().len(), 3, "responses must be reused on repaint");
+    }
+
+    #[test]
+    fn static_embedded_resource_redirect_cannot_cross_file_boundary() {
+        let fetch = |url: &str| {
+            let (response_url, body) = if url.ends_with("/inner") {
+                (url.to_owned(), b"<object data='/escape' type='text/html'><p>safe fallback</p></object>".to_vec())
+            } else {
+                ("file:///tmp/private.html".to_owned(), b"<p>private</p>".to_vec())
+            };
+            Some(EmbeddedResponse { url: response_url, content_type: "text/html".into(), body, refresh_header: None, default_style: None })
+        };
+        let frame = render_embedded_document_with_base(
+            "<iframe src='/inner'></iframe>", "https://example.test/outer", "https://example.test/outer",
+            "https://example.test/outer", "text/html", [100,100], false, (None,None), &fetch, &|_| None,
+        ).expect("static frame renders");
+        let inner = frame.nested.values().next().expect("inner frame");
+        assert!(inner.nested.is_empty());
+        let fallback = inner.document.get_elements_by_tag_name("p")[0];
+        assert_eq!(inner.document.child_text_content(fallback), "safe fallback");
+    }
+
+    #[test]
+    fn static_preview_budget_rejection_keeps_object_fallback_visible() {
+        let doc = parse_embedded_document(
+            "<object id=o data='/child' type='text/html' width=40 height=40><p id=fallback>fallback</p></object>",
+            "https://example.test/outer", "https://example.test/outer", "text/html", false, (None,None),
+        );
+        let object = doc.get_element_by_id("o").unwrap();
+        let fallback = doc.get_element_by_id("fallback").unwrap();
+        let fetch = |url: &str| Some(EmbeddedResponse {
+            url: url.to_owned(), content_type: "text/html".into(), body: b"<p>loaded</p>".to_vec(),
+            refresh_header: None, default_style: None,
+        });
+        let mut responses = NestedResponseCache::default();
+        let mut iframes = crate::nested_iframes::NestedIframes::default();
+        let mut nested = NestedPaint { budget: NestedBudget { remaining: 1, pixels: 10 }, responses: &mut responses, iframes: &mut iframes };
+        let preview = paint_embedded_document_bounded(
+            doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
+            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, None,
+        ).expect("budgeted preview renders");
+        assert!(!preview.paint.loaded_objects.contains(&object));
+        assert!(preview.nested.is_empty());
+        assert!(nested_iframe_bounds(&preview.tree.root, object).is_none());
+        fn contains(node: &donnatella_layout::BoxNode, id: NodeId) -> bool {
+            node.element == Some(id) || node.children.iter().any(|child| contains(child, id))
+        }
+        assert!(contains(&preview.tree.root, fallback), "fallback must be laid out");
+    }
+
+    #[test]
+    fn static_preview_raster_budget_rejects_before_decode() {
+        const PNG: &[u8] = &[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,16,124,104,4,0,2,43,1,37,57,222,207,83,0,0,0,0,73,69,78,68,174,66,96,130];
+        let doc = parse_embedded_document(
+            "<object id=o data='/image' type='image/png'><p id=fallback>fallback</p></object>",
+            "https://example.test/outer", "https://example.test/outer", "text/html", false, (None,None),
+        );
+        let object = doc.get_element_by_id("o").unwrap();
+        let fetch = |url: &str| Some(EmbeddedResponse { url: url.to_owned(), content_type: "image/png".into(),
+            body: PNG.to_vec(), refresh_header: None, default_style: None });
+        let mut responses = NestedResponseCache::default();
+        let mut iframes = crate::nested_iframes::NestedIframes::default();
+        let mut nested = NestedPaint { budget: NestedBudget { remaining: 1, pixels: 0 }, responses: &mut responses, iframes: &mut iframes };
+        let preview = paint_embedded_document_bounded(
+            doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
+            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, None,
+        ).expect("budgeted preview renders");
+        assert!(!preview.paint.loaded_objects.contains(&object));
+        assert!(!preview.paint.images.contains_key(&object));
+        assert_eq!(nested.budget.pixels, 0);
     }
 
     #[test]

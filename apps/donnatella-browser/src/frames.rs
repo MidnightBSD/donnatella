@@ -1211,6 +1211,62 @@ impl FrameContent {
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
     }
 
+    pub(crate) fn live_hit_at(&self, x: f64, y: f64) -> Option<crate::embedded::LiveHit<'_>> {
+        let point = self.child_position(x, y)?;
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
+        crate::embedded::live_nested_hit(&self.document, &self.tree, &self.nested, hit, point)
+    }
+
+    /// Validate the retained path against the latest child snapshots and
+    /// project an optional captured pointer into the leaf's coordinates.
+    pub(crate) fn live_leaf_at(
+        &self, path: &[crate::embedded::LiveHop], point: Option<[f64; 2]>,
+    ) -> Option<(&crate::embedded::EmbeddedDocument, Option<[f64; 2]>)> {
+        let mut doc = &self.document;
+        let mut tree = &self.tree;
+        let mut nested = &self.nested;
+        let mut point = point.and_then(|point| self.child_point(point));
+        let mut leaf = None;
+        for hop in path {
+            let child = nested.get(&hop.node)?;
+            if !hop.matches(doc) || !Arc::ptr_eq(&child.document_token, &hop.token) {
+                return None;
+            }
+            point = point.and_then(|point| child.point_from_parent(tree, hop.node, point));
+            doc = &child.document;
+            tree = &child.tree;
+            nested = &child.nested;
+            leaf = Some(child);
+        }
+        Some((leaf?, point))
+    }
+
+    pub(crate) fn live_control_anchor(&self, path: &[crate::embedded::LiveHop], node: NodeId) -> Option<[f64; 2]> {
+        let (leaf, _) = self.live_leaf_at(path, None)?;
+        let control = crate::control_box(&leaf.tree.root, node)?;
+        let mut point = [control.x + control.width / 2.0, control.y + control.height];
+        let mut nested = &self.nested;
+        let mut tree = &self.tree;
+        let mut viewports = Vec::with_capacity(path.len());
+        for hop in path {
+            let child = nested.get(&hop.node)?;
+            viewports.push((child, tree, hop.node));
+            nested = &child.nested;
+            tree = &child.tree;
+        }
+        for (child, tree, node) in viewports.into_iter().rev() {
+            point = child.point_to_parent(tree, node, point)?;
+        }
+        let [left, top, width, height] = self.slot.bounds;
+        if self.image.width == 0 || self.image.height == 0 || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some([
+            left + (point[0] - self.offset[0]) * width / f64::from(self.image.width),
+            top + (point[1] - self.offset[1]) * height / f64::from(self.image.height),
+        ])
+    }
+
     pub(crate) fn caret_at(&self, node: NodeId, point: [f64; 2]) -> Option<u32> {
         if !self.document.text_selection_applies(node) { return None; }
         let control = crate::control_box(&self.tree.root, node)?;
