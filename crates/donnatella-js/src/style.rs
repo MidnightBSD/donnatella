@@ -223,7 +223,10 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     if name == "display" {
         if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "inline") {
             if matches!(value.as_str(), "ruby" | "block ruby" | "ruby-base" | "ruby-text" |
-                "ruby-base-container" | "ruby-text-container")
+                "ruby-base-container" | "ruby-text-container"
+                // kinds the box tree does not keep apart
+                | "grid" | "inline-grid" | "inline-table" | "contents" | "flow-root" | "table-caption"
+                | "table-row-group" | "table-header-group" | "table-footer-group")
             {
                 return value;
             }
@@ -250,6 +253,9 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "float" => Some("none"),
         "vertical-align" => Some("baseline"),
         "unicode-bidi" => Some("normal"),
+        "white-space" => Some("normal"),
+        "text-transform" => Some("none"),
+        "visibility" => Some("visible"),
         _ => None,
     };
     if let Some(initial) = initial_keyword {

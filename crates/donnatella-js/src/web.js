@@ -553,9 +553,170 @@
     if (!Number.isNaN(value)) return value || 0;
     return /^(a|area|button|input|select|textarea|iframe|summary)$/.test(this.localName) ? 0 : -1;
   }, function (value) { this.setAttribute('tabindex', String(value)); });
-  // without layout-aware text collection this is the text content
-  getter(html, 'innerText', function () { return this.textContent; },
-    function (value) { this.textContent = value; });
+  // ---- innerText ----
+  const SVG = 'http://www.w3.org/2000/svg';
+  const neverShown = new Set(['defs', 'pattern', 'mask', 'clipPath', 'marker', 'symbol']);
+  // elements whose children are not shown as text
+  const contentless = new Set(['audio', 'canvas', 'embed', 'iframe', 'img', 'input', 'meter', 'object',
+    'progress', 'textarea', 'video']);
+  const textStyle = (element) => global.getComputedStyle(element);
+  const textChildren = (node, style, items) => {
+    const name = node.localName;
+    if (contentless.has(name)) return;
+    // a select shows its options only, a closed details its summary
+    const only = name === 'select' ? ['option', 'optgroup'] : name === 'optgroup' ? ['option']
+      : name === 'details' && !node.open ? ['summary'] : null;
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (only && !only.includes(child.localName)) continue;
+      textItems(child, style, items);
+    }
+  };
+  // a list of strings and required line break counts
+  const textItems = (node, style, items) => {
+    if (node.nodeType === 3) {
+      if (style.visibility && style.visibility !== 'visible') return;
+      let text = node.data;
+      if (style.textTransform === 'uppercase') text = text.toUpperCase();
+      else if (style.textTransform === 'lowercase') text = text.toLowerCase();
+      else if (style.textTransform === 'capitalize') {
+        text = text.replace(/(^|\s)(\S)/g, (whole, space, letter) => space + letter.toUpperCase());
+      }
+      const mode = style.whiteSpace || 'normal';
+      text = text.replace(/\r\n?/g, '\n');
+      if (mode.startsWith('pre') && mode !== 'pre-line') items.push({ text, preserved: true });
+      else if (mode === 'break-spaces') items.push({ text, preserved: true });
+      else if (mode === 'pre-line') {
+        text.split('\n').forEach((line, index) => {
+          if (index) items.push({ text: '\n', preserved: true });
+          items.push({ text: line.replace(/[ \t]+/g, ' ') });
+        });
+      } else items.push({ text: text.replace(/[ \t\n\f]+/g, ' ') });
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const name = node.localName;
+    if (node.namespaceURI === SVG && neverShown.has(name)) return;
+    const own = textStyle(node);
+    const display = own.display || 'inline';
+    if (display === 'none') return;
+    if (name === 'br') {
+      items.push({ text: '\n', preserved: true });
+      return;
+    }
+    const outOfFlow = /^(left|right)$/.test(own.cssFloat) || /^(absolute|fixed)$/.test(own.position);
+    const breaks = name === 'p' && (!own.visibility || own.visibility === 'visible') ? 2
+      : outOfFlow || /^(block|flex|grid|flow-root|list-item|table|table-caption)$/.test(display) || name === 'option' || name === 'optgroup' ? 1 : 0;
+    const atomic = display.startsWith('inline-');
+    if (breaks) items.push(breaks);
+    if (atomic) items.push({ text: '', open: true });
+    if (contentless.has(name)) items.push({ text: '', atomic: true });
+    else textChildren(node, own, items);
+    if (atomic) items.push({ text: '', close: true });
+    if (breaks) items.push(breaks);
+    const followed = (tag) => {
+      for (let next = node.nextElementSibling; next; next = next.nextElementSibling) {
+        if (textStyle(next).display === tag) return true;
+      }
+      return false;
+    };
+    if (display === 'table-cell' && followed('table-cell')) items.push({ text: '\t', preserved: true });
+    if (display === 'table-row' && followed('table-row')) items.push({ text: '\n', preserved: true });
+  };
+  const textJoin = (items) => {
+    let out = '';
+    let required = 0;
+    // a collapsible space is written once text follows it on the same line
+    let space = false;
+    let start = true;
+    const write = (text) => {
+      if (required && out) out += '\n'.repeat(required);
+      required = 0;
+      out += text;
+    };
+    for (const item of items) {
+      if (typeof item === 'number') {
+        required = Math.max(required, item);
+        space = false;
+        start = true;
+      } else if (item.open) {
+        if (space) write(' ');
+        space = false;
+        start = true;
+      } else if (item.close) {
+        space = false;
+        start = false;
+      } else if (item.atomic) {
+        if (space) write(' ');
+        space = false;
+        start = false;
+      } else if (item.preserved) {
+        if (!item.text) continue;
+        const breaking = item.text.startsWith('\n');
+        if (space && !breaking) write(' ');
+        space = false;
+        write(item.text);
+        start = /[\n\t]$/.test(item.text);
+      } else {
+        let text = item.text;
+        if (text.startsWith(' ')) {
+          if (!start) space = true;
+          text = text.slice(1);
+        }
+        if (!text) continue;
+        const trailing = text.endsWith(' ');
+        if (trailing) text = text.slice(0, -1);
+        if (space) write(' ');
+        write(text);
+        space = trailing;
+        start = false;
+      }
+    }
+    return out;
+  };
+  const beingRendered = (element) => {
+    if (!element.isConnected) return false;
+    for (let at = element; at && at.nodeType === 1; at = at.parentNode) {
+      if (textStyle(at).display === 'none') return false;
+    }
+    return true;
+  };
+  const innerText = (element) => {
+    if (!beingRendered(element)) return element.textContent;
+    const items = [];
+    textChildren(element, textStyle(element), items);
+    return textJoin(items);
+  };
+  // text as nodes, with `br` for each line break
+  const textLines = (value) => {
+    const fragment = document.createDocumentFragment();
+    `${value}`.split(/\r\n|\r|\n/).forEach((line, index) => {
+      if (index) fragment.appendChild(document.createElement('br'));
+      if (line) fragment.appendChild(document.createTextNode(line));
+    });
+    return fragment;
+  };
+  getter(html, 'innerText', function () { return innerText(this); }, function (value) {
+    const text = value === null ? '' : value;
+    this.replaceChildren(textLines(text));
+  });
+  const mergeText = (node) => {
+    const next = node.nextSibling;
+    if (next && next.nodeType === 3) {
+      node.data += next.data;
+      next.remove();
+    }
+  };
+  getter(html, 'outerText', function () { return innerText(this); }, function (value) {
+    const parent = this.parentNode;
+    if (!parent) throw new global.DOMException('The element has no parent', 'NoModificationAllowedError');
+    const next = this.nextSibling;
+    const previous = this.previousSibling;
+    const fragment = textLines(value);
+    if (!fragment.firstChild) fragment.appendChild(document.createTextNode(''));
+    parent.replaceChild(fragment, this);
+    if (next && next.previousSibling && next.previousSibling.nodeType === 3) mergeText(next.previousSibling);
+    if (previous && previous.nodeType === 3) mergeText(previous);
+  });
 
   const characterData = proto('CharacterData');
   // the part of a node's data that an offset and count name

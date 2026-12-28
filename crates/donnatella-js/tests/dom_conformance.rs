@@ -311,3 +311,12 @@ fn forms_submit_in_the_documents_encoding() {
     assert_eq!(encode("f"), "a+b=%83%9F%26%2344032%3B%0D%0A");
     assert_eq!(encode("g"), "a+b=%CE%91%EA%B0%80%0D%0A");
 }
+
+#[test]
+fn inner_text_follows_rendering() {
+    holds(
+        "<div id=d>  one \n <b>two</b><p>three</p><span style='display:none'>gone</span>\
+         <table><tr><td>a<td>b</table></div>",
+        "check('text', d.innerText === 'one two\\n\\nthree\\n\\na\\tb'); d.innerText = 'x\\ny'; check('set', d.innerHTML === 'x<br>y')",
+    );
+}
