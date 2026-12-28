@@ -179,10 +179,13 @@ Gaps:
 - Legacy `align` sets float or inline vertical alignment.
 - `loading=lazy` defers loading until near the viewport (nested included); eager frames load before the parent's `load`.
 
+- Rendered nested iframes in script-enabled live child documents have live browsing contexts, including `srcdoc`, sandboxed scripts and origin settings, controls, and child history. Native and scripted forms submit to the same context, live named siblings, or the immediate parent, subject to sandbox restrictions. History traversal restores POST responses without resubmission.
+- Lazy nested iframe navigations resume near the viewport without delaying the containing document’s load.
+
 Gaps:
 
-- Rendered iframes in script-enabled live child documents have live browsing contexts, including `srcdoc`, sandboxed script and origin settings, controls, GET navigation and child history. Lazy iframe navigations resume near the viewport without delaying the containing document’s load. Nested iframe POST navigation and `javascript:` frame URLs remain unsupported.
 - Nested iframes inside script-disabled or static documents use static previews. Fragment links and declarative refresh work in those previews. Embedded rendering limits are 8 levels, 128 documents and 16 million pixels, with a static response cache of 128 entries or 16 MiB.
+- `javascript:` frame URLs remain unsupported.
 - Script access to pending lazy contexts and the full asynchronous navigation lifecycle are incomplete.
 - Keyboard events in children lack full release timing.
 

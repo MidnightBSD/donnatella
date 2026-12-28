@@ -41,7 +41,7 @@ pub(super) enum ParentPayload {
 struct PendingPost {
     ticket: u64,
     token: Arc<()>,
-    revision: u64,
+    owner: LiveSource,
     source: Option<PostSource>,
 }
 enum PostSource {
@@ -335,6 +335,8 @@ impl NestedNavigation {
                     let allowed_target = super::nested_input::targets_current_context(
                         target.as_deref(), context_name,
                     );
+                    let destination_allowed = children.slots.get(&destination)
+                        .is_some_and(|target| embedded::allowed_from(&target.security_url, &url));
                     let Some(child) = children.slots.get_mut(&node) else {
                         continue;
                     };
@@ -344,33 +346,33 @@ impl NestedNavigation {
                     let parent_target = super::nested_targets::targets_parent_context(
                         target.as_deref(), source_name.as_deref(), containing_name,
                     );
-                    if parent_target && EmbeddedKind::of(document, node).is_some() && child.scripts.forms_allowed
+                    let Some(initiator) = self.sources.get(&node) else { continue };
+                    let Some(owner) = self.sources.get(&destination).cloned() else { continue };
+                    if parent_target && child.scripts.forms_allowed
                         && child.scripts.link_policy == crate::page_runtime::LinkPolicy::Unrestricted
                         && embedded::allowed_from(security_url, &url)
                         && embedded::allowed_from(&child.security_url, &url)
                     {
-                        let revision = EmbeddedKind::of(document, node).expect("current embedded node").revision(document, node);
                         let post = super::ParentPost {
                             request: Submission::Post { url, content_type, body },
-                            source: super::ParentPostSource { node, token: navigation.token.clone(), revision, security_url: child.security_url.clone() },
+                            source: super::ParentPostSource {
+                                node, token: navigation.token.clone(), owner: initiator.clone(), security_url: child.security_url.clone(),
+                            },
                         };
                         self.parent_request = Some(ParentRequest { node, token: navigation.token.clone(), payload: ParentPayload::Post(post) });
                         changed = true;
                     } else if allowed_target
-                        && EmbeddedKind::of(document, node).is_some()
-                        && EmbeddedKind::of(document, destination).is_some()
                         && child.scripts.forms_allowed
                         && embedded::allowed_from(security_url, &url)
                         && embedded::allowed_from(&child.security_url, &url)
+                        && destination_allowed
                     {
-                        let kind = EmbeddedKind::of(document, destination).expect("current embedded node");
-                        let revision = kind.revision(document, destination);
+                        let reject_http_error = matches!(owner, LiveSource::Resource(EmbeddedKind::Object, _));
                         let source = if sibling.is_some() {
-                            let kind = EmbeddedKind::of(document, node).expect("current embedded initiator");
                             Some(PostSource::Sibling(super::ParentPostSource {
                                 node,
                                 token: navigation.token.clone(),
-                                revision: kind.revision(document, node),
+                                owner: initiator.clone(),
                                 security_url: child.security_url.clone(),
                             }))
                         } else {
@@ -383,7 +385,7 @@ impl NestedNavigation {
                             PendingPost {
                                 ticket,
                                 token: destination_token.clone(),
-                                revision,
+                                owner,
                                 source,
                             },
                         );
@@ -394,8 +396,7 @@ impl NestedNavigation {
                                 .ok()
                                 .and_then(|response| {
                                     if matches!(response.status, 204 | 205)
-                                        || kind == EmbeddedKind::Object
-                                            && !(200..300).contains(&response.status)
+                                        || reject_http_error && !(200..300).contains(&response.status)
                                         || !embedded::allowed_from(
                                             &security_url,
                                             &response.final_url.to_string(),
@@ -568,8 +569,7 @@ impl NestedNavigation {
                     .is_some_and(|child| child.parent_post_source_is_current(source, agent.as_deref_mut())),
                 Some(PostSource::Sibling(source)) => {
                     let current = |doc: &Document| self.current(doc, source.node)
-                        && EmbeddedKind::of(doc, source.node)
-                            .is_some_and(|kind| kind.revision(doc, source.node) == source.revision);
+                        && source.owner.matches(doc, source.node);
                     let source_current = if let Some(engine) = agent.as_ref() {
                         current(&engine.host.doc.borrow())
                     } else {
@@ -587,36 +587,34 @@ impl NestedNavigation {
                 self.posts.remove(&result.node);
                 continue;
             };
-            let current = if let Some(engine) = agent.as_ref() {
-                let doc = engine.host.doc.borrow();
-                self.current(&doc, result.node)
-                    && EmbeddedKind::of(&doc, result.node)
-                        .is_some_and(|kind| kind.revision(&doc, result.node) == pending.revision)
+            let current = |doc: &Document| self.current(doc, result.node) && pending.owner.matches(doc, result.node);
+            let owner_current = if let Some(engine) = agent.as_ref() {
+                current(&engine.host.doc.borrow())
             } else {
-                self.current(document, result.node)
-                    && EmbeddedKind::of(document, result.node).is_some_and(|kind| {
-                        kind.revision(document, result.node) == pending.revision
-                    })
+                current(document)
             };
             let token_matches = Arc::ptr_eq(&child.token, &pending.token);
             let child_security = child.security_url.clone();
             let viewport_offset = child.viewport_offset;
+            let scripts = child.scripts;
+            let owner = pending.owner.clone();
             self.posts.remove(&result.node);
             let Some(response) = result.response else {
                 continue;
             };
-            if !current || !token_matches || !source_current
+            if !owner_current || !token_matches || !source_current
                 || !embedded::allowed_from(&child_security, &response.url)
                 || source_security.as_deref().is_some_and(|source| !embedded::allowed_from(source, &response.url))
             {
                 continue;
             }
-            let Some(kind) = EmbeddedKind::of(document, result.node) else {
-                continue;
+            let entry = match owner {
+                LiveSource::Resource(kind, _) => embedded::load_nested_post_response(document, security_url, kind, &response),
+                LiveSource::Iframe(_) => Some(embedded::frame_history_response(
+                    document, result.node, response, scripts, false,
+                )),
             };
-            if let Some(entry) =
-                embedded::load_nested_post_response(document, security_url, kind, &response)
-            {
+            if let Some(entry) = entry {
                 self.history.save_viewport_offset(result.node, viewport_offset);
                 if let Some(regions) = children.slots.get_mut(&result.node)
                     .and_then(|child| child.history_regions(agent.as_deref_mut()))
@@ -818,7 +816,7 @@ mod tests {
             PendingPost {
                 ticket: 2,
                 token: Arc::new(()),
-                revision,
+                owner: LiveSource::Resource(EmbeddedKind::Object, revision),
                 source: None,
             },
         );

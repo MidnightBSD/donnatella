@@ -2092,6 +2092,42 @@ pub(crate) fn load_nested_navigation(
     Some(child_history::Entry { response, url, state: None, viewport_offset: None, element_scroll: None, scroll_restoration: Default::default() })
 }
 
+/// Retain a frame navigation response after decoding it with that frame's policy.
+pub(crate) fn frame_history_response(
+    parent: &Document,
+    node: NodeId,
+    response: EmbeddedResponse,
+    scripts: crate::child_runtime::ScriptSettings,
+    network_get: bool,
+) -> child_history::Entry {
+    let inherited_encoding = parent.url.as_deref().filter(|_| !scripts.opaque_origin).map(|url| (url, parent.character_encoding));
+    let decoded = response.decode_markup(&response.content_type, inherited_encoding, scripts.enabled);
+    let margins = (parent.get_attribute(node, "marginwidth"), parent.get_attribute(node, "marginheight"));
+    let mut document = parse_embedded_document(
+        &decoded.text, &response.url, &response.url, &response.content_type, scripts.enabled, margins,
+    );
+    document.character_encoding = decoded.encoding;
+    document.initialize_preferred_stylesheet_set(response.default_style);
+    document.set_referrer_metadata(response.referrer_policy.map(|policy| policy.as_str().to_owned()), None);
+    child_history::Entry {
+        response: Arc::new(child_history::Response {
+            document,
+            markup: decoded.text.into(),
+            refresh_header: response.refresh_header,
+            inherited_origin: false,
+            blank_initiator: None,
+            network_get,
+            initial_blank: false,
+            navigation_image: None,
+        }),
+        url: response.url,
+        state: None,
+        viewport_offset: None,
+        element_scroll: None,
+        scroll_restoration: Default::default(),
+    }
+}
+
 /// Parse a completed POST response without reissuing its request.
 pub(crate) fn load_nested_post_response(
     parent: &Document, parent_security_url: &str, kind: EmbeddedKind,
@@ -2354,6 +2390,37 @@ mod tests {
             let mut escaped = response.clone(); escaped.url = "file:///tmp/secret".into();
             assert!(load_nested_post_response(&parent, "https://example.test/container", kind, &escaped).is_none());
         }
+    }
+
+    #[test]
+    fn iframe_post_history_retains_the_response_and_respects_disabled_scripts() {
+        let parent = donnatella_html::parse("<iframe sandbox marginwidth=9 marginheight=7></iframe>");
+        let iframe = parent.get_elements_by_tag_name("iframe")[0];
+        let entry = frame_history_response(
+            &parent,
+            iframe,
+            EmbeddedResponse {
+                url: "https://example.test/receipt".into(),
+                content_type: "text/html; charset=UTF-8".into(),
+                body: "<!doctype html><noscript><p id=receipt>Résumé</p></noscript>".as_bytes().to_vec(),
+                refresh_header: Some("10;url=/next".into()),
+                default_style: Some("Receipt".into()),
+                referrer_policy: Some(donnatella_net::ReferrerPolicy::NoReferrer),
+            },
+            crate::child_runtime::ScriptSettings::for_frame(true, Some("")),
+            false,
+        );
+        let response = &entry.response;
+        let document = &response.document;
+        assert!(!response.network_get);
+        assert!(!response.inherited_origin);
+        assert_eq!(entry.url, "https://example.test/receipt");
+        assert_eq!(document.url.as_deref(), Some(entry.url.as_str()));
+        assert_eq!(response.refresh_header.as_deref(), Some("10;url=/next"));
+        assert_eq!(document.preferred_stylesheet_set(), Some("Receipt"));
+        assert_eq!(document.referrer_policy(), Some("no-referrer"));
+        let message = document.get_element_by_id("receipt").unwrap();
+        assert_eq!(document.child_text_content(message), "Résumé");
     }
 
     #[test]

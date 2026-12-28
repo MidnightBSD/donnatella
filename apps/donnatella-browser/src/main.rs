@@ -5272,42 +5272,16 @@ fn reload_child(
             )
         } else {
             child_runtime::reload_response(&parent_security, &child_security, &reload.previous, Some(&client), &|_| None)
-                .map(|response| parse_frame_reload(&parent, node, response))
+                .map(|response| {
+                    let scripts = child_runtime::ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox"));
+                    embedded::frame_history_response(&parent, node, response, scripts, true)
+                })
         };
         let _ = worker.send(PageCmd::ChildReloaded(Box::new(reload)));
     });
     ChildGet::Document
 }
 
-fn parse_frame_reload(parent: &Document, node: NodeId, response: embedded::EmbeddedResponse) -> child_history::Entry {
-    let scripts = child_runtime::ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox"));
-    let inherited_encoding = parent.url.as_deref().filter(|_| !scripts.opaque_origin).map(|url| (url, parent.character_encoding));
-    let decoded = response.decode_markup(&response.content_type, inherited_encoding, scripts.enabled);
-    let margins = (parent.get_attribute(node, "marginwidth"), parent.get_attribute(node, "marginheight"));
-    let mut document = embedded::parse_embedded_document(
-        &decoded.text, &response.url, &response.url, &response.content_type, scripts.enabled, margins,
-    );
-    document.character_encoding = decoded.encoding;
-    document.initialize_preferred_stylesheet_set(response.default_style);
-    document.set_referrer_metadata(response.referrer_policy.map(|policy| policy.as_str().to_owned()), None);
-    child_history::Entry {
-        response: Arc::new(child_history::Response {
-            document,
-            markup: decoded.text.into(),
-            refresh_header: response.refresh_header,
-            inherited_origin: false,
-            blank_initiator: None,
-            network_get: true,
-            initial_blank: false,
-            navigation_image: None,
-        }),
-        url: response.url,
-        state: None,
-        viewport_offset: None,
-        element_scroll: None,
-        scroll_restoration: Default::default(),
-    }
-}
 
 fn finish_child_reload(
     parent: &Document,
@@ -5370,8 +5344,7 @@ fn traverse_child(
 
 fn nested_post_source_current(frame: &frames::FrameContent, source: &child_runtime::ParentPostSource) -> bool {
     let doc = &frame.document;
-    doc.is_live_node(source.node) && doc.is_connected(source.node)
-        && embedded::EmbeddedKind::of(doc, source.node).is_some_and(|kind| kind.revision(doc, source.node) == source.revision)
+    source.owner.matches(doc, source.node)
         && frame.nested.get(&source.node).is_some_and(|child| {
             embedded::LiveHop::from_presented(doc, source.node, child)
                 .is_some_and(|hop| Arc::ptr_eq(&hop.token, &source.token))

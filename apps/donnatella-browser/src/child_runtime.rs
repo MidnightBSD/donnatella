@@ -187,7 +187,7 @@ pub(crate) struct Navigation {
 pub(crate) struct ParentPostSource {
     pub(crate) node: NodeId,
     pub(crate) token: Arc<()>,
-    pub(crate) revision: u64,
+    pub(crate) owner: embedded::LiveSource,
     pub(crate) security_url: String,
 }
 
@@ -558,8 +558,7 @@ impl Child {
         self.document.with_engine(agent, |engine| {
             let doc = engine.host.doc.borrow();
             self.nested_navigation.current(&doc, source.node)
-                && embedded::EmbeddedKind::of(&doc, source.node)
-                    .is_some_and(|kind| kind.revision(&doc, source.node) == source.revision)
+                && source.owner.matches(&doc, source.node)
                 && self.embedded_objects.slots.get(&source.node)
                     .is_some_and(|child| Arc::ptr_eq(&child.token, &source.token))
         }).unwrap_or(false)
@@ -2261,38 +2260,43 @@ mod tests {
 
     #[test]
     fn nested_parent_post_source_validation_sees_mutation_before_the_next_paint() {
-        let origin = "https://example.test/";
-        let mut document = donnatella_html::parse("<iframe id=ancestor src=/parent></iframe>");
-        document.set_url(Some(origin.to_owned()));
-        let ancestor = document.get_element_by_id("ancestor").unwrap();
-        let mut engine = JsEngine::new(document).unwrap();
-        let fetch = |url: &str| {
-            let markup = match url.strip_prefix(origin).unwrap() {
-                "parent" => "<embed id=sender src=/sender width=70 height=60>",
-                "sender" => "<p>Submitting child</p>",
-                _ => panic!("unexpected resource {url}"),
+        for markup in [
+            "<embed id=sender src=/sender width=70 height=60>",
+            "<iframe id=sender src=/sender width=70 height=60></iframe>",
+        ] {
+            let origin = "https://example.test/";
+            let mut document = donnatella_html::parse("<iframe id=ancestor src=/parent></iframe>");
+            document.set_url(Some(origin.to_owned()));
+            let ancestor = document.get_element_by_id("ancestor").unwrap();
+            let mut engine = JsEngine::new(document).unwrap();
+            let fetch = |url: &str| {
+                let markup = match url.strip_prefix(origin).unwrap() {
+                    "parent" => markup,
+                    "sender" => "<p>Submitting child</p>",
+                    _ => panic!("unexpected resource {url}"),
+                };
+                Some(EmbeddedResponse {
+                    url: url.to_owned(), content_type: "text/html".into(), body: markup.as_bytes().to_vec(),
+                    refresh_header: None, default_style: None, referrer_policy: None,
+                })
             };
-            Some(EmbeddedResponse {
-                url: url.to_owned(), content_type: "text/html".into(), body: markup.as_bytes().to_vec(),
-                refresh_header: None, default_style: None, referrer_policy: None,
-            })
-        };
-        let mut children = ChildDocuments::default();
-        let displayed = children.render_with_agent(
-            ancestor, 0, None, Source::Url("https://example.test/parent"), origin, None,
-            ScriptSettings::for_frame(true, None), [200, 120], (None, None), &fetch, &|_| None, Some(&mut engine),
-        ).unwrap();
-        let sender = displayed.document.get_element_by_id("sender").unwrap();
-        let source = ParentPostSource {
-            node: sender, revision: displayed.document.embed_resource_revision(sender),
-            token: displayed.nested[&sender].document_token.clone(), security_url: origin.to_owned(),
-        };
-        assert!(children.parent_post_source_is_current(ancestor, &displayed.document_token, &source, &mut engine));
-        children.slots.get_mut(&ancestor).unwrap().document.with_engine(Some(&mut engine), |engine| {
-            engine.host.doc.borrow_mut().set_attribute(sender, "src", "/replacement");
-        }).unwrap();
-        assert_eq!(displayed.document.content_attribute(sender, "src"), Some("/sender"));
-        assert!(!children.parent_post_source_is_current(ancestor, &displayed.document_token, &source, &mut engine));
+            let mut children = ChildDocuments::default();
+            let displayed = children.render_with_agent(
+                ancestor, 0, None, Source::Url("https://example.test/parent"), origin, None,
+                ScriptSettings::for_frame(true, None), [200, 120], (None, None), &fetch, &|_| None, Some(&mut engine),
+            ).unwrap();
+            let sender = displayed.document.get_element_by_id("sender").unwrap();
+            let source = ParentPostSource {
+                node: sender, owner: embedded::LiveSource::of(&displayed.document, sender).unwrap(),
+                token: displayed.nested[&sender].document_token.clone(), security_url: origin.to_owned(),
+            };
+            assert!(children.parent_post_source_is_current(ancestor, &displayed.document_token, &source, &mut engine));
+            children.slots.get_mut(&ancestor).unwrap().document.with_engine(Some(&mut engine), |engine| {
+                engine.host.doc.borrow_mut().set_attribute(sender, "src", "/replacement");
+            }).unwrap();
+            assert_eq!(displayed.document.content_attribute(sender, "src"), Some("/sender"));
+            assert!(!children.parent_post_source_is_current(ancestor, &displayed.document_token, &source, &mut engine));
+        }
     }
 
     #[test]
