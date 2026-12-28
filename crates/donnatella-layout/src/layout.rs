@@ -4081,17 +4081,35 @@ fn layout_table_f(
         }
     }
 
+    // Resolve definite column constraints for an intrinsically sized table.
+    // Percentage constraints have no definite basis during this pass.
+    let column_widths: Vec<_> = b.col_widths.iter().enumerate().map(|(index, &width)| {
+        let Some(style) = b.table_columns.get(index).and_then(|column| {
+            column.column.as_ref().or(column.group.as_ref())
+        }).map(|style| &style.props) else { return width };
+        if specified.is_some() || width.has_percent() || (style.min_width.is_none() && style.max_width.is_none()) {
+            return width;
+        }
+        let definite = |length: Option<Length>| length.filter(|value| *value != Length::Auto && !value.has_percent())
+            .map(|value| l.resolve_len(&value, style, None).max(0.0));
+        let minimum = definite(style.min_width).unwrap_or(0.0);
+        let maximum = definite(style.max_width).unwrap_or(f64::INFINITY);
+        let preferred = if width == Length::Auto { 0.0 } else { l.resolve_len(&width, style, None).max(0.0) };
+        let constrained = preferred.min(maximum).max(minimum);
+        if constrained > 0.0 { Length::Px(constrained) } else { Length::Auto }
+    }).collect();
+
     // A definite positive explicit column can extend the grid beyond the
     // cells present in the rows. Percentage and zero-sized trailing tracks
     // do not establish an intrinsic grid extent.
-    for (index, width) in b.col_widths.iter().enumerate() {
+    for (index, width) in column_widths.iter().enumerate() {
         if *width == Length::Auto || width.has_percent() { continue; }
         let style = b.table_columns.get(index).and_then(|column| {
             column.column.as_ref().or(column.group.as_ref())
         }).map_or(&props, |style| &style.props);
-        // Constrained column min/max widths need a separate sizing pass;
-        // do not add tracks whose actual width cannot yet honor them.
-        if style.min_width.is_some() || style.max_width.is_some() { continue; }
+        // Explicitly sized tables need a separate constraint pass before
+        // their extra tracks can honor min/max widths.
+        if specified.is_some() && (style.min_width.is_some() || style.max_width.is_some()) { continue; }
         if l.resolve_len(width, style, None) > 0.0 { ncols = ncols.max(index + 1); }
     }
 
@@ -4186,7 +4204,7 @@ fn layout_table_f(
             (absolute, resolved - absolute)
         };
         let mut widths = vec![None; ncols];
-        for (track, &width) in widths.iter_mut().zip(&b.col_widths) {
+        for (track, &width) in widths.iter_mut().zip(&column_widths) {
             if width != Length::Auto {
                 let resolved = l.resolve_len(&width, &props, Some(col_space)).max(0.0);
                 *track = Some(hint(width, &props, resolved));
@@ -4375,7 +4393,7 @@ fn layout_table_f(
             }
         }
         if specified.is_none() {
-            for ((preferred, minimum), &width) in pref.iter_mut().zip(&mut minw).zip(&b.col_widths) {
+            for ((preferred, minimum), &width) in pref.iter_mut().zip(&mut minw).zip(&column_widths) {
                 if width != Length::Auto && !width.has_percent() {
                     let width = l.resolve_len(&width, &props, None);
                     *preferred = preferred.max(width);
@@ -4400,9 +4418,16 @@ fn layout_table_f(
             (None, None) => preferred.min(available),
         };
         let mut col_w = vec![None; ncols];
-        for (track, &width) in col_w.iter_mut().zip(&b.col_widths) {
+        for (index, (track, &width)) in col_w.iter_mut().zip(&column_widths).enumerate() {
             if width != Length::Auto {
-                *track = Some(l.resolve_len(&width, &props, Some(col_space)).min(col_space));
+                let mut used = l.resolve_len(&width, &props, Some(col_space)).min(col_space);
+                let constrained = b.table_columns.get(index).and_then(|column| {
+                    column.column.as_ref().or(column.group.as_ref())
+                }).is_some_and(|style| style.props.min_width.is_some() || style.props.max_width.is_some());
+                if specified.is_none() && constrained && !width.has_percent() {
+                    used = used.max(minw[index]);
+                }
+                *track = Some(used);
             }
         }
         let mut cols = vec![0.0f64; ncols];

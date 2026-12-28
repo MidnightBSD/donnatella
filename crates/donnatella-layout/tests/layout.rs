@@ -4644,7 +4644,7 @@ fn table_definite_trailing_columns_create_grid_tracks() {
         ("<col span=4 style='width:100px'>", true, 450.0),
         ("<col style='width:100px'><col style='width:100px'><col style='width:50%'><col style='width:0'>", false, 230.0),
         ("<col style='width:100px'><col style='width:100px'><col style='width:100px;max-width:0'><col style='width:100px;max-width:0'>", false, 230.0),
-        ("<col style='width:100px'><col style='width:100px'><col style='width:100px;max-width:40px'><col style='width:100px;max-width:40px'>", false, 230.0),
+        ("<col style='width:100px'><col style='width:100px'><col style='width:100px;max-width:40px'><col style='width:100px;max-width:40px'>", false, 330.0),
     ] {
         for dir in ["ltr", "rtl"] {
             let html = format!("<table id=t dir={dir} cellspacing=10>{columns}<tr><td id=a>1</td><td>2</td></tr></table>");
@@ -4656,6 +4656,33 @@ fn table_definite_trailing_columns_create_grid_tracks() {
             if extra && dir == "rtl" { assert!((cell.x - table.x - 340.0).abs() < 0.01, "RTL starts at the rightmost track"); }
         }
     }
+}
+
+#[test]
+fn definite_column_min_max_constrain_intrinsic_grid_tracks() {
+    for (style, separate, collapsed) in [
+        ("width:100px;max-width:40px", 210.0, 160.0),
+        ("min-width:100px;max-width:0", 450.0, 400.0),
+        ("width:100px;max-width:0", 46.0, 16.0),
+        ("width:100px;max-width:10%", 450.0, 400.0),
+    ] {
+        for (collapse, expected) in [("separate", separate), ("collapse", collapsed)] {
+            let html = format!("<!doctype html><table id=t><col span=4 style='{style}'><tr><td>1</td><td>2</td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let css = format!("body,table {{margin:0}} table {{border-collapse:{collapse};border-spacing:10px}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            assert_eq!(table.width, expected, "{style} {collapse}");
+        }
+    }
+
+    let doc = donnatella_html::parse("<!doctype html><table id=t><col span=2 style='width:100px;max-width:40px'><tr><td id=c>MMMMMMMMMM</td><td>x</td></tr></table>");
+    let css = "body,table {margin:0} table {border-spacing:0} td {padding:0}";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+    assert_eq!(cell.width, 80.0, "unbreakable content sets the first column minimum");
+    assert_eq!(table.width, 120.0, "the other constrained column remains 40px");
 }
 
 #[test]
