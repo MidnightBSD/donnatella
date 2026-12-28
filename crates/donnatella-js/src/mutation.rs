@@ -112,6 +112,15 @@ fn take(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
                 siblings = [previous, next];
                 "childList"
             }
+            MutationKind::ChildrenRemoved { children } => {
+                for child in children.into_iter().filter(|&child| live(child)) {
+                    removed.push(element_obj(host, child, ctx)?.into());
+                }
+                if removed.is_empty() {
+                    continue;
+                }
+                "childList"
+            }
             MutationKind::Attribute { name, namespace, old: value } => {
                 let uri = namespace.map(|namespace| match namespace {
                     Namespace::Html => "http://www.w3.org/1999/xhtml".into(),

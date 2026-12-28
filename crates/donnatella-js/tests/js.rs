@@ -939,6 +939,29 @@ fn document_open_supports_detached_documents_and_empty_implicit_writes() {
 }
 
 #[test]
+fn document_open_reports_one_mutation_with_old_children_in_order() {
+    let mut engine = engine_with("<!-- first --><!doctype html><body><p>child</p>");
+    engine.eval(r#"
+        const previous = [...document.childNodes];
+        const records = [];
+        const observer = new MutationObserver(changes => records.push(...changes));
+        observer.observe(document, {childList: true, subtree: true});
+        document.open();
+        document.open();
+    "#).unwrap();
+    engine.pump_timers().unwrap();
+    let result = engine.eval(r#"
+        const [record] = records;
+        previous.length === 3 && records.length === 1 && record.target === document &&
+            record.type === 'childList' && record.addedNodes.length === 0 &&
+            record.previousSibling === null && record.nextSibling === null &&
+            record.removedNodes.length === previous.length &&
+            previous.every((node, index) => record.removedNodes[index] === node && !node.isConnected)
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
 fn document_close_waits_for_external_input_and_preserves_its_insertion_point() {
     let mut doc = donnatella_html::parse("<!doctype html><body><p>original</p>");
     doc.set_url(Some("https://example.test/page".into()));

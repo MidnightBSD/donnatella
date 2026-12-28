@@ -841,11 +841,11 @@ impl Document {
     /// Detach `child` from its current parent, if any.
     pub fn detach(&mut self, child: NodeId) {
         let radios = self.radio_groups_before_tree_change(child);
-        self.detach_node(child, true);
+        self.detach_node(child, true, false);
         self.reconcile_radio_groups(radios);
     }
 
-    fn detach_node(&mut self, child: NodeId, update_selection: bool) {
+    fn detach_node(&mut self, child: NodeId, update_selection: bool, suppress_observers: bool) {
         self.touch_tree();
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
@@ -879,7 +879,9 @@ impl Document {
             self.record_text_track_change(p, child, false);
             let slots = self.snapshot_slot_tree_change(child, [p]);
             self.reset_split_parser_form_owners(child);
-            self.log_child(p, child, false);
+            if !suppress_observers {
+                self.log_child(p, child, false);
+            }
             if let Some(pos) = self.arena[p as usize].children.iter().rposition(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
                 self.textarea_children_changed(p);
@@ -913,7 +915,10 @@ impl Document {
         let radios = self.radio_groups_before_tree_change(parent);
         let select = children.iter().find_map(|&child| self.select_affected_by_option_subtree(child));
         for &child in &children {
-            self.detach_node(child, false);
+            self.detach_node(child, false, true);
+        }
+        if !children.is_empty() {
+            self.log_mutation(parent, |_| crate::MutationKind::ChildrenRemoved { children: children.clone() });
         }
         self.reconcile_radio_groups(radios);
         if let Some(select) = select {
@@ -939,7 +944,7 @@ impl Document {
             }
             std::cmp::Ordering::Less => {
                 for &option in options[length..].iter().rev() {
-                    self.detach_node(option, false);
+                    self.detach_node(option, false, false);
                 }
             }
             _ => return,
@@ -962,7 +967,7 @@ impl Document {
             Some(node) if node == option => self.next_sibling(node),
             next => next,
         };
-        self.detach_node(old, false);
+        self.detach_node(old, false, false);
         self.insert_before(parent, option, next);
         self.normalize_select(select);
         self.selectedcontent_options_inserted(select);
@@ -982,7 +987,7 @@ impl Document {
         }
         let radios = self.radio_groups_before_tree_change(child);
         let old_select = self.select_affected_by_option_subtree(child);
-        self.detach_node(child, false);
+        self.detach_node(child, false, false);
         self.insert_child_with_slots(parent, child, None);
         self.prune_past_form_names();
         self.textarea_children_changed(parent);
@@ -1039,7 +1044,7 @@ impl Document {
         }
         let radios = self.radio_groups_before_tree_change(child);
         let old_select = self.select_affected_by_option_subtree(child);
-        self.detach_node(child, false);
+        self.detach_node(child, false, false);
         self.insert_child_with_slots(parent, child, ref_node);
         if let Some(form) = parser_form {
             self.associate_parser_form(child, form);

@@ -9,6 +9,8 @@ const MAX_LOG: usize = 100_000;
 pub enum MutationKind {
     /// One child was added or removed, between these siblings.
     ChildList { child: NodeId, added: bool, previous: Option<NodeId>, next: Option<NodeId> },
+    /// A replace-all operation removed the target's children in tree order.
+    ChildrenRemoved { children: Vec<NodeId> },
     Attribute { name: String, namespace: Option<Namespace>, old: Option<String> },
     CharacterData { old: String },
 }
