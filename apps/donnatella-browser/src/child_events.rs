@@ -37,7 +37,15 @@ pub(crate) struct NestedFocus {
     pub sequential: bool,
 }
 
+pub(crate) struct NestedValidation {
+    pub path: Vec<crate::embedded::LiveHop>,
+    pub node: NodeId,
+    pub revision: u64,
+    pub document: Document,
+}
+
 pub(crate) enum NestedPicker {
+    Validation { node: NodeId, revision: u64, document: Document },
     Select { node: NodeId, choices: Vec<crate::forms::SelectOption>, multiple: bool },
     Color { node: NodeId, color: donnatella_css::Color, alpha: bool },
     Files { node: NodeId, accept: Option<String>, multiple: bool },
@@ -47,6 +55,7 @@ pub(crate) enum NestedPicker {
 
 #[derive(Clone, Copy)]
 pub(crate) enum PickerControl {
+    Validation { node: NodeId },
     Select { node: NodeId, multiple: bool },
     Color { node: NodeId, alpha: bool },
     Files { node: NodeId, multiple: bool },
@@ -57,6 +66,7 @@ pub(crate) enum PickerControl {
 impl NestedPicker {
     pub(crate) fn control(&self) -> PickerControl {
         match *self {
+            Self::Validation { node, .. } => PickerControl::Validation { node },
             Self::Select { node, multiple, .. } => PickerControl::Select { node, multiple },
             Self::Color { node, alpha, .. } => PickerControl::Color { node, alpha },
             Self::Files { node, multiple, .. } => PickerControl::Files { node, multiple },
@@ -69,10 +79,11 @@ impl NestedPicker {
 impl PickerControl {
     pub(crate) fn is_current(self, doc: &Document) -> bool {
         let node = match self {
-            Self::Select { node, .. } | Self::Color { node, .. }
+            Self::Validation { node } | Self::Select { node, .. } | Self::Color { node, .. }
             | Self::Files { node, .. } | Self::Temporal { node, .. } | Self::Datalist { node } => node,
         };
         interactive(doc, node) && !is_disabled(doc, node) && match self {
+            Self::Validation { .. } => doc.control_validation_fails(node),
             Self::Select { multiple, .. } => doc.is_html_element(node, "select")
                 && doc.has_attribute(node, "multiple") == multiple,
             Self::Color { alpha, .. } => doc.is_input_type(node, "color")

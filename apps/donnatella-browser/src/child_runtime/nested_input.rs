@@ -166,7 +166,11 @@ fn interact_in_child(
                         fragment_changed = leaf.navigate_static_fragment(&fragment, Some(engine));
                     }
                     _ => {
-                        picker = take_picker(&mut effect).or_else(|| {
+                        picker = if let Effect::Control(ControlAction::Validation { node }) = &effect {
+                            let (revision, document) = output.validation_snapshot.take()
+                                .unwrap_or_else(|| (result.revision, result.document.clone()));
+                            Some(NestedPicker::Validation { node: *node, revision, document })
+                        } else { take_picker(&mut effect) }.or_else(|| {
                             let (node, initial, require_focus) = match effect {
                                 Effect::Control(ControlAction::Suggestions { node })
                                     if scripted =>
@@ -874,12 +878,23 @@ mod tests {
             bounds[0] + point[0] * bounds[2] / f64::from(snapshot.image.width),
             bounds[1] + point[1] * bounds[3] / f64::from(snapshot.image.height),
         ];
-        let displayed = snapshot.into_frame(FrameSlot {
+        let mut displayed = snapshot.into_frame(FrameSlot {
             node: frame,
             name: None,
             src: None,
             bounds,
         });
+        let (leaf_document, revision) = {
+            let (leaf, _) = displayed.live_leaf_at(&target.path, None).unwrap();
+            (leaf.document.clone(), leaf.runtime.as_ref().unwrap().revision)
+        };
+        assert!(displayed.install_live_leaf_snapshot(&target.path, revision + 1, leaf_document.clone()));
+        assert!(!displayed.install_live_leaf_snapshot(&target.path, revision, leaf_document.clone()),
+            "an older feedback snapshot must not overwrite newer leaf state");
+        let mut stale_path = target.path.clone();
+        stale_path.last_mut().unwrap().token = Arc::new(());
+        assert!(!displayed.install_live_leaf_snapshot(&stale_path, revision + 2, leaf_document),
+            "a replaced leaf token must reject feedback");
         let projected_anchor = displayed.live_control_anchor(&target.path, select).unwrap();
         assert!((projected_anchor[0] - anchor[0]).abs() < 0.01);
         assert!((projected_anchor[1] - anchor[1]).abs() < 0.01);

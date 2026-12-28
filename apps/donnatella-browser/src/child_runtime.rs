@@ -518,7 +518,8 @@ impl Child {
             let validation = engine.take_validation_feedback().map(|node| {
                 validation_snapshot = Some((self.events.revision, engine.host.doc.borrow().clone()));
                 crate::ControlAction::Validation { node }
-            });
+            }).or_else(|| self.nested_navigation.take_validation(&engine.host.doc.borrow(), &self.embedded_objects)
+                .map(crate::ControlAction::NestedValidation));
             let parent_request = match self.nested_navigation.take_parent_request(
                 &engine.host.doc.borrow(), &self.embedded_objects,
             ) {

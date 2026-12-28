@@ -1360,6 +1360,31 @@ impl FrameContent {
         Some((leaf?, point))
     }
 
+    /// Install a newer leaf snapshot only while every embedding hop remains live.
+    pub(crate) fn install_live_leaf_snapshot(
+        &mut self, path: &[crate::embedded::LiveHop], revision: u64, document: Document,
+    ) -> bool {
+        fn install(doc: &Document, nested: &mut HashMap<NodeId, crate::embedded::EmbeddedDocument>,
+            path: &[crate::embedded::LiveHop], revision: u64, mut document: Document) -> bool {
+            let Some((hop, rest)) = path.split_first() else { return false };
+            let Some(child) = nested.get_mut(&hop.node) else { return false };
+            if crate::embedded::LiveHop::from_presented(doc, hop.node, child)
+                .is_none_or(|current| !Arc::ptr_eq(&current.token, &hop.token)) { return false; }
+            if !rest.is_empty() { return install(&child.document, &mut child.nested, rest, revision, document); }
+            let Some(runtime) = child.runtime.as_mut() else { return false };
+            if revision < runtime.revision { return false; }
+            if child.document.url.as_deref().zip(document.url.as_deref())
+                .is_some_and(|(current, worker)| crate::fragment::same_document(current, worker)) {
+                document.set_url(child.document.url.clone());
+            }
+            child.base_url = crate::embedded::document_base_url(&document);
+            child.document = document;
+            runtime.revision = revision;
+            true
+        }
+        install(&self.document, &mut self.nested, path, revision, document)
+    }
+
     pub(crate) fn live_control_anchor(&self, path: &[crate::embedded::LiveHop], node: NodeId) -> Option<[f64; 2]> {
         let (leaf, _) = self.live_leaf_at(path, None)?;
         let control = crate::control_box(&leaf.tree.root, node)?;

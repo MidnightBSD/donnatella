@@ -138,11 +138,10 @@ Supported:
 - `submit` event with `submitter`, `requestSubmit()`, `submit()`, `method=dialog`, `FormData` and the `formdata` event.
 - Submissions use the selected `accept-charset` or document encoding, including the encoding name in hidden `_charset_` controls. HTML4 and XHTML accept comma-separated encoding lists. `new FormData(form)` uses UTF-8 for `_charset_`.
 - `form.elements`, `document.forms`, `labels`, `RadioNodeList`, named access; form ownership set by the parser survives table foster placement and moves.
-- Constraint validation: required, custom errors, email/URL type, user-edited text length, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors. Interactive validation focuses an uncanceled invalid control and shows a browser prompt for top-level and direct-child controls.
+- Constraint validation: required, custom errors, email/URL type, user-edited text length, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors. Interactive validation focuses an uncanceled invalid control and shows a browser prompt in top-level and live embedded documents.
 
 Gaps:
 
-- Interactive validation feedback is not presented for controls in deeper nested object/embed documents.
 - `FormData` cannot preserve unpaired UTF-16 surrogates.
 - Synthetic mouse coordinates on image submitters and submitter reassociation during submission are not handled.
 - POST is sent over HTTP/1.x only. A GET into an embedded target may be re-fetched on relayout.

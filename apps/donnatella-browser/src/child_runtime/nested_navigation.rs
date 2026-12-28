@@ -21,6 +21,7 @@ pub(super) struct NestedNavigation {
     revisions: HashMap<NodeId, u64>,
     context_names: HashMap<NodeId, Option<String>>,
     parent_request: Option<ParentRequest>,
+    validation: Option<crate::child_events::NestedValidation>,
     posts: HashMap<NodeId, PendingPost>,
     completed_posts: Arc<Mutex<Vec<CompletedPost>>>,
     next_post: u64,
@@ -86,7 +87,15 @@ impl NestedNavigation {
         self.context_names.get(&node).and_then(Option::as_deref)
     }
 
-    pub(super) fn has_parent_request(&self) -> bool { self.parent_request.is_some() }
+    pub(super) fn has_parent_request(&self) -> bool { self.parent_request.is_some() || self.validation.is_some() }
+
+    pub(super) fn take_validation(&mut self, document: &Document, children: &ChildDocuments) -> Option<crate::child_events::NestedValidation> {
+        let validation = self.validation.take()?;
+        let hop = validation.path.first()?;
+        (self.current(document, hop.node) && hop.matches(document)
+            && children.slots.get(&hop.node).is_some_and(|child| Arc::ptr_eq(&child.token, &hop.token)))
+            .then_some(validation)
+    }
 
     pub(super) fn queue_parent_request(&mut self, node: NodeId, token: Arc<()>, request: NavigationRequest) {
         self.parent_request = Some(ParentRequest { node, token, payload: ParentPayload::Get(request) });
@@ -239,6 +248,23 @@ impl NestedNavigation {
                     .is_some_and(|child| Arc::ptr_eq(&child.token, &navigation.token))
             {
                 continue;
+            }
+            if navigation.output.request.is_none() && matches!(&navigation.output.action,
+                Some(ControlAction::Validation { .. } | ControlAction::NestedValidation(_))) {
+                let action = navigation.output.action.take().expect("validation action checked");
+                let current_doc = agent.as_ref().map_or_else(|| document.clone(), |engine| engine.host.doc.borrow().clone());
+                if let Some(hop) = crate::embedded::LiveHop::from_runtime(&current_doc, node, navigation.token.clone()) {
+                    let validation = match action {
+                        ControlAction::Validation { node } => navigation.output.validation_snapshot.take()
+                            .map(|(revision, document)| crate::child_events::NestedValidation { path: vec![hop], node, revision, document }),
+                        ControlAction::NestedValidation(mut validation) => {
+                            validation.path.insert(0, hop);
+                            Some(validation)
+                        }
+                        _ => None,
+                    };
+                    if validation.is_some() { self.validation = validation; changed = true; }
+                }
             }
             let mut post_source = None;
             if navigation.output.request.is_none() && navigation.output.action.is_none() {

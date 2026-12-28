@@ -987,6 +987,19 @@ fn build_ui(app: &Application) {
                                 navigate_child_request(&tab.page, target.source, post.request, &status, None, Some(post.source));
                             }
                             if let Some(action) = output.action.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
+                                let action = match action {
+                                    ControlAction::NestedValidation(validation) => {
+                                        let outer_resource = with_document(&tab.page, |doc| {
+                                            embedded::EmbeddedKind::of(doc, target.source.node()).map(|kind| kind.revision(doc, target.source.node()))
+                                        }).flatten();
+                                        let nested = child_events::NestedTarget { outer: target.clone(), outer_resource, path: validation.path };
+                                        show_nested_picker(&tab, navigation, nested,
+                                            child_events::NestedPicker::Validation { node: validation.node, revision: validation.revision, document: validation.document }, &status);
+                                        None
+                                    }
+                                    action => Some(action),
+                                };
+                                if let Some(action) = action {
                                 let current = if matches!(&action, ControlAction::Validation { .. }) {
                                     output.validation_snapshot.is_some_and(|(revision, mut document)| {
                                         let page = tab.page.borrow();
@@ -1004,6 +1017,7 @@ fn build_ui(app: &Application) {
                                     })
                                 } else { true };
                                 if current { perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status); }
+                                }
                             }
                         }
                     }
@@ -4270,6 +4284,7 @@ enum ControlAction {
     Download(downloads::Request),
     Refresh,
     Validation { node: NodeId },
+    NestedValidation(child_events::NestedValidation),
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
     Suggestions { node: NodeId },
     TemporalPicker { node: NodeId, kind: TemporalInputKind, value: String },
@@ -4373,7 +4388,7 @@ fn perform_control_action(
     status: &Label,
 ) {
     match action {
-        ControlAction::None => {}
+        ControlAction::None | ControlAction::NestedValidation(_) => {}
         ControlAction::Blocked(reason) => status.set_label(reason),
         ControlAction::Validation { node } => {
             let message = with_document(page, |doc| {
@@ -5715,6 +5730,47 @@ fn show_nested_picker(
 ) {
     use child_events::{Action, NestedPicker};
 
+    if let NestedPicker::Validation { node, revision, document } = picker {
+        let source = target.outer.source;
+        let owner = source.node();
+        let valid = with_document(&tab.page, |doc| {
+            target.outer.host.resolve(doc) == Some(owner)
+                && embedded::EmbeddedKind::of(doc, owner).map(|kind| kind.revision(doc, owner)) == target.outer_resource
+                && doc.dialog_allows_interaction(owner) && disclosure_visible(doc, owner)
+        }).unwrap_or(false);
+        if !valid || tab.page.borrow().navigation_seq != navigation { return; }
+        let details = {
+            let page = tab.page.borrow();
+            let mut state = page.child_frames(source).lock().unwrap();
+            let Some(frame) = state.child(owner).filter(|frame| state.child_was_presented(frame)
+                && Arc::ptr_eq(&frame.document_token, &target.outer.token)) else { return };
+            let _ = frame;
+            let Some(frame) = state.child_mut(owner) else { return };
+            if !frame.install_live_leaf_snapshot(&target.path, revision, document) { return; }
+            let Some((leaf, _)) = frame.live_leaf_at(&target.path, None) else { return };
+            if !(child_events::PickerControl::Validation { node }).is_current(&leaf.document) { return; }
+            let message = leaf.document.validation_message(node);
+            let Some((rect, offsets)) = embedded::plan_focus_reveal(&frame.document, &frame.tree, &frame.nested, &target.path, node) else { return };
+            let _ = frame;
+            let surfaces = frame_scroll::repaint(&mut state, owner, frame_scroll::Motion::Reveal(rect));
+            let Some(frame) = state.child(owner) else { return };
+            let [left, top, width, height] = frame.slot.bounds;
+            let sx = width / f64::from(frame.image.width);
+            let sy = height / f64::from(frame.image.height);
+            let anchor = [left + (rect.0 + rect.2 / 2.0 - frame.offset[0]) * sx,
+                top + (rect.1 + rect.3 - frame.offset[1]) * sy];
+            (message, anchor, offsets, surfaces)
+        };
+        set_frame_focus(&tab.page, &tab.webview, Some(source));
+        clear_nested_focus(&tab.page);
+        tab.page.borrow_mut().nested_focus = Some(child_events::NestedFocus { target: target.clone(), node, sequential: true });
+        send_nested_input(&tab.page, target, child_events::Action::FocusReveal { node, offsets: details.2 }, None);
+        show_frame_repaint(&tab.webview, details.3);
+        status.set_label(&details.0);
+        form_widgets::show_validation(&tab.webview, details.1[0], details.1[1], &details.0);
+        tab.webview.queue_draw();
+        return;
+    }
     if let NestedPicker::Datalist { node, suggestions, initial, require_focus } = picker {
         show_nested_datalist(tab, navigation, target, node, suggestions, initial, require_focus);
         return;
@@ -5768,7 +5824,7 @@ fn show_nested_picker(
                 dispatch(Ok(Action::Temporal { node, kind, value }))
             });
         }
-        NestedPicker::Datalist { .. } => unreachable!("datalist uses its own popup callbacks"),
+        NestedPicker::Datalist { .. } | NestedPicker::Validation { .. } => unreachable!("handled above"),
     }
 }
 

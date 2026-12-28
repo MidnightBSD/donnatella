@@ -45,6 +45,12 @@ pub(crate) struct LiveHop {
 }
 
 impl LiveHop {
+    pub(crate) fn from_runtime(doc: &Document, node: NodeId, token: Arc<()>) -> Option<Self> {
+        let kind = EmbeddedKind::of(doc, node)?;
+        let hop = Self { node, kind, revision: kind.revision(doc, node), token };
+        hop.matches(doc).then_some(hop)
+    }
+
     pub(crate) fn from_presented(doc: &Document, node: NodeId, child: &EmbeddedDocument) -> Option<Self> {
         let kind = EmbeddedKind::of(doc, node)?;
         let revision = kind.revision(doc, node);
