@@ -474,7 +474,7 @@ pub(crate) fn ensure_initial_frame(
         })
     };
     let mut doc = donnatella_html::parse_document_with_scripting(
-        "<!doctype html><html><head></head><body></body></html>",
+        "",
         scripting_enabled && permits("allow-scripts"),
     );
     let fallback = initialization
@@ -1126,6 +1126,10 @@ mod tests {
                 window.initialScriptRan === undefined && parser.contentDocument.baseURI === 'https://example.test/original/' &&
                 parser.contentDocument.location.toString() === 'about:blank?initial#target' &&
                 liveDocument.baseURI === 'https://example.test/second/' &&
+                liveDocument.doctype === null && liveDocument.compatMode === 'BackCompat' &&
+                liveDocument.childNodes.length === 1 && liveDocument.firstChild === liveDocument.documentElement &&
+                liveDocument.head.parentNode === liveDocument.documentElement &&
+                liveDocument.body.parentNode === liveDocument.documentElement &&
                 liveDocument.readyState === 'complete' && liveDocument.defaultView === liveWindow;
             frame.remove();
             const retired = liveWindow.closed && liveDocument.defaultView === null &&

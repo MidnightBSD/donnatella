@@ -325,7 +325,7 @@ impl Child {
                     )
                 } else if let Source::InitialBlank { inherited_base } = source {
                     (
-                        Arc::from("<!doctype html><html><body></body></html>"),
+                        Arc::from(""),
                         "about:blank",
                         inherited_base,
                         "text/html",
