@@ -30,6 +30,27 @@ fn search_and_hgroup_are_blocks_with_overridable_ua_styles() {
 }
 
 #[test]
+fn pre_wrap_attribute_soft_wraps_preserved_text_and_respects_author_css() {
+    let markup = "<body><pre id='sample' wrap='false'>alpha  beta gamma\nend</pre></body>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");
+    for doc in [
+        donnatella_html::parse(markup),
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ] {
+        let node = doc.get_element_by_id("sample").unwrap();
+        let css = "body, pre { margin: 0 } pre { width: 70px }";
+        let wrapped = build_and_layout(&doc, css, 180.0, &MockMetrics);
+        let unwrapped = build_and_layout(&doc, &format!("{css} * {{ white-space: pre }}"), 180.0, &MockMetrics);
+        let wrapped = find(&wrapped.root, &|b| b.element == Some(node)).unwrap();
+        let unwrapped = find(&unwrapped.root, &|b| b.element == Some(node)).unwrap();
+        assert!(wrapped.height > unwrapped.height);
+        assert_eq!(wrapped.props.white_space, donnatella_layout::box_tree::WhiteSpace::PreWrap);
+        assert_eq!(unwrapped.props.white_space, donnatella_layout::box_tree::WhiteSpace::Pre);
+    }
+}
+
+#[test]
 fn dormant_object_declarations_hide_fallback_and_skip_counters_in_legacy_modes() {
     let content = concat!(
         "<body><object id='preview' declare='declare'><span>fallback</span></object>",

@@ -1252,7 +1252,7 @@ fn apply_table_alignment_defaults(
 
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "min-width"
-        | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align")
+        | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align" | "white-space")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
