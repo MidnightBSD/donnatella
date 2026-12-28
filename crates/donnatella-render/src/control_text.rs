@@ -58,7 +58,8 @@ impl LabelLayout {
             (border[1] + padding[1]).max(4.0)
         };
         let width = (w - start - end).max(0.0);
-        if textarea {
+        let wraps = textarea && control.props.white_space.wraps();
+        if wraps {
             layout.set_width((width * f64::from(SCALE)) as i32);
             layout.set_wrap(pango::WrapMode::WordChar);
         }
@@ -89,8 +90,9 @@ impl LabelLayout {
                 // Keep the last selected line visible for long values.
                 let bottom = origin[1] + pixels(cursor.y() + cursor.height());
                 origin[1] -= (bottom - (clip_y + clip_height)).max(0.0);
-            } else {
-                // Leave one pixel for an insertion caret at the field edge.
+            }
+            if !wraps {
+                // Leave one pixel for an insertion caret at the control edge.
                 origin[0] -= (pixels(cursor.x()) - (width - 1.0).max(0.0)).max(0.0);
             }
         }
@@ -282,6 +284,30 @@ mod tests {
             Some(4)
         );
         assert!(paint_pixels(&control, &metrics).contains(&0xff1b63ce));
+    }
+
+    #[test]
+    fn textarea_no_wrap_keeps_hard_breaks_and_reveals_the_caret() {
+        use donnatella_layout::box_tree::WhiteSpace;
+
+        let metrics = PangoMetrics::new();
+        let label = "One long line that exceeds the control width.\nNext line";
+        let end = label.find('\n').unwrap();
+        let mut control = control(ControlKind::Textarea { cols: 10, rows: 2 }, label, [end, end]);
+        let layout = || metrics.layout_for(label, &donnatella_css::FontSpec::default());
+        let wrapping = LabelLayout::new(&control, label, layout());
+        assert!(wrapping.layout.line_count() > 2);
+        assert_eq!(wrapping.origin[0], 0.0);
+
+        control.props.white_space = WhiteSpace::Pre;
+        let unwrapped = LabelLayout::new(&control, label, layout());
+        assert_eq!(unwrapped.layout.line_count(), 2);
+        let (caret, _) = unwrapped.layout.cursor_pos(end as i32);
+        let x = unwrapped.origin[0] + pixels(caret.x());
+        let y = unwrapped.origin[1] + pixels(caret.y() + caret.height() / 2);
+        assert!(unwrapped.origin[0] < 0.0);
+        assert_eq!(x, control.width - 1.0);
+        assert_eq!(control_text_offset_at(&control, &metrics, [x, y]), Some(end));
     }
 
     #[test]

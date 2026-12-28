@@ -1819,8 +1819,8 @@ fn textarea_wrap_off_supplies_pre_hint_but_author_css_wins() {
     let white_space = |id| styles[&doc.get_element_by_id(id).unwrap()].get("white-space");
     assert_eq!(white_space("off"), Some("pre"));
     assert_eq!(white_space("mixed"), Some("pre"));
-    assert_eq!(white_space("soft"), None);
-    assert_eq!(white_space("invalid"), None);
+    assert_eq!(white_space("soft"), Some("pre-wrap"));
+    assert_eq!(white_space("invalid"), Some("pre-wrap"));
     assert_eq!(white_space("author"), Some("normal"));
 }
 

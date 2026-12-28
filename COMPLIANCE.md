@@ -57,7 +57,7 @@ or test-run logs; git history and commit messages hold those.
 
 ### Text-level and legacy elements
 
-- UA defaults cover text-level elements and legacy `listing`, `xmp`, `menu`, `dir` and `center`. Legacy attributes cover `align` on paragraphs and headings, `hr` customization, `br clear`, whitespace-preserving soft wrapping with `pre wrap`, and `textarea wrap=off` as a low-priority `white-space: pre` hint.
+- UA defaults cover text-level elements and legacy `listing`, `xmp`, `menu`, `dir` and `center`. Legacy attributes cover `align` on paragraphs and headings, `hr` customization, `br clear`, and whitespace-preserving soft wrapping with `pre wrap`.
 - `search` and `hgroup` use `HTMLElement` with UA defaults of `display: block` and `unicode-bidi: isolate`.
 - `font` hints in all modes; `basefont` works only in HTML4 and XHTML Transitional/Frameset (inert in HTML5/Strict) and is applied during box construction.
 - `title` tooltips (hover, Shift+F1; Escape dismisses), including embedded documents.
@@ -126,7 +126,7 @@ or test-run logs; git history and commit messages hold those.
 
 Supported:
 
-- Text-like inputs, password (masked, real value submitted), textarea (separate live and default values, `rows`/`cols`, `maxLength`/`minLength`, `textLength`, reflected `required`/`readOnly`, `wrap=hard`, `dirname`), checkbox, radio groups, reset, disabled (including fieldset descendants), readonly, labels, Tab/Shift+Tab.
+- Text-like inputs, password (masked, real value submitted), textarea (separate live and default values, `rows`/`cols`, `maxLength`/`minLength`, `textLength`, reflected `required`/`readOnly`, `wrap=hard` for submission, overridable `wrap=off` rendering without soft line breaks, `dirname`), checkbox, radio groups, reset, disabled (including fieldset descendants), readonly, labels, Tab/Shift+Tab.
 - Checkbox and radio checkedness is independent of the `checked` attribute and resets to the current default. Scripted clicks, dispatched mouse clicks, and direct native pointer and keyboard activation expose updated state during listeners, restore it if canceled, and fire trusted `input` then `change` on successful activation. Native activation works in tabs and live child documents. Checkbox indeterminate state is exposed in the DOM, selectors and painting. Radio groups follow form-owner changes from ID edits, insertion, and disconnection.
 - Scripted label activation forwards clicks to its current associated control and respects cancellation, disabled state, and interactive descendants. Calling `focus()` on a label without its own focus target forwards to its associated control. Native label clicks forward a trusted click to the associated control in top-level pages and live frames, with checkbox and radio pre-activation and cancellation. Holding the pointer down on a label in the top-level document or a live frame also matches its associated control against `:active`. Native label forwarding preserves the click’s PointerEvent interface, trust, pointer type and ID, click count, client coordinates, and modifier keys. Full pointer streams, capture, and device contact tracking remain open.
 - Textarea intrinsic dimensions use `cols` and `rows` with the active font and line height. CSS padding, border and box sizing determine the outer dimensions, and painted text is clipped to the content box.
