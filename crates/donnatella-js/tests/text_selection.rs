@@ -101,3 +101,17 @@ fn selection_tasks_bubble_and_follow_the_node_after_adoption() {
         "selectionchange,select,bubble"
     );
 }
+
+#[test]
+fn leaving_the_email_type_puts_the_cursor_at_the_start() {
+    let mut js = JsEngine::new(donnatella_html::parse("<input id=e type=email>")).unwrap();
+    js.eval(r#"
+        const field = document.getElementById('e');
+        for (const leave of [() => { field.type = 'text'; }, () => field.removeAttribute('type')]) {
+            field.type = 'email';
+            field.value = 'first@example.test';
+            leave();
+            if (field.selectionStart !== 0 || field.selectionEnd !== 0) throw Error('cursor ' + field.selectionStart);
+        }
+    "#).unwrap();
+}

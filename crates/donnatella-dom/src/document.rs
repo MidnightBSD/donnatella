@@ -1703,6 +1703,7 @@ impl Document {
         let name_lc = name.to_ascii_lowercase();
         let radios = self.radio_groups_before_id_change(id, &name_lc, Some(value));
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
+        let was_email = name_lc == "type" && self.is_input_type(id, "email");
         if self.is_element(id) {
             self.log_attribute(id, &name_lc, None);
         }
@@ -1727,6 +1728,7 @@ impl Document {
             self.reconcile_radio_groups(radios);
         }
         self.update_null_namespace_attribute(id, &name_lc, replaced, null_namespace);
+        if was_email { self.left_email_state(id); }
         self.finish_slot_assignment_change(slots);
         replaced
     }
@@ -1898,6 +1900,7 @@ impl Document {
         let name_lc = name.to_ascii_lowercase();
         let radios = self.radio_groups_before_id_change(id, &name_lc, None);
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
+        let was_email = name_lc == "type" && self.is_input_type(id, "email");
         if self.has_attribute(id, name) {
             self.log_attribute(id, &name_lc, None);
         }
@@ -1942,6 +1945,7 @@ impl Document {
                         _ => {}
                     }
                 }
+                if was_email { self.left_email_state(id); }
                 if matches!(name_lc.as_str(), "min" | "max" | "step" | "value")
                     && self.live_input_values.contains_key(&id)
                 {

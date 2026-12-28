@@ -178,6 +178,14 @@ impl Document {
         }
     }
 
+    /// Email keeps a selection that scripts cannot read. A control that gains
+    /// the range APIs on leaving it starts with the cursor at the start.
+    pub(crate) fn left_email_state(&mut self, node: NodeId) {
+        if !self.is_input_type(node, "email") {
+            self.text_selections.remove(&node);
+        }
+    }
+
     pub(crate) fn input_type_selection_changed(&mut self, node: NodeId) {
         if !self.is_input_type(node, "file") {
             self.selected_files.remove(&node);
