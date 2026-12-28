@@ -81,7 +81,8 @@ or test-run logs; git history and commit messages hold those.
 - `download`: Save As, `referrerpolicy`, sandbox `allow-downloads`; buffered, 64 MiB cap. No streaming or resume; attachment handling only for links with `download`.
 - Links are in Tab order with `tabindex`.
 - Fragments (`:target`, legacy named anchors, Back/Forward) work at top level and in child documents.
-- Open: `javascript:` URLs, scripted targets in deeper nested contexts, `hashchange` for top-level fragment navigation, arbitrary history scroll restoration, blob URLs; tabs opened from a sandbox require `allow-popups-to-escape-sandbox`.
+- Top-level same-document fragment changes from links, the address bar, and script dispatch `hashchange`. Browser history traversal dispatches `popstate` before `hashchange` when the fragment changes.
+- Open: `javascript:` URLs, scripted targets in deeper nested contexts, the top-level scripted History API, arbitrary history scroll restoration, and blob URLs. Tabs opened from a sandbox require `allow-popups-to-escape-sandbox`.
 
 ### Images
 
