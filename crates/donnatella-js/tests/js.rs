@@ -1507,7 +1507,8 @@ fn foreign_document_nodes_cannot_alias_local_nodes_by_arena_index() {
         row.dispatchEvent(new Event('probe'));
         if (events.join(',') !== 'move,second' || row.parentNode !== null ||
             cell.ownerDocument !== foreign || localRows.length !== 1 ||
-            cell.id !== 'moved-cell' || getComputedStyle(cell).color !== 'red') return false;
+            cell.id !== 'moved-cell' || style.color !== 'red' ||
+            getComputedStyle(cell).length !== 0) return false;
         body.appendChild(row);
         local.caption = foreignCaption;
         return local.caption === foreignCaption && source.caption === null &&
@@ -4444,4 +4445,52 @@ fn validation_snapshot_stamp_tracks_timer_mutations() {
     let mut engine = engine_with("<!doctype html><input id=i required>");
     engine.eval("var i=document.getElementById('i'); i.reportValidity(); i.value='fixed'").unwrap();
     assert_eq!(engine.take_validation_feedback(), None, "same-task repair cancels queued feedback");
+}
+
+#[test]
+fn details_content_computed_style_is_live_and_read_only() {
+    let doc = donnatella_html::parse(r#"
+        <style>
+          details { width: 200px; background-color: blue; color: #005500 }
+          details::details-content {
+            width: 50%; height: 35px; background-color: red; --side: 3px
+          }
+          details[open]::details-content { background-color: green }
+          details[open]::details-content::before {
+            content: "extra"; display: block; width: 25%; height: 5px; color: inherit
+          }
+          .show::details-content { content-visibility: visible }
+        </style>
+        <details><summary>Toggle</summary><p>Body</p></details>
+    "#);
+    let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+    engine.eval(r#"
+        const details = document.querySelector("details");
+        const style = getComputedStyle(details, "::details-content");
+        function equal(actual, expected) {
+          if (actual !== expected) throw Error("Expected " + expected + ", got " + actual);
+        }
+        equal(style.contentVisibility, "hidden");
+        equal(style.width, "100px");
+        equal(style.height, "35px");
+        equal(style.backgroundColor, "rgb(255, 0, 0)");
+        equal(style.getPropertyValue("--side"), "3px");
+        details.open = true;
+        equal(style.contentVisibility, "visible");
+        equal(style.backgroundColor, "rgb(0, 128, 0)");
+        const before = getComputedStyle(details, "::details-content::before");
+        equal(before.width, "25px");
+        equal(before.color, "rgb(0, 85, 0)");
+        equal(before.content, '"extra"');
+        let error;
+        try { style.setProperty("color", "red"); } catch (e) { error = e.name; }
+        equal(error, "NoModificationAllowedError");
+        equal(details.style.color, "");
+        equal(getComputedStyle(details, "::details-content ").length, 0);
+        equal(getComputedStyle(details, "::unknown").width, "");
+        equal(getComputedStyle(document.querySelector("summary"), "::details-content").length, 0);
+        details.open = false;
+        details.className = "show";
+        equal(style.contentVisibility, "visible");
+    "#).unwrap();
 }

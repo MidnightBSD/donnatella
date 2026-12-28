@@ -69,7 +69,7 @@ or test-run logs; git history and commit messages hold those.
 
 #### `details` / `summary`
 - Click and keyboard activation, named groups, `open`/`name`, `toggle` events (`ToggleEvent`), `::details-content`.
-- Open: pseudo-element computed-style queries.
+- CSSOM exposes the live style of `::details-content` and its generated `::before` and `::after` boxes, including the visibility change when `open` changes.
 
 #### `dialog`
 - `show`/`showModal`/`close`/`requestClose`, `closedBy`, `beforetoggle`/`toggle`, modal top layer and backdrop, `method=dialog`, autofocus and focus restoration.
@@ -308,7 +308,7 @@ Not implemented: `Range`, text `Selection`, streams, `indexedDB`, `caches`, `coo
 
 Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRects`, scroll properties, `window.innerWidth`/`Height`) lay the page out on demand:
 
-- `getComputedStyle` covers box geometry and a subset of other properties; the rest come from the inline style only.
+- `getComputedStyle` returns read-only live values for elements and the supported box pseudo-elements. Element queries cover geometry and selected properties, with an inline-style fallback. Pseudo-element queries use their own cascade and generated-box geometry where available. Property defaults and serialization are partial, and `::file-selector-button` queries are open.
 - After two seconds of layout on one page, scripts see old results; elements added later are measured with only their ancestors, so in-flow positions are approximate.
 - Images not yet loaded and webfonts not yet installed are measured without them.
 

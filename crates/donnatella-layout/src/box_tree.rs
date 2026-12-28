@@ -1456,6 +1456,7 @@ pub struct BoxNode {
     pub element: Option<NodeId>,
     /// Originating element for generated boxes that have no DOM node of their own.
     pub(crate) generated_from: Option<NodeId>,
+    generated_pseudo: Option<PseudoElement>,
     pub children: Vec<BoxNode>,
     /// absolute position/size, filled in by layout
     pub x: f64,
@@ -1607,6 +1608,10 @@ impl BoxNode {
         self.element.or(self.generated_from)
     }
 
+    pub fn generated_pseudo(&self) -> Option<(NodeId, &PseudoElement)> {
+        self.generated_from.zip(self.generated_pseudo.as_ref())
+    }
+
     pub fn is_dialog_backdrop(&self) -> bool {
         self.dialog_box == Some(DialogBox::Backdrop)
     }
@@ -1621,6 +1626,7 @@ impl BoxNode {
             ruby_track_row: false,
             element,
             generated_from: None,
+            generated_pseudo: None,
             children: Vec::new(),
             x: 0.0,
             y: 0.0,
@@ -3077,6 +3083,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                         resolve_props(style, &FontSpec::default(), Color::BLACK),
                     );
                     backdrop.generated_from = Some(node);
+                    backdrop.generated_pseudo = Some(PseudoElement::Backdrop);
                     backdrop.dialog_box = Some(DialogBox::Backdrop);
                     backdrop.props.display = Display::Block;
                     backdrop.props.position = Position::Fixed;
@@ -3175,12 +3182,14 @@ fn generated_box(
     counters: &crate::counters::CounterResults,
 ) -> Option<BoxNode> {
     let key = (node, element);
-    pseudo_box(
+    let mut generated = pseudo_box(
         node,
         pseudo.get(&key)?,
         props,
         counters.generated_content.get(&key).map(String::as_str),
-    )
+    )?;
+    generated.generated_pseudo = Some(key.1);
+    Some(generated)
 }
 
 fn marker_font(style: &ComputedStyle, parent: &FontSpec) -> FontSpec {
@@ -3611,6 +3620,7 @@ fn build_children_with(
         .map(|props| {
             let mut box_node = BoxNode::new(generated_box_kind(props.display), None, props);
             box_node.generated_from = Some(node);
+            box_node.generated_pseudo = Some(PseudoElement::DetailsContent);
             box_node
         });
     let skip_details_content = details && details_content_skipped(doc, node, details_style);

@@ -501,6 +501,39 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
     })
 }
 
+/// Parse CSSOM's pseudo-element argument without accepting a full selector.
+pub fn parse_pseudo_element_selector(value: &str) -> Option<PseudoElement> {
+    let tokens = crate::Tokenizer::tokenize(value);
+    let mut p = SelParser { tokens: &tokens, pos: 0, cue_context: false };
+    if !matches!(p.bump(), Some(Token::Delim(':'))) {
+        return None;
+    }
+    let double_colon = matches!(p.peek(), Some(Token::Delim(':')));
+    if double_colon {
+        p.bump();
+    }
+    let mut pseudo = parse_pseudo_element(&mut p).ok()?;
+    if !double_colon
+        && !matches!(pseudo, PseudoElement::Before | PseudoElement::After
+            | PseudoElement::FirstLetter | PseudoElement::FirstLine)
+    {
+        return None;
+    }
+    if pseudo == PseudoElement::DetailsContent
+        && matches!(p.peek(), Some(Token::Delim(':')))
+        && matches!(p.peek_at(1), Some(Token::Delim(':')))
+    {
+        p.bump();
+        p.bump();
+        pseudo = match parse_pseudo_element(&mut p).ok()? {
+            PseudoElement::Before => PseudoElement::DetailsContentBefore,
+            PseudoElement::After => PseudoElement::DetailsContentAfter,
+            _ => return None,
+        };
+    }
+    matches!(p.peek(), None | Some(Token::Eof)).then_some(pseudo)
+}
+
 fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorError> {
     match p.bump() {
         Some(Token::Ident(name)) => match name.to_ascii_lowercase().as_str() {

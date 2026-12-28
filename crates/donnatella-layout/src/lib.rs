@@ -216,7 +216,7 @@ fn document_style_engine(
 /// Computed styles and active counter style definitions for a single document.
 pub struct PageStyles {
     pub elements: BTreeMap<NodeId, ComputedStyle>,
-    pseudo: box_tree::PseudoStyles,
+    pub pseudo: box_tree::PseudoStyles,
     counter_styles: counter_style::CounterStyles,
 }
 

@@ -43,7 +43,7 @@ use boa_engine::native_function::NativeFunction;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
-use boa_engine::{js_string, Context, JsData, JsError, JsNativeError, JsString, JsValue};
+use boa_engine::{js_string, Context, JsArgs, JsData, JsError, JsNativeError, JsString, JsValue};
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind, DOCUMENT_NODE};
 
 use crate::host::DomHost;
@@ -3659,7 +3659,7 @@ fn cancel_raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 fn get_computed_style(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let element = args.first().and_then(|value| element_cap(value, ctx));
     match element {
-        Some(element) => crate::style::computed(element, ctx),
+        Some(element) => crate::style::computed(element, args.get_or_undefined(1), ctx),
         None => Ok(JsValue::from(JsObject::with_null_proto())),
     }
 }
