@@ -20,9 +20,16 @@ pub(super) struct NestedNavigation {
     pub(super) epochs: HashMap<NodeId, u64>,
     revisions: HashMap<NodeId, u64>,
     context_names: HashMap<NodeId, Option<String>>,
+    parent_request: Option<ParentRequest>,
     posts: HashMap<NodeId, PendingPost>,
     completed_posts: Arc<Mutex<Vec<CompletedPost>>>,
     next_post: u64,
+}
+
+struct ParentRequest {
+    node: NodeId,
+    token: Arc<()>,
+    request: NavigationRequest,
 }
 
 struct PendingPost {
@@ -66,6 +73,18 @@ impl NestedNavigation {
 
     pub(super) fn context_name(&self, node: NodeId) -> Option<&str> {
         self.context_names.get(&node).and_then(Option::as_deref)
+    }
+
+    pub(super) fn has_parent_request(&self) -> bool { self.parent_request.is_some() }
+
+    pub(super) fn queue_parent_request(&mut self, node: NodeId, token: Arc<()>, request: NavigationRequest) {
+        self.parent_request = Some(ParentRequest { node, token, request });
+    }
+
+    pub(super) fn take_parent_request(&mut self, document: &Document, children: &ChildDocuments) -> Option<NavigationRequest> {
+        let pending = self.parent_request.take()?;
+        (self.current(document, pending.node) && children.slots.get(&pending.node)
+            .is_some_and(|child| Arc::ptr_eq(&child.token, &pending.token))).then_some(pending.request)
     }
 
     pub(super) fn current(&self, parent: &Document, node: NodeId) -> bool {
@@ -231,19 +250,25 @@ impl NestedNavigation {
                     else {
                         continue;
                     };
-                    navigation.output.request = child
-                        .document
-                        .with_engine(agent.as_deref_mut(), |engine| {
-                            super::nested_input::default_request(
-                                &crate::child_events::Effect::Control(action),
-                                &engine.host,
-                                engine.navigation_initiator(),
-                                &child.security_url,
-                                child.scripts.forms_allowed,
-                                context_name.as_deref(),
-                            )
-                        })
-                        .flatten();
+                    let effect = crate::child_events::Effect::Control(action);
+                    let (request, parent) = child.document.with_engine(agent.as_deref_mut(), |engine| {
+                        (super::nested_input::default_request(
+                            &effect, &engine.host, engine.navigation_initiator(), &child.security_url,
+                            child.scripts.forms_allowed, context_name.as_deref(),
+                        ), super::nested_input::parent_request(
+                            &effect, &engine.host, engine.navigation_initiator(), &child.security_url,
+                            child.scripts.forms_allowed, child.scripts.link_policy,
+                        ))
+                    }).unwrap_or((None, None));
+                    navigation.output.request = request;
+                    if let Some(parent) = parent {
+                        let allowed = matches!(&parent, NavigationRequest::Load { url, .. }
+                            if embedded::allowed_from(security_url, url));
+                        if allowed {
+                            self.queue_parent_request(node, navigation.token.clone(), parent);
+                            changed = true;
+                        }
+                    }
                 }
             }
             // A later navigation supersedes an outstanding POST response.
@@ -608,6 +633,19 @@ mod tests {
         doc.append_child(parent, node);
         navigation.retain_sources(&doc);
         assert_eq!(navigation.context_name(node), None);
+    }
+
+    #[test]
+    fn parent_request_rejects_missing_or_replaced_leaf() {
+        let doc = donnatella_html::parse("<object id=o data=/first></object>");
+        let node = doc.get_element_by_id("o").unwrap();
+        let mut navigation = NestedNavigation::default();
+        navigation.revisions.insert(node, EmbeddedKind::Object.revision(&doc, node));
+        navigation.queue_parent_request(node, Arc::new(()), NavigationRequest::Load {
+            url: "https://example.test/next".into(), replace: false, initiator: None,
+        });
+        assert!(navigation.take_parent_request(&doc, &ChildDocuments::default()).is_none());
+        assert!(!navigation.has_parent_request());
     }
 
     #[test]

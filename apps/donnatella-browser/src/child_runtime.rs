@@ -482,13 +482,16 @@ impl Child {
 
     fn take_history_output(&mut self, agent: Option<&mut JsEngine>) -> HistoryOutput {
         let (edits, request, picker) = self.document.with_engine(agent, |engine| {
+            let parent_request = self.nested_navigation.take_parent_request(
+                &engine.host.doc.borrow(), &self.embedded_objects,
+            );
             (
                 engine.take_history_edits(),
                 engine.take_navigation_request().or_else(|| engine.take_due_refresh()
                     .map(|url| NavigationRequest::Load {
                         initiator: embedded::is_about_blank(&url).then(|| engine.navigation_initiator()),
                         url, replace: true,
-                    })),
+                    })).or(parent_request),
                 engine.take_picker_request().and_then(|node| {
                     crate::script_picker_action(&engine.host.doc.borrow(), node)
                 }),
@@ -712,7 +715,7 @@ impl ChildDocuments {
     pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
         self.slots.values_mut().filter_map(|child| {
             if child.pending_repaint || child.nested_navigation.post_completed()
-                || child.events.script_actions.has_navigation() {
+                || child.nested_navigation.has_parent_request() || child.events.script_actions.has_navigation() {
                 return Some(Duration::ZERO);
             }
             let pending_post = child.nested_navigation.post_pending().then_some(Duration::from_millis(20));
@@ -734,7 +737,7 @@ impl ChildDocuments {
         let dpr = self.dpr.unwrap_or(1.0);
         for child in self.slots.values_mut() {
             dirty |= child.pending_repaint || child.nested_navigation.post_completed()
-                || child.events.script_actions.has_navigation();
+                || child.nested_navigation.has_parent_request() || child.events.script_actions.has_navigation();
             dirty |= child.document.with_engine(agent.as_deref_mut(), |engine| {
                 let _ = engine.pump_animation_frame();
                 if images.is_none() {

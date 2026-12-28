@@ -139,6 +139,7 @@ fn interact_in_child(
             // An explicit Location write or scripted action takes precedence.
             let mut picker = None;
             let mut fragment_changed = false;
+            let mut parent_queued = false;
             if output.request.is_none() {
                 let scripted = output.action.is_some();
                 let mut effect = output.action.take().map_or_else(
@@ -190,6 +191,18 @@ fn interact_in_child(
                                 require_focus,
                             })
                         });
+                        let parent = leaf.document.with_engine(Some(engine), |leaf_engine| {
+                            parent_request(&effect, &leaf_engine.host, leaf_engine.navigation_initiator(),
+                                &leaf.security_url, leaf.scripts.forms_allowed, leaf.scripts.link_policy)
+                        }).flatten();
+                        if let Some(parent) = parent {
+                            let allowed = matches!(&parent, NavigationRequest::Load { url, .. }
+                                if embedded::allowed_from(&containing.security_url, url));
+                            if allowed {
+                                containing.nested_navigation.queue_parent_request(hop.node, hop.token.clone(), parent);
+                                parent_queued = true;
+                            }
+                        }
                         output.request = if scripted {
                             leaf.document
                                 .with_engine(Some(engine), |leaf_engine| {
@@ -232,7 +245,7 @@ fn interact_in_child(
             );
             Some(InputResult {
                 focus: result.focus,
-                dirty: result.dirty || changed || revealed || fragment_changed,
+                dirty: result.dirty || changed || revealed || fragment_changed || parent_queued,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
             })
         })
@@ -298,6 +311,21 @@ pub(super) fn default_request(
     forms_allowed: bool,
     context_name: Option<&str>,
 ) -> Option<NavigationRequest> {
+    request_for_target(effect, host, initiator, security_url, forms_allowed, context_name, false)
+}
+
+pub(super) fn parent_request(
+    effect: &Effect, host: &DomHost, initiator: NavigationInitiator, security_url: &str,
+    forms_allowed: bool, link_policy: crate::page_runtime::LinkPolicy,
+) -> Option<NavigationRequest> {
+    if link_policy != crate::page_runtime::LinkPolicy::Unrestricted { return None; }
+    request_for_target(effect, host, initiator, security_url, forms_allowed, None, true)
+}
+
+fn request_for_target(
+    effect: &Effect, host: &DomHost, initiator: NavigationInitiator, security_url: &str,
+    forms_allowed: bool, context_name: Option<&str>, parent: bool,
+) -> Option<NavigationRequest> {
     let (url, target) = match effect {
         Effect::Link(hit) | Effect::ServerMap { image: hit, .. } => {
             let doc = host.doc.borrow();
@@ -317,8 +345,12 @@ pub(super) fn default_request(
         }) if forms_allowed => (url.clone(), target.clone()),
         _ => return None,
     };
-    if !targets_current_context(target.as_deref(), context_name)
-        || !embedded::allowed_from(security_url, &url)
+    let matches_target = if parent {
+        target.as_deref().is_some_and(|target| target.eq_ignore_ascii_case("_parent"))
+    } else {
+        targets_current_context(target.as_deref(), context_name)
+    };
+    if !matches_target || !embedded::allowed_from(security_url, &url)
     {
         return None;
     }
@@ -361,6 +393,22 @@ mod tests {
         doc.set_attribute(embed, "name", "content");
         assert_eq!(current_context_name(&doc, object).as_deref(), Some("content"));
         assert!(targets_current_context(Some("content"), current_context_name(&doc, object).as_deref()));
+    }
+
+    #[test]
+    fn parent_get_requires_parent_target_and_unrestricted_sandbox() {
+        let mut doc = donnatella_html::parse("<a id=a href='/next' target='_parent'>link</a>");
+        doc.set_url(Some("https://example.test/child".into()));
+        let link = doc.get_element_by_id("a").unwrap();
+        let engine = JsEngine::new(doc).unwrap();
+        let effect = Effect::Link(link);
+        let request = |policy| parent_request(&effect, &engine.host, engine.navigation_initiator(),
+            "https://example.test/child", true, policy);
+        assert!(matches!(request(crate::page_runtime::LinkPolicy::Unrestricted),
+            Some(NavigationRequest::Load { url, .. }) if url == "https://example.test/next"));
+        assert!(request(crate::page_runtime::LinkPolicy::from_sandbox(Some("allow-scripts allow-forms"))).is_none());
+        engine.host.doc.borrow_mut().set_attribute(link, "target", "_top");
+        assert!(request(crate::page_runtime::LinkPolicy::Unrestricted).is_none());
     }
 
     #[test]
