@@ -476,3 +476,23 @@ fn structured_clone_keeps_types_and_refuses_platform_objects() {
         if (structuredClone(buffer, { transfer: [buffer] }).byteLength !== 4 || !buffer.detached) throw new Error('transfer');
     "#).unwrap();
 }
+
+#[test]
+fn selectors_skip_text_between_siblings_and_match_language_and_namespace() {
+    let mut js = donnatella_js::JsEngine::new(donnatella_html::parse(
+        "<div lang=en-GB><p id=a></p>\n<!-- between -->\n<p id=b> </p></div>",
+    ))
+    .unwrap();
+    js.eval(r#"
+        const count = (selector) => document.querySelectorAll(selector).length;
+        if (count('#a + #b') !== 1) throw Error('adjacent sibling');
+        if (count('p:empty') !== 1) throw Error('whitespace is not empty');
+        if (count('#b:lang(en)') !== 1 || count('#b:lang(fr)') !== 0) throw Error('language');
+        const plain = document.createElementNS(null, 'item');
+        document.body.append(plain);
+        if (count('|item') !== 1 || count('|p') !== 0) throw Error('no namespace');
+        let name;
+        try { count('ns|p'); } catch (error) { name = error.name; }
+        if (name !== 'SyntaxError') throw Error('undeclared prefix');
+    "#).unwrap();
+}

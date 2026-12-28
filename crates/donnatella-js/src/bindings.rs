@@ -1421,10 +1421,14 @@ fn selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
         ":focus-", ":scope", ":host", ":fullscreen", ":-webkit-", ":-moz-",
         "::-webkit-", "::-moz-", "::placeholder", "::part(", "::slotted(",
     ];
-    if donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(&text)).is_err()
+    let tokens = donnatella_css::Tokenizer::tokenize(&text);
+    // a script cannot declare a namespace prefix, so `ns|name` names nothing
+    let prefixed = tokens.windows(3).any(|three| {
+        use donnatella_css::Token::{Delim, Ident};
+        matches!(three, [Ident(_), Delim('|'), Ident(_) | Delim('*')])
+    });
+    if prefixed || donnatella_css::parse_selector_list(&tokens).is_err()
         && !UNSUPPORTED.iter().any(|known| text.contains(known))
-        // an element in no namespace, `|name`, is not parsed
-        && !(text.starts_with('|') || text.contains(" |"))
     {
         return Err(crate::dom_exception::new_error("SyntaxError", "Not a valid selector", ctx));
     }

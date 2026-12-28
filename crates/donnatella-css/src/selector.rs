@@ -81,6 +81,8 @@ pub enum PseudoClass {
     NthLastOfType(AnPlusB),
     Empty,
     Dir(donnatella_dom::Directionality),
+    /// `:lang()`: the language ranges, in lower case.
+    Lang(Vec<String>),
     Root,
     Defined,
     Modal,
@@ -162,6 +164,8 @@ impl Selector {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Compound {
     pub type_selector: Option<String>, // None = universal or absent
+    /// `|name`: only an element in no namespace
+    pub no_namespace: bool,
     pub id: Option<String>,
     pub classes: Vec<String>,
     pub attrs: Vec<AttrSelector>,
@@ -386,6 +390,14 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
             if !matches!(p.peek(), Some(Token::Ident(_) | Token::Delim('*'))) {
                 return Err(SelectorError("expected an element name".into()));
             }
+        }
+        // `|name`: an element in no namespace
+        if !any && matches!(p.peek(), Some(Token::Delim('|'))) {
+            p.bump();
+            if !matches!(p.peek(), Some(Token::Ident(_) | Token::Delim('*'))) {
+                return Err(SelectorError("expected an element name".into()));
+            }
+            c.no_namespace = true;
         }
         match p.peek() {
             Some(Token::Ident(name)) => {
@@ -683,6 +695,15 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
                 "rtl" => Ok(PseudoClass::Dir(donnatella_dom::Directionality::Rtl)),
                 _ => Err(SelectorError("invalid :dir() argument".into())),
             },
+            "lang" => {
+                let ranges: Vec<String> = arg_str.split(',')
+                    .map(|range| range.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+                    .collect();
+                if ranges.iter().any(|range| range.is_empty() || range.contains(char::is_whitespace)) {
+                    return Err(SelectorError("invalid :lang() argument".into()));
+                }
+                Ok(PseudoClass::Lang(ranges))
+            }
             "not" | "is" | "where" => {
                 let sels = if name == "not" {
                     parse_selectors(&args, p.cue_context, p.inside_has)?
@@ -1093,6 +1114,9 @@ fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState<
     {
         return false;
     }
+    if c.no_namespace && !matches!(doc.element_namespace(el), Some(Namespace::Other(uri)) if uri.is_empty()) {
+        return false;
+    }
     if let Some(t) = &c.type_selector {
         // type selectors are lowercased when parsed
         if !doc.element_name(el).is_some_and(|n| n.eq_ignore_ascii_case(t)) {
@@ -1160,6 +1184,25 @@ fn match_attr(doc: &Document, el: NodeId, a: &AttrSelector) -> bool {
     }
 }
 
+/// The content language of an element, in lower case: the nearest `lang` or
+/// `xml:lang` attribute on it or an ancestor.
+fn language(doc: &Document, el: NodeId) -> Option<String> {
+    std::iter::successors(Some(el), |&node| doc.parent(node))
+        .find_map(|node| {
+            let attributes = doc.attributes(node)?;
+            let named = |namespaced: bool| {
+                attributes.iter().find(|attribute| {
+                    if namespaced {
+                        attribute.namespace == Some(Namespace::Xml) && attribute.name.ends_with("lang")
+                    } else {
+                        attribute.namespace.is_none() && attribute.name == "lang"
+                    }
+                })
+            };
+            named(true).or_else(|| named(false)).map(|attribute| attribute.value.to_ascii_lowercase())
+        })
+}
+
 fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoState<'_>, scope: Option<ShadowScope>) -> bool {
     match pc {
         PseudoClass::CuePast => state.cue_timing.and_then(|timings| timings.get(&el)).is_some_and(|timing| timing.past),
@@ -1183,10 +1226,15 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         PseudoClass::Empty => {
             doc.children(el).iter().all(|&c| {
                 matches!(doc.kind(c), NodeKind::Comment { .. })
-                    || matches!(doc.kind(c), NodeKind::Text { data } | NodeKind::Cdata { data } if data.chars().all(|ch| ch.is_whitespace()))
+                    || matches!(doc.kind(c), NodeKind::Text { data } | NodeKind::Cdata { data } if data.is_empty())
             })
         }
         PseudoClass::Dir(direction) => doc.directionality(el) == *direction,
+        PseudoClass::Lang(ranges) => language(doc, el).is_some_and(|language| {
+            ranges.iter().any(|range| {
+                language.strip_prefix(range.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            })
+        }),
         PseudoClass::Root => doc.parent(el) == Some(donnatella_dom::DOCUMENT_NODE),
         PseudoClass::Defined => doc.is_defined_element(el),
         PseudoClass::Host(argument) => scope.is_some_and(|scope| scope.host == el)
