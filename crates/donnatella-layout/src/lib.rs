@@ -166,6 +166,7 @@ q::before { content: open-quote }
 q::after { content: close-quote }
 pre, listing, xmp { font-family: monospace; white-space: pre; margin: 1em 0 }
 menu, dir { margin: 1em 0; padding-left: 40px }
+dd { margin-inline-start: 40px }
 center { text-align: center }
 address { font-style: italic; margin: 1em 0 }
 b, strong { font-weight: bold }

@@ -69,6 +69,44 @@ fn search_and_hgroup_are_blocks_with_overridable_ua_styles() {
 }
 
 #[test]
+fn descriptions_indent_by_default_in_html4_html5_and_xhtml() {
+    let markup = "<body><dl><dt id='term'>Term</dt><dd id='description'>Description</dd></dl></body>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");
+    let docs = [
+        donnatella_html::parse(markup),
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ];
+    for doc in docs {
+        let term_id = doc.get_element_by_id("term").unwrap();
+        let description_id = doc.get_element_by_id("description").unwrap();
+        let tree = build_and_layout(&doc, "body, dl { margin:0 }", 300.0, &MockMetrics);
+        let term = find(&tree.root, &|b| b.element == Some(term_id)).unwrap();
+        let description = find(&tree.root, &|b| b.element == Some(description_id)).unwrap();
+        assert_eq!(term.x, 0.0);
+        assert_eq!(description.x, 40.0);
+
+        let overridden = build_and_layout(
+            &doc,
+            "body, dl { margin:0 } dd { margin-inline-start:0 }",
+            300.0,
+            &MockMetrics,
+        );
+        let description = find(&overridden.root, &|b| b.element == Some(description_id)).unwrap();
+        assert_eq!(description.x, 0.0);
+    }
+
+    let rtl = donnatella_html::parse(
+        "<body dir='rtl'><dl><dt id='term'>Term</dt><dd id='description'>Description</dd></dl></body>",
+    );
+    let tree = build_and_layout(&rtl, "body, dl { margin:0 }", 300.0, &MockMetrics);
+    let description_id = rtl.get_element_by_id("description").unwrap();
+    let description = find(&tree.root, &|b| b.element == Some(description_id)).unwrap();
+    assert_eq!(description.props.margin[1], Length::Px(40.0));
+    assert_eq!(description.props.margin[3], Length::Px(0.0));
+}
+
+#[test]
 fn pre_wrap_attribute_soft_wraps_preserved_text_and_respects_author_css() {
     let markup = "<body><pre id='sample' wrap='false'>alpha  beta gamma\nend</pre></body>";
     let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");
