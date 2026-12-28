@@ -121,7 +121,7 @@ or test-run logs; git history and commit messages hold those.
 - `progress` and `meter` honor `appearance: none`. Indeterminate progress renders a static indicator.
 - GTK exposes top-level `progress` and `meter` as read-only accessible ranges, including HTML labels, ARIA names and descriptions, and live value updates. Indeterminate progress omits the numeric GTK properties. The proxies are view children. Visible gauges in presented frames, iframes, and embedded HTML documents appear under named document groups, including nested groups. Position and visibility follow child viewport and CSS overflow clipping. Embedded documents with no visible gauges have no group in this gauge-specific accessibility view.
 - `datalist`, `optgroup` (with `legend`), `option`.
-- `fieldset`/`legend`: border gap, `align`, `justify-self`; HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Partial: flex/grid fieldsets, vertical writing, advanced overflow, positioned legend descendants (26/36 WPT static reftests).
+- `fieldset`/`legend`: border gap, `align`, `justify-self`; HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Flex fieldsets use their specified flex base before min/max constraints and redistribute free space after min/max clamping. The pinned horizontal XHTML fieldset reftest improved from AE 535 to 369 (threshold 328), with differences confined to the text-plus-fieldset and fractional-growth rows; its vertical counterpart improved from AE 362 to 82. Other gaps include vertical writing, advanced overflow, and positioned legend descendants (26/36 WPT static reftests).
 
 ### Canvas
 
@@ -568,7 +568,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-box` | 6/7 |
 | `css/css-conditional` | 54/114 |
 | `css/css-display` | 47/84 |
-| `css/css-flexbox` | 359/629 |
+| `css/css-flexbox` | 377/629 |
 | `css/css-fonts` | 138/301 |
 | `css/css-grid` (includes `subgrid` and unsupported `grid-lanes`) | 303/1465 |
 | `css/css-grid/subgrid` | 39/70 |

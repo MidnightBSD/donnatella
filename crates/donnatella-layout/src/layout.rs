@@ -1081,7 +1081,10 @@ fn flex_border_base_main(
         _ => {
             if row {
                 match p.width {
-                    Some(w) => l.clamp_width(l.resolve_len(&w, p, Some(containing_width)), p, containing_width).max(inside) + pb_main - inside,
+                    // The flex base uses the specified size before min/max
+                    // constraints; those apply to the hypothetical and
+                    // target sizes during flexible-length resolution.
+                    Some(w) => l.resolve_len(&w, p, Some(containing_width)).max(inside) + pb_main - inside,
                     None => {
                         if it.kind == BoxKind::Replaced {
                             let (w, _) = replaced_size(it, l);
@@ -1361,55 +1364,123 @@ fn layout_flex_f(
         lines.push(Vec::new());
     }
 
-    // resolve flexible lengths per line: distribute free main space
+    // Resolve flexible lengths per line, freezing items at min/max sizes and
+    // redistributing the remaining free space as required by Flexbox.
     for line in &lines {
-        let sum_outer: f64 = line
-            .iter()
-            .map(|&i| info[i].border_base_main + info[i].m_margin)
-            .sum();
-        if let Some(am) = avail_main {
-            let free = am - sum_outer - main_gaps(line.len());
-            if free > 0.0 {
-                let sg: f64 = line.iter().map(|&i| items[i].props.flex_grow).sum();
-                if sg > 0.0 {
-                    for &i in line {
-                        info[i].target_main += free * items[i].props.flex_grow / sg;
-                    }
-                }
-            } else if free < 0.0 {
-                let sw: f64 = line
-                    .iter()
-                    .map(|&i| items[i].props.flex_shrink * info[i].border_base_main)
-                    .sum();
-                if sw > 0.0 {
-                    for &i in line {
-                        info[i].target_main += free * (items[i].props.flex_shrink * info[i].border_base_main) / sw;
-                    }
-                }
-            }
-        }
-        // clamp to min/max main size (border-box targets → content for clamps)
-        for &i in line {
-            let p = &items[i].props;
-            // Clamp in the box that the limits apply to.
-            let outside = if p.box_sizing == BoxSizing::BorderBox { 0.0 } else { info[i].m_pb };
-            let mut v = info[i].target_main - outside;
+        let clamp_main = |target: f64, p: &ResolvedProps, m_pb: f64| {
+            let outside = if p.box_sizing == BoxSizing::BorderBox { 0.0 } else { m_pb };
+            let mut content = target - outside;
             if row {
-                if let Some(mn) = p.min_width {
-                    v = v.max(l.resolve_len(&mn, p, Some(containing_width)));
+                if let Some(min) = p.min_width {
+                    content = content.max(l.resolve_len(&min, p, Some(containing_width)));
                 }
-                if let Some(mx) = p.max_width {
-                    v = v.min(l.resolve_len(&mx, p, Some(containing_width)));
+                if let Some(max) = p.max_width {
+                    let max = l.resolve_len(&max, p, Some(containing_width));
+                    let min = p.min_width.map_or(0.0, |min| {
+                        l.resolve_len(&min, p, Some(containing_width))
+                    });
+                    content = content.min(max.max(min));
                 }
             } else {
-                if let Some(mn) = p.min_height {
-                    v = v.max(l.resolve_len(&mn, p, Some(containing_width)));
+                if let Some(min) = p.min_height {
+                    content = content.max(l.resolve_len(&min, p, Some(containing_width)));
                 }
-                if let Some(mx) = p.max_height {
-                    v = v.min(l.resolve_len(&mx, p, Some(containing_width)));
+                if let Some(max) = p.max_height {
+                    let max = l.resolve_len(&max, p, Some(containing_width));
+                    let min = p.min_height.map_or(0.0, |min| {
+                        l.resolve_len(&min, p, Some(containing_width))
+                    });
+                    content = content.min(max.max(min));
                 }
             }
-            info[i].target_main = (v.max(0.0) + outside).max(info[i].m_pb);
+            (content.max(0.0) + outside).max(m_pb)
+        };
+        let Some(am) = avail_main else { continue };
+        let hypothetical: Vec<f64> = line.iter().map(|&i| {
+            clamp_main(info[i].border_base_main, &items[i].props, info[i].m_pb)
+        }).collect();
+        let hypothetical_outer: f64 = line.iter().enumerate().map(|(position, &i)| {
+            hypothetical[position] + info[i].m_margin
+        }).sum();
+        let growing = hypothetical_outer < am - main_gaps(line.len());
+        let mut frozen = vec![false; line.len()];
+        for (position, &i) in line.iter().enumerate() {
+            let base = info[i].border_base_main;
+            let hypothetical_size = hypothetical[position];
+            let p = &items[i].props;
+            let inflexible = if growing {
+                p.flex_grow == 0.0 || base > hypothetical_size
+            } else {
+                p.flex_shrink == 0.0 || base < hypothetical_size
+            };
+            if inflexible {
+                frozen[position] = true;
+                info[i].target_main = hypothetical_size;
+            }
+        }
+        let initial_used: f64 = line.iter().enumerate().map(|(position, &i)| {
+            (if frozen[position] { info[i].target_main } else { info[i].border_base_main })
+                + info[i].m_margin
+        }).sum();
+        let initial_free = am - initial_used - main_gaps(line.len());
+        for _ in 0..=line.len() {
+            let used: f64 = line.iter().enumerate().map(|(position, &i)| {
+                (if frozen[position] { info[i].target_main } else { info[i].border_base_main })
+                    + info[i].m_margin
+            }).sum();
+            let mut free = am - used - main_gaps(line.len());
+            let weights: Vec<f64> = line.iter().enumerate().map(|(position, &i)| {
+                if frozen[position] {
+                    0.0
+                } else if growing {
+                    items[i].props.flex_grow
+                } else {
+                    items[i].props.flex_shrink * (info[i].border_base_main - info[i].m_pb)
+                }
+            }).collect();
+            let total: f64 = weights.iter().sum();
+            if total <= 0.0 {
+                break;
+            }
+            // CSS Flexbox scales a sub-unit sum of factors so it cannot
+            // consume more free space than those factors represent.
+            let factor_sum: f64 = line.iter().enumerate().filter(|(position, _)| !frozen[*position]).map(|(_, &i)| {
+                if growing { items[i].props.flex_grow } else { items[i].props.flex_shrink }
+            }).sum();
+            if factor_sum < 1.0 {
+                let scaled = initial_free * factor_sum;
+                free = if growing { free.min(scaled) } else { free.max(scaled) };
+            }
+            let mut total_violation = 0.0;
+            for (position, &i) in line.iter().enumerate() {
+                if frozen[position] {
+                    continue;
+                }
+                let target = info[i].border_base_main + free * weights[position] / total;
+                let clamped = clamp_main(target, &items[i].props, info[i].m_pb);
+                total_violation += clamped - target;
+                info[i].target_main = clamped;
+            }
+            if total_violation.abs() <= 0.01 {
+                break;
+            }
+            let mut froze_item = false;
+            for (position, &i) in line.iter().enumerate() {
+                if frozen[position] {
+                    continue;
+                }
+                let delta = info[i].target_main
+                    - (info[i].border_base_main + free * weights[position] / total);
+                if (total_violation > 0.0 && delta > 0.01)
+                    || (total_violation < 0.0 && delta < -0.01)
+                {
+                    frozen[position] = true;
+                    froze_item = true;
+                }
+            }
+            if !froze_item {
+                break;
+            }
         }
     }
 

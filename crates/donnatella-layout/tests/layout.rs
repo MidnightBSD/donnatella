@@ -4056,6 +4056,41 @@ fn xhtml_transitional_isindex_head_and_body_render_without_dom_expansion() {
 }
 
 #[test]
+fn xhtml_fieldset_flex_items_redistribute_after_min_max_clamping() {
+    let doc = donnatella_xml::parse(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><body>\
+         <div class='flex'><fieldset id='item'/></div>\
+         <div class='flex'>some words <fieldset id='text'/></div>\
+         <div class='flex'><fieldset id='grow-a' style='flex:5'/><fieldset id='grow-b' style='flex:3'/></div>\
+         <div class='flex'><fieldset id='basis-a' style='width:33px;flex:2 auto'/><fieldset id='basis-b' style='width:13px;flex:3 auto'/></div>\
+         <div class='flex'><fieldset id='shrink-a' style='width:150px;flex:1 4 auto'/><fieldset id='shrink-b' style='width:100px;flex:1 3 auto'/></div>\
+         <div class='flex'><fieldset id='max-a' style='width:33px;flex:2 auto'/><fieldset id='max-b' style='width:13px;max-width:90px;flex:3 auto'/></div>\
+         <div class='flex'><fieldset id='min-a' style='width:33px;flex:2 auto'/><fieldset id='min-b' style='width:13px;min-width:150px;flex:3 auto'/></div>\
+         <div class='flex'><fieldset id='fraction-a' style='width:33px;flex:0.2 auto'/><fieldset id='fraction-b' style='width:13px;flex:0.2 auto'/></div>\
+         <div class='flex'><fieldset id='clamp-a' style='width:33px;flex:2 auto'/><fieldset id='clamp-b' style='width:13px;min-width:150px;max-width:100px;flex:3 auto'/></div>\
+         </body></html>",
+    ).unwrap();
+    let css = ".flex { display:flex; width:200px; margin:0; line-height:8px; justify-content:space-between } fieldset { min-width:0; width:10px; height:20px; border:1px dotted green; margin:0; padding:0 }";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let width = |id: &str| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+    };
+    for (id, expected) in [
+        ("item", 12.0), ("text", 12.0),
+        ("grow-a", 124.5), ("grow-b", 75.5),
+        ("basis-a", 95.0), ("basis-b", 105.0),
+        ("shrink-a", 116.0), ("shrink-b", 84.0),
+        ("max-a", 108.0), ("max-b", 92.0),
+        ("min-a", 48.0), ("min-b", 152.0),
+        ("fraction-a", 65.0), ("fraction-b", 45.0),
+        ("clamp-a", 48.0), ("clamp-b", 152.0),
+    ] {
+        assert!((width(id) - expected).abs() < 0.1, "{id}: {} != {expected}", width(id));
+    }
+}
+
+#[test]
 fn adjacent_nonempty_block_margins_collapse_for_all_signs() {
     for (bottom, top, expected) in [(16, 16, 16), (8, 24, 24), (-8, -16, -16), (20, -8, 12), (-20, 8, -12)] {
         let doc = donnatella_html::parse("<body><p id=a>A</p><p id=b>B</p><p id=c>C</p></body>");
