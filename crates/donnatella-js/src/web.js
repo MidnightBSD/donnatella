@@ -1089,43 +1089,76 @@
     || (/^x-(http-method-override|http-method|method-override)$/.test(name)
       && value.split(',').some((method) => /^(connect|trace|track)$/i.test(method.trim())))
   );
-  const headerValue = (name, value) => {
-    name = String(name);
-    value = String(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+  const headerName = (name) => {
+    name = `${name}`;
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) throw new TypeError(`Invalid header name: ${name}`);
+    return name.toLowerCase();
+  };
+  // WebIDL's `sequence<sequence<ByteString>> or record<ByteString, ByteString>`
+  const byteString = (value) => {
+    const text = `${value}`;
+    if (/[^\x00-\xff]/.test(text)) throw new TypeError('Not a byte string');
+    return text;
+  };
+  const headerPairs = (init) => {
+    if (init === null || (typeof init !== 'object' && typeof init !== 'function')) {
+      throw new TypeError('Headers are given as a sequence or a record');
+    }
+    if (init[Symbol.iterator] != null) {
+      return Array.from(init, (pair) => {
+        const parts = pair === null || typeof pair !== 'object' ? [] : Array.from(pair);
+        if (parts.length !== 2) throw new TypeError('A header is a name and a value');
+        return parts;
+      });
+    }
+    const pairs = [];
+    for (const key of Reflect.ownKeys(init)) {
+      if (!Object.getOwnPropertyDescriptor(init, key)?.enumerable) continue;
+      pairs.push([byteString(key), byteString(init[key])]);
+    }
+    return pairs;
+  };
+  const headerValue = (name, value) => {
+    const key = headerName(name);
+    value = `${value}`.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
     if (/[\0\r\n]|[^\x00-\xff]/.test(value)) throw new TypeError(`Invalid header value for ${name}`);
-    return [name.toLowerCase(), value];
+    return [key, value];
   };
   let nextHeadersAreForRequest = false;
+  let nextHeadersAreForResponse = false;
   class Headers {
     #map = new Map();
     #request = nextHeadersAreForRequest;
+    // scripts neither see nor set a response's cookies
+    #response = nextHeadersAreForResponse;
     // `Set-Cookie` values stay separate, as commas occur inside them
     #cookies = [];
     constructor(init) {
       nextHeadersAreForRequest = false;
-      if (!init) return;
-      const pairs = typeof init[Symbol.iterator] === 'function' ? init : Object.entries(init);
-      for (const [name, value] of pairs) this.append(name, value);
+      nextHeadersAreForResponse = false;
+      if (init === undefined) return;
+      for (const [name, value] of headerPairs(init)) this.append(name, value);
     }
     append(name, value) {
       const [key, text] = headerValue(name, value);
       const joined = this.#map.has(key) ? `${this.#map.get(key)}, ${text}` : text;
       if (this.#request && forbiddenRequestHeader(key, joined)) return;
+      if (this.#response && key.startsWith('set-cookie')) return;
       this.#map.set(key, joined);
       if (key === 'set-cookie') this.#cookies.push(text);
     }
     set(name, value) {
       const [key, text] = headerValue(name, value);
       if (this.#request && forbiddenRequestHeader(key, text)) return;
+      if (this.#response && key.startsWith('set-cookie')) return;
       this.#map.set(key, text);
       if (key === 'set-cookie') this.#cookies = [text];
     }
     getSetCookie() { return [...this.#cookies]; }
-    get(name) { return this.#map.get(String(name).toLowerCase()) ?? null; }
-    has(name) { return this.#map.has(String(name).toLowerCase()); }
+    get(name) { return this.#map.get(headerName(name)) ?? null; }
+    has(name) { return this.#map.has(headerName(name)); }
     delete(name) {
-      const key = String(name).toLowerCase();
+      const key = headerName(name);
       this.#map.delete(key);
       if (key === 'set-cookie') this.#cookies = [];
     }
@@ -1141,6 +1174,13 @@
     }
     *keys() { for (const [n] of this.entries()) yield n; }
     *values() { for (const [, v] of this.entries()) yield v; }
+  }
+  for (const name of ['entries', 'keys', 'values']) {
+    const generate = Headers.prototype[name];
+    Object.defineProperty(Headers.prototype, name, {
+      value() { return Object.defineProperty(generate.call(this), Symbol.toStringTag, { value: 'Iterator' }); },
+      writable: true, configurable: true,
+    });
   }
   Object.defineProperty(Headers.prototype, Symbol.iterator, {
     value: Headers.prototype.entries, writable: true, configurable: true,
@@ -1301,7 +1341,7 @@
       this.url = from ? from.url : new URL(String(input), document.baseURI).href;
       this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
       // read first: a getter here could construct Headers and take the flag
-      const headers = init.headers || (from && from.headers);
+      const headers = init.headers || (from && from.headers) || undefined;
       nextHeadersAreForRequest = true;
       this.headers = new Headers(headers);
       this.signal = init.signal || (from && from.signal) || null;
@@ -1316,8 +1356,9 @@
       super(body);
       this.status = init.status === undefined ? 200 : init.status;
       this.statusText = init.statusText || '';
-      this.headers = new Headers(init.headers);
-      this.headers.delete('set-cookie'); // scripts never see a response's cookies
+      const given = init.headers;
+      nextHeadersAreForResponse = true;
+      this.headers = new Headers(given);
       this.url = init.url || '';
       this.redirected = false;
       this.type = 'default';
