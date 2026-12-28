@@ -235,6 +235,10 @@ fn parse_selectors(tokens: &[Token], cue_context: bool) -> Result<Vec<Selector>,
         match p.peek() {
             Some(Token::Delim(',')) => {
                 p.bump();
+                p.skip_ws();
+                if matches!(p.peek(), None | Some(Token::Eof)) {
+                    return Err(SelectorError("trailing comma".into()));
+                }
             }
             None | Some(Token::Eof) => break,
             Some(t) => return Err(SelectorError(format!("unexpected token {:?}", t))),
@@ -268,6 +272,10 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
                     Some(Token::Delim('~')) => Combinator::LaterSibling,
                     _ => unreachable!(),
                 };
+                // a combinator stands between two compounds
+                if compounds.is_empty() || pending_combinator.is_some() {
+                    return Err(SelectorError("misplaced combinator".into()));
+                }
                 pending_combinator = Some(c);
                 seen_ws = false;
                 continue;
@@ -292,6 +300,9 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
             seen_ws = true;
         }
     }
+    if pending_combinator.is_some() {
+        return Err(SelectorError("selector ends with a combinator".into()));
+    }
     let Some((_, ancestors)) = compounds.split_last() else {
         return Err(SelectorError("empty compound".into()));
     };
@@ -310,6 +321,14 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
     let mut c = Compound::default();
     let mut any = false;
     loop {
+        // `*|name`: an element of any namespace
+        if !any && matches!(p.peek(), Some(Token::Delim('*'))) && matches!(p.peek_at(1), Some(Token::Delim('|'))) {
+            p.bump();
+            p.bump();
+            if !matches!(p.peek(), Some(Token::Ident(_) | Token::Delim('*'))) {
+                return Err(SelectorError("expected an element name".into()));
+            }
+        }
         match p.peek() {
             Some(Token::Ident(name)) => {
                 c.type_selector = Some(name.to_ascii_lowercase());
@@ -422,6 +441,13 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
 
 fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
     p.skip_ws();
+    // `*|name` (any namespace) and `|name` (none) match by name alone
+    if matches!(p.peek(), Some(Token::Delim('*'))) && matches!(p.peek_at(1), Some(Token::Delim('|'))) {
+        p.bump();
+        p.bump();
+    } else if matches!(p.peek(), Some(Token::Delim('|'))) {
+        p.bump();
+    }
     let name = match p.bump() {
         Some(Token::Ident(n)) => n.to_ascii_lowercase(),
         t => return Err(SelectorError(format!("expected attr name, got {:?}", t))),
@@ -430,8 +456,9 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
     let mut op = AttrOp::Exists;
     let mut value = String::new();
     let mut case_insensitive = false;
+    // the end of the input closes an open bracket
     match p.peek() {
-        Some(Token::Delim(']')) => {
+        Some(Token::Delim(']') | Token::Eof) | None => {
             p.bump();
             return Ok(AttrSelector {
                 name,
@@ -490,7 +517,7 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
         }
     }
     match p.bump() {
-        Some(Token::Delim(']')) => {}
+        Some(Token::Delim(']') | Token::Eof) | None => {}
         t => return Err(SelectorError(format!("expected ']', got {:?}", t))),
     }
     Ok(AttrSelector {

@@ -471,6 +471,11 @@
   };
   if (global.Document) define(global.Document.prototype, 'cloneNode', cloneNode);
   define(document, 'cloneNode', cloneNode);
+  // documents made by scripts have the prototype's members only
+  for (const name of ['parentNode', 'parentElement', 'ownerDocument', 'nextSibling', 'previousSibling',
+    'nodeValue', 'textContent', 'location']) {
+    if (global.Document) getter(global.Document.prototype, name, () => null);
+  }
 
   for (const name of ['parentNode', 'parentElement', 'ownerDocument', 'nextSibling', 'previousSibling',
     'nodeValue', 'textContent']) {
@@ -614,6 +619,56 @@
     if (global[name]) global[name] = named(global[name]);
   }
   getter(Storage.prototype, 'length', function () { return area(this).length(); });
+
+  // ---- ARIA reflection ----
+  if (global.Element) {
+    const element = global.Element.prototype;
+    const lower = (value) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    const reflect = (property, attribute, convert) => {
+      getter(element, property, function () { return convert(this.getAttribute(attribute)); }, function (value) {
+        if (value === null || value === undefined) this.removeAttribute(attribute);
+        else this.setAttribute(attribute, `${value}`);
+      });
+    };
+    for (const name of ['', 'BrailleLabel', 'BrailleRoleDescription', 'ColCount', 'ColIndex', 'ColIndexText',
+      'ColSpan', 'Description', 'KeyShortcuts', 'Label', 'Level', 'Placeholder', 'PosInSet', 'Relevant',
+      'RoleDescription', 'RowCount', 'RowIndex', 'RowIndexText', 'RowSpan', 'SetSize', 'ValueMax',
+      'ValueMin', 'ValueNow', 'ValueText']) {
+      if (name) reflect(`aria${name}`, `aria-${lower(name)}`, (value) => value);
+      else reflect('role', 'role', (value) => value);
+    }
+    // property, keywords, value when absent, value when unrecognised, value when empty
+    const boolean = ['true', 'false'];
+    for (const [name, keywords, absent, invalid, empty] of [
+      ['Atomic', boolean, null, 'false', 'false'],
+      ['AutoComplete', ['inline', 'list', 'both', 'none'], 'none', 'none'],
+      ['Busy', boolean, 'false', 'false', 'false'],
+      ['Checked', ['true', 'false', 'mixed'], null, null, null],
+      ['Current', ['page', 'step', 'location', 'date', 'time', 'true', 'false'], 'false', 'true', 'false'],
+      ['Disabled', boolean, 'false', 'false', 'false'],
+      ['Expanded', boolean, null, null, null],
+      ['HasPopup', ['true', 'false', 'menu', 'dialog', 'listbox', 'tree', 'grid'], null, 'false'],
+      ['Hidden', boolean, 'false', 'false', 'false'],
+      ['Invalid', ['true', 'false', 'spelling', 'grammar'], 'false', 'true', 'false'],
+      ['Live', ['polite', 'assertive', 'off'], 'off', 'off'],
+      ['Modal', boolean, 'false', 'false', 'false'],
+      ['MultiLine', boolean, 'false', 'false', 'false'],
+      ['MultiSelectable', boolean, 'false', 'false', 'false'],
+      ['Orientation', ['horizontal', 'vertical'], null, null, null],
+      ['Pressed', ['true', 'false', 'mixed'], null, null, null],
+      ['ReadOnly', boolean, 'false', 'false', 'false'],
+      ['Required', boolean, 'false', 'false', 'false'],
+      ['Selected', boolean, null, null, null],
+      ['Sort', ['ascending', 'descending', 'other', 'none'], 'none', 'none'],
+    ]) {
+      reflect(`aria${name}`, `aria-${lower(name)}`, (value) => {
+        if (value === null) return absent;
+        if (value === '' && empty !== undefined) return empty;
+        const keyword = lower(value);
+        return keywords.includes(keyword) ? keyword : invalid;
+      });
+    }
+  }
 
   // ---- navigator ----
   const navigator = global.navigator;

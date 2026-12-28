@@ -281,7 +281,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | Area | Supported | Limits |
 |---|---|---|
 | Built-ins | ECMAScript via boa with legacy built-ins and `Intl`; `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues`/`randomUUID`, `requestIdleCallback`, `reportError` | `TextEncoder` is UTF-8 only; a link query is written in the page's character set, a form submission always in UTF-8 |
-| DOM | Interface prototype chain, attribute reflection, `dataset`, `classList`, `append`/`before`/`replaceWith`/`insertAdjacent*`, `MutationObserver`, `attachShadow` | Many per-tag `HTML*Element`/`SVGElement` interfaces only answer `instanceof` |
+| DOM | Interface prototype chain, attribute reflection (ARIA strings and enumerations included; ARIA element references are not), `dataset`, `classList`, `append`/`before`/`replaceWith`/`insertAdjacent*`, `MutationObserver`, `attachShadow` | Many per-tag `HTML*Element`/`SVGElement` interfaces only answer `instanceof` |
 | Observers | `IntersectionObserver`, `ResizeObserver`, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
 | Network | `XMLHttpRequest`, `fetch` with `Headers`/`Request`/`Response` | Same origin only (no CORS, cross-origin redirects refused), `fetch` is asynchronous only and its bodies are text |
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |

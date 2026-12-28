@@ -1391,14 +1391,14 @@ fn dom_selectors(text: &str) -> Vec<donnatella_css::Selector> {
 fn selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
     let text = required_string(args, ctx)?;
     // valid selectors the parser does not know yet match nothing instead
-    const UNSUPPORTED: [&str; 13] = [
+    const UNSUPPORTED: [&str; 12] = [
         ":has(", ":focus-", ":scope", ":host", ":fullscreen", ":-webkit-", ":-moz-",
-        "::-webkit-", "::-moz-", "::placeholder", "::part(", "::slotted(", "|",
+        "::-webkit-", "::-moz-", "::placeholder", "::part(", "::slotted(",
     ];
-    let invalid = text.trim_ascii_end().ends_with(',')
-        || (donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(&text)).is_err()
-            && !UNSUPPORTED.iter().any(|known| text.contains(known)));
-    if invalid
+    if donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(&text)).is_err()
+        && !UNSUPPORTED.iter().any(|known| text.contains(known))
+        // an element in no namespace, `|name`, is not parsed
+        && !(text.starts_with('|') || text.contains(" |"))
     {
         return Err(crate::dom_exception::new_error("SyntaxError", "Not a valid selector", ctx));
     }
@@ -2264,10 +2264,7 @@ fn el_form_request_submit(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut 
             return Err(JsNativeError::typ().with_message("requestSubmit requires a submit button").into());
         }
         if !Rc::ptr_eq(&button.host, &cap.host) || document.form_owner(button.node) != Some(cap.node) {
-            let error = JsNativeError::error().with_message("The submitter is not owned by this form").into_opaque(ctx);
-            error.set(js_string!("name"), js_string!("NotFoundError"), true, ctx)?;
-            error.set(js_string!("code"), 8, true, ctx)?;
-            return Err(JsError::from_opaque(error.into()));
+                        return Err(crate::dom_exception::new_error("NotFoundError", "The submitter is not owned by this form", ctx));
         }
         Some(button.node)
     } else {
@@ -4080,10 +4077,7 @@ fn doc_import_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) 
     let object = args.first().and_then(JsValue::as_object)
         .ok_or_else(|| JsNativeError::typ().with_message("importNode requires a Node"))?;
     if object.is::<DocumentData>() {
-        let error = JsNativeError::typ().with_message("Cannot import a Document").into_opaque(ctx);
-        error.set(js_string!("name"), js_string!("NotSupportedError"), true, ctx)?;
-        error.set(js_string!("code"), 9, true, ctx)?;
-        return Err(JsError::from_opaque(error.into()));
+                return Err(crate::dom_exception::new_error("NotSupportedError", "Cannot import a Document", ctx));
     }
     let source = element_cap(&args[0], ctx)
         .ok_or_else(|| JsNativeError::typ().with_message("importNode requires a Node"))?;
@@ -4130,11 +4124,8 @@ fn valid_element_local_name(name: &str) -> bool {
         _ => false,
     }
 }
-fn namespace_exception(ctx: &mut Context, name: &str, code: i32) -> JsError {
-    let error = JsNativeError::typ().with_message("Invalid qualified name or namespace").into_opaque(ctx);
-    let _ = error.set(js_string!("name"), JsString::from(name), true, ctx);
-    let _ = error.set(js_string!("code"), code, true, ctx);
-    JsError::from_opaque(error.into())
+fn namespace_exception(ctx: &mut Context, name: &str) -> JsError {
+    crate::dom_exception::new_error(name, "Invalid qualified name or namespace", ctx)
 }
 fn nullable_namespace(value: &JsValue, ctx: &mut Context) -> JsResult2<String> {
     if value.is_null_or_undefined() {
@@ -4149,16 +4140,16 @@ fn parse_namespace_name<'a>(
 ) -> JsResult2<(&'a str, Namespace, Option<String>)> {
     let (prefix, local) = match name.split_once(':') {
         Some((p, l)) if !p.is_empty() && !p.chars().any(invalid_namespace_name_char) => (Some(p.to_string()), l),
-        Some(_) => return Err(namespace_exception(ctx, "InvalidCharacterError", 5)),
+        Some(_) => return Err(namespace_exception(ctx, "InvalidCharacterError")),
         None => (None, name),
     };
-    if !valid_element_local_name(local) { return Err(namespace_exception(ctx, "InvalidCharacterError", 5)); }
+    if !valid_element_local_name(local) { return Err(namespace_exception(ctx, "InvalidCharacterError")); }
     let xml = "http://www.w3.org/XML/1998/namespace";
     let xmlns = "http://www.w3.org/2000/xmlns/";
     if (prefix.is_some() && namespace.is_empty()) ||
         (prefix.as_deref() == Some("xml") && namespace != xml) ||
         ((name == "xmlns" || prefix.as_deref() == Some("xmlns")) != (namespace == xmlns)) {
-        return Err(namespace_exception(ctx, "NamespaceError", 14));
+        return Err(namespace_exception(ctx, "NamespaceError"));
     }
     let ns = match namespace.as_str() {
         "http://www.w3.org/1999/xhtml" => Namespace::Html,
