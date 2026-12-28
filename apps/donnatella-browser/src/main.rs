@@ -5232,6 +5232,7 @@ pub(crate) struct RangePointer {
 enum ActiveChildPointer {
     Direct(child_events::Target),
     Nested(child_events::NestedTarget),
+    Static { source: frames::Focus, token: Arc<()>, link: NodeId },
 }
 
 #[derive(Clone, Copy)]
@@ -6808,7 +6809,7 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
         clear_nested_focus(page);
     }
     let capture = range_node.map(|node| ChildRangeCapture::Nested { target: target.clone(), node });
-    let offered = send_nested_input(page, target.clone(), action, Some(pointer));
+    let offered = send_nested_input(page, target.clone(), child_events::Action::PointerPress(Box::new(action)), Some(pointer));
     if offered {
         if let Some(state) = page.borrow_mut().range_pointer.as_mut().filter(|state| state.id == pointer && state.pressed) {
             state.active_child = Some(ActiveChildPointer::Nested(target));
@@ -6838,12 +6839,12 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let [client_x, client_y] = frame.child_position(x, y)?;
         let input = input.at([client_x - frame.offset[0], client_y - frame.offset[1]]);
         if let Some((image, area, point, rect)) = frame.map_at(x, y) {
-            return Some(child_events::Action::MapClick { image, area, point, rect });
+            return Some(child_events::Action::PointerPress(Box::new(child_events::Action::MapClick { image, area, point, rect })));
         }
         if let Some((image, point, rect)) = frame.server_map_at(x, y) {
-            return Some(child_events::Action::ServerMapClick {
+            return Some(child_events::Action::PointerPress(Box::new(child_events::Action::ServerMapClick {
                 image, focus: frame.link_node(image), point, rect, input,
-            });
+            })));
         }
         let control = frame.control_at(x, y);
         let focus = control.map(|(node, _)| node).or_else(|| frame.link_node(hit));
@@ -6861,7 +6862,9 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let nested_fragment = state.nested_fragment_at(source.node(), x, y)
             .map(|(fragment, _)| fragment);
         let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
-        Some(child_events::Action::Click { hit, focus, coordinates, range, nested_fragment, caret, input })
+        Some(child_events::Action::PointerPress(Box::new(child_events::Action::Click {
+            hit, focus, coordinates, range, nested_fragment, caret, input,
+        })))
     });
     if let Some(target) = offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
@@ -7533,32 +7536,112 @@ pub(crate) enum LinkPress {
     MapArea(NodeId),
 }
 
-fn clear_active_pointer(page: &Rc<RefCell<PageState>>) -> Option<LinkPress> {
-    let (press, changed, child) = {
-        let mut state = page.borrow_mut();
-        let (active, child) = state.range_pointer.as_mut().map_or((None, None), |pointer| {
-            (pointer.active_element.take(), pointer.active_child.take())
-        });
-        (state.link_press.take(), active.is_some() && !state.loading_document, child)
+fn child_pointer_hit(
+    page: &PageState, target: &child_events::Target, path: Option<&[embedded::LiveHop]>,
+    [x, y]: [f64; 2], input: PointerClick,
+) -> Option<child_events::PointerHit> {
+    let frames = page.child_frames(target.source).lock().unwrap();
+    let frame = frames.child(target.source.node())
+        .filter(|frame| Arc::ptr_eq(&frame.document_token, &target.token))?;
+    let (doc, tree, node, point, viewport_offset) = if let Some(path) = path {
+        let hit = frame.live_hit_at(x, y)?;
+        if path.len() != hit.path.len() || !path.iter().zip(&hit.path)
+            .all(|(pressed, released)| pressed.node == released.node && Arc::ptr_eq(&pressed.token, &released.token))
+        {
+            return None;
+        }
+        (&hit.document.document, &hit.document.tree, hit.node, hit.point, hit.document.viewport_offset())
+    } else {
+        if frame.live_hit_at(x, y).is_some() { return None; }
+        (&frame.document, &frame.tree, frame.hit_at(x, y)?, frame.child_position(x, y)?, frame.offset)
     };
+    let image = image_map::image_box(doc, &tree.root, node).map(image_rect);
+    Some(child_events::PointerHit { node, point, viewport_offset, image, input })
+}
+
+fn static_child_link_hit(frame: &frames::FrameContent, [x, y]: [f64; 2]) -> Option<(NodeId, NodeId)> {
+    if let Some((image, area, _, _)) = frame.map_at(x, y) {
+        return image_map::area_href(&frame.document, image, area).map(|_| (area, area));
+    }
+    let hit = frame.hit_at(x, y)?;
+    Some((pressed_anchor(&frame.document, hit)?, hit))
+}
+
+fn begin_static_child_link(page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus, point: [f64; 2]) {
+    let pressed = {
+        let state = page.borrow();
+        let mut frames = state.child_frames(source).lock().unwrap();
+        let Some(frame) = frames.child_mut(source.node()).filter(|frame| !frame.scripted) else { return };
+        let Some((link, hit)) = static_child_link_hit(frame, point) else { return };
+        frame.document.set_pointer_active(Some(hit));
+        ActiveChildPointer::Static { source, token: frame.document_token.clone(), link }
+    };
+    if let Some(pointer) = page.borrow_mut().range_pointer.as_mut() {
+        pointer.active_child = Some(pressed);
+    }
+    repaint_child_controls(page, widget, source);
+}
+
+fn finish_static_child_link(
+    page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus,
+    token: &Arc<()>, link: NodeId, release: Option<[f64; 2]>,
+) -> Option<frames::FrameLink> {
+    let release = release.filter(|[x, y]| match source {
+        frames::Focus::Frameset(_) => true,
+        frames::Focus::Inline(node) => page_hit(page, *x, *y) == Some(node)
+            && with_document(page, |doc| doc.dialog_allows_interaction(node)).unwrap_or(false),
+    });
+    let action = {
+        let state = page.borrow();
+        let mut frames = state.child_frames(source).lock().unwrap();
+        let frame = frames.child_mut(source.node()).filter(|frame| Arc::ptr_eq(&frame.document_token, token))?;
+        frame.document.set_pointer_active(None);
+        release.filter(|&point| static_child_link_hit(frame, point).map(|(link, _)| link) == Some(link))
+            .and_then(|[x, y]| frames.child(source.node())?.link_at_click(&frames.slots, x, y))
+    };
+    repaint_child_controls(page, widget, source);
+    action
+}
+
+fn clear_active_pointer(
+    page: &Rc<RefCell<PageState>>, widget: &WebView, release: Option<[f64; 2]>,
+) -> (Option<LinkPress>, Option<(frames::Focus, frames::FrameLink)>) {
+    let (press, changed, child, input) = {
+        let mut state = page.borrow_mut();
+        let (active, child, input) = state.range_pointer.as_mut().map_or((None, None, PointerClick::default()), |pointer| {
+            (pointer.active_element.take(), pointer.active_child.take(), pointer.input)
+        });
+        (state.link_press.take(), active.is_some() && !state.loading_document, child, input)
+    };
+    let mut child_link = None;
     match child {
         Some(ActiveChildPointer::Direct(target)) => {
             let page = page.borrow();
             if let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) {
+                let hit = release.and_then(|point| child_pointer_hit(&page, &target, None, point, input));
                 let _ = live.sender.send(PageCmd::ChildInteraction(
-                    target, child_events::Action::PointerRelease, Instant::now(),
+                    target, child_events::Action::PointerRelease(hit), Instant::now(),
                 ));
             }
         }
         Some(ActiveChildPointer::Nested(target)) => {
-            send_nested_input(page, target, child_events::Action::PointerRelease, None);
+            let (hit, pointer) = {
+                let state = page.borrow();
+                let hit = release.and_then(|point| child_pointer_hit(&state, &target.outer, Some(&target.path), point, input));
+                (hit, release.map(|_| state.pointer_sequence))
+            };
+            send_nested_input(page, target, child_events::Action::PointerRelease(hit), pointer);
+        }
+        Some(ActiveChildPointer::Static { source, token, link }) => {
+            child_link = finish_static_child_link(page, widget, source, &token, link, release)
+                .map(|link| (source, link));
         }
         None => {}
     }
     if changed {
         rerender_page(page);
     }
-    press
+    (press, child_link)
 }
 
 fn activate_pointer_element(page: &Rc<RefCell<PageState>>, node: NodeId, link: Option<LinkPress>) {
@@ -7595,7 +7678,11 @@ fn map_click_at(page: &Rc<RefCell<PageState>>, hit: NodeId, point: (f64, f64)) -
 }
 
 fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, url_entry: &Entry, status: &Label) {
-    let Some(press) = clear_active_pointer(page) else { return };
+    let (press, child) = clear_active_pointer(page, widget, Some([x, y]));
+    if let Some((source, link)) = child {
+        follow_child_link(page, source, link, url_entry, status);
+    }
+    let Some(press) = press else { return };
     let Some(hit) = page_hit(page, x, y) else { return };
     match press {
         LinkPress::Anchor(link) => {
@@ -7645,7 +7732,7 @@ fn handle_click(
 ) {
     #[cfg(feature = "media")]
     widget.clear_media_control();
-    clear_active_pointer(page);
+    clear_active_pointer(page, widget, None);
     let pointer = {
         let mut state = page.borrow_mut();
         state.pointer_sequence += 1;
@@ -7689,8 +7776,8 @@ fn handle_click(
                 perform_child_control_action(control, page, widget, source, url_entry, status);
             } else if activate_nested_fragment(page, widget, source, x, y) {
                 return;
-            } else if let Some(action) = action {
-                follow_child_link(page, source, action, url_entry, status);
+            } else if action.is_some() {
+                begin_static_child_link(page, widget, source, [x, y]);
             }
         }
         return;
@@ -7711,7 +7798,10 @@ fn handle_click(
         }).unwrap_or(false) && activate_nested_fragment(page, widget, source, x, y) {
             true
         } else {
-            action.is_some_and(|action| follow_child_link(page, source, action, url_entry, status))
+            if action.is_some() {
+                begin_static_child_link(page, widget, source, [x, y]);
+            }
+            false
         };
         if blurred_form && !navigating {
             rerender_page(page);

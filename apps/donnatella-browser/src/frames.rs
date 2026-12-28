@@ -1743,7 +1743,7 @@ impl FrameContent {
         self.link_from_hit(slots, self.hit_at(x, y)?)
     }
 
-    fn link_at_click(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<FrameLink> {
+    pub(crate) fn link_at_click(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<FrameLink> {
         if self.map_at(x, y).is_some() { return self.link_at(slots, x, y); }
         if let Some((image, point, rect)) = self.server_map_at(x, y) {
             let suffix = crate::image_map::server_suffix(&self.document, image, point, rect)?;

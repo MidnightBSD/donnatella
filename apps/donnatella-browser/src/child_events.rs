@@ -101,7 +101,8 @@ impl PickerControl {
 pub(crate) enum Action {
     Focus(Option<NodeId>),
     AccessKey(char),
-    PointerRelease,
+    PointerPress(Box<Action>),
+    PointerRelease(Option<PointerHit>),
     FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
         hit: NodeId,
@@ -155,6 +156,51 @@ pub(crate) enum Action {
     Color { node: NodeId, color: donnatella_css::Color },
 }
 
+pub(crate) struct PointerHit {
+    pub node: NodeId,
+    pub point: [f64; 2],
+    pub viewport_offset: [f64; 2],
+    pub image: Option<crate::link_focus::Rect>,
+    pub input: PointerClick,
+}
+
+impl PointerHit {
+    fn activation(self, doc: &Document) -> Action {
+        let input = self.input.at([
+            self.point[0] - self.viewport_offset[0], self.point[1] - self.viewport_offset[1],
+        ]);
+        let point = (self.point[0], self.point[1]);
+        if let Some(rect) = self.image {
+            if let Some(area) = crate::image_map::area_at(doc, self.node, point, rect) {
+                return Action::MapClick { image: self.node, area, point, rect };
+            }
+            if crate::image_map::server_suffix(doc, self.node, point, rect).is_some() {
+                return Action::ServerMapClick {
+                    image: self.node, input, focus: crate::pressed_anchor(doc, self.node), point, rect,
+                };
+            }
+        }
+        Action::Click {
+            hit: self.node, input, focus: crate::pressed_anchor(doc, self.node), coordinates: (0, 0),
+            range: None, nested_fragment: None, caret: None,
+        }
+    }
+}
+
+impl Action {
+    /// The hyperlink to activate and the element that should match :active.
+    fn pointer_link(&self, doc: &Document) -> Option<(NodeId, NodeId)> {
+        match *self {
+            Self::MapClick { image, area, point, rect }
+                if (crate::page_runtime::MapClick { image, area, point, rect }).is_current(doc)
+                    && crate::image_map::area_href(doc, image, area).is_some() => Some((area, area)),
+            Self::ServerMapClick { image, .. } | Self::Click { hit: image, .. }
+                if interactive(doc, image) => crate::pressed_anchor(doc, image).map(|link| (link, image)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RangePress {
     pub id: u64,
@@ -193,6 +239,7 @@ pub(crate) struct State {
     live: LiveForms,
     listbox_keys: crate::listbox_input::Keys,
     range_drag: Option<(u64, RangeDrag)>,
+    pressed_link: Option<NodeId>,
     pub(crate) script_actions: Rc<ScriptActions>,
 }
 
@@ -208,12 +255,33 @@ impl State {
         let mut datalist_changed = false;
         let mut pointer_changed = false;
         let mut focus_update = None;
-        let effect = match action {
-            Action::FocusReveal { .. } => Effect::None,
-            Action::PointerRelease => {
-                pointer_changed = engine.set_pointer_active(None);
-                Effect::None
+        let releasing = matches!(&action, Action::PointerRelease(_));
+        let action = match action {
+            Action::PointerPress(action) => {
+                let link = action.pointer_link(&engine.host.doc.borrow());
+                self.pressed_link = link.map(|(link, _)| link);
+                if let Some((_, hit)) = link {
+                    self.range_drag = None;
+                    let _ = engine.dismiss_popovers_at(Some(hit));
+                    pointer_changed = engine.set_pointer_active(Some(hit));
+                    Action::PointerRelease(None)
+                } else {
+                    *action
+                }
             }
+            Action::PointerRelease(hit) => {
+                pointer_changed = engine.set_pointer_active(None);
+                let pressed = self.pressed_link.take();
+                let doc = engine.host.doc.borrow();
+                hit.zip(pressed).and_then(|(hit, pressed)| {
+                    let action = hit.activation(&doc);
+                    (action.pointer_link(&doc).map(|(link, _)| link) == Some(pressed)).then_some(action)
+                }).unwrap_or(Action::PointerRelease(None))
+            }
+            action => action,
+        };
+        let effect = match action {
+            Action::FocusReveal { .. } | Action::PointerRelease(_) | Action::PointerPress(_) => Effect::None,
             Action::Focus(node) => {
                 self.focus(engine, node);
                 Effect::None
@@ -240,7 +308,7 @@ impl State {
                 let _ = engine.dismiss_popovers_at(Some(hit));
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), hit) {
-                    pointer_changed = engine.set_pointer_active(Some(hit));
+                    if !releasing { pointer_changed = engine.set_pointer_active(Some(hit)); }
                     engine.notify_user_activation(input_time);
                 }
                 let effect = self.click(engine, hit, coordinates, range, nested_fragment, input);
@@ -256,7 +324,7 @@ impl State {
             Action::ServerMapClick { image, focus, point, rect, input } => {
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), image) {
-                    pointer_changed = engine.set_pointer_active(Some(image));
+                    if !releasing { pointer_changed = engine.set_pointer_active(Some(image)); }
                     engine.notify_user_activation(input_time);
                 }
                 match self.click(engine, image, (0, 0), None, None, input) {
@@ -285,7 +353,7 @@ impl State {
                         && crate::image_map::area_at(doc, image, point, rect) == Some(area)
                 };
                 if current(&engine.host.doc.borrow()) {
-                    pointer_changed = engine.set_pointer_active(Some(area));
+                    if !releasing { pointer_changed = engine.set_pointer_active(Some(area)); }
                     engine.notify_user_activation(input_time);
                     if !send(engine, area, "click") && current(&engine.host.doc.borrow()) {
                         let link = crate::image_map::area_href(&engine.host.doc.borrow(), image, area).is_some();
@@ -1070,11 +1138,44 @@ mod tests {
             assert!(pressed.dirty);
             assert!(pressed.document.is_pointer_active(label));
             assert!(pressed.document.is_pointer_active(checkbox));
-            let released = state.interact(&mut engine, Action::PointerRelease);
+            let released = state.interact(&mut engine, Action::PointerRelease(None));
             assert!(released.dirty);
             assert!(!released.document.is_pointer_active(label));
             assert!(!released.document.is_pointer_active(checkbox));
         }
+    }
+
+    #[test]
+    fn child_hyperlinks_activate_only_when_released_on_the_pressed_link() {
+        let doc = donnatella_html::parse("<a id=a href='#one'><span id=label>Link</span></a><a id=b href='#two'>Other</a>");
+        let link = doc.get_element_by_id("a").unwrap();
+        let label = doc.get_element_by_id("label").unwrap();
+        let other = doc.get_element_by_id("b").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval("let clicks = 0; document.addEventListener('click', () => clicks++);").unwrap();
+        let mut state = State::default();
+        let press = || Action::PointerPress(Box::new(Action::Click {
+            hit: label, input: PointerClick::default(), focus: Some(link), coordinates: (0, 0),
+            range: None, nested_fragment: None, caret: None,
+        }));
+        let release = |node| Action::PointerRelease(Some(PointerHit {
+            node, point: [0.0; 2], viewport_offset: [0.0; 2], image: None, input: PointerClick::default(),
+        }));
+
+        let down = state.interact(&mut engine, press());
+        assert!(down.dirty && down.document.is_pointer_active(link));
+        assert!(matches!(down.effect, Effect::None));
+        assert!(engine.eval("clicks === 0").unwrap().to_boolean());
+        let outside = state.interact(&mut engine, release(other));
+        assert!(!outside.document.is_pointer_active(link));
+        assert!(matches!(outside.effect, Effect::None));
+        assert!(engine.eval("clicks === 0").unwrap().to_boolean());
+
+        state.interact(&mut engine, press());
+        let inside = state.interact(&mut engine, release(label));
+        assert!(!inside.document.is_pointer_active(link));
+        assert!(matches!(inside.effect, Effect::Link(node) if node == label));
+        assert!(engine.eval("clicks === 1").unwrap().to_boolean());
     }
 
     #[test]

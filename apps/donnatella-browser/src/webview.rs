@@ -321,7 +321,7 @@ impl WebView {
                     #[cfg(feature = "media")]
                     w.clear_media_control();
                     if let Some(page) = w.page() {
-                        crate::clear_active_pointer(&page);
+                        crate::clear_active_pointer(&page, &w, None);
                     }
                 }
             });
