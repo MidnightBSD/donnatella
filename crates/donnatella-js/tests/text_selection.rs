@@ -41,6 +41,41 @@ fn selection_uses_live_values_and_utf16_offsets() {
 }
 
 #[test]
+// Pinned WPT: html/semantics/forms/the-input-element/selection.html
+// requires email inputs to support select() but not the variable-range APIs.
+fn email_select_selects_text_without_exposing_range_apis() {
+    let mut js = JsEngine::new(donnatella_html::parse(
+        "<input id=e type=email value=first@example.test>",
+    ))
+    .unwrap();
+    assert!(js.eval(r#"
+        const email = document.getElementById('e');
+        if (email.selectionStart !== null || email.selectionEnd !== null || email.selectionDirection !== null)
+            throw Error('email range getters must be unavailable');
+        email.select();
+        for (const action of [
+            () => { email.selectionStart = 0; },
+            () => email.setSelectionRange(0, 1),
+            () => email.setRangeText('x'),
+        ]) {
+            try { action(); throw Error('email range method unexpectedly succeeded'); }
+            catch (error) {
+                if (!(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error;
+            }
+        }
+        true
+    "#).unwrap().to_boolean());
+    let email = js.host.doc.borrow().get_element_by_id("e").unwrap();
+    let selection = js.host.doc.borrow().text_selection(email).unwrap();
+    assert_eq!(selection.start, 0);
+    assert_eq!(
+        selection.end,
+        "first@example.test".encode_utf16().count() as u32
+    );
+    assert!(js.host.doc.borrow().text_selection_range(email).is_none());
+}
+
+#[test]
 fn selection_tasks_bubble_and_follow_the_node_after_adoption() {
     let mut js = JsEngine::new(donnatella_html::parse("<textarea id=t>sample</textarea>")).unwrap();
     js.eval(r#"

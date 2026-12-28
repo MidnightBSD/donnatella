@@ -32,8 +32,8 @@ pub enum TextSelectionError {
 }
 
 impl Document {
-    /// HTML selection APIs apply to textarea and input text, search, tel, url,
-    /// and password. Unknown input types use the text state.
+    /// Text controls that can hold a rendered caret or selection, including
+    /// email inputs. Unknown input types use the text state.
     pub fn text_selection_applies(&self, node: NodeId) -> bool {
         if !self.is_live_node(node) {
             return false;
@@ -51,7 +51,6 @@ impl Document {
         !matches!(
             kind.as_str(),
             "hidden"
-                | "email"
                 | "date"
                 | "month"
                 | "week"
@@ -68,6 +67,12 @@ impl Document {
                 | "reset"
                 | "button"
         )
+    }
+
+    /// The range APIs are narrower than select(): email inputs can select
+    /// their rendered text, but expose null/InvalidStateError for ranges.
+    pub fn text_selection_range_applies(&self, node: NodeId) -> bool {
+        self.text_selection_applies(node) && !self.is_input_type(node, "email")
     }
 
     pub fn text_control_value(&self, node: NodeId) -> Option<String> {
@@ -130,6 +135,14 @@ impl Document {
         selection.end = selection.end.min(length);
         selection.start = selection.start.min(selection.end);
         Some(selection)
+    }
+
+    /// Selection exposed by selectionStart/End/Direction and range methods.
+    pub fn text_selection_range(&self, node: NodeId) -> Option<TextSelection> {
+        if !self.text_selection_range_applies(node) {
+            return None;
+        }
+        self.text_selection(node)
     }
 
     /// Return false for unsupported controls. Reversed endpoints collapse to end.
@@ -210,7 +223,7 @@ impl Document {
         end: u32,
         mode: SelectionMode,
     ) -> Result<(), TextSelectionError> {
-        if !self.text_selection_applies(node) { return Err(TextSelectionError::InvalidState); }
+        if !self.text_selection_range_applies(node) { return Err(TextSelectionError::InvalidState); }
         let Some(value) = self.text_control_value(node) else {
             return Err(TextSelectionError::InvalidState);
         };
@@ -375,7 +388,7 @@ mod tests {
         doc.set_attribute(email, "minlength", "9");
         assert!(doc.set_user_text_control_value(email, "a@b.co"));
         assert!(doc.text_length_too_short(email));
-        assert!(doc.text_selection(email).is_none(), "email selection API remains unsupported");
+        assert!(doc.text_selection_range(email).is_none(), "email range API remains unsupported");
         assert!(doc.set_text_control_value(email, "a@b.co"));
         assert!(!doc.text_length_too_short(email));
     }

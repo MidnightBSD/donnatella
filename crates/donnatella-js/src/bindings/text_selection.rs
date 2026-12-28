@@ -67,6 +67,10 @@ pub(super) fn install(
 }
 
 fn current(cap: &ElCap) -> Option<TextSelection> {
+    cap.host.doc.borrow().text_selection_range(cap.node)
+}
+
+fn current_for_select(cap: &ElCap) -> Option<TextSelection> {
     cap.host.doc.borrow().text_selection(cap.node)
 }
 
@@ -144,8 +148,9 @@ fn set_direction(
 }
 
 fn select(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if let Some(previous) = current(cap) {
-        set_selection(cap, previous, 0, u32::MAX, SelectionDirection::None, ctx);
+    let cap = cap.current();
+    if let Some(previous) = current_for_select(&cap) {
+        set_selection(&cap, previous, 0, u32::MAX, SelectionDirection::None, ctx);
     }
     Ok(JsValue::undefined())
 }
@@ -252,7 +257,7 @@ pub(crate) fn queue_if_changed(
     select: bool,
     ctx: &mut Context,
 ) {
-    if previous.is_none() || previous == current(cap) {
+    if previous.is_none() || previous == current_for_select(cap) {
         return;
     }
     if ctx.get_data::<SelectionTasks>().is_none() {
