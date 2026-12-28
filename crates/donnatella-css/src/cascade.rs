@@ -1231,19 +1231,18 @@ fn apply_logical_box_properties(
     matched: &[MatchedDeclaration],
     parent: Option<&ComputedStyle>,
 ) {
-    let is_margin_shorthand = |name: &str| matches!(name, "margin-inline" | "margin-block");
     let has_logical_border = matched.iter().any(|m| {
         borders::logical_longhand(&m.decl.name).is_some() || borders::is_logical_shorthand(&m.decl.name)
     });
     if !has_logical_border && !matched.iter().any(|m| {
-        logical::is_box_property(&m.decl.name) || is_margin_shorthand(&m.decl.name)
+        logical::is_box_property(&m.decl.name) || is_logical_edge_shorthand(&m.decl.name)
     }) {
         return;
     }
     let mut lookup = |name: &str| style.custom.get(name).cloned();
     // Expand shorthands after substitution and preserve declaration rank.
     let mut expanded = None;
-    for (index, m) in matched.iter().enumerate().filter(|(_, m)| is_margin_shorthand(&m.decl.name)
+    for (index, m) in matched.iter().enumerate().filter(|(_, m)| is_logical_edge_shorthand(&m.decl.name)
         || has_logical_border && (borders::is_shorthand(&m.decl.name)
             || borders::initial(&m.decl.name).is_some()
             || borders::logical_longhand(&m.decl.name).is_some()))
@@ -1255,8 +1254,8 @@ fn apply_logical_box_properties(
         let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
         let mut declaration = m.decl.as_ref().clone();
         declaration.value = Tokenizer::tokenize(&value);
-        let expand = if is_margin_shorthand(&m.decl.name) {
-            logical_margin_declarations
+        let expand = if is_logical_edge_shorthand(&m.decl.name) {
+            logical_edge_declarations
         } else {
             borders::cascade_declarations
         };
@@ -1422,8 +1421,8 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         expanded.push(declaration);
         return expanded;
     }
-    if matches!(declaration.name.as_str(), "margin-inline" | "margin-block") {
-        return logical_margin_declarations(declaration);
+    if is_logical_edge_shorthand(&declaration.name) {
+        return logical_edge_declarations(declaration);
     }
     if declaration.name == "grid" {
         return grid_template_declarations(declaration);
@@ -1718,9 +1717,15 @@ fn box_declarations(declaration: Declaration) -> Vec<Declaration> {
     declarations
 }
 
-fn logical_margin_declarations(declaration: Declaration) -> Vec<Declaration> {
+fn is_logical_edge_shorthand(name: &str) -> bool {
+    matches!(name, "margin-inline" | "margin-block" | "padding-inline" | "padding-block")
+}
+
+fn logical_edge_declarations(declaration: Declaration) -> Vec<Declaration> {
     let parts = split_shorthand(&declaration.value);
-    let usable = |tokens: &[Token]| crate::parse::parse_length_raw(tokens).is_some()
+    let padding = declaration.name.starts_with("padding-");
+    let usable = |tokens: &[Token]| crate::parse::parse_length_raw(tokens)
+        .is_some_and(|length| !padding || length != crate::Length::Auto)
         || matches!(tokens.first(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("calc"));
     let (start, end) = match parts.as_slice() {
         [one] if usable(one) || matches!(one.as_slice(), [Token::Ident(keyword)]

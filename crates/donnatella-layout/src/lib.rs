@@ -128,6 +128,8 @@ img[sizes="auto" i], img[sizes^="auto," i] {
 li { display: list-item }
 ol { list-style-type: decimal }
 ul, menu, dir { list-style-type: disc }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square }
 ol[type="a"] { list-style-type: lower-alpha }
 ol[type="A"] { list-style-type: upper-alpha }
 ol[type="i"] { list-style-type: lower-roman }
@@ -168,12 +170,13 @@ h5 { font-size: 0.83em; font-weight: bold; margin-block: 1.67em }
 h6 { font-size: 0.67em; font-weight: bold; margin-block: 2.33em }
 blockquote, p, plaintext, pre, listing, xmp { margin-block: 1em }
 hr { display: block; margin-block: 0.5em; margin-inline: auto; color: gray; border: 1px inset currentcolor; overflow: hidden; unicode-bidi: isolate }
-ul, ol { margin: 1em 0; padding-left: 40px }
+dir, dl, menu, ol, ul { margin-block: 1em }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block: 0 }
+dir, menu, ol, ul { padding-inline-start: 40px }
 blockquote { margin-inline: 40px }
 q::before { content: open-quote }
 q::after { content: close-quote }
 plaintext, pre, listing, xmp { font-family: monospace; white-space: pre }
-menu, dir { margin: 1em 0; padding-left: 40px }
 dd { margin-inline-start: 40px }
 center { text-align: center }
 address { font-style: italic }

@@ -1084,6 +1084,7 @@ fn logical_box_properties_follow_axes_and_cascade_with_physical_properties() {
             inline-size: 100px;
             block-size: 60px;
             margin-inline: 13px 17px;
+            padding-inline: 3px 7px;
         }
         #rtl {
             --dir: rtl;
@@ -1092,6 +1093,8 @@ fn logical_box_properties_follow_axes_and_cascade_with_physical_properties() {
             inline-size: 99px;
             margin-inline-start: inherit;
             margin-left: 2px;
+            padding: 9px;
+            padding-inline-start: inherit;
         }
         #vertical {
             writing-mode: vertical-rl;
@@ -1101,6 +1104,9 @@ fn logical_box_properties_follow_axes_and_cascade_with_physical_properties() {
             margin-inline: var(--sides);
             margin-inline-end: 29px;
             margin-block: 5px 7px;
+            padding: 2px;
+            padding-inline: var(--sides);
+            padding-bottom: 31px;
         }
     "#);
     let value = |id: &str, property: &str| styles[&doc.get_element_by_id(id).unwrap()].get(property);
@@ -1115,6 +1121,11 @@ fn logical_box_properties_follow_axes_and_cascade_with_physical_properties() {
     assert_eq!(value("vertical", "margin-bottom"), Some("29px"));
     assert_eq!(value("vertical", "margin-right"), Some("5px"));
     assert_eq!(value("vertical", "margin-left"), Some("7px"));
+    assert_eq!(value("rtl", "padding-right"), Some("3px"));
+    assert_eq!(value("rtl", "padding-inline-end"), Some("9px"));
+    assert_eq!(value("vertical", "padding-top"), Some("19px"));
+    assert_eq!(value("vertical", "padding-inline-end"), Some("31px"));
+    assert_eq!(value("vertical", "padding-block-start"), Some("2px"));
 }
 
 #[test]

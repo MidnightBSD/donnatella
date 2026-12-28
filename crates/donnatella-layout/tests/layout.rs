@@ -2484,6 +2484,31 @@ fn nested_scrollports_clamp_offsets_and_move_visible_hit_targets() {
 }
 
 #[test]
+fn html_lists_use_logical_indents_and_nested_ua_defaults() {
+    use donnatella_layout::ListStyleType;
+
+    let doc = donnatella_html::parse("<!doctype html><ul dir=rtl id=outer><li id=disc>First
+        <menu id=middle><li id=circle>Second<dir><li id=square>Third</li></dir></li></menu>
+        <dl id=nested-definition><dt>Term</dt><dd>Description</dd></dl></li></ul>
+        <dl id=definition><dt>Another term</dt><dd>Description</dd></dl>");
+    let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+    let props = |id| {
+        let element = doc.get_element_by_id(id).unwrap();
+        &find(&tree.root, &|b| b.element == Some(element)).unwrap().props
+    };
+    assert_eq!(props("outer").padding[1], Length::Px(40.0));
+    assert_eq!(props("outer").padding[3], Length::Px(0.0));
+    for id in ["middle", "nested-definition"] {
+        assert_eq!(props(id).margin[0], Length::Px(0.0));
+        assert_eq!(props(id).margin[2], Length::Px(0.0));
+    }
+    assert_eq!(props("definition").margin[0], Length::Em(1.0));
+    assert_eq!(props("disc").list_style_type, ListStyleType::Disc);
+    assert_eq!(props("circle").list_style_type, ListStyleType::Circle);
+    assert_eq!(props("square").list_style_type, ListStyleType::Square);
+}
+
+#[test]
 fn inside_list_marker_participates_in_inline_layout() {
     let tree = layout(
         "<ol><li><span>one</span></li><li class=custom>two</li><li class=outside>three</li><li>four</li></ol>",

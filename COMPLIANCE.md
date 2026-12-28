@@ -432,12 +432,13 @@ The browser toggles `blink` content (generated content and embedded documents in
 - Inside markers take part in inline layout; outside markers are placed approximately at the item's top left.
 - Markers: string values, URL images, linear and centered radial gradients, basic `::marker` `content`/color/font.
 - Ordered lists honor `start`, `reversed`, `li[value]` and legacy `type`. CSS counter reset/increment/set and `counter()`/`counters()` share that evaluator.
+- HTML lists use logical inline-start padding and omit default block margins when nested. Unordered markers default to disc, circle and square at successive nesting depths.
 - Definition lists keep `dt` and `dd` in block flow; `dd` descriptions receive a 40px logical start indent by default, which author margins can override.
 - Quote keywords honor `quotes` and the surrounding language. `quotes: auto` uses the formatting parent (skipping `display: contents`) and resolves its content language through the flat tree, including shadow hosts and slots. Mixed-language nested quote-family inheritance remains incomplete.
 - Counter styles: Latin, Greek, Roman, Armenian, Georgian; author `@counter-style` with `extends` and text-based cyclic, fixed and symbolic systems.
 - Missing: math functions in counter values, non-integer counters, custom `numeric`, `alphabetic` and `additive` counter styles, the `negative`, `pad` and `speak-as` descriptors, image symbols, other gradient syntax, full generated list-item markers, full outside-marker geometry and some writing-mode cases. See the [CSS Lists plan](CSS-LISTS-PLAN.md).
 
-WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`): **125/160** pixel matches. Scripted reftests, testharness assertions, crash tests and manual checks are not counted.
+WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`): **133/160** pixel matches. Logical padding fixed `outside-marker-with-text-indent.html`. It also moved the reference text in `outside-marker-with-align-content.html` to its specified position, exposing the missing block `align-content` behavior. Scripted reftests, testharness assertions, crash tests and manual checks are excluded from this count.
 
 ### Flexbox
 

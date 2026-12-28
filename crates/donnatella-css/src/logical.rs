@@ -1,4 +1,4 @@
-//! Physical mappings for logical box sizes, margins and borders.
+//! Physical mappings for logical box sizes, margins, padding and borders.
 
 use crate::borders;
 
@@ -18,6 +18,15 @@ impl PhysicalSide {
             Self::Right => "margin-right",
             Self::Bottom => "margin-bottom",
             Self::Left => "margin-left",
+        }
+    }
+
+    fn padding(self) -> &'static str {
+        match self {
+            Self::Top => "padding-top",
+            Self::Right => "padding-right",
+            Self::Bottom => "padding-bottom",
+            Self::Left => "padding-left",
         }
     }
 }
@@ -59,6 +68,10 @@ impl Axes {
             "margin-block-end" => self.block[1].margin(),
             "margin-inline-start" => self.inline[0].margin(),
             "margin-inline-end" => self.inline[1].margin(),
+            "padding-block-start" => self.block[0].padding(),
+            "padding-block-end" => self.block[1].padding(),
+            "padding-inline-start" => self.inline[0].padding(),
+            "padding-inline-end" => self.inline[1].padding(),
             "block-size" if horizontal => "height",
             "block-size" => "width",
             "inline-size" if horizontal => "width",
@@ -76,13 +89,14 @@ impl Axes {
     }
 }
 
-pub(crate) const PHYSICAL_BOX_PROPERTIES: [&str; 10] = [
+pub(crate) const PHYSICAL_BOX_PROPERTIES: [&str; 14] = [
     "width", "height", "min-width", "min-height", "max-width", "max-height",
     "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "padding-top", "padding-right", "padding-bottom", "padding-left",
 ];
 
 pub(crate) fn initial(name: &str) -> &'static str {
-    if name.starts_with("margin-") {
+    if name.starts_with("margin-") || name.starts_with("padding-") {
         "0px"
     } else if name.starts_with("max-") {
         "none"
