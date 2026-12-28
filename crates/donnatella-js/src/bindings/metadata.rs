@@ -729,6 +729,8 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         } else if interface == Interface::Output {
             super::output::install(prototype, ctx)?;
             super::validation::install_output_prototype(prototype, ctx)?;
+        } else if matches!(interface, Interface::Table | Interface::TableSection | Interface::TableRow | Interface::TableCell) {
+            super::table::install_prototype(prototype, interface, ctx)?;
         } else if interface == Interface::Datalist {
             install_accessors(prototype, interface, &[("options", super::table::datalist_options, None)], ctx)?;
         } else if matches!(interface, Interface::Progress | Interface::Meter) {

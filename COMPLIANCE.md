@@ -410,8 +410,8 @@ Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geomet
 
 #### Table DOM
 
-- Live `rows`, `tBodies` and `cells` as `HTMLCollection`s; row/cell insertion and deletion; caption, head, foot and body creation and replacement; specialized element interfaces with reflected attributes.
-- Some other DOM APIs return array snapshots, and table collection and mutation members are not placed on the proper prototypes.
+- Table, row-group, row and cell interfaces expose their members on the corresponding prototypes. Live `rows`, `tBodies` and `cells` maintain collection identity, including across adoption. Row and cell edits and caption/section replacement use DOM exceptions for invalid indices and hierarchies.
+- Some other DOM APIs return array snapshots.
 
 #### Table accessibility
 

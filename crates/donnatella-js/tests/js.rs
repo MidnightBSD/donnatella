@@ -995,6 +995,44 @@ fn table_element_interfaces_reflect_attributes_and_keep_live_collections() {
 }
 
 #[test]
+fn table_api_methods_and_collections_use_prototype_receivers() {
+    let mut engine = engine_with("<table><tbody><tr><td></td></tr></tbody></table>");
+    assert!(engine.eval(r#"
+        const table = document.querySelector('table');
+        const tableProto = HTMLTableElement.prototype;
+        const sectionProto = HTMLTableSectionElement.prototype;
+        const rowProto = HTMLTableRowElement.prototype;
+        const cellProto = HTMLTableCellElement.prototype;
+        const { get: getRows } = Object.getOwnPropertyDescriptor(tableProto, 'rows');
+        const { get: getBodies } = Object.getOwnPropertyDescriptor(tableProto, 'tBodies');
+        const { get: getCells } = Object.getOwnPropertyDescriptor(rowProto, 'cells');
+        const { get: getRowIndex } = Object.getOwnPropertyDescriptor(rowProto, 'rowIndex');
+        const { get: getCellIndex } = Object.getOwnPropertyDescriptor(cellProto, 'cellIndex');
+        const rows = getRows.call(table), bodies = getBodies.call(table), section = bodies[0];
+        const first = rows[0], cells = getCells.call(first);
+        if (rows === bodies || rows !== table.rows || bodies !== table.tBodies || cells !== first.cells ||
+            Object.hasOwn(table, 'rows') || Object.hasOwn(table, 'insertRow') ||
+            tableProto.insertRow.length !== 0 || rowProto.deleteCell.length !== 1) throw Error('IDL members');
+        const other = document.createElement('table');
+        const borrowed = table.insertRow;
+        if (borrowed.call(other).parentNode !== other.tBodies[0] || other.rows.length !== 1 || rows.length !== 1)
+            throw Error('borrowed method did not use its receiver');
+        const added = sectionProto.insertRow.call(section);
+        const cell = rowProto.insertCell.call(added);
+        if (getRowIndex.call(added) !== 1 || getCellIndex.call(cell) !== 0 || rows[1] !== added)
+            throw Error('inherited methods did not update the live collections');
+        try { rowProto.insertCell.call(section); throw Error('wrong receiver accepted'); }
+        catch (e) { if (!(e instanceof TypeError)) throw e; }
+        try { first.deleteCell(100); throw Error('missing index failure'); }
+        catch (e) { if (!(e instanceof DOMException) || e.name !== 'IndexSizeError' || e.code !== 1) throw e; }
+        const destination = document.implementation.createHTMLDocument('destination');
+        const result = borrowed.call(table, { valueOf() { destination.adoptNode(table); return -1; } });
+        table.ownerDocument === destination && result.ownerDocument === destination &&
+            rows === table.rows && bodies === table.tBodies && rows[2] === result && cells === first.cells
+    "#).unwrap().to_boolean());
+}
+
+#[test]
 fn table_spans_follow_limited_unsigned_reflection() {
     let mut e = engine_with("");
     let result = e.eval(r#"

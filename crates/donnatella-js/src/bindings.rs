@@ -707,7 +707,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
 fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     let host = &cap.host;
     let node = cap.node;
-    let part = table::part(&host.doc.borrow(), node);
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let is_textarea = host.doc.borrow().is_html_element(node, "textarea");
     let (
@@ -1001,9 +1000,6 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     if is_input || is_select || is_textarea
         || matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset | metadata::Interface::Object)) {
         validation::install(&obj, cap, is_input, ctx)?;
-    }
-    if let Some(part) = part {
-        table::install(&obj, cap, part, ctx)?;
     }
     if is_select {
         table::install_select_collections(&obj, cap, ctx)?;
