@@ -965,6 +965,8 @@ pub struct ResolvedProps {
     pub border_spacing: [Length; 2],
     /// `vertical-align` (table cells)
     pub vertical_align: VAlign,
+    /// A table alignment specified on this cell, track, or group.
+    pub(crate) table_vertical_align: Option<VAlign>,
     /// `table-layout` (table boxes)
     pub table_layout: TableLayout,
     pub(crate) intrinsic_table_width: Option<IntrinsicTableWidth>,
@@ -1102,6 +1104,7 @@ impl Default for ResolvedProps {
             empty_cells_hide: false,
             border_spacing: [Length::Px(0.0); 2],
             vertical_align: VAlign::Baseline,
+            table_vertical_align: None,
             table_layout: TableLayout::Auto,
             intrinsic_table_width: None,
             caption_side: CaptionSide::Top,
@@ -2385,6 +2388,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         "bottom" => VAlign::Bottom,
         _ => VAlign::Baseline,
     };
+    p.table_vertical_align = style.vertical_align_declared.then_some(p.vertical_align);
     p.table_layout = if get("table-layout") == Some("fixed") {
         TableLayout::Fixed
     } else {
@@ -3857,22 +3861,6 @@ fn build_children_with(
                     if let Some(rs) = doc.get_attribute(child, "rowspan") {
                         b.rowspan = parse_table_span(rs, 65534);
                     }
-                    // HTML4 presentational attributes on cells (CSS wins);
-                    // td/th default to valign=middle (applied here, not in
-                    // the UA sheet, so the valign attr can tell author CSS
-                    // apart from the default)
-                    if style.get("vertical-align").is_none() {
-                        if let Some(v) = doc.get_attribute(child, "valign") {
-                            b.props.vertical_align = match v.to_ascii_lowercase().as_str() {
-                                "top" => VAlign::Top,
-                                "middle" => VAlign::Middle,
-                                "bottom" => VAlign::Bottom,
-                                _ => VAlign::Baseline,
-                            };
-                        } else if name == "td" || name == "th" {
-                            b.props.vertical_align = VAlign::Middle;
-                        }
-                    }
                     if style.get("text-align").is_none() {
                         if let Some(a) = doc.get_attribute(child, "align") {
                             b.props.text_align = match a.to_ascii_lowercase().as_str() {
@@ -4083,8 +4071,7 @@ fn build_children_with(
                     b.props.display = Display::Block;
                 }
                 if is_row {
-                    // HTML4 presentational attributes on rows (CSS wins);
-                    // `valign` is inherited by cells that don't set their own
+                    // HTML4 presentational attributes on rows (CSS wins).
                     if style.get("text-align").is_none() && b.props.text_align != TextAlign::Start {
                         for c in &mut b.children {
                             if c.kind == BoxKind::TableCell {
@@ -4113,30 +4100,6 @@ fn build_children_with(
                             .get_attribute(child, "height")
                             .and_then(|value| parse_html_length(&value));
                     }
-                    let row_align = if style.get("vertical-align").is_some() {
-                        Some(b.props.vertical_align)
-                    } else {
-                        doc.get_attribute(child, "valign").map(|value| {
-                            match value.to_ascii_lowercase().as_str() {
-                                "top" => VAlign::Top,
-                                "middle" => VAlign::Middle,
-                                "bottom" => VAlign::Bottom,
-                                _ => VAlign::Baseline,
-                            }
-                        })
-                    };
-                    if let Some(align) = row_align {
-                        for cell in b.children.iter_mut().filter(|cell| cell.kind == BoxKind::TableCell) {
-                            let own = cell.element.is_some_and(|element| {
-                                doc.get_attribute(element, "valign").is_some()
-                                    || styles.get(&element)
-                                        .is_some_and(|style| style.get("vertical-align").is_some())
-                            });
-                            if !own {
-                                cell.props.vertical_align = align;
-                            }
-                        }
-                    }
                 }
                 if name == "caption"
                     && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)
@@ -4147,6 +4110,11 @@ fn build_children_with(
                 }
                 if is_table {
                     (b.col_widths, b.table_columns) = collect_table_columns(doc, child, styles, &b.props);
+                    b.props.table_vertical_align = if doc.is_html_element(child, "table") {
+                        legacy_table_vertical_align(doc, child)
+                    } else {
+                        None
+                    };
                     // HTML presentational attrs (CSS wins when present)
                     if style.get("border-spacing").is_none() {
                         if let Some(sp) = doc.get_attribute(child, "cellspacing") {
@@ -4437,6 +4405,19 @@ fn parse_html_length(a: &str) -> Option<Length> {
     t.trim_end_matches("px").parse::<f64>().ok().map(Length::Px)
 }
 
+fn legacy_table_vertical_align(doc: &Document, node: NodeId) -> Option<VAlign> {
+    if !doc.legacy_html_compatibility {
+        return None;
+    }
+    match doc.content_attribute(node, "valign")?.to_ascii_lowercase().as_str() {
+        "top" => Some(VAlign::Top),
+        "middle" => Some(VAlign::Middle),
+        "bottom" => Some(VAlign::Bottom),
+        "baseline" => Some(VAlign::Baseline),
+        _ => None,
+    }
+}
+
 /// Collect the width hints and paint styles of explicit table columns.
 fn collect_table_columns(
     doc: &Document,
@@ -4469,9 +4450,14 @@ fn collect_table_columns(
             .clamp(1, 1000)
     };
     let track_style = |node| {
-        let props = styles.get(&node)
+        let mut props = styles.get(&node)
             .map(|style| resolve_props_inherited(style, table_props))
             .unwrap_or_default();
+        props.table_vertical_align = if legacy_track(node) {
+            legacy_table_vertical_align(doc, node)
+        } else {
+            None
+        };
         Arc::new(TableTrackStyle { node: Some(node), props })
     };
     let mut widths = Vec::new();

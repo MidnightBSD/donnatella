@@ -3610,10 +3610,13 @@ fn layout_table_f(
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); nrows];
     let mut ncols = 1usize;
     for group in &groups {
+        let group_alignment = rows[group.start].table_row_group_style.as_ref()
+            .and_then(|style| style.props.table_vertical_align);
         for r in group.clone() {
             let mut cursor = 0usize;
             let mut pl = Vec::new();
-            for cell in &rows[r].children {
+            let row_alignment = rows[r].props.table_vertical_align.or(group_alignment);
+            for cell in &mut rows[r].children {
                 let cs = cell.colspan.max(1);
                 let remaining = group.end - r;
                 let rs = if cell.rowspan == 0 {
@@ -3624,6 +3627,16 @@ fn layout_table_f(
                 while cursor < occupied[r].len() && occupied[r][cursor] {
                     cursor += 1;
                 }
+                let column_alignment = || {
+                    let column = b.table_columns.get(cursor)?;
+                    column.column.as_ref().and_then(|style| style.props.table_vertical_align)
+                        .or_else(|| column.group.as_ref().and_then(|style| style.props.table_vertical_align))
+                };
+                cell.props.vertical_align = cell.props.table_vertical_align
+                    .or(row_alignment)
+                    .or_else(column_alignment)
+                    .or(props.table_vertical_align)
+                    .unwrap_or(cell.props.vertical_align);
                 for slots in &mut occupied[r..r + rs] {
                     if slots.len() < cursor + cs {
                         slots.resize(cursor + cs, false);

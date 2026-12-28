@@ -40,6 +40,13 @@ pub(crate) fn for_element(
         Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
+        Some("td" | "th" | "tr" | "thead" | "tbody" | "tfoot") => {
+            let value = doc.get_attribute(node, "valign").unwrap_or_default().to_ascii_lowercase();
+            match value.as_str() {
+                "top" | "middle" | "bottom" | "baseline" => ("vertical-align", value),
+                _ => return Vec::new(),
+            }
+        }
         Some("br") => {
             let value = doc.get_attribute(node, "clear").unwrap_or_default().to_ascii_lowercase();
             match value.as_str() {

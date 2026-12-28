@@ -103,6 +103,8 @@ pub struct ComputedStyle {
     pub custom: Arc<BTreeMap<String, String>>,
     /// A local author declaration supplies the element's font size.
     pub author_font_size: bool,
+    /// A declaration on this element supplies its vertical alignment.
+    pub vertical_align_declared: bool,
     /// The original pixel dimensions for the image, before author CSS.
     pub image_attr_size: Option<(f64, f64)>,
 }
@@ -754,6 +756,7 @@ impl StyleEngine {
                 props: resolve_winners(&matched),
                 custom: Arc::default(),
                 image_attr_size,
+                vertical_align_declared: false,
                 author_font_size: matched.iter()
                     .filter(|declaration| declaration.decl.name == "font-size")
                     .max_by_key(|declaration| declaration.rank())
@@ -801,6 +804,7 @@ impl StyleEngine {
                 }
             }
             compute_line_height(&mut cs, root_px);
+            apply_table_alignment_defaults(doc, el, parent_style, &mut cs);
             out.insert(el, cs);
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             // pseudo-element styles (no inheritance from the element itself,
@@ -1205,9 +1209,35 @@ fn apply_logical_box_properties(
     style.props.extend(values);
 }
 
+fn apply_table_alignment_defaults(
+    doc: &Document, node: NodeId, parent: Option<&ComputedStyle>, style: &mut ComputedStyle,
+) {
+    // On HTML tables the UA applies middle to row groups and inherits that
+    // alignment through rows and cells. Keep this default distinct from a
+    // declaration so that a legacy column can supply the fallback.
+    if style.props.contains_key("vertical-align") {
+        style.vertical_align_declared = true;
+        return;
+    }
+    if doc.element_namespace(node) != Some(&Namespace::Html) {
+        return;
+    }
+    let value = match doc.element_name(node) {
+        Some("thead" | "tbody" | "tfoot") => "middle",
+        Some("tr" | "td" | "th") => {
+            let inherits = doc.parent(node).and_then(|parent| doc.element_name(parent))
+                .is_some_and(|tag| matches!(tag, "tr" | "thead" | "tbody" | "tfoot"));
+            parent.filter(|_| inherits).and_then(|parent| parent.get("vertical-align"))
+                .unwrap_or("middle")
+        }
+        _ => return,
+    };
+    style.props.insert("vertical-align".into(), value.into());
+}
+
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "min-width"
-        | "contain" | "contain-intrinsic-size" | "border-collapse")
+        | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -1713,10 +1743,11 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
         };
         style.props.insert(name.into(), resolved.into());
     }
-    // Grid longhands are not inherited by default. `inherit` still reads the
+    // These layout properties are not inherited by default. `inherit` still reads the
     // parent's computed value, while `unset` and the revert keywords use the
     // initial value when there is no lower-priority declaration to recover.
     for (name, initial) in [
+        ("vertical-align", "baseline"),
         ("grid-template-rows", "none"),
         ("grid-template-columns", "none"),
         ("grid-template-areas", "none"),

@@ -1408,6 +1408,67 @@ fn table_rules_all_rows_cols_and_border_attr() {
 }
 
 #[test]
+fn table_vertical_alignment_uses_cell_row_and_group_precedence() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><table><thead valign='bottom'><tr><th id=head>Heading</th></tr></thead>",
+        "<tbody valign='bottom'><tr style='vertical-align:top'><td id=row>Row</td></tr>",
+        "<tr><td id=group>Group</td></tr><tr><td id=cell valign='ToP'>Cell</td></tr>",
+        "<tr><td id=css valign='bottom'>CSS</td></tr></tbody>",
+        "<tbody valign='bottom' style='vertical-align:inherit'><tr><td id=inherit>Inherit</td></tr></tbody>",
+        "<tfoot><tr><td id=invalid valign='baſeline'>Default</td></tr></tfoot></table>",
+    ));
+    let tree = build_and_layout(&doc, "td, th {height:60px;padding:0} #css {vertical-align:middle}", 400.0, &MockMetrics);
+    use donnatella_layout::VAlign::{Baseline, Bottom, Middle, Top};
+    for (id, expected) in [
+        ("head", Bottom), ("row", Top), ("group", Bottom),
+        ("cell", Top), ("css", Middle), ("inherit", Baseline), ("invalid", Middle),
+    ] {
+        let node = doc.get_element_by_id(id).unwrap();
+        let cell = find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::TableCell).unwrap();
+        assert_eq!(cell.props.vertical_align, expected, "{id}");
+        let line = find(cell, &|b| b.kind == BoxKind::Line).unwrap();
+        let free = cell.height - line.height;
+        let offset = match expected {
+            Top | Baseline => 0.0,
+            Middle => free / 2.0,
+            Bottom => free,
+            _ => unreachable!(),
+        };
+        assert!((line.y - cell.y - offset).abs() < 0.01, "{id}");
+    }
+}
+
+#[test]
+fn legacy_table_vertical_alignment_uses_the_first_column_of_the_cell() {
+    let html = concat!(
+        "<table dir='rtl' valign='bottom'><colgroup valign='top'><col valign='middle' /><col /></colgroup>",
+        "<colgroup span='1' valign='bottom'></colgroup><tbody>",
+        "<tr><td rowspan='2'>Occupied</td><td id='spanned' colspan='2'>Spanned</td><td id='table'>Table</td></tr>",
+        "<tr><td id='group'>Group</td><td id='column'>Column</td><td>Other</td></tr>",
+        "<tr valign='top'><td>First</td><td>Second</td><td id='row'>Row</td></tr></tbody></table>",
+    );
+    let xhtml = format!(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' \
+         'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'>\
+         <html xmlns='http://www.w3.org/1999/xhtml'><body>{html}</body></html>",
+    );
+    use donnatella_layout::VAlign::{Bottom, Middle, Top};
+    for (doc, legacy) in [
+        (donnatella_html::parse(html), false),
+        (donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(&xhtml).unwrap(), true),
+    ] {
+        let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+        for (id, expected) in [("spanned", Top), ("table", Bottom), ("group", Top), ("column", Bottom), ("row", Top)] {
+            let node = doc.get_element_by_id(id).unwrap();
+            let cell = find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::TableCell).unwrap();
+            let expected = if legacy || id == "row" { expected } else { Middle };
+            assert_eq!(cell.props.vertical_align, expected, "{id}, legacy={legacy}");
+        }
+    }
+}
+
+#[test]
 fn table_collapse_conflict_hidden_wins() {
     use donnatella_css::Length;
     let doc = donnatella_html::parse(
