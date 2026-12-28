@@ -1178,7 +1178,7 @@ fn build_ui(app: &Application) {
                         let Some(tab) = tab else { continue };
                         eprintln!("[donnatella] inbox EarlyPaint tab={} {}x{}", tab_id, paint.width, paint.height);
                         tab.webview.show_pixels(paint.pixels, paint.width, paint.height, None);
-                        let pending = {
+                        let pending = if !paint.first { None } else {
                             let mut page = tab.page.borrow_mut();
                             // Start at the top now, so that the full render keeps
                             // the user's place. A fragment needs its final layout.
@@ -2174,9 +2174,27 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
 
         // Load what the document refers to in parallel while scripts run.
         let page_referer = Some(url.clone()).filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-        let prefetch = Rc::new(prefetch::Prefetch::new(page_referer, fetch_url, {
+        let show_early = move |paint: early_paint::EarlyPaint| {
+            eprintln!("[donnatella] render tab={} phase=early {}x{}", tab_id, paint.width, paint.height);
+            inbox().lock().unwrap().push(InboxMsg::EarlyPaint { tab_id, navigation, paint });
+        };
+        let (early_painter, image_reports) = early_paint::Painter::new(show_early);
+        let prefetch = Rc::new(prefetch::Prefetch::new(page_referer, {
+            let image_reports = image_reports.clone();
+            move |url| {
+                let response = fetch_url(url);
+                if let Some(response) = &response {
+                    image_reports.report_response(url, response);
+                }
+                response
+            }
+        }, {
             let client = image_client.clone();
-            move |url| donnatella_render::fetch_decoded_image(&client, url, false)
+            move |url| {
+                let resource = donnatella_render::fetch_decoded_image(&client, url, false);
+                image_reports.report(url, resource.as_ref().map(|resource| resource.image.clone()));
+                resource
+            }
         }));
         if !use_frameset {
             let sheets = donnatella_render::author_sheets(&doc).into_iter().filter_map(|(_, sheet)| match sheet {
@@ -2215,14 +2233,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
             };
             let metrics = &*page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
-            let paint = early_paint::paint(&doc, viewport, metrics, &|url| {
+            let snapshot = early_paint::Snapshot::new(&doc, viewport, &|url| {
                 early_sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| load_stylesheet(url))
                     .as_ref().map(|sheet: &donnatella_render::StylesheetResource| sheet.text.clone())
             });
-            if let Some(paint) = paint {
-                eprintln!("[donnatella] render tab={} phase=early {}x{}", tab_id, paint.width, paint.height);
-                inbox().lock().unwrap().push(InboxMsg::EarlyPaint { tab_id, navigation, paint });
+            if let Some(paint) = snapshot.paint(metrics, &Default::default()) {
+                show_early(paint);
             }
+            prefetch.request_responses(snapshot.background_urls());
+            early_painter.start(snapshot);
         }
 
         // ECMAScript; external scripts are cached per page as well
@@ -2408,13 +2427,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         let mut iframe_loads = frame_loading::FrameLoads::default();
         iframe_loads.window_loaded = window_loaded;
-        let has_children = ["iframe", "object", "embed"].iter().any(|tag| {
-            !engine.host.doc.borrow().get_elements_by_tag_name(tag).is_empty()
-        });
-        if !iframe_loads.window_loaded && !has_children {
-            finish_page_load(&mut engine, viewport, &load_image);
-            iframe_loads.window_loaded = true;
-        }
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }
@@ -2779,6 +2791,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // @font-face webfonts: download + register with fontconfig *before*
         // creating the pango metrics so the fresh fontmap sees them
         let fonts = donnatella_css::collect_font_faces(&css);
+        early_painter.stop();
         if fonts != installed_fonts {
             prefetch.request_responses(donnatella_render::webfont::missing_webfont_urls(&css, doc.url.as_deref()));
             let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
@@ -2921,12 +2934,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 }
             }
         }
-        if !iframe_loads.window_loaded {
-            finish_page_load(&mut engine, viewport, &load_image);
-            iframe_loads.window_loaded = true;
-            pending = retry;
-            continue 'page;
-        }
         repaint |= engine.host.dirty.get();
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
         // content may overflow a height:100% root box; size the surface to fit.
@@ -2960,6 +2967,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             Ok(surfaces) => surfaces,
             Err(error) => {
                 eprintln!("[donnatella] render error: {error}");
+                if !iframe_loads.window_loaded {
+                    finish_page_load(&mut engine, viewport, &load_image);
+                    iframe_loads.window_loaded = true;
+                    repaint = true;
+                }
                 continue 'page;
             }
         };
@@ -3031,6 +3043,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         report_scripted_action(&engine, &script_actions, tab_id, navigation);
         report_child_navigations(tab_id, navigation, &mut engine,
             &iframe_state, &mut children, frames::Focus::Inline);
+        // Async scripts, often large ones for analytics, and load handlers
+        // run once the page can be seen and used.
+        if !iframe_loads.window_loaded {
+            finish_page_load(&mut engine, viewport, &load_image);
+            iframe_loads.window_loaded = true;
+            eprintln!("[donnatella] render tab={} phase=loaded", tab_id);
+            report(&mut engine, tab_id, navigation);
+            report_scripted_action(&engine, &script_actions, tab_id, navigation);
+            repaint = true;
+        }
         }
     });
 }

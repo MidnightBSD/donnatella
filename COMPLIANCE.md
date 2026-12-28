@@ -3640,7 +3640,10 @@ customElements and MouseEvent/KeyboardEvent constructors.
   range requests, and several `Vary` variants of one URL (the last one wins).
 - The browser paints markup and stylesheets once before scripts run. Unlike
   other browsers it does so even if a script in `<head>` is still pending, so
-  a page may briefly show content that its scripts then change.
+  a page may briefly show content that its scripts then change. Images are
+  added to that view as they arrive.
+- Async scripts run between `DOMContentLoaded` and `load`, after the browser's
+  first full paint, instead of as soon as each one has been fetched.
 - The font cache now stores decoded sfnt under a `.font` name, invalidating
   raw-compressed caches from earlier versions.
 - Verified: woff1-only and woff2-only `@font-face` pages render in the

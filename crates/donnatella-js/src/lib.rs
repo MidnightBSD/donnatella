@@ -772,14 +772,13 @@ impl JsEngine {
     /// document-level listeners).
     pub fn dispatch_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
         if node == DOCUMENT_NODE && ty == "load" {
+            // Async scripts delay nothing but this event, so front ends can
+            // show the page between DOMContentLoaded and load.
             script::run_async_scripts(&self.host, &mut self.ctx)?;
             script::pump_dynamic_scripts(&self.host, &mut self.ctx)?;
             script::set_ready_state(&self.host, script::ReadyState::Complete, &mut self.ctx)?;
         }
         dispatch_event(&mut self.ctx, &self.host, node, ty)?;
-        if node == DOCUMENT_NODE && ty == "DOMContentLoaded" {
-            script::run_async_scripts(&self.host, &mut self.ctx)?;
-        }
         Ok(())
     }
 

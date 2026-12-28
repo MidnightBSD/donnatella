@@ -1,24 +1,36 @@
-//! The first look at a page, painted before its scripts run.
+//! The first look at a page, painted before its scripts have run.
 //!
 //! A full render needs every script, image and font, which on a large site
-//! takes many seconds. This one needs only the markup and the stylesheets.
-//! It is a picture: the document and hit-testing slots stay empty until the
-//! full render replaces it, because scripts may still move or replace
+//! takes many seconds. The first early paint needs only the markup and the
+//! stylesheets. While the page thread is busy with scripts, a [`Painter`]
+//! repaints on a thread of its own as images arrive.
+//!
+//! These are pictures: the document and hit-testing slots stay empty until
+//! the full render replaces them, because scripts may still move or replace
 //! anything a click would refer to.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use donnatella_dom::Document;
-use donnatella_render::{ImageViewport, PangoMetrics};
+use donnatella_dom::{Document, NodeId};
+use donnatella_layout::PageStyles;
+use donnatella_render::{Image, ImageViewport, PangoMetrics, SelectedImage};
 
 use crate::frame_scroll;
+
+/// Collect images for this long before painting them.
+const GATHER: Duration = Duration::from_millis(100);
 
 pub(crate) struct EarlyPaint {
     pub(crate) pixels: Vec<u8>,
     pub(crate) width: i32,
     pub(crate) height: i32,
     pub(crate) title: String,
+    /// Not a repaint with more images.
+    pub(crate) first: bool,
 }
 
 /// Whether anything other than stylesheets can hold up the full render.
@@ -27,45 +39,192 @@ pub(crate) fn is_useful(doc: &Document) -> bool {
         .any(|tag| !doc.get_elements_by_tag_name(tag).is_empty())
 }
 
-/// Paint `doc` without images, webfonts or embedded documents. Images that
-/// are still loading take the space their attributes and styles give them.
-pub(crate) fn paint(
-    doc: &Document,
+/// A page as its markup and stylesheets describe it.
+pub(crate) struct Snapshot {
+    doc: Document,
+    styles: PageStyles,
     viewport: ImageViewport,
-    metrics: &PangoMetrics,
-    load_stylesheet: &dyn Fn(&str) -> Option<String>,
-) -> Option<EarlyPaint> {
-    let mut doc = doc.clone();
-    donnatella_render::hydrate_lazy_pictures(&mut doc);
-    let css = donnatella_render::collect_author_css(&doc, viewport, load_stylesheet);
-    let styles = donnatella_layout::style_page(&doc, &css, Some(viewport.width), viewport.height);
-    let loading: HashMap<_, _> = donnatella_render::select_image_sources(&doc, viewport)
-        .into_keys().map(|node| (node, (0, 0))).collect();
-    let mut unavailable = donnatella_render::image::unavailable_images(&doc, &HashMap::new());
-    unavailable.retain(|node| !loading.contains_key(node));
-    let (tree, markers) = donnatella_render::layout_styled_page(
-        &doc, &styles, viewport.width, viewport.height, metrics,
-        &loading, &unavailable, &HashSet::new(), &HashSet::new(), &|_| None,
-    );
-    let height = (donnatella_render::content_height(&tree).ceil() as i32).clamp(8, 16384);
-    let width = (donnatella_render::content_width(&tree).ceil() as i32).max(viewport.width as i32).min(16384);
-    let scene = frame_scroll::Scene {
-        width,
-        height,
-        dividers: Vec::new(),
-        page: Some(frame_scroll::PagePaint {
-            tree: Arc::new(tree),
-            blink: None,
-            images: HashMap::new(),
-            markers,
-            posters: HashMap::new(),
-            focus: Vec::new(),
-            blink_focus: Vec::new(),
-        }),
-    };
-    let (surface, _) = scene.render(&[], metrics).ok()?;
-    let width = surface.width();
-    Some(EarlyPaint { pixels: crate::packed_pixels(surface), width, height, title: doc.document_title() })
+    sources: HashMap<NodeId, SelectedImage>,
+}
+
+/// What has been loaded so far, by URL. Failures are recorded as `None`.
+#[derive(Default)]
+pub(crate) struct Loaded {
+    images: HashMap<String, Option<Image>>,
+    /// Still encoded, as CSS images are looked up.
+    backgrounds: HashMap<String, Vec<u8>>,
+}
+
+impl Snapshot {
+    pub(crate) fn new(
+        doc: &Document,
+        viewport: ImageViewport,
+        load_stylesheet: &dyn Fn(&str) -> Option<String>,
+    ) -> Snapshot {
+        let mut doc = doc.clone();
+        donnatella_render::hydrate_lazy_pictures(&mut doc);
+        let css = donnatella_render::collect_author_css(&doc, viewport, load_stylesheet);
+        let styles = donnatella_layout::style_page(&doc, &css, Some(viewport.width), viewport.height);
+        let sources = donnatella_render::select_image_sources(&doc, viewport);
+        Snapshot { doc, styles, viewport, sources }
+    }
+
+    /// The CSS background images that the page uses.
+    pub(crate) fn background_urls(&self) -> Vec<String> {
+        let urls = RefCell::new(Vec::new());
+        donnatella_render::collect_styled_background_images(&self.doc, &self.styles.elements, &|url| {
+            urls.borrow_mut().push(url.to_owned());
+            None
+        });
+        urls.into_inner()
+    }
+
+    /// Paint without webfonts, embedded documents and list markers. Images
+    /// that are not `loaded` take the space their attributes and styles give
+    /// them.
+    pub(crate) fn paint(&self, metrics: &PangoMetrics, loaded: &Loaded) -> Option<EarlyPaint> {
+        let (doc, viewport) = (&self.doc, self.viewport);
+        let mut images = donnatella_render::load_selected_images(&self.sources, &|url| loaded.images.get(url)?.clone());
+        let mut sizes = donnatella_render::image_intrinsic_sizes(&images, &self.sources);
+        let mut unavailable = donnatella_render::image::unavailable_images(doc, &images);
+        for (&node, source) in &self.sources {
+            if !loaded.images.contains_key(&source.url) {
+                sizes.insert(node, (0, 0));
+                unavailable.remove(&node);
+            }
+        }
+        for (node, image) in donnatella_render::collect_styled_background_images(
+            doc, &self.styles.elements, &|url| loaded.backgrounds.get(url).cloned(),
+        ) {
+            images.entry(node).or_insert(image);
+        }
+        let (tree, markers) = donnatella_render::layout_styled_page(
+            doc, &self.styles, viewport.width, viewport.height, metrics,
+            &sizes, &unavailable, &HashSet::new(), &HashSet::new(), &|_| None,
+        );
+        let height = (donnatella_render::content_height(&tree).ceil() as i32).clamp(8, 16384);
+        let width = (donnatella_render::content_width(&tree).ceil() as i32).max(viewport.width as i32).min(16384);
+        let scene = frame_scroll::Scene {
+            width,
+            height,
+            dividers: Vec::new(),
+            page: Some(frame_scroll::PagePaint {
+                tree: Arc::new(tree),
+                blink: None,
+                images,
+                markers,
+                posters: HashMap::new(),
+                focus: Vec::new(),
+                blink_focus: Vec::new(),
+            }),
+        };
+        let (surface, _) = scene.render(&[], metrics).ok()?;
+        let width = surface.width();
+        Some(EarlyPaint {
+            pixels: crate::packed_pixels(surface), width, height,
+            title: doc.document_title(), first: loaded.images.is_empty() && loaded.backgrounds.is_empty(),
+        })
+    }
+}
+
+enum Message {
+    Image(String, Option<Image>),
+    Background(String, Vec<u8>),
+    Start(Box<Snapshot>),
+    Stop,
+}
+
+/// Repaints a [`Snapshot`] on another thread as its images arrive.
+pub(crate) struct Painter {
+    sender: Sender<Message>,
+    /// Held while painting; true once nothing more may be shown.
+    stopped: Arc<Mutex<bool>>,
+}
+
+/// Tells a [`Painter`] about images; usable from any thread.
+#[derive(Clone)]
+pub(crate) struct ImageReports(Sender<Message>);
+
+impl ImageReports {
+    pub(crate) fn report(&self, url: &str, image: Option<Image>) {
+        let _ = self.0.send(Message::Image(url.to_owned(), image));
+    }
+
+    /// Report a response if it could be a CSS background image.
+    pub(crate) fn report_response(&self, url: &str, response: &donnatella_net::FetchResponse) {
+        if (200..300).contains(&response.status)
+            && response.header("content-type").is_some_and(|kind| kind.starts_with("image/"))
+        {
+            let _ = self.0.send(Message::Background(url.to_owned(), response.body.clone()));
+        }
+    }
+}
+
+impl Painter {
+    /// `show` receives each paint, never after [`Painter::stop`] returns.
+    pub(crate) fn new(show: impl Fn(EarlyPaint) + Send + 'static) -> (Painter, ImageReports) {
+        let (sender, receiver) = channel();
+        let stopped = Arc::new(Mutex::new(false));
+        let reports = ImageReports(sender.clone());
+        let painter = Painter { sender, stopped: stopped.clone() };
+        crate::spawn_worker(move || {
+            let mut loaded = Loaded::default();
+            let mut snapshot = None;
+            let mut metrics = None;
+            // When to paint what has arrived since the last paint.
+            let mut due: Option<Instant> = None;
+            loop {
+                let message = match due.filter(|_| snapshot.is_some()) {
+                    Some(due) => receiver.recv_timeout(due.saturating_duration_since(Instant::now())),
+                    None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match message {
+                    Ok(Message::Image(url, image)) => {
+                        loaded.images.insert(url, image);
+                        due.get_or_insert_with(|| Instant::now() + GATHER);
+                    }
+                    Ok(Message::Background(url, bytes)) => {
+                        loaded.backgrounds.insert(url, bytes);
+                        due.get_or_insert_with(|| Instant::now() + GATHER);
+                    }
+                    Ok(Message::Start(page)) => snapshot = Some(page),
+                    Err(RecvTimeoutError::Timeout) => {
+                        due = None;
+                        let Some(page) = &snapshot else { continue };
+                        let stopped = stopped.lock().unwrap();
+                        if *stopped {
+                            return;
+                        }
+                        let metrics = metrics.get_or_insert_with(PangoMetrics::new);
+                        if let Some(paint) = page.paint(metrics, &loaded) {
+                            show(paint);
+                        }
+                    }
+                    Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        (painter, reports)
+    }
+
+    pub(crate) fn start(&self, snapshot: Snapshot) {
+        let _ = self.sender.send(Message::Start(Box::new(snapshot)));
+    }
+
+    /// Show nothing more, waiting for a paint that is under way. This also
+    /// keeps it from using fontconfig while webfonts are being installed.
+    pub(crate) fn stop(&self) {
+        if let Ok(mut stopped) = self.stopped.lock() {
+            *stopped = true;
+        }
+        let _ = self.sender.send(Message::Stop);
+    }
+}
+
+impl Drop for Painter {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[cfg(test)]
@@ -87,14 +246,46 @@ mod tests {
              <noscript><div style='height:500px'></div></noscript><script>document.title='x'</script>",
         );
         assert!(is_useful(&doc));
-        let paint = paint(&doc, VIEWPORT, &PangoMetrics::new(), &|url| {
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &|url| {
             assert_eq!(url, "http://example.test/a.css");
             Some("body{margin:0} img{display:block} p{margin:0;height:20px;background:#f00}".into())
-        }).unwrap();
+        });
+        let paint = snapshot.paint(&PangoMetrics::new(), &Loaded::default()).unwrap();
         assert_eq!(paint.title, "T");
         assert_eq!(pixel(&paint, 5, 60), [0, 0, 255, 255]);
         assert_ne!(pixel(&paint, 5, 40), [0, 0, 255, 255]);
         assert!(paint.height < 500);
+    }
+
+    #[test]
+    fn images_are_added_as_they_arrive() {
+        let doc = donnatella_html::parse_document("<img src=http://example.test/a.png>");
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &|_| None);
+        let (sender, receiver) = channel();
+        let (painter, reports) = Painter::new(move |paint| sender.send(paint).unwrap());
+        // It may finish before the page is ready to be painted.
+        let green = Image { width: 1, height: 1, rgba: vec![0, 255, 0, 255].repeat(1600).into() };
+        reports.report("http://example.test/a.png", Some(Image { width: 40, height: 40, ..green }));
+        painter.start(snapshot);
+        let paint = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(!paint.first);
+        assert_eq!(pixel(&paint, 20, 20), [0, 255, 0, 255]);
+        painter.stop();
+        reports.report("http://example.test/b.png", None);
+        assert!(receiver.recv_timeout(GATHER * 3).is_err());
+    }
+
+    #[test]
+    fn css_backgrounds_are_requested_and_painted() {
+        let doc = donnatella_html::parse_document("<style>body{margin:0} p{margin:0;height:20px;background:url(http://example.test/b.gif)}</style><p></p>");
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &|_| None);
+        assert_eq!(snapshot.background_urls(), ["http://example.test/b.gif"]);
+        // one opaque red pixel
+        let gif = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        let mut loaded = Loaded::default();
+        loaded.backgrounds.insert("http://example.test/b.gif".into(), gif.to_vec());
+        let paint = snapshot.paint(&PangoMetrics::new(), &loaded).unwrap();
+        assert_eq!(pixel(&paint, 5, 5), [0, 0, 255, 255]);
     }
 
     #[test]

@@ -203,9 +203,11 @@ instead of reading the environment. The paths below are the defaults.
   before, so script and event order do not change. CSS backgrounds and
   webfonts are requested the same way once styles are known.
 - Early paint: `apps/donnatella-browser/src/early_paint.rs` shows markup and
-  stylesheets before scripts run (log: `phase=early`, `inbox EarlyPaint`). It
+  stylesheets before scripts run (log: `phase=early`, `inbox EarlyPaint`), and
+  its `Painter` thread repaints as images and CSS backgrounds arrive. It
   publishes no document or box tree, so clicks work only after the first full
-  render (`inbox Rendered`).
+  render (`inbox Rendered`). Async scripts and the window `load` event run
+  after that render (`phase=loaded`).
 - Connections: `crates/donnatella-net/src/client/pool.rs` shares one HTTP/2
   connection per origin and keeps idle HTTP/1.1 connections. Only GET/HEAD use
   it; requests with a `cancellation` or a forced version get their own.
