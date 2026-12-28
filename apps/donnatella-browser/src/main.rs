@@ -4724,6 +4724,7 @@ fn navigate_scripted_child(
         donnatella_js::NavigationRequest::Traverse(delta) => {
             traverse_child(page, target.source, &target.token, delta)
         }
+        donnatella_js::NavigationRequest::Reload => ChildGet::Rejected,
     }
 }
 

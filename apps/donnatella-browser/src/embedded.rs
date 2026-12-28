@@ -1155,6 +1155,7 @@ pub(crate) struct ObjectSource {
     pub(crate) revision: u64,
     pub(crate) document: Document,
     pub(crate) markup: Arc<str>,
+    pub(crate) network_get: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1502,6 +1503,7 @@ fn fetch_object(
         *next_revision += 1;
         CachedObject::Document(Arc::new(ObjectSource {
             revision, document, markup: Arc::from(decoded.text), refresh_header: response.refresh_header.clone(),
+            network_get: posted.is_none() && is_http_url(&response.url),
         }))
     } else if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
         match donnatella_render::decode_image(&response.body) {
@@ -1537,6 +1539,7 @@ pub(crate) fn load_nested_navigation(
         refresh_header: source.refresh_header.clone(),
         inherited_origin,
         blank_initiator: initiator,
+        network_get: source.network_get,
     });
     Some(child_history::Entry { response, url, state: None })
 }
@@ -1558,6 +1561,7 @@ pub(crate) fn load_nested_post_response(
     let response = Arc::new(child_history::Response {
         document: source.document.clone(), markup: source.markup.clone(),
         refresh_header: source.refresh_header.clone(), inherited_origin: false, blank_initiator: None,
+        network_get: false,
     });
     Some(child_history::Entry { response, url, state: None })
 }
@@ -1620,6 +1624,10 @@ pub(crate) fn fetch_object_response(
         return None;
     }
     Some(EmbeddedResponse::from_fetch(response, ""))
+}
+
+pub(crate) fn is_http_url(url: &str) -> bool {
+    donnatella_net::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 pub(crate) fn allowed_from(base_url: &str, target_url: &str) -> bool {
@@ -2604,7 +2612,7 @@ mod object_tests {
         let url = "https://example.test/receipt";
         let document = parse_embedded_document(markup, url, url, "text/html", true, (None, None));
         let entry = child_history::Entry {
-            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false, blank_initiator: None }),
+            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false, blank_initiator: None, network_get: false }),
             url: format!("{url}#receipt"),
             state: None,
         };

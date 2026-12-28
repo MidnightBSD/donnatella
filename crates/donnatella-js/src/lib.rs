@@ -110,6 +110,7 @@ fn is_file_url(url: &str) -> bool {
 pub enum NavigationRequest {
     Load { url: String, replace: bool, initiator: Option<NavigationInitiator> },
     Traverse(i32),
+    Reload,
 }
 
 /// Document provenance inherited by a navigation to about:blank.
@@ -1146,7 +1147,7 @@ impl JsEngine {
     pub fn take_navigation(&self) -> Option<String> {
         match self.take_navigation_request()? {
             NavigationRequest::Load { url, .. } => Some(url),
-            NavigationRequest::Traverse(_) => None,
+            NavigationRequest::Traverse(_) | NavigationRequest::Reload => None,
         }
     }
 

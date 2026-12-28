@@ -186,7 +186,12 @@ impl NestedNavigation {
             } else {
                 self.current(document, node)
             };
-            if !current {
+            if !current
+                || !children
+                    .slots
+                    .get(&node)
+                    .is_some_and(|child| Arc::ptr_eq(&child.token, &navigation.token))
+            {
                 continue;
             }
             // A later navigation supersedes an outstanding POST response.
@@ -263,6 +268,23 @@ impl NestedNavigation {
                 continue;
             };
             match request {
+                NavigationRequest::Reload => {
+                    let Some((_, current, _)) = self.history.traversal(node, 0) else {
+                        continue;
+                    };
+                    let child = &children.slots[&node];
+                    if let Some(entry) = reload_entry(
+                        document,
+                        security_url,
+                        &child.security_url,
+                        current,
+                        children.image_client.as_ref(),
+                        fetch,
+                    ) {
+                        self.begin_document(node, Update::Reload, entry);
+                        changed = true;
+                    }
+                }
                 NavigationRequest::Load {
                     url,
                     replace,
@@ -305,7 +327,7 @@ impl NestedNavigation {
                     else {
                         continue;
                     };
-                    if same_response && delta != 0 {
+                    if same_response {
                         self.history.commit_fragment(
                             node,
                             entry.url.clone(),
@@ -413,9 +435,97 @@ impl NestedNavigation {
     }
 }
 
+fn reload_entry(
+    parent: &Document,
+    parent_security: &str,
+    child_security: &str,
+    current: Entry,
+    client: Option<&donnatella_net::Client>,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+) -> Option<Entry> {
+    let allowed = |url: &str| {
+        embedded::is_http_url(url)
+            && embedded::allowed_from(parent_security, url)
+            && embedded::allowed_from(child_security, url)
+    };
+    if !current.response.network_get || !allowed(&current.url) {
+        return None;
+    }
+
+    let mut requested = donnatella_net::Url::parse(&current.url).ok()?;
+    let fragment = requested.fragment.take();
+    let fetch_reload = |url: &str| {
+        let mut response = if let Some(client) = client {
+            let client = donnatella_net::Client {
+                revalidate: true,
+                referer: Some(current.url.clone()),
+                ..client.clone()
+            };
+            let response = donnatella_net::fetch_http_with(&client, url).ok()?;
+            if !(200..300).contains(&response.status) || matches!(response.status, 204 | 205) {
+                return None;
+            }
+            EmbeddedResponse::from_fetch(response, "text/html")
+        } else {
+            fetch(url)?
+        };
+        if !allowed(&response.url) {
+            return None;
+        }
+        let mut final_url = donnatella_net::Url::parse(&response.url).ok()?;
+        if final_url.fragment.is_none() {
+            final_url.fragment.clone_from(&fragment);
+        }
+        response.url = final_url.to_string();
+        Some(response)
+    };
+    embedded::load_nested_navigation(
+        parent,
+        parent_security,
+        requested.to_string(),
+        None,
+        &fetch_reload,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_skips_post_resubmission_and_rejects_non_http_redirects() {
+        let url = "https://example.test/document";
+        let make_response = |url: &str| EmbeddedResponse {
+            url: url.to_owned(),
+            content_type: "text/html".into(),
+            body: b"<p>Loaded</p>".to_vec(),
+            refresh_header: None,
+            default_style: None,
+        };
+        let parent = donnatella_html::parse("<object data=/document></object>");
+        let posted = embedded::load_nested_post_response(
+            &parent,
+            url,
+            EmbeddedKind::Object,
+            &make_response(url),
+        )
+        .unwrap();
+        assert!(reload_entry(&parent, url, url, posted, None, &|_| {
+            panic!("a POST response cannot issue a reload GET")
+        })
+        .is_none());
+
+        let loaded = embedded::load_nested_navigation(&parent, url, url.to_owned(), None, &|url| {
+            Some(make_response(url))
+        })
+        .unwrap();
+        assert!(
+            reload_entry(&parent, url, "about:blank", loaded, None, &|_| {
+                Some(make_response("file:///sandboxed"))
+            })
+            .is_none()
+        );
+    }
 
     #[test]
     fn post_tickets_reject_superseded_and_disconnected_sources() {

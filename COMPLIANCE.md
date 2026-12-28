@@ -191,7 +191,7 @@ Gaps:
 Gaps:
 
 - History traversal across documents does not restore scroll position, script state or form state.
-- `location.reload()` does nothing.
+- Scripted reload is limited to live nested object and embed HTTP(S) GET documents.
 - No indexed window access, `window.postMessage`, or cross-origin `focus`/`blur`/`close`.
 - A cross-origin child cannot write an ancestor's location.
 - Window proxies keep reflected properties configurable and reject non-configurable definitions.
@@ -199,7 +199,7 @@ Gaps:
 ### Object and embed
 
 - `object` and `embed` load HTML, XHTML, XML, SVG and raster images in the top-level and live child documents, with scripts, `contentDocument`, `getSVGDocument()`, `load`/`error` events and object fallback. Objects also have `contentWindow`; embeds add plain text.
-- Live nested objects and embeds accept pointer and keyboard input, native pickers, GET/POST submission and their own history.
+- Live nested objects and embeds accept pointer and keyboard input, native pickers, GET/POST submission and their own history. `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents while preserving the current history entry, its state and the WindowProxy.
 - Static iframe previews paint objects and embeds without scripts.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it.
 
@@ -207,7 +207,7 @@ Gaps:
 
 - No plugins (other than the audio/video path below).
 - `declare`: no activation from same-document links in static previews, `standby` text, or `param` references.
-- Nested content: no per-entry scroll restoration or network reload. Some navigation targets and non-document destinations are unsupported.
+- Nested content: no per-entry scroll restoration or POST resubmission on reload. Some navigation targets and non-document destinations are unsupported.
 - Blob URLs are not supported.
 
 ### Applets

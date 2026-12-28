@@ -303,6 +303,11 @@ impl Child {
                 refresh_header: refresh_header.clone(),
                 inherited_origin,
                 blank_initiator: key.blank_initiator.clone(),
+                network_get: match source {
+                    Source::Object(source) => source.network_get,
+                    Source::Url(_) => document.url.as_deref().is_some_and(embedded::is_http_url),
+                    _ => false,
+                },
             }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
@@ -467,7 +472,7 @@ impl Child {
         }
         let request = request.filter(|request| match request {
             NavigationRequest::Load { url, .. } => embedded::allowed_from(&self.security_url, url),
-            NavigationRequest::Traverse(_) => true,
+            NavigationRequest::Traverse(_) | NavigationRequest::Reload => true,
         });
         HistoryOutput { edits, request, action: self.events.script_actions.take().or(picker) }
     }
@@ -1537,6 +1542,107 @@ mod tests {
         assert_eq!(document.get_attribute(body, "data-history"), Some(expected_history.as_str()));
         assert_eq!(document.get_attribute(body, "data-identity"), Some("true"));
         assert_eq!((first_fetches.get(), second_fetches.get()), (1, 1));
+    }
+
+    #[test]
+    fn nested_http_reload_preserves_history_and_window_proxy() {
+        let parent = "https://example.test/parent";
+        let leaf = "https://example.test/leaf";
+        for tag in ["object", "embed"] {
+            let fetches = Cell::new(0);
+            let attribute = if tag == "object" { "data" } else { "src" };
+            let fetch = |url: &str| {
+                let markup = if url == parent {
+                    format!("<!doctype html><body><{tag} {attribute}=/leaf></{tag}>")
+                } else {
+                    assert_eq!(url, leaf, "the network request omits the fragment");
+                    fetches.set(fetches.get() + 1);
+                    let script = match fetches.get() {
+                        1 => r#"
+                            parent.savedProxy = window;
+                            parent.savedDocument = document;
+                            history.pushState({value: 1}, '', '#middle');
+                            history.pushState({value: 2}, '', '#forward');
+                            addEventListener('popstate', () => location.reload(), {once:true});
+                            history.back();
+                        "#,
+                        2 => r#"
+                            const parentBody = parent.document.body;
+                            parentBody.setAttribute('data-first', [
+                                window === parent.savedProxy, document !== parent.savedDocument,
+                                history.length, history.state.value, location.hash
+                            ].join(':'));
+                            addEventListener('popstate', () => {
+                                parentBody.setAttribute('data-forward', history.state.value);
+                                history.go(0);
+                            }, {once:true});
+                            history.forward();
+                        "#,
+                        3 => r#"
+                            parent.document.body.setAttribute('data-second', [
+                                window === parent.savedProxy, document !== parent.savedDocument,
+                                history.length, history.state.value, location.hash
+                            ].join(':'));
+                        "#,
+                        count => panic!("unexpected extra fetch {count}"),
+                    };
+                    format!("<!doctype html><p id=fresh>Fresh {}</p><script>onload = () => {{ {script} }}</script>", fetches.get())
+                };
+                Some(EmbeddedResponse {
+                    url: url.to_owned(), content_type: "text/html".into(),
+                    body: markup.into_bytes(), refresh_header: None, default_style: None,
+                })
+            };
+            let mut children = ChildDocuments::default();
+            let snapshot = children.render(
+                1, 0, Source::Url(parent), "https://example.test/", None,
+                ScriptSettings::for_frame(true, None), [240, 150], (None, None), &fetch, &|_| None,
+            ).unwrap();
+            let body = snapshot.document.get_elements_by_tag_name("body")[0];
+            assert_eq!(fetches.get(), 3, "{tag}");
+            assert_eq!(snapshot.document.get_attribute(body, "data-first"), Some("true:true:3:1:#middle"), "{tag}");
+            assert_eq!(snapshot.document.get_attribute(body, "data-forward"), Some("2"), "{tag}");
+            assert_eq!(snapshot.document.get_attribute(body, "data-second"), Some("true:true:3:2:#forward"), "{tag}");
+            let child = snapshot.nested.values().next().unwrap();
+            assert_eq!(child.url, format!("{leaf}#forward"));
+            let fresh = child.document.get_element_by_id("fresh").unwrap();
+            assert_eq!(child.document.text_content(fresh), "Fresh 3");
+        }
+    }
+
+    #[test]
+    fn nested_reload_from_a_replaced_source_does_not_fetch_the_old_document() {
+        let parent = "https://example.test/parent";
+        let leaf = "https://example.test/leaf";
+        let replacement = "https://example.test/replacement";
+        let fetches = Cell::new(0);
+        let fetch = |url: &str| {
+            let markup = match url {
+                url if url == parent => r#"<object id=child data=/leaf onload="
+                    if (this.contentDocument.URL.endsWith('/leaf')) {
+                        this.contentWindow.location.reload();
+                        this.data = '/replacement';
+                    }"></object>"#,
+                url if url == leaf => {
+                    fetches.set(fetches.get() + 1);
+                    "<p>First</p>"
+                }
+                url if url == replacement => "<p>Replacement</p>",
+                _ => panic!("unexpected fetch {url}"),
+            };
+            Some(EmbeddedResponse {
+                url: url.to_owned(), content_type: "text/html".into(),
+                body: markup.as_bytes().to_vec(), refresh_header: None, default_style: None,
+            })
+        };
+        let mut children = ChildDocuments::default();
+        let snapshot = children.render(
+            1, 0, Source::Url(parent), "https://example.test/", None,
+            ScriptSettings::for_frame(true, None), [240, 150], (None, None), &fetch, &|_| None,
+        ).unwrap();
+        let child = snapshot.document.get_element_by_id("child").unwrap();
+        assert_eq!(snapshot.nested[&child].url, replacement);
+        assert_eq!(fetches.get(), 1);
     }
 
     #[test]

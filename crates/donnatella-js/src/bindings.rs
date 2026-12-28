@@ -3000,7 +3000,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     )?;
     location.create_data_property_or_throw(
         js_string!("reload"),
-        nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
+        nf(NativeFunction::from_copy_closure_with_captures(loc_reload, cap.clone()), ctx),
         ctx,
     )?;
     {
@@ -3770,6 +3770,10 @@ fn loc_replace(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
     queue_location_load(args, cap, true, ctx)
 }
 
+fn loc_reload(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    history_traverse(cap, 0, ctx)
+}
+
 fn allow_location_navigation(host: &DomHost, ctx: &mut Context) -> JsResult2<()> {
     let Some(source) = crate::caller_navigation_host(ctx) else {
         return Err(crate::window_proxy::security_error(ctx));
@@ -3800,9 +3804,13 @@ fn history_go(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 }
 
 fn history_traverse(cap: &Cap, delta: i32, ctx: &mut Context) -> JsResult2<JsValue> {
-    if delta != 0 && cap.host.child_history_length.get().is_some() {
+    if cap.host.child_history_length.get().is_some() {
         allow_location_navigation(&cap.host, ctx)?;
-        *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Traverse(delta));
+        *cap.host.navigated_to.borrow_mut() = Some(if delta == 0 {
+            crate::NavigationRequest::Reload
+        } else {
+            crate::NavigationRequest::Traverse(delta)
+        });
     }
     Ok(JsValue::undefined())
 }

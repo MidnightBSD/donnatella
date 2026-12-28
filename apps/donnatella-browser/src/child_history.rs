@@ -13,6 +13,7 @@ pub(crate) enum Update {
     Push,
     Replace,
     Traverse(usize),
+    Reload,
 }
 
 /// Parsed response before its scripts run. In particular, restoring a POST
@@ -23,6 +24,7 @@ pub(crate) struct Response {
     pub refresh_header: Option<String>,
     pub inherited_origin: bool,
     pub blank_initiator: Option<NavigationInitiator>,
+    pub network_get: bool,
 }
 
 #[derive(Clone)]
@@ -75,6 +77,21 @@ impl Timeline {
             }
             Update::Replace => self.entries[self.current] = entry,
             Update::Traverse(index) => self.current = index,
+            Update::Reload => {
+                let current = &self.entries[self.current];
+                // A redirect can change the document URL and origin. Keep
+                // the original response in sibling entries in that case.
+                if crate::fragment::same_document(&current.url, &entry.url) {
+                    let old_response = current.response.clone();
+                    for related in &mut self.entries {
+                        if Arc::ptr_eq(&related.response, &old_response) {
+                            related.response.clone_from(&entry.response);
+                        }
+                    }
+                }
+                let state = self.entries[self.current].state.clone();
+                self.entries[self.current] = Entry { state, ..entry };
+            }
         }
     }
 }
@@ -242,7 +259,7 @@ impl Histories {
                         length: timeline.entries.len(),
                         state: timeline.entries[index].state.clone(),
                     },
-                    None => timeline.position(),
+                    Some(Update::Reload) | None => timeline.position(),
                 };
                 (
                     node,
