@@ -415,15 +415,37 @@ pub fn select_image_preload_candidate(doc: &Document, node: NodeId, viewport: Im
             rel.split_ascii_whitespace().any(|keyword| keyword.eq_ignore_ascii_case("preload"))
         })
         || !doc.get_attribute(node, "as").is_some_and(|value| value.eq_ignore_ascii_case("image"))
-        || nonempty_attribute(doc, node, "type").is_some_and(|value| !supports_type(value))
-        || doc.get_attribute(node, "media").is_some_and(|media| {
-            !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
+    {
+        return None;
+    }
+    select_image_preload_source(
+        nonempty_attribute(doc, node, "href"),
+        doc.get_attribute(node, "imagesrcset"),
+        doc.get_attribute(node, "imagesizes"),
+        doc.get_attribute(node, "media"),
+        nonempty_attribute(doc, node, "type"),
+        viewport,
+    )
+}
+
+/// Select a preload from its source attributes, shared by markup and HTTP Link.
+pub fn select_image_preload_source<'a>(
+    href: Option<&'a str>,
+    srcset: Option<&'a str>,
+    sizes: Option<&str>,
+    media: Option<&str>,
+    media_type: Option<&str>,
+    viewport: ImageViewport,
+) -> Option<&'a str> {
+    if media_type.is_some_and(|value| !supports_type(value))
+        || media.is_some_and(|value| {
+            !matches_screen_media(&Tokenizer::tokenize(value), viewport.width, viewport.height)
         })
     {
         return None;
     }
-    let candidates = source_set(doc.get_attribute(node, "imagesrcset"), nonempty_attribute(doc, node, "href"));
-    let size = source_size(doc.get_attribute(node, "imagesizes"), viewport, None);
+    let candidates = source_set(srcset, href);
+    let size = source_size(sizes, viewport, None);
     select_source(candidates, size, None, viewport.device_pixel_ratio).map(|(url, _)| url)
 }
 

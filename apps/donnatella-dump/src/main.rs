@@ -127,6 +127,8 @@ fn main() -> ExitCode {
 
     let mut content_type = String::new();
     let mut default_style = None;
+    let mut image_preloads = donnatella_render::ResponseImagePreloads::default();
+    let mut image_referrer_policy = donnatella_net::ReferrerPolicy::default();
     let input = if let Some(input_url) = fetch {
         if file.is_some() || url.is_some() {
             eprintln!("error: --fetch supplies both the document and its URL");
@@ -143,6 +145,8 @@ fn main() -> ExitCode {
         url = Some(response.final_url.to_string());
         content_type = response.header("content-type").unwrap_or_default().to_owned();
         default_style = donnatella_render::default_stylesheet_set(&response).map(str::to_owned);
+        image_preloads = donnatella_render::ResponseImagePreloads::from_response(&response);
+        image_referrer_policy = response.referrer_policy().unwrap_or_default();
         response.body
     } else if file.as_deref() == Some("-") {
         let mut buf = Vec::new();
@@ -208,6 +212,7 @@ fn main() -> ExitCode {
         cookies: Some(store()),
         // Browsers send an image-specific Accept; some CDNs negotiate on it.
         accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
+        referrer_policy: image_referrer_policy,
         ..Default::default()
     };
     let allow_file_images = doc.url.as_deref().is_none_or(|url| {
@@ -219,6 +224,11 @@ fn main() -> ExitCode {
         }).clone()
     };
     let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
+    if render.is_some() || run_scripts && scripting {
+        for url in image_preloads.urls(&doc, viewport) {
+            let _ = load_image(&url);
+        }
+    }
 
     let mut canvas_bitmaps = Vec::new();
     let mut scripted_css = None;

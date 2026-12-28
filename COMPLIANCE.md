@@ -94,8 +94,9 @@ or test-run logs; git history and commit messages hold those.
 - HTML images, including `picture` sources, paint `object-fit` and `object-position` inside the content box. Natural-size fitting uses density-adjusted dimensions, and positioning supports lengths, percentages, and physical edge offsets.
 - External SVG images use the fitted rectangle as their viewport, with optional natural dimensions, `viewBox`, and `preserveAspectRatio`. Nonrepeating SVG element backgrounds draw into their resolved background tiles.
 - Markup and dynamic `link rel=preload as=image` use `imagesrcset`, `imagesizes`, `media`, and `type` to select one image. Live links dispatch load or error and share the decoded resource cache with ordinary image requests.
+- Final top-level HTTP `Link` response fields preload images in GTK and in dump renders or script runs with `--fetch`. Responsive candidates use the initial document viewport and share the ordinary image cache.
 - Live iframe documents use the iframe element’s CSS zoom for device pixel ratio and responsive image selection, including image preloads and nested live frames. The child viewport uses unzoomed dimensions.
-- Open: general CSS zoom on other elements and fully zoom-aware iframe borders, padding, and static previews. Image preloads from HTTP Link headers, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
+- Open: general CSS zoom on other elements and fully zoom-aware iframe borders, padding, and static previews. HTTP Link preloads in embedded documents or from 103 Early Hints, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
 - The headless dump loads images eagerly.
 
 ### Scrolling

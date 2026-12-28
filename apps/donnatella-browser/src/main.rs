@@ -130,6 +130,7 @@ enum InboxMsg {
         refresh_header: Option<String>,
         default_style: Option<String>,
         referrer_policy: Option<String>,
+        image_preloads: donnatella_render::ResponseImagePreloads,
     },
     LoadError {
         tab_id: usize,
@@ -809,6 +810,7 @@ fn build_ui(app: &Application) {
                         refresh_header,
                         default_style,
                         referrer_policy,
+                        image_preloads,
                     } => {
                         eprintln!("[donnatella] inbox Loaded tab={} url={} bytes={} ctype={}", tab_id, url, html.len(), content_type);
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
@@ -827,6 +829,7 @@ fn build_ui(app: &Application) {
                                 p.refresh_header = refresh_header;
                                 p.default_style = default_style;
                                 p.referrer_policy = referrer_policy;
+                                p.image_preloads = image_preloads;
                                 p.style_sets = Default::default();
                                 p.loading_document = false;
                                 if let Some(offset) = p.history.restored_viewport()
@@ -1563,6 +1566,7 @@ fn make_tab(
         refresh_header: None,
         default_style: None,
         referrer_policy: None,
+        image_preloads: Default::default(),
         style_sets: Default::default(),
         last_width: Cell::new(0.0),
         viewport_height: Cell::new(0.0),
@@ -1886,6 +1890,7 @@ fn load_request_with_history(
                     refresh_header: None,
                     default_style: None,
                     referrer_policy: None,
+                    image_preloads: Default::default(),
                 });
                 return;
             }
@@ -1918,6 +1923,7 @@ fn load_request_with_history(
             refresh_header: response.header("refresh").map(str::to_owned),
             default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
             referrer_policy: response.referrer_policy().map(|policy| policy.as_str().to_owned()),
+            image_preloads: donnatella_render::ResponseImagePreloads::from_response(&response),
         });
     });
 }
@@ -2291,6 +2297,7 @@ fn close_page(page: &Rc<RefCell<PageState>>) {
     p.refresh_header = None;
     p.default_style = None;
     p.referrer_policy = None;
+    p.image_preloads = Default::default();
 }
 
 fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) -> RenderRequest {
@@ -2333,7 +2340,10 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
 
 /// Paint a page, starting its thread (parse, scripts, load events) if needed.
 fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) {
-    if { let page = page.borrow(); page.html.is_empty() && page.refresh_header.is_none() } {
+    if {
+        let page = page.borrow();
+        page.html.is_empty() && page.refresh_header.is_none() && page.image_preloads.is_empty()
+    } {
         return;
     }
     let mut request = render_request(page, width, icon_navigation);
@@ -2347,13 +2357,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     }
     let (sender, receiver) = channel();
     let (url, html, ctype, resource_is_xhtml, character_encoding, refresh_header, default_style,
-        referrer_policy, navigation, history_position, restoration, mut restore_element_scroll) = {
+        referrer_policy, image_preloads, navigation, history_position, restoration, mut restore_element_scroll) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
         let resource_is_xhtml = p.history.current_resource_url().unwrap_or(&p.url).ends_with(".xhtml");
         (p.url.clone(), p.html.clone(), p.content_type.clone(), resource_is_xhtml, p.character_encoding,
-            p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), navigation, p.history.position(), p.history.scroll_restoration(),
+            p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), p.image_preloads.clone(), navigation, p.history.position(), p.history.scroll_restoration(),
             p.restore_element_scroll.take())
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
@@ -2401,6 +2411,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
         });
         let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
+        let image_client = donnatella_net::Client {
+            referrer_policy: doc.referrer_policy().and_then(donnatella_net::ReferrerPolicy::parse).unwrap_or_default(),
+            ..image_client
+        };
         children.set_object_wake(object_wake.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
         let mut restored_object_loads = HashMap::<NodeId, Arc<()>>::new();
@@ -2448,20 +2462,22 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 resource
             }
         }));
+        let initial_viewport = donnatella_render::ImageViewport {
+            width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
+        };
+        let header_images = image_preloads.urls(&doc, initial_viewport);
+        prefetch.request_images(header_images.iter().cloned());
         if !use_frameset {
             let sheets = donnatella_render::author_sheets(&doc).into_iter().filter_map(|(_, sheet)| match sheet {
                 donnatella_render::AuthorSheet::Linked { url } => Some(url),
                 donnatella_render::AuthorSheet::Inline { .. } => None,
             });
             prefetch.request_responses(sheets.chain(donnatella_js::document_script_urls(&doc)));
-            let viewport = donnatella_render::ImageViewport {
-                width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
-            };
-            let mut images: Vec<_> = donnatella_render::select_image_sources(&doc, viewport).into_iter()
+            let mut images: Vec<_> = donnatella_render::select_image_sources(&doc, initial_viewport).into_iter()
                 .filter(|&(node, _)| !doc.get_attribute(node, "loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy")))
                 .collect();
             images.sort_unstable_by_key(|&(node, _)| node);
-            let preloads = donnatella_render::image_preloads(&doc, viewport).into_iter().map(|(_, url)| url);
+            let preloads = donnatella_render::image_preloads(&doc, initial_viewport).into_iter().map(|(_, url)| url);
             prefetch.request_images(preloads.chain(images.into_iter().map(|(_, image)| image.url)));
         }
 
@@ -2580,6 +2596,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
+        for url in header_images {
+            let _ = load_image(&url);
+        }
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         let mut window_loaded = false;

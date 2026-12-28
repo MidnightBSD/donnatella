@@ -32,6 +32,7 @@ pub struct PageState {
     pub(crate) refresh_header: Option<String>,
     pub(crate) default_style: Option<String>,
     pub(crate) referrer_policy: Option<String>,
+    pub(crate) image_preloads: donnatella_render::ResponseImagePreloads,
     pub(crate) style_sets: crate::page_styles::StyleSets,
     pub last_width: std::cell::Cell<f64>,
     /// Visible viewport height (scrolled-window allocation); used to
