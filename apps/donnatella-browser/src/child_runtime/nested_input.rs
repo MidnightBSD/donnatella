@@ -346,6 +346,12 @@ mod tests {
 
     #[test]
     fn retained_nested_route_edits_leaf_and_rejects_a_changed_owner() {
+        // nested frames run on the page thread, which has this much stack
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024)
+            .spawn(nested_route_edits).unwrap().join().unwrap();
+    }
+
+    fn nested_route_edits() {
         let mut root = donnatella_html::parse("<iframe id=frame></iframe>");
         root.set_url(Some("https://example.test/".into()));
         let frame = root.get_element_by_id("frame").unwrap();

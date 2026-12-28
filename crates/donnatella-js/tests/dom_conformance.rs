@@ -282,3 +282,21 @@ fn storage_keys_are_properties() {
         if (document.getElementById('p').webkitMatchesSelector('p') !== true) fail('matches');
     "#).unwrap();
 }
+
+#[test]
+fn streams() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse("<p></p>")).unwrap();
+    engine.eval(r#"
+        var seen = [];
+        const source = new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue('b'); c.close(); } });
+        const upper = new TransformStream({ transform(chunk, c) { c.enqueue(chunk.toUpperCase()); } });
+        source.pipeThrough(upper).pipeTo(new WritableStream({ write(chunk) { seen.push(chunk); } }))
+            .then(() => seen.push('done'));
+        const bytes = new ReadableStream({ type: 'bytes', start(c) { c.enqueue(new Uint8Array([1, 2, 3])); c.close(); } });
+        bytes.getReader({ mode: 'byob' }).read(new Uint8Array(8)).then((r) => seen.push('bytes ' + r.value));
+        const buffer = new ArrayBuffer(4);
+        if (buffer.transfer(2).byteLength !== 2 || !buffer.detached) throw new Error('transfer');
+    "#).unwrap();
+    engine.pump_timers().unwrap();
+    engine.eval("if (seen.sort().join() !== 'A,B,bytes 1,2,3,done') throw new Error(seen.join());").unwrap();
+}

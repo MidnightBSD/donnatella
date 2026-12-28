@@ -282,7 +282,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | Built-ins | ECMAScript via boa with legacy built-ins and `Intl`; `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues`/`randomUUID`, `requestIdleCallback`, `reportError` | `TextEncoder` is UTF-8 only; a link query is written in the page's character set, a form submission always in UTF-8 |
 | DOM | Interface prototype chain, attribute reflection, `dataset`, `classList`, `append`/`before`/`replaceWith`/`insertAdjacent*`, `MutationObserver`, `attachShadow` | Many per-tag `HTML*Element`/`SVGElement` interfaces only answer `instanceof` |
 | Observers | `IntersectionObserver`, `ResizeObserver`, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
-| Network | `XMLHttpRequest`, `fetch` with `Headers`/`Request`/`Response` | Same origin only (no CORS, cross-origin redirects refused), asynchronous only, `fetch` bodies are text |
+| Network | `XMLHttpRequest`, `fetch` with `Headers`/`Request`/`Response` | Same origin only (no CORS, cross-origin redirects refused), `fetch` is asynchronous only and its bodies are text |
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |
 | Messaging | `MessageChannel`, `window.postMessage` to the same window | No messages between windows or frames; no `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
 | Animation and matrices | `Element.animate`, `DOMMatrix` | Animations finish at once; `DOMMatrix` arithmetic is approximate |
@@ -296,7 +296,9 @@ The browser keeps each page's script engine and live document until navigation. 
 
 `customElements` supports autonomous elements: `define`, `get`, `getName`, `upgrade`, `whenDefined`, the connected, disconnected and attribute-changed callbacks (run before the DOM call returns) and `:defined`. Missing: customized built-ins (`extends`/`is`), `adoptedCallback`, `attachInternals` and form association; elements in a detached tree (including `innerHTML` there) upgrade only when connected or passed to `upgrade`; closed shadow roots declared in markup are not reached.
 
-Not implemented: streams, `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media Source Extensions (so YouTube embeds do not play).
+Streams (`ReadableStream` including byte sources and BYOB readers, `WritableStream`, `TransformStream`, the queuing strategies and text encoder/decoder streams) are implemented. Byte stream `tee()` reads through a default reader, and streams cannot be transferred. `Response.body` streams the text body.
+
+Not implemented: `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media Source Extensions (so YouTube embeds do not play).
 
 Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRects`, scroll properties, `window.innerWidth`/`Height`) lay the page out on demand:
 
@@ -565,4 +567,4 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 | `hr-time` | 10/21 |
 | `console` | 7/29 |
 
-The counts are dominated by files with thousands of generated subtests (ranges, character encodings), and a file that stops early does not count the subtests it never ran. Streams are the main missing script feature.
+The counts are dominated by files with thousands of generated subtests (ranges, character encodings), and a file that stops early does not count the subtests it never ran.

@@ -763,7 +763,25 @@
   class Body {
     #body;
     #used = false;
-    constructor(body) { this.#body = body === null || body === undefined ? '' : String(body); }
+    #none;
+    #stream = null;
+    constructor(body) {
+      this.#none = body === null || body === undefined;
+      this.#body = this.#none ? '' : String(body);
+    }
+    // reading through the stream uses the body up
+    get body() {
+      if (this.#none) return null;
+      this.#stream ??= new global.ReadableStream({
+        type: 'bytes',
+        pull: (controller) => {
+          this.#used = true;
+          if (this.#body) controller.enqueue(new TextEncoder().encode(this.#body));
+          controller.close();
+        },
+      });
+      return this.#stream;
+    }
     get bodyUsed() { return this.#used; }
     get _text() { return this.#body; }
     #take() {

@@ -14,6 +14,7 @@
 //! - Events: `addEventListener` / `dispatchEvent`; timers: `setTimeout` /
 //!   `clearTimeout` pumped with [`JsEngine::pump_timers`].
 
+mod array_buffer;
 pub mod bindings;
 mod blob;
 mod canvas;

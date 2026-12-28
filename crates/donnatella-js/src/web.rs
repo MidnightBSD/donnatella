@@ -41,6 +41,8 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     }
     ctx.eval(Source::from_bytes(include_str!("window.js")))?;
     ctx.eval(Source::from_bytes(include_str!("range.js")))?;
+    crate::array_buffer::install(ctx)?;
+    ctx.eval(Source::from_bytes(include_str!("streams.js")))?;
     let registry = ctx.eval(Source::from_bytes(include_str!("custom_elements.js")))?;
     if let Some(registry) = registry.as_callable() {
         registry.call(&JsValue::undefined(), &[mutations], ctx)?;
