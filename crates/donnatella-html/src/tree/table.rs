@@ -35,6 +35,8 @@ impl TreeBuilder {
             }
             Token::Comment(s) => self.insert_comment(&s),
             Token::Doctype { .. } => {}
+            // `process` passes these on as comment tokens
+            Token::ProcessingInstruction { .. } => {}
             Token::StartTag {
                 name,
                 attributes,

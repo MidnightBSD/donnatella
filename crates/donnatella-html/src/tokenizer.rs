@@ -27,6 +27,10 @@ pub enum Token {
         name: String,
     },
     Comment(String),
+    ProcessingInstruction {
+        target: String,
+        data: String,
+    },
     Character(String),
     Eof,
 }
@@ -51,6 +55,11 @@ enum State {
     AfterAttributeValueQuoted,
     SelfClosingStartTag,
     BogusComment,
+    PiOpen,
+    PiTarget,
+    PiAfterTarget,
+    PiData,
+    PiQuestion,
     MarkupDeclarationOpen,
     CommentStart,
     CommentStartDash,
@@ -109,6 +118,8 @@ pub struct Tokenizer {
     dt_force_quirks: bool,
     // comment being built
     comment: String,
+    // target of the processing instruction whose data `comment` holds
+    pi_target: String,
     // buffered character output for the current token
     chars: String,
 }
@@ -150,6 +161,7 @@ impl Tokenizer {
             dt_system: None,
             dt_force_quirks: false,
             comment: String::new(),
+            pi_target: String::new(),
             chars: String::new(),
         }
     }
@@ -509,6 +521,15 @@ impl Tokenizer {
         }
     }
 
+    fn emit_processing_instruction(&mut self) {
+        self.flush_chars();
+        self.queue.push_back(Token::ProcessingInstruction {
+            target: std::mem::take(&mut self.pi_target),
+            data: std::mem::take(&mut self.comment),
+        });
+        self.state = State::Data;
+    }
+
     fn step(&mut self) {
         // Preprocess CR and CRLF while consuming input. A CR at the end of
         // a write can pair with a LF in the next write or the original source.
@@ -632,7 +653,7 @@ impl Tokenizer {
                 '?' => {
                     self.bump();
                     self.comment.clear();
-                    self.state = State::BogusComment;
+                    self.state = State::PiOpen;
                 }
                 _ => {
                     // literal '<'
@@ -905,6 +926,57 @@ impl Tokenizer {
                     self.comment.push(c);
                 }
             },
+            State::PiOpen => {
+                if is_ascii_alpha(c) || c == '_' {
+                    self.state = State::PiTarget;
+                } else {
+                    self.comment.insert(0, '?');
+                    self.state = State::BogusComment;
+                }
+            }
+            // `comment` holds the target until it is known to be a valid one
+            State::PiTarget => match c {
+                c if is_ascii_alnum(c) || c == '-' || c == '_' => {
+                    self.bump();
+                    self.comment.push(c);
+                }
+                c if (is_ws(c) || c == '?' || c == '>')
+                    && !self.comment.eq_ignore_ascii_case("xml")
+                    && !self.comment.eq_ignore_ascii_case("xml-stylesheet") =>
+                {
+                    self.pi_target = std::mem::take(&mut self.comment);
+                    self.state = State::PiAfterTarget;
+                }
+                _ => {
+                    self.comment.insert(0, '?');
+                    self.state = State::BogusComment;
+                }
+            },
+            State::PiAfterTarget => {
+                if is_ws(c) {
+                    self.bump();
+                } else {
+                    self.state = State::PiData;
+                }
+            }
+            State::PiData => {
+                self.bump();
+                match c {
+                    '?' => self.state = State::PiQuestion,
+                    '>' => self.emit_processing_instruction(),
+                    '\0' => self.comment.push('\u{FFFD}'),
+                    _ => self.comment.push(c),
+                }
+            }
+            State::PiQuestion => {
+                if c == '>' {
+                    self.bump();
+                    self.emit_processing_instruction();
+                } else {
+                    self.comment.push('?');
+                    self.state = State::PiData;
+                }
+            }
             State::MarkupDeclarationOpen => {
                 if self.starts_with("--") {
                     self.pos += 2;

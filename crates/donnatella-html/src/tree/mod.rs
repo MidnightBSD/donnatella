@@ -323,6 +323,7 @@ fn document_builder(input: &str, parser_mode: ParserMode, scripting: bool) -> Tr
         stack: Vec::new(),
         afe: Vec::new(),
         mode: InsertionMode::Initial,
+        pi_target: None,
         original_mode: InsertionMode::Initial,
         text_tag: String::new(),
         ignore_text_line_feed: false,
@@ -425,6 +426,7 @@ fn parse_fragment(
         stack: vec![root, context],
         context: Some(context),
         afe: Vec::new(),
+        pi_target: None,
         // the mode the context element would leave the parser in
         mode: match context_name {
             "template" => InsertionMode::InTemplate,
@@ -472,6 +474,8 @@ pub struct TreeBuilder {
     pub stack: Vec<NodeId>,
     pub afe: Vec<AfeEntry>,
     pub mode: InsertionMode,
+    /// Target of the processing instruction passed on as a comment token.
+    pi_target: Option<String>,
     pub original_mode: InsertionMode,
     pub text_tag: String,
     ignore_text_line_feed: bool,
@@ -809,12 +813,12 @@ impl TreeBuilder {
     }
 
     pub fn insert_comment(&mut self, data: &str) {
-        let c = self.doc.create_comment(data);
+        let c = self.comment_node(data);
         self.insert_node(c);
     }
 
     pub fn insert_comment_at_document(&mut self, data: &str) {
-        let c = self.doc.create_comment(data);
+        let c = self.comment_node(data);
         self.doc.append_child(DOCUMENT_NODE, c);
     }
 
@@ -947,7 +951,22 @@ impl TreeBuilder {
 
     // ---- token dispatch ---------------------------------------------------------
 
+    /// A comment node, or the processing instruction being inserted as one.
+    pub(crate) fn comment_node(&mut self, data: &str) -> NodeId {
+        match self.pi_target.take() {
+            Some(target) => self.doc.create_processing_instruction(&target, data),
+            None => self.doc.create_comment(data),
+        }
+    }
+
     pub fn process(&mut self, tok: Token) {
+        // every insertion mode treats a processing instruction as a comment
+        if let Token::ProcessingInstruction { target, data } = tok {
+            self.pi_target = Some(target);
+            self.process(Token::Comment(data));
+            self.pi_target = None;
+            return;
+        }
         let svg_integration_point = self.current_node().is_some_and(|node| {
             self.doc.element_namespace(node) == Some(&Namespace::Svg)
                 && matches!(self.doc.element_name(node), Some("foreignObject" | "desc" | "title"))
@@ -1059,7 +1078,9 @@ impl TreeBuilder {
 
     fn in_template(&mut self, tok: Token) {
         let mode = match &tok {
-            Token::Character(_) | Token::Comment(_) | Token::Doctype { .. } => return self.in_body(tok),
+            Token::Character(_) | Token::Comment(_) | Token::ProcessingInstruction { .. } | Token::Doctype { .. } => {
+                return self.in_body(tok);
+            }
             Token::StartTag { name, .. } => match name.as_str() {
                 "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style"
                 | "title" => return self.in_head(tok),
@@ -1091,6 +1112,8 @@ impl TreeBuilder {
                 self.insert_comment(&s);
                 true
             }
+            // `process` passes these on as comment tokens
+            Token::ProcessingInstruction { .. } => true,
             Token::StartTag {
                 name,
                 attributes,

@@ -16,6 +16,8 @@ impl TreeBuilder {
             }
             Token::Comment(s) => self.insert_comment(&s),
             Token::Doctype { .. } => {}
+            // `process` passes these on as comment tokens
+            Token::ProcessingInstruction { .. } => {}
             Token::StartTag {
                 name,
                 attributes,
@@ -444,7 +446,7 @@ impl TreeBuilder {
             }
             Token::Comment(s) => {
                 let s = s.clone();
-                let c = self.doc.create_comment(&s);
+                let c = self.comment_node(&s);
                 let html = self.stack.first().copied().unwrap_or(donnatella_dom::DOCUMENT_NODE);
                 self.doc.append_child(html, c);
             }

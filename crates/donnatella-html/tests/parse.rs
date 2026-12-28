@@ -202,6 +202,22 @@ fn numeric_reference_remap_and_bad_values() {
 }
 
 #[test]
+fn processing_instructions() {
+    let doc = parse("<body><?t  a=\"b\"?><?e?><?q a?b><?xml version='1.0'?><?1?>");
+    let body = doc.body().unwrap();
+    let nodes: Vec<String> = doc
+        .children(body)
+        .iter()
+        .map(|&c| match doc.kind(c) {
+            donnatella_dom::NodeKind::ProcessingInstruction { target, data } => format!("{target}|{data}"),
+            donnatella_dom::NodeKind::Comment { data } => format!("comment|{data}"),
+            _ => "other".to_string(),
+        })
+        .collect();
+    assert_eq!(nodes, ["t|a=\"b\"", "e|", "q|a?b", "comment|?xml version='1.0'?", "comment|?1?"]);
+}
+
+#[test]
 fn comments() {
     let doc = parse("<body><!-- a comment --><p>x<!-- inner --></p><?bogus pi?></body>");
     let body = doc.body().unwrap();
@@ -223,7 +239,7 @@ fn comments() {
             _ => "other".to_string(),
         })
         .collect();
-    assert_eq!(kinds, vec!["comment: a comment ", "el:p", "comment:bogus pi?"]);
+    assert_eq!(kinds, vec!["comment: a comment ", "el:p", "other"]);
 }
 
 #[test]
