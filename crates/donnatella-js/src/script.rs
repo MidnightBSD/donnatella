@@ -207,6 +207,24 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
     })
 }
 
+/// External scripts that [`run_document_scripts`] is going to load, in
+/// document order, for front ends that load them ahead of time.
+pub fn document_script_urls(doc: &Document) -> Vec<String> {
+    if !doc.scripting_enabled {
+        return Vec::new();
+    }
+    doc.get_elements_by_tag_name("script").into_iter()
+        .filter(|&node| is_script(doc, node) && !doc.script_already_started(node))
+        .filter(|&node| match script_kind(doc, node) {
+            Some(Kind::Classic) => doc.element_namespace(node) != Some(&Namespace::Html)
+                || !doc.has_attribute(node, "nomodule") && legacy_event_script(doc, node),
+            Some(Kind::Module) => true,
+            None => false,
+        })
+        .filter_map(|node| resolve_script_url(doc, doc.get_attribute(node, "src")?))
+        .collect()
+}
+
 // The HTML for/event pair supports only the legacy window load handler.
 fn legacy_event_script(doc: &Document, node: NodeId) -> bool {
     let (Some(target), Some(event)) = (

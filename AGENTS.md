@@ -40,6 +40,13 @@ cargo test --workspace --no-fail-fast     # full suite (currently 243 tests)
 cargo test -p donnatella-layout             # per-crate
 ```
 
+For everyday browsing and for any timing, use a release build; debug builds
+are several times slower at style, layout and scripts:
+
+```sh
+cargo build --release -p donnatella-browser   # target/release/donnatella-browser
+```
+
 Headless render for visual checks (Pango metrics, real fonts):
 
 ```sh
@@ -183,6 +190,14 @@ same URL when unsure what "correct" looks like.
   through the same worker and cookie jar. `form_widgets.rs` provides the
   GTK options popup and file chooser. The password mask is produced in the
   box tree so submission retains the typed value.
+- Prefetching: after parsing, the page thread hands stylesheet, script and
+  non-lazy image URLs to `apps/donnatella-browser/src/prefetch.rs` (6 worker
+  threads); its loaders take a prefetched result first and otherwise fetch as
+  before, so script and event order do not change. CSS backgrounds and
+  webfonts are requested the same way once styles are known.
+- Style matching: `RuleIndex` in `crates/donnatella-css/src/cascade.rs` buckets
+  rules by the rightmost compound's id/class/type. A new selector feature that
+  can match without those must land in `universal`.
 - Page lifetime: `render_page` in the browser's `main.rs` starts one thread per
   page that owns the `JsEngine` (boa is not `Send`) and receives `PageCmd`s.
   Rendering paints a clone of the live document. User actions go to the page

@@ -9,7 +9,7 @@
 //! (donnatella-render).
 //!
 //! GTK widgets are not `Send`, so worker threads hand results back through
-//! a global inbox (`Arc<Mutex<Vec<...>>>`); a 100 ms main-context timeout
+//! a global inbox (`Arc<Mutex<Vec<...>>>`); a 16 ms main-context timeout
 //! drains it and updates widgets.
 
 mod blink;
@@ -28,6 +28,7 @@ mod form_state;
 mod media;
 mod form_widgets;
 mod page_runtime;
+mod prefetch;
 mod dialog_input;
 mod forms;
 mod fragment;
@@ -718,8 +719,14 @@ fn build_ui(app: &Application) {
         let devtools = devtools.clone();
         let notebook = notebook.clone();
         let next_id = next_id.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-            devtools.tick();
+        // Every step of a page load passes through here, so a slow tick is
+        // added latency. The developer tools need no more than 10 Hz.
+        let mut devtools_due = Instant::now();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            if Instant::now() >= devtools_due {
+                devtools_due = Instant::now() + Duration::from_millis(100);
+                devtools.tick();
+            }
             let msgs: Vec<InboxMsg> = std::mem::take(&mut *inbox().lock().unwrap());
             for msg in msgs {
                 match msg {
@@ -2101,7 +2108,30 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         eprintln!("[donnatella] render tab={} phase=parsed", tab_id);
 
+        // Load what the document refers to in parallel while scripts run.
+        let page_referer = Some(url.clone()).filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        let prefetch = Rc::new(prefetch::Prefetch::new(page_referer, fetch_url, {
+            let client = image_client.clone();
+            move |url| donnatella_render::fetch_decoded_image(&client, url, false)
+        }));
+        if !use_frameset {
+            let sheets = donnatella_render::author_sheets(&doc).into_iter().filter_map(|(_, sheet)| match sheet {
+                donnatella_render::AuthorSheet::Linked { url } => Some(url),
+                donnatella_render::AuthorSheet::Inline { .. } => None,
+            });
+            prefetch.request_responses(sheets.chain(donnatella_js::document_script_urls(&doc)));
+            let viewport = donnatella_render::ImageViewport {
+                width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
+            };
+            let mut images: Vec<_> = donnatella_render::select_image_sources(&doc, viewport).into_iter()
+                .filter(|&(node, _)| !doc.get_attribute(node, "loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy")))
+                .collect();
+            images.sort_unstable_by_key(|&(node, _)| node);
+            prefetch.request_images(images.into_iter().map(|(_, image)| image.url));
+        }
+
         // ECMAScript; external scripts are cached per page as well
+        let script_prefetch = prefetch.clone();
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
             Some(Rc::new(move |u: &str| {
@@ -2113,7 +2143,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 {
                     return Some(code.clone().into_bytes());
                 }
-                match fetch_url(u) {
+                match script_prefetch.response(u).unwrap_or_else(|| fetch_url(u)) {
                     Some(r) if (200..300).contains(&r.status) => {
                         js_cache.lock().unwrap().push((
                             u.to_string(),
@@ -2134,8 +2164,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
         let stylesheet_page_url = url.clone();
+        let stylesheet_prefetch = prefetch.clone();
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
-            let body = fetch_for_page(&stylesheet_page_url, url)
+            let body = stylesheet_prefetch.response(url)
+                .unwrap_or_else(|| fetch_for_page(&stylesheet_page_url, url))
                 .and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response));
             if body.is_none() {
                 eprintln!("[donnatella] css fetch {url} failed");
@@ -2171,7 +2203,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
             let mut cache = img_cache.lock().unwrap();
             cache.entry(url.to_owned()).or_insert_with(|| {
-                donnatella_render::fetch_decoded_image(&image_client, url, allow_file_images)
+                prefetch.image(url).unwrap_or_else(|| {
+                    donnatella_render::fetch_decoded_image(&image_client, url, allow_file_images)
+                })
             }).clone()
         };
         let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
@@ -2291,10 +2325,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let resources = RefCell::new(HashMap::<String, Option<Vec<u8>>>::new());
         let resource = |u: &str| {
             resources.borrow_mut().entry(u.to_owned())
-                .or_insert_with(|| fetch_for_page(&url, u).map(|r| r.body))
+                .or_insert_with(|| prefetch.response(u).unwrap_or_else(|| fetch_for_page(&url, u)).map(|r| r.body))
                 .clone()
         };
         let mut installed_fonts = Vec::new();
+        // rebuilt only when the page's fonts change: it caches measurements
+        let mut page_metrics = None;
         let mut pending = Some(request);
         // A render request can be queued before the worker clears the old instance.
         let mut restarted_objects = HashMap::new();
@@ -2617,9 +2653,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }));
         eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
         // CSS background-image: url(...) per element
-        for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
-            resource(u)
-        }) {
+        let backgrounds = RefCell::new(Vec::new());
+        donnatella_render::collect_styled_background_images(&doc, &page_styles.elements, &|u| {
+            if !resources.borrow().contains_key(u) {
+                backgrounds.borrow_mut().push(u.to_owned());
+            }
+            None
+        });
+        prefetch.request_responses(backgrounds.into_inner());
+        for (el, img) in donnatella_render::collect_styled_background_images(&doc, &page_styles.elements, &resource) {
             images.entry(el).or_insert(img);
         }
         eprintln!("[donnatella] render tab={} images={}", tab_id, images.len());
@@ -2627,13 +2669,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // creating the pango metrics so the fresh fontmap sees them
         let fonts = donnatella_css::collect_font_faces(&css);
         if fonts != installed_fonts {
+            prefetch.request_responses(donnatella_render::webfont::missing_webfont_urls(&css, doc.url.as_deref()));
             let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
                 resource(u)
             });
             eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
             installed_fonts = fonts;
+            page_metrics = None;
         }
-        let metrics = donnatella_render::PangoMetrics::new();
+        let metrics = &*page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
         let posters = donnatella_render::load_selected_images(
             &donnatella_render::select_video_posters(&doc), &image_loader,
         );
@@ -2651,7 +2695,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &page_styles,
             width,
             viewport.height,
-            &metrics,
+            metrics,
             &element_sizes,
             &unavailable,
             &loaded_objects,
@@ -2739,8 +2783,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 let mut frame = child.into_frame(slot);
                 frame.scrolling = scrolling_enabled(&doc, node);
                 frame.scrollbars_always = scrolling_always(&doc, node);
-                frame.restore_child_state(&child_snapshots, &metrics);
-                frame_scroll::restore(&mut frame, &child_offsets, &metrics);
+                frame.restore_child_state(&child_snapshots, metrics);
+                frame_scroll::restore(&mut frame, &child_offsets, metrics);
                 child_content.push(frame);
             }
         }
@@ -2801,7 +2845,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 tree: tree.clone(), blink, images, markers, posters, focus, blink_focus,
             }),
         };
-        let (surface, blink_surface) = match scene.render(&child_content, &metrics) {
+        let (surface, blink_surface) = match scene.render(&child_content, metrics) {
             Ok(surfaces) => surfaces,
             Err(error) => {
                 eprintln!("[donnatella] render error: {error}");

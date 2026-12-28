@@ -43,6 +43,7 @@ mod matrix;
 mod observers;
 mod xhr;
 mod script;
+pub use script::document_script_urls;
 mod document_realm;
 mod window_proxy;
 pub use window_proxy::WindowProxy;

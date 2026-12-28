@@ -102,6 +102,39 @@ fn looks_like_font(bytes: &[u8]) -> bool {
     )
 }
 
+fn absolute_url(src: &str, base_url: Option<&str>) -> String {
+    match base_url {
+        Some(b) => donnatella_net::Url::parse(b)
+            .and_then(|u| u.join(src))
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| src.to_owned()),
+        None => src.to_owned(),
+    }
+}
+
+/// Decoded font cache entry for an absolute `src` URL.
+fn cache_path(url: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    // The cache always stores the decoded sfnt whatever the source
+    // format; the `.font` name also invalidates caches written by
+    // versions that stored raw woff/woff2 bytes.
+    cache_dir().join(format!("{:016x}.font", h.finish()))
+}
+
+/// URLs that [`install_webfonts`] would have to download, so that a front
+/// end can load them in parallel first.
+pub fn missing_webfont_urls(css: &str, base_url: Option<&str>) -> Vec<String> {
+    let guard = INSTALLED.lock().unwrap();
+    donnatella_css::collect_font_faces(css).iter()
+        .filter(|face| !face.family.is_empty())
+        .filter_map(|face| pick_src(&face.srcs))
+        .map(|src| absolute_url(&src, base_url))
+        .filter(|url| !guard.as_ref().is_some_and(|seen| seen.contains(url)) && !cache_path(url).exists())
+        .collect()
+}
+
 /// Download and register every `@font-face` in `css`. `base_url` resolves
 /// relative `src` URLs; `loader` fetches absolute URLs. Returns how many
 /// font files were newly registered with fontconfig.
@@ -119,13 +152,7 @@ pub fn install_webfonts(
             continue;
         }
         let Some(src) = pick_src(&face.srcs) else { continue };
-        let abs = match base_url {
-            Some(b) => donnatella_net::Url::parse(b)
-                .and_then(|u| u.join(&src))
-                .map(|u| u.to_string())
-                .unwrap_or_else(|_| src.clone()),
-            None => src.clone(),
-        };
+        let abs = absolute_url(&src, base_url);
         if !seen.insert(abs.clone()) {
             continue;
         }
@@ -133,13 +160,7 @@ pub fn install_webfonts(
         if std::fs::create_dir_all(&dir).is_err() {
             continue;
         }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        abs.hash(&mut h);
-        // The cache always stores the decoded sfnt whatever the source
-        // format; the `.font` name also invalidates caches written by
-        // versions that stored raw woff/woff2 bytes.
-        let path = dir.join(format!("{:016x}.font", h.finish()));
+        let path = cache_path(&abs);
         if path.exists() {
             // drop corrupt or error-page files cached by earlier runs
             let valid = std::fs::read(&path).map(|b| looks_like_font(&b)).unwrap_or(false);
