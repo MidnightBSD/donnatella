@@ -257,6 +257,8 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) navigated_to: RefCell<Option<crate::NavigationRequest>>,
     #[unsafe_ignore_trace]
+    pub(crate) scripted_fragment_reveal: Cell<Option<String>>,
+    #[unsafe_ignore_trace]
     pub(crate) child_history_length: Cell<Option<usize>>,
     #[unsafe_ignore_trace]
     pub(crate) child_history_index: Cell<usize>,
@@ -475,6 +477,7 @@ impl DomHost {
             element_handlers: GcRefCell::new(Vec::new()),
             declarative_refresh: RefCell::new(None),
             navigated_to: RefCell::new(None),
+            scripted_fragment_reveal: Cell::new(None),
             child_history_length: Cell::new(None),
             child_history_index: Cell::new(0),
             opaque_child_history: Cell::new(false),
@@ -653,6 +656,7 @@ impl DomHost {
         self.picker_request.set(None);
         self.validation_feedback.set(None);
         self.navigated_to.borrow_mut().take();
+        self.scripted_fragment_reveal.take();
         self.history_edits.borrow_mut().clear();
         self.child_documents.borrow_mut().clear();
         let initial_frames = std::mem::take(&mut *self.initial_frames.borrow_mut());

@@ -1103,7 +1103,8 @@ impl ChildDocuments {
                     }
                     declaration
                 };
-                let revealed = activate && engine.reveal_fragment_ancestors(new_url).is_ok_and(|target| target.is_some());
+                let revealed = !change.new_document && engine.reveal_committed_fragment_ancestors(new_url, activate)
+                    .is_ok_and(|target| target.is_some());
                 if same_url && !change.traversal && declaration.is_none() && !revealed {
                     return (false, None);
                 }

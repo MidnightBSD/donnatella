@@ -83,13 +83,19 @@ pub(crate) fn dispatch_with_trust(
     detail: EventDetail<'_>,
     trusted: bool,
 ) -> JsResult<bool> {
+    if event.kind == "beforematch" && matches!(&detail, EventDetail::None) && !event.cancelable {
+        return crate::bindings::in_document_realm(host, ctx, |ctx| {
+            let object = crate::bindings::simple_event(ctx, host, event.kind, event.bubbles, trusted)?;
+            Ok(!dispatch_object(ctx, host, node, &object)?)
+        });
+    }
     if matches!(event.kind, "load" | "error") && !event.bubbles && !event.cancelable
         && matches!(&detail, EventDetail::None) && {
             let doc = host.doc.borrow();
             doc.is_live_node(node) && (doc.is_html_element(node, "object") || doc.is_html_element(node, "embed"))
         }
     {
-        let object = crate::bindings::embedded_resource_event(ctx, host, event.kind, trusted)?;
+        let object = crate::bindings::simple_event(ctx, host, event.kind, false, trusted)?;
         return Ok(!dispatch_object(ctx, host, node, &object)?);
     }
     let composed = is_composed_ui_event(event.kind);

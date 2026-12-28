@@ -71,7 +71,7 @@ or test-run logs; git history and commit messages hold those.
 #### `details` / `summary`
 - Click and keyboard activation, named groups, `open`/`name`, `toggle` events (`ToggleEvent`), `::details-content`.
 - A direct fragment navigation or initial URL fragment opens closed `details` ancestors before scrolling in live documents. Targets within the first `summary` preserve that disclosure’s state.
-- Live fragment navigation also reveals `hidden=until-found` ancestors. It dispatches a trusted, bubbling `beforematch` before clearing each attribute, in order from the target outward. Containers in the `until-found` state keep their own box while their contents are skipped. `HTMLElement.hidden` reflects the `until-found` state.
+- Live fragment navigation also reveals `hidden=until-found` ancestors. It dispatches a trusted, bubbling `beforematch` event before clearing each attribute, in order from the target outward. A handler that removes the element or changes its hidden state stops that reveal. Containers in the `until-found` state keep their own box while their contents are skipped. `HTMLElement.hidden` reflects the `until-found` state.
 - CSSOM exposes the live style of `::details-content` and its generated `::before` and `::after` boxes, including the visibility change when `open` changes.
 
 #### `dialog`

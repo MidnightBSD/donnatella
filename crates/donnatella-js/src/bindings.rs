@@ -3679,12 +3679,12 @@ fn initialize_event(
     Ok(())
 }
 
-pub(crate) fn embedded_resource_event(
-    ctx: &mut Context, host: &DomHost, kind: &str, trusted: bool,
+pub(crate) fn simple_event(
+    ctx: &mut Context, host: &DomHost, kind: &str, bubbles: bool, trusted: bool,
 ) -> JsResult2<JsObject> {
     let proto = ctx.realm().host_defined().get::<EventPrototypes>().expect("installed Event prototypes").event.clone();
     let object = JsObject::from_proto_and_data(proto, boa_engine::builtins::object::OrdinaryObject);
-    initialize_event(&object, ctx, host, kind, (false, false, false), trusted)?;
+    initialize_event(&object, ctx, host, kind, (bubbles, false, false), trusted)?;
     Ok(object)
 }
 
@@ -4897,6 +4897,7 @@ fn loc_set_hash(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
         doc.set_url(Some(url.clone()));
         drop(doc);
         *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url: url.clone(), replace: false, initiator });
+        cap.host.scripted_fragment_reveal.set(Some(url.clone()));
         cap.host.mark_dirty();
         let revealed = crate::scroll::reveal_fragment_ancestors(&cap.host, &url, ctx)?;
         if let Some(target) = revealed {

@@ -58,9 +58,7 @@ pub(crate) fn commit_tab_fragment(
         doc.set_url(Some(url.to_owned()));
         declaration
     };
-    if !traversal {
-        let _ = engine.reveal_fragment_ancestors(url);
-    }
+    let _ = engine.reveal_committed_fragment_ancestors(url, !traversal);
     if traversal {
         let _ = engine.dispatch_popstate();
     }
@@ -210,15 +208,60 @@ mod tests {
             probe.hidden = false;
             if (probe.hidden !== false || probe.hasAttribute("hidden")) throw Error("hidden removal");
             const events = [];
-            outer.addEventListener("beforematch", event => {
+            outer.onbeforematch = event => {
+                if (Object.getPrototypeOf(event) !== Event.prototype || event.composed) throw Error("beforematch event interface");
                 events.push([event.target.id, inner.hidden, outer.hidden, disclosure.open,
                     event.isTrusted, event.bubbles, event.cancelable].join(":"));
-            });
+            };
             addEventListener("hashchange", () => events.push([inner.hidden, outer.hidden, disclosure.open].join(":")));
         "#).unwrap();
         commit_tab_fragment(&mut engine, url, "https://example.test/#target", false, None, None);
         let events = engine.eval("events.join(',')").unwrap().as_string().unwrap().to_std_string_escaped();
         assert_eq!(events, "inner:until-found:until-found:false:true:true:false,outer:false:until-found:true:true:true:false,false:false:true");
+    }
+
+    #[test]
+    fn committed_script_fragment_does_not_retry_an_aborted_reveal() {
+        let mut doc = donnatella_html::parse_document(
+            "<details id=outer><div id=parent hidden=until-found>
+             <div id=inner hidden=until-found><span id=target>Target</span></div></div></details>",
+        );
+        let url = "https://example.test/";
+        let destination = "https://example.test/#target";
+        doc.set_url(Some(url.into()));
+        let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            const outer = document.getElementById("outer");
+            const container = document.getElementById("parent");
+            const inner = document.getElementById("inner");
+            let matches = [];
+            container.onbeforematch = event => matches.push(event.target.id);
+            inner.onbeforematch = () => { inner.hidden = true; };
+            location.hash = "target";
+        "#).unwrap();
+        assert!(engine.take_navigation_request().is_some());
+        commit_tab_fragment(&mut engine, url, destination, false, None, None);
+        let observed = engine.eval(r#"[matches.join(','), inner.hidden, container.hidden, outer.open].join(':')"#)
+            .unwrap().as_string().unwrap().to_std_string_escaped();
+        assert_eq!(observed, "inner:true:until-found:false");
+    }
+
+    #[test]
+    fn intervening_fragment_traversal_clears_a_scripted_reveal() {
+        let url = "https://example.test/";
+        let destination = "https://example.test/#target";
+        let mut doc = donnatella_html::parse_document("<div id=target hidden=until-found>Target</div>");
+        doc.set_url(Some(url.into()));
+        let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            location.hash = "target";
+            document.getElementById("target").hidden = "until-found";
+        "#).unwrap();
+        assert!(engine.take_navigation_request().is_some());
+        commit_tab_fragment(&mut engine, destination, url, true, None, None);
+        commit_tab_fragment(&mut engine, url, destination, false, None, None);
+        let target = engine.host.doc.borrow().get_element_by_id("target").unwrap();
+        assert!(!engine.host.doc.borrow().has_attribute(target, "hidden"));
     }
 
     #[test]

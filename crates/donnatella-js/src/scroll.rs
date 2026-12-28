@@ -235,6 +235,16 @@ impl JsEngine {
         reveal_fragment_ancestors(&self.host, url, &mut self.ctx)
     }
 
+    pub fn reveal_committed_fragment_ancestors(&mut self, url: &str, reveal: bool) -> JsResult<Option<NodeId>> {
+        // A Location hash assignment already ran the reveal, including any
+        // decision to stop after a beforematch listener changed the document.
+        let scripted = self.host.scripted_fragment_reveal.take();
+        if !reveal || scripted.as_deref() == Some(url) {
+            return Ok(None);
+        }
+        self.reveal_fragment_ancestors(url)
+    }
+
     pub fn history_element_scroll(&self) -> Vec<(NodeId, [f64; 2])> {
         self.host.history_element_scroll()
     }
