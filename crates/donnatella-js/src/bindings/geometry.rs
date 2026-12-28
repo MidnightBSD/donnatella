@@ -73,6 +73,24 @@ pub(super) fn client_height(
     )
 }
 
+pub(super) fn client_left(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
+    whole(measured(cap).filter(|b| b.display.is_some()).map_or(0.0, |b| b.unzoomed(b.border[3])))
+}
+
+pub(super) fn client_top(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    _: &mut Context,
+) -> JsResult<JsValue> {
+    whole(measured(cap).filter(|b| b.display.is_some()).map_or(0.0, |b| b.unzoomed(b.border[0])))
+}
+
 /// The nearest positioned ancestor, else the body.
 fn containing_element(cap: &ElCap) -> Option<donnatella_dom::NodeId> {
     let boxes = cap.host.element_boxes();

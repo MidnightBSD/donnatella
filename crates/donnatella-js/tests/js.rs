@@ -2103,11 +2103,11 @@ fn scripts_measure_the_laid_out_page() {
         v.to_string(&mut e.ctx).unwrap().to_std_string_escaped()
     };
     read("var a = document.getElementById('a'), b = document.getElementById('b')");
-    assert_eq!(read("[a.offsetWidth, a.offsetHeight, a.clientWidth, a.offsetLeft, b.offsetWidth]"), "130,80,120,7,600");
+    assert_eq!(read("[a.offsetWidth, a.offsetHeight, a.clientWidth, a.clientLeft, a.clientTop, a.offsetLeft, b.offsetWidth]"), "130,80,120,5,5,7,600");
     assert_eq!(read("var s = getComputedStyle(a); [s.width, s.getPropertyValue('padding-left'), s.display]"), "100px,10px,block");
     assert_eq!(read("[window.innerWidth, innerHeight, document.documentElement.clientWidth]"), "600,400,600");
     assert_eq!(read("a.style.width = '200px'; a.getBoundingClientRect().width"), "230");
-    assert_eq!(read("a.style.display = 'none'; [a.offsetWidth, a.getClientRects().length]"), "0,0");
+    assert_eq!(read("a.style.display = 'none'; [a.offsetWidth, a.clientLeft, a.clientTop, a.getClientRects().length]"), "0,0,0,0");
 }
 
 #[test]

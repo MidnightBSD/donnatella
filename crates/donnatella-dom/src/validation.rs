@@ -298,7 +298,8 @@ impl Document {
         text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    pub(crate) fn select_display_size(&self, select: NodeId) -> usize {
+    /// The effective HTML display size, using the defaults for a missing or zero size.
+    pub fn select_display_size(&self, select: NodeId) -> usize {
         if let Some(size) = self.get_attribute(select, "size") {
             let size = size.trim_start_matches(|c: char| c.is_ascii_whitespace());
             let size = size.strip_prefix('+').unwrap_or(size);

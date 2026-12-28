@@ -145,7 +145,7 @@ impl ComputedStyle {
     }
 }
 
-const BOX_PSEUDOS: [PseudoElement; 9] = [
+const BOX_PSEUDOS: [PseudoElement; 10] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -154,6 +154,7 @@ const BOX_PSEUDOS: [PseudoElement; 9] = [
     PseudoElement::DetailsContentBefore,
     PseudoElement::DetailsContentAfter,
     PseudoElement::FileSelectorButton,
+    PseudoElement::Checkmark,
     PseudoElement::Placeholder,
 ];
 

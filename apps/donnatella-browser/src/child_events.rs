@@ -491,7 +491,11 @@ impl State {
             self.range_drag = start_range_drag(&mut doc, &mut self.forms, node, press.position,
                 press.position, press.thumb_radius).map(|drag| (press.id, drag));
         }
-        let action = activate_control(&mut doc, &mut self.forms, node, coordinates, click.checkable_default);
+        let action = if doc.is_html_element(node, "select") && engine.is_base_select_listbox(node) {
+            crate::activate_base_listbox(&mut doc, &mut self.forms, node, hit)
+        } else {
+            activate_control(&mut doc, &mut self.forms, node, coordinates, click.checkable_default)
+        };
         Some(Effect::Control(action))
     }
 
@@ -614,7 +618,7 @@ impl State {
         }
         let previous = text.then(|| self.forms.current_value(&doc, node));
         let action = frames::form_control(&doc, node)
-            .then(|| child_key_default(&mut doc, &mut self.forms, node, key, range_start))
+            .then(|| child_key_default(&mut doc, &mut self.forms, node, key, range_start, false))
             .flatten();
         let changed = previous.is_some_and(|value| value != self.forms.current_value(&doc, node));
         let effect = action
@@ -659,6 +663,53 @@ pub(crate) fn key_value(key: Key) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_select_listbox_activates_live_options_in_a_scripted_child() {
+        let doc = donnatella_html::parse(r#"
+            <style>select { appearance: base-select }</style>
+            <select id="list" multiple>
+              <option id="one"><span id="rich">One</span></option>
+              <option id="two">Two</option>
+              <optgroup label="Disabled" disabled><option id="disabled">Disabled</option></optgroup>
+            </select>
+        "#);
+        let list = doc.get_element_by_id("list").unwrap();
+        let rich = doc.get_element_by_id("rich").unwrap();
+        let two = doc.get_element_by_id("two").unwrap();
+        let disabled = doc.get_element_by_id("disabled").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        let click = |hit| Action::Click {
+            hit, focus: Some(list), input: PointerClick::default(), coordinates: (0, 0),
+            range: None, nested_fragment: None, caret: None,
+        };
+        engine.eval(r#"
+            var list = document.getElementById('list'), one = list.options[0], two = list.options[1], edits = [];
+            for (const type of ['input', 'change']) {
+                list.addEventListener(type, e => edits.push(type + ':' + list.selectedOptions.length + ':' + e.isTrusted));
+            }
+            var cancel = e => e.preventDefault();
+            two.addEventListener('click', cancel);
+        "#).unwrap();
+        let first = state.interact(&mut engine, click(rich));
+        assert!(matches!(first.effect, Effect::Control(ControlAction::Refresh)));
+        state.interact(&mut engine, click(two));
+        assert!(engine.eval("one.selected && !two.selected && edits.length === 2").unwrap().to_boolean());
+        engine.eval("two.removeEventListener('click', cancel)").unwrap();
+        state.interact(&mut engine, click(two));
+        state.interact(&mut engine, click(rich));
+        state.interact(&mut engine, click(disabled));
+        assert!(engine.eval(r#"
+            !one.selected && two.selected && list.selectedOptions.length === 1 &&
+            edits.join(',') === 'input:1:true,change:1:true,input:2:true,change:2:true,input:1:true,change:1:true'
+        "#).unwrap().to_boolean());
+
+        engine.eval("two.onclick = () => list.style.appearance = 'auto'").unwrap();
+        let native = state.interact(&mut engine, click(two));
+        assert!(matches!(native.effect, Effect::Control(ControlAction::Select { .. })));
+        assert!(engine.eval("list.options[1] === two && two.selected && edits.length === 6").unwrap().to_boolean());
+    }
 
     #[test]
     fn selected_files_validate_submit_and_clear_in_a_scripted_child() {

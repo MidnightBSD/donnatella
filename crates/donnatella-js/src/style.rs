@@ -251,6 +251,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
             .map_or_else(|| "auto".into(), |ratio| ratio.to_string());
     }
     let initial_keyword = match name {
+        "appearance" => Some("none"),
         "ruby-align" => Some("space-around"),
         "float" => Some("none"),
         "vertical-align" => Some("baseline"),

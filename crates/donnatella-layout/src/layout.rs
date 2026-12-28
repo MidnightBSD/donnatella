@@ -160,11 +160,33 @@ struct Trial {
     outer_height: f64,
 }
 
-fn number_boxes(node: &mut BoxNode, count: &mut usize) {
+fn prepare_boxes(node: &mut BoxNode, count: &mut usize, layout: &Layout) {
+    use crate::box_tree::BaseSelectSizing;
+    if let Some(sizing) = node.base_select_sizing {
+        let line = layout.line_height_px(&node.props);
+        let props = &mut node.props;
+        match sizing {
+            BaseSelectSizing::Listbox { rows, horizontal } => {
+                let (size, auto) = if horizontal {
+                    (&mut props.height, props.height_auto)
+                } else {
+                    (&mut props.width, props.width_auto)
+                };
+                if !auto {
+                    size.get_or_insert(Length::Px(line.max(24.0) * rows.min(u32::MAX as usize) as f64));
+                }
+            }
+            BaseSelectSizing::Option { horizontal } | BaseSelectSizing::Legend { horizontal } => {
+                let minimum = if horizontal { &mut props.min_height } else { &mut props.min_width };
+                let pixels = if matches!(sizing, BaseSelectSizing::Legend { .. }) { line } else { line.max(24.0) };
+                minimum.get_or_insert(Length::Px(pixels));
+            }
+        }
+    }
     *count += 1;
     node.measure_id = *count;
     for child in &mut node.children {
-        number_boxes(child, count);
+        prepare_boxes(child, count, layout);
     }
 }
 
@@ -229,7 +251,7 @@ impl<'a> Layout<'a> {
         self.viewport_width.set(viewport_width);
         self.viewport_height.set(viewport_height);
         self.measured.borrow_mut().clear();
-        number_boxes(&mut tree.root, &mut 0);
+        prepare_boxes(&mut tree.root, &mut 0, self);
         let top_layer_start = tree.root.children.iter()
             .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Popover | DialogBox::Backdrop)))
             .unwrap_or(tree.root.children.len());

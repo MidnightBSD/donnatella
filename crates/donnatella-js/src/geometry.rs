@@ -50,6 +50,7 @@ pub(crate) struct ElementBox {
     pub border: [f64; 4],
     /// `None` for inline elements, which have no box of their own.
     pub display: Option<Display>,
+    pub(crate) base_select_listbox: bool,
     pub positioned: bool,
     pub border_box: bool,
     pub iframe_zoom: Option<f64>,
@@ -190,6 +191,11 @@ impl Geometry {
 }
 
 impl crate::JsEngine {
+    /// Whether the current layout puts this select's options in the page.
+    pub fn is_base_select_listbox(&self, node: NodeId) -> bool {
+        self.host.element_box(node).is_some_and(|element| element.base_select_listbox)
+    }
+
     /// Let scripts measure the current page once more, even if they have used
     /// up their time for layouts. For front ends about to take a snapshot.
     pub fn allow_layout(&self) {
@@ -732,6 +738,7 @@ fn collect(
         padding: std::array::from_fn(|i| px(&props.padding[i])),
         border: std::array::from_fn(|i| px(&props.border_width[i])),
         display: Some(props.display),
+        base_select_listbox: node.is_base_select_listbox(),
         positioned: props.position != Position::Static,
         border_box: props.box_sizing == BoxSizing::BorderBox,
         iframe_zoom: (props.iframe_zoom != 1.0).then_some(props.iframe_zoom),

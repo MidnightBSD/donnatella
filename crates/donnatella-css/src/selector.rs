@@ -120,6 +120,7 @@ pub enum PseudoElement {
     DetailsContentBefore,
     DetailsContentAfter,
     FileSelectorButton,
+    Checkmark,
     Placeholder,
     Cue,
     CueRegion,
@@ -312,7 +313,7 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
         return Err(SelectorError("empty compound".into()));
     };
     if ancestors.iter().any(|compound| compound.slotted.is_some() || compound.pseudo_element.as_ref()
-        .is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Placeholder) || pe.is_webvtt() || pe.is_details_content()))
+        .is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::Placeholder) || pe.is_webvtt() || pe.is_details_content()))
     {
         return Err(SelectorError("pseudo-element must end the selector".into()));
     }
@@ -410,8 +411,8 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                             return Err(SelectorError("invalid ::details-content pseudo-element chain".into())),
                         (_, next) => next,
                     };
-                    if matches!(c.pseudo_element, Some(PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Placeholder))
-                        || (c.pseudo_element.is_some() && matches!(pseudo, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Placeholder))
+                    if matches!(c.pseudo_element, Some(PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::Placeholder))
+                        || (c.pseudo_element.is_some() && matches!(pseudo, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::Placeholder))
                     {
                         return Err(SelectorError("invalid pseudo-element chain".into()));
                     }
@@ -421,7 +422,7 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                     if let Some(Token::Ident(name)) = p.peek() {
                         match name.to_ascii_lowercase().as_str() {
                             "before" | "after" | "first-line" | "first-letter" => {
-                                if c.pseudo_element.as_ref().is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Placeholder) || pe.is_details_content()) {
+                                if c.pseudo_element.as_ref().is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::Placeholder) || pe.is_details_content()) {
                                     return Err(SelectorError("invalid pseudo-element chain".into()));
                                 }
                                 c.pseudo_element = Some(parse_pseudo_element(p)?);
@@ -581,6 +582,7 @@ fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorErro
             "backdrop" => Ok(PseudoElement::Backdrop),
             "details-content" => Ok(PseudoElement::DetailsContent),
             "file-selector-button" => Ok(PseudoElement::FileSelectorButton),
+            "checkmark" => Ok(PseudoElement::Checkmark),
             "placeholder" => Ok(PseudoElement::Placeholder),
             other => Err(SelectorError(format!("unknown pseudo-element ::{}", other))),
         },

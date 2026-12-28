@@ -152,7 +152,8 @@ Supported:
 Gaps:
 
 - No drag selection, vertical caret movement, or clipboard editing. No selection in static child previews. Editing an explicit selection that splits a surrogate pair yields U+FFFD.
-- Customizable (rich) picker rendering is not implemented.
+- `appearance: base-select` (also `base`) renders in-page listboxes for selects with a display size above one. Options, optgroups, legends and separators participate in layout with their own CSS boxes. Group and option labels, rich option descendants, scrollports, and the `::checkmark` pseudo-element are supported. Direct pointer activation changes live selection and dispatches `input` and `change`. Disabled choices are skipped, and appearance changes preserve option identity and selection.
+- Customizable dropdown picker rendering and listbox-specific option focus, keyboard navigation and typeahead remain open.
 - HTML5 `<select>` parsing follows the current standard, so four tentative WPT cases expecting `<input>` to stay inside a select fail.
 - Native drag-and-drop and clipboard integration for `DataTransfer` are missing.
 - Activation does not propagate between browsing contexts.

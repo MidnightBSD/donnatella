@@ -953,6 +953,8 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
             ("offsetParent", geometry::offset_parent),
             ("clientWidth", geometry::client_width),
             ("clientHeight", geometry::client_height),
+            ("clientLeft", geometry::client_left),
+            ("clientTop", geometry::client_top),
             ("scrollWidth", geometry::scroll_width),
             ("scrollHeight", geometry::scroll_height),
         ] {

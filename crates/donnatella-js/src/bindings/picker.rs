@@ -38,7 +38,7 @@ pub(super) fn install(prototype: &JsObject, interface: Interface, ctx: &mut Cont
             return Err(crate::dom_exception::new_error(name, message, ctx));
         }
         host.activation_time.set(None);
-        if supports_picker {
+        if supports_picker && !(select && host.element_box(node).is_some_and(|element| element.base_select_listbox)) {
             host.picker_request.set(Some(node));
         }
         Ok(JsValue::undefined())

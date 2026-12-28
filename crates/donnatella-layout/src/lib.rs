@@ -145,6 +145,9 @@ input[type=file i]::file-selector-button { padding: 2px 6px; margin-inline-end: 
 textarea { padding: 3px; border: 1px solid #757575; white-space: pre-wrap }
 input::placeholder, textarea::placeholder { color: #999 }
 slot { display: contents }
+select { appearance: auto }
+option::checkmark { content: "✓"; display: inline-block }
+option:not(:checked)::checkmark { visibility: hidden }
 selectedcontent > option:not(:checked) { display: none }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
 audio:not([controls]), source, track { display: none }

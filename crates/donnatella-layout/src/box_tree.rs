@@ -1531,6 +1531,7 @@ pub struct BoxNode {
     /// Focused text selection as UTF-8 byte offsets in the painted label.
     pub control_text_selection: Option<[usize; 2]>,
     pub control_appearance: ControlAppearance,
+    pub(crate) base_select_sizing: Option<BaseSelectSizing>,
     pub control_placeholder_style: Option<Box<ControlPlaceholderStyle>>,
     pub gauge: Option<GaugeAppearance>,
     /// the element currently has focus (browser sets the `focused`
@@ -1692,6 +1693,7 @@ impl BoxNode {
             control_label: None,
             control_text_selection: None,
             control_appearance: ControlAppearance::default(),
+            base_select_sizing: None,
             control_placeholder_style: None,
             gauge: None,
             focused: false,
@@ -3402,6 +3404,70 @@ fn positive_control_attr(doc: &Document, control: NodeId, name: &str, default: u
         .unwrap_or(default)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BaseSelectSizing {
+    Listbox { rows: usize, horizontal: bool },
+    Option { horizontal: bool },
+    Legend { horizontal: bool },
+}
+
+impl BoxNode {
+    /// Whether this select renders its options as in-page boxes.
+    pub fn is_base_select_listbox(&self) -> bool {
+        matches!(self.base_select_sizing, Some(BaseSelectSizing::Listbox { .. }))
+    }
+}
+
+fn base_select_listbox_rows(doc: &Document, node: NodeId, style: &ComputedStyle) -> Option<usize> {
+    if !doc.is_html_element(node, "select") || !style.get("appearance")
+        .is_some_and(|value| value.eq_ignore_ascii_case("base-select") || value.eq_ignore_ascii_case("base"))
+    {
+        return None;
+    }
+    let rows = doc.select_display_size(node);
+    (rows > 1).then_some(rows)
+}
+
+fn base_listbox_item_owner(
+    doc: &Document,
+    node: NodeId,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+) -> Option<NodeId> {
+    let mut parent = doc.parent(node);
+    while let Some(ancestor) = parent {
+        match doc.element_name(ancestor).filter(|_| doc.element_namespace(ancestor) == Some(&donnatella_dom::Namespace::Html)) {
+            Some("select") => {
+                return base_select_listbox_rows(doc, ancestor, styles.get(&ancestor)?)
+                    .map(|_| ancestor);
+            }
+            Some("option" | "selectedcontent" | "datalist" | "button") => return None,
+            _ => parent = doc.parent(ancestor),
+        }
+    }
+    None
+}
+
+fn listbox_legend(doc: &Document, group: NodeId) -> Option<NodeId> {
+    doc.children(group).iter().copied()
+        .find(|&child| doc.is_element(child))
+        .filter(|&child| doc.is_html_element(child, "legend"))
+}
+
+fn listbox_inline_padding(props: &mut ResolvedProps, style: &ComputedStyle) {
+    let sides = if props.writing_mode == WritingMode::HorizontalTb {
+        [(1, "padding-right"), (3, "padding-left")]
+    } else {
+        [(0, "padding-top"), (2, "padding-bottom")]
+    };
+    if style.get("padding").is_none() {
+        for (side, property) in sides {
+            if style.get(property).is_none() {
+                props.padding[side] = Length::Em(0.5);
+            }
+        }
+    }
+}
+
 fn is_control_disabled(doc: &Document, control: NodeId) -> bool {
     if doc.has_attribute(control, "disabled") {
         return true;
@@ -3843,6 +3909,60 @@ fn build_children_with(
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
+                let base_rows = base_select_listbox_rows(doc, child, &style);
+                let listbox_owner = match doc.element_name(child).filter(|_| doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)) {
+                    Some("option" | "optgroup" | "legend" | "hr") => base_listbox_item_owner(doc, child, styles),
+                    _ => None,
+                };
+                let list_option = listbox_owner.is_some() && doc.is_html_element(child, "option");
+                let list_group = listbox_owner.is_some() && doc.is_html_element(child, "optgroup");
+                let list_legend = listbox_owner.is_some() && doc.is_html_element(child, "legend")
+                    && doc.parent(child).is_some_and(|group| doc.is_html_element(group, "optgroup")
+                        && listbox_legend(doc, group) == Some(child));
+                let horizontal = props.writing_mode == WritingMode::HorizontalTb;
+                if base_rows.is_some() {
+                    if style.get("overflow").is_none() {
+                        for (axis, property) in ["overflow-x", "overflow-y"].into_iter().enumerate() {
+                            if style.get(property).is_none() {
+                                props.overflow[axis] = Overflow::Auto;
+                            }
+                        }
+                    }
+                    if !props.border_declared {
+                        props.border_width = [Length::Px(1.0); 4];
+                        props.border_style = [BorderStyle::Solid; 4];
+                        props.border_color = [props.color; 4];
+                    }
+                    if doc.form_control_disabled(child) {
+                        props.color.a *= 0.5;
+                    }
+                } else if list_option {
+                    if style.get("display").is_none() { props.display = Display::Flex; }
+                    if style.get("align-items").is_none() { props.align_items = AlignItems::Center; }
+                    if style.get("gap").is_none() && style.get("column-gap").is_none() {
+                        props.gap[1] = Length::Em(0.5);
+                    }
+                    if style.get("white-space").is_none() { props.white_space = WhiteSpace::Nowrap; }
+                    let min_inline = if horizontal { &mut props.min_width } else { &mut props.min_height };
+                    min_inline.get_or_insert(Length::Px(24.0));
+                    listbox_inline_padding(&mut props, &style);
+                    if doc.form_control_disabled(child)
+                        && !listbox_owner.is_some_and(|select| doc.form_control_disabled(select))
+                    {
+                        props.color.a *= 0.5;
+                    }
+                } else if list_group || list_legend {
+                    if style.get("display").is_none() { props.display = Display::Block; }
+                    if list_legend {
+                        if style.get("font-weight").is_none() { props.font.weight = 700; }
+                        if doc.parent(child).is_some_and(|group| doc.has_attribute(group, "disabled"))
+                            && !listbox_owner.is_some_and(|select| doc.form_control_disabled(select))
+                        {
+                            props.color.a *= 0.5;
+                        }
+                        listbox_inline_padding(&mut props, &style);
+                    }
+                }
                 props.html_align_hint = table_horizontal_alignment(doc, child);
                 set_table_character_hints(&mut props, doc, child);
                 if doc.is_legacy_xhtml_isindex(child) {
@@ -3920,7 +4040,7 @@ fn build_children_with(
                 if embed && (display_contents || doc.embed_represents_nothing(child)) {
                     continue;
                 }
-                if display_contents && !REPLACED.contains(&name.as_str())
+                if display_contents && (base_rows.is_some() || !REPLACED.contains(&name.as_str()))
                     && !(doc.is_html_element(child, "object") && images.objects.contains(&child))
                 {
                     if is_gauge {
@@ -3946,7 +4066,7 @@ fn build_children_with(
                     && doc.children(child).iter().any(|node| {
                         styles.get(node).is_some_and(|style| style.get("display") != Some("none"))
                     });
-                let kind = if inline_svg || loaded_object || (!rich_button && REPLACED.contains(&name.as_str())
+                let kind = if inline_svg || loaded_object || (!rich_button && base_rows.is_none() && REPLACED.contains(&name.as_str())
                     && (!canvas || doc.scripting_enabled) && text_fallback.is_none())
                 {
                     BoxKind::Replaced
@@ -3960,7 +4080,8 @@ fn build_children_with(
                         _ => BoxKind::Inline,
                     }
                 };
-                let has_children = !is_gauge && !inline_svg && !embed && matches!(
+                let native_select = base_rows.is_none() && doc.is_html_element(child, "select");
+                let has_children = !is_gauge && !inline_svg && !embed && !native_select && matches!(
                     kind,
                     BoxKind::Block
                         | BoxKind::Inline
@@ -3975,6 +4096,16 @@ fn build_children_with(
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                b.base_select_sizing = if let Some(rows) = base_rows {
+                    b.focused = doc.has_attribute(child, "focused") && !doc.form_control_disabled(child);
+                    Some(BaseSelectSizing::Listbox { rows, horizontal })
+                } else if list_option {
+                    Some(BaseSelectSizing::Option { horizontal })
+                } else if list_legend {
+                    Some(BaseSelectSizing::Legend { horizontal })
+                } else {
+                    None
+                };
                 if rich_button {
                     b.button = true;
                     button_defaults(&mut b.props, &style);
@@ -4192,7 +4323,11 @@ fn build_children_with(
                         b.outside_marker = marker.map(Box::new);
                     }
                 }
-                if has_children {
+                if let Some(label) = list_option.then(|| doc.get_attribute(child, "label"))
+                    .flatten().filter(|label| !label.is_empty())
+                {
+                    b.children.push(inline_text(child, label, &b.props, b.props.font.clone(), b.props.color));
+                } else if has_children {
                     b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles, legacy_basefonts, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some());
                 }
                 if let Some(alt) = text_fallback {
@@ -4200,10 +4335,40 @@ fn build_children_with(
                     text.text = alt.to_owned();
                     b.children = vec![text];
                 }
+                if list_group && listbox_legend(doc, child).is_none() {
+                    if let Some(label) = doc.get_attribute(child, "label").filter(|label| !label.is_empty()) {
+                        let mut props = ResolvedProps {
+                            display: Display::Block, font: b.props.font.clone(), color: b.props.color,
+                            line_height: b.props.line_height, visibility: b.props.visibility,
+                            ..Default::default()
+                        };
+                        props.font.weight = 700;
+                        listbox_inline_padding(&mut props, &ComputedStyle::default());
+                        if doc.has_attribute(child, "disabled")
+                            && !listbox_owner.is_some_and(|select| doc.form_control_disabled(select))
+                        {
+                            props.color.a *= 0.5;
+                        }
+                        let mut group_label = BoxNode::new(BoxKind::Block, None, props);
+                        group_label.base_select_sizing = Some(BaseSelectSizing::Legend { horizontal });
+                        let label = inline_text(child, label, &group_label.props, group_label.props.font.clone(), group_label.props.color);
+                        group_label.children = group_inline_runs(vec![label], &group_label.props);
+                        b.children.insert(0, group_label);
+                    }
+                }
                 // Group generated and ordinary inline children together in
                 // their document order, including the initial inside marker.
                 if let Some(before) = generated_box(child, PseudoElement::Before, &b.props, pseudo, counters) {
                     b.children.insert(0, before);
+                }
+                if list_option {
+                    if let Some(mut mark) = generated_box(child, PseudoElement::Checkmark, &b.props, pseudo, counters) {
+                        for text in &mut mark.children {
+                            text.props.visibility = mark.props.visibility;
+                        }
+                        mark.children = fixup_children(mark.children, mark.props.display, &mark.props);
+                        b.children.insert(0, mark);
+                    }
                 }
                 if let Some(after) = generated_box(child, PseudoElement::After, &b.props, pseudo, counters) {
                     b.children.push(after);

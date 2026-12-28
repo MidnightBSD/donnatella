@@ -224,6 +224,7 @@ enum InboxMsg {
         canceled: bool,
         label_control: Option<NodeId>,
         checkable_default: Option<NodeId>,
+        base_listbox: Option<bool>,
         text_key: Option<bool>,
         submission: Option<(Option<NodeId>, ControlAction)>,
     },
@@ -1041,7 +1042,7 @@ fn build_ui(app: &Application) {
                             repaint_page(&tab.page);
                         }
                     }
-                    InboxMsg::Activated { tab_id, navigation, activation, canceled, label_control, checkable_default, text_key, submission } => {
+                    InboxMsg::Activated { tab_id, navigation, activation, canceled, label_control, checkable_default, base_listbox, text_key, submission } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
@@ -1071,7 +1072,7 @@ fn build_ui(app: &Application) {
                         }
                         match activation {
                             Activation::Click { hit, x, y, pointer, .. } => {
-                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, &url_entry, &status);
+                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, base_listbox, &url_entry, &status);
                             }
                             Activation::MapClick(click) => {
                                 click_map_default(&tab.page, &tab.webview, click, &url_entry, &status);
@@ -3003,8 +3004,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let canceled = canceled || picker.is_some_and(|node| {
                             page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, activated.label_control, node)
                         });
+                        let base_listbox = match activation {
+                            Activation::Click { hit, .. } if !canceled => {
+                                let select = {
+                                    let doc = engine.host.doc.borrow();
+                                    page_runtime::click_control(&doc, hit, activated.label_control)
+                                        .filter(|&node| doc.is_html_element(node, "select"))
+                                };
+                                select.map(|node| engine.is_base_select_listbox(node))
+                            }
+                            _ => None,
+                        };
                         inbox().lock().unwrap().push(InboxMsg::Activated {
-                            tab_id, navigation, activation, canceled,
+                            tab_id, navigation, activation, canceled, base_listbox,
                             label_control: activated.label_control,
                             checkable_default: activated.checkable_default, text_key, submission,
                         });
@@ -4721,6 +4733,19 @@ fn color_picker_action(doc: &Document, node: NodeId) -> Option<ControlAction> {
     Some(ControlAction::ColorPicker { node, color, alpha: doc.has_attribute(node, "alpha") })
 }
 
+fn activate_base_listbox(doc: &mut Document, state: &mut FormState, select: NodeId, hit: NodeId) -> ControlAction {
+    if is_disabled(doc, select) {
+        return ControlAction::None;
+    }
+    state.focus_control(doc, select);
+    if let Some(option) = ancestor_element(doc, hit, "option") {
+        state.apply_to_snapshot(doc, doc.scripting_enabled);
+        let active = !doc.has_attribute(select, "multiple") || !doc.option_selected(option);
+        state.select(doc, select, option, active);
+    }
+    ControlAction::Refresh
+}
+
 fn activate_control(
     doc: &mut Document,
     state: &mut FormState,
@@ -4925,6 +4950,8 @@ fn activate_focused_default(tab: &Tab, path: &[usize], checkable_default: Option
             return Some((link_action(doc, node, image_map::link_url(doc, href)), None));
         }
         let rect = control_rect(&tab.page, node);
+        let base_listbox = doc.is_html_element(node, "select")
+            && with_control_box(&tab.page, node, donnatella_layout::BoxNode::is_base_select_listbox).unwrap_or(false);
         let mut state = tab.page.borrow_mut();
         let details = doc.summary_details(node).or_else(|| {
             (doc.is_html_element(node, "details") && doc.details_summary(node).is_none()).then_some(node)
@@ -4932,6 +4959,8 @@ fn activate_focused_default(tab: &Tab, path: &[usize], checkable_default: Option
         let action = if let Some(details) = details {
             state.forms.toggle_disclosure(doc, node, details);
             ControlAction::Refresh
+        } else if base_listbox {
+            activate_base_listbox(doc, &mut state.forms, node, node)
         } else {
             activate_control(doc, &mut state.forms, node, (0, 0), checkable_default)
         };
@@ -6806,12 +6835,14 @@ fn child_control_key(page: &Rc<RefCell<PageState>>, focus: frames::Focus, key: g
     if doc.is_input_type(node, "range") {
         frame.forms.apply_to_snapshot(&mut doc, false);
     }
-    let action = child_key_default(&mut doc, &mut frame.forms, node, key, range_start);
+    let base_listbox = control_box(&frame.tree.root, node)
+        .is_some_and(donnatella_layout::BoxNode::is_base_select_listbox);
+    let action = child_key_default(&mut doc, &mut frame.forms, node, key, range_start, base_listbox);
     frame.forms.focus = None;
     action
 }
 
-fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, key: gtk4::gdk::Key, range_start: PhysicalSide) -> Option<ControlAction> {
+fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, key: gtk4::gdk::Key, range_start: PhysicalSide, base_listbox: bool) -> Option<ControlAction> {
     use gtk4::gdk::Key;
     if doc.is_input_type(node, "range") && !is_disabled(doc, node) {
         if let Some(edit) = range_key_edit(key, range_start) {
@@ -6834,6 +6865,7 @@ fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, ke
             ControlAction::Refresh
         }
         Key::Return | Key::KP_Enter if text => implicit_form_action(doc, forms, node),
+        Key::Return | Key::KP_Enter | Key::space if base_listbox => activate_base_listbox(doc, forms, node, node),
         Key::Return | Key::KP_Enter => activate_control(doc, forms, node, (0, 0), None),
         Key::space if !text => activate_control(doc, forms, node, (0, 0), None),
         Key::BackSpace if text => {
@@ -6857,7 +6889,10 @@ fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64,
     }
     let frame = state.child(focus.node())?;
     let (node, coordinates) = frame.control_at(x, y)?;
-    let range = (frame.hit_at(x, y) == Some(node))
+    let hit = frame.hit_at(x, y)?;
+    let base_listbox = control_box(&frame.tree.root, node)
+        .is_some_and(donnatella_layout::BoxNode::is_base_select_listbox);
+    let range = (hit == node)
         .then(|| frame.range_position_at(node, [x, y])).flatten();
     state.select_element(focus.node(), node);
     let frame = state.child_mut(focus.node())?;
@@ -6866,7 +6901,11 @@ fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64,
         frame.forms.apply_to_snapshot(&mut doc, false);
         start_range_drag(&mut doc, &mut frame.forms, node, position, position, radius)
     });
-    let action = activate_control(&mut doc, &mut frame.forms, node, coordinates, None);
+    let action = if base_listbox {
+        activate_base_listbox(&mut doc, &mut frame.forms, node, hit)
+    } else {
+        activate_control(&mut doc, &mut frame.forms, node, coordinates, None)
+    };
     frame.forms.focus = None;
     let child = drag.map(|drag| ChildRangePointer {
         source: focus, node, token: frame.document_token.clone(), local: Some(drag),
@@ -7337,7 +7376,7 @@ fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
             };
             let input = viewport_click(page, x, y, input);
             if !offer_to_page(page, Activation::Click { hit, x, y, pointer, input }) {
-                click_default(page, widget, hit, (x, y), pointer, None, None, url_entry, status);
+                click_default(page, widget, hit, (x, y), pointer, None, None, None, url_entry, status);
             }
         }
         LinkPress::MapArea(area) => {
@@ -7473,7 +7512,7 @@ fn handle_click(
     }
     let input = viewport_click(page, x, y, input);
     if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer, input }) {
-        click_default(page, widget, hit, (x, y), pointer, None, None, url_entry, status);
+        click_default(page, widget, hit, (x, y), pointer, None, None, None, url_entry, status);
     }
 }
 
@@ -7509,6 +7548,7 @@ fn click_default(
     pointer: u64,
     label_control: Option<NodeId>,
     checkable_default: Option<NodeId>,
+    base_listbox: Option<bool>,
     url_entry: &Entry,
     status: &Label,
 ) {
@@ -7563,6 +7603,11 @@ fn click_default(
             return ControlAction::None;
         }
         if let Some(control) = page_runtime::click_control(doc, hit, label_control) {
+            if doc.is_html_element(control, "select") && base_listbox.unwrap_or_else(|| {
+                with_control_box(page, control, donnatella_layout::BoxNode::is_base_select_listbox).unwrap_or(false)
+            }) {
+                return activate_base_listbox(doc, &mut page.borrow_mut().forms, control, hit);
+            }
             let image_coordinates = if label_control.is_some() {
                 (0, 0)
             } else {

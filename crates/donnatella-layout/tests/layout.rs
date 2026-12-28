@@ -5435,3 +5435,48 @@ fn writing_mode_preserves_orientation_and_inheritance() {
         assert_eq!(b.props.writing_mode.is_vertical(), expected != WritingMode::HorizontalTb, "{id}");
     }
 }
+
+
+#[test]
+fn base_select_listboxes_lay_out_real_options_groups_and_rich_content() {
+    let doc = donnatella_html::parse(r#"
+        <!doctype html><select id="list" size="2">
+          <option id="one" selected><span id="rich">First</span></option>
+          <optgroup id="group" label="Group"><option id="two">Second</option></optgroup>
+          <option id="three">Third</option>
+        </select>
+        <select id="multiple" multiple><option>One</option></select>
+        <select id="native" size="2"><option id="native-option">Native</option></select>
+        <select id="dropdown"><option id="dropdown-option">Dropdown</option></select>
+        <select id="multiple-dropdown" multiple size="1"><option id="popup-option">Popup</option></select>
+    "#);
+    let css = "body { margin: 0 } select:not(#native) { appearance: base-select }
+               #list { width: 140px } #two { min-block-size: 35px }";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let box_for = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node))
+    };
+    let list = box_for("list").unwrap();
+    let first = box_for("one").unwrap();
+    let group = box_for("group").unwrap();
+    let second = box_for("two").unwrap();
+    let third = box_for("three").unwrap();
+    assert!(list.is_base_select_listbox());
+    assert_eq!((list.width, list.height), (142.0, 50.0));
+    assert_eq!((first.x, first.y, first.width, first.height), (list.x + 1.0, list.y + 1.0, 140.0, 24.0));
+    assert_eq!(group.y, first.y + first.height);
+    assert_eq!(second.x, group.x);
+    assert_eq!(second.width, group.width);
+    assert!(second.y > group.y);
+    assert_eq!(second.height, 35.0);
+    assert_eq!(third.y, group.y + group.height);
+    assert!(find(first, &|b| b.element == doc.get_element_by_id("rich")).is_some());
+    assert_eq!(donnatella_layout::hit_test_visible_overflow(&tree.root, first.x + 1.0, first.y + 1.0), first.element);
+    assert_ne!(donnatella_layout::hit_test_visible_overflow(&tree.root, third.x + 1.0, third.y + 1.0), third.element);
+    assert_eq!(box_for("multiple").unwrap().height, 98.0);
+    for (select, option) in [("native", "native-option"), ("dropdown", "dropdown-option"), ("multiple-dropdown", "popup-option")] {
+        assert_eq!(box_for(select).unwrap().kind, BoxKind::Replaced);
+        assert!(box_for(option).is_none());
+    }
+}
