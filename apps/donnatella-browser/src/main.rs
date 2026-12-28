@@ -44,6 +44,7 @@ mod lazy_images;
 mod link_focus;
 mod accessibility;
 mod gauge_accessibility;
+mod embedded_gauge_accessibility;
 mod table_accessibility;
 mod tab_history;
 mod history_regions;
@@ -865,6 +866,7 @@ fn build_ui(app: &Application) {
                             tab.webview.clear_media();
                             tab.webview.set_accessible_tables(Vec::new());
                             tab.webview.set_accessible_gauges(Vec::new());
+                            tab.webview.set_accessible_gauge_documents(Vec::new());
                             if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                                 if url_entry.text() == requested_url {
                                     url_entry.set_text(&url);
@@ -1400,6 +1402,7 @@ fn build_ui(app: &Application) {
                                 page.frames.lock().unwrap().present(seq);
                                 page.iframe_frames.lock().unwrap().present(seq);
                             }
+                            refresh_accessible_child_gauges(&tab.webview, &tab.page);
                             present_child_fragments(&tab);
                             let current_url = tab.page.borrow().url.clone();
                             with_document(&tab.page, |doc| {
@@ -5908,6 +5911,32 @@ fn present_child_fragments(tab: &Tab) {
     }
 }
 
+fn refresh_accessible_child_gauges(widget: &WebView, page: &Rc<RefCell<PageState>>) {
+    let (dom, frames, iframes) = {
+        let state = page.borrow();
+        if state.loading_document {
+            return;
+        }
+        (state.dom.clone(), state.frames.clone(), state.iframe_frames.clone())
+    };
+    let mut documents = Vec::new();
+    for state in [frames, iframes] {
+        let state = state.lock().unwrap();
+        if state.scene.is_none() {
+            continue;
+        }
+        // The producer publishes the frame snapshot before the corresponding DOM.
+        let snapshot = dom.lock().unwrap();
+        if state.presented != state.generation || state.presented != snapshot.0 {
+            return;
+        }
+        if let Some(doc) = &snapshot.1 {
+            documents.extend(embedded_gauge_accessibility::documents(doc, &state));
+        }
+    }
+    widget.set_accessible_gauge_documents(documents);
+}
+
 fn show_frame_repaint(
     widget: &WebView,
     surfaces: Option<(cairo::ImageSurface, Option<cairo::ImageSurface>)>,
@@ -5935,6 +5964,7 @@ fn show_frame_repaint(
                 }
             }
             drop(state);
+            refresh_accessible_child_gauges(&widget, &page);
             resume_lazy_images(&page, &scrolled);
         }
     });

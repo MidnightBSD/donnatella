@@ -2,10 +2,10 @@
 //! (fetch -> parse -> CSS -> JS -> layout -> cairo/pango render) and paints
 //! the resulting surface.
 
-use crate::gauge_accessibility::{Gauge, GaugeWidget};
+use crate::embedded_gauge_accessibility::{GaugeDocument, GaugeDocumentWidget, reconcile_documents};
+use crate::gauge_accessibility::{Gauge, GaugeWidget, reconcile_gauges};
 use crate::table_accessibility::{Table, TableWidget};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -109,6 +109,7 @@ pub struct WebViewImp {
     table_models: RefCell<Vec<Table>>,
     table_widgets: RefCell<Vec<TableWidget>>,
     gauge_widgets: RefCell<Vec<GaugeWidget>>,
+    embedded_gauge_widgets: RefCell<Vec<GaugeDocumentWidget>>,
     pub content_height: Cell<i32>,
     /// natural content width (may exceed the visible viewport → horizontal
     /// scrollbar)
@@ -133,6 +134,7 @@ impl Default for WebViewImp {
             table_models: RefCell::default(),
             table_widgets: RefCell::default(),
             gauge_widgets: RefCell::default(),
+            embedded_gauge_widgets: RefCell::default(),
             content_height: Cell::new(0),
             content_width: Cell::new(0),
             page: RefCell::new(None),
@@ -164,6 +166,9 @@ mod imp {
             for gauge in self.gauge_widgets.take() {
                 gauge.widget.unparent();
             }
+            for document in self.embedded_gauge_widgets.take() {
+                document.unparent();
+            }
         }
     }
 
@@ -190,7 +195,10 @@ mod imp {
                 table.allocate();
             }
             for gauge in self.gauge_widgets.borrow().iter() {
-                gauge.allocate();
+                gauge.allocate([0.0; 2]);
+            }
+            for document in self.embedded_gauge_widgets.borrow().iter() {
+                document.allocate([0.0; 2]);
             }
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
@@ -358,27 +366,15 @@ impl WebView {
     }
 
     pub(crate) fn set_accessible_gauges(&self, gauges: Vec<Gauge>) {
-        let mut widgets = self.imp().gauge_widgets.borrow_mut();
-        if widgets.iter().map(|widget| &widget.model).eq(&gauges) { return; }
-        let reordered = !widgets.iter().map(|widget| widget.model.node).eq(gauges.iter().map(|gauge| gauge.node));
-        let mut old: HashMap<_, _> = std::mem::take(&mut *widgets).into_iter()
-            .map(|widget| (widget.model.node, widget)).collect();
-        for model in gauges {
-            let widget = if let Some(mut widget) = old.remove(&model.node) {
-                widget.update(model);
-                widget
-            } else {
-                GaugeWidget::new(model)
-            };
-            if reordered {
-                widget.widget.insert_before(self, None::<&gtk4::Widget>);
-            }
-            widgets.push(widget);
+        if reconcile_gauges(self, &mut self.imp().gauge_widgets.borrow_mut(), gauges) {
+            self.queue_allocate();
         }
-        for widget in old.into_values() {
-            widget.widget.unparent();
+    }
+
+    pub(crate) fn set_accessible_gauge_documents(&self, documents: Vec<GaugeDocument>) {
+        if reconcile_documents(self, &mut self.imp().embedded_gauge_widgets.borrow_mut(), documents) {
+            self.queue_allocate();
         }
-        self.queue_allocate();
     }
 
     /// Store a freshly rendered page: upload premultiplied-BGRA pixels to a

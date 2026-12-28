@@ -1,6 +1,6 @@
 //! Expose HTML progress bars and meters to assistive technology.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_layout::{BoxNode, BoxTree, Visibility};
@@ -28,7 +28,7 @@ struct Range {
 pub(crate) struct Gauge {
     pub(crate) node: NodeId,
     kind: Kind,
-    bounds: Bounds,
+    pub(crate) bounds: Bounds,
     name: String,
     description: String,
     range: Option<Range>,
@@ -36,7 +36,7 @@ pub(crate) struct Gauge {
 }
 
 impl Gauge {
-    fn new(doc: &Document, id: NodeId, bounds: Bounds) -> Option<Self> {
+    pub(crate) fn new(doc: &Document, id: NodeId, bounds: Bounds) -> Option<Self> {
         let (kind, range) = if let Some(progress) = doc.progress(id) {
             (
                 Kind::Progress,
@@ -219,16 +219,43 @@ impl GaugeWidget {
         }
     }
 
-    pub(crate) fn allocate(&self) {
-        let bounds = self.model.bounds;
-        let offset = gtk4::graphene::Point::new(bounds.x as f32, bounds.y as f32);
-        self.widget.allocate(
-            bounds.width.ceil().max(1.0) as i32,
-            bounds.height.ceil().max(1.0) as i32,
-            -1,
-            Some(gtk4::gsk::Transform::new().translate(&offset)),
-        );
+    pub(crate) fn allocate(&self, origin: [f64; 2]) {
+        self.model.bounds.allocate(&self.widget, origin);
     }
+}
+
+pub(crate) fn reconcile_gauges(
+    parent: &impl IsA<gtk4::Widget>,
+    widgets: &mut Vec<GaugeWidget>,
+    gauges: Vec<Gauge>,
+) -> bool {
+    if widgets.iter().map(|widget| &widget.model).eq(&gauges) {
+        return false;
+    }
+    let reordered = !widgets
+        .iter()
+        .map(|widget| widget.model.node)
+        .eq(gauges.iter().map(|gauge| gauge.node));
+    let mut old: HashMap<_, _> = std::mem::take(widgets)
+        .into_iter()
+        .map(|widget| (widget.model.node, widget))
+        .collect();
+    for model in gauges {
+        let widget = if let Some(mut widget) = old.remove(&model.node) {
+            widget.update(model);
+            widget
+        } else {
+            GaugeWidget::new(model)
+        };
+        if reordered {
+            widget.widget.insert_before(parent, None::<&gtk4::Widget>);
+        }
+        widgets.push(widget);
+    }
+    for widget in old.into_values() {
+        widget.widget.unparent();
+    }
+    true
 }
 
 #[cfg(test)]

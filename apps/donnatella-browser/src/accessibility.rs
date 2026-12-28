@@ -22,6 +22,60 @@ impl From<&BoxNode> for Bounds {
     }
 }
 
+impl From<[f64; 4]> for Bounds {
+    fn from([x, y, width, height]: [f64; 4]) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+impl Bounds {
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
+        self.clip_axes(other, [true; 2])
+    }
+
+    pub(crate) fn clip_axes(self, other: Self, [clip_x, clip_y]: [bool; 2]) -> Option<Self> {
+        let (x, right) = if clip_x {
+            (
+                self.x.max(other.x),
+                (self.x + self.width).min(other.x + other.width),
+            )
+        } else {
+            (self.x, self.x + self.width)
+        };
+        let (y, bottom) = if clip_y {
+            (
+                self.y.max(other.y),
+                (self.y + self.height).min(other.y + other.height),
+            )
+        } else {
+            (self.y, self.y + self.height)
+        };
+        (right > x && bottom > y).then_some(Self {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    }
+
+    pub(crate) fn allocate(self, widget: &impl gtk4::prelude::IsA<gtk4::Widget>, origin: [f64; 2]) {
+        use gtk4::prelude::WidgetExt;
+        let offset =
+            gtk4::graphene::Point::new((self.x - origin[0]) as f32, (self.y - origin[1]) as f32);
+        widget.allocate(
+            self.width.ceil().max(1.0) as i32,
+            self.height.ceil().max(1.0) as i32,
+            -1,
+            Some(gtk4::gsk::Transform::new().translate(&offset)),
+        );
+    }
+}
+
 pub(crate) fn html_name(doc: &Document, node: NodeId) -> Option<&str> {
     if doc.element_namespace(node) == Some(&Namespace::Html) {
         doc.element_name(node)
