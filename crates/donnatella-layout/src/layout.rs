@@ -7,7 +7,7 @@
 //! static/relative/absolute/fixed, table layout, and partial adjoining block
 //! margin collapse (remaining deviations are documented in COMPLIANCE.md).
 
-use crate::box_tree::IntrinsicTableWidth::{MaxContent, MinContent};
+use crate::box_tree::IntrinsicTableWidth::{FitContent, MaxContent, MinContent};
 use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
@@ -3892,7 +3892,7 @@ fn layout_table_f(
     let specified = props.width.filter(|width| *width != Length::Auto)
         .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
     let fixed = props.table_layout == TableLayout::Fixed
-        && (specified.is_some() || intrinsic_width == Some(MinContent));
+        && (specified.is_some() || matches!(intrinsic_width, Some(MinContent | FitContent)));
 
     let TableRows { mut rows, groups, captions } =
         collect_table_rows(std::mem::take(&mut b.children));
@@ -4146,7 +4146,12 @@ fn layout_table_f(
     let mut cols: Vec<f64> = if fixed {
         // A min-content table starts with no space assigned to its tracks.
         // Definite column and first-row cell widths establish its minimum.
-        let width = specified.unwrap_or_else(|| l.clamp_width(table_edges, &props, containing_width));
+        let width = specified.unwrap_or_else(|| {
+            let intrinsic = if intrinsic_width == Some(FitContent) {
+                avail + padding[1] + padding[3] + border[1] + border[3]
+            } else { table_edges };
+            l.clamp_width(intrinsic, &props, containing_width)
+        });
         let col_space = (width - table_edges).max(0.0);
         // Keep the resolved length and percentage contributions separate:
         // percentage widths yield to length widths if the budget is tight.
@@ -4231,7 +4236,7 @@ fn layout_table_f(
                 }
                 pref[col] = pref[col].max(maximum);
                 let minimum = min_content_width(cell, l);
-                minw[col] = minw[col].max(if intrinsic_width == Some(MinContent) {
+                minw[col] = minw[col].max(if matches!(intrinsic_width, Some(MinContent | FitContent)) {
                     minimum.max(table_descendant_width_floor(cell, l))
                 } else {
                     minimum
@@ -4363,6 +4368,7 @@ fn layout_table_f(
                 let tracks = match keyword {
                     MinContent => minimum,
                     MaxContent => preferred.max(minimum),
+                    FitContent => preferred.min(available).max(minimum),
                 };
                 (l.clamp_width(tracks + table_edges, &props, containing_width) - table_edges).max(0.0)
             }

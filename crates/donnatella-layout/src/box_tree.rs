@@ -676,6 +676,7 @@ pub enum TableLayout {
 pub(crate) enum IntrinsicTableWidth {
     MinContent,
     MaxContent,
+    FitContent,
 }
 
 /// `caption-side`.
@@ -2247,6 +2248,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             match value.to_ascii_lowercase().as_str() {
                 "min-content" => Some(IntrinsicTableWidth::MinContent),
                 "max-content" => Some(IntrinsicTableWidth::MaxContent),
+                "fit-content" => Some(IntrinsicTableWidth::FitContent),
                 _ => None,
             }
         });

@@ -4475,3 +4475,68 @@ fn inline_table_bottom_margin_remains_in_line_after_baseline_shift() {
     let after = find(&tree.root, &|b| b.element == doc.get_element_by_id("after")).unwrap();
     assert!(after.y + 0.01 >= table.y + table.height + 30.0, "line includes the shifted table's bottom margin");
 }
+
+#[test]
+fn table_fit_content_clamps_available_width_to_intrinsic_bounds() {
+    let html = "<div><table id=t><tr><td>12345 12345</td></tr></table></div>";
+    let doc = donnatella_html::parse(html);
+    for (available, expected) in [(24, 40.0), (60, 60.0), (200, 88.0)] {
+        let css = format!("body,div,table {{margin:0}} div {{width:{available}px}} table {{width:fit-content;border-spacing:0}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert!((table.width - expected).abs() < 0.01, "available {available}: {}", table.width);
+    }
+}
+
+#[test]
+fn table_fit_content_activates_fixed_layout_with_available_width() {
+    let doc = donnatella_html::parse("<div><table id=t><tr><td><div></div></td><td></td></tr></table></div>");
+    for (available, expected) in [(0, 50.0), (50, 50.0), (80, 80.0), (200, 200.0), (500, 500.0)] {
+        let css = format!("body,div,table {{margin:0}} body > div {{width:{available}px}} table {{table-layout:fixed;width:fit-content;border-spacing:0}} td {{padding:0}} td:first-child {{width:50px}} td div {{width:100px}}");
+        let tree = build_and_layout(&doc, &css, 600.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert!((table.width - expected).abs() < 0.01, "available {available}: {}", table.width);
+    }
+}
+
+#[test]
+fn table_fit_content_accounts_for_available_space_and_edges() {
+    let doc = donnatella_html::parse("<div><table id=t><tr><td>12345 12345</td></tr></table></div>");
+    for display in ["table", "inline-table"] {
+        for (available, expected) in [(30, 50.0), (90, 80.0), (200, 98.0)] {
+            let css = format!("body,div,table {{margin:0}} div {{width:{available}px}} table {{display:{display};width:fit-content;margin:0 5px;border:2px solid;padding:3px;border-spacing:0}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            assert!((table.width - expected).abs() < 0.01, "{display} available {available}: {}", table.width);
+        }
+    }
+}
+
+#[test]
+fn table_fit_content_author_css_overrides_legacy_width_attribute() {
+    let doc = donnatella_html::parse_with_mode("<div><table id=t width=500><tr><td>12345 12345</td></tr></table></div>", donnatella_html::ParserMode::Html4);
+    let css = "body,div,table {margin:0} div {width:60px} table {width:fit-content;border-spacing:0} td {padding:0}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    assert!((table.width - 60.0).abs() < 0.01, "author fit-content overrides width attribute, got {}", table.width);
+}
+
+#[test]
+fn table_fit_content_respects_explicit_minimum_and_maximum_width() {
+    let doc = donnatella_html::parse("<div><table id=t><tr><td>12345 12345</td></tr></table></div>");
+    for (rule, expected) in [("max-width:50px", 50.0), ("min-width:100px", 100.0)] {
+        let css = format!("body,div,table {{margin:0}} div {{width:200px}} table {{width:fit-content;{rule};border-spacing:0}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert!((table.width - expected).abs() < 0.01, "{rule}: {}", table.width);
+    }
+}
+
+#[test]
+fn table_fit_content_minimum_includes_definite_descendant_boxes() {
+    let doc = donnatella_html::parse("<div><table id=t><tr><td><div style='width:100px'></div></td></tr></table></div>");
+    let css = "body,div,table {margin:0} body > div {width:30px} table {width:fit-content;border-spacing:0} td {padding:0}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    assert!((table.width - 100.0).abs() < 0.01, "definite descendant establishes intrinsic minimum, got {}", table.width);
+}

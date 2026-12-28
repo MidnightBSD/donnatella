@@ -1264,3 +1264,18 @@ fn inline_table_and_mixed_neighbors_share_pango_baseline() {
     for text in ["TABLE", "LAST"] { assert!((baseline(run(text)) - shared).abs() < 0.01, "{text}"); }
     assert!((image.y + image.height + 6.0 - shared).abs() < 0.01);
 }
+
+#[test]
+fn fit_content_table_preserves_pango_min_content_in_a_narrow_container() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let doc = donnatella_html::parse("<div><table id=t><tr><td>WIDEWORD</td></tr></table></div>");
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body,div,table {margin:0} div {width:20px} table {width:fit-content;border-spacing:0;font:28px sans-serif} td {padding:0}", 300.0, &metrics);
+    let table = find(&tree.root, doc.get_element_by_id("t").unwrap()).unwrap();
+    let content = metrics.text_width("WIDEWORD", &table.props.font);
+    assert!(table.width >= content - 0.1, "table {} must fit shaped word {content}", table.width);
+    assert!(table.width > 20.0);
+}
