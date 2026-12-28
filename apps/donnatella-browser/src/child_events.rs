@@ -100,6 +100,7 @@ impl PickerControl {
 
 pub(crate) enum Action {
     Focus(Option<NodeId>),
+    PointerRelease,
     FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
         hit: NodeId,
@@ -201,9 +202,14 @@ impl State {
         self.sync_script_values(engine);
         let mut suggest = false;
         let mut datalist_changed = false;
+        let mut pointer_changed = false;
         let mut focus_update = None;
         let effect = match action {
             Action::FocusReveal { .. } => Effect::None,
+            Action::PointerRelease => {
+                pointer_changed = engine.set_pointer_active(None);
+                Effect::None
+            }
             Action::Focus(node) => {
                 self.focus(engine, node);
                 Effect::None
@@ -219,6 +225,7 @@ impl State {
                 let _ = engine.dismiss_popovers_at(Some(hit));
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), hit) {
+                    pointer_changed = engine.set_pointer_active(Some(hit));
                     engine.notify_user_activation(input_time);
                 }
                 let effect = self.click(engine, hit, coordinates, range, nested_fragment);
@@ -234,6 +241,7 @@ impl State {
             Action::ServerMapClick { image, focus, point, rect } => {
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), image) {
+                    pointer_changed = engine.set_pointer_active(Some(image));
                     engine.notify_user_activation(input_time);
                 }
                 match self.click(engine, image, (0, 0), None, None) {
@@ -262,6 +270,7 @@ impl State {
                         && crate::image_map::area_at(doc, image, point, rect) == Some(area)
                 };
                 if current(&engine.host.doc.borrow()) {
+                    pointer_changed = engine.set_pointer_active(Some(area));
                     engine.notify_user_activation(input_time);
                     if !send(engine, area, "click") && current(&engine.host.doc.borrow()) {
                         let link = crate::image_map::area_href(&engine.host.doc.borrow(), image, area).is_some();
@@ -384,7 +393,7 @@ impl State {
             document: engine.host.doc.borrow().clone(),
             forms: self.forms.clone(),
             effect,
-            dirty: engine.take_dirty() || datalist_changed,
+            dirty: engine.take_dirty() || datalist_changed || pointer_changed,
             suggest,
             focus: focus_update,
         }
@@ -957,6 +966,33 @@ mod tests {
         let result = state.interact(&mut engine, click());
         assert!(matches!(result.effect, Effect::None));
         assert!(engine.eval("clicks === 2").unwrap().to_boolean());
+    }
+
+    #[test]
+    fn child_label_and_control_are_active_only_while_held() {
+        let doc = donnatella_html::parse("<label id=l for=c>Toggle</label><input id=c type=checkbox>");
+        let label = doc.get_element_by_id("l").unwrap();
+        let checkbox = doc.get_element_by_id("c").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        let click = || Action::Click {
+            hit: label,
+            focus: Some(checkbox),
+            coordinates: (0, 0),
+            range: None,
+            nested_fragment: None,
+            caret: None,
+        };
+        for _ in 0..2 {
+            let pressed = state.interact(&mut engine, click());
+            assert!(pressed.dirty);
+            assert!(pressed.document.is_pointer_active(label));
+            assert!(pressed.document.is_pointer_active(checkbox));
+            let released = state.interact(&mut engine, Action::PointerRelease);
+            assert!(released.dirty);
+            assert!(!released.document.is_pointer_active(label));
+            assert!(!released.document.is_pointer_active(checkbox));
+        }
     }
 
     #[test]

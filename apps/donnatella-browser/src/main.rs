@@ -4855,11 +4855,17 @@ enum RangeEdit {
 
 pub(crate) struct RangePointer {
     active_element: Option<NodeId>,
+    active_child: Option<ActiveChildPointer>,
     id: u64,
     point: [f64; 2],
     pressed: bool,
     drag: Option<RangeDrag>,
     child: Option<ChildRangeCapture>,
+}
+
+enum ActiveChildPointer {
+    Direct(child_events::Target),
+    Nested(child_events::NestedTarget),
 }
 
 #[derive(Clone, Copy)]
@@ -6092,18 +6098,23 @@ fn offer_child_interaction(
     source: frames::Focus,
     action: impl FnOnce(&frames::FrameState, &frames::FrameContent) -> Option<child_events::Action>,
 ) -> bool {
-    let Some(host) = with_document(page, |doc| frames::InlineTarget::from_document(doc, source.node())).flatten()
-        else { return false; };
+    offer_child_input(page, source, action).is_some()
+}
+
+fn offer_child_input(
+    page: &Rc<RefCell<PageState>>,
+    source: frames::Focus,
+    action: impl FnOnce(&frames::FrameState, &frames::FrameContent) -> Option<child_events::Action>,
+) -> Option<child_events::Target> {
+    let host = with_document(page, |doc| frames::InlineTarget::from_document(doc, source.node())).flatten()?;
     let page = page.borrow();
-    let Some(live) = &page.live else { return false; };
-    if live.navigation != page.navigation_seq {
-        return false;
-    }
+    let live = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq)?;
     let state = page.child_frames(source).lock().unwrap();
-    let Some(frame) = state.child(source.node()).filter(|frame| frame.scripted) else { return false; };
-    let Some(action) = action(&state, frame) else { return false; };
+    let frame = state.child(source.node()).filter(|frame| frame.scripted)?;
+    let action = action(&state, frame)?;
     let target = child_events::Target { source, host, token: frame.document_token.clone() };
-    live.sender.send(PageCmd::ChildInteraction(target, action, Instant::now())).is_ok()
+    live.sender.send(PageCmd::ChildInteraction(target.clone(), action, Instant::now())).ok()?;
+    Some(target)
 }
 
 fn send_nested_input(
@@ -6429,9 +6440,10 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
         clear_nested_focus(page);
     }
     let capture = range_node.map(|node| ChildRangeCapture::Nested { target: target.clone(), node });
-    let offered = send_nested_input(page, target, action, Some(pointer));
-    if offered && capture.is_some() {
+    let offered = send_nested_input(page, target.clone(), action, Some(pointer));
+    if offered {
         if let Some(state) = page.borrow_mut().range_pointer.as_mut().filter(|state| state.id == pointer && state.pressed) {
+            state.active_child = Some(ActiveChildPointer::Nested(target));
             state.child = capture;
         }
     }
@@ -6450,7 +6462,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
     };
     if !scripted { return false; }
     let mut child_pointer = None;
-    let offered = offer_child_interaction(page, source, |state, frame| {
+    let offered = offer_child_input(page, source, |state, frame| {
         if !state.child_was_presented(frame) {
             return None;
         }
@@ -6481,8 +6493,9 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
         Some(child_events::Action::Click { hit, focus, coordinates, range, nested_fragment, caret })
     });
-    if offered {
+    if let Some(target) = offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
+            current.active_child = Some(ActiveChildPointer::Direct(target));
             current.child = child_pointer.map(ChildRangeCapture::Direct);
         }
     }
@@ -7141,11 +7154,27 @@ pub(crate) enum LinkPress {
 }
 
 fn clear_active_pointer(page: &Rc<RefCell<PageState>>) -> Option<LinkPress> {
-    let (press, changed) = {
+    let (press, changed, child) = {
         let mut state = page.borrow_mut();
-        let active = state.range_pointer.as_mut().and_then(|pointer| pointer.active_element.take());
-        (state.link_press.take(), active.is_some() && !state.loading_document)
+        let (active, child) = state.range_pointer.as_mut().map_or((None, None), |pointer| {
+            (pointer.active_element.take(), pointer.active_child.take())
+        });
+        (state.link_press.take(), active.is_some() && !state.loading_document, child)
     };
+    match child {
+        Some(ActiveChildPointer::Direct(target)) => {
+            let page = page.borrow();
+            if let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) {
+                let _ = live.sender.send(PageCmd::ChildInteraction(
+                    target, child_events::Action::PointerRelease, Instant::now(),
+                ));
+            }
+        }
+        Some(ActiveChildPointer::Nested(target)) => {
+            send_nested_input(page, target, child_events::Action::PointerRelease, None);
+        }
+        None => {}
+    }
     if changed {
         rerender_page(page);
     }
@@ -7229,7 +7258,9 @@ fn handle_click(
         let mut state = page.borrow_mut();
         state.pointer_sequence += 1;
         let id = state.pointer_sequence;
-        state.range_pointer = Some(RangePointer { id, point: [x, y], pressed: true, drag: None, child: None, active_element: None });
+        state.range_pointer = Some(RangePointer {
+            id, point: [x, y], pressed: true, drag: None, child: None, active_element: None, active_child: None,
+        });
         id
     };
     title_tooltip::dismiss_keyboard(page);
