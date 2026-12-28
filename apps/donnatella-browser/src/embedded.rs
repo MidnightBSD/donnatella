@@ -416,6 +416,7 @@ pub(crate) struct EmbeddedResponse {
     pub(crate) body: Vec<u8>,
     pub(crate) refresh_header: Option<String>,
     pub(crate) default_style: Option<String>,
+    pub(crate) referrer_policy: Option<donnatella_net::ReferrerPolicy>,
 }
 
 impl EmbeddedResponse {
@@ -425,6 +426,7 @@ impl EmbeddedResponse {
             content_type: response.header("content-type").unwrap_or(default_type).into(),
             refresh_header: response.header("refresh").map(str::to_owned),
             default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
+            referrer_policy: crate::refresh_referrer::response_policy(&response),
             body: response.body,
         }
     }
@@ -584,7 +586,7 @@ pub(crate) fn render_embedded_document_with_frame_margins(
     let fetch = |url: &str| {
         load(url).map(|body| EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: url.to_owned(),
             content_type: "text/html".to_owned(),
             body,
@@ -616,8 +618,8 @@ fn render_embedded_document_with_base(
     paint_embedded_document(
         doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)],
         security_url, document_url, None, None, Default::default(), fetch, load,
-        &load_stylesheet, &mut nested_responses, &mut Default::default(), false, None, None, true,
-    )
+        &load_stylesheet, &mut nested_responses, &mut Default::default(), false, None, None, Default::default(),
+    ).map(|document| *document)
 }
 
 pub(crate) fn parse_embedded_document(
@@ -670,6 +672,18 @@ pub(crate) struct EmbeddedObjectPaint<'a> {
     pub(crate) render: &'a mut dyn FnMut(NodeId, ObjectDocument, [u32; 2]) -> Option<EmbeddedDocument>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PreviewPolicy {
+    pub(crate) allow_meta_refresh: bool,
+    pub(crate) opaque_origin: bool,
+}
+
+impl Default for PreviewPolicy {
+    fn default() -> Self {
+        Self { allow_meta_refresh: true, opaque_origin: false }
+    }
+}
+
 pub(crate) fn paint_embedded_document(
     doc: Document,
     source: Arc<str>,
@@ -687,8 +701,8 @@ pub(crate) fn paint_embedded_document(
     allow_lazy: bool,
     objects: Option<EmbeddedObjectPaint<'_>>,
     preview_wake: Option<&ObjectWake>,
-    allow_meta_refresh: bool,
-) -> Option<EmbeddedDocument> {
+    preview_policy: PreviewPolicy,
+) -> Option<Box<EmbeddedDocument>> {
     nested_responses.seen_previews.clear();
     let mut nested = NestedPaint {
         budget: NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS },
@@ -700,7 +714,7 @@ pub(crate) fn paint_embedded_document(
     let result = paint_embedded_document_bounded(
         doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url,
         scroll_url, css, image_requests, scroll, fetch, load, MAX_NESTED_EMBED_DEPTH,
-        &mut nested, None, allow_lazy, allow_meta_refresh, objects,
+        &mut nested, None, allow_lazy, preview_policy, objects,
     );
     nested.iframes.finish_paint();
     nested_responses.preview_requests.retain(|key, _| nested_responses.seen_previews.contains(key));
@@ -763,9 +777,9 @@ fn paint_embedded_document_bounded(
     nested_paint: &mut NestedPaint<'_>,
     owner: Option<u64>,
     allow_lazy: bool,
-    allow_meta_refresh: bool,
+    preview_policy: PreviewPolicy,
     mut objects: Option<EmbeddedObjectPaint<'_>>,
-) -> Option<EmbeddedDocument> {
+) -> Option<Box<EmbeddedDocument>> {
     let document_url = doc.url.clone().unwrap_or_default();
     let effective_base = document_base_url(&doc);
     let resource_allowed = |url: &str| allowed_from(security_url, url);
@@ -974,10 +988,10 @@ fn paint_embedded_document_bounded(
             if let Some(child) = paint_embedded_document_bounded(
                 child_doc, source.markup.clone(), viewport, child_security, child_url,
                 None, None, Default::default(), fetch, load, depth - 1, nested_paint,
-                Some(request.id), false, allow_meta_refresh, None,
+                Some(request.id), false, preview_policy, None,
             ) {
                 paint.images.insert(node, child.image.clone());
-                nested.insert(node, child);
+                nested.insert(node, *child);
             }
         }
     }
@@ -985,13 +999,13 @@ fn paint_embedded_document_bounded(
         let mut deferred = HashMap::new();
         load_nested_iframes(
             &mut paint.images, &mut nested, layout_document, &tree, &effective_base, security_url,
-            fetch, load, depth, nested_paint, owner, allow_lazy, allow_meta_refresh, &mut deferred,
+            fetch, load, depth, nested_paint, owner, allow_lazy, preview_policy, &mut deferred,
         );
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
     }
     let image = paint.render(&tree, offset, &metrics)?;
     let load_pending = object_fetch_pending || nested.values().any(|child| child.load_pending);
-    Some(EmbeddedDocument {
+    Some(Box::new(EmbeddedDocument {
         url: document_url,
         base_url: effective_base,
         security_url: security_url.to_owned(),
@@ -1010,7 +1024,7 @@ fn paint_embedded_document_bounded(
         runtime: None,
         history_entry: None,
         initiator: None,
-    })
+    }))
 }
 
 fn load_preview_refresh(
@@ -1021,12 +1035,11 @@ fn load_preview_refresh(
     if !allowed_from(&target.security_url, &target.url) { return None; }
     let response = if revalidate && is_http_url(&target.url) {
         let client = donnatella_net::Client {
-            referer: Some(target.document_url.clone()),
             max_response_bytes: Some(MAX_NESTED_RESPONSE_CACHE_BYTES),
             revalidate: true,
             ..crate::page_client()
         };
-        let response = donnatella_net::fetch_http_with(&client, &target.url).ok()?;
+        let response = donnatella_net::fetch_http_with(&target.referrer.client(&client), &target.url).ok()?;
         if !(200..300).contains(&response.status) { return None; }
         EmbeddedResponse::from_fetch(response, "text/html")
     } else {
@@ -1048,7 +1061,7 @@ fn load_nested_iframes(
     nested_paint: &mut NestedPaint<'_>,
     owner: Option<u64>,
     allow_lazy: bool,
-    allow_meta_refresh: bool,
+    preview_policy: PreviewPolicy,
     deferred: &mut HashMap<NodeId, u64>,
 ) {
     for node in parent.get_elements_by_tag_name("iframe") {
@@ -1088,7 +1101,11 @@ fn load_nested_iframes(
             let source_identity = request.source;
             let inline = source_identity.srcdoc.as_deref().filter(|_| request.response.is_none());
             let (mut child, child_source, child_security_url, refresh_header) = if let Some(markup) = inline {
-                (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None)), Arc::<str>::from(markup), security_url.to_owned(), None)
+                let mut child = parse_embedded_document(
+                    markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None),
+                );
+                crate::refresh_referrer::inherit_for_srcdoc(&mut child, parent);
+                (child, Arc::<str>::from(markup), security_url.to_owned(), None)
             } else {
                 let response = if let Some(response) = request.response {
                     response
@@ -1113,6 +1130,7 @@ fn load_nested_iframes(
                 );
                 document.character_encoding = decoded.encoding;
                 document.initialize_preferred_stylesheet_set(response.default_style.clone());
+                document.set_referrer_metadata(response.referrer_policy.map(|policy| policy.as_str().to_owned()), None);
                 (document, Arc::<str>::from(decoded.text), response.url.clone(), response.refresh_header.clone())
             };
 
@@ -1132,17 +1150,20 @@ fn load_nested_iframes(
             nested_paint.budget.pixels -= pixels;
             let child_scroll_url = child.url.clone().unwrap_or_default();
             let sandbox = crate::child_runtime::ScriptSettings::for_frame(false, source_identity.sandbox.as_deref());
-            let child_security_url = if sandbox.opaque_origin { "about:blank" } else { &child_security_url };
-            let allow_meta_refresh = allow_meta_refresh && sandbox.meta_refresh_allowed;
+            let child_policy = PreviewPolicy {
+                allow_meta_refresh: preview_policy.allow_meta_refresh && sandbox.meta_refresh_allowed,
+                opaque_origin: preview_policy.opaque_origin || sandbox.opaque_origin,
+            };
+            let child_security_url = if child_policy.opaque_origin { "about:blank" } else { &child_security_url };
             let mut child = paint_embedded_document_bounded(
                 child, child_source, viewport, child_security_url, &child_scroll_url,
                 None, None, Default::default(), fetch, load, depth - 1, nested_paint,
-                Some(request.id), allow_lazy && source_identity.allows_scripts(), allow_meta_refresh, None,
+                Some(request.id), allow_lazy && source_identity.allows_scripts(), child_policy, None,
             )?;
             if !child.load_pending {
                 nested_paint.iframes.observe_refresh(
                     owner, node, request.id, &child.document, child_security_url,
-                    refresh_header.as_deref(), allow_meta_refresh,
+                    refresh_header.as_deref(), child_policy,
                     inline.map(|_| source_identity.base_url.as_str()),
                 );
             }
@@ -1155,7 +1176,7 @@ fn load_nested_iframes(
         }
         let Some(child) = child else { continue };
         images.insert(node, child.image.clone());
-        nested.insert(node, child);
+        nested.insert(node, *child);
     }
 }
 
@@ -1355,11 +1376,14 @@ pub(crate) fn load_iframe_documents(
                     (navigation, parent_url, base, url, sandbox, initiator)
                 }
             };
+            let refresh_referrer = children.refresh_referrer(node);
             let source = if let Some(response) = posted_responses.get(&node) {
                 Source::Posted(response)
             } else if let Some(url) = &url {
                 if is_about_blank(url) {
                     Source::Blank { url, inherited_base: &base, initiator: initiator.as_ref() }
+                } else if let Some(referrer) = refresh_referrer.as_ref() {
+                    Source::Refresh(url, referrer)
                 } else {
                     Source::Url(url)
                 }
@@ -1835,7 +1859,7 @@ fn fetch_object(
     let response = if let Some(response) = posted {
         response
     } else if is_about_blank(url) {
-        fetched = EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None, default_style: None };
+        fetched = EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None, default_style: None, referrer_policy: None };
         &fetched
     } else {
         fetched = match fetch(request.kind, url) {
@@ -1935,6 +1959,7 @@ fn fetch_object(
     );
     document.character_encoding = encoding;
     document.initialize_preferred_stylesheet_set(response.default_style.clone());
+    document.set_referrer_metadata(response.referrer_policy.map(|policy| policy.as_str().to_owned()), None);
     let revision = *next_revision;
     *next_revision += 1;
     CachedObject::Document(Arc::new(ObjectSource {
@@ -2169,7 +2194,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     refresh_header: None,
-                    default_style: None,
+                    default_style: None, referrer_policy: None,
                     url: url.to_owned(),
                     content_type: "text/html".into(),
                     body: body.as_bytes().to_vec(),
@@ -2199,7 +2224,7 @@ mod tests {
         let frames = load_iframe_fixture(
             &parent, &|_| Some([96, 40]), &|url| Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: child.as_bytes().to_vec(),
@@ -2224,7 +2249,7 @@ mod tests {
         let response = EmbeddedResponse {
             url: "https://example.test/result".into(), content_type: "text/html".into(),
             body: b"<!doctype html><p>posted response</p>".to_vec(),
-            refresh_header: None, default_style: None,
+            refresh_header: None, default_style: None, referrer_policy: None,
         };
         for kind in [EmbeddedKind::Object, EmbeddedKind::Embed] {
             let entry = load_nested_post_response(&parent, "https://example.test/container", kind, &response).unwrap();
@@ -2247,14 +2272,14 @@ mod tests {
         let object = parent.get_elements_by_tag_name("object")[0];
         let framed = EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: "https://another.test/redirected/iframe".into(),
             content_type: "text/html".into(),
             body: b"<style>body { margin: 0 } div { background: #f00; height: 50px }</style><div></div>".to_vec(),
         };
         let object_document = EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: "https://example.test/redirected/object".into(),
             content_type: "text/html".into(),
             body: b"<style>body { margin: 0 } div { background: #00f; height: 50px }</style><div></div>".to_vec(),
@@ -2298,7 +2323,7 @@ mod tests {
                 "https://example.test/leaf" => "<style>html,body{margin:0}img{display:block;border:5px solid black}</style><div style='height:20px'></div><map name=m><area id=a shape=rect coords='0,0,20,20' href='next'><area id=b tabindex=2 shape=rect coords='30,0,45,20' href='other'></map><img id=i width=60 height=40 usemap='#m'><input id=field tabindex=1><input id=disabled disabled tabindex=1><a id=hidden style='display:none' href='/hidden'>hidden</a><div inert><a id=inert href='/inert'>inert</a></div>",
                 _ => panic!("unexpected request {url}"),
             };
-            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.as_bytes().into(), refresh_header: None, default_style: None })
+            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.as_bytes().into(), refresh_header: None, default_style: None, referrer_policy: None })
         };
         let mut children = crate::child_runtime::ChildDocuments::default();
         let mut outer = children.render(1, 0, crate::child_runtime::Source::Url("https://example.test/outer"),
@@ -2380,7 +2405,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: inner.to_vec(),
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
             })
         };
         let load_stylesheet = |security_url: &str, url: &str| {
@@ -2404,7 +2429,7 @@ mod tests {
         let frame = paint_embedded_document(
             doc, Arc::from(source), [100, 100], url, url, None, None, Default::default(),
             &fetch, &|url| panic!("stylesheet loaded as paint resource: {url}"),
-            &load_stylesheet, &mut Default::default(), &mut Default::default(), false, None, None, true,
+            &load_stylesheet, &mut Default::default(), &mut Default::default(), false, None, None, Default::default(),
         ).unwrap();
         let pixels = &frame.nested[&iframe].image.rgba;
         for expected in [[17, 225, 50, 255], [17, 34, 238, 255]] {
@@ -2429,7 +2454,7 @@ mod tests {
                 "https://example.test/blue.svg" => ("image/svg+xml", br##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="#1122ee"/></svg>"##),
                 _ => panic!("unexpected or blocked request: {url}"),
             };
-            Some(EmbeddedResponse { url: url.to_owned(), content_type: mime.into(), body: body.to_vec(), refresh_header: None, default_style: None })
+            Some(EmbeddedResponse { url: url.to_owned(), content_type: mime.into(), body: body.to_vec(), refresh_header: None, default_style: None, referrer_policy: None })
         };
         let doc = parse_embedded_document(
             "<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='/inner' width='60' height='70'></iframe>",
@@ -2441,7 +2466,7 @@ mod tests {
             let frame = paint_embedded_document(
                 doc.clone(), Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
                 None, None, Default::default(), &fetch, &|_| None, &|_, _| None,
-                &mut responses, &mut iframes, false, None, None, true,
+                &mut responses, &mut iframes, false, None, None, Default::default(),
             ).expect("static preview renders");
             let inner = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
             assert!(!inner.document.scripting_enabled);
@@ -2459,7 +2484,7 @@ mod tests {
             } else {
                 ("file:///tmp/private.html".to_owned(), b"<p>private</p>".to_vec())
             };
-            Some(EmbeddedResponse { url: response_url, content_type: "text/html".into(), body, refresh_header: None, default_style: None })
+            Some(EmbeddedResponse { url: response_url, content_type: "text/html".into(), body, refresh_header: None, default_style: None, referrer_policy: None })
         };
         let frame = render_embedded_document_with_base(
             "<iframe src='/inner'></iframe>", "https://example.test/outer", "https://example.test/outer",
@@ -2519,7 +2544,7 @@ mod tests {
         let fallback = doc.get_element_by_id("fallback").unwrap();
         let fetch = |url: &str| Some(EmbeddedResponse {
             url: url.to_owned(), content_type: "text/html".into(), body: b"<p>loaded</p>".to_vec(),
-            refresh_header: None, default_style: None,
+            refresh_header: None, default_style: None, referrer_policy: None,
         });
         let mut responses = NestedResponseCache::default();
         let mut iframes = crate::nested_iframes::NestedIframes::default();
@@ -2532,7 +2557,7 @@ mod tests {
         };
         let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
-            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, true, None,
+            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, Default::default(), None,
         ).expect("budgeted preview renders");
         assert!(!preview.paint.loaded_objects.contains(&object));
         assert!(preview.nested.is_empty());
@@ -2552,7 +2577,7 @@ mod tests {
         );
         let object = doc.get_element_by_id("o").unwrap();
         let fetch = |url: &str| Some(EmbeddedResponse { url: url.to_owned(), content_type: "image/png".into(),
-            body: PNG.to_vec(), refresh_header: None, default_style: None });
+            body: PNG.to_vec(), refresh_header: None, default_style: None, referrer_policy: None });
         let mut responses = NestedResponseCache::default();
         let mut iframes = crate::nested_iframes::NestedIframes::default();
         let mut nested = NestedPaint {
@@ -2564,7 +2589,7 @@ mod tests {
         };
         let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
-            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, true, None,
+            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, Default::default(), None,
         ).expect("budgeted preview renders");
         assert!(!preview.paint.loaded_objects.contains(&object));
         assert!(!preview.paint.images.contains_key(&object));
@@ -2671,7 +2696,7 @@ mod tests {
             requested.borrow_mut().push(url.to_owned());
             Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: b"<p>child</p>".to_vec(),
@@ -2834,7 +2859,7 @@ mod object_tests {
                 "https://example.test/bad" => ("image/png", b"invalid PNG".as_slice()),
                 _ => panic!("object should not be fetched: {url}"),
             };
-            Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.into(), refresh_header: None, default_style: None })
+            Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None })
         };
         let load = |doc: &Document, cache: &mut ObjectResourceCache| {
             let styles = donnatella_layout::style_page(doc, "", Some(800.0), None);
@@ -2908,7 +2933,7 @@ mod object_tests {
             body: b"<!doctype html><p>Replacement".to_vec(),
             content_type: "text/html".into(),
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
         })).unwrap();
         let done = load(&doc, &mut cache);
         assert!(done.standby.is_empty());
@@ -2935,7 +2960,7 @@ mod object_tests {
             assert_eq!(url, "https://example.test/child");
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
-                refresh_header: None, default_style: None, url: url.into(), content_type: "text/html".into(),
+                refresh_header: None, default_style: None, referrer_policy: None, url: url.into(), content_type: "text/html".into(),
                 body: br#"<p id=status>initial</p><script>
                     let visits = 0;
                     function update() {document.getElementById('status').textContent=String(++visits)}
@@ -2979,7 +3004,7 @@ mod object_tests {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
                 url: url.into(),
                 content_type: "text/html".into(),
                 body: br#"<p id=status>initial</p><script>
@@ -3009,7 +3034,7 @@ mod object_tests {
             content_type: "text/plain; charset=utf-8".into(),
             body: text.as_bytes().to_vec(),
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
         };
         let entry = load_nested_post_response(
             &page, "https://example.test/start", EmbeddedKind::Object, &response,
@@ -3033,7 +3058,7 @@ mod object_tests {
             let body = if url.ends_with("child.html") { b"<style>body{background:red}</style>child".to_vec() }
                 else if url.ends_with("image.svg") { b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>".to_vec() }
                 else { b"not valid content".to_vec() };
-            Some(EmbeddedResponse { refresh_header: None, default_style: None, url: url.into(), content_type: "application/octet-stream".into(), body })
+            Some(EmbeddedResponse { refresh_header: None, default_style: None, referrer_policy: None, url: url.into(), content_type: "application/octet-stream".into(), body })
         }, &HashMap::new(), &HashMap::new());
         assert_eq!(resources.documents[&doc.get_element_by_id("html").unwrap()].natural_size, (96, 48));
         let svg = &resources.documents[&doc.get_element_by_id("image").unwrap()];
@@ -3064,7 +3089,7 @@ mod object_tests {
                 content_type: format!("{mime}; charset=utf-8"),
                 body: SVG.as_bytes().to_vec(),
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
             }), &HashMap::new(), &HashMap::new());
             let child = loaded.documents.remove(&node).unwrap()
                 .render(node, page, [80, 40], &|_| None, &mut Default::default()).unwrap();
@@ -3082,7 +3107,7 @@ mod object_tests {
         doc.url = Some("https://example.test/page.html".into());
         let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: if url.ends_with("remote") { "file:///tmp/private".into() } else { url.into() },
             content_type: "text/html; charset=utf-8".into(), body: b"<p>hello</p>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -3102,7 +3127,7 @@ mod object_tests {
         let child = doc.get_element_by_id("child").unwrap();
         let fetch = |url: &str| Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: url.into(),
             content_type: "text/html".into(),
             body: if url.ends_with("/start") {
@@ -3209,7 +3234,7 @@ mod object_tests {
                 fetched.borrow_mut().push(url.to_owned());
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: "text/html".into(), body: b"<p>Loaded</p>".to_vec(),
-                    refresh_header: None, default_style: None,
+                    refresh_header: None, default_style: None, referrer_policy: None,
                 })
             };
             let mut cache = ObjectResourceCache::default();
@@ -3272,7 +3297,7 @@ mod object_tests {
                     content_type: "text/html".into(),
                     body: b"<!doctype html><p>Resource</p>".to_vec(),
                     refresh_header: None,
-                    default_style: None,
+                    default_style: None, referrer_policy: None,
                 })
             };
             let mut cache = ObjectResourceCache::default();
@@ -3321,6 +3346,7 @@ mod object_tests {
                 length: 2,
                 ..Default::default()
             },
+            refresh_referrer: None,
         })]);
         let mut cache = ObjectResourceCache::default();
         let mut resources = load_object_resources(
@@ -3363,7 +3389,7 @@ mod object_tests {
                 "unsupported" => ("application/x-unsupported", b"plugin".as_slice()),
                 _ => panic!("inactive embed should not fetch: {url}"),
             };
-            Some(EmbeddedResponse { url: url.into(), content_type: mime.into(), body: body.into(), refresh_header: None, default_style: None })
+            Some(EmbeddedResponse { url: url.into(), content_type: mime.into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None })
         };
         let mut cache = ObjectResourceCache::default();
         let resources = load_object_resources(&parent, Some(&styles), &fetch, &HashMap::new(), &HashMap::new(),
@@ -3392,7 +3418,7 @@ mod object_tests {
         doc.url = Some("https://example.test/page".into());
         let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: url.into(), content_type: "application/xhtml+xml".into(),
             body: b"<html xmlns='http://www.w3.org/1999/xhtml'><body><p>child</p></body></html>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -3411,7 +3437,7 @@ mod object_tests {
         parent.set_url(Some("https://example.test/page".into()));
         let objects = load_object_fixture(&parent, &|url| Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: url.to_owned(), content_type: "text/html".into(),
             body: b"<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='nested.html' width='40' height='30'></iframe>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -3421,7 +3447,7 @@ mod object_tests {
             object, "https://example.test/page", [80, 50],
             &|url| {
                 assert_eq!(url, "https://example.test/nested.html");
-                Some(EmbeddedResponse { refresh_header: None, default_style: None, url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
+                Some(EmbeddedResponse { refresh_header: None, default_style: None, referrer_policy: None, url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
             },
             &|_| None, &mut Default::default(), None,
         ).expect("object document renders");

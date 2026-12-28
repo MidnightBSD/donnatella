@@ -495,9 +495,17 @@ impl NestedNavigation {
                         security_url,
                         url,
                         initiator,
-                        &|url| fetch(url).filter(|response| {
-                            sibling.as_ref().is_none_or(|target| target.allows(&response.url))
-                        }),
+                        &|url| {
+                            let response = if embedded::is_http_url(url) {
+                                match navigation.output.refresh_referrer.as_ref().zip(children.image_client.as_ref()) {
+                                    Some((referrer, _)) => referrer.fetch(url, &crate::page_client()),
+                                    None => fetch(url),
+                                }
+                            } else {
+                                fetch(url)
+                            }?;
+                            sibling.as_ref().is_none_or(|target| target.allows(&response.url)).then_some(response)
+                        },
                     ) {
                         self.begin_document(node, update, entry);
                         changed = true;
@@ -712,7 +720,7 @@ mod tests {
             content_type: "text/html".into(),
             body: b"<p>Loaded</p>".to_vec(),
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
         };
         let parent = donnatella_html::parse("<object data=/document></object>");
         let posted = embedded::load_nested_post_response(

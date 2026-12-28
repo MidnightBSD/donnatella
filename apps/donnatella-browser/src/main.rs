@@ -29,6 +29,7 @@ mod form_state;
 mod media;
 mod form_widgets;
 mod page_runtime;
+mod refresh_referrer;
 mod page_styles;
 mod prefetch;
 mod dialog_input;
@@ -99,6 +100,7 @@ enum InboxMsg {
         content_type: String,
         refresh_header: Option<String>,
         default_style: Option<String>,
+        referrer_policy: Option<String>,
     },
     LoadError {
         tab_id: usize,
@@ -766,6 +768,7 @@ fn build_ui(app: &Application) {
                         content_type,
                         refresh_header,
                         default_style,
+                        referrer_policy,
                     } => {
                         eprintln!("[donnatella] inbox Loaded tab={} url={} bytes={} ctype={}", tab_id, url, html.len(), content_type);
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
@@ -782,6 +785,7 @@ fn build_ui(app: &Application) {
                                 p.content_type = content_type;
                                 p.refresh_header = refresh_header;
                                 p.default_style = default_style;
+                                p.referrer_policy = referrer_policy;
                                 p.style_sets = Default::default();
                                 p.loading_document = false;
                                 p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
@@ -981,7 +985,7 @@ fn build_ui(app: &Application) {
                         if let Some(tab) = tab {
                             apply_scripted_child_edits(&tab.page, &target, output.edits);
                             let moved = output.request.is_some_and(|request| {
-                                !matches!(navigate_scripted_child(&tab.page, &target, request), ChildGet::Rejected)
+                                !matches!(navigate_scripted_child(&tab.page, &target, request, output.refresh_referrer), ChildGet::Rejected)
                             });
                             if let Some(post) = output.parent_post.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
                                 navigate_child_request(&tab.page, target.source, post.request, &status, None, Some(post.source));
@@ -1440,6 +1444,7 @@ fn make_tab(
         content_type: String::new(),
         refresh_header: None,
         default_style: None,
+        referrer_policy: None,
         style_sets: Default::default(),
         last_width: Cell::new(0.0),
         viewport_height: Cell::new(0.0),
@@ -1727,6 +1732,7 @@ fn load_request_with_history(
                     character_encoding: "UTF-8",
                     refresh_header: None,
                     default_style: None,
+                    referrer_policy: None,
                 });
                 return;
             }
@@ -1757,6 +1763,7 @@ fn load_request_with_history(
             content_type: content_type.into(),
             refresh_header: response.header("refresh").map(str::to_owned),
             default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
+            referrer_policy: refresh_referrer::response_policy(&response).map(|policy| policy.as_str().to_owned()),
         });
     });
 }
@@ -2120,6 +2127,7 @@ fn close_page(page: &Rc<RefCell<PageState>>) {
     p.html.clear();
     p.refresh_header = None;
     p.default_style = None;
+    p.referrer_policy = None;
 }
 
 fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) -> RenderRequest {
@@ -2174,11 +2182,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
     }
     let (sender, receiver) = channel();
-    let (url, html, ctype, character_encoding, refresh_header, default_style, navigation) = {
+    let (url, html, ctype, character_encoding, refresh_header, default_style, referrer_policy, navigation) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
-        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, p.refresh_header.clone(), p.default_style.clone(), navigation)
+        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), navigation)
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
@@ -2213,6 +2221,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         doc.character_encoding = character_encoding;
         doc.initialize_preferred_stylesheet_set(default_style);
+        doc.set_referrer_metadata(referrer_policy, None);
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         let image_client = donnatella_net::Client {
@@ -2898,7 +2907,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 if let Some(snapshot) = standby {
                     early_painter.show_object_standby(snapshot);
                 }
-                let response = embedded::fetch_object_response(&image_client, kind, url);
+                let referrer = child_history.get(&node).filter(|entry| entry.host.resolve(&doc) == Some(node))
+                    .and_then(|entry| entry.refresh_referrer.as_ref());
+                let client = referrer.map(|referrer| referrer.client(&image_client));
+                let response = embedded::fetch_object_response(client.as_ref().unwrap_or(&image_client), kind, url);
                 if showing_standby {
                     early_painter.finish_object_standby();
                 }
@@ -3455,11 +3467,14 @@ fn render_frameset(
             urls.get(&node).map(String::as_str), responses.contains_key(&node), epoch)
         {
             Load::Start { navigation, parent_url, base, url, initiator, .. } => {
+                let refresh_referrer = children.refresh_referrer(node);
                 let source = if let Some(response) = responses.get(&node) {
                     Source::Posted(response)
                 } else if let Some(url) = &url {
                     if embedded::is_about_blank(url) {
                         Source::Blank { url, inherited_base: &base, initiator: initiator.as_ref() }
+                    } else if let Some(referrer) = refresh_referrer.as_ref() {
+                        Source::Refresh(url, referrer)
                     } else {
                         Source::Url(url)
                     }
@@ -4888,6 +4903,7 @@ fn navigate_child_get(
     token: Option<&Arc<()>>,
     update: child_history::Update,
     initiator: Option<donnatella_js::NavigationInitiator>,
+    referrer: Option<refresh_referrer::RefreshReferrer>,
 ) -> ChildGet {
     {
         let page = page.borrow();
@@ -4910,6 +4926,7 @@ fn navigate_child_get(
             }
         }));
         state.navigate_get(node, url, update, initiator);
+        state.history.set_refresh_referrer(node, referrer);
     }
     rerender_page(page);
     ChildGet::Document
@@ -4931,6 +4948,7 @@ fn navigate_scripted_child(
     page: &Rc<RefCell<PageState>>,
     target: &child_events::Target,
     request: donnatella_js::NavigationRequest,
+    referrer: Option<refresh_referrer::RefreshReferrer>,
 ) -> ChildGet {
     // Location belongs to the isolated child's own browsing context, even
     // when an authored link or form has a parent or sibling target.
@@ -4948,7 +4966,7 @@ fn navigate_scripted_child(
                 return ChildGet::Document;
             }
             let update = if replace { child_history::Update::Replace } else { child_history::Update::Push };
-            navigate_child_get(page, target.source, url, Some(&target.token), update, initiator)
+            navigate_child_get(page, target.source, url, Some(&target.token), update, initiator, referrer)
         }
         donnatella_js::NavigationRequest::Traverse(delta) => {
             traverse_child(page, target.source, &target.token, delta)
@@ -5008,7 +5026,7 @@ fn navigate_child_request(
 ) {
     let node = target.node();
     match request {
-        Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push, initiator); }
+        Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push, initiator, None); }
         Submission::Post { url, content_type, body } => {
             let (tab_id, navigation, ticket, is_object, nested_source) = {
                 let page = page.borrow();
@@ -6226,7 +6244,7 @@ fn finish_child_interaction(
         }
     };
     if let Some(request) = output.request {
-        match navigate_scripted_child(&tab.page, &target, request) {
+        match navigate_scripted_child(&tab.page, &target, request, output.refresh_referrer) {
             ChildGet::Fragment => {
                 if result.dirty { rerender_page(&tab.page); }
                 return;

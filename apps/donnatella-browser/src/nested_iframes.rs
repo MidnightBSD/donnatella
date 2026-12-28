@@ -5,7 +5,8 @@ use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::DeclarativeRefresh;
 
-use crate::embedded::{EmbeddedResponse, NestedSource, MAX_NESTED_RESPONSE_CACHE_BYTES};
+use crate::embedded::{EmbeddedResponse, NestedSource, PreviewPolicy, MAX_NESTED_RESPONSE_CACHE_BYTES};
+use crate::refresh_referrer::RefreshReferrer;
 
 type Slot = (Option<u64>, NodeId);
 
@@ -30,12 +31,14 @@ pub(crate) struct RefreshTarget {
     pub(crate) url: String,
     pub(crate) document_url: String,
     pub(crate) security_url: String,
+    pub(crate) referrer: RefreshReferrer,
 }
 
 struct Refresh {
     directive: DeclarativeRefresh,
     document_url: String,
     security_url: String,
+    referrer: RefreshReferrer,
 }
 
 struct Navigation {
@@ -130,12 +133,13 @@ impl NestedIframes {
 
     pub(crate) fn observe_refresh(
         &mut self, owner: Option<u64>, node: NodeId, id: u64, doc: &Document,
-        security_url: &str, header: Option<&str>, allow_meta: bool, inline_base: Option<&str>,
+        security_url: &str, header: Option<&str>, policy: PreviewPolicy, inline_base: Option<&str>,
     ) {
         let Some(navigation) = self.active_request(owner, node, id) else { return };
         if navigation.refresh.is_some() {
             return;
         }
+        let referrer = RefreshReferrer::capture(doc, policy.opaque_origin);
         let inline_document = inline_base.map(|base| {
             let mut doc = doc.clone();
             doc.set_url(Some("about:srcdoc".to_owned()));
@@ -148,11 +152,11 @@ impl NestedIframes {
         if let Some(header) = header {
             directive.observe_header(doc, header);
         }
-        if allow_meta {
+        if policy.allow_meta_refresh {
             directive.observe_document(doc);
         }
         directive.document_loaded();
-        navigation.refresh = Some(Refresh { directive, document_url, security_url: security_url.to_owned() });
+        navigation.refresh = Some(Refresh { directive, document_url, security_url: security_url.to_owned(), referrer });
     }
 
     pub(crate) fn take_refresh(
@@ -163,6 +167,7 @@ impl NestedIframes {
             url: pending.directive.take_due()?,
             document_url: pending.document_url.clone(),
             security_url: pending.security_url.clone(),
+            referrer: pending.referrer.clone(),
         })
     }
 
@@ -290,19 +295,19 @@ mod tests {
         doc.set_url(Some("https://example.test/old".into()));
         let mut frames = NestedIframes::default();
         let old = frames.select(None, 1, source("old"), false).render.unwrap();
-        frames.observe_refresh(None, 1, old.id, &doc, "https://example.test/", None, true, None);
+        frames.observe_refresh(None, 1, old.id, &doc, "https://example.test/", None, Default::default(), None);
         assert_eq!(frames.next_refresh_delay(), Some(Duration::ZERO));
         let changed = frames.select(None, 1, source("changed"), false).render.unwrap();
         assert_ne!(old.id, changed.id);
         assert!(frames.take_refresh(None, 1, old.id).is_none());
         assert_eq!(frames.next_refresh_delay(), None);
 
-        frames.observe_refresh(None, 1, changed.id, &doc, "https://example.test/", Some("0; url=header"), false, None);
+        frames.observe_refresh(None, 1, changed.id, &doc, "https://example.test/", Some("0; url=header"), PreviewPolicy { allow_meta_refresh: false, opaque_origin: true }, None);
         let due = frames.take_refresh(None, 1, changed.id).unwrap();
         assert_eq!(due.url, "https://example.test/header");
         let new = frames.commit_refresh(None, 1, changed.id, Some(EmbeddedResponse {
             url: due.url, content_type: "text/html".into(), body: b"<p>new</p>".to_vec(),
-            refresh_header: None, default_style: None,
+            refresh_header: None, default_style: None, referrer_policy: None,
         })).unwrap();
         assert_ne!(changed.id, new.id);
         let repainted = frames.select(None, 1, source("changed"), false).render.unwrap();

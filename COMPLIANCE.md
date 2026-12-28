@@ -44,7 +44,8 @@ or test-run logs; git history and commit messages hold those.
 ### Meta refresh and `Refresh` header
 
 - Tabs and live child documents honor the first valid refresh directive and replace the history entry. Retained static iframe previews also honor meta and HTTP refresh, including URL-less `srcdoc` refresh, within the current preview. Meta refresh is ignored in shadow roots and script-blocking sandboxes. HTTP Refresh still applies in those sandboxes.
-- Gaps: parser-time ordering against scripts, legacy non-ASCII header URL bytes, and embedded-refresh referrer behavior. Standalone previews without a browser worker have no refresh timer.
+- Embedded refresh applies the initiating document’s referrer policy from its HTTP response or referrer meta element. For `srcdoc`, the referrer source comes from the containing document. Opaque sandboxes send no `Referer`.
+- Gaps: parser-time ordering against scripts, legacy non-ASCII header URL bytes, and policy changes delivered by redirect responses. Standalone previews without a browser worker have no refresh timer.
 
 ### Stylesheet elements
 

@@ -127,9 +127,16 @@ pub struct Document {
     pub(crate) fragment_target: Option<NodeId>,
     /// Inherited fallback base for an inline child document such as iframe srcdoc.
     pub inherited_base_url: Option<String>,
+    referrer: Option<std::sync::Arc<ReferrerMetadata>>,
     /// Whether scripting is enabled (affects `<noscript>` parsing and the
     /// `document` object exposed to ECMAScript).
     pub scripting_enabled: bool,
+}
+
+#[derive(Debug)]
+struct ReferrerMetadata {
+    policy: Option<String>,
+    inherited_url: Option<String>,
 }
 
 fn attribute_matches_qualified_name(attribute: &Attribute, name: &str, folded: &str) -> bool {
@@ -146,6 +153,20 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Store the response policy and, for srcdoc, its containing document URL.
+    pub fn set_referrer_metadata(&mut self, policy: Option<String>, inherited_url: Option<String>) {
+        self.referrer = (policy.is_some() || inherited_url.is_some())
+            .then(|| std::sync::Arc::new(ReferrerMetadata { policy, inherited_url }));
+    }
+
+    pub fn referrer_policy(&self) -> Option<&str> {
+        self.referrer.as_ref()?.policy.as_deref()
+    }
+
+    pub fn inherited_referrer_url(&self) -> Option<&str> {
+        self.referrer.as_ref()?.inherited_url.as_deref()
+    }
+
     /// Record that a custom element was upgraded by its definition.
     pub fn set_custom_element_defined(&mut self, node: NodeId) {
         self.defined_custom_elements.insert(node);
@@ -224,6 +245,7 @@ impl Document {
             url: None,
             fragment_target: None,
             inherited_base_url: None,
+            referrer: None,
             scripting_enabled: true,
         }
     }

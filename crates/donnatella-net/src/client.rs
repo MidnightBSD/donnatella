@@ -41,7 +41,24 @@ pub enum ReferrerPolicy {
 
 impl ReferrerPolicy {
     pub fn from_attribute(value: &str) -> Self {
-        match value.to_ascii_lowercase().as_str() {
+        Self::parse(value).unwrap_or_default()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoReferrer => "no-referrer",
+            Self::NoReferrerWhenDowngrade => "no-referrer-when-downgrade",
+            Self::SameOrigin => "same-origin",
+            Self::Origin => "origin",
+            Self::StrictOrigin => "strict-origin",
+            Self::OriginWhenCrossOrigin => "origin-when-cross-origin",
+            Self::StrictOriginWhenCrossOrigin => "strict-origin-when-cross-origin",
+            Self::UnsafeUrl => "unsafe-url",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.to_ascii_lowercase().as_str() {
             "no-referrer" => Self::NoReferrer,
             "no-referrer-when-downgrade" => Self::NoReferrerWhenDowngrade,
             "same-origin" => Self::SameOrigin,
@@ -49,8 +66,9 @@ impl ReferrerPolicy {
             "strict-origin" => Self::StrictOrigin,
             "origin-when-cross-origin" => Self::OriginWhenCrossOrigin,
             "unsafe-url" => Self::UnsafeUrl,
-            _ => Self::StrictOriginWhenCrossOrigin,
-        }
+            "strict-origin-when-cross-origin" => Self::StrictOriginWhenCrossOrigin,
+            _ => return None,
+        })
     }
 }
 

@@ -1763,7 +1763,7 @@ mod navigation_tests {
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         assert!(state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
         })));
         assert!(!state.queue_fragment(node, url, crate::child_history::Update::Push));
@@ -1772,7 +1772,7 @@ mod navigation_tests {
         let (pending_post, _) = state.inline_posts.start(node).unwrap();
         assert!(state.queue_fragment(node, target_url, crate::child_history::Update::Push));
         assert!(!state.inline_posts.finish(node, pending_post, Some(EmbeddedResponse {
-            refresh_header: None, default_style: None, url: "https://example.test/late".into(),
+            refresh_header: None, default_style: None, referrer_policy: None, url: "https://example.test/late".into(),
             content_type: "text/html".into(), body: Vec::new(),
         })));
         assert_eq!(state.inline_posts.snapshot().values().next().unwrap().url, url);
@@ -2005,7 +2005,7 @@ mod inline_post_tests {
         let (latest, _) = state.inline_posts.start(node).unwrap();
         let response = || EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: "https://example.test/thanks".into(),
             content_type: "text/html".into(),
             body: b"<p>Submitted</p>".to_vec(),
@@ -2050,7 +2050,7 @@ mod inline_post_tests {
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: "https://example.test/thanks".into(),
             content_type: "text/html".into(),
             body: b"<p>Submitted</p>".to_vec(),
@@ -2067,7 +2067,7 @@ mod inline_post_tests {
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None,
             url: "https://example.test/another-receipt".into(),
             content_type: "text/html".into(), body: b"<p>Submitted again</p>".to_vec(),
         }));

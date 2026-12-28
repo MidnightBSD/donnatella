@@ -488,7 +488,7 @@ mod tests {
                     content_type: mime.into(),
                     body: html.into_bytes(),
                     refresh_header: None,
-                    default_style: None,
+                    default_style: None, referrer_policy: None,
                 })
             };
             let render = |children: &mut ChildDocuments, engine: &mut JsEngine| {
@@ -690,7 +690,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: html.as_bytes().into(),
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
             })
         };
         let mut children = ChildDocuments::default();

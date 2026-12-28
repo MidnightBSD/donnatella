@@ -16,7 +16,7 @@ use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosit
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, ObjectSource};
-use crate::{child_events, child_history};
+use crate::{child_events, child_history, refresh_referrer::{self, RefreshReferrer}};
 
 pub(crate) enum Source<'a> {
     Blank { url: &'a str, inherited_base: &'a str, initiator: Option<&'a NavigationInitiator> },
@@ -26,6 +26,7 @@ pub(crate) enum Source<'a> {
         inherited_base: &'a str,
     },
     Url(&'a str),
+    Refresh(&'a str, &'a RefreshReferrer),
     Posted(&'a EmbeddedResponse),
     Object(&'a ObjectSource),
     History(&'a child_history::Entry),
@@ -48,7 +49,7 @@ impl From<&Source<'_>> for SourceKey {
             Source::Blank { url, .. } => Self::Blank((*url).to_owned()),
             Source::InitialBlank { .. } => Self::InitialBlank,
             Source::Inline { markup, .. } => Self::Inline((*markup).to_owned()),
-            Source::Url(url) => Self::Url((*url).to_owned()),
+            Source::Url(url) | Source::Refresh(url, _) => Self::Url((*url).to_owned()),
             Source::Posted(_) => Self::Posted,
             Source::Object(source) => Self::Object(source.revision),
             Source::History(_) => Self::History,
@@ -183,6 +184,7 @@ pub(crate) struct ParentPost {
 pub(crate) struct HistoryOutput {
     pub(crate) edits: Vec<HistoryEdit>,
     pub(crate) request: Option<NavigationRequest>,
+    pub(crate) refresh_referrer: Option<RefreshReferrer>,
     pub(crate) action: Option<crate::ControlAction>,
     pub(crate) validation_snapshot: Option<(u64, Document, donnatella_js::ValidationStamp)>,
     pub(crate) parent_post: Option<ParentPost>,
@@ -207,7 +209,7 @@ impl Child {
             Source::Blank { .. } | Source::InitialBlank { .. } | Source::Inline { .. } => true,
             Source::Object(object) => object.document.url.as_deref().is_some_and(embedded::is_about_blank),
             Source::History(entry) => entry.response.inherited_origin,
-            Source::Url(_) | Source::Posted(_) => false,
+            Source::Url(_) | Source::Refresh(..) | Source::Posted(_) => false,
         };
         let (mut document, markup, refresh_header) = if let Source::History(entry) = source {
             if !embedded::allowed_from(&key.parent_url, &entry.url) {
@@ -227,6 +229,15 @@ impl Child {
                         return None;
                     }
                     fetched = fetch(url)?;
+                    Some(&fetched)
+                }
+                Source::Refresh(url, referrer) => {
+                    if !embedded::allowed_from(parent, url) { return None; }
+                    fetched = if images.is_some() && embedded::is_http_url(url) {
+                        referrer.fetch(url, &crate::page_client())
+                    } else {
+                        fetch(url)
+                    }?;
                     Some(&fetched)
                 }
                 Source::Posted(response) => Some(response),
@@ -284,6 +295,14 @@ impl Child {
             );
             document.character_encoding = encoding;
             document.initialize_preferred_stylesheet_set(response.and_then(|response| response.default_style.clone()));
+            document.set_referrer_metadata(response.and_then(|response| response.referrer_policy).map(|policy| policy.as_str().to_owned()), None);
+            if matches!(source, Source::Inline { .. }) {
+                if let Some(parent) = agent.as_ref() {
+                    refresh_referrer::inherit_for_srcdoc(&mut document, &parent.host.doc.borrow());
+                } else {
+                    document.set_referrer_metadata(None, Some(parent.to_owned()));
+                }
+            }
             (document, markup, response.and_then(|response| response.refresh_header.clone()))
         };
         if let Some(initiator) = &key.blank_initiator {
@@ -328,7 +347,7 @@ impl Child {
                 },
                 network_get: match source {
                     Source::Object(source) => source.network_get,
-                    Source::Url(_) => document.url.as_deref().is_some_and(embedded::is_http_url),
+                    Source::Url(_) | Source::Refresh(..) => document.url.as_deref().is_some_and(embedded::is_http_url),
                     _ => false,
                 },
             }),
@@ -518,6 +537,7 @@ impl Child {
     fn take_history_output(&mut self, agent: Option<&mut JsEngine>) -> HistoryOutput {
         let mut parent_post = None;
         let mut validation_snapshot = None;
+        let mut refresh_referrer = None;
         let (edits, request, picker) = self.document.with_engine(agent, |engine| {
             let validation = engine.take_validation_feedback().map(|node| {
                 validation_snapshot = Some((self.events.revision, engine.host.doc.borrow().clone(), engine.host.validation_stamp()));
@@ -534,9 +554,12 @@ impl Child {
             (
                 engine.take_history_edits(),
                 engine.take_navigation_request().or_else(|| engine.take_due_refresh()
-                    .map(|url| NavigationRequest::Load {
-                        initiator: embedded::is_about_blank(&url).then(|| engine.navigation_initiator()),
-                        url, replace: true,
+                    .map(|url| {
+                        refresh_referrer = Some(RefreshReferrer::capture(&engine.host.doc.borrow(), self.scripts.opaque_origin));
+                        NavigationRequest::Load {
+                            initiator: embedded::is_about_blank(&url).then(|| engine.navigation_initiator()),
+                            url, replace: true,
+                        }
                     })).or(parent_request),
                 validation.or_else(|| engine.take_picker_request().and_then(|node| {
                     crate::script_picker_action(&engine.host.doc.borrow(), node)
@@ -544,7 +567,12 @@ impl Child {
             )
         }).unwrap_or_else(|| (
             Vec::new(),
-            self.static_refresh.take_due().map(|url| NavigationRequest::Load { url, replace: true, initiator: None }),
+            self.static_refresh.take_due().map(|url| {
+                if let ChildDocument::Static(document) = &self.document {
+                    refresh_referrer = Some(RefreshReferrer::capture(document, self.scripts.opaque_origin));
+                }
+                NavigationRequest::Load { url, replace: true, initiator: None }
+            }),
             None,
         ));
         if let Some(edit) = edits.last() {
@@ -554,7 +582,7 @@ impl Child {
             NavigationRequest::Load { url, .. } => embedded::allowed_from(&self.security_url, url),
             NavigationRequest::Traverse(_) | NavigationRequest::Reload => true,
         });
-        HistoryOutput { edits, request, action: self.events.script_actions.take().or(picker), validation_snapshot, parent_post }
+        HistoryOutput { edits, request, refresh_referrer, action: self.events.script_actions.take().or(picker), validation_snapshot, parent_post }
     }
 
     fn snapshot(
@@ -810,6 +838,10 @@ impl ChildDocuments {
             }).unwrap_or_else(|| child.static_refresh.next_delay().is_some_and(|delay| delay.is_zero()));
         }
         dirty
+    }
+
+    pub(crate) fn refresh_referrer(&self, node: NodeId) -> Option<RefreshReferrer> {
+        self.history.get(&node)?.refresh_referrer.clone()
     }
 
     pub(crate) fn document_realm(&self, node: NodeId) -> Option<&DocumentRealm> {
@@ -1147,6 +1179,8 @@ impl ChildDocuments {
             // The budget limits each presented subtree. Reflow after a load
             // handler can reuse responses and lay out the same slots again.
             *budget = budget_at_entry;
+            // The pass can recurse through live objects before returning a
+            // snapshot. Keep its result slot small at every level.
             let (snapshot, dirty) = Self::paint_child_pass(
                 child, viewport, margins, fetch, load, images, dpr,
                 viewport_offset, visible, agent.as_deref_mut(), budget,
@@ -1157,7 +1191,7 @@ impl ChildDocuments {
                 break;
             }
         }
-        last
+        last.map(|snapshot| *snapshot)
     }
 
     fn paint_child_pass(
@@ -1172,7 +1206,7 @@ impl ChildDocuments {
         visible: Option<&crate::lazy_images::ChildRequests>,
         mut agent: Option<&mut JsEngine>,
         budget: &mut LiveEmbedBudget,
-    ) -> Option<(EmbeddedDocument, bool)> {
+    ) -> Option<(Box<EmbeddedDocument>, bool)> {
         let image_viewport = image_viewport(viewport, dpr);
         if let Some((_, token, offset)) = viewport_offset {
             if Arc::ptr_eq(token, &child.token) {
@@ -1326,7 +1360,7 @@ impl ChildDocuments {
             child.scripts.enabled && images.is_some(),
             Some(embedded::EmbeddedObjectPaint { resources: objects, render: &mut render_object }),
             preview_wake.as_ref(),
-            scripts.meta_refresh_allowed,
+            embedded::PreviewPolicy { allow_meta_refresh: scripts.meta_refresh_allowed, opaque_origin: scripts.opaque_origin },
         )?;
         if child.key.nested_context {
             child.nested_scroll_offset = Some(snapshot.viewport_offset());
@@ -1474,7 +1508,7 @@ mod tests {
                     content_type: content_type.into(),
                     body: body.as_bytes().to_vec(),
                     refresh_header: None,
-                    default_style: None,
+                    default_style: None, referrer_policy: None,
                 })
             };
             let mut children = ChildDocuments::default();
@@ -1511,7 +1545,7 @@ mod tests {
                     "https://example.test/instance" => { fetches.set(fetches.get() + 1); ("text/html", "<p>instance</p>") },
                     _ => panic!("unexpected resource {url}"),
                 };
-                Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.as_bytes().into(), refresh_header: None, default_style: None })
+                Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.as_bytes().into(), refresh_header: None, default_style: None, referrer_policy: None })
             };
             let mut children = ChildDocuments::default();
             let render = |children: &mut ChildDocuments| children.render(
@@ -1552,7 +1586,7 @@ mod tests {
                 br#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">
                     <object declare id=target data=/instance></object>"#
             } else { fetches.set(fetches.get() + 1); b"<p>instance</p>" };
-            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.into(), refresh_header: None, default_style: None })
+            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None })
         };
         let mut children = ChildDocuments::default();
         let render = |children: &mut ChildDocuments| children.render(
@@ -1601,7 +1635,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: content_type.into(),
-                    body: text.as_bytes().to_vec(), refresh_header: None, default_style: None,
+                    body: text.as_bytes().to_vec(), refresh_header: None, default_style: None, referrer_policy: None,
                 })
             };
             let render = |children: &mut ChildDocuments| {
@@ -1671,7 +1705,7 @@ mod tests {
             };
             Some(EmbeddedResponse {
                 url: url.into(), content_type: content_type.into(), body: body.into(),
-                refresh_header: None, default_style: None,
+                refresh_header: None, default_style: None, referrer_policy: None,
             })
         };
         let mut children = ChildDocuments::default();
@@ -1714,7 +1748,7 @@ mod tests {
             };
             Some(EmbeddedResponse {
                 url: url.into(), content_type: content_type.into(), body,
-                refresh_header: None, default_style: None,
+                refresh_header: None, default_style: None, referrer_policy: None,
             })
         };
         let mut children = ChildDocuments::default();
@@ -1799,7 +1833,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: body.into(),
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
             })
         };
 
@@ -1832,7 +1866,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: markup.as_bytes().to_vec(),
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
             })
         };
         let mut children = ChildDocuments::default();
@@ -1911,7 +1945,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: "text/html".into(),
-                    body: markup.into_bytes(), refresh_header: None, default_style: None,
+                    body: markup.into_bytes(), refresh_header: None, default_style: None, referrer_policy: None,
                 })
             };
             let mut children = ChildDocuments::default();
@@ -1953,7 +1987,7 @@ mod tests {
             };
             Some(EmbeddedResponse {
                 url: url.to_owned(), content_type: "text/html".into(),
-                body: markup.as_bytes().to_vec(), refresh_header: None, default_style: None,
+                body: markup.as_bytes().to_vec(), refresh_header: None, default_style: None, referrer_policy: None,
             })
         };
         let mut children = ChildDocuments::default();
@@ -1995,7 +2029,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: markup.into_bytes(),
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
             })
         };
         let render = |children: &mut ChildDocuments| {
@@ -2044,7 +2078,7 @@ mod tests {
                     content_type: "text/html".into(),
                     body: markup.into_bytes(),
                     refresh_header: None,
-                    default_style: None,
+                    default_style: None, referrer_policy: None,
                 })
             };
             let mut children = ChildDocuments::default();
@@ -2073,7 +2107,7 @@ mod tests {
             };
             Some(EmbeddedResponse {
                 url: url.to_owned(), content_type: "text/html".into(), body: markup.as_bytes().to_vec(),
-                refresh_header: None, default_style: None,
+                refresh_header: None, default_style: None, referrer_policy: None,
             })
         };
         let mut children = ChildDocuments::default();
@@ -2134,7 +2168,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: "text/html".into(), body: markup.into_bytes(),
-                    refresh_header: None, default_style: None,
+                    refresh_header: None, default_style: None, referrer_policy: None,
                 })
             };
             let render = |children: &mut ChildDocuments| {
@@ -2207,7 +2241,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: "text/html".into(), body: body.into_bytes(),
-                    refresh_header: None, default_style: None,
+                    refresh_header: None, default_style: None, referrer_policy: None,
                 })
             };
             let mut children = ChildDocuments::default();
@@ -2286,7 +2320,7 @@ mod tests {
         let fetch = |url: &str| {
             Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
                 body: br#"<div id=next></div><script>
@@ -2382,7 +2416,7 @@ mod tests {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
                 body: br#"<p id=status>initial</p><script>
@@ -2511,7 +2545,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: b"<meta http-equiv=refresh content='0; url=/blocked'>".to_vec(),
                 refresh_header: Some("0; url=/redirect".into()),
-                default_style: None,
+                default_style: None, referrer_policy: None,
             }),
             &|_| None,
         ).unwrap();
@@ -2535,7 +2569,7 @@ mod tests {
             *requests.borrow_mut().entry(url.to_owned()).or_default() += 1;
             Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: b"<p>nested</p>".to_vec(),

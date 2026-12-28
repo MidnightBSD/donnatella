@@ -42,6 +42,7 @@ pub(crate) struct RenderHistory {
     pub restored: Option<Entry>,
     pub blank_initiator: Option<NavigationInitiator>,
     pub position: HistoryPosition,
+    pub refresh_referrer: Option<crate::refresh_referrer::RefreshReferrer>,
 }
 
 pub(crate) struct Commit {
@@ -59,6 +60,7 @@ struct Timeline {
     pending: Option<Update>,
     restored: Option<Entry>,
     blank_initiator: Option<NavigationInitiator>,
+    refresh_referrer: Option<crate::refresh_referrer::RefreshReferrer>,
 }
 
 impl Timeline {
@@ -133,6 +135,7 @@ impl Histories {
         if let Some(timeline) = self.slots.get_mut(&node) {
             timeline.host = host;
             let update = timeline.pending.take()?;
+            timeline.refresh_referrer = None;
             timeline.update(entry.clone(), update);
             return matches!(update, Update::Traverse(_)).then(|| Commit {
                 url: entry.url.clone(),
@@ -149,6 +152,7 @@ impl Histories {
             pending: None,
             restored: None,
             blank_initiator: None,
+            refresh_referrer: None,
         });
         None
     }
@@ -169,6 +173,13 @@ impl Histories {
             timeline.pending = Some(update);
             timeline.restored = restored;
             timeline.blank_initiator = blank_initiator;
+            timeline.refresh_referrer = None;
+        }
+    }
+
+    pub fn set_refresh_referrer(&mut self, node: NodeId, referrer: Option<crate::refresh_referrer::RefreshReferrer>) {
+        if let Some(timeline) = self.slots.get_mut(&node) {
+            timeline.refresh_referrer = referrer;
         }
     }
 
@@ -280,6 +291,7 @@ impl Histories {
                         restored: timeline.restored.clone(),
                         blank_initiator: timeline.blank_initiator.clone(),
                         position,
+                        refresh_referrer: timeline.refresh_referrer.clone(),
                     },
                 )
             })
