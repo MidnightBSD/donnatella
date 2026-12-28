@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 use crate::tokenizer::Token;
 use donnatella_dom::{Document, NodeId, NodeKind};
+use donnatella_dom::Namespace;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Combinator {
@@ -43,6 +44,8 @@ pub struct AttrSelector {
     pub op: AttrOp,
     pub value: String,
     pub case_insensitive: bool,
+    /// The `s` flag: compare values exactly, whatever the attribute.
+    pub case_sensitive: bool,
 }
 
 /// an+b microsyntax
@@ -456,6 +459,7 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
     let mut op = AttrOp::Exists;
     let mut value = String::new();
     let mut case_insensitive = false;
+    let mut case_sensitive = false;
     // the end of the input closes an open bracket
     match p.peek() {
         Some(Token::Delim(']') | Token::Eof) | None => {
@@ -465,6 +469,7 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
                 op,
                 value,
                 case_insensitive,
+                case_sensitive,
             });
         }
         Some(Token::Delim('=')) => {
@@ -512,6 +517,7 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
             p.bump();
             p.skip_ws();
         } else if flag.eq_ignore_ascii_case("s") {
+            case_sensitive = true;
             p.bump();
             p.skip_ws();
         }
@@ -525,6 +531,7 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
         op,
         value,
         case_insensitive,
+        case_sensitive,
     })
 }
 
@@ -967,12 +974,25 @@ fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState<
     true
 }
 
+const HTML_CASELESS_VALUES: [&str; 46] = [
+    "accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset", "checked",
+    "clear", "codetype", "color", "compact", "declare", "defer", "dir", "direction", "disabled",
+    "enctype", "face", "frame", "hreflang", "http-equiv", "lang", "language", "link", "media",
+    "method", "multiple", "nohref", "noresize", "noshade", "nowrap", "readonly", "rel", "rev",
+    "rules", "scope", "scrolling", "selected", "shape", "target", "text", "type", "valign",
+    "valuetype", "vlink",
+];
+
 fn match_attr(doc: &Document, el: NodeId, a: &AttrSelector) -> bool {
     let v = match doc.get_attribute(el, &a.name) {
         Some(v) => v,
         None => return false,
     };
-    let (v, want): (Cow<'_, str>, Cow<'_, str>) = if a.case_insensitive {
+    // HTML compares these attributes' values without case in HTML documents
+    let folded = a.case_insensitive || !a.case_sensitive && !doc.is_xml
+        && matches!(doc.element_namespace(el), Some(Namespace::Html))
+        && HTML_CASELESS_VALUES.binary_search(&a.name.as_str()).is_ok();
+    let (v, want): (Cow<'_, str>, Cow<'_, str>) = if folded {
         (v.to_ascii_lowercase().into(), a.value.to_ascii_lowercase().into())
     } else {
         (v.into(), a.value.as_str().into())

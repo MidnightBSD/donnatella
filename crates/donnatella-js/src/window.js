@@ -149,11 +149,19 @@
     SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64,
     SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024,
   });
+  const filtering = new WeakSet();
   const judge = (walker, node) => {
     if (!(walker.whatToShow & (1 << (node.nodeType - 1)))) return 3;
     const filter = walker.filter;
     if (!filter) return 1;
-    return typeof filter === 'function' ? filter(node) : filter.acceptNode(node);
+    if (filtering.has(walker)) throw new global.DOMException('The filter is already running', 'InvalidStateError');
+    filtering.add(walker);
+    try {
+      // the result is converted to an unsigned short, so `true` accepts
+      return (typeof filter === 'function' ? filter(node) : filter.acceptNode(node)) & 0xffff;
+    } finally {
+      filtering.delete(walker);
+    }
   };
   // the node after `node` in document order, staying inside `root`
   const following = (root, node, children) => {
@@ -275,6 +283,9 @@
   }
   define(global, 'TreeWalker', TreeWalker);
   define(global, 'NodeIterator', NodeIterator);
+  for (const [made, name] of [[TreeWalker, 'TreeWalker'], [NodeIterator, 'NodeIterator']]) {
+    Object.defineProperty(made.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  }
   define(document, 'createTreeWalker', (root, show, filter) => new TreeWalker(root, show, filter));
   define(document, 'createNodeIterator', (root, show, filter) => new NodeIterator(root, show, filter));
 
