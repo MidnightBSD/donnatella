@@ -6560,6 +6560,16 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64
         return;
     }
     widget.set_cursor_from_name(None);
+    let nested_preview = {
+        let frames = page.borrow().frames.clone();
+        let state = frames.lock().unwrap();
+        state.content.iter().find(|frame| frame.contains(x, y))
+            .and_then(|frame| state.nested_map_preview(frame.slot.node, x, y))
+    };
+    if let Some(preview) = nested_preview {
+        status.set_label(&preview.map_or_else(String::new, |url| format!("→ {url}")));
+        return;
+    }
     let frame_action = {
         let state = page.borrow().frames.clone();
         let state = state.lock().unwrap();
@@ -6578,6 +6588,19 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64
             .and_then(|t| donnatella_layout::hit_test_visible_overflow(&t.root, x, y))
     };
     let Some(hit) = hit else { return };
+    let nested_preview = {
+        let frames = page.borrow().iframe_frames.clone();
+        let preview = frames.lock().unwrap().nested_map_preview(hit, x, y);
+        preview
+    };
+    if let Some(preview) = nested_preview {
+        if with_document(page, |doc| doc.dialog_allows_interaction(hit)
+            && form_state::disclosure_visible(doc, hit)).unwrap_or(false)
+        {
+            status.set_label(&preview.map_or_else(String::new, |url| format!("→ {url}")));
+        }
+        return;
+    }
     if let Some(action) = inline_child_link(page, hit, x, y, false) {
         if let Some(link) = action { status.set_label(&format!("→ {}", link.url)); }
         return;

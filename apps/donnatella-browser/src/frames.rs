@@ -1150,6 +1150,13 @@ impl FrameState {
         Some(content.link_at_click(&self.slots, x, y))
     }
 
+    pub(crate) fn nested_map_preview(&self, hit: NodeId, x: f64, y: f64) -> Option<Option<String>> {
+        if self.presented != self.generation { return None; }
+        let frame = self.child(hit)?;
+        if !self.child_was_presented(frame) { return None; }
+        frame.nested_map_preview(x, y)
+    }
+
     pub(crate) fn nested_fragment_at(&self, hit: NodeId, x: f64, y: f64) -> Option<(NestedFragment, Arc<()>)> {
         if self.presented != self.generation { return None; }
         let frame = self.child(hit)?;
@@ -1248,6 +1255,12 @@ impl FrameContent {
         let area = crate::image_map::area_at(&self.document, image, (cx, cy), rect)?;
         if !crate::image_map::allows_focus(&self.document, area) { return None; }
         Some((image, area, (cx, cy), rect))
+    }
+
+    pub(crate) fn nested_map_preview(&self, x: f64, y: f64) -> Option<Option<String>> {
+        let point = self.child_position(x, y)?;
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
+        crate::embedded::live_nested_map_preview(&self.document, &self.tree, &self.nested, hit, point)
     }
 
     pub(crate) fn live_hit_at(&self, x: f64, y: f64) -> Option<crate::embedded::LiveHit<'_>> {

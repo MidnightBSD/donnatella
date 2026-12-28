@@ -24,6 +24,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) image: Image,
     pub(crate) nested: HashMap<NodeId, EmbeddedDocument>,
     embedding_source: Option<NestedSource>,
+    owner_resource: Option<(EmbeddedKind, u64)>,
     offset: [f64; 2],
     pub(crate) paint: ChildPaint,
     source: Arc<str>,
@@ -81,6 +82,40 @@ pub(crate) fn live_nested_hit<'a>(
         return Some(deeper);
     }
     Some(LiveHit { path: vec![hop], document: child, node, point })
+}
+
+/// Status preview for a map in a retained live descendant. `Some(None)`
+/// means the pointer is over a mapped image without an eligible region.
+pub(crate) fn live_nested_map_preview(
+    doc: &Document, tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>,
+    hit: NodeId, point: [f64; 2],
+) -> Option<Option<String>> {
+    let hit = live_nested_hit(doc, tree, nested, hit, point)?;
+    let mut descendants = nested;
+    for hop in &hit.path {
+        let child = descendants.get(&hop.node)?;
+        if child.owner_resource != Some((hop.kind, hop.revision)) {
+            return Some(None);
+        }
+        descendants = &child.nested;
+    }
+    let child = hit.document;
+    let doc = &child.document;
+    if !crate::image_map::has_map(doc, hit.node) { return None; }
+    let preview = (|| {
+        if !crate::image_map::allows_focus(doc, hit.node) { return None; }
+        let image = crate::image_map::image_box(doc, &child.tree.root, hit.node)?;
+        let area = crate::image_map::area_at(doc, hit.node, (hit.point[0], hit.point[1]), crate::image_rect(image))?;
+        if !crate::image_map::allows_focus(doc, area) { return None; }
+        let href = crate::image_map::area_href(doc, hit.node, area)?;
+        if doc.content_attribute(area, "download").is_some() { return None; }
+        if crate::frames::link_target(doc, area).is_some_and(|target| {
+            !target.is_empty() && !target.eq_ignore_ascii_case("_self")
+        }) { return None; }
+        let url = crate::image_map::link_url(doc, href);
+        allowed_from(&child.security_url, &url).then_some(url)
+    })();
+    Some(preview)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -699,7 +734,8 @@ fn paint_embedded_document_bounded(
             let Some(document) = objects.resources.documents.remove(&node) else { continue };
             let Some([_, _, width, height]) = nested_iframe_bounds(&tree.root, node) else { continue };
             let viewport = [width, height].map(|dimension| dimension.ceil().clamp(1.0, 4096.0) as u32);
-            if let Some(child) = (objects.render)(node, document, viewport) {
+            if let Some(mut child) = (objects.render)(node, document, viewport) {
+                child.owner_resource = EmbeddedKind::of(&doc, node).map(|kind| (kind, kind.revision(&doc, node)));
                 paint.images.insert(node, child.image.clone());
                 nested.insert(node, child);
             }
@@ -748,6 +784,7 @@ fn paint_embedded_document_bounded(
         image,
         nested,
         embedding_source: None,
+        owner_resource: None,
         paint,
         offset,
         source,
@@ -1807,6 +1844,45 @@ mod tests {
         assert_eq!(child.base_url, "https://example.test/page.html");
         assert!(child.document.get_elements_by_tag_name("p").len() == 1);
         assert_eq!(child.tree.root.width, 96.0);
+    }
+
+    #[test]
+    fn nested_live_map_preview_uses_leaf_viewport_and_navigation_policy() {
+        let fetch = |url: &str| {
+            let body = match url {
+                "https://example.test/outer" => "<style>html,body{margin:0}object{display:block}</style><object id=o data='/leaf' width=80 height=60></object>",
+                "https://example.test/leaf" => "<style>html,body{margin:0}img{display:block;border:5px solid black}</style><div style='height:20px'></div><map name=m><area id=a shape=rect coords='0,0,20,20' href='next'></map><img id=i width=60 height=40 usemap='#m'>",
+                _ => panic!("unexpected request {url}"),
+            };
+            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.as_bytes().into(), refresh_header: None, default_style: None })
+        };
+        let mut children = crate::child_runtime::ChildDocuments::default();
+        let mut outer = children.render(1, 0, crate::child_runtime::Source::Url("https://example.test/outer"),
+            "https://example.test/", None, crate::child_runtime::ScriptSettings::for_frame(true, None),
+            [120,90], (None,None), &fetch, &|_| None).unwrap();
+        let object = outer.document.get_element_by_id("o").unwrap();
+        let [x,y,w,h] = nested_iframe_bounds(&outer.tree.root, object).unwrap();
+        let leaf = outer.nested.get_mut(&object).unwrap();
+        assert!(leaf.runtime.is_some());
+        let image = leaf.document.get_element_by_id("i").unwrap();
+        let area = leaf.document.get_element_by_id("a").unwrap();
+        let rect = crate::image_rect(crate::image_map::image_box(&leaf.document, &leaf.tree.root, image).unwrap());
+        leaf.offset = [0., 10.];
+        let point = [x + (rect.0 + 10. - leaf.offset[0]) * w / f64::from(leaf.image.width),
+                     y + (rect.1 + 10. - leaf.offset[1]) * h / f64::from(leaf.image.height)];
+        assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point),
+                   Some(Some("https://example.test/next".into())));
+        outer.nested.get_mut(&object).unwrap().document.set_attribute(area, "href", "file:///tmp/private");
+        assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point), Some(None));
+        outer.nested.get_mut(&object).unwrap().document.set_attribute(area, "href", "/next");
+        outer.nested.get_mut(&object).unwrap().document.set_attribute(area, "target", "_top");
+        assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point), Some(None));
+        outer.nested.get_mut(&object).unwrap().document.set_attribute(area, "target", "_self");
+        assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point),
+                   Some(Some("https://example.test/next".into())));
+        outer.document.set_attribute(object, "data", "/replacement");
+        assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point), Some(None),
+                   "the old bitmap must not expose links after its owner changes source");
     }
 
     #[test]
