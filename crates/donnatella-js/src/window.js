@@ -495,7 +495,6 @@
   getter(document, 'anchors', () => all('a[name]'));
   getter(document, 'embeds', () => all('embed'));
   getter(document, 'plugins', () => all('embed'));
-  getter(document, 'applets', () => []);
 
   const reflect = (property, element, attribute) => getter(document, property,
     () => (element() && element().getAttribute(attribute)) || '',

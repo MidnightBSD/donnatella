@@ -3849,6 +3849,29 @@ fn closing_a_dialog_without_a_previous_focus_waits_for_rendering_fixup() {
 }
 
 #[test]
+fn document_applets_is_an_empty_html_collection_per_document() {
+    let mut engine = engine_with("<applet id=old></applet><object type=application/x-java-applet></object>");
+    engine.eval(r#"
+        const applets = document.applets;
+        if (!(applets instanceof HTMLCollection) || applets !== document.applets ||
+            applets.length !== 0 || applets.item(0) !== null || applets.namedItem("old") !== null) {
+            throw Error("Incorrect applets collection");
+        }
+        const detached = document.implementation.createHTMLDocument();
+        const xml = document.implementation.createDocument(null, "root");
+        if (!(detached.applets instanceof HTMLCollection) || !(xml.applets instanceof HTMLCollection) ||
+            detached.applets === applets || detached.applets !== detached.applets ||
+            xml.applets === detached.applets || xml.applets.length !== 0) {
+            throw Error("Document-specific applets collections");
+        }
+        const {get} = Object.getOwnPropertyDescriptor(Document.prototype, "applets");
+        let wrongReceiver;
+        try { get.call(document.documentElement); } catch (error) { wrongReceiver = error; }
+        if (!(wrongReceiver instanceof TypeError)) throw Error("Expected TypeError");
+    "#).unwrap();
+}
+
+#[test]
 fn dom_parser_creates_inert_html_with_its_own_document_tree() {
     let mut engine = engine_with("<base href='/outer/'><main id=live></main>");
     engine.host.doc.borrow_mut().url = Some("https://example.test/page/index.html".into());

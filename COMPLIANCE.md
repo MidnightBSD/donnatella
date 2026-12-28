@@ -262,7 +262,7 @@ Gaps:
 
 ### Applets
 
-`applet` shows its fallback (or `alt` in HTML 4 and XHTML Transitional/Frameset), applies legacy `align`, `hspace` and `vspace` as overridable presentation hints, and exposes `HTMLAppletElement`. Java execution is not supported.
+`applet` shows its fallback (or `alt` in HTML 4 and XHTML Transitional/Frameset), applies legacy `align`, `hspace` and `vspace` as overridable presentation hints, and exposes `HTMLAppletElement`. `document.applets` returns a per-document empty `HTMLCollection`. Java execution is not supported.
 
 ### Image maps
 

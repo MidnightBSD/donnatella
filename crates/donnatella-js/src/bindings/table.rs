@@ -215,6 +215,7 @@ pub(super) fn install_select_collections(object: &JsObject, cap: &ElCap, ctx: &m
 
 #[derive(Clone)]
 enum Collection {
+    Empty,
     TableRows,
     SectionRows,
     Cells,
@@ -273,6 +274,9 @@ impl Collection {
     }
 
     fn members(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
+        if matches!(self, Self::Empty) {
+            return Vec::new();
+        }
         if matches!(self, Self::ChildNodes) {
             return doc.children(root).to_vec();
         }
@@ -804,6 +808,11 @@ pub(super) fn document_forms(host: &std::rc::Rc<crate::DomHost>, ctx: &mut Conte
     let Some(document) = host.document_obj.borrow().clone() else { return Ok(JsValue::null()) };
     let cap = ElCap::new(host.clone(), donnatella_dom::DOCUMENT_NODE);
     associated_collection(&document, &cap, "forms", Collection::Forms, ctx)
+}
+
+pub(super) fn document_applets(document: &JsObject, host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsValue> {
+    let cap = ElCap::new(host.clone(), DOCUMENT_NODE);
+    associated_collection(document, &cap, "applets", Collection::Empty, ctx)
 }
 
 pub(super) fn form_elements(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
