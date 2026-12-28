@@ -30,7 +30,7 @@ impl Edit {
         if !doc.text_selection_applies(node) {
             return false;
         }
-        if self.value_changed && !doc.set_text_control_value(node, &self.value) {
+        if self.value_changed && !doc.set_user_text_control_value(node, &self.value) {
             return false;
         }
         doc.set_text_selection(

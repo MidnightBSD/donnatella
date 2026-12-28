@@ -71,7 +71,7 @@ impl Document {
     }
 
     pub fn text_control_value(&self, node: NodeId) -> Option<String> {
-        if !self.text_selection_applies(node) {
+        if !self.text_selection_applies(node) && !self.is_input_type(node, "email") {
             return None;
         }
         if self.is_html_element(node, "textarea") {
@@ -84,13 +84,17 @@ impl Document {
             .or_else(|| self.content_attribute(node, "value"))
             .unwrap_or("");
         let value = raw.replace(['\r', '\n'], "");
-        Some(if self.is_input_type(node, "url") {
-            value
-                .trim_matches(['\t', '\n', '\x0c', '\r', ' '])
-                .to_owned()
+        Some(self.sanitize_text_input_value(node, value))
+    }
+
+    fn sanitize_text_input_value(&self, node: NodeId, value: String) -> String {
+        if self.is_input_type(node, "email") && self.has_attribute(node, "multiple") {
+            value.split(',').map(trim_input_space).collect::<Vec<_>>().join(",")
+        } else if self.is_input_type(node, "url") || self.is_input_type(node, "email") {
+            trim_input_space(&value).to_owned()
         } else {
             value
-        })
+        }
     }
 
     /// Set the live value and dirty flag without changing the default value.
@@ -98,17 +102,12 @@ impl Document {
         let Some(before) = self.text_control_value(node) else {
             return false;
         };
+        self.user_edited_text_controls.remove(&node);
         if self.is_html_element(node, "textarea") {
             self.set_textarea_value(node, value);
         } else {
             let value = value.replace(['\r', '\n'], "");
-            let value = if self.is_input_type(node, "url") {
-                value
-                    .trim_matches(['\t', '\n', '\x0c', '\r', ' '])
-                    .to_owned()
-            } else {
-                value
-            };
+            let value = self.sanitize_text_input_value(node, value);
             self.live_input_values.insert(node, value);
             if self.text_control_value(node).as_deref() != Some(before.as_str()) {
                 self.collapse_text_selection_to_end(node);
@@ -117,7 +116,15 @@ impl Document {
         true
     }
 
+    /// Record a native user edit, distinct from the value and range script setters.
+    pub fn set_user_text_control_value(&mut self, node: NodeId, value: &str) -> bool {
+        if !self.set_text_control_value(node, value) { return false; }
+        self.user_edited_text_controls.insert(node);
+        true
+    }
+
     pub fn text_selection(&self, node: NodeId) -> Option<TextSelection> {
+        if !self.text_selection_applies(node) { return None; }
         let length = utf16_len(&self.text_control_value(node)?);
         let mut selection = self.text_selections.get(&node).copied().unwrap_or_default();
         selection.end = selection.end.min(length);
@@ -133,6 +140,7 @@ impl Document {
         end: u32,
         direction: SelectionDirection,
     ) -> bool {
+        if !self.text_selection_applies(node) { return false; }
         let Some(value) = self.text_control_value(node) else {
             return false;
         };
@@ -178,6 +186,7 @@ impl Document {
     }
 
     pub(crate) fn collapse_text_selection_to_end(&mut self, node: NodeId) {
+        if !self.text_selection_applies(node) { return; }
         if let Some(value) = self.text_control_value(node) {
             let end = utf16_len(&value);
             self.text_selections.insert(
@@ -201,6 +210,7 @@ impl Document {
         end: u32,
         mode: SelectionMode,
     ) -> Result<(), TextSelectionError> {
+        if !self.text_selection_applies(node) { return Err(TextSelectionError::InvalidState); }
         let Some(value) = self.text_control_value(node) else {
             return Err(TextSelectionError::InvalidState);
         };
@@ -238,6 +248,10 @@ impl Document {
         self.set_text_selection(node, new_start, new_end, SelectionDirection::None);
         Ok(())
     }
+}
+
+fn trim_input_space(value: &str) -> &str {
+    value.trim_matches(['\t', '\n', '\x0c', '\r', ' '])
 }
 
 fn utf16_len(value: &str) -> u32 {
@@ -324,4 +338,46 @@ mod tests {
         );
         assert!(source.text_selection(node).is_none());
     }
+    #[test]
+    fn user_length_constraints_track_edits_and_utf16_values() {
+        let mut doc = Document::new();
+        let input = doc.create_element("input", Namespace::Html);
+        doc.set_attribute(input, "minlength", "5");
+        doc.set_attribute(input, "maxlength", "8");
+        assert!(doc.set_text_control_value(input, "a"));
+        assert!(!doc.text_length_too_short(input), "script value is not a user edit");
+        assert!(doc.set_user_text_control_value(input, "a😀"));
+        assert!(doc.text_length_too_short(input));
+        assert!(!doc.control_satisfies_constraints(input));
+        doc.set_attribute(input, "maxlength", "2");
+        assert!(doc.text_length_too_long(input), "limits are live after edits");
+        assert!(doc.set_text_control_value(input, "a"));
+        assert!(!doc.text_length_too_short(input));
+        assert!(doc.set_user_text_control_value(input, ""));
+        assert!(!doc.text_length_too_short(input), "optional empty values are valid");
+        doc.reset_live_input_value(input);
+        assert!(!doc.text_length_too_short(input));
+
+        let area = doc.create_element("textarea", Namespace::Html);
+        doc.set_attribute(area, "minlength", "4");
+        assert!(doc.set_user_text_control_value(area, "a\r\nb"));
+        assert_eq!(doc.textarea_value(area), "a\nb");
+        assert!(doc.text_length_too_short(area), "textarea measures normalized LF");
+        doc.set_text_content(area, "new default");
+        assert!(doc.text_length_too_short(area), "default content does not replace a dirty value");
+        doc.set_textarea_value(area, "a");
+        assert!(!doc.text_length_too_short(area), "script value clears the user-edit state");
+        doc.reset_textarea_value(area);
+        assert!(!doc.text_length_too_short(area));
+
+        let email = doc.create_element("input", Namespace::Html);
+        doc.set_attribute(email, "type", "email");
+        doc.set_attribute(email, "minlength", "9");
+        assert!(doc.set_user_text_control_value(email, "a@b.co"));
+        assert!(doc.text_length_too_short(email));
+        assert!(doc.text_selection(email).is_none(), "email selection API remains unsupported");
+        assert!(doc.set_text_control_value(email, "a@b.co"));
+        assert!(!doc.text_length_too_short(email));
+    }
+
 }

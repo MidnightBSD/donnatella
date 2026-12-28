@@ -54,9 +54,37 @@ impl Document {
             && !self.required_value_missing(control)
             && !self.input_type_mismatch(control)
             && !self.input_pattern_mismatch(control)
+            && !self.text_length_too_short(control)
+            && !self.text_length_too_long(control)
             && !self.input_bad_numeric_value(control)
             && !self.input_step_mismatch(control)
             && !self.input_range_validity(control).is_some_and(RangeValidity::out_of_range)
+    }
+
+    fn text_length_limit(&self, control: NodeId, attribute: &str) -> Option<usize> {
+        let value = self.content_attribute(control, attribute)?
+            .trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        let value = value.strip_prefix('+').unwrap_or(value);
+        let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() { return None; }
+        digits.parse::<u32>().ok().and_then(|value| usize::try_from(value).ok())
+    }
+
+    fn user_text_length(&self, control: NodeId) -> Option<usize> {
+        if !self.user_edited_text_controls.contains(&control) { return None; }
+        let value = self.text_control_value(control)?;
+        if value.is_empty() { return None; }
+        Some(value.encode_utf16().count())
+    }
+
+    pub fn text_length_too_short(&self, control: NodeId) -> bool {
+        self.user_text_length(control).zip(self.text_length_limit(control, "minlength"))
+            .is_some_and(|(length, limit)| length < limit)
+    }
+
+    pub fn text_length_too_long(&self, control: NodeId) -> bool {
+        self.user_text_length(control).zip(self.text_length_limit(control, "maxlength"))
+            .is_some_and(|(length, limit)| length > limit)
     }
 
     pub fn input_pattern_mismatch(&self, control: NodeId) -> bool {

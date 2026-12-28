@@ -80,10 +80,8 @@ fn state_for(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     let state = JsObject::with_object_proto(ctx.intrinsics());
     state.define_property_or_throw(JsSymbol::to_string_tag(), PropertyDescriptor::builder()
         .value(js_string!("ValidityState")).configurable(true).build(), ctx)?;
-    for flag in ["tooLong", "tooShort"] {
-        state.define_property_or_throw(js_string!(flag), PropertyDescriptor::builder()
-            .value(false).enumerable(true).configurable(true).build(), ctx)?;
-    }
+    live(&state, "tooLong", too_long, cap, ctx)?;
+    live(&state, "tooShort", too_short, cap, ctx)?;
     live(&state, "customError", custom_error, cap, ctx)?;
     live(&state, "valueMissing", value_missing, cap, ctx)?;
     live(&state, "typeMismatch", type_mismatch, cap, ctx)?;
@@ -94,6 +92,14 @@ fn state_for(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     live(&state, "rangeOverflow", range_overflow, cap, ctx)?;
     live(&state, "valid", valid, cap, ctx)?;
     Ok(state)
+}
+
+fn too_long(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().text_length_too_long(cap.node).into())
+}
+
+fn too_short(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().text_length_too_short(cap.node).into())
 }
 
 fn will_validate(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -148,6 +154,10 @@ fn validation_message(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) 
         "Please enter a valid value."
     } else if doc.required_value_missing(cap.node) {
         "Please fill out this field."
+    } else if doc.text_length_too_short(cap.node) {
+        "Please lengthen this text."
+    } else if doc.text_length_too_long(cap.node) {
+        "Please shorten this text."
     } else if doc.input_type_mismatch(cap.node) {
         if doc.is_input_type(cap.node, "url") { "Please enter a URL." } else { "Please enter an email address." }
     } else if doc.input_range_validity(cap.node).is_some_and(donnatella_dom::RangeValidity::out_of_range) {

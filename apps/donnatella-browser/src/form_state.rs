@@ -121,6 +121,7 @@ pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
 
 pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
     doc.text_selection_applies(node)
+        || doc.is_input_type(node, "email")
         || doc.has_numeric_input_value(node)
         || doc.is_input_type(node, "color")
 }
@@ -521,7 +522,7 @@ impl FormState {
                 } else if !preserve_live_values && !doc.edit_numeric_input_value(node, value)
                     && !doc.set_color_input_value(node, value)
                 {
-                    doc.set_text_control_value(node, value);
+                    doc.set_user_text_control_value(node, value);
                 }
             }
         }
@@ -625,6 +626,26 @@ mod tests {
 #[cfg(test)]
 mod disclosure_tests {
     use super::*;
+
+    #[test]
+    fn replayed_native_text_values_keep_length_validity_without_overwriting_script_state() {
+        let mut doc = donnatella_html::parse("<input id=i minlength=5><textarea id=t minlength=5></textarea><input id=e type=email minlength=9>");
+        let input = doc.get_element_by_id("i").unwrap();
+        let area = doc.get_element_by_id("t").unwrap();
+        let email = doc.get_element_by_id("e").unwrap();
+        let mut forms = FormState::default();
+        forms.record_value_edit(&doc, input, "ab".into());
+        forms.record_value_edit(&doc, area, "abc".into());
+        forms.record_value_edit(&doc, email, "a@b.co".into());
+        forms.apply_to_snapshot(&mut doc, false);
+        assert!(doc.text_length_too_short(input));
+        assert!(doc.text_length_too_short(area));
+        assert!(doc.text_length_too_short(email));
+        doc.set_text_control_value(input, "a");
+        forms.apply_to_snapshot(&mut doc, true);
+        assert_eq!(doc.text_control_value(input).as_deref(), Some("a"));
+        assert!(!doc.text_length_too_short(input));
+    }
 
     #[test]
     fn input_paths_and_visibility_cross_closed_shadow_roots() {

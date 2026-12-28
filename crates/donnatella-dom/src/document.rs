@@ -92,6 +92,7 @@ pub struct Document {
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
     pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::TextSelection>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
+    pub(crate) user_edited_text_controls: BTreeSet<NodeId>,
     pub(crate) option_states: BTreeMap<NodeId, crate::selection::OptionState>,
     pub(crate) empty_selects: BTreeSet<NodeId>,
     pub(crate) selectedcontent_nodes: BTreeSet<NodeId>,
@@ -191,6 +192,7 @@ impl Document {
             textarea_values: BTreeMap::new(),
             text_selections: BTreeMap::new(),
             live_input_values: BTreeMap::new(),
+            user_edited_text_controls: BTreeSet::new(),
             option_states: BTreeMap::new(),
             empty_selects: BTreeSet::new(),
             selectedcontent_nodes: BTreeSet::new(),
@@ -988,6 +990,7 @@ impl Document {
         if let Some(value) = self.live_input_values.get(&id).cloned() {
             self.live_input_values.insert(nid, value);
         }
+        if self.user_edited_text_controls.contains(&id) { self.user_edited_text_controls.insert(nid); }
         if let Some(state) = self.option_states.get(&id).copied() {
             self.option_states.insert(nid, state);
         }
@@ -1035,6 +1038,7 @@ impl Document {
         if let Some(value) = source.live_input_values.get(&id).cloned() {
             self.live_input_values.insert(copy, value);
         }
+        if source.user_edited_text_controls.contains(&id) { self.user_edited_text_controls.insert(copy); }
         if let Some(state) = source.option_states.get(&id).copied() {
             self.option_states.insert(copy, state);
         }
@@ -1217,6 +1221,7 @@ impl Document {
             if let Some(value) = source.textarea_values.remove(&id) { self.textarea_values.insert(mapped, value); }
             if let Some(selection) = source.text_selections.remove(&id) { self.text_selections.insert(mapped, selection); }
             if let Some(value) = source.live_input_values.remove(&id) { self.live_input_values.insert(mapped, value); }
+            if source.user_edited_text_controls.remove(&id) { self.user_edited_text_controls.insert(mapped); }
             if let Some(state) = source.option_states.remove(&id) { self.option_states.insert(mapped, state); }
             if source.empty_selects.remove(&id) { self.empty_selects.insert(mapped); }
             if let Some(state) = source.output_states.remove(&id) { self.output_states.insert(mapped, state); }

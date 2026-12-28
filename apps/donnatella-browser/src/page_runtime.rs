@@ -897,6 +897,23 @@ mod tests {
     }
 
     #[test]
+    fn native_textarea_input_exposes_length_validity_and_script_value_clears_it() {
+        let mut page = engine(
+            "<textarea id=t minlength=4></textarea>",
+            "var t = document.getElementById('t'), seen = []; \
+             t.addEventListener('input', () => { t.defaultValue = t.value; \
+               seen.push(t.validity.tooShort && !t.checkValidity()); });",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("t").unwrap();
+        let mut forms = LiveForms::default();
+        assert_eq!(forms.edit_text(&mut page, node, crate::text_edit::Action::Insert("x".into())), Some(true));
+        assert_eq!(text(&mut page, "seen.join()"), "true");
+        assert_eq!(text(&mut page, "t.validity.tooShort"), "true");
+        page.eval("t.value = 'a'").unwrap();
+        assert_eq!(text(&mut page, "t.validity.tooShort"), "false");
+    }
+
+    #[test]
     fn native_text_edit_respects_beforeinput_and_rechecks_the_selection() {
         let mut page = engine(
             "<input id=i value=seed>",
