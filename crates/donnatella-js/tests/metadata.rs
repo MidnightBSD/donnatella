@@ -306,6 +306,46 @@ fn stylesheet_elements_use_document_order_and_live_media_and_disabled_state() {
 }
 
 #[test]
+fn explicitly_enabling_an_alternate_link_fetches_and_applies_its_styles() {
+    let mut doc = donnatella_html::parse("\
+        <style>#box { width: 20px }</style>
+        <link id=alt rel='alternate stylesheet' title='Wide' href='wide.css' disabled>
+        <div id=box></div>");
+    doc.set_url(Some("https://example.test/page".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    let requests = std::rc::Rc::new(std::cell::Cell::new(0));
+    engine.set_stylesheet_loader({
+        let requests = requests.clone();
+        std::rc::Rc::new(move |url| {
+            assert_eq!(url, "https://example.test/wide.css");
+            requests.set(requests.get() + 1);
+            Some(b"#box { width: 45px }".to_vec())
+        })
+    });
+    engine.eval(r#"
+        const link = document.getElementById('alt');
+        const box = document.getElementById('box');
+        let loads = 0;
+        link.onload = () => loads++;
+        if (!link.disabled || getComputedStyle(box).width !== '20px') throw Error('disabled');
+    "#).unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    assert_eq!(requests.get(), 0);
+    engine.eval("link.disabled = false").unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    assert!(engine.eval(r#"
+        loads === 1 && !link.hasAttribute('disabled') && getComputedStyle(box).width === '45px'
+    "#).unwrap().to_boolean());
+    engine.eval(r#"
+        link.disabled = true;
+        if (getComputedStyle(box).width !== '20px') throw Error('disabled again');
+        link.removeAttribute('disabled');
+        if (getComputedStyle(box).width !== '45px') throw Error('enabled again');
+    "#).unwrap();
+    assert_eq!(requests.get(), 1);
+}
+
+#[test]
 fn stylesheet_events_follow_current_sources_and_share_cached_responses() {
     use std::cell::RefCell;
     use std::rc::Rc;

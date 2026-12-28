@@ -966,8 +966,18 @@ The desktop worker reuses fetched sheet text after a media change.
 
 `HTMLStyleElement.disabled` tracks the inline sheet state.
 `HTMLLinkElement.disabled` reflects the content attribute. Both affect
-rendering and `getComputedStyle()`. Linked elements expose live
-`relList` and `sizes` token lists.
+rendering and `getComputedStyle()`. A disabled link suppresses stylesheet
+fetching. Removing `disabled` explicitly enables the link for stylesheet
+selection and processing, including links with `rel="alternate stylesheet"`.
+Linked elements expose live `relList` and `sizes` token lists.
+
+The cascade includes untitled stylesheets and sheets with an exact match
+for the preferred title. The renderer takes that title from the first
+eligible, enabled, titled sheet in document order, skipping alternate
+links that have not been explicitly enabled. Preferred-set state based on
+stylesheet association order, user selection of alternate sets, and
+`Default-Style` response headers remain open. [HTML stylesheet links](https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet)
+[CSSOM stylesheet sets](https://drafts.csswg.org/cssom/#css-style-sheet-sets)
 
 Scripted documents deliver trusted, non-bubbling `load` and `error` events
 for connected `style` and stylesheet `link` elements at document task
@@ -976,15 +986,21 @@ result. Media changes preserve the fetched sheet without repeating the
 event. Failed responses, unsupported response MIME types, and failed CSS
 imports signal `error`. The stylesheet cache is shared by event processing,
 script measurements, and painting in the tab, scripted embedded documents,
-and the headless CLI. CSSOM sheet objects, alternate sheets, full parser-time
+and the headless CLI. CSSOM sheet objects, full parser-time
 and render-blocking behavior, and MIME validation in static embedded previews
 remain open.
 
 At WPT `078ddfbdf`, the five assertions in the selected style disabled,
 media, and link relList fixtures passed under a headless assertion harness.
-The linked stylesheet media reftest matched its reference. A GTK smoke
-test toggled a linked sheet and disabled an inline sheet, verified the
-painted result, and observed one request each for the sheet and its import.
+The linked stylesheet media reftest matched its reference. The unmodified
+`css/cssom/HTMLLinkElement-disabled-alternate.html` reftest removed its
+`reftest-wait` class and matched its reference at 800 × 600. Its pre-change
+render differed in all 480,000 pixels. With a headless assertion shim,
+`preferred-stylesheet-order.html` passed and
+`preferred-stylesheet-reversed-order.html` still failed when a later sheet
+was prepended ahead of the established preferred sheet. A GTK smoke test
+toggled a linked sheet and disabled an inline sheet, verified the painted
+result, and observed one request each for the sheet and its import.
 
 Eleven assertions from eight adapted pinned WPT fixtures passed for
 stylesheet event timing, text changes, failed imports, failed HTTP status,

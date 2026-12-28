@@ -76,6 +76,7 @@ pub struct Document {
     pub(crate) shadow_hosts: BTreeMap<NodeId, NodeId>,
     pub(crate) manual_slot_nodes: BTreeMap<NodeId, Vec<NodeId>>,
     disabled_style_elements: std::collections::BTreeSet<NodeId>,
+    explicitly_enabled_stylesheet_links: BTreeSet<NodeId>,
     started_scripts: BTreeSet<NodeId>,
     non_forced_async_scripts: BTreeSet<NodeId>,
     pub(crate) pending_toggle_tasks: VecDeque<(NodeId, bool, bool)>,
@@ -156,6 +157,7 @@ impl Document {
             shadow_hosts: BTreeMap::new(),
             manual_slot_nodes: BTreeMap::new(),
             disabled_style_elements: std::collections::BTreeSet::new(),
+            explicitly_enabled_stylesheet_links: BTreeSet::new(),
             started_scripts: BTreeSet::new(),
             non_forced_async_scripts: BTreeSet::new(),
             pending_toggle_tasks: VecDeque::new(),
@@ -1055,6 +1057,9 @@ impl Document {
                 self.clear_script_force_async(mapped);
             }
             if source.legacy_isindex_inputs.remove(&id) { self.legacy_isindex_inputs.insert(mapped); }
+            if source.explicitly_enabled_stylesheet_links.remove(&id) {
+                self.explicitly_enabled_stylesheet_links.insert(mapped);
+            }
             // Activation belongs to the document that processed the reference.
             source.activated_object_declarations.remove(&id);
             if let Some(revision) = source.embedded_resource_revisions.remove(&id) {
@@ -1315,6 +1320,11 @@ impl Document {
         self.disabled_style_elements.contains(&node)
     }
 
+    /// Whether removal of the link's disabled attribute explicitly enabled it.
+    pub fn link_stylesheet_explicitly_enabled(&self, node: NodeId) -> bool {
+        self.explicitly_enabled_stylesheet_links.contains(&node)
+    }
+
     pub fn set_style_element_disabled(&mut self, node: NodeId, disabled: bool) {
         if disabled && self.is_css_style_element(node) && self.is_connected(node) {
             self.disabled_style_elements.insert(node);
@@ -1332,6 +1342,9 @@ impl Document {
                 if removed.namespace.is_none() && removed.name == "commandfor" { self.bump_commandfor_revision(id); }
                 if removed.namespace.is_none() {
                     self.embedded_resource_attribute_changed(id, &removed.name);
+                    if removed.name == "disabled" && self.is_html_element(id, "link") {
+                        self.explicitly_enabled_stylesheet_links.insert(id);
+                    }
                 }
                 if removed.name == "declare" && removed.namespace.is_none() {
                     self.activated_object_declarations.remove(&id);

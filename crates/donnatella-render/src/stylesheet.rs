@@ -76,19 +76,11 @@ fn author_sheet_with_base(doc: &Document, node: NodeId, base: &str) -> Option<Au
     }
     if !doc.is_html_element(node, "link")
         || !doc.accepts_css_type(node)
-        || doc.has_attribute(node, "disabled")
+        || doc.content_attribute(node, "disabled").is_some()
     {
         return None;
     }
-    let mut rel = doc
-        .get_attribute(node, "rel")
-        .unwrap_or_default()
-        .split([' ', '\t', '\n', '\r', '\x0c']);
-    if !rel
-        .clone()
-        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-        || rel.any(|token| token.eq_ignore_ascii_case("alternate"))
-    {
+    if !link_has_relation(doc, node, "stylesheet") {
         return None;
     }
     let href = doc
@@ -96,6 +88,30 @@ fn author_sheet_with_base(doc: &Document, node: NodeId, base: &str) -> Option<Au
         .filter(|href| !href.trim().is_empty())?;
     Some(AuthorSheet::Linked {
         url: join(base, href),
+    })
+}
+
+fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {
+    doc.content_attribute(node, "rel")
+        .unwrap_or_default()
+        .split([' ', '\t', '\n', '\r', '\x0c'])
+        .any(|token| token.eq_ignore_ascii_case(relation))
+}
+
+fn sheet_title(doc: &Document, node: NodeId) -> Option<&str> {
+    doc.content_attribute(node, "title")
+        .filter(|title| !title.is_empty())
+}
+
+fn preferred_sheet_title<'a>(doc: &'a Document, sheets: &[(NodeId, AuthorSheet)]) -> Option<&'a str> {
+    sheets.iter().find_map(|(node, sheet)| {
+        let alternate = matches!(sheet, AuthorSheet::Linked { .. })
+            && link_has_relation(doc, *node, "alternate")
+            && !doc.link_stylesheet_explicitly_enabled(*node);
+        if alternate || doc.style_element_disabled(*node) {
+            return None;
+        }
+        sheet_title(doc, *node)
     })
 }
 
@@ -107,12 +123,16 @@ pub fn collect_author_css(
     load: &dyn Fn(&str) -> Option<String>,
 ) -> String {
     let mut css = String::new();
-    for (node, sheet) in author_sheets(doc) {
+    let sheets = author_sheets(doc);
+    let preferred = preferred_sheet_title(doc, &sheets);
+    for (node, sheet) in sheets {
         if doc.style_element_disabled(node) {
             continue;
         }
         let media = doc.get_attribute(node, "media").unwrap_or_default();
-        if !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height) {
+        if sheet_title(doc, node).is_some_and(|title| Some(title) != preferred)
+            || !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
+        {
             if let AuthorSheet::Linked { url } = sheet {
                 load(&url);
             }
@@ -172,6 +192,49 @@ fn mime_essences(value: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIEWPORT: ImageViewport = ImageViewport {
+        width: 800.0,
+        height: Some(600.0),
+        device_pixel_ratio: 1.0,
+    };
+
+    #[test]
+    fn stylesheet_sets_apply_the_preferred_title_in_document_order() {
+        let doc = donnatella_html::parse("\
+            <style>.persistent { color: black }</style>
+            <link rel='ALTernate styleSheet' title='Other' href='alternate.css'>
+            <style title='Preferred'>.preferred { color: green }</style>
+            <link rel='alternate stylesheet' title='Preferred' href='matching.css'>
+            <link rel='stylesheet' title='preferred' href='lowercase.css'>");
+        let css = collect_author_css(&doc, VIEWPORT, &|url| match url {
+            "alternate.css" => Some(".alternate { color: red }".into()),
+            "matching.css" => Some(".matching { color: purple }".into()),
+            "lowercase.css" => Some(".lowercase { color: blue }".into()),
+            _ => None,
+        });
+        assert!(css.contains(".persistent"));
+        assert!(css.find(".preferred").unwrap() < css.find(".matching").unwrap());
+        assert!(!css.contains(".alternate"));
+        assert!(!css.contains(".lowercase"));
+    }
+
+    #[test]
+    fn removing_disabled_activates_an_alternate_stylesheet() {
+        let mut doc = donnatella_html::parse("\
+            <link id='alt' disabled rel='alternate stylesheet' title='Alt' href='alternate.css'>");
+        let node = doc.get_element_by_id("alt").unwrap();
+        let load = |_: &str| Some(".active { color: green }".to_owned());
+        assert!(author_sheet(&doc, node).is_none());
+        assert!(collect_author_css(&doc, VIEWPORT, &load).is_empty());
+        doc.remove_attribute(node, "disabled");
+        assert!(author_sheet(&doc, node).is_some());
+        assert!(collect_author_css(&doc, VIEWPORT, &load).contains(".active"));
+        doc.set_attribute(node, "disabled", "");
+        assert!(collect_author_css(&doc, VIEWPORT, &load).is_empty());
+        doc.remove_attribute(node, "disabled");
+        assert!(collect_author_css(&doc, VIEWPORT, &load).contains(".active"));
+    }
 
     #[test]
     fn extracts_stylesheet_content_type() {
