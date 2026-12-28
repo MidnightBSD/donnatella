@@ -4083,6 +4083,22 @@ fn layout_table_f(
         }
     }
 
+    // A definite positive explicit column can extend the grid beyond the
+    // cells present in the rows. Percentage and zero-sized trailing tracks
+    // do not establish an intrinsic grid extent.
+    if !collapse {
+        for (index, width) in b.col_widths.iter().enumerate() {
+            if *width == Length::Auto || width.has_percent() { continue; }
+            let style = b.table_columns.get(index).and_then(|column| {
+                column.column.as_ref().or(column.group.as_ref())
+            }).map_or(&props, |style| &style.props);
+            // Constrained column min/max widths need a separate sizing pass;
+            // do not add tracks whose actual width cannot yet honor them.
+            if style.min_width.is_some() || style.max_width.is_some() { continue; }
+            if l.resolve_len(width, style, None) > 0.0 { ncols = ncols.max(index + 1); }
+        }
+    }
+
     // Resolve collapsed edges before measuring cell widths. Only winning
     // borders contribute to the cells' intrinsic sizes.
     let collapsed_grid = if collapse {

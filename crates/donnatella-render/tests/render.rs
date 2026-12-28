@@ -1318,3 +1318,19 @@ fn file_selector_button_paints_its_own_background_and_focus_ring() {
         if focused { assert_ne!(rgb(x + 1, y + 15), 0xff0000, "focused selector paints a ring"); }
     }
 }
+
+#[test]
+fn trailing_definite_table_columns_extend_painted_table_background() {
+    let doc = donnatella_html::parse("<table><col span=4 style='width:100px'><tr><td>1</td><td>2</td></tr></table>");
+    let css = "body,table {margin:0} table {background:red;border-spacing:10px} td {padding:0}";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &PangoMetrics::new());
+    let mut surface = donnatella_render::render_to_surface(800, 60, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |x: usize| {
+        let i = 5 * stride + x * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(pixel(440), 0xff0000, "table background reaches the trailing definite columns");
+    assert_eq!(pixel(460), 0xffffff, "the table still ends after its fourth column");
+}
