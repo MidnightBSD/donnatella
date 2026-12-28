@@ -1341,6 +1341,20 @@ fn placeholder_rules_style_the_hint_without_affecting_the_control_value() {
 }
 
 #[test]
+fn placeholder_background_color_paints_behind_the_hint_text() {
+    let css = "body { margin: 0 } textarea { color: blue }
+               textarea::placeholder { color: white; background-color: lime }";
+    let doc = donnatella_html::parse("<textarea placeholder='Hint'></textarea>");
+    let tree = donnatella_layout::build_and_layout(&doc, css, 240.0, &PangoMetrics::new());
+    let mut surface = donnatella_render::render_to_surface(240, 48, &tree).unwrap();
+    let data = surface.data().unwrap();
+    let colors = data.chunks_exact(4)
+        .map(|pixel| u32::from_ne_bytes(pixel.try_into().unwrap()) & 0x00ff_ffff);
+    assert!(colors.into_iter().any(|pixel| pixel == 0x00ff00),
+        "opaque ::placeholder background paints its Pango text cell");
+}
+
+#[test]
 fn file_selector_button_paints_its_own_background_and_focus_ring() {
     use donnatella_css::PseudoElement;
     fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {

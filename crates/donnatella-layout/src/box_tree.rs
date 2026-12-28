@@ -1459,6 +1459,7 @@ pub struct FieldsetLayout {
 pub struct ControlPlaceholderStyle {
     pub font: FontSpec,
     pub color: Color,
+    pub background: Option<Color>,
     pub opacity: f64,
 }
 
@@ -4067,7 +4068,8 @@ fn build_children_with(
                     }) {
                         let props = resolve_props_inherited(placeholder, &b.props);
                         b.control_placeholder_style = Some(Box::new(ControlPlaceholderStyle {
-                            font: props.font, color: props.color, opacity: props.opacity,
+                            font: props.font, color: props.color, background: props.background,
+                            opacity: props.opacity,
                         }));
                     }
                     if b.control_appearance.kind == ControlKind::Range {

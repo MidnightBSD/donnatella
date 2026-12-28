@@ -165,6 +165,19 @@ pub(crate) fn paint_label(
         return;
     }
     let text = LabelLayout::new(control, label, layout_for(label));
+    if let Some(style) = &control.control_placeholder_style {
+        if let Some(background) = style.background {
+            let attributes = text.layout.attributes().unwrap_or_else(pango::AttrList::new);
+            let channel = |component: u8| u16::from(component) * 257;
+            attributes.insert(pango::AttrColor::new_background(
+                channel(background.r), channel(background.g), channel(background.b),
+            ));
+            let alpha = (background.a * style.opacity * f64::from(u16::MAX))
+                .round().clamp(0.0, f64::from(u16::MAX)) as u16;
+            attributes.insert(pango::AttrInt::new_background_alpha(alpha));
+            text.layout.set_attributes(Some(&attributes));
+        }
+    }
     let [left, top, width, height] = text.clip;
     let [x, y] = text.origin;
     cr.save().unwrap();
