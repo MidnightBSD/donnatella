@@ -3479,6 +3479,9 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
     if let ControlKind::Field { size } = &mut kind {
         *size = positive_control_attr(doc, node, "size", 20);
     }
+    if matches!(kind, ControlKind::Select { .. }) {
+        label = apply_transform(&label, b.props.text_transform);
+    }
     if label.is_empty() && matches!(kind, ControlKind::Field { .. } | ControlKind::Textarea { .. }) {
         if let Some(text) = doc.get_attribute(node, "placeholder") {
             label = text.to_owned();

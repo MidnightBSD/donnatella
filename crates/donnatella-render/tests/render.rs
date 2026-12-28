@@ -1355,6 +1355,33 @@ fn placeholder_background_color_paints_behind_the_hint_text() {
 }
 
 #[test]
+fn select_text_transform_matches_transformed_option_text() {
+    let actual = donnatella_html::parse(concat!(
+        "<select><option>x x x x x</option></select><br><br>",
+        "<select class=appearance-none><option>x x x x x</option></select>",
+    ));
+    let reference = donnatella_html::parse(concat!(
+        "<select><option>X X X X X</option></select><br><br>",
+        "<select class=appearance-none><option>X X X X X</option></select>",
+    ));
+    let metrics = PangoMetrics::new();
+    let css = "body { margin: 0 } select { text-transform: capitalize }
+               .appearance-none { appearance: none; padding: 0; border: 1px solid }";
+    let actual_tree = donnatella_layout::build_and_layout(&actual, css, 360.0, &metrics);
+    let reference_tree = donnatella_layout::build_and_layout(&reference,
+        "body { margin: 0 } .appearance-none { appearance: none; padding: 0; border: 1px solid }",
+        360.0, &metrics);
+    let mut actual_surface = donnatella_render::render_to_surface(360, 100, &actual_tree).unwrap();
+    let mut reference_surface = donnatella_render::render_to_surface(360, 100, &reference_tree).unwrap();
+    let actual_pixels = actual_surface.data().unwrap();
+    let reference_pixels = reference_surface.data().unwrap();
+    let differences = actual_pixels.iter().zip(reference_pixels.iter())
+        .filter(|(actual, expected)| actual != expected).count();
+    assert_eq!(differences, 0,
+        "select text-transform should transform each displayed selected option");
+}
+
+#[test]
 fn rtl_file_selector_stays_at_inline_start_with_pango_bidi() {
     use donnatella_css::PseudoElement;
     fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {
