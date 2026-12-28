@@ -225,6 +225,7 @@ pub(super) struct DomPrototypes {
     pub character_data: JsObject,
     pub text: JsObject,
     pub processing_instruction: JsObject,
+    pub comment: JsObject,
     pub document_type: JsObject,
 }
 
@@ -260,22 +261,24 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
     let character_data = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     let text = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
     let processing_instruction = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
+    let comment = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
     let document_type = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     for (name, proto) in [
         ("Node", &node_proto),
         ("DocumentType", &document_type),
         ("CharacterData", &character_data),
         ("Text", &text),
+        ("Comment", &comment),
         ("ProcessingInstruction", &processing_instruction),
         ("Element", &element_proto),
         ("HTMLElement", &html_element_proto),
     ] {
-        let native = if name == "Text" {
-            NativeFunction::from_copy_closure_with_captures(super::text_ctor, cap.clone())
-        } else {
-            NativeFunction::from_fn_ptr(|_, _, _| {
+        let native = match name {
+            "Text" => NativeFunction::from_copy_closure_with_captures(super::text_ctor, cap.clone()),
+            "Comment" => NativeFunction::from_copy_closure_with_captures(super::comment_ctor, cap.clone()),
+            _ => NativeFunction::from_fn_ptr(|_, _, _| {
                 Err(JsNativeError::typ().with_message("Illegal constructor").into())
-            })
+            }),
         };
         let constructor = FunctionObjectBuilder::new(ctx.realm(), native)
             .name(js_string!(name)).constructor(true).build();
@@ -404,6 +407,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         character_data,
         text,
         processing_instruction,
+        comment,
         document_type,
     });
     let prototypes: [JsObject; Interface::Textarea as usize + 1] = std::array::from_fn(|_| {

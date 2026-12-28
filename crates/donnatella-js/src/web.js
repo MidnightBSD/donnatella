@@ -1100,6 +1100,8 @@
   class Headers {
     #map = new Map();
     #request = nextHeadersAreForRequest;
+    // `Set-Cookie` values stay separate, as commas occur inside them
+    #cookies = [];
     constructor(init) {
       nextHeadersAreForRequest = false;
       if (!init) return;
@@ -1109,17 +1111,34 @@
     append(name, value) {
       const [key, text] = headerValue(name, value);
       const joined = this.#map.has(key) ? `${this.#map.get(key)}, ${text}` : text;
-      if (!(this.#request && forbiddenRequestHeader(key, joined))) this.#map.set(key, joined);
+      if (this.#request && forbiddenRequestHeader(key, joined)) return;
+      this.#map.set(key, joined);
+      if (key === 'set-cookie') this.#cookies.push(text);
     }
     set(name, value) {
       const [key, text] = headerValue(name, value);
-      if (!(this.#request && forbiddenRequestHeader(key, text))) this.#map.set(key, text);
+      if (this.#request && forbiddenRequestHeader(key, text)) return;
+      this.#map.set(key, text);
+      if (key === 'set-cookie') this.#cookies = [text];
     }
+    getSetCookie() { return [...this.#cookies]; }
     get(name) { return this.#map.get(String(name).toLowerCase()) ?? null; }
     has(name) { return this.#map.has(String(name).toLowerCase()); }
-    delete(name) { this.#map.delete(String(name).toLowerCase()); }
+    delete(name) {
+      const key = String(name).toLowerCase();
+      this.#map.delete(key);
+      if (key === 'set-cookie') this.#cookies = [];
+    }
     forEach(callback, thisArg) { for (const [n, v] of this.entries()) callback.call(thisArg, v, n, this); }
-    *entries() { yield* [...this.#map].sort(([a], [b]) => (a < b ? -1 : 1)); }
+    *entries() {
+      // read again at each step, as the headers may change between them
+      for (let at = 0; ; at += 1) {
+        const all = [...this.#map].sort(([a], [b]) => (a < b ? -1 : 1)).flatMap(([name, value]) => (
+          name === 'set-cookie' ? this.#cookies.map((cookie) => [name, cookie]) : [[name, value]]));
+        if (at >= all.length) return;
+        yield all[at];
+      }
+    }
     *keys() { for (const [n] of this.entries()) yield n; }
     *values() { for (const [, v] of this.entries()) yield v; }
   }
@@ -1298,6 +1317,7 @@
       this.status = init.status === undefined ? 200 : init.status;
       this.statusText = init.statusText || '';
       this.headers = new Headers(init.headers);
+      this.headers.delete('set-cookie'); // scripts never see a response's cookies
       this.url = init.url || '';
       this.redirected = false;
       this.type = 'default';

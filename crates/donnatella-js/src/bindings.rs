@@ -763,7 +763,7 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
                     NodeKind::Element { .. } => protos.html_element.clone(),
                     NodeKind::Text { .. } | NodeKind::Cdata { .. } => protos.text.clone(),
                     NodeKind::ProcessingInstruction { .. } => protos.processing_instruction.clone(),
-                    NodeKind::Comment { .. } => protos.character_data.clone(),
+                    NodeKind::Comment { .. } => protos.comment.clone(),
                     NodeKind::Doctype { .. } => protos.document_type.clone(),
                     _ => protos.node.clone(),
                 })
@@ -4393,6 +4393,20 @@ fn text_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Contex
         .map(|value| value.to_string(ctx)).transpose()?
         .map_or_else(String::new, |value| value.to_std_string_lossy());
     let node = cap.host.doc.borrow_mut().create_text(&text);
+    let object = element_obj(&cap.host, node, ctx)?;
+    if let Some(prototype) = constructor.get(js_string!("prototype"), ctx)?.as_object() {
+        object.set_prototype(Some(prototype));
+    }
+    Ok(object.into())
+}
+
+fn comment_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let constructor = new_target.as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("Comment requires new"))?;
+    let data = args.first().filter(|value| !value.is_undefined())
+        .map(|value| value.to_string(ctx)).transpose()?
+        .map_or_else(String::new, |value| value.to_std_string_lossy());
+    let node = cap.host.doc.borrow_mut().create_comment(&data);
     let object = element_obj(&cap.host, node, ctx)?;
     if let Some(prototype) = constructor.get(js_string!("prototype"), ctx)?.as_object() {
         object.set_prototype(Some(prototype));
