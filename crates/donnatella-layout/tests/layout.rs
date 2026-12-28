@@ -5475,10 +5475,14 @@ fn base_select_listboxes_lay_out_real_options_groups_and_rich_content() {
     assert_eq!(donnatella_layout::hit_test_visible_overflow(&tree.root, first.x + 1.0, first.y + 1.0), first.element);
     assert_ne!(donnatella_layout::hit_test_visible_overflow(&tree.root, third.x + 1.0, third.y + 1.0), third.element);
     assert_eq!(box_for("multiple").unwrap().height, 98.0);
-    for (select, option) in [("native", "native-option"), ("dropdown", "dropdown-option"), ("multiple-dropdown", "popup-option")] {
+    for (select, option) in [("native", "native-option"), ("multiple-dropdown", "popup-option")] {
         assert_eq!(box_for(select).unwrap().kind, BoxKind::Replaced);
         assert!(box_for(option).is_none());
     }
+    let fallback = box_for("dropdown").unwrap();
+    assert_eq!(fallback.kind, BoxKind::InlineBlock);
+    assert!(!fallback.custom_select_picker);
+    assert!(box_for("dropdown-option").is_none());
 }
 
 
@@ -5506,4 +5510,38 @@ fn scroll_ranges_end_inside_the_scrollport_border() {
     let content = box_for("tall");
     assert_eq!(content.x + content.width, viewport.x + viewport.width - 5.0);
     assert_eq!(content.y + content.height, viewport.y + viewport.height - 5.0);
+}
+
+#[test]
+fn custom_select_dropdown_anchors_the_real_option_boxes_above_page_content() {
+    let mut doc = donnatella_html::parse(r#"
+        <!doctype html><div id=clipped style="overflow:hidden;height:55px">
+          <select id=select>
+            <button id=button><selectedcontent id=label></selectedcontent></button>
+            <option id=first selected><span>First</span></option>
+            <option id=second><span id=rich>Second</span></option>
+          </select>
+        </div><div id=behind style="height:150px;background:red">Behind</div>
+    "#);
+    let select = doc.get_element_by_id("select").unwrap();
+    let css = "body { margin:0 } select { appearance:base-select; width:100px }
+        select::picker(select) { appearance:base-select; background:blue; width:110px }
+        #rich { color:lime }";
+    let get = |id| doc.get_element_by_id(id).unwrap();
+    let (button, second, rich) = (get("button"), get("second"), get("rich"));
+    let closed = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    assert!(find(&closed.root, &|b| b.element == Some(button)).is_some());
+    assert!(find(&closed.root, &|b| b.element == Some(second)).is_none());
+
+    assert!(doc.show_select_picker(select));
+    let open = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let select_box = find(&open.root, &|b| b.element == Some(select)).unwrap();
+    assert!(select_box.custom_select_picker);
+    let picker = open.root.children.iter().find(|b| b.select_picker_owner() == Some(select)).unwrap();
+    assert_eq!(picker.props.background, donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize("blue")));
+    assert_eq!((picker.x, picker.y, picker.width), (select_box.x, select_box.y + select_box.height, 110.0));
+    let second_box = find(picker, &|b| b.element == Some(second)).unwrap();
+    assert!(find(second_box, &|b| b.element == Some(rich)).is_some());
+    assert_eq!(donnatella_layout::hit_test_visible_overflow(&open.root, second_box.x + 1.0, second_box.y + second_box.height / 2.0), Some(second));
+    assert!(find(picker, &|b| b.element == Some(button)).is_none());
 }

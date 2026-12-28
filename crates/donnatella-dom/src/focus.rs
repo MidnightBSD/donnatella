@@ -59,7 +59,8 @@ impl Document {
         }
         self.is_legacy_xhtml_isindex(node)
             || self.element_namespace(node) == Some(&Namespace::Html) && match self.element_name(node) {
-                Some("button" | "input" | "select" | "textarea" | "iframe" | "dialog") => true,
+                Some("button") => self.select_button_owner(node).is_none(),
+                Some("input" | "select" | "textarea" | "iframe" | "dialog") => true,
                 Some("summary") => self.summary_details(node).is_some(),
                 Some("audio" | "video") => self.has_attribute(node, "controls"),
                 _ => self.get_attribute(node, "contenteditable").is_some_and(|value| {

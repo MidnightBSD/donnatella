@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use donnatella_dom::NodeId;
-use donnatella_js::{JsEngine, UiEvent};
+use donnatella_js::{JsEngine, PointerClick, UiEvent};
 use gtk4::gdk::Key;
 
 #[derive(Default)]
@@ -21,6 +21,11 @@ pub(crate) fn takes_key(key: Key, control: bool) -> bool {
                 | Key::End
                 | Key::Page_Up
                 | Key::Page_Down
+                | Key::Escape
+                | Key::Tab
+                | Key::ISO_Left_Tab
+                | Key::Left
+                | Key::Right
                 | Key::Return
                 | Key::KP_Enter
                 | Key::space
@@ -39,6 +44,46 @@ pub(crate) fn focus_hit(engine: &mut JsEngine, select: NodeId, hit: NodeId) {
     }) {
         let _ = engine.focus_listbox_option(option);
     }
+}
+
+pub(crate) fn dismiss_outside_picker(engine: &mut JsEngine, hit: NodeId) -> Option<NodeId> {
+    let open = engine.host.doc.borrow().open_select_picker();
+    if open.is_some_and(|select| !engine.host.doc.borrow().is_in_subtree(hit, select)) {
+        let _ = engine.hide_custom_select_picker(true);
+    }
+    open
+}
+
+pub(crate) fn dropdown_click(
+    engine: &mut JsEngine,
+    select: NodeId,
+    hit: NodeId,
+    previously_open: Option<NodeId>,
+    input: PointerClick,
+) -> bool {
+    if !engine.has_custom_select_picker(select) {
+        return false;
+    }
+    let open = engine.host.doc.borrow().open_select_picker();
+    if open == Some(select) && previously_open != open {
+        // A click listener already opened the picker, for example with showPicker().
+        return true;
+    }
+    if open == Some(select) {
+        let option = {
+            let doc = engine.host.doc.borrow();
+            crate::ancestor_element(&doc, hit, "option")
+                .filter(|&option| doc.option_select(option) == Some(select))
+        };
+        if let Some(option) = option {
+            let _ = engine.pick_custom_select_option(select, option);
+        } else if !engine.select_picker_contains_point(select, input.client) {
+            let _ = engine.hide_custom_select_picker(true);
+        }
+    } else {
+        let _ = engine.show_custom_select_picker(select);
+    }
+    true
 }
 
 impl Keys {
@@ -60,14 +105,29 @@ impl Keys {
         let select = focused
             .and_then(|node| {
                 let doc = engine.host.doc.borrow();
-                doc.is_html_element(node, "option")
-                    .then(|| doc.option_select(node))
-                    .flatten()
+                if doc.is_html_element(node, "select") {
+                    Some(node)
+                } else if doc.is_html_element(node, "option") {
+                    doc.option_select(node)
+                } else {
+                    None
+                }
             })
             .unwrap_or(select);
-        let Some(options) = engine.listbox_options(select) else {
+        let picker = engine.has_custom_select_picker(select);
+        let options = engine.listbox_options(select);
+        let opens = matches!(
+            key,
+            Key::Return | Key::KP_Enter | Key::space | Key::Up | Key::Down | Key::Left | Key::Right
+        );
+        if matches!(key, Key::Escape | Key::Tab | Key::ISO_Left_Tab)
+            && !(picker && options.is_some())
+            || options.is_none() && !(picker && opens)
+            || !picker && matches!(key, Key::Left | Key::Right)
+        {
             return false;
-        };
+        }
+        let options = options.unwrap_or_default();
         let target = focused
             .filter(|node| options.contains(node))
             .unwrap_or(select);
@@ -85,6 +145,8 @@ impl Keys {
         if !canceled && engine.focused_node() == focused {
             if let Some(options) = engine.listbox_options(select) {
                 self.apply_default(engine, select, &options, target, key, time);
+            } else if picker && opens && engine.has_custom_select_picker(select) {
+                let _ = engine.show_custom_select_picker(select);
             }
         }
         let release = engine.focused_node().unwrap_or(target);
@@ -127,10 +189,23 @@ impl Keys {
                 }
                 return;
             }
+            Key::Escape | Key::Tab | Key::ISO_Left_Tab => {
+                self.typeahead = None;
+                let _ = engine.hide_custom_select_picker(true);
+                return;
+            }
+            Key::Left | Key::Right => {
+                self.typeahead = None;
+                return;
+            }
             Key::Return | Key::KP_Enter | Key::space => {
                 self.typeahead = None;
                 if let Some(option) = current.and_then(|index| options.get(index)).copied() {
-                    toggle_option(engine, select, option);
+                    if engine.host.doc.borrow().open_select_picker() == Some(select) {
+                        let _ = engine.pick_custom_select_option(select, option);
+                    } else {
+                        toggle_option(engine, select, option);
+                    }
                 }
                 return;
             }
@@ -211,6 +286,60 @@ fn toggle_option(engine: &mut JsEngine, select: NodeId, option: NodeId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_select_dropdown_commits_one_option_and_restores_trigger_focus() {
+        let doc = donnatella_html::parse(
+            r#"
+            <style>select, select::picker(select) { appearance:base-select }</style>
+            <form id=form><select id=list>
+              <button id=button type=submit><selectedcontent></selectedcontent></button>
+              <option id=one>One</option><option disabled>Disabled</option><option id=two>Two</option>
+            </select></form>
+        "#,
+        );
+        let get = |id| doc.get_element_by_id(id).unwrap();
+        let (list, button, one, two) = (get("list"), get("button"), get("one"), get("two"));
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            var list = document.getElementById('list'), form = document.getElementById('form'), changes = [];
+            form.onsubmit = e => { e.preventDefault(); changes.push('submit') };
+            for (const name of ['input', 'change']) {
+                list.addEventListener(name, e => changes.push(name + ':' + list.value + ':' + e.isTrusted));
+            }
+        "#).unwrap();
+        let open = crate::page_runtime::activate_at_with_outcome(
+            &mut engine,
+            &crate::page_runtime::Activation::Click {
+                hit: button,
+                x: 0.0,
+                y: 0.0,
+                pointer: 1,
+                input: PointerClick::default(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(open.picker_focus, Some(list));
+        assert_eq!(engine.focused_node(), Some(one));
+        assert_eq!(engine.host.doc.borrow().open_select_picker(), Some(list));
+
+        let mut keys = Keys::default();
+        assert!(keys.interact(&mut engine, list, Key::Down, false, false, Instant::now()));
+        assert_eq!(engine.focused_node(), Some(two));
+        assert!(keys.interact(&mut engine, list, Key::Return, false, false, Instant::now()));
+        assert_eq!(engine.focused_node(), Some(list));
+        assert!(engine.eval("!list.matches(':open') && changes.join(',') === 'input:Two:true,change:Two:true'").unwrap().to_boolean());
+        assert!(keys.interact(&mut engine, list, Key::space, false, false, Instant::now()));
+        assert_eq!(engine.focused_node(), Some(two));
+        assert!(keys.interact(&mut engine, list, Key::Escape, false, false, Instant::now()));
+        assert_eq!(engine.focused_node(), Some(list));
+        assert!(
+            engine
+                .eval("!list.matches(':open') && list.value === 'Two' && changes.length === 2")
+                .unwrap()
+                .to_boolean()
+        );
+    }
 
     #[test]
     fn listbox_keyboard_focus_moves_and_toggles_live_selection() {

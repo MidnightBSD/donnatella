@@ -170,6 +170,9 @@ impl Document {
     }
 
     pub(crate) fn remove_detached_popovers(&mut self) {
+        if self.open_select_picker.is_some_and(|node| !self.is_connected(node)) {
+            self.hide_select_picker();
+        }
         if self.open_popovers.is_empty() {
             return;
         }

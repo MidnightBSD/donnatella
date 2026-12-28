@@ -39,6 +39,7 @@ pub use scroll::ViewportScroll;
 mod checkable_activation;
 mod events;
 mod focus;
+mod select_picker;
 mod image_loading;
 mod hashchange;
 mod history_state;
@@ -1154,6 +1155,10 @@ impl JsEngine {
 
     /// Update the DOM focus after an explicit focus change in the front end.
     pub fn set_native_focus(&mut self, node: Option<NodeId>) -> JsResult<()> {
+        let open = self.host.doc.borrow().open_select_picker();
+        if open.is_some() && open != node {
+            select_picker::hide(&self.host, false, &mut self.ctx)?;
+        }
         let target = node.map(|node| focus::native_focus_target(&self.host, node));
         if let Some(option) = target.filter(|_| target != node) {
             return self.focus_listbox_option(option);

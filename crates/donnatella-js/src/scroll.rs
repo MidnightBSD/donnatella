@@ -147,7 +147,9 @@ impl DomHost {
         let mut parent = self.doc.borrow().flat_parent(node);
         while let Some(id) = parent {
             if self.geometry.borrow().scrollports.contains_key(&id) {
-                if let Some(port) = boxes.get(&id) {
+                let picker = self.geometry.borrow().pseudo_boxes
+                    .get(&(id, donnatella_css::PseudoElement::SelectPicker)).copied();
+                if let Some(port) = picker.or_else(|| boxes.get(&id).copied()) {
                     let [left, top] = self.scroll_position(id);
                     let target = [
                         left + inline.delta(

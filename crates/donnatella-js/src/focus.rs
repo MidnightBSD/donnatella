@@ -34,10 +34,12 @@ pub(crate) fn listbox_options(host: &DomHost, select: NodeId) -> Option<Vec<Node
         }
     }
     let boxes = host.element_boxes();
-    if !boxes.get(&select).is_some_and(|b| b.base_select_listbox) {
+    let doc = host.doc.borrow();
+    if !boxes.get(&select).is_some_and(|b| b.base_select_listbox
+        || b.custom_select_picker && doc.open_select_picker() == Some(select))
+    {
         return None;
     }
-    let doc = host.doc.borrow();
     let geometry = host.geometry.borrow();
     Some(doc.select_option_nodes(select).into_iter().filter(|&node| {
         boxes.contains_key(&node) && doc.focus_allowed(node) && !doc.form_control_disabled(node)
@@ -147,6 +149,10 @@ pub(crate) fn dialog_closed(
 }
 
 pub(crate) fn fixup_focus(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
+    let picker = host.doc.borrow().open_select_picker();
+    if picker.is_some_and(|select| !crate::select_picker::supports(host, select)) {
+        crate::select_picker::hide(host, true, ctx)?;
+    }
     if host.focused.get().is_some_and(|node| !host.doc.borrow().focus_allowed(node)) {
         change_focus(host, None, ctx)?;
     }

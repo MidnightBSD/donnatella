@@ -121,6 +121,8 @@ pub enum PseudoElement {
     DetailsContentAfter,
     FileSelectorButton,
     Checkmark,
+    SelectPicker,
+    PickerIcon,
     Placeholder,
     Cue,
     CueRegion,
@@ -313,7 +315,7 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
         return Err(SelectorError("empty compound".into()));
     };
     if ancestors.iter().any(|compound| compound.slotted.is_some() || compound.pseudo_element.as_ref()
-        .is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::Placeholder) || pe.is_webvtt() || pe.is_details_content()))
+        .is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::SelectPicker | PseudoElement::PickerIcon | PseudoElement::Placeholder) || pe.is_webvtt() || pe.is_details_content()))
     {
         return Err(SelectorError("pseudo-element must end the selector".into()));
     }
@@ -411,8 +413,8 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                             return Err(SelectorError("invalid ::details-content pseudo-element chain".into())),
                         (_, next) => next,
                     };
-                    if matches!(c.pseudo_element, Some(PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::Placeholder))
-                        || (c.pseudo_element.is_some() && matches!(pseudo, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::Placeholder))
+                    if matches!(c.pseudo_element, Some(PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::SelectPicker | PseudoElement::PickerIcon | PseudoElement::Placeholder))
+                        || (c.pseudo_element.is_some() && matches!(pseudo, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::SelectPicker | PseudoElement::PickerIcon | PseudoElement::Placeholder))
                     {
                         return Err(SelectorError("invalid pseudo-element chain".into()));
                     }
@@ -422,7 +424,7 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                     if let Some(Token::Ident(name)) = p.peek() {
                         match name.to_ascii_lowercase().as_str() {
                             "before" | "after" | "first-line" | "first-letter" => {
-                                if c.pseudo_element.as_ref().is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::Placeholder) || pe.is_details_content()) {
+                                if c.pseudo_element.as_ref().is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::SelectPicker | PseudoElement::PickerIcon | PseudoElement::Placeholder) || pe.is_details_content()) {
                                     return Err(SelectorError("invalid pseudo-element chain".into()));
                                 }
                                 c.pseudo_element = Some(parse_pseudo_element(p)?);
@@ -583,9 +585,18 @@ fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorErro
             "details-content" => Ok(PseudoElement::DetailsContent),
             "file-selector-button" => Ok(PseudoElement::FileSelectorButton),
             "checkmark" => Ok(PseudoElement::Checkmark),
+            "picker-icon" => Ok(PseudoElement::PickerIcon),
             "placeholder" => Ok(PseudoElement::Placeholder),
             other => Err(SelectorError(format!("unknown pseudo-element ::{}", other))),
         },
+        Some(Token::Function(name)) if name.eq_ignore_ascii_case("picker") => {
+            let args = consume_function_args(p);
+            let mut words = args.iter().filter(|token| !matches!(token, Token::WhiteSpace));
+            match (words.next(), words.next()) {
+                (Some(Token::Ident(kind)), None) if kind.eq_ignore_ascii_case("select") => Ok(PseudoElement::SelectPicker),
+                _ => Err(SelectorError("invalid ::picker() argument".into())),
+            }
+        }
         t => Err(SelectorError(format!("expected pseudo-element, got {:?}", t))),
     }
 }
@@ -1075,8 +1086,8 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
             && argument.as_ref().is_none_or(|argument| match_compound(doc, el, argument, state, None)),
         PseudoClass::Modal => doc.is_modal_dialog(el),
         PseudoClass::PopoverOpen => doc.is_popover_open(el),
-        PseudoClass::Open => (doc.is_html_element(el, "details") || doc.is_html_element(el, "dialog"))
-            && doc.has_attribute(el, "open"),
+        PseudoClass::Open => doc.open_select_picker() == Some(el)
+            || (doc.is_html_element(el, "details") || doc.is_html_element(el, "dialog")) && doc.has_attribute(el, "open"),
         PseudoClass::Not(sels) => !sels
             .iter()
             .any(|s| match_from(doc, el, s, s.compounds.len() - 1, state, scope)),

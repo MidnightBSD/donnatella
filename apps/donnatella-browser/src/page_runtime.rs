@@ -172,6 +172,7 @@ pub(crate) struct ActivationOutcome {
     /// A checkbox/radio activation was already committed by the JS
     /// click algorithm; the UI default must only focus/sync this control.
     pub(crate) checkable_default: Option<NodeId>,
+    pub(crate) picker_focus: Option<NodeId>,
 }
 
 fn outcome(canceled: bool) -> ActivationOutcome {
@@ -211,6 +212,10 @@ pub(crate) fn activate_at_with_outcome(
         return outcome(engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
             || !click.is_current(&engine.host.doc.borrow()));
     }
+    let previously_open = match activation {
+        Activation::Click { hit, .. } => crate::listbox_input::dismiss_outside_picker(engine, *hit),
+        _ => None,
+    };
     let (target, implicit) = {
         let doc = engine.host.doc.borrow();
         match activation {
@@ -255,6 +260,14 @@ pub(crate) fn activate_at_with_outcome(
         target.and_then(|node| click_control(doc, node, click.label_control))
             .filter(|&node| visible_target(doc, node))
     };
+    if let Activation::Click { hit, input, .. } = activation {
+        let control = default_control(&engine.host.doc.borrow());
+        if let Some(select) = control.filter(|&node| engine.has_custom_select_picker(node)) {
+            if crate::listbox_input::dropdown_click(engine, select, *hit, previously_open, *input) {
+                return ActivationOutcome { canceled: true, picker_focus: Some(select), ..ActivationOutcome::default() };
+            }
+        }
+    }
     let submission = |doc: &Document| {
         if let Some((field, _)) = implicit {
             return implicit_submission(doc, field);
@@ -278,7 +291,7 @@ pub(crate) fn activate_at_with_outcome(
     if let Some(form) = reset {
         let canceled = engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
             || reset_form(&engine.host.doc.borrow()) != reset;
-        return ActivationOutcome { canceled, label_control: click.label_control, checkable_default: None };
+        return ActivationOutcome { canceled, label_control: click.label_control, ..ActivationOutcome::default() };
     }
     let before = submission(&engine.host.doc.borrow());
     if implicit.is_none() && before.is_none() {
@@ -301,6 +314,7 @@ pub(crate) fn activate_at_with_outcome(
         canceled,
         label_control: click.label_control,
         checkable_default: click.checkable_default,
+        ..ActivationOutcome::default()
     }
 }
 

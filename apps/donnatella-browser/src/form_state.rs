@@ -69,6 +69,9 @@ pub(crate) fn labelable(doc: &Document, node: NodeId) -> bool {
 pub(crate) fn hit_control(doc: &Document, hit: NodeId) -> Option<NodeId> {
     let mut node = hit;
     loop {
+        if let Some(select) = doc.select_button_owner(node) {
+            return Some(select);
+        }
         if labelable(doc, node) {
             return Some(node);
         }

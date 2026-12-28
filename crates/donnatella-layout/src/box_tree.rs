@@ -1458,6 +1458,7 @@ pub(crate) enum DialogBox {
     Modeless,
     Modal,
     Popover,
+    SelectPicker,
     Backdrop,
 }
 
@@ -1556,6 +1557,7 @@ pub struct BoxNode {
     pub control_text_selection: Option<[usize; 2]>,
     pub control_appearance: ControlAppearance,
     pub(crate) base_select_sizing: Option<BaseSelectSizing>,
+    pub custom_select_picker: bool,
     pub control_placeholder_style: Option<Box<ControlPlaceholderStyle>>,
     pub gauge: Option<GaugeAppearance>,
     /// the element currently has focus (browser sets the `focused`
@@ -1720,6 +1722,7 @@ impl BoxNode {
             control_text_selection: None,
             control_appearance: ControlAppearance::default(),
             base_select_sizing: None,
+            custom_select_picker: false,
             control_placeholder_style: None,
             gauge: None,
             focused: false,
@@ -3222,6 +3225,10 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
         take_top_layer_boxes(doc, &mut root, &mut boxes);
         for &node in doc.top_layer() {
             let Some(mut top_box) = boxes.remove(&node) else { continue };
+            if top_box.select_picker_owner().is_some() {
+                root.children.push(top_box);
+                continue;
+            }
             if let Some(style) = pseudo.get(&(node, PseudoElement::Backdrop)) {
                 if style.get("display") != Some("none") {
                     let mut backdrop = BoxNode::new(
@@ -3250,7 +3257,10 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
 fn take_top_layer_boxes(doc: &Document, parent: &mut BoxNode, boxes: &mut BTreeMap<NodeId, BoxNode>) {
     for mut child in std::mem::take(&mut parent.children) {
         take_top_layer_boxes(doc, &mut child, boxes);
-        if let Some(node) = child.element.filter(|node| child.dialog_box.is_some() && doc.top_layer().contains(node)) {
+        let top_node = child.select_picker_owner().or_else(|| {
+            child.element.filter(|node| child.dialog_box.is_some() && doc.top_layer().contains(node))
+        });
+        if let Some(node) = top_node {
             boxes.insert(node, child);
         } else {
             parent.children.push(child);
@@ -3472,29 +3482,46 @@ impl BoxNode {
     pub fn is_base_select_option(&self) -> bool {
         matches!(self.base_select_sizing, Some(BaseSelectSizing::Option { .. }))
     }
+
+    /// The DOM select which owns this top-layer pseudo-element.
+    pub fn select_picker_owner(&self) -> Option<NodeId> {
+        (self.dialog_box == Some(DialogBox::SelectPicker)).then_some(self.generated_from).flatten()
+    }
+}
+
+fn base_select_appearance(style: &ComputedStyle) -> bool {
+    style.get("appearance")
+        .is_some_and(|value| value.eq_ignore_ascii_case("base-select") || value.eq_ignore_ascii_case("base"))
 }
 
 fn base_select_listbox_rows(doc: &Document, node: NodeId, style: &ComputedStyle) -> Option<usize> {
-    if !doc.is_html_element(node, "select") || !style.get("appearance")
-        .is_some_and(|value| value.eq_ignore_ascii_case("base-select") || value.eq_ignore_ascii_case("base"))
-    {
+    if !doc.is_html_element(node, "select") || !base_select_appearance(style) {
         return None;
     }
     let rows = doc.select_display_size(node);
     (rows > 1).then_some(rows)
 }
 
-fn base_listbox_item_owner(
+fn base_select_dropdown(doc: &Document, node: NodeId, style: &ComputedStyle) -> bool {
+    doc.is_html_element(node, "select") && !doc.has_attribute(node, "multiple")
+        && doc.select_display_size(node) == 1 && base_select_appearance(style)
+}
+
+fn base_select_item_owner(
     doc: &Document,
     node: NodeId,
     styles: &BTreeMap<NodeId, ComputedStyle>,
+    pseudo: &PseudoStyles,
 ) -> Option<NodeId> {
     let mut parent = doc.parent(node);
     while let Some(ancestor) = parent {
         match doc.element_name(ancestor).filter(|_| doc.element_namespace(ancestor) == Some(&donnatella_dom::Namespace::Html)) {
             Some("select") => {
-                return base_select_listbox_rows(doc, ancestor, styles.get(&ancestor)?)
-                    .map(|_| ancestor);
+                let style = styles.get(&ancestor)?;
+                return (base_select_listbox_rows(doc, ancestor, style).is_some()
+                    || doc.open_select_picker() == Some(ancestor) && base_select_dropdown(doc, ancestor, style)
+                        && pseudo.get(&(ancestor, PseudoElement::SelectPicker)).is_some_and(base_select_appearance))
+                    .then_some(ancestor);
             }
             Some("option" | "selectedcontent" | "datalist" | "button") => return None,
             _ => parent = doc.parent(ancestor),
@@ -3521,6 +3548,68 @@ fn listbox_inline_padding(props: &mut ResolvedProps, style: &ComputedStyle) {
                 props.padding[side] = Length::Em(0.5);
             }
         }
+    }
+}
+
+
+fn dropdown_trigger_defaults(props: &mut ResolvedProps, style: &ComputedStyle) {
+    if style.get("align-items").is_none() { props.align_items = AlignItems::Center; }
+    if style.get("gap").is_none() && style.get("column-gap").is_none() {
+        props.gap[1] = Length::Em(0.5);
+    }
+    for (side, name) in ["padding-top", "padding-right", "padding-bottom", "padding-left"].into_iter().enumerate() {
+        if style.get("padding").is_none() && style.get(name).is_none() {
+            let inline = (side % 2 == 1) != props.writing_mode.is_vertical();
+            props.padding[side] = Length::Em(if inline { 0.5 } else { 0.25 });
+        }
+    }
+    if !props.border_declared {
+        props.border_width = [Length::Px(1.0); 4];
+        props.border_style = [BorderStyle::Solid; 4];
+        props.border_color = [props.color; 4];
+    }
+    if style.get("border-radius").is_none() { props.border_radius = [Length::Em(0.5); 4]; }
+    if style.get("box-sizing").is_none() { props.box_sizing = BoxSizing::BorderBox; }
+    props.min_width.get_or_insert(Length::Px(24.0));
+    props.min_height.get_or_insert(Length::Px(24.0));
+}
+
+fn finish_dropdown(
+    doc: &Document,
+    select: NodeId,
+    b: &mut BoxNode,
+    picker_style: Option<&ComputedStyle>,
+    pseudo: &PseudoStyles,
+    counters: &crate::counters::CounterResults,
+) {
+    let button = doc.select_button(select);
+    let children = std::mem::take(&mut b.children);
+    let mut picker_children = Vec::new();
+    for child in children {
+        if button.is_some() && child.element == button {
+            b.children.push(child);
+        } else {
+            picker_children.push(child);
+        }
+    }
+    if button.is_none() {
+        let label = select_label(doc, select);
+        b.children.push(inline_text(select, &label, &b.props, b.props.font.clone(), b.props.color));
+    }
+    if let Some(mut icon) = generated_box(select, PseudoElement::PickerIcon, &b.props, pseudo, counters) {
+        icon.children = fixup_children(icon.children, icon.props.display, &icon.props);
+        b.children.push(icon);
+    }
+    if let Some(style) = picker_style.filter(|_| doc.open_select_picker() == Some(select)) {
+        let mut props = resolve_props_inherited(style, &b.props);
+        props.position = Position::Fixed;
+        props.z_index = Some(i32::MAX);
+        let mut picker = BoxNode::new(BoxKind::Block, None, props);
+        picker.generated_from = Some(select);
+        picker.generated_pseudo = Some(PseudoElement::SelectPicker);
+        picker.dialog_box = Some(DialogBox::SelectPicker);
+        picker.children = fixup_children(picker_children, picker.props.display, &picker.props);
+        b.children.push(picker);
     }
 }
 
@@ -3925,7 +4014,14 @@ fn build_children_with(
     let flat_children = doc.flat_children(node);
     let children = summary.into_iter().chain(flat_children.iter().copied()
         .filter(|&child| Some(child) != summary));
+    let parent_dropdown = parent_style.is_some_and(|style| base_select_dropdown(doc, node, style));
+    let picker_open = parent_dropdown && doc.open_select_picker() == Some(node)
+        && pseudo.get(&(node, PseudoElement::SelectPicker)).is_some_and(base_select_appearance);
+    let trigger = parent_dropdown.then(|| doc.select_button(node)).flatten();
     for child in children {
+        if parent_dropdown && !picker_open && trigger != Some(child) {
+            continue;
+        }
         let (parent, out) = if details && Some(child) != summary {
             let Some(content) = content.as_mut().filter(|_| !skip_details_content) else { continue };
             (&content.props, &mut content.children)
@@ -3966,8 +4062,11 @@ fn build_children_with(
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
                 let base_rows = base_select_listbox_rows(doc, child, &style);
+                let dropdown = base_select_dropdown(doc, child, &style);
+                let picker_style = dropdown.then(|| pseudo.get(&(child, PseudoElement::SelectPicker)))
+                    .flatten().filter(|style| base_select_appearance(style) && style.get("display") != Some("none"));
                 let listbox_owner = match doc.element_name(child).filter(|_| doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)) {
-                    Some("option" | "optgroup" | "legend" | "hr") => base_listbox_item_owner(doc, child, styles),
+                    Some("option" | "optgroup" | "legend" | "hr") => base_select_item_owner(doc, child, styles, pseudo),
                     _ => None,
                 };
                 let list_option = listbox_owner.is_some() && doc.is_html_element(child, "option");
@@ -3992,6 +4091,9 @@ fn build_children_with(
                     if doc.form_control_disabled(child) {
                         props.color.a *= 0.5;
                     }
+                } else if dropdown {
+                    dropdown_trigger_defaults(&mut props, &style);
+                    if doc.form_control_disabled(child) { props.color.a *= 0.5; }
                 } else if list_option {
                     if style.get("display").is_none() { props.display = Display::Flex; }
                     if style.get("align-items").is_none() { props.align_items = AlignItems::Center; }
@@ -4118,11 +4220,12 @@ fn build_children_with(
                     && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Svg)
                     && doc.document_element() != Some(child);
                 // Only text goes into a control's label.
-                let rich_button = doc.is_html_element(child, "button")
+                let dropdown_button = trigger == Some(child);
+                let rich_button = dropdown_button || doc.is_html_element(child, "button")
                     && doc.children(child).iter().any(|node| {
                         styles.get(node).is_some_and(|style| style.get("display") != Some("none"))
                     });
-                let kind = if inline_svg || loaded_object || (!rich_button && base_rows.is_none() && REPLACED.contains(&name.as_str())
+                let kind = if inline_svg || loaded_object || (!rich_button && !dropdown && base_rows.is_none() && REPLACED.contains(&name.as_str())
                     && (!canvas || doc.scripting_enabled) && text_fallback.is_none())
                 {
                     BoxKind::Replaced
@@ -4136,7 +4239,7 @@ fn build_children_with(
                         _ => BoxKind::Inline,
                     }
                 };
-                let native_select = base_rows.is_none() && doc.is_html_element(child, "select");
+                let native_select = base_rows.is_none() && !dropdown && doc.is_html_element(child, "select");
                 let has_children = !is_gauge && !inline_svg && !embed && !native_select && matches!(
                     kind,
                     BoxKind::Block
@@ -4163,9 +4266,13 @@ fn build_children_with(
                 } else {
                     None
                 };
-                if rich_button {
+                if rich_button && !dropdown_button {
                     b.button = true;
                     button_defaults(&mut b.props, &style);
+                }
+                if dropdown {
+                    b.focused = doc.has_attribute(child, "focused") && !doc.form_control_disabled(child);
+                    b.custom_select_picker = picker_style.is_some();
                 }
                 if doc.is_html_element(child, "body") || doc.is_html_element(child, "html") {
                     b.props.overflow = b.props.overflow.map(|mode| {
@@ -4386,6 +4493,9 @@ fn build_children_with(
                     b.children.push(inline_text(child, label, &b.props, b.props.font.clone(), b.props.color));
                 } else if has_children {
                     b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles, legacy_basefonts, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some());
+                }
+                if dropdown {
+                    finish_dropdown(doc, child, &mut b, picker_style, pseudo, counters);
                 }
                 if let Some(alt) = text_fallback {
                     let mut text = BoxNode::new(BoxKind::TextRun, Some(child), b.props.clone());

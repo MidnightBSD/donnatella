@@ -11,6 +11,43 @@ pub(crate) struct OptionState {
 }
 
 impl Document {
+    /// The first child element opens a customizable dropdown when it is a button.
+    pub fn select_button(&self, select: NodeId) -> Option<NodeId> {
+        if !self.is_html_element(select, "select") { return None; }
+        self.children(select).iter().copied().find(|&node| self.is_element(node))
+            .filter(|&node| self.is_html_element(node, "button"))
+    }
+
+    pub fn select_button_owner(&self, button: NodeId) -> Option<NodeId> {
+        self.parent(button).filter(|&select| self.select_button(select) == Some(button))
+    }
+
+    /// The select whose CSS picker occupies the top layer.
+    pub fn open_select_picker(&self) -> Option<NodeId> {
+        self.open_select_picker.filter(|&node| self.is_connected(node)
+            && self.is_html_element(node, "select") && !self.has_attribute(node, "multiple")
+            && self.select_display_size(node) == 1 && !self.form_control_disabled(node))
+    }
+
+    pub fn show_select_picker(&mut self, select: NodeId) -> bool {
+        if !self.is_html_element(select, "select") || !self.focus_allowed(select)
+            || self.form_control_disabled(select) || self.has_attribute(select, "multiple")
+            || self.select_display_size(select) != 1 || self.open_select_picker == Some(select)
+        {
+            return false;
+        }
+        self.hide_select_picker();
+        self.open_select_picker = Some(select);
+        self.top_layer.push(select);
+        true
+    }
+
+    pub fn hide_select_picker(&mut self) -> Option<NodeId> {
+        let select = self.open_select_picker.take()?;
+        self.top_layer.retain(|&node| node != select);
+        Some(select)
+    }
+
     pub fn select_option_nodes(&self, select: NodeId) -> Vec<NodeId> {
         if !self.is_html_element(select, "select") {
             return Vec::new();
@@ -212,6 +249,11 @@ impl Document {
     }
 
     pub(crate) fn selection_attribute_changed(&mut self, node: NodeId, name: &str, presence_changed: bool, removed: bool) {
+        if self.open_select_picker.is_some() && matches!(name, "size" | "multiple" | "disabled")
+            && self.open_select_picker().is_none()
+        {
+            self.hide_select_picker();
+        }
         match (self.html_form_tag(node), name) {
             (Some("option"), "selected") if presence_changed => {
                 if !self.option_states.get(&node).is_some_and(|state| state.dirty) {

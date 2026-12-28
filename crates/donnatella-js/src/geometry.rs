@@ -51,6 +51,7 @@ pub(crate) struct ElementBox {
     /// `None` for inline elements, which have no box of their own.
     pub display: Option<Display>,
     pub(crate) base_select_listbox: bool,
+    pub(crate) custom_select_picker: bool,
     pub positioned: bool,
     pub border_box: bool,
     pub iframe_zoom: Option<f64>,
@@ -179,7 +180,10 @@ impl Geometry {
     pub(crate) fn move_cached_descendants(&mut self, doc: &Document, node: NodeId, delta: [f64; 2]) {
         let Some(cache) = &mut self.cache else { return };
         let boxes = Rc::make_mut(cache);
+        let button = self.pseudo_boxes.contains_key(&(node, PseudoElement::SelectPicker))
+            .then(|| doc.select_button(node)).flatten();
         let mut pending = doc.flat_children(node).into_owned();
+        pending.retain(|child| Some(*child) != button);
         while let Some(node) = pending.pop() {
             if let Some(rect) = boxes.get_mut(&node) {
                 rect.x -= delta[0];
@@ -199,7 +203,8 @@ impl crate::JsEngine {
     /// Move to a scrollport edge, advancing one page when already at the edge.
     pub fn listbox_page_target(&self, select: NodeId, options: &[NodeId], active: NodeId, forward: bool) -> Option<NodeId> {
         let boxes = self.host.element_boxes();
-        let list = boxes.get(&select)?;
+        let panel = self.host.geometry.borrow().pseudo_boxes.get(&(select, PseudoElement::SelectPicker)).copied();
+        let list = panel.or_else(|| boxes.get(&select).copied())?;
         let current = boxes.get(&active)?;
         let top = list.y + list.border[0];
         let bottom = list.y + list.height - list.border[2];
@@ -771,6 +776,7 @@ fn collect(
         border: std::array::from_fn(|i| px(&props.border_width[i])),
         display: Some(props.display),
         base_select_listbox: node.is_base_select_listbox(),
+        custom_select_picker: node.custom_select_picker,
         positioned: props.position != Position::Static,
         border_box: props.box_sizing == BoxSizing::BorderBox,
         iframe_zoom: (props.iframe_zoom != 1.0).then_some(props.iframe_zoom),

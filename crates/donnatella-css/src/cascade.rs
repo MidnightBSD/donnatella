@@ -145,7 +145,7 @@ impl ComputedStyle {
     }
 }
 
-const BOX_PSEUDOS: [PseudoElement; 10] = [
+const BOX_PSEUDOS: [PseudoElement; 12] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -155,6 +155,8 @@ const BOX_PSEUDOS: [PseudoElement; 10] = [
     PseudoElement::DetailsContentAfter,
     PseudoElement::FileSelectorButton,
     PseudoElement::Checkmark,
+    PseudoElement::SelectPicker,
+    PseudoElement::PickerIcon,
     PseudoElement::Placeholder,
 ];
 
@@ -834,6 +836,16 @@ impl StyleEngine {
                     }
                 }
             }
+            if doc.is_html_element(el, "select") && !doc.has_attribute(el, "multiple")
+                && doc.select_display_size(el) == 1 && cs.get("display") == Some("inline-block")
+                && cs.get("appearance").is_some_and(|value| value.eq_ignore_ascii_case("base-select")
+                    || value.eq_ignore_ascii_case("base"))
+                && matched.iter().filter(|declaration| declaration.decl.name == "display")
+                    .max_by_key(|declaration| declaration.rank_for(true))
+                    .is_none_or(|declaration| declaration.user_agent || is_revert(declaration))
+            {
+                cs.props.insert("display".into(), "inline-flex".into());
+            }
             compute_line_height(&mut cs, root_px);
             apply_table_alignment_defaults(doc, el, parent_style, &mut cs);
             out.insert(el, cs);
@@ -841,7 +853,10 @@ impl StyleEngine {
             // pseudo-element styles (no inheritance from the element itself,
             // but they do inherit in CSS — approximate with the element style)
             for pe in BOX_PSEUDOS {
-                if pe.is_details_content() && !doc.is_html_element(el, "details") {
+                if pe.is_details_content() && !doc.is_html_element(el, "details")
+                    || matches!(pe, PseudoElement::SelectPicker | PseudoElement::PickerIcon)
+                        && !doc.is_html_element(el, "select")
+                {
                     continue;
                 }
                 let ms: Vec<MatchedDeclaration> = pseudo_matched

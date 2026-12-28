@@ -45,7 +45,7 @@ pub fn apply_scroll_offsets(
             b.kind,
             BoxKind::Block | BoxKind::InlineBlock | BoxKind::TableCell
         ) {
-            if let Some(id) = b.element {
+            if let Some(id) = b.element.or_else(|| b.select_picker_owner()) {
                 let maximum = std::array::from_fn(|axis| {
                     if b.props.overflow[axis].programmatically_scrollable() {
                         let border = b.props.border_width[if axis == 0 { 1 } else { 2 }]

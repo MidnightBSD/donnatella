@@ -4847,3 +4847,34 @@ fn computed_style_views_follow_flat_tree_and_frame_visibility() {
         panic!("{}", display.to_std_string_escaped());
     }
 }
+
+#[test]
+fn custom_select_dropdown_show_picker_uses_both_appearances_and_observable_open_state() {
+    let mut e = engine_with(r#"
+        <style>
+           select { appearance:base-select }
+           #rich::picker(select) { appearance:base-select; width:140px; background:blue }
+           #native::picker(ignored) { appearance:base-select }
+        </style>
+        <select id=rich><option id=one>One</option><option id=two selected>Two</option></select>
+        <select id=native><option>Fallback</option></select>
+    "#);
+    e.set_viewport(500.0, Some(400.0));
+    e.eval("var rich = document.getElementById('rich'), nativeSelect = document.getElementById('native'), two = rich.options[1]").unwrap();
+    assert!(e.eval("!rich.matches(':open') && two.getClientRects().length === 0 &&
+        getComputedStyle(rich,'::picker(select)').appearance === 'base-select'").unwrap().to_boolean());
+
+    e.notify_user_activation(std::time::Instant::now());
+    e.eval("rich.showPicker()").unwrap();
+    assert!(e.take_picker_request().is_none());
+    assert!(e.eval("rich.matches(':open') && document.activeElement === two &&
+        two.getBoundingClientRect().width > 0 &&
+        getComputedStyle(rich,'::picker(select)').width === '140px'").unwrap().to_boolean());
+
+    e.eval("rich.size = 4; if (rich.matches(':open')) throw Error('listbox still open'); rich.removeAttribute('size')").unwrap();
+    assert!(e.eval("!rich.matches(':open') && two.getClientRects().length === 0").unwrap().to_boolean());
+
+    e.notify_user_activation(std::time::Instant::now());
+    e.eval("nativeSelect.showPicker()").unwrap();
+    assert_eq!(e.take_picker_request(), e.host.doc.borrow().get_element_by_id("native"));
+}

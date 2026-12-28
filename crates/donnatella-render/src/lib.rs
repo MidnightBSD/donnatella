@@ -1347,7 +1347,7 @@ fn paint_box_inner(
     let clip = clip_overflow(cr, b);
     if decorate {
         paint_box_decoration(cr, b, images);
-        if b.focused && (b.is_base_select_option()
+        if b.focused && (b.is_base_select_option() || b.custom_select_picker
             || matches!(b.generated_pseudo(), Some((_, donnatella_css::PseudoElement::FileSelectorButton))))
         {
             cr.save().unwrap();

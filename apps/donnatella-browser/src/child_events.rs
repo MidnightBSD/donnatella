@@ -450,6 +450,7 @@ impl State {
                 return Some(Effect::None);
             }
         }
+        let previously_open = crate::listbox_input::dismiss_outside_picker(engine, hit);
         let click = engine.dispatch_native_click(hit, input).ok().filter(|click| click.allowed)?;
         let node = {
             let doc = engine.host.doc.borrow();
@@ -463,6 +464,9 @@ impl State {
                 Some(nested_fragment.map_or(Effect::Link(hit), Effect::NestedFragment))
             };
         };
+        if crate::listbox_input::dropdown_click(engine, node, hit, previously_open, input) {
+            return Some(Effect::Control(ControlAction::Refresh));
+        }
         let coordinates = if click.label_control.is_some() { (0, 0) } else { coordinates };
         if self.cancel_form_default(engine, node) {
             return Some(Effect::None);

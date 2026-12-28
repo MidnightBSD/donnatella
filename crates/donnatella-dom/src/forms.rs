@@ -225,7 +225,8 @@ impl Document {
         if self.is_html_element(node, "input") {
             return kind.eq_ignore_ascii_case("submit") || kind.eq_ignore_ascii_case("image");
         }
-        self.is_html_element(node, "button") && (kind.eq_ignore_ascii_case("submit")
+        self.is_html_element(node, "button") && self.select_button_owner(node).is_none()
+            && (kind.eq_ignore_ascii_case("submit")
             || (!kind.eq_ignore_ascii_case("reset") && !kind.eq_ignore_ascii_case("button")
                 && !self.has_attribute(node, "command") && !self.has_attribute(node, "commandfor")
                 && !self.parent(node).is_some_and(|parent| self.is_html_element(parent, "select"))))

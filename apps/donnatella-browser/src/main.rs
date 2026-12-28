@@ -227,6 +227,7 @@ enum InboxMsg {
         label_control: Option<NodeId>,
         checkable_default: Option<NodeId>,
         base_listbox: Option<bool>,
+        picker_focus: Option<NodeId>,
         text_key: Option<bool>,
         submission: Option<(Option<NodeId>, ControlAction)>,
     },
@@ -493,10 +494,22 @@ fn build_ui(app: &Application) {
                 tab.webview.grab_focus();
                 return glib::Propagation::Stop;
             }
+            if key == gtk4::gdk::Key::Escape {
+                let path = with_document(&tab.page, |doc| doc.open_select_picker().map(|node| node_path(doc, node))).flatten();
+                if let Some(path) = path {
+                    if offer_to_page(&tab.page, Activation::KeyDown { path, key, shift, control }) {
+                        return glib::Propagation::Stop;
+                    }
+                }
+            }
             if key == gtk4::gdk::Key::Escape && dialog_input::escape(&tab.page) {
                 return glib::Propagation::Stop;
             }
             if key == gtk4::gdk::Key::Tab || key == gtk4::gdk::Key::ISO_Left_Tab {
+                let path = with_document(&tab.page, |doc| doc.open_select_picker().map(|node| node_path(doc, node))).flatten();
+                if let Some(path) = path {
+                    offer_to_page(&tab.page, Activation::KeyDown { path, key, shift, control });
+                }
                 #[cfg(feature = "media")]
                 tab.webview.clear_media_control();
                 close_datalist(&tab.page);
@@ -520,7 +533,10 @@ fn build_ui(app: &Application) {
             }
             let (path, modal) = with_document(&tab.page, |doc| {
                 let state = tab.page.borrow();
-                let target = state.forms.focus_target(doc).or_else(|| active_listbox(doc));
+                let target = doc.open_select_picker()
+                    .or_else(|| active_custom_select(doc, &tab.page))
+                    .or_else(|| state.forms.focus_target(doc))
+                    .or_else(|| active_listbox(doc));
                 let path = target.map(|node| node_path(doc, node));
                 (path, doc.active_modal_dialog().is_some())
             }).unwrap_or_default();
@@ -583,7 +599,7 @@ fn build_ui(app: &Application) {
             if control && !text_key { return glib::Propagation::Proceed; }
             let listbox_key = listbox_input::takes_key(key, control) && with_document(&tab.page, |doc| {
                 path_to_node(doc, &path).filter(|&node| doc.is_html_element(node, "select"))
-                    .and_then(|node| with_control_box(&tab.page, node, donnatella_layout::BoxNode::is_base_select_listbox))
+                    .and_then(|node| with_control_box(&tab.page, node, |b| b.is_base_select_listbox() || b.custom_select_picker))
                     .unwrap_or(false)
             }).unwrap_or(false);
             // the page sees the key first, and may cancel what it would do
@@ -1050,11 +1066,23 @@ fn build_ui(app: &Application) {
                             repaint_page(&tab.page);
                         }
                     }
-                    InboxMsg::Activated { tab_id, navigation, activation, canceled, label_control, checkable_default, base_listbox, text_key, submission } => {
+                    InboxMsg::Activated { tab_id, navigation, activation, canceled, label_control, checkable_default, base_listbox, picker_focus, text_key, submission } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
                         let Some(tab) = tab else { continue };
+                        if let Some(node) = picker_focus {
+                            let changed = with_document(&tab.page, |doc| {
+                                let mut page = tab.page.borrow_mut();
+                                if doc.is_connected(node) && !is_disabled(doc, node)
+                                    && page.forms.focus_target(doc) != Some(node)
+                                {
+                                    page.forms.focus_control(doc, node);
+                                    true
+                                } else { false }
+                            }).unwrap_or(false);
+                            if changed { rerender_page(&tab.page); }
+                        }
                         if canceled {
                             // a canceled keydown is still followed by keyup
                             if let Activation::KeyDown { path, key, shift, control } = activation {
@@ -3069,7 +3097,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         inbox().lock().unwrap().push(InboxMsg::Activated {
                             tab_id, navigation, activation, canceled, base_listbox,
                             label_control: activated.label_control,
-                            checkable_default: activated.checkable_default, text_key, submission,
+                            checkable_default: activated.checkable_default, picker_focus: activated.picker_focus,
+                            text_key, submission,
                         });
                         repaint |= engine.take_dirty();
                         continue;
@@ -4487,6 +4516,13 @@ fn show_datalist_for_target(
         popup.select(Some(selected));
     }
     page.borrow_mut().datalist = Some(popup);
+}
+
+fn active_custom_select(doc: &Document, page: &Rc<RefCell<PageState>>) -> Option<NodeId> {
+    doc.get_elements_by_tag_name("select").into_iter().find(|&select| {
+        doc.has_attribute(select, "focused") && doc.focus_allowed(select)
+            && with_control_box(page, select, |b| b.custom_select_picker).unwrap_or(false)
+    })
 }
 
 fn active_listbox(doc: &Document) -> Option<NodeId> {

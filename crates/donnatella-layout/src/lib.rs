@@ -146,6 +146,8 @@ textarea { padding: 3px; border: 1px solid #757575; white-space: pre-wrap }
 input::placeholder, textarea::placeholder { color: #999 }
 slot { display: contents }
 select { appearance: auto }
+select::picker(select) { display: block; overflow: auto; box-sizing: border-box; background: white; border: 1px solid currentColor }
+select::picker-icon { display: block; content: "▾"; margin-inline-start: auto }
 option::checkmark { content: "✓"; display: inline-block }
 option:not(:checked)::checkmark { visibility: hidden }
 selectedcontent > option:not(:checked) { display: none }
@@ -543,7 +545,7 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
     if !contained || b.props.visibility != Visibility::Visible {
         return found;
     }
-    found.or(b.element)
+    found.or(b.element).or_else(|| b.select_picker_owner())
 }
 
 /// Deterministic mock metrics for tests: every char is `size/2` wide,

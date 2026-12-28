@@ -253,7 +253,7 @@ impl<'a> Layout<'a> {
         self.measured.borrow_mut().clear();
         prepare_boxes(&mut tree.root, &mut 0, self);
         let top_layer_start = tree.root.children.iter()
-            .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Popover | DialogBox::Backdrop)))
+            .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Popover | DialogBox::SelectPicker | DialogBox::Backdrop)))
             .unwrap_or(tree.root.children.len());
         let mut top_layer = tree.root.children.split_off(top_layer_start);
         let mut floats = Vec::new();
@@ -285,7 +285,18 @@ impl<'a> Layout<'a> {
         // Out-of-flow boxes are placed after normal flow, when every
         // positioned ancestor's final padding-box geometry is known.
         let viewport = (0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY));
+        let picker = tree.root.children.iter().position(|child| child.select_picker_owner().is_some())
+            .map(|index| (index, tree.root.children.remove(index)));
         finalize_positioned_descendants(&mut tree.root, viewport, &context);
+        if let Some((index, mut picker)) = picker {
+            if let Some(anchor) = picker.select_picker_owner().and_then(|owner| element_box_rect(&tree.root, owner)) {
+                let height = viewport_height.unwrap_or(tree.root.height.max(600.0));
+                layout_select_picker(&mut picker, anchor, viewport_width, height, &context);
+                finalize_positioned_descendants(&mut picker, viewport, &context);
+                tree.root.height = tree.root.height.max(picker.y + picker.height);
+                tree.root.children.insert(index, picker);
+            }
+        }
     }
 
     fn with_containing_height(&self, height: Option<f64>) -> Self {
@@ -6221,7 +6232,7 @@ fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
         if matches!(child.props.position, Position::Absolute | Position::Fixed)
             && !matches!(
                 child.dialog_box,
-                Some(DialogBox::Modal | DialogBox::Popover | DialogBox::Backdrop)
+                Some(DialogBox::Modal | DialogBox::Popover | DialogBox::SelectPicker | DialogBox::Backdrop)
             )
         {
             let static_position = (b.kind == BoxKind::TableCell).then_some((child.x, child.y));
@@ -6454,6 +6465,34 @@ fn layout_dialog_backdrop(backdrop: &mut BoxNode, width: f64, height: f64, l: &L
     };
     (backdrop.x, backdrop.width) = axis(width, props.width, 3, 1);
     (backdrop.y, backdrop.height) = axis(height, props.height, 0, 2);
+}
+
+fn element_box_rect(node: &BoxNode, id: donnatella_dom::NodeId) -> Option<[f64; 4]> {
+    if node.element == Some(id) && !matches!(node.kind, BoxKind::TextRun | BoxKind::Line) {
+        return Some([node.x, node.y, node.width, node.height]);
+    }
+    node.children.iter().find_map(|child| element_box_rect(child, id))
+}
+
+fn layout_select_picker(picker: &mut BoxNode, [x, y, anchor_width, anchor_height]: [f64; 4],
+    width: f64, height: f64, l: &Layout,
+) {
+    let above = y.clamp(0.0, height);
+    let below = (height - (y + anchor_height)).clamp(0.0, height);
+    let available = above.max(below);
+    let original_max = picker.props.max_height;
+    let max_height = original_max.and_then(|value| l.resolve_height(&value, &picker.props, width));
+    picker.props.max_height = Some(Length::Px(max_height.map_or(available, |limit| limit.min(available))));
+    let containing = if picker.props.width.is_some() { width }
+        else { max_content_width(picker, l).max(anchor_width).min(width) };
+    layout_block_f(picker, 0.0, 0.0, containing, l, &mut Vec::new(), (0.0, 0.0, width, height));
+    picker.props.max_height = original_max;
+
+    let x = if picker.props.direction_rtl { x + anchor_width - picker.width } else { x };
+    let x = x.clamp(0.0, (width - picker.width).max(0.0));
+    let y = if picker.height <= below || below >= above { y + anchor_height } else { y - picker.height };
+    let y = y.clamp(0.0, (height - picker.height).max(0.0));
+    translate(picker, x - picker.x, y - picker.y);
 }
 
 fn layout_modal_dialog(dialog: &mut BoxNode, width: f64, height: f64, l: &Layout) {
