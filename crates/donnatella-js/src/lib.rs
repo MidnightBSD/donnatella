@@ -884,6 +884,12 @@ impl JsEngine {
     /// Dispatch a DOM event of type `ty` to listeners on `node` (and to
     /// document-level listeners).
     pub fn dispatch_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
+        if node == DOCUMENT_NODE && matches!(ty, "DOMContentLoaded" | "load")
+            && self.host.opened_input_stream.get()
+        {
+            // The replaced parser owns its document's readiness and load events.
+            return Ok(());
+        }
         if node == DOCUMENT_NODE && ty == "load" {
             // Async scripts delay nothing but this event, so front ends can
             // show the page between DOMContentLoaded and load.
@@ -1390,13 +1396,14 @@ pub fn dispatch_event(
     node: NodeId,
     ty: &str,
 ) -> JsResult<()> {
+    let parser_epoch = host.parser_epoch.get();
     let mut listeners = host.listeners_for(node, ty);
     if node != DOCUMENT_NODE {
         listeners.extend(host.listeners_for(DOCUMENT_NODE, ty));
     }
     listeners.extend(host.listeners_for(hashchange::WINDOW_TARGET, ty));
     call_event_listeners(ctx, host, node, ty, listeners)?;
-    if node == DOCUMENT_NODE && ty == "load" {
+    if node == DOCUMENT_NODE && ty == "load" && host.parser_epoch.get() == parser_epoch {
         call_window_onload(ctx, host)?;
     }
     Ok(())

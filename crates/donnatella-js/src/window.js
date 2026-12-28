@@ -530,9 +530,7 @@
   }
   define(document, 'exitFullscreen', () => Promise.reject(new TypeError('Not in full screen')));
   define(document, 'exitPointerLock', noop);
-  // `write` appends, so there is no stream to reopen
-  define(document, 'open', () => document);
-  for (const name of ['close', 'clear', 'captureEvents', 'releaseEvents']) define(document, name, noop);
+  for (const name of ['clear', 'captureEvents', 'releaseEvents']) define(document, name, noop);
   define(document, 'hasStorageAccess', () => Promise.resolve(true));
   define(document, 'requestStorageAccess', () => Promise.resolve());
 

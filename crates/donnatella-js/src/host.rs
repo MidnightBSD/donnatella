@@ -199,6 +199,10 @@ pub struct DomHost {
     pub(crate) parser_scripts: RefCell<std::collections::VecDeque<NodeId>>,
     #[unsafe_ignore_trace]
     pub(crate) script_parser: RefCell<Option<crate::script::LiveParser>>,
+    pub(crate) parser_epoch: Cell<u64>,
+    pub(crate) opened_input_stream: Cell<bool>,
+    pub(crate) legacy_parser_script: Cell<bool>,
+    pub(crate) ignore_destructive_writes: Cell<u32>,
     #[unsafe_ignore_trace]
     pub(crate) async_parser_scripts: RefCell<Vec<crate::script::PreparedScript>>,
     #[unsafe_ignore_trace]
@@ -448,6 +452,10 @@ impl DomHost {
             ready_state: Cell::default(),
             parser_scripts: RefCell::default(),
             script_parser: RefCell::default(),
+            parser_epoch: Cell::default(),
+            opened_input_stream: Cell::default(),
+            legacy_parser_script: Cell::default(),
+            ignore_destructive_writes: Cell::default(),
             async_parser_scripts: RefCell::default(),
             dynamic_script_tasks: RefCell::default(),
             image_requests: RefCell::new(HashMap::new()),
@@ -642,6 +650,22 @@ impl DomHost {
         self.clear_element_handler(node, event);
         let handler = if handler.as_callable().is_some() { handler } else { JsValue::null() };
         self.element_handlers.borrow_mut().push((node, event.to_owned(), handler));
+    }
+
+    pub(crate) fn erase_document_listeners(&self) {
+        let doc = self.doc.borrow();
+        let erase = |node| node == crate::hashchange::WINDOW_TARGET
+            || doc.is_live_node(node) && doc.is_connected(node);
+        self.listeners.borrow_mut().retain(|entry| !erase(entry.node));
+        let mut handlers = self.element_handlers.borrow_mut();
+        handlers.retain(|(node, _, _)| !erase(*node));
+        for node in doc.shadow_including_elements() {
+            if let Some(attributes) = doc.attributes(node) {
+                for event in attributes.iter().filter_map(|attr| attr.name.strip_prefix("on")) {
+                    handlers.push((node, event.to_owned(), JsValue::null()));
+                }
+            }
+        }
     }
 
     /// Stop delivering browser work for a replaced embedded document.

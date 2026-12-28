@@ -2804,6 +2804,8 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("removeChild", doc_remove_child)?;
         add("querySelector", doc_query_selector)?;
         add("querySelectorAll", doc_query_selector_all)?;
+        add("open", doc_open)?;
+        add("close", doc_close)?;
         add("write", doc_write)?;
         add("writeln", doc_writeln)?;
         add("addEventListener", doc_add_event_listener)?;
@@ -4274,15 +4276,130 @@ fn doc_create_text_node(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Con
     node_to_js(&cap.host, n, ctx)
 }
 
-fn doc_write(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    write_html(&cap.host, args, false, ctx)
+fn markup_document(this: &JsValue) -> JsResult2<Rc<DomHost>> {
+    this.as_object()
+        .and_then(|object| {
+            object
+                .downcast_ref::<DocumentData>()
+                .map(|data| data.cap.host.clone())
+        })
+        .ok_or_else(|| {
+            JsNativeError::typ()
+                .with_message("Expected a Document")
+                .into()
+        })
 }
 
-fn doc_writeln(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    write_html(&cap.host, args, true, ctx)
+fn require_html_for_markup(host: &DomHost, ctx: &mut Context) -> JsResult2<()> {
+    if host.doc.borrow().is_xml {
+        return Err(crate::dom_exception::new_error(
+            "InvalidStateError",
+            "Requires an HTML document",
+            ctx,
+        ));
+    }
+    Ok(())
 }
 
-fn write_html(host: &Rc<DomHost>, args: &[JsValue], newline: bool, ctx: &mut Context) -> JsResult2<JsValue> {
+fn open_document_markup(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
+    let target_origin =
+        document_realm(host).and_then(|realm| realm.host_defined().get::<crate::Origin>().cloned());
+    if !crate::origin::caller_origin(ctx)
+        .zip(target_origin)
+        .is_some_and(|(source, target)| source.same_origin(&target))
+    {
+        return Err(crate::window_proxy::security_error(ctx));
+    }
+    crate::script::open_input_stream(host, crate::caller_navigation_host(ctx).as_ref(), ctx)
+}
+
+fn doc_open(this: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let host = markup_document(this)?;
+    if args.len() >= 3 {
+        // Window creation has the same refusal behavior as window.open().
+        let url = arg_string(args, 0, ctx)?;
+        for arg in &args[1..3] {
+            arg.to_string(ctx)?;
+        }
+        if document_global(&host).is_none() {
+            return Err(crate::dom_exception::new_error(
+                "InvalidAccessError",
+                "The document has no active window",
+                ctx,
+            ));
+        }
+        if !url.is_empty() {
+            let doc = host.doc.borrow();
+            let base = doc
+                .url
+                .as_deref()
+                .and_then(|url| donnatella_net::Url::parse(url).ok());
+            let base = donnatella_render::resolve_document_base(&doc, base.as_ref());
+            if donnatella_net::Url::parse_with_base(&url, base.as_ref()).is_err() {
+                return Err(crate::dom_exception::new_error(
+                    "SyntaxError",
+                    "Invalid URL",
+                    ctx,
+                ));
+            }
+        }
+        return Ok(JsValue::null());
+    }
+    for arg in args.iter().filter(|arg| !arg.is_undefined()) {
+        arg.to_string(ctx)?;
+    }
+    require_html_for_markup(&host, ctx)?;
+    open_document_markup(&host, ctx)?;
+    if !Rc::ptr_eq(&host, &cap.host) {
+        finish_dom_operation(&host, ctx);
+    }
+    Ok(this.clone())
+}
+
+fn doc_close(
+    this: &JsValue,
+    _args: &[JsValue],
+    cap: &Cap,
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let host = markup_document(this)?;
+    require_html_for_markup(&host, ctx)?;
+    crate::script::close_input_stream(&host, ctx)?;
+    if !Rc::ptr_eq(&host, &cap.host) {
+        finish_dom_operation(&host, ctx);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn doc_write(this: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let host = markup_document(this)?;
+    let result = write_html(&host, args, false, ctx);
+    if !Rc::ptr_eq(&host, &cap.host) {
+        finish_dom_operation(&host, ctx);
+    }
+    result
+}
+
+fn doc_writeln(
+    this: &JsValue,
+    args: &[JsValue],
+    cap: &Cap,
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let host = markup_document(this)?;
+    let result = write_html(&host, args, true, ctx);
+    if !Rc::ptr_eq(&host, &cap.host) {
+        finish_dom_operation(&host, ctx);
+    }
+    result
+}
+
+fn write_html(
+    host: &Rc<DomHost>,
+    args: &[JsValue],
+    newline: bool,
+    ctx: &mut Context,
+) -> JsResult2<JsValue> {
     // Convert before borrowing the document: a value's toString can run script.
     // Join UTF-16 code units before decoding, since a pair can span arguments.
     let mut markup = Vec::new();
@@ -4292,17 +4409,11 @@ fn write_html(host: &Rc<DomHost>, args: &[JsValue], newline: bool, ctx: &mut Con
     if newline {
         markup.push(u16::from(b'\n'));
     }
-    if host.doc.borrow().is_xml {
-        return Err(crate::dom_exception::new_error("InvalidStateError", "Cannot write to an XML document", ctx));
-    }
-    if !host.has_browsing_context.get() {
-        return Ok(JsValue::undefined());
-    }
-    if !markup.is_empty() {
-        let markup = String::from_utf16_lossy(&markup);
-        if crate::script::write_to_parser(host, &markup, ctx)? {
-            return Ok(JsValue::undefined());
-        }
+    require_html_for_markup(host, ctx)?;
+    let markup = String::from_utf16_lossy(&markup);
+    if !crate::script::write_markup(host, &markup, |ctx| open_document_markup(host, ctx), ctx)?
+        && !markup.is_empty()
+    {
         let mut doc = host.doc.borrow_mut();
         if let Some(body) = doc.body().filter(|&node| doc.is_html_element(node, "body")) {
             donnatella_html::parse_fragment_into(&mut doc, body, "body", &markup);

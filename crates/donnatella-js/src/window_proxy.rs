@@ -380,6 +380,10 @@ impl WindowProxy {
         Some((state.owner.as_ref()?.host.upgrade()?, node))
     }
 
+    pub(crate) fn connected_frame_owner(&self) -> Option<(Rc<DomHost>, NodeId)> {
+        self.target.borrow().data().connected().then(|| self.name_frame()).flatten()
+    }
+
     pub(crate) fn name(&self) -> JsString {
         if let Some(name) = self.frame_target_name() {
             return js_string!(name);

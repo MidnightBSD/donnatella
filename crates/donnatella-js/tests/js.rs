@@ -860,6 +860,178 @@ fn document_write_converts_all_arguments_before_parsing() {
 }
 
 #[test]
+fn document_open_reuses_the_document_and_streams_marked_up_input() {
+    let mut engine = engine_with("<!doctype html><button id=old onclick='lost++'>old</button>");
+    let result = engine.eval(r#"
+        const savedDocument = document, savedWindow = window;
+        const old = document.getElementById('old'), detached = document.createElement('button');
+        let lost = 0, retained = 0, events = [];
+        old.addEventListener('click', () => lost++);
+        detached.addEventListener('click', () => retained++);
+        document.addEventListener('discarded', () => lost++);
+        window.addEventListener('discarded', () => lost++);
+        window.onload = () => lost++;
+        document.expando = 'retained';
+
+        const sameDocument = document.open() === savedDocument && document.expando === 'retained' && window === savedWindow;
+        const empty = document.childNodes.length === 0 && document.readyState === 'loading';
+        old.click();
+        detached.click();
+        document.dispatchEvent(new Event('discarded'));
+        window.dispatchEvent(new Event('discarded'));
+
+        document.write('<!doctype ht');
+        document.write('ml><body><section id=written>A &am');
+        document.write('p; <scr');
+        document.write('ipt>document.open(); document.write("B");</scr' + 'ipt></section>');
+        const value = document.getElementById('written').textContent;
+        document.addEventListener('readystatechange', () => events.push(document.readyState));
+        document.addEventListener('DOMContentLoaded', () => events.push('content'));
+        window.addEventListener('load', () => events.push('load'));
+        document.close();
+        document.close();
+        sameDocument && empty && !old.isConnected && old.ownerDocument === document && lost === 0 && retained === 1 &&
+            value.endsWith('B') && value.startsWith('A & ') && document.readyState === 'interactive' &&
+            document.compatMode === 'CSS1Compat'
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+    engine.pump_timers().unwrap();
+    assert_eq!(
+        engine
+            .eval("events.join(',')")
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .to_std_string_escaped(),
+        "interactive,content,complete,load"
+    );
+    engine
+        .dispatch_event(donnatella_dom::DOCUMENT_NODE, "load")
+        .unwrap();
+    assert_eq!(engine.eval("events.length").unwrap().as_number(), Some(4.0));
+}
+
+#[test]
+fn document_open_supports_detached_documents_and_empty_implicit_writes() {
+    let mut engine = engine_with("<!doctype html><p>main</p>");
+    let result = engine.eval(r#"
+        const target = document.implementation.createHTMLDocument('before');
+        const open = document.open;
+        const oldBody = target.body;
+        const opened = open.call(target) === target && target.childNodes.length === 0;
+        target.write('<!DOCTYPE html>');
+        const beforeClose = target.childNodes.length === 1 && target.body === null;
+        target.close();
+        const afterClose = target.childNodes.length === 2 && target.body !== oldBody;
+        target.write();
+        const reopened = target.childNodes.length === 0 && target.compatMode === 'CSS1Compat';
+        target.write('<p>new</p><script>throw Error("detached script")</scr' + 'ipt>');
+        target.close();
+        opened && beforeClose && afterClose && reopened && target.body.firstChild.textContent === 'new' &&
+            target.compatMode === 'BackCompat' && document.body.textContent === 'main'
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+    assert!(engine
+        .host
+        .take_console()
+        .iter()
+        .all(|(_, message)| !message.contains("detached script")));
+}
+
+#[test]
+fn document_close_waits_for_external_input_and_preserves_its_insertion_point() {
+    let mut doc = donnatella_html::parse("<!doctype html><body><p>original</p>");
+    doc.set_url(Some("https://example.test/page".into()));
+    let mut engine = JsEngine::with_loader(
+        doc,
+        Some(Rc::new(|url| {
+            (url == "https://example.test/late.js").then(|| {
+                b"trace.push('external'); document.write('<b>from external</b>');".to_vec()
+            })
+        })),
+    )
+    .unwrap();
+    let before = engine
+        .eval(
+            r#"
+        let trace = [];
+        document.write('<p>main<script src=late.js></scr' + 'ipt> tail</p>');
+        document.close();
+        document.write('<p>after close</p>');
+        trace.push(document.readyState);
+        document.addEventListener('DOMContentLoaded', () => trace.push('content'));
+        window.addEventListener('load', () => trace.push('load'));
+        trace.join(',')
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        before.as_string().unwrap().to_std_string_escaped(),
+        "loading"
+    );
+    engine.pump_timers().unwrap();
+    let after = engine.eval(r#"
+        trace.join(',') === 'loading,external,content,load' && document.readyState === 'complete' &&
+            [...document.querySelectorAll('p')].map(p => p.textContent).join('|') === 'mainfrom external tail|after close'
+    "#).unwrap();
+    assert_eq!(after.as_boolean(), Some(true));
+}
+
+#[test]
+fn document_close_during_inserted_script_can_reopen_the_stream() {
+    let mut engine = engine_with("<!doctype html><body>old");
+    let result = engine.eval(r#"
+        document.open();
+        document.write('<script>document.close(); document.open(); document.write("<p>new</p>");</scr' + 'ipt>discarded');
+        document.close();
+        document.body.textContent === 'new'
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+    engine.pump_timers().unwrap();
+    assert_eq!(
+        engine
+            .eval("document.readyState")
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .to_std_string_escaped(),
+        "complete"
+    );
+}
+
+#[test]
+fn document_write_from_parser_observer_replaces_the_interrupted_input_stream() {
+    let (parser, doc) = donnatella_html::ScriptedParser::new(
+        r#"
+        <!doctype html><body><script>
+        let skippedScriptRan = false;
+        const observer = new MutationObserver(records => {
+            if (records.some(record => [...record.addedNodes].some(node => node.id === 'skip'))) {
+                observer.disconnect();
+                document.write('<p id=replacement>replacement</p>');
+                document.close();
+            }
+        });
+        observer.observe(document.body, {childList: true});
+        </script><script id=skip>skippedScriptRan = true;</script><i id=suffix>old input</i>
+    "#,
+        donnatella_html::ParserMode::Html5,
+    );
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.run_html_parser(parser).unwrap();
+    engine.pump_timers().unwrap();
+    let result = engine
+        .eval(
+            r#"
+        !skippedScriptRan && document.getElementById('suffix') === null &&
+            document.body.textContent === 'replacement' && document.readyState === 'complete'
+    "#,
+        )
+        .unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
 fn query_selector_all() {
     let mut e = engine_with(
         "<html><body><div class='a'><span class='b'>1</span></div><span class='b'>2</span></body></html>",
@@ -3670,17 +3842,23 @@ fn dom_parser_creates_inert_html_with_its_own_document_tree() {
             return false;
         })();
         const own = parsed.documentElement.ownerDocument === parsed && parsed.getRootNode() === parsed;
-        parsed.write('<p id="written">ignored</p>');
         parsed instanceof Document && parsed instanceof Node && parsed !== document &&
             own && parsed.contentType === 'text/html' && parsed.characterSet === 'UTF-8' &&
             parsed.location === null && parsed.defaultView === null && !parsed.hasFocus() &&
             parsed.URL === document.URL && parsed.baseURI === 'https://example.test/page/inner/' &&
             host.shadowRoot === null && host.firstElementChild.content.firstElementChild.textContent === 'inside' &&
             parsed.querySelector('noscript #fallback').textContent === 'fallback' &&
-            parsed.getElementById('written') === null && document.getElementById('host') === null &&
+            document.getElementById('host') === null &&
             parsed.querySelector('script') !== null && window.parsedScriptRan === undefined && badType
     "#).unwrap();
     assert!(ok.to_boolean());
+    let written = engine.eval(r#"
+        parsed.write('<p id="written">replacement</p><script>window.parsedScriptRan = true;</scr' + 'ipt>');
+        parsed.close();
+        parsed.getElementById('written').textContent === 'replacement' && !host.isConnected &&
+            document.getElementById('written') === null && window.parsedScriptRan === undefined
+    "#).unwrap();
+    assert!(written.to_boolean());
 }
 
 #[test]

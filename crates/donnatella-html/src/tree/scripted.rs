@@ -19,6 +19,7 @@ pub struct ScriptedParser {
     builder: Box<TreeBuilder>,
     insertion_points: Vec<usize>,
     after_segment: Option<SegmentHook>,
+    stream_end: Option<usize>,
 }
 
 impl ScriptedParser {
@@ -31,6 +32,7 @@ impl ScriptedParser {
                 builder: Box::new(builder),
                 insertion_points: Vec::new(),
                 after_segment: None,
+                stream_end: None,
             },
             document,
         )
@@ -39,6 +41,22 @@ impl ScriptedParser {
     /// Apply embedding state to new nodes before scripts observe this segment.
     pub fn after_segment(&mut self, hook: impl FnMut(&mut Document, NodeId) + 'static) {
         self.after_segment = Some(Box::new(hook));
+    }
+
+    /// An empty script-created input stream waits for an explicit close.
+    pub fn script_created(scripting: bool, allow_declarative_shadow_roots: bool) -> Self {
+        let mut builder = document_builder("", ParserMode::Html5, scripting);
+        builder.allow_declarative_shadow_roots = allow_declarative_shadow_roots;
+        Self {
+            builder: Box::new(builder),
+            insertion_points: Vec::new(),
+            after_segment: None,
+            stream_end: Some(0),
+        }
+    }
+
+    pub fn script_is_running(&self) -> bool {
+        !self.insertion_points.is_empty()
     }
 
     pub fn enter_script(&mut self) {
@@ -53,17 +71,30 @@ impl ScriptedParser {
 
     /// Queue markup immediately before the current insertion point.
     pub fn insert(&mut self, markup: &str) -> bool {
-        let Some(&position) = self.insertion_points.last() else {
+        let Some(position) = self.insertion_points.last().copied().or(self.stream_end) else {
             return false;
         };
         let added = self.builder.tok.insert(position, markup);
         for point in &mut self.insertion_points {
             *point += added;
         }
+        if let Some(end) = &mut self.stream_end {
+            *end += added;
+        }
         true
     }
 
     pub fn advance(&mut self, document: &mut Document) -> ParseProgress {
+        self.advance_to(document, self.insertion_points.last().copied().or(self.stream_end))
+    }
+
+    /// Explicit close can consume the remainder of a script-created stream
+    /// even while an inline script has its own insertion point.
+    pub fn advance_to_eof(&mut self, document: &mut Document) -> ParseProgress {
+        self.advance_to(document, None)
+    }
+
+    fn advance_to(&mut self, document: &mut Document, end: Option<usize>) -> ParseProgress {
         std::mem::swap(&mut self.builder.doc, document);
         self.discard_transferred_targets();
         let doc = &mut self.builder.doc;
@@ -77,7 +108,7 @@ impl ScriptedParser {
             .rev()
             .copied()
             .find(|&node| doc.is_html_element(node, "select"));
-        let progress = self.advance_builder();
+        let progress = self.advance_builder(end);
         let doc = &mut self.builder.doc;
         let changed_select = open_select.filter(|_| doc.tree_version() != first_version);
         doc.finish_selectedcontent_parser_segment(
@@ -129,12 +160,12 @@ impl ScriptedParser {
         }
     }
 
-    fn advance_builder(&mut self) -> ParseProgress {
+    fn advance_builder(&mut self, end: Option<usize>) -> ParseProgress {
         let builder = self.builder.as_mut();
         loop {
             builder.tok.foreign_content = builder.current_foreign();
-            let token = match self.insertion_points.last() {
-                Some(&end) => match builder.tok.next_token_before(end) {
+            let token = match end {
+                Some(end) => match builder.tok.next_token_before(end) {
                     Some(token) => token,
                     None => return ParseProgress::InsertionPoint,
                 },

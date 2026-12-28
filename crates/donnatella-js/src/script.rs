@@ -4,8 +4,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 use boa_engine::builtins::promise::PromiseState;
+use boa_engine::job::PromiseJob;
 use boa_engine::{Context, JsError, JsResult, Module, Source};
-use donnatella_dom::{DOCUMENT_NODE, Document, Namespace, NodeId};
+use donnatella_dom::{DOCUMENT_NODE, Document, Namespace, NodeId, QuirksMode};
 use donnatella_html::{ParseProgress, ScriptedParser};
 use donnatella_net::Url;
 
@@ -73,6 +74,29 @@ pub(crate) struct LiveParser {
     pending: Option<PreparedScript>,
     deferred: Vec<PreparedScript>,
     paused: bool,
+    script_created: bool,
+    closed: bool,
+}
+
+impl LiveParser {
+    fn new(parser: ScriptedParser, script_created: bool) -> Self {
+        Self {
+            parser,
+            pending: None,
+            deferred: Vec::new(),
+            paused: false,
+            script_created,
+            closed: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParseDrive {
+    Response,
+    Write,
+    Close,
+    PendingScript,
 }
 
 pub(crate) fn is_script(doc: &Document, node: NodeId) -> bool {
@@ -312,6 +336,10 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
     };
     let current = expose_current.then(|| host.node_identity(node));
     let previous = host.current_script.replace(current);
+    let ignored = host.ignore_destructive_writes.get();
+    if external || script.kind == Kind::Module {
+        host.ignore_destructive_writes.set(ignored + 1);
+    }
     let success = crate::bindings::in_document_realm(host, ctx, |ctx| match script.kind {
         Kind::Classic => {
             if let Err(error) = ctx.eval(Source::from_bytes(&code).with_path(Path::new(&url))) {
@@ -321,6 +349,7 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
         }
         Kind::Module => eval_module(host, &code, &url, ctx).is_ok(),
     });
+    host.ignore_destructive_writes.set(ignored);
     host.current_script.replace(previous);
     if external || script.kind == Kind::Module {
         notify(host, node, if success { "load" } else { "error" }, ctx)?;
@@ -345,8 +374,10 @@ pub(crate) fn run_document_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsR
         match script.timing {
             Timing::Immediate => {
                 host.load_preceding_stylesheets(Some(node));
-                execute(host, script, ctx)?;
-                ctx.run_jobs()?;
+                let previous = host.legacy_parser_script.replace(true);
+                let executed = execute(host, script, ctx).and_then(|()| ctx.run_jobs());
+                host.legacy_parser_script.set(previous);
+                executed?;
             }
             Timing::Deferred => deferred.push(script),
             Timing::Async => host.async_parser_scripts.borrow_mut().push(script),
@@ -355,38 +386,202 @@ pub(crate) fn run_document_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsR
     finish_parser_scripts(host, deferred, ctx)
 }
 
-pub(crate) fn run_html_parser(host: &Rc<DomHost>, parser: ScriptedParser, ctx: &mut Context) -> JsResult<()> {
-    host.script_parser.replace(Some(LiveParser { parser, pending: None, deferred: Vec::new(), paused: false }));
-    let parsed = drive_parser(host, false, ctx);
-    let live = host.script_parser.take().expect("parser is installed");
-    parsed?;
-    finish_parser_scripts(host, live.deferred, ctx)
+fn install_parser(host: &DomHost, parser: LiveParser) -> u64 {
+    let epoch = host.parser_epoch.get().wrapping_add(1);
+    host.parser_epoch.set(epoch);
+    host.script_parser.replace(Some(parser));
+    epoch
 }
 
-/// Parse written input synchronously when the active parser has an insertion point.
-pub(crate) fn write_to_parser(host: &Rc<DomHost>, markup: &str, ctx: &mut Context) -> JsResult<bool> {
-    let (inserted, paused) = host.script_parser.borrow_mut().as_mut()
-        .map_or((false, false), |live| (live.parser.insert(markup), live.paused));
-    if inserted && !paused {
-        drive_parser(host, true, ctx)?;
+pub(crate) fn run_html_parser(
+    host: &Rc<DomHost>,
+    parser: ScriptedParser,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    let epoch = install_parser(host, LiveParser::new(parser, false));
+    let result = drive_parser(host, epoch, ParseDrive::Response, ctx);
+    if host.parser_epoch.get() != epoch {
+        return result.map(|_| ());
     }
-    Ok(inserted)
+    let live = host.script_parser.take();
+    if let (true, Some(live)) = (result?, live) {
+        finish_parser_scripts(host, live.deferred, ctx)?;
+    }
+    Ok(())
 }
 
-fn drive_parser(host: &Rc<DomHost>, writing: bool, ctx: &mut Context) -> JsResult<()> {
-    loop {
-        let next = {
+pub(crate) fn open_input_stream(
+    host: &Rc<DomHost>,
+    entry_host: Option<&Rc<DomHost>>,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    if host.legacy_parser_script.get()
+        || host
+            .script_parser
+            .borrow()
+            .as_ref()
+            .is_some_and(|live| live.parser.script_is_running())
+    {
+        return Ok(());
+    }
+
+    let global = crate::bindings::document_global(host);
+    let new_url = entry_host
+        .filter(|entry| !Rc::ptr_eq(entry, host))
+        .and_then(|entry| {
+            entry
+                .doc
+                .borrow()
+                .url
+                .as_deref()
+                .and_then(|url| url.split('#').next())
+                .map(str::to_owned)
+        });
+    host.erase_document_listeners();
+    if let Some(global) = &global {
+        // These two event handlers are currently stored as data properties.
+        for name in ["onload", "onerror"] {
+            let _ = global.define_property_or_throw(
+                boa_engine::JsString::from(name),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(boa_engine::JsValue::undefined())
+                    .writable(true)
+                    .enumerable(true)
+                    .configurable(true)
+                    .build(),
+                ctx,
+            );
+        }
+    }
+
+    let scripting = {
+        let mut doc = host.doc.borrow_mut();
+        doc.remove_children(DOCUMENT_NODE);
+        doc.quirks_mode = QuirksMode::NoQuirks;
+        doc.legacy_html_compatibility = false;
+        if let Some(url) = new_url.filter(|_| global.is_some()) {
+            if !Url::parse(&url).is_ok_and(|url| crate::is_about_blank(&url)) {
+                doc.inherited_base_url = None;
+            }
+            doc.set_url(Some(url));
+        }
+        doc.scripting_enabled && global.is_some()
+    };
+    host.focused.set(None);
+    host.parser_scripts.borrow_mut().clear();
+    host.async_parser_scripts.borrow_mut().clear();
+    host.dynamic_script_tasks.borrow_mut().clear();
+    host.mark_dirty();
+
+    let parser = ScriptedParser::script_created(scripting, global.is_some());
+    install_parser(host, LiveParser::new(parser, true));
+    host.opened_input_stream.set(true);
+    set_ready_state(host, ReadyState::Loading, ctx)
+}
+
+/// Feed the active insertion point or implicitly open a replacement stream.
+/// A legacy front end that still runs scripts from a completed tree may ask
+/// the binding to use its existing append fallback during a parser script.
+pub(crate) fn write_markup(
+    host: &Rc<DomHost>,
+    markup: &str,
+    allow_open: impl FnOnce(&mut Context) -> JsResult<()>,
+    ctx: &mut Context,
+) -> JsResult<bool> {
+    let insert = || {
+        host.script_parser.borrow_mut().as_mut().and_then(|live| {
+            live.parser
+                .insert(markup)
+                .then(|| (host.parser_epoch.get(), live.paused))
+        })
+    };
+    let (epoch, paused) = if let Some(position) = insert() {
+        position
+    } else {
+        if host.legacy_parser_script.get() {
+            return Ok(false);
+        }
+        if host.ignore_destructive_writes.get() != 0 {
+            return Ok(true);
+        }
+        allow_open(ctx)?;
+        let Some(position) = insert() else {
+            return Ok(true);
+        };
+        position
+    };
+    if !paused && drive_parser(host, epoch, ParseDrive::Write, ctx)? {
+        finish_script_created(host, epoch, ctx)?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn close_input_stream(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
+    let epoch = host.parser_epoch.get();
+    {
+        let mut state = host.script_parser.borrow_mut();
+        let Some(live) = state.as_mut().filter(|live| live.script_created) else {
+            return Ok(());
+        };
+        live.closed = true;
+    }
+    if drive_parser(host, epoch, ParseDrive::Close, ctx)? {
+        finish_script_created(host, epoch, ctx)?;
+    }
+    Ok(())
+}
+
+fn queue_parser_resume(host: &Rc<DomHost>, epoch: u64, ctx: &mut Context) {
+    let Some(realm) = crate::bindings::document_realm(host) else {
+        return;
+    };
+    let host = Rc::downgrade(host);
+    ctx.enqueue_job(
+        PromiseJob::with_realm(
+            move |ctx| {
+                if let Some(host) = host
+                    .upgrade()
+                    .filter(|host| host.parser_epoch.get() == epoch)
+                {
+                    if drive_parser(&host, epoch, ParseDrive::PendingScript, ctx)? {
+                        finish_script_created(&host, epoch, ctx)?;
+                    }
+                }
+                Ok(boa_engine::JsValue::undefined())
+            },
+            realm,
+        )
+        .into(),
+    );
+}
+
+fn drive_parser(
+    host: &Rc<DomHost>,
+    epoch: u64,
+    mode: ParseDrive,
+    ctx: &mut Context,
+) -> JsResult<bool> {
+    while host.parser_epoch.get() == epoch {
+        let (pending, progress) = {
             let mut state = host.script_parser.borrow_mut();
-            let live = state.as_mut().expect("parser is installed");
-            if writing && live.pending.is_some() {
-                return Ok(());
+            let Some(live) = state.as_mut() else {
+                return Ok(false);
+            };
+            let can_resume = matches!(mode, ParseDrive::Response | ParseDrive::PendingScript)
+                && !live.parser.script_is_running();
+            if live.paused || live.pending.is_some() && !can_resume {
+                return Ok(false);
             }
             if let Some(script) = live.pending.take() {
-                Some(script)
+                (Some(script), None)
             } else {
                 let mut doc = host.doc.borrow_mut();
                 let first_node = doc.node_count();
-                let progress = live.parser.advance(&mut doc);
+                let progress = if live.closed && mode != ParseDrive::Write {
+                    live.parser.advance_to_eof(&mut doc)
+                } else {
+                    live.parser.advance(&mut doc)
+                };
                 doc.bootstrap_frame_initializations();
                 doc.refresh_fragment_target();
                 if let Some(refresh) = host.declarative_refresh.borrow_mut().as_mut() {
@@ -394,41 +589,160 @@ fn drive_parser(host: &Rc<DomHost>, writing: bool, ctx: &mut Context) -> JsResul
                 }
                 drop(doc);
                 host.mark_dirty();
-                match progress {
-                    ParseProgress::Script(node) => prepare(host, node, true),
-                    ParseProgress::InsertionPoint | ParseProgress::Complete => return Ok(()),
-                }
+                (None, Some(progress))
             }
+        };
+        let next = match progress {
+            Some(ParseProgress::Script(node)) => {
+                crate::bindings::schedule_dom_updates(host, ctx);
+                if mode == ParseDrive::Response {
+                    ctx.run_jobs()?;
+                    if host.parser_epoch.get() != epoch {
+                        return Ok(false);
+                    }
+                }
+                prepare(host, node, true)
+            }
+            Some(ParseProgress::InsertionPoint) => {
+                crate::bindings::schedule_dom_updates(host, ctx);
+                return Ok(false);
+            }
+            Some(ParseProgress::Complete) => {
+                crate::bindings::schedule_dom_updates(host, ctx);
+                return Ok(true);
+            }
+            None => pending,
         };
         let Some(script) = next else { continue };
         match script.timing {
             Timing::Immediate => {
-                if writing && matches!(script.source, ScriptSource::External(_)) {
-                    host.script_parser.borrow_mut().as_mut().unwrap().pending = Some(script);
-                    return Ok(());
+                if matches!(script.source, ScriptSource::External(_))
+                    && mode != ParseDrive::Response
+                {
+                    let mut state = host.script_parser.borrow_mut();
+                    let live = state.as_mut().expect("active parser");
+                    if mode == ParseDrive::Write || live.parser.script_is_running() {
+                        live.pending = Some(script);
+                        if live.script_created {
+                            drop(state);
+                            queue_parser_resume(host, epoch, ctx);
+                        }
+                        return Ok(false);
+                    }
                 }
+
                 host.load_preceding_stylesheets(Some(script.node));
                 {
                     let mut state = host.script_parser.borrow_mut();
-                    let live = state.as_mut().unwrap();
+                    let live = state.as_mut().expect("active parser");
                     live.parser.enter_script();
                     // Foreign-content rules pause tokenization through SVG script execution.
-                    live.paused = host.doc.borrow().element_namespace(script.node) == Some(&Namespace::Svg);
+                    live.paused =
+                        host.doc.borrow().element_namespace(script.node) == Some(&Namespace::Svg);
                 }
                 let executed = execute(host, script, ctx);
-                let result = executed.and_then(|()| if writing { Ok(()) } else { ctx.run_jobs() });
-                {
-                    let mut state = host.script_parser.borrow_mut();
-                    let live = state.as_mut().unwrap();
-                    live.parser.leave_script();
-                    live.paused = false;
+                let result = executed.and_then(|()| {
+                    if mode == ParseDrive::Response {
+                        ctx.run_jobs()
+                    } else {
+                        Ok(())
+                    }
+                });
+                if host.parser_epoch.get() == epoch {
+                    if let Some(live) = host.script_parser.borrow_mut().as_mut() {
+                        live.parser.leave_script();
+                        live.paused = false;
+                    }
                 }
                 result?;
             }
-            Timing::Deferred => host.script_parser.borrow_mut().as_mut().unwrap().deferred.push(script),
+            Timing::Deferred => host
+                .script_parser
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .deferred
+                .push(script),
             Timing::Async => host.async_parser_scripts.borrow_mut().push(script),
         }
     }
+    Ok(false)
+}
+
+fn finish_script_created(host: &Rc<DomHost>, epoch: u64, ctx: &mut Context) -> JsResult<()> {
+    if host.parser_epoch.get() != epoch {
+        return Ok(());
+    }
+    let Some(live) = host.script_parser.take() else {
+        return Ok(());
+    };
+    debug_assert!(live.script_created);
+    set_ready_state(host, ReadyState::Interactive, ctx)?;
+    let Some(realm) = crate::bindings::document_realm(host) else {
+        return Ok(());
+    };
+    let host = Rc::downgrade(host);
+    ctx.enqueue_job(
+        PromiseJob::with_realm(
+            move |ctx| {
+                if let Some(host) = host
+                    .upgrade()
+                    .filter(|host| host.parser_epoch.get() == epoch)
+                {
+                    complete_script_created(&host, epoch, live.deferred, ctx)?;
+                }
+                Ok(boa_engine::JsValue::undefined())
+            },
+            realm,
+        )
+        .into(),
+    );
+    Ok(())
+}
+
+fn complete_script_created(
+    host: &Rc<DomHost>,
+    epoch: u64,
+    deferred: Vec<PreparedScript>,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    host.associate_preferred_stylesheets(false);
+    if !deferred.is_empty() {
+        host.load_preceding_stylesheets(None);
+    }
+    for script in deferred {
+        if host.parser_epoch.get() != epoch {
+            return Ok(());
+        }
+        execute(host, script, ctx)?;
+    }
+    if host.parser_epoch.get() == epoch {
+        crate::dispatch_event(ctx, host, DOCUMENT_NODE, "DOMContentLoaded")?;
+    }
+    while host.parser_epoch.get() == epoch {
+        let script = {
+            let mut scripts = host.async_parser_scripts.borrow_mut();
+            (!scripts.is_empty()).then(|| scripts.remove(0))
+        };
+        let Some(script) = script else { break };
+        execute(host, script, ctx)?;
+    }
+    if host.parser_epoch.get() != epoch {
+        return Ok(());
+    }
+    set_ready_state(host, ReadyState::Complete, ctx)?;
+    if host.parser_epoch.get() != epoch {
+        return Ok(());
+    }
+    crate::dispatch_event(ctx, host, DOCUMENT_NODE, "load")?;
+    if host.parser_epoch.get() == epoch {
+        if let Some((owner, frame)) = crate::bindings::document_window_proxy(host)
+            .and_then(|window| window.connected_frame_owner())
+        {
+            notify(&owner, frame, "load", ctx)?;
+        }
+    }
+    Ok(())
 }
 
 fn finish_parser_scripts(host: &Rc<DomHost>, deferred: Vec<PreparedScript>, ctx: &mut Context) -> JsResult<()> {
