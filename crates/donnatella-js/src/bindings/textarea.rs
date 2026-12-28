@@ -12,6 +12,7 @@ enum Property {
     DefaultValue,
     Type,
     TextLength,
+    LengthLimit(&'static str),
     Dimension(&'static str, u32),
 }
 
@@ -21,6 +22,8 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
         ("defaultValue", Property::DefaultValue),
         ("type", Property::Type),
         ("textLength", Property::TextLength),
+        ("maxLength", Property::LengthLimit("maxlength")),
+        ("minLength", Property::LengthLimit("minlength")),
         ("rows", Property::Dimension("rows", 2)),
         ("cols", Property::Dimension("cols", 20)),
     ] {
@@ -34,6 +37,9 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
                 Property::TextLength => {
                     (doc.textarea_value(node).encode_utf16().count() as u32).into()
                 }
+                Property::LengthLimit(attribute) => doc.get_attribute(node, attribute)
+                    .and_then(donnatella_dom::parse_html_integer)
+                    .filter(|limit| *limit >= 0).unwrap_or(-1).into(),
                 Property::Dimension(attribute, default) => {
                     doc.textarea_dimension(node, attribute, default).into()
                 }
@@ -86,6 +92,18 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
                         host.doc
                             .borrow_mut()
                             .set_attribute(node, attribute, &value.to_string());
+                    }
+                    Property::LengthLimit(attribute) => {
+                        let value = value.to_i32(ctx)?;
+                        if value < 0 {
+                            return Err(crate::dom_exception::new_error(
+                                "IndexSizeError",
+                                "Textarea length limits must be non-negative",
+                                ctx,
+                            ));
+                        }
+                        let (host, node) = receiver(this, Interface::Textarea, ctx)?;
+                        host.doc.borrow_mut().set_attribute(node, attribute, &value.to_string());
                     }
                     _ => unreachable!("read-only textarea property"),
                 }

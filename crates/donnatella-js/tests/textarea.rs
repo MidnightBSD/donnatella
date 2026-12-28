@@ -56,6 +56,8 @@ fn pinned_wpt_textarea_value_cloning_and_wrapping() {
         ("cloning-steps.html", 2),
         ("textarea-textLength.html", 1),
         ("textarea-type.html", 1),
+        ("textarea-maxlength.html", 5),
+        ("textarea-minlength.html", 5),
         ("wrapping-transformation.window.js", 8),
     ] {
         let contents = std::fs::read_to_string(directory.join(file)).unwrap();
@@ -74,6 +76,12 @@ fn pinned_wpt_textarea_value_cloning_and_wrapping() {
             }
             function assert_equals(actual, expected, message) {
               if (!Object.is(actual, expected)) throw Error((message || '') + ' actual: ' + actual + ' expected: ' + expected);
+            }
+            function assert_throws_dom(name, fn) {
+              let error;
+              try { fn(); } catch (caught) { error = caught; }
+              const actual = name === 'INDEX_SIZE_ERR' ? 'IndexSizeError' : name;
+              if (!error || error.name !== actual) throw Error('expected ' + actual + ', got ' + (error && error.name));
             }
         "#).unwrap();
         if script_only {
