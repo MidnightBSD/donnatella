@@ -977,8 +977,8 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
     };
     let radius = radius_px(&b.props);
     let any_radius = radius.iter().any(|&r| r > 0.0);
-    // background color, then background image on top (all box kinds except
-    // text runs, which return early above)
+    // Backgrounds paint under content, including explicitly styled inline
+    // text runs whose boxes were flattened from an inline ancestor.
     let paints_background = !b.table_paints_row_color && !b.suppress_empty_cell_paint;
     let background_color = if paints_background { b.props.background } else { None };
     if let Some(bg) = background_color {
@@ -1140,6 +1140,9 @@ fn paint_box_inner(
         BoxKind::TextRun | BoxKind::Marker => {
             if b.text.is_empty() {
                 return;
+            }
+            if decorate && b.props.background.is_some() {
+                paint_box_decoration(cr, b, images);
             }
             let em = b.props.font.size_px;
             let ls = b.props.letter_spacing.to_px(em, 16.0, None);

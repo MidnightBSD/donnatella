@@ -1,7 +1,7 @@
 //! Render tests: lay out with real pango metrics, paint to PNG, verify
 //! pixels.
 
-use donnatella_layout::FontMetrics;
+use donnatella_layout::{BoxNode, FontMetrics};
 use donnatella_render::{render_to_png, PangoMetrics};
 
 #[test]
@@ -73,6 +73,27 @@ fn has_color(path: &str, r: u8, g: u8, b: u8) -> bool {
     })
 }
 
+fn has_color_in_rect(path: &str, r: u8, g: u8, b: u8, rect: [f64; 4]) -> bool {
+    let mut surface = load(path);
+    let x0 = rect[0].floor().max(0.0) as usize;
+    let y0 = rect[1].floor().max(0.0) as usize;
+    let x1 = (rect[0] + rect[2]).ceil().min(f64::from(surface.width())) as usize;
+    let y1 = (rect[1] + rect[3]).ceil().min(f64::from(surface.height())) as usize;
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    (y0..y1).any(|y| (x0..x1).any(|x| {
+        let px = &data[y * stride + x * 4..y * stride + x * 4 + 4];
+        px[2].abs_diff(r) < 30 && px[1].abs_diff(g) < 30 && px[0].abs_diff(b) < 30
+    }))
+}
+
+fn text_run<'a>(node: &'a BoxNode, text: &str) -> Option<&'a BoxNode> {
+    if node.kind == donnatella_layout::BoxKind::TextRun && node.text == text {
+        return Some(node);
+    }
+    node.children.iter().find_map(|child| text_run(child, text))
+}
+
 #[test]
 fn renders_text_to_png() {
     let (tree, path) = render(
@@ -95,6 +116,23 @@ fn renders_background_color() {
         400.0,
     );
     assert!(has_color(&path, 255, 0, 0), "no red pixels found");
+}
+
+#[test]
+fn mark_uses_its_default_yellow_text_highlight() {
+    let (tree, path) = render(
+        "mark-highlight",
+        "<body><mark>important <em style='background-color: transparent'>nested</em> text</mark></body>",
+        "body { color: red }",
+        400.0,
+    );
+    assert!(has_color(&path, 255, 255, 0), "no yellow mark highlight pixels found");
+    assert!(has_color(&path, 0, 0, 0), "mark did not use its default black text color");
+    let nested = text_run(&tree.root, "nested").unwrap();
+    assert!(has_color_in_rect(&path, 255, 255, 0, [nested.x, nested.y, nested.width, nested.height]),
+        "transparent nested inline background hid the mark highlight");
+    assert!(has_color_in_rect(&path, 0, 0, 0, [nested.x, nested.y, nested.width, nested.height]),
+        "mark's default text color did not reach the nested run");
 }
 
 #[test]

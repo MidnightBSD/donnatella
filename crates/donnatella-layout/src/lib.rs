@@ -178,6 +178,7 @@ big { font-size: larger }
 sub, sup { line-height: normal; font-size: smaller }
 sub { vertical-align: sub }
 sup { vertical-align: super }
+mark { background-color: yellow; color: black }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 a:link, area:link { color: LinkText }

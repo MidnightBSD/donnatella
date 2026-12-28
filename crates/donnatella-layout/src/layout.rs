@@ -6142,6 +6142,7 @@ struct InlineControl {
 struct InlineItem {
     text: Option<String>,
     baseline_shift: f64,
+    background: Option<donnatella_css::Color>,
     replaced: Option<(f64, f64)>, // (w, h)
     natural_size: Option<(f64, f64)>,
     image_object_style: Option<std::sync::Arc<crate::box_tree::ImageObjectStyle>>,
@@ -6182,6 +6183,7 @@ impl InlineItem {
         Self {
             text: Some(text),
             baseline_shift: self.baseline_shift,
+            background: self.background,
             replaced: None,
             natural_size: None,
             image_object_style: None,
@@ -6263,11 +6265,12 @@ fn inline_table_size(
 /// inline width (used for inline-block shrink-to-fit). Consumes the boxes so
 /// inline-block boxes can be carried into the line for layout.
 fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut Vec<InlineItem>) {
-    flatten_inline_with_shift(boxes, l, avail, cb, 0.0, out);
+    flatten_inline_with_shift(boxes, l, avail, cb, 0.0, None, out);
 }
 
 fn flatten_inline_with_shift(
-    boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, parent_shift: f64, out: &mut Vec<InlineItem>,
+    boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, parent_shift: f64,
+    parent_background: Option<donnatella_css::Color>, out: &mut Vec<InlineItem>,
 ) {
     for mut b in boxes {
         match b.kind {
@@ -6282,6 +6285,7 @@ fn flatten_inline_with_shift(
                     out.push(InlineItem {
                         text: None,
                         baseline_shift: parent_shift,
+                        background: parent_background,
                         replaced: Some((w, h)),
                         natural_size: Some((w, h)),
                         image_object_style: None,
@@ -6317,6 +6321,7 @@ fn flatten_inline_with_shift(
                 let mut item = InlineItem {
                     text: None,
                     baseline_shift: parent_shift,
+                    background: parent_background,
                     replaced: None,
                     natural_size: None,
                     image_object_style: None,
@@ -6386,6 +6391,7 @@ fn flatten_inline_with_shift(
                 out.push(InlineItem {
                     text: None,
                     baseline_shift: parent_shift,
+                    background: None,
                     replaced: Some((w, h)),
                     natural_size: b.natural_size,
                     image_object_style: b.image_object_style,
@@ -6460,6 +6466,7 @@ fn flatten_inline_with_shift(
                 out.push(InlineItem {
                     text: None,
                     baseline_shift: parent_shift,
+                    background: None,
                     replaced: None,
                     natural_size: None,
                     image_object_style: None,
@@ -6498,7 +6505,10 @@ fn flatten_inline_with_shift(
                     VAlign::Super => -b.props.font.size_px * 0.35,
                     _ => 0.0,
                 };
-                flatten_inline_with_shift(b.children, l, avail, cb, parent_shift + own_shift, out);
+                flatten_inline_with_shift(
+                    b.children, l, avail, cb, parent_shift + own_shift,
+                    b.props.background.filter(|color| color.a > 0.0).or(parent_background), out,
+                );
             }
             _ => {}
         }
@@ -7296,6 +7306,9 @@ impl<'f> LineBuilder<'f> {
                 b.height = h0;
                 b.text = item.text.unwrap_or_default();
                 b.inline_baseline_shift = item.baseline_shift;
+                if b.kind == BoxKind::TextRun {
+                    b.props.background = item.background;
+                }
                 b.alt_text = item.alt_text;
                 if let Some(control) = item.control {
                     b.control_label = Some(control.label);
