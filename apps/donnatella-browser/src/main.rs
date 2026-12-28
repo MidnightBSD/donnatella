@@ -2817,10 +2817,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // paint copy, mirroring what page scripts do on scroll-enter.
         donnatella_render::hydrate_lazy_pictures(&mut doc);
         let css = engine.author_stylesheets(&doc, viewport);
-        let page_styles = page_styler.style(
+        let page_styles = Arc::new(page_styler.style(
             &doc, &css, width, viewport.height,
             page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new),
-        );
+        ));
         #[cfg(feature = "media")]
         {
             let changed = *css_cache.lock().unwrap() != css;
@@ -2843,10 +2843,23 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             images: object_images,
             documents: mut object_documents,
             completions: object_completions,
-        } = embedded::load_object_resources(
+        } = embedded::load_object_resources_with_fetch(
             &doc,
             Some(&page_styles),
-            &|kind, url| embedded::fetch_object_response(&image_client, kind, url),
+            &|node, kind, url| {
+                let standby = icon_navigation.and_then(|_| {
+                    early_paint::Snapshot::object_standby(&doc, &page_styles, viewport, node)
+                });
+                let showing_standby = standby.is_some();
+                if let Some(snapshot) = standby {
+                    early_painter.show_object_standby(snapshot);
+                }
+                let response = embedded::fetch_object_response(&image_client, kind, url);
+                if showing_standby {
+                    early_painter.finish_object_standby();
+                }
+                response
+            },
             &iframe_urls,
             &posted_responses,
             &child_epochs,

@@ -1427,6 +1427,23 @@ pub(crate) fn load_object_resources(
     history: &HashMap<NodeId, child_history::RenderHistory>,
     cache: &mut ObjectResourceCache,
 ) -> ObjectResources {
+    load_object_resources_with_fetch(
+        parent, styles, &|_, kind, url| fetch(kind, url), navigated_urls,
+        posted_responses, epochs, history, cache,
+    )
+}
+
+/// Pass the object node to the caller for each actual resource fetch.
+pub(crate) fn load_object_resources_with_fetch(
+    parent: &Document,
+    styles: Option<&donnatella_layout::PageStyles>,
+    fetch: &dyn Fn(NodeId, EmbeddedKind, &str) -> Option<EmbeddedResponse>,
+    navigated_urls: &HashMap<NodeId, String>,
+    posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
+    epochs: &HashMap<NodeId, u64>,
+    history: &HashMap<NodeId, child_history::RenderHistory>,
+    cache: &mut ObjectResourceCache,
+) -> ObjectResources {
     let base_url = parent.url.as_deref().unwrap_or("about:blank");
     let effective_base = document_base_url(parent);
     let mut resources = ObjectResources::default();
@@ -1493,7 +1510,10 @@ pub(crate) fn load_object_resources(
         };
         active_requests.insert(node);
         if !cache.entries.get(&node).is_some_and(|previous| previous.request == request) {
-            let response = fetch_object(parent, base_url, &request, posted, navigated.is_some(), fetch, &mut cache.next_revision);
+            let response = fetch_object(
+                parent, base_url, &request, posted, navigated.is_some(),
+                &|kind, url| fetch(node, kind, url), &mut cache.next_revision,
+            );
             cache.entries.insert(node, ObjectAttempt { request, response, notified: false });
         }
         let attempt = &cache.entries[&node];

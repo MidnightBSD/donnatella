@@ -243,6 +243,14 @@ impl Document {
         None
     }
 
+    /// Authored text to paint while a legacy object's data is being loaded.
+    pub fn legacy_object_standby(&self, node: NodeId) -> Option<&str> {
+        if !self.supports_legacy_objects() || !self.is_html_element(node, "object") {
+            return None;
+        }
+        self.content_attribute(node, "standby").filter(|value| !value.trim().is_empty())
+    }
+
     /// Whether a legacy object explicitly specifies its implementation.
     pub fn legacy_object_has_classid(&self, node: NodeId) -> bool {
         self.supports_legacy_objects() && self.is_html_element(node, "object")
