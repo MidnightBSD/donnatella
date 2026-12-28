@@ -32,8 +32,9 @@ or test-run logs; git history and commit messages hold those.
 - `base` `href`/`target` drive `baseURI`, links, images and navigation.
 - `q`/`blockquote` `cite`, `ins`/`del` `cite`/`dateTime`, `time`, `data`; anchor/area URL properties and `relList`; `map.areas`; `div align`, `pre width`.
 - `DocumentFragment`, `importNode` (documents rejected). Open: Attr-node imports, scoped custom element registries.
+- `element.attributes` is a `NamedNodeMap` of `Attr` nodes (`getAttributeNode`, `setAttributeNode`, `createAttribute` and their namespace forms). `childNodes`, `children` and `getElementsByTagName`/`ClassName` are live.
 - URL parsing gaps (anchor/area setters): special vs non-special URLs, IPv4 normalization, IDNA, percent-encoding.
-- `createElementNS`, `adoptNode` and `importNode` keep wrapper identity (listeners are not copied). Open: separate template content documents, `Attr` node wrappers, cross-realm iframe adoption.
+- `createElementNS`, `adoptNode` and `importNode` keep wrapper identity (listeners are not copied). Open: separate template content documents, importing or adopting `Attr` nodes, cross-realm iframe adoption.
 
 #### Window named access and window relationships
 
@@ -287,7 +288,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | Cancellation | `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`) | An aborted `fetch` rejects but its request still completes; `addEventListener` ignores `signal` |
 | `navigator` | Firefox's shape: a `Navigator` interface with identity strings, `languages`, `sendBeacon`, `javaEnabled`, empty `plugins`/`mimeTypes`, `permissions` and `geolocation` (both always refuse) | No `serviceWorker`, `clipboard`, `mediaDevices`, `storage`, `locks`, `credentials`, `mediaSession` or `mediaCapabilities`; `sendBeacon` is same-origin text only |
 | `window` | `name`, `status`, `length`, `clientInformation`, `visualViewport`, screen position and scroll limits | `open()` returns `null`; `focus`, `blur`, `close`, `stop`, `print` and move/resize do nothing; `getSelection()` is always empty; no `on…` handler properties beyond the events raised |
-| `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint`, `createRange`, `createAttribute` or `evaluate` (XPath) |
+| `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint`, `createRange` or `evaluate` (XPath) |
 | Traversal and files | `TreeWalker`, `NodeIterator`, `NodeFilter`, `FileReader`, `DOMRect`, `DOMPoint` | |
 
 `customElements` supports autonomous elements: `define`, `get`, `getName`, `upgrade`, `whenDefined`, the connected, disconnected and attribute-changed callbacks (run before the DOM call returns) and `:defined`. Missing: customized built-ins (`extends`/`is`), `adoptedCallback`, `attachInternals` and form association; elements in a detached tree (including `innerHTML` there) upgrade only when connected or passed to `upgrade`; closed shadow roots declared in markup are not reached.

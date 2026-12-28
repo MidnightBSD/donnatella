@@ -1524,6 +1524,28 @@ impl Document {
         }
     }
 
+    /// Remove the attribute with this namespace and local name.
+    pub fn remove_attribute_ns(&mut self, id: NodeId, namespace: Option<&str>, local: &str) -> bool {
+        if namespace.is_none() && self.content_attribute(id, local).is_some() {
+            return self.remove_attribute(id, local);
+        }
+        self.touch_tree();
+        let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind else {
+            return false;
+        };
+        let found = attributes.iter().position(|attribute| {
+            attribute.name == local && attribute.namespace.as_ref().map(Namespace::as_str) == namespace
+        });
+        match found {
+            Some(at) => {
+                let removed = attributes.remove(at);
+                self.log_attribute(id, local, removed.namespace);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
         self.touch_tree();
         let name_lc = name.to_ascii_lowercase();

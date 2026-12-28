@@ -32,6 +32,12 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     if let Some(define) = define.as_callable() {
         define.call(&JsValue::undefined(), &[random.into(), supports.into(), mutations.clone()], ctx)?;
     }
+    let attributes = ctx.eval(Source::from_bytes(include_str!("attributes.js")))?;
+    if let Some(attributes) = attributes.as_callable() {
+        let raw = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(crate::bindings::raw_attributes)).build();
+        let remove = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(crate::bindings::remove_attribute_ns)).build();
+        attributes.call(&JsValue::undefined(), &[raw.into(), remove.into()], ctx)?;
+    }
     ctx.eval(Source::from_bytes(include_str!("window.js")))?;
     let registry = ctx.eval(Source::from_bytes(include_str!("custom_elements.js")))?;
     if let Some(registry) = registry.as_callable() {

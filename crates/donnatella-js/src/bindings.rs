@@ -936,7 +936,6 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
             accessor("content", el_get_template_content, None)?;
         }
         accessor("title", el_get_title, Some(el_set_title))?;
-        accessor("attributes", el_get_attributes, None)?;
         for (name, get) in [
             ("offsetWidth", geometry::offset_width as ElementGetter),
             ("offsetHeight", geometry::offset_height),
@@ -4696,26 +4695,42 @@ fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) ->
 }
 
 /// A snapshot of the element's attributes as an array of name/value objects.
-fn el_get_attributes(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+/// The attributes of an element as `[namespace, prefix, localName, value]`
+/// lists, for `attributes.js`.
+pub(crate) fn raw_attributes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let cap = args.first().and_then(|element| element_cap(element, ctx))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected an Element"))?
+        .current();
     let attributes = cap.host.doc.borrow().attributes(cap.node).unwrap_or_default().to_vec();
     let mut items = Vec::with_capacity(attributes.len());
     for attribute in attributes {
-        let item = JsObject::with_null_proto();
-        let name = attribute.prefix.as_ref().map_or_else(
-            || attribute.name.clone(), |prefix| format!("{prefix}:{}", attribute.name),
-        );
-        for (key, text) in [
-            ("name", &name), ("value", &attribute.value),
-            ("nodeName", &name), ("nodeValue", &attribute.value), ("localName", &attribute.name),
-        ] {
-            item.create_data_property_or_throw(JsString::from(key), JsString::from(text.as_str()), ctx)?;
-        }
-        let namespace = attribute.namespace.as_ref()
-            .map_or_else(JsValue::null, |namespace| JsString::from(namespace.as_str()).into());
-        item.create_data_property_or_throw(js_string!("namespaceURI"), namespace, ctx)?;
-        items.push(JsValue::from(item));
+        let optional = |text: Option<&str>| text.map_or_else(JsValue::null, |text| JsString::from(text).into());
+        let entry = [
+            optional(attribute.namespace.as_ref().map(Namespace::as_str)),
+            optional(attribute.prefix.as_deref()),
+            JsString::from(attribute.name.as_str()).into(),
+            JsString::from(attribute.value.as_str()).into(),
+        ];
+        items.push(JsValue::from(JsArray::from_iter(entry, ctx)));
     }
-    Ok(JsValue::from(JsArray::from_iter(items, ctx)))
+    Ok(JsArray::from_iter(items, ctx).into())
+}
+
+pub(crate) fn remove_attribute_ns(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let cap = args.first().and_then(|element| element_cap(element, ctx))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected an Element"))?
+        .current();
+    let namespace = args.get(1).cloned().unwrap_or_default();
+    let namespace = if namespace.is_null_or_undefined() { None } else { Some(arg_string(args, 1, ctx)?) };
+    let local = arg_string(args, 2, ctx)?;
+    if namespace.is_none() {
+        el_remove_attribute(&JsValue::undefined(), &[JsString::from(local.as_str()).into()], &cap, ctx)?;
+    } else {
+        cap.host.doc.borrow_mut().remove_attribute_ns(cap.node, namespace.as_deref(), &local);
+        cap.host.mark_dirty();
+    }
+    finish_dom_operation(&cap.host, ctx);
+    Ok(JsValue::undefined())
 }
 
 fn el_get_title(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
