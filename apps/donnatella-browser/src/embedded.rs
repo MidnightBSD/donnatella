@@ -325,46 +325,49 @@ impl EmbeddedDocument {
         true
     }
 
-    pub(crate) fn nested_declaration_route(
-        mut children: &HashMap<NodeId, EmbeddedDocument>, path: &[NodeId], url: &str,
-    ) -> Option<Vec<u64>> {
-        let mut route = Vec::with_capacity(path.len());
+    pub(crate) fn static_fragment_at(
+        document: &Document, tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>,
+        hit: NodeId, point: [f64; 2],
+    ) -> Option<crate::frames::NestedFragment> {
+        if !document.dialog_allows_interaction(hit) || !crate::form_state::disclosure_visible(document, hit) {
+            return None;
+        }
+        let child = nested.get(&hit)?;
+        let point = child.point_from_parent(tree, hit, point)?;
+        let (mut path, url) = child.nested_fragment_at(point[0] - child.offset[0], point[1] - child.offset[1])?;
+        path.insert(0, hit);
+        Self::capture_nested_fragment(document, nested, path, url)
+    }
+
+    pub(crate) fn capture_nested_fragment(
+        document: &Document, nested: &HashMap<NodeId, EmbeddedDocument>, path: Vec<NodeId>, url: String,
+    ) -> Option<crate::frames::NestedFragment> {
+        let mut sources = Vec::with_capacity(path.len());
+        let mut preview_ids = Vec::with_capacity(path.len());
+        let mut children = nested;
+        let mut parent = document;
         let mut leaf = None;
-        for node in path {
-            let child = children.get(node)?;
-            route.push(child.static_iframe_id?);
+        for &node in &path {
+            if !parent.is_live_node(node) || !parent.is_connected(node) || !parent.is_html_element(node, "iframe") {
+                return None;
+            }
+            let child = children.get(&node)?;
+            let source = NestedSource::for_element(parent, node, &document_base_url(parent));
+            if child.embedding_source.as_ref() != Some(&source) {
+                return None;
+            }
+            sources.push(source);
+            preview_ids.push(child.static_iframe_id?);
+            parent = &child.document;
             children = &child.nested;
             leaf = Some(child);
         }
         let leaf = leaf?;
-        (crate::fragment::same_document(&leaf.url, url)
-            && crate::fragment::declared_object(&leaf.document, url).is_some()).then_some(route)
-    }
-
-    pub(crate) fn nested_source_chain_from(
-        document: &Document,
-        nested: &HashMap<NodeId, EmbeddedDocument>,
-        path: &[NodeId],
-    ) -> Option<Vec<NestedSource>> {
-        let mut chain = Vec::with_capacity(path.len());
-        let mut children = nested;
-        let mut parent = document;
-        for &node in path {
-            if (node as usize) >= parent.node_count() || !parent.is_html_element(node, "iframe")
-                || !parent.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
-            {
-                return None;
-            }
-            let source = NestedSource::for_element(parent, node, &document_base_url(parent));
-            let child = children.get(&node)?;
-            if child.embedding_source.as_ref() != Some(&source) {
-                return None;
-            }
-            chain.push(source);
-            parent = &child.document;
-            children = &child.nested;
+        if !crate::fragment::same_document(&leaf.url, &url) {
+            return None;
         }
-        Some(chain)
+        let activates_declaration = crate::fragment::declared_object(&leaf.document, &url).is_some();
+        Some(crate::frames::NestedFragment { path, url, sources, preview_ids, activates_declaration })
     }
 
     pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
@@ -958,15 +961,15 @@ fn load_nested_iframes(
             (document, Arc::<str>::from(decoded.text), response.url.clone())
         };
 
-        if let Some(declarations) = nested_paint.iframes.declarations(owner, node, request.id) {
+        if let Some(fragments) = nested_paint.iframes.fragments(owner, node, request.id) {
             let original_url = child.url.clone().unwrap_or_default();
-            for url in &declarations.active {
+            for url in &fragments.declarations {
                 if crate::fragment::same_document(&original_url, url) {
                     crate::fragment::activate_declared_object(&mut child, url);
                 }
             }
-            if crate::fragment::same_document(&original_url, &declarations.latest) {
-                child.set_url(Some(declarations.latest.clone()));
+            if crate::fragment::same_document(&original_url, &fragments.latest) {
+                child.set_url(Some(fragments.latest.clone()));
             }
         }
 

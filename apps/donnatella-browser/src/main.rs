@@ -4868,7 +4868,7 @@ fn activate_nested_fragment_target(
     token: &Arc<()>,
     fragment: &frames::NestedFragment,
 ) -> bool {
-    if fragment.declaration_route.is_some() {
+    if fragment.activates_declaration {
         let page = page.borrow();
         let mut state = page.child_frames(source).lock().unwrap();
         let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) else { return false };
@@ -5720,8 +5720,11 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             })
         });
         let is_map = map.is_some() || server_map.is_some();
-        let action = map.or(server_map).unwrap_or(child_events::Action::Click {
-            hit: hit.node, focus, coordinates, range, nested_fragment: None, caret,
+        let action = map.or(server_map).unwrap_or_else(|| {
+            let nested_fragment = embedded::EmbeddedDocument::static_fragment_at(
+                doc, &leaf.tree, &leaf.nested, hit.node, hit.point,
+            );
+            child_events::Action::Click { hit: hit.node, focus, coordinates, range, nested_fragment, caret }
         });
         (child_events::NestedTarget {
             outer: child_events::Target { source, host, token: frame.document_token.clone() },

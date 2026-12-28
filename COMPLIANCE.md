@@ -203,7 +203,7 @@ Gaps:
 - Live nested objects and embeds accept pointer and keyboard input, Tab traversal of links and form controls, native pickers, GET/POST submission and their own history. `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents while preserving the current history entry, its state and the WindowProxy.
 - Same-context scripted links and GET forms also work when triggered by timers. Back and forward traversal restore the viewport offset of each live nested document history entry.
 - Static iframe previews paint objects and embeds without scripts.
-- HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe preview chains can activate declarations.
+- HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
 - HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute.
 
 Gaps:

@@ -542,12 +542,13 @@ pub(crate) struct FrameContent {
     pub(crate) nested_fragments: BTreeMap<Vec<NodeId>, NestedFragment>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NestedFragment {
     pub(crate) path: Vec<NodeId>,
     pub(crate) url: String,
     pub(crate) sources: Vec<crate::embedded::NestedSource>,
-    pub(crate) declaration_route: Option<Vec<u64>>,
+    pub(crate) preview_ids: Vec<u64>,
+    pub(crate) activates_declaration: bool,
 }
 
 /// Visible fragments of a sequentially focusable child element.
@@ -1177,9 +1178,7 @@ impl FrameState {
     pub(crate) fn nested_fragment_at(&self, hit: NodeId, x: f64, y: f64) -> Option<(NestedFragment, Arc<()>)> {
         if self.presented != self.generation { return None; }
         let frame = self.child(hit)?;
-        let (path, url, sources) = frame.nested_fragment_at(x, y)?;
-        let declaration_route = crate::embedded::EmbeddedDocument::nested_declaration_route(&frame.nested, &path, &url);
-        Some((NestedFragment { path, url, sources, declaration_route }, frame.document_token.clone()))
+        Some((frame.nested_fragment_at(x, y)?, frame.document_token.clone()))
     }
 
     pub(crate) fn prepare_static_declaration(
@@ -1189,10 +1188,10 @@ impl FrameState {
             return false;
         }
         self.child_mut(node).is_some_and(|frame| {
-            let route = crate::embedded::EmbeddedDocument::nested_declaration_route(
-                &frame.nested, &fragment.path, &fragment.url,
+            let current = crate::embedded::EmbeddedDocument::capture_nested_fragment(
+                &frame.document, &frame.nested, fragment.path.clone(), fragment.url.clone(),
             );
-            if route.is_none() || route != fragment.declaration_route {
+            if current.as_ref() != Some(fragment) || !fragment.activates_declaration {
                 return false;
             }
             // The worker supplies the new fragment on the next render.
@@ -1397,23 +1396,12 @@ impl FrameContent {
             .unwrap_or(PhysicalSide::Left)
     }
 
-    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String, Vec<crate::embedded::NestedSource>)> {
-        let [cx, cy] = self.child_position(x, y)?;
-        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
-        if !self.document.dialog_allows_interaction(hit)
-            || !crate::form_state::disclosure_visible(&self.document, hit)
-        {
-            return None;
-        }
-        let child = self.nested.get(&hit)?;
-        let [left, top, width, height] = crate::embedded::nested_iframe_bounds(&self.tree.root, hit)?;
-        if width <= 0.0 || height <= 0.0 { return None; }
-        let nested_x = (cx - left) * f64::from(child.image.width) / width;
-        let nested_y = (cy - top) * f64::from(child.image.height) / height;
-        let (mut path, url) = child.nested_fragment_at(nested_x, nested_y)?;
-        path.insert(0, hit);
-        let sources = crate::embedded::EmbeddedDocument::nested_source_chain_from(&self.document, &self.nested, &path)?;
-        Some((path, url, sources))
+    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<NestedFragment> {
+        let point = self.child_position(x, y)?;
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
+        crate::embedded::EmbeddedDocument::static_fragment_at(
+            &self.document, &self.tree, &self.nested, hit, point,
+        )
     }
 
     pub(crate) fn activate_nested_fragment(
@@ -1421,9 +1409,10 @@ impl FrameContent {
         fragment: &NestedFragment,
         metrics: &donnatella_render::PangoMetrics,
     ) -> bool {
-        if crate::embedded::EmbeddedDocument::nested_source_chain_from(&self.document, &self.nested, &fragment.path)
-            .as_deref() != Some(fragment.sources.as_slice())
-        {
+        let current = crate::embedded::EmbeddedDocument::capture_nested_fragment(
+            &self.document, &self.nested, fragment.path.clone(), fragment.url.clone(),
+        );
+        if !current.is_some_and(|current| current.sources == fragment.sources) {
             return false;
         }
         let Some((&node, rest)) = fragment.path.split_first() else { return false };

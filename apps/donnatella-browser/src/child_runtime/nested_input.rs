@@ -136,6 +136,7 @@ fn interact_in_child(
             let revealed = apply_reveal(leaf, offsets.and_then(|offsets| offsets.first()).copied(), engine);
             // An explicit Location write or scripted action takes precedence.
             let mut picker = None;
+            let mut fragment_changed = false;
             if output.request.is_none() {
                 let scripted = output.action.is_some();
                 let mut effect = output.action.take().map_or_else(
@@ -149,6 +150,9 @@ fn interact_in_child(
                             ..
                         },
                     ) => output.action = Some(action),
+                    Effect::NestedFragment(fragment) => {
+                        fragment_changed = leaf.navigate_static_fragment(&fragment, Some(engine));
+                    }
                     _ => {
                         picker = take_picker(&mut effect).or_else(|| {
                             let (node, initial, require_focus) = match effect {
@@ -225,7 +229,7 @@ fn interact_in_child(
             );
             Some(InputResult {
                 focus: result.focus,
-                dirty: result.dirty || changed || revealed,
+                dirty: result.dirty || changed || revealed || fragment_changed,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
             })
         })
@@ -342,6 +346,212 @@ mod tests {
         assert!(matches!(request(), Some(NavigationRequest::Load { url, .. }) if url == "https://example.test/new?42,18"));
         engine.host.doc.borrow_mut().set_attribute(anchor, "target", "_top");
         assert!(request().is_none());
+    }
+
+    #[test]
+    fn mixed_nested_static_fragments_scroll_and_activate_declarations() {
+        let root_url = "https://example.test/";
+        let preview_url = "https://example.test/preview";
+        for (tag, attr, xhtml) in [("object", "data", false), ("embed", "src", true)] {
+            let mut root = donnatella_html::parse("<iframe id=outer></iframe>");
+            root.set_url(Some(root_url.into()));
+            let frame = root.get_element_by_id("outer").unwrap();
+            let host = InlineTarget::from_document(&root, frame).unwrap();
+            let mut engine = JsEngine::new(root).unwrap();
+            let fetched = std::cell::Cell::new(0);
+            let markup = r##"<body>
+                <a id="jump" href="#section">Jump</a><div style="height:200px"></div>
+                <div id="section"><a id="show" href="#declared">Activate</a></div>
+                <object id="declared" declare="declare" data="/instance" width="80" height="35"></object>
+                <div style="height:200px"></div></body>"##;
+            let preview = if xhtml {
+                format!(r#"<html xmlns="http://www.w3.org/1999/xhtml">{markup}</html>"#)
+            } else {
+                format!(
+                    r#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">{markup}"#
+                )
+            };
+            let fetch = |url: &str| {
+                let (mime, html) = match url.strip_prefix(root_url).unwrap() {
+                    "outer" => (
+                        "text/html",
+                        format!("<{tag} id=owner {attr}=/live width=300 height=160></{tag}>"),
+                    ),
+                    "live" => (
+                        "text/html",
+                        r#"<iframe id=preview width=230 height=120 src=/preview></iframe><script>
+                          document.querySelector("iframe").addEventListener("click", event => {
+                              event.preventDefault();
+                          }, {once:true});
+                          </script>"#
+                            .to_owned(),
+                    ),
+                    "preview" => (
+                        if xhtml {
+                            "application/xhtml+xml"
+                        } else {
+                            "text/html"
+                        },
+                        preview.clone(),
+                    ),
+                    "instance" => {
+                        fetched.set(fetched.get() + 1);
+                        ("text/html", "<p id=loaded>Loaded declaration</p>".into())
+                    }
+                    _ => panic!("unexpected document request {url}"),
+                };
+                Some(embedded::EmbeddedResponse {
+                    url: url.to_owned(),
+                    content_type: mime.into(),
+                    body: html.into_bytes(),
+                    refresh_header: None,
+                    default_style: None,
+                })
+            };
+            let render = |children: &mut ChildDocuments, engine: &mut JsEngine| {
+                children
+                    .render_with_agent(
+                        frame,
+                        0,
+                        None,
+                        Source::Url("https://example.test/outer"),
+                        root_url,
+                        None,
+                        ScriptSettings::for_frame(true, None),
+                        [350, 210],
+                        (None, None),
+                        &fetch,
+                        &|_| None,
+                        Some(engine),
+                    )
+                    .unwrap()
+            };
+            let mut children = ChildDocuments::default();
+            let first = render(&mut children, &mut engine);
+            let owner = first.document.get_element_by_id("owner").unwrap();
+            let iframe = first.nested[&owner]
+                .document
+                .get_element_by_id("preview")
+                .unwrap();
+            let make_click = |snapshot: &embedded::EmbeddedDocument, link: &str| {
+                let live = &snapshot.nested[&owner];
+                let preview = &live.nested[&iframe];
+                let node = preview.document.get_element_by_id(link).unwrap();
+                let rect =
+                    crate::link_focus::fragments(&preview.document, &preview.tree.root)[&node][0];
+                let local = preview
+                    .point_to_parent(
+                        &live.tree,
+                        iframe,
+                        [rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0],
+                    )
+                    .unwrap();
+                let point = live.point_to_parent(&snapshot.tree, owner, local).unwrap();
+                let hit = embedded::live_nested_hit(
+                    &snapshot.document,
+                    &snapshot.tree,
+                    &snapshot.nested,
+                    owner,
+                    point,
+                )
+                .unwrap();
+                assert_eq!(hit.node, iframe);
+                let fragment = embedded::EmbeddedDocument::static_fragment_at(
+                    &hit.document.document,
+                    &hit.document.tree,
+                    &hit.document.nested,
+                    hit.node,
+                    hit.point,
+                )
+                .unwrap();
+                let target = NestedTarget {
+                    outer: Target {
+                        source: Focus::Inline(frame),
+                        host: host.clone(),
+                        token: snapshot.document_token.clone(),
+                    },
+                    path: hit.path,
+                    outer_resource: None,
+                };
+                (target, fragment)
+            };
+            let action = |fragment| Action::Click {
+                hit: iframe,
+                focus: None,
+                coordinates: (0, 0),
+                range: None,
+                nested_fragment: Some(fragment),
+                caret: None,
+            };
+            let (target, fragment) = make_click(&first, "jump");
+            assert!(!fragment.activates_declaration);
+            children
+                .interact_nested(
+                    &target,
+                    action(fragment.clone()),
+                    Instant::now(),
+                    &mut engine,
+                )
+                .unwrap();
+            let canceled = render(&mut children, &mut engine);
+            assert_eq!(canceled.nested[&owner].nested[&iframe].url, preview_url);
+            let mut stale = fragment.clone();
+            stale.preview_ids[0] += 1;
+            children
+                .interact_nested(&target, action(stale), Instant::now(), &mut engine)
+                .unwrap();
+            let rejected = render(&mut children, &mut engine);
+            assert_eq!(rejected.nested[&owner].nested[&iframe].url, preview_url);
+            assert!(
+                children
+                    .interact_nested(&target, action(fragment), Instant::now(), &mut engine)
+                    .unwrap()
+                    .dirty
+            );
+            let scrolled = render(&mut children, &mut engine);
+            let preview = &scrolled.nested[&owner].nested[&iframe];
+            assert_eq!(preview.url, format!("{preview_url}#section"));
+            assert!(preview.viewport_offset()[1] > 100.0);
+            assert_eq!(fetched.get(), 0);
+            let (target, fragment) = make_click(&scrolled, "show");
+            assert!(fragment.activates_declaration);
+            assert!(
+                children
+                    .interact_nested(
+                        &target,
+                        action(fragment.clone()),
+                        Instant::now(),
+                        &mut engine
+                    )
+                    .unwrap()
+                    .dirty
+            );
+            let activated = render(&mut children, &mut engine);
+            let preview = &activated.nested[&owner].nested[&iframe];
+            let declared = preview.document.get_element_by_id("declared").unwrap();
+            assert_eq!(preview.url, format!("{preview_url}#declared"));
+            assert!(preview.nested[&declared]
+                .document
+                .get_element_by_id("loaded")
+                .is_some());
+            assert_eq!(fetched.get(), 1);
+            children
+                .slots
+                .get_mut(&frame)
+                .unwrap()
+                .document
+                .with_engine(Some(&mut engine), |engine| {
+                    engine
+                        .host
+                        .doc
+                        .borrow_mut()
+                        .set_attribute(owner, attr, "/replacement");
+                })
+                .unwrap();
+            assert!(children
+                .interact_nested(&target, action(fragment), Instant::now(), &mut engine)
+                .is_none());
+        }
     }
 
     #[test]

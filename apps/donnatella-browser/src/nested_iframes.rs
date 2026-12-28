@@ -27,11 +27,11 @@ struct Navigation {
     requested: Request,
     current: Option<Request>,
     reported: Option<u64>,
-    declarations: Option<Declarations>,
+    fragments: Option<Fragments>,
 }
 
-pub(crate) struct Declarations {
-    pub(crate) active: HashSet<String>,
+pub(crate) struct Fragments {
+    pub(crate) declarations: HashSet<String>,
     pub(crate) latest: String,
 }
 
@@ -68,7 +68,7 @@ impl NestedIframes {
                 },
                 current: None,
                 reported: None,
-                declarations: None,
+                fragments: None,
             }
         });
         // Changing the base does not retarget a navigation that was already
@@ -92,7 +92,7 @@ impl NestedIframes {
             };
         }
         if !already_current {
-            navigation.declarations = None;
+            navigation.fragments = None;
         }
         navigation.current = Some(requested.clone());
         Selection {
@@ -101,13 +101,10 @@ impl NestedIframes {
         }
     }
 
-    pub(crate) fn activate_declaration(
-        &mut self,
-        nodes: &[NodeId],
-        ids: &[u64],
-        sources: &[NestedSource],
-        url: &str,
-    ) -> bool {
+    pub(crate) fn navigate_fragment(&mut self, fragment: &crate::frames::NestedFragment) -> bool {
+        let nodes = &fragment.path;
+        let ids = &fragment.preview_ids;
+        let sources = &fragment.sources;
         if nodes.is_empty() || nodes.len() != ids.len() || nodes.len() != sources.len() {
             return false;
         }
@@ -125,23 +122,25 @@ impl NestedIframes {
         let Some(navigation) = selected.and_then(|slot| self.slots.get_mut(&slot)) else {
             return false;
         };
-        let declarations = navigation.declarations.get_or_insert_with(|| Declarations {
-            active: HashSet::new(),
+        let fragments = navigation.fragments.get_or_insert_with(|| Fragments {
+            declarations: HashSet::new(),
             latest: String::new(),
         });
-        declarations.active.insert(url.to_owned());
-        url.clone_into(&mut declarations.latest);
+        if fragment.activates_declaration {
+            fragments.declarations.insert(fragment.url.clone());
+        }
+        fragments.latest.clone_from(&fragment.url);
         true
     }
 
-    pub(crate) fn declarations(
+    pub(crate) fn fragments(
         &self,
         owner: Option<u64>,
         node: NodeId,
         id: u64,
-    ) -> Option<&Declarations> {
+    ) -> Option<&Fragments> {
         let navigation = self.slots.get(&(owner, node))?;
-        (navigation.current.as_ref()?.id == id).then_some(navigation.declarations.as_ref()?)
+        (navigation.current.as_ref()?.id == id).then_some(navigation.fragments.as_ref()?)
     }
 
     pub(crate) fn complete(&mut self, owner: Option<u64>, node: NodeId, id: u64) {

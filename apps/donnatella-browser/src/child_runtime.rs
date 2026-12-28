@@ -453,6 +453,28 @@ impl Child {
         })
     }
 
+    fn navigate_static_fragment(
+        &mut self, fragment: &crate::frames::NestedFragment, agent: Option<&mut JsEngine>,
+    ) -> bool {
+        let Some(&iframe) = fragment.path.first() else { return false };
+        let Some(first_source) = fragment.sources.first() else { return false };
+        let current = |document: &Document| {
+            document.is_live_node(iframe) && document.is_connected(iframe)
+                && document.is_html_element(iframe, "iframe")
+                && document.dialog_allows_interaction(iframe)
+                && crate::form_state::disclosure_visible(document, iframe)
+                && embedded::NestedSource::for_element(document, iframe, &embedded::document_base_url(document))
+                    .same_attributes(first_source)
+        };
+        let current = match &mut self.document {
+            ChildDocument::Static(document) => current(document),
+            ChildDocument::Scripted(runtime) => runtime.with_engine(agent, |engine| {
+                current(&engine.host.doc.borrow())
+            }),
+        };
+        current && self.nested_iframes.navigate_fragment(fragment)
+    }
+
     fn take_history_output(&mut self, agent: Option<&mut JsEngine>) -> HistoryOutput {
         let (edits, request, picker) = self.document.with_engine(agent, |engine| {
             (
@@ -779,28 +801,9 @@ impl ChildDocuments {
         &mut self, node: NodeId, token: &Arc<()>, fragment: &crate::frames::NestedFragment,
         agent: Option<&mut JsEngine>,
     ) -> bool {
-        let Some(route) = fragment.declaration_route.as_deref() else { return false };
-        let Some(&iframe) = fragment.path.first() else { return false };
-        let Some(first_source) = fragment.sources.first() else { return false };
-        let Some(child) = self.slots.get_mut(&node)
-            .filter(|child| Arc::ptr_eq(&child.token, token)) else { return false };
-        let current = |document: &Document| {
-            document.is_live_node(iframe) && document.is_connected(iframe)
-                && document.is_html_element(iframe, "iframe")
-                && document.dialog_allows_interaction(iframe)
-                && crate::form_state::disclosure_visible(document, iframe)
-                && embedded::NestedSource::for_element(document, iframe, &embedded::document_base_url(document))
-                    .same_attributes(first_source)
-        };
-        let current = match &mut child.document {
-            ChildDocument::Static(document) => current(document),
-            ChildDocument::Scripted(runtime) => runtime.with_engine(agent, |engine| {
-                current(&engine.host.doc.borrow())
-            }),
-        };
-        current && child.nested_iframes.activate_declaration(
-            &fragment.path, route, &fragment.sources, &fragment.url,
-        )
+        fragment.activates_declaration && self.slots.get_mut(&node)
+            .filter(|child| Arc::ptr_eq(&child.token, token))
+            .is_some_and(|child| child.navigate_static_fragment(fragment, agent))
     }
 
     pub(crate) fn commit_fragment(
@@ -1508,15 +1511,13 @@ mod tests {
             let path = vec![wrapper_id, inner_id];
             let make_fragment = |snapshot: &EmbeddedDocument, name: &str| {
                 let url = format!("{preview}#{name}");
-                let declaration_route = EmbeddedDocument::nested_declaration_route(&snapshot.nested, &path, &url);
-                let sources = EmbeddedDocument::nested_source_chain_from(&snapshot.document, &snapshot.nested, &path).unwrap();
-                crate::frames::NestedFragment { path: path.clone(), url, sources, declaration_route }
+                EmbeddedDocument::capture_nested_fragment(&snapshot.document, &snapshot.nested, path.clone(), url).unwrap()
             };
             let reference = make_fragment(&first, "first");
-            assert!(reference.declaration_route.is_some());
+            assert!(reference.activates_declaration);
             assert!(!children.activate_static_declaration(1, &Arc::new(()), &reference, None));
             let mut stale = reference.clone();
-            stale.declaration_route.as_mut().unwrap()[1] += 1;
+            stale.preview_ids[1] += 1;
             assert!(!children.activate_static_declaration(1, &first.document_token, &stale, None));
             assert!(first.nested[&wrapper_id].nested[&inner_id].nested.is_empty());
             assert!(children.activate_static_declaration(1, &first.document_token, &reference, None));
