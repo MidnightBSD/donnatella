@@ -186,3 +186,35 @@ fn style_class_and_dataset_changes_react() {
         "#,
     );
 }
+
+#[test]
+fn built_ins_can_be_customized_and_elements_have_internals() {
+    let mut js = donnatella_js::JsEngine::new(donnatella_html::parse(
+        "<form id=f><button is=x-button id=b></button></form>",
+    ))
+    .unwrap();
+    js.eval(r#"
+        class Fancy extends HTMLButtonElement {
+            hello() { return 'hello'; }
+        }
+        customElements.define('x-button', Fancy, { extends: 'button' });
+        const parsed = document.getElementById('b');
+        if (!(parsed instanceof Fancy) || parsed.hello() !== 'hello') throw Error('upgrade from markup');
+        for (const made of [new Fancy(), document.createElement('button', { is: 'x-button' })]) {
+            if (made.localName !== 'button' || made.cloneNode().constructor !== Fancy) throw Error('script made');
+        }
+        class Field extends HTMLElement {
+            static formAssociated = true;
+            constructor() { super(); this.internals = this.attachInternals(); }
+        }
+        customElements.define('x-field', Field);
+        const field = document.createElement('x-field');
+        document.getElementById('f').append(field);
+        const internals = field.internals;
+        if (internals.form.id !== 'f') throw Error('form');
+        internals.ariaLabel = 'name';
+        internals.setValidity({ valueMissing: true }, 'needed');
+        if (internals.ariaLabel !== 'name' || internals.checkValidity() || internals.validationMessage !== 'needed' ||
+            !internals.validity.valueMissing) throw Error('internals');
+    "#).unwrap();
+}
