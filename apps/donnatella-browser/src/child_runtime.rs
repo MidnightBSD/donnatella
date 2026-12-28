@@ -2,6 +2,7 @@
 //! Inline object documents can share the parent context on that worker.
 
 mod nested_navigation;
+mod nested_targets;
 mod nested_input;
 
 
@@ -1989,6 +1990,79 @@ mod tests {
             let owner = child.document.get_element_by_id("child").unwrap();
             assert_eq!(child.nested[&owner].url, expected.unwrap_or(initial));
             assert_eq!(calls.get(), usize::from(expected.is_some()));
+        }
+    }
+
+    #[test]
+    fn nested_named_sibling_navigation_keeps_source_and_destination_histories_separate() {
+        let parent = "https://example.test/parent";
+        let cases = [
+            ("receiver", "form", None, Some("https://example.test/next?entry=send")),
+            ("receiver", "link", None, Some("https://example.test/next?kind=link")),
+            ("Receiver", "link", None, None),
+            ("receiver", "form", Some("allow-scripts allow-same-origin allow-forms"), None),
+        ];
+        for (target, trigger, sandbox, expected) in cases {
+            let fetches = Cell::new(0);
+            let fetch = |url: &str| {
+                let body = match url.strip_prefix("https://example.test/").unwrap() {
+                    "parent" => r#"
+                        <!doctype html><body>
+                        <embed id=sender src=/sender width=90 height=70>
+                        <object id=first name=receiver data=/receiver width=90 height=70></object>
+                        <object id=second name=receiver data=/second width=90 height=70></object>
+                    "#.to_owned(),
+                    "sender" => format!(r#"
+                        <form id=form action=/next target="{target}"><input name=entry value=send></form>
+                        <a id=link href="/next?kind=link" target="{target}">Send</a>
+                        <script>
+                        onload = () => setTimeout(() => {{
+                            const node = document.getElementById("{trigger}");
+                            if (node.localName === "form") node.requestSubmit();
+                            else node.click();
+                        }}, 0);
+                        </script>
+                    "#),
+                    "receiver" => "<p>Original receiver</p>".to_owned(),
+                    "second" => "<p>Other receiver</p>".to_owned(),
+                    _ => {
+                        assert_eq!(Some(url), expected, "unexpected network navigation");
+                        fetches.set(fetches.get() + 1);
+                        "<p>Targeted receiver</p>".to_owned()
+                    }
+                };
+                Some(EmbeddedResponse {
+                    url: url.to_owned(), content_type: "text/html".into(), body: body.into_bytes(),
+                    refresh_header: None, default_style: None,
+                })
+            };
+            let mut children = ChildDocuments::default();
+            let render = |children: &mut ChildDocuments| {
+                children.render(
+                    1, 0, Source::Url(parent), parent, None,
+                    ScriptSettings::for_frame(true, sandbox), [320, 130], (None, None), &fetch, &|_| None,
+                ).unwrap()
+            };
+            let initial_receiver = "https://example.test/receiver";
+            let displayed = render(&mut children);
+            let sender = displayed.document.get_element_by_id("sender").unwrap();
+            let first = displayed.document.get_element_by_id("first").unwrap();
+            let second = displayed.document.get_element_by_id("second").unwrap();
+            assert_eq!(displayed.nested[&sender].url, "https://example.test/sender");
+            assert_eq!(displayed.nested[&first].url, expected.unwrap_or(initial_receiver));
+            assert_eq!(displayed.nested[&second].url, "https://example.test/second");
+            if let Some(expected) = expected {
+                let navigate_history = |children: &mut ChildDocuments, operation: &str| {
+                    children.slots.get_mut(&1).unwrap().document.with_engine(None, |engine| {
+                        engine.eval(&format!("document.getElementById('first').contentWindow.history.{operation}()")).unwrap();
+                    });
+                };
+                navigate_history(&mut children, "back");
+                assert_eq!(render(&mut children).nested[&first].url, initial_receiver);
+                navigate_history(&mut children, "forward");
+                assert_eq!(render(&mut children).nested[&first].url, expected);
+            }
+            assert_eq!(fetches.get(), usize::from(expected.is_some()));
         }
     }
 

@@ -113,7 +113,7 @@ fn interact_in_child(
                 }
                 _ => None,
             };
-            let (mut result, request, focused) =
+            let (mut result, request, named_action, focused) =
                 leaf.document.with_engine(Some(engine), |leaf_engine| {
                     let result = leaf.events.interact_at(leaf_engine, action, input_time);
                     let request = default_request(
@@ -124,7 +124,16 @@ fn interact_in_child(
                         leaf.scripts.forms_allowed,
                         context_name.as_deref(),
                     );
-                    (result, request, leaf_engine.focused_node())
+                    let named_action = request.is_none().then(|| {
+                        let (url, target) = navigation_destination(
+                            &result.effect, &leaf_engine.host, leaf.scripts.forms_allowed,
+                        )?;
+                        let target = target.filter(|name| super::nested_targets::is_other_context_name(
+                            name, context_name.as_deref(),
+                        ))?;
+                        Some(ControlAction::Navigate { request: Submission::Get { url }, target: Some(target) })
+                    }).flatten();
+                    (result, request, named_action, leaf_engine.focused_node())
                 })?;
             let mut output = leaf.take_history_output(Some(engine));
             if !route_current() {
@@ -217,6 +226,7 @@ fn interact_in_child(
                                 })
                                 .flatten()
                         } else {
+                            output.action = named_action;
                             request
                         };
                     }
@@ -326,7 +336,24 @@ fn request_for_target(
     effect: &Effect, host: &DomHost, initiator: NavigationInitiator, security_url: &str,
     forms_allowed: bool, context_name: Option<&str>, parent: bool,
 ) -> Option<NavigationRequest> {
-    let (url, target) = match effect {
+    let (url, target) = navigation_destination(effect, host, forms_allowed)?;
+    let matches_target = if parent {
+        target.as_deref().is_some_and(|target| target.eq_ignore_ascii_case("_parent"))
+    } else {
+        targets_current_context(target.as_deref(), context_name)
+    };
+    if !matches_target || !embedded::allowed_from(security_url, &url) {
+        return None;
+    }
+    Some(NavigationRequest::Load {
+        initiator: embedded::is_about_blank(&url).then_some(initiator),
+        url,
+        replace: false,
+    })
+}
+
+fn navigation_destination(effect: &Effect, host: &DomHost, forms_allowed: bool) -> Option<(String, Option<String>)> {
+    Some(match effect {
         Effect::Link(hit) | Effect::ServerMap { image: hit, .. } => {
             let doc = host.doc.borrow();
             let link = std::iter::successors(Some(*hit), |&node| doc.parent(node))
@@ -344,20 +371,6 @@ fn request_for_target(
             target,
         }) if forms_allowed => (url.clone(), target.clone()),
         _ => return None,
-    };
-    let matches_target = if parent {
-        target.as_deref().is_some_and(|target| target.eq_ignore_ascii_case("_parent"))
-    } else {
-        targets_current_context(target.as_deref(), context_name)
-    };
-    if !matches_target || !embedded::allowed_from(security_url, &url)
-    {
-        return None;
-    }
-    Some(NavigationRequest::Load {
-        initiator: embedded::is_about_blank(&url).then_some(initiator),
-        url,
-        replace: false,
     })
 }
 

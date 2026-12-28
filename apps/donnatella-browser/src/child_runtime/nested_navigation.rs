@@ -41,8 +41,13 @@ struct PendingPost {
     ticket: u64,
     token: Arc<()>,
     revision: u64,
-    source: Option<super::ParentPostSource>,
+    source: Option<PostSource>,
 }
+enum PostSource {
+    Descendant(super::ParentPostSource),
+    Sibling(super::ParentPostSource),
+}
+
 struct CompletedPost {
     node: NodeId,
     ticket: u64,
@@ -240,7 +245,21 @@ impl NestedNavigation {
                     navigation.output.action = Some(ControlAction::Navigate { request: post.request, target: None });
                 }
             }
-            let context_name = self.context_names.get(&node).cloned().flatten();
+            let sibling = navigation.output.request.is_none().then(|| {
+                let action = navigation.output.action.as_ref()?;
+                let resolve = |doc: &Document| {
+                    super::nested_targets::sibling_target(self, children, doc, node, security_url, action)
+                };
+                if let Some(engine) = agent.as_ref() {
+                    resolve(&engine.host.doc.borrow())
+                } else {
+                    resolve(document)
+                }
+            }).flatten();
+            let destination = sibling.as_ref().map_or(node, |target| target.node);
+            let destination_token = sibling.as_ref().map_or(&navigation.token, |target| &target.token);
+            let context_name = sibling.as_ref().map(|target| target.name.clone())
+                .or_else(|| self.context_names.get(&node).cloned().flatten());
             // Scripted links and GET forms may originate in a timer or job
             // instead of a native interaction. Use the same leaf policy.
             if navigation.output.request.is_none() {
@@ -286,7 +305,7 @@ impl NestedNavigation {
             }
             // A later navigation supersedes an outstanding POST response.
             if navigation.output.request.is_some() {
-                self.posts.remove(&node);
+                self.posts.remove(&destination);
             }
             if navigation.output.request.is_none() {
                 if let Some(ControlAction::Navigate {
@@ -326,17 +345,28 @@ impl NestedNavigation {
                         && embedded::allowed_from(security_url, &url)
                         && embedded::allowed_from(&child.security_url, &url)
                     {
-                        let kind = EmbeddedKind::of(document, node).expect("current embedded node");
-                        let revision = kind.revision(document, node);
+                        let kind = EmbeddedKind::of(document, destination).expect("current embedded node");
+                        let revision = kind.revision(document, destination);
+                        let source = if sibling.is_some() {
+                            let kind = EmbeddedKind::of(document, node).expect("current embedded initiator");
+                            Some(PostSource::Sibling(super::ParentPostSource {
+                                node,
+                                token: navigation.token.clone(),
+                                revision: kind.revision(document, node),
+                                security_url: child.security_url.clone(),
+                            }))
+                        } else {
+                            post_source.map(PostSource::Descendant)
+                        };
                         self.next_post = self.next_post.wrapping_add(1);
                         let ticket = self.next_post;
                         self.posts.insert(
-                            node,
+                            destination,
                             PendingPost {
                                 ticket,
-                                token: navigation.token.clone(),
+                                token: destination_token.clone(),
                                 revision,
-                                source: post_source,
+                                source,
                             },
                         );
                         let completed = self.completed_posts.clone();
@@ -358,7 +388,7 @@ impl NestedNavigation {
                                     Some(EmbeddedResponse::from_fetch(response, "text/html"))
                                 });
                             completed.lock().unwrap().push(CompletedPost {
-                                node,
+                                node: destination,
                                 ticket,
                                 response,
                             });
@@ -378,6 +408,7 @@ impl NestedNavigation {
             let Some(request) = navigation.output.request else {
                 continue;
             };
+            let node = destination;
             self.history.save_viewport_offset(node, children.slots[&node].nested_scroll_offset);
             match request {
                 NavigationRequest::Reload => {
@@ -417,7 +448,7 @@ impl NestedNavigation {
                         let activated = self.commit_same_document(
                             children,
                             node,
-                            &navigation.token,
+                            destination_token,
                             url,
                             false,
                             agent.as_deref_mut(),
@@ -428,7 +459,9 @@ impl NestedNavigation {
                         security_url,
                         url,
                         initiator,
-                        fetch,
+                        &|url| fetch(url).filter(|response| {
+                            sibling.as_ref().is_none_or(|target| target.allows(&response.url))
+                        }),
                     ) {
                         self.begin_document(node, update, entry);
                         changed = true;
@@ -448,7 +481,7 @@ impl NestedNavigation {
                         self.commit_same_document(
                             children,
                             node,
-                            &navigation.token,
+                            destination_token,
                             entry.url,
                             true,
                             agent.as_deref_mut(),
@@ -471,14 +504,30 @@ impl NestedNavigation {
             if pending.ticket != result.ticket {
                 continue;
             }
-            let Some(child) = children.slots.get_mut(&result.node) else {
+            let source_current = match &pending.source {
+                Some(PostSource::Descendant(source)) => children.slots.get_mut(&result.node)
+                    .is_some_and(|child| child.parent_post_source_is_current(source, agent.as_deref_mut())),
+                Some(PostSource::Sibling(source)) => {
+                    let current = |doc: &Document| self.current(doc, source.node)
+                        && EmbeddedKind::of(doc, source.node)
+                            .is_some_and(|kind| kind.revision(doc, source.node) == source.revision);
+                    let source_current = if let Some(engine) = agent.as_ref() {
+                        current(&engine.host.doc.borrow())
+                    } else {
+                        current(document)
+                    };
+                    source_current && children.slots.get(&source.node)
+                        .is_some_and(|child| Arc::ptr_eq(&child.token, &source.token))
+                }
+                None => true,
+            };
+            let source_security = pending.source.as_ref().map(|source| match source {
+                PostSource::Descendant(source) | PostSource::Sibling(source) => source.security_url.clone(),
+            });
+            let Some(child) = children.slots.get(&result.node) else {
                 self.posts.remove(&result.node);
                 continue;
             };
-            let source_current = pending.source.as_ref().is_none_or(|source| {
-                child.parent_post_source_is_current(source, agent.as_deref_mut())
-            });
-            let source_security = pending.source.as_ref().map(|source| source.security_url.clone());
             let current = if let Some(engine) = agent.as_ref() {
                 let doc = engine.host.doc.borrow();
                 self.current(&doc, result.node)
