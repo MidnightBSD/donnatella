@@ -616,7 +616,7 @@ fn render_embedded_document_with_base(
     paint_embedded_document(
         doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)],
         security_url, document_url, None, None, Default::default(), fetch, load,
-        &load_stylesheet, &mut nested_responses, &mut Default::default(), false, None, None,
+        &load_stylesheet, &mut nested_responses, &mut Default::default(), false, None, None, true,
     )
 }
 
@@ -687,6 +687,7 @@ pub(crate) fn paint_embedded_document(
     allow_lazy: bool,
     objects: Option<EmbeddedObjectPaint<'_>>,
     preview_wake: Option<&ObjectWake>,
+    allow_meta_refresh: bool,
 ) -> Option<EmbeddedDocument> {
     nested_responses.seen_previews.clear();
     let mut nested = NestedPaint {
@@ -699,7 +700,7 @@ pub(crate) fn paint_embedded_document(
     let result = paint_embedded_document_bounded(
         doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url,
         scroll_url, css, image_requests, scroll, fetch, load, MAX_NESTED_EMBED_DEPTH,
-        &mut nested, None, allow_lazy, objects,
+        &mut nested, None, allow_lazy, allow_meta_refresh, objects,
     );
     nested.iframes.finish_paint();
     nested_responses.preview_requests.retain(|key, _| nested_responses.seen_previews.contains(key));
@@ -762,6 +763,7 @@ fn paint_embedded_document_bounded(
     nested_paint: &mut NestedPaint<'_>,
     owner: Option<u64>,
     allow_lazy: bool,
+    allow_meta_refresh: bool,
     mut objects: Option<EmbeddedObjectPaint<'_>>,
 ) -> Option<EmbeddedDocument> {
     let document_url = doc.url.clone().unwrap_or_default();
@@ -972,7 +974,7 @@ fn paint_embedded_document_bounded(
             if let Some(child) = paint_embedded_document_bounded(
                 child_doc, source.markup.clone(), viewport, child_security, child_url,
                 None, None, Default::default(), fetch, load, depth - 1, nested_paint,
-                Some(request.id), false, None,
+                Some(request.id), false, allow_meta_refresh, None,
             ) {
                 paint.images.insert(node, child.image.clone());
                 nested.insert(node, child);
@@ -983,7 +985,7 @@ fn paint_embedded_document_bounded(
         let mut deferred = HashMap::new();
         load_nested_iframes(
             &mut paint.images, &mut nested, layout_document, &tree, &effective_base, security_url,
-            fetch, load, depth, nested_paint, owner, allow_lazy, &mut deferred,
+            fetch, load, depth, nested_paint, owner, allow_lazy, allow_meta_refresh, &mut deferred,
         );
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
     }
@@ -1011,6 +1013,28 @@ fn paint_embedded_document_bounded(
     })
 }
 
+fn load_preview_refresh(
+    target: &crate::nested_iframes::RefreshTarget,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    revalidate: bool,
+) -> Option<EmbeddedResponse> {
+    if !allowed_from(&target.security_url, &target.url) { return None; }
+    let response = if revalidate && is_http_url(&target.url) {
+        let client = donnatella_net::Client {
+            referer: Some(target.document_url.clone()),
+            max_response_bytes: Some(MAX_NESTED_RESPONSE_CACHE_BYTES),
+            revalidate: true,
+            ..crate::page_client()
+        };
+        let response = donnatella_net::fetch_http_with(&client, &target.url).ok()?;
+        if !(200..300).contains(&response.status) { return None; }
+        EmbeddedResponse::from_fetch(response, "text/html")
+    } else {
+        fetch(&target.url)?
+    };
+    allowed_from(&target.security_url, &response.url).then_some(response)
+}
+
 fn load_nested_iframes(
     images: &mut HashMap<NodeId, Image>,
     nested: &mut HashMap<NodeId, EmbeddedDocument>,
@@ -1024,6 +1048,7 @@ fn load_nested_iframes(
     nested_paint: &mut NestedPaint<'_>,
     owner: Option<u64>,
     allow_lazy: bool,
+    allow_meta_refresh: bool,
     deferred: &mut HashMap<NodeId, u64>,
 ) {
     for node in parent.get_elements_by_tag_name("iframe") {
@@ -1042,32 +1067,53 @@ fn load_nested_iframes(
         if let Some(request) = selection.deferred {
             deferred.insert(node, request);
         }
-        let Some(request) = selection.render else { continue };
+        let Some(mut request) = selection.render else { continue };
+        if let Some(target) = nested_paint.iframes.take_refresh(owner, node, request.id) {
+            let inline = request.response.is_none() && request.source.srcdoc.is_some();
+            if target.url == "about:srcdoc" && inline {
+                if let Some(replacement) = nested_paint.iframes.commit_refresh(owner, node, request.id, None) {
+                    request = replacement;
+                }
+            } else if target.url.contains('#') && target.url != target.document_url
+                && crate::fragment::same_document(&target.document_url, &target.url)
+            {
+                nested_paint.iframes.refresh_fragment(owner, node, request.id, target.url);
+            } else if let Some(response) = load_preview_refresh(&target, fetch, nested_paint.preview_wake.is_some()) {
+                if let Some(replacement) = nested_paint.iframes.commit_refresh(owner, node, request.id, Some(response)) {
+                    request = replacement;
+                }
+            }
+        }
         let child = (|| {
             let source_identity = request.source;
-            let (mut child, child_source, child_security_url) = if let Some(markup) = source_identity.srcdoc.as_deref() {
-                (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None)), Arc::<str>::from(markup), security_url.to_owned())
+            let inline = source_identity.srcdoc.as_deref().filter(|_| request.response.is_none());
+            let (mut child, child_source, child_security_url, refresh_header) = if let Some(markup) = inline {
+                (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None)), Arc::<str>::from(markup), security_url.to_owned(), None)
             } else {
-                let Some(src) = source_identity.src.as_deref() else { return None };
-                let resolved = donnatella_net::Url::parse(&source_identity.base_url).and_then(|base| base.join(src)).map(|url| url.to_string()).unwrap_or_else(|_| src.to_owned());
-                if !allowed_from(security_url, &resolved) { return None; }
-                let (response, fetched) = if let Some(cached) = nested_paint.responses.get(&resolved) {
-                    (cached.clone(), false)
+                let response = if let Some(response) = request.response {
+                    response
                 } else {
-                    let Some(response) = fetch(&resolved) else { return None };
-                    (Arc::new(response), true)
+                    let src = source_identity.src.as_deref()?;
+                    let resolved = donnatella_net::Url::parse(&source_identity.base_url)
+                        .and_then(|base| base.join(src)).map_or_else(|_| src.to_owned(), |url| url.to_string());
+                    if !allowed_from(security_url, &resolved) { return None; }
+                    if let Some(response) = nested_paint.responses.get(&resolved) {
+                        response
+                    } else {
+                        let response = Arc::new(fetch(&resolved)?);
+                        if !allowed_from(security_url, &response.url) { return None; }
+                        nested_paint.responses.insert(resolved, response.clone());
+                        response
+                    }
                 };
                 if !allowed_from(security_url, &response.url) { return None; }
-                if fetched {
-                    nested_paint.responses.insert(resolved, response.clone());
-                }
                 let decoded = response.decode_markup(&response.content_type, None, false);
                 let mut document = parse_embedded_document(
                     &decoded.text, &response.url, &response.url, &response.content_type, false, (None, None),
                 );
                 document.character_encoding = decoded.encoding;
                 document.initialize_preferred_stylesheet_set(response.default_style.clone());
-                (document, Arc::<str>::from(decoded.text), response.url.clone())
+                (document, Arc::<str>::from(decoded.text), response.url.clone(), response.refresh_header.clone())
             };
 
             if let Some(fragments) = nested_paint.iframes.fragments(owner, node, request.id) {
@@ -1087,11 +1133,19 @@ fn load_nested_iframes(
             let child_scroll_url = child.url.clone().unwrap_or_default();
             let sandbox = crate::child_runtime::ScriptSettings::for_frame(false, source_identity.sandbox.as_deref());
             let child_security_url = if sandbox.opaque_origin { "about:blank" } else { &child_security_url };
+            let allow_meta_refresh = allow_meta_refresh && sandbox.meta_refresh_allowed;
             let mut child = paint_embedded_document_bounded(
                 child, child_source, viewport, child_security_url, &child_scroll_url,
                 None, None, Default::default(), fetch, load, depth - 1, nested_paint,
-                Some(request.id), allow_lazy && source_identity.allows_scripts(), None,
+                Some(request.id), allow_lazy && source_identity.allows_scripts(), allow_meta_refresh, None,
             )?;
+            if !child.load_pending {
+                nested_paint.iframes.observe_refresh(
+                    owner, node, request.id, &child.document, child_security_url,
+                    refresh_header.as_deref(), allow_meta_refresh,
+                    inline.map(|_| source_identity.base_url.as_str()),
+                );
+            }
             child.embedding_source = Some(source_identity);
             child.static_iframe_id = Some(request.id);
             Some(child)
@@ -2350,7 +2404,7 @@ mod tests {
         let frame = paint_embedded_document(
             doc, Arc::from(source), [100, 100], url, url, None, None, Default::default(),
             &fetch, &|url| panic!("stylesheet loaded as paint resource: {url}"),
-            &load_stylesheet, &mut Default::default(), &mut Default::default(), false, None, None,
+            &load_stylesheet, &mut Default::default(), &mut Default::default(), false, None, None, true,
         ).unwrap();
         let pixels = &frame.nested[&iframe].image.rgba;
         for expected in [[17, 225, 50, 255], [17, 34, 238, 255]] {
@@ -2387,7 +2441,7 @@ mod tests {
             let frame = paint_embedded_document(
                 doc.clone(), Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
                 None, None, Default::default(), &fetch, &|_| None, &|_, _| None,
-                &mut responses, &mut iframes, false, None, None,
+                &mut responses, &mut iframes, false, None, None, true,
             ).expect("static preview renders");
             let inner = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
             assert!(!inner.document.scripting_enabled);
@@ -2478,7 +2532,7 @@ mod tests {
         };
         let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
-            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, None,
+            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, true, None,
         ).expect("budgeted preview renders");
         assert!(!preview.paint.loaded_objects.contains(&object));
         assert!(preview.nested.is_empty());
@@ -2510,7 +2564,7 @@ mod tests {
         };
         let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
-            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, None,
+            None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, true, None,
         ).expect("budgeted preview renders");
         assert!(!preview.paint.loaded_objects.contains(&object));
         assert!(!preview.paint.images.contains_key(&object));

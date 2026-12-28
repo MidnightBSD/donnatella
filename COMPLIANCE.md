@@ -43,8 +43,8 @@ or test-run logs; git history and commit messages hold those.
 
 ### Meta refresh and `Refresh` header
 
-- Works for tabs and live child documents (first valid directive; replaces the history entry). Ignored in shadow roots and script-blocking sandboxes (header still applies).
-- Gaps: parser-time ordering against scripts, legacy non-ASCII header URL bytes, embedded-refresh referrer behavior; static nested iframe previews have no refresh timer.
+- Tabs and live child documents honor the first valid refresh directive and replace the history entry. Retained static iframe previews also honor meta and HTTP refresh, including URL-less `srcdoc` refresh, within the current preview. Meta refresh is ignored in shadow roots and script-blocking sandboxes. HTTP Refresh still applies in those sandboxes.
+- Gaps: parser-time ordering against scripts, legacy non-ASCII header URL bytes, and embedded-refresh referrer behavior. Standalone previews without a browser worker have no refresh timer.
 
 ### Stylesheet elements
 
@@ -174,7 +174,7 @@ Gaps:
 
 Gaps:
 
-- Iframes nested inside a child document are static renderings: no scripts, controls, history, refresh timers, or cross-document/named-target navigation (fragment links work). Limits: 8 levels, 128 documents, 16 million pixels; response cache 128 entries / 16 MiB.
+- Iframes nested inside a child document are static renderings: no scripts, controls, history, or link navigation between documents or named targets. Fragment links and declarative refresh work. Limits: 8 levels, 128 documents, 16 million pixels; response cache 128 entries / 16 MiB.
 - No live navigation of nested iframes, and no `javascript:` URL frame navigation.
 - Script access to pending lazy contexts and the full asynchronous navigation lifecycle are incomplete.
 - Keyboard events in children lack full release timing.

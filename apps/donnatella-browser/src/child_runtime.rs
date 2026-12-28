@@ -770,6 +770,7 @@ impl ChildDocuments {
                 return Some(Duration::ZERO);
             }
             let pending_post = child.nested_navigation.post_pending().then_some(Duration::from_millis(20));
+            let preview_refresh = child.nested_iframes.next_refresh_delay();
             child.document.with_engine(agent.as_deref_mut(), |engine| {
                 if engine.host.dirty.get() || engine.has_pending_child_navigation() {
                     return Some(Duration::ZERO);
@@ -777,8 +778,8 @@ impl ChildDocuments {
                 let next_frame = engine.has_animation_frames().then_some(Duration::from_millis(16));
                 let current = engine.next_timer_delay();
                 let nested = child.embedded_objects.next_timer_delay(Some(engine));
-                current.into_iter().chain(next_frame).chain(nested).chain(pending_post).min()
-            }).unwrap_or_else(|| child.static_refresh.next_delay().into_iter().chain(pending_post).min())
+                current.into_iter().chain(next_frame).chain(nested).chain(pending_post).chain(preview_refresh).min()
+            }).unwrap_or_else(|| child.static_refresh.next_delay().into_iter().chain(pending_post).chain(preview_refresh).min())
         }).min()
     }
 
@@ -788,7 +789,8 @@ impl ChildDocuments {
         let dpr = self.dpr.unwrap_or(1.0);
         for child in self.slots.values_mut() {
             dirty |= child.pending_repaint || child.nested_navigation.post_completed()
-                || child.nested_navigation.has_parent_request() || child.events.script_actions.has_navigation();
+                || child.nested_navigation.has_parent_request() || child.events.script_actions.has_navigation()
+                || child.nested_iframes.next_refresh_delay().is_some_and(|delay| delay.is_zero());
             dirty |= child.document.with_engine(agent.as_deref_mut(), |engine| {
                 let _ = engine.pump_animation_frame();
                 if images.is_none() {
@@ -1324,6 +1326,7 @@ impl ChildDocuments {
             child.scripts.enabled && images.is_some(),
             Some(embedded::EmbeddedObjectPaint { resources: objects, render: &mut render_object }),
             preview_wake.as_ref(),
+            scripts.meta_refresh_allowed,
         )?;
         if child.key.nested_context {
             child.nested_scroll_offset = Some(snapshot.viewport_offset());
