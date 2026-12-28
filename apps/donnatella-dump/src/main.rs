@@ -72,6 +72,114 @@ fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
     donnatella_net::fetch_with(&client, &url).ok()
 }
 
+/// The live documents of the page's frames, so scripts can reach them.
+#[derive(Default)]
+struct Frames {
+    seen: std::collections::HashSet<(donnatella_dom::NodeId, u64, Option<String>, Option<String>)>,
+    realms: Vec<donnatella_js::DocumentRealm>,
+}
+
+impl Frames {
+    /// Load the document of every frame not loaded yet and fire its `load`.
+    /// Returns how many there were.
+    fn load(&mut self, engine: &mut donnatella_js::JsEngine, page_url: &str) -> usize {
+        let pending: Vec<_> = {
+            let doc = engine.host.doc.borrow();
+            doc.get_elements_by_tag_name("iframe").into_iter()
+                .chain(doc.get_elements_by_tag_name("frame"))
+                .filter(|&node| doc.is_frame_element(node))
+                .map(|node| (
+                    node,
+                    doc.frame_connection_epoch(node),
+                    doc.get_attribute(node, "src").map(str::to_owned),
+                    doc.get_attribute(node, "srcdoc").map(str::to_owned),
+                ))
+                .filter(|frame| !self.seen.contains(frame))
+                .collect()
+        };
+        for (node, epoch, src, srcdoc) in &pending {
+            let (node, epoch) = (*node, *epoch);
+            // a page that keeps adding frames must still end
+            if self.seen.len() >= 64 || !self.seen.insert((node, epoch, src.clone(), srcdoc.clone())) {
+                continue;
+            }
+            let target = src.as_deref().filter(|src| !src.is_empty() && *src != "about:blank").and_then(|src| {
+                donnatella_net::Url::parse(page_url).and_then(|base| base.join(src)).ok()
+            });
+            let document = if let Some(markup) = srcdoc {
+                let mut doc = donnatella_html::parse(markup);
+                doc.url = Some("about:srcdoc".into());
+                doc.inherited_base_url = Some(page_url.to_string());
+                Some(doc)
+            } else {
+                target.map(|url| url.to_string()).and_then(|url| {
+                    // only the page's own origin, as scripts may reach into it
+                    let base = donnatella_net::Url::parse(page_url).ok()?;
+                    if !base.same_http_origin(&donnatella_net::Url::parse(&url).ok()?) {
+                        return None;
+                    }
+                    let response = fetch_for_page(page_url, &url)?;
+                    let xml = response.headers.iter().any(|(name, value)| {
+                        name.eq_ignore_ascii_case("content-type") && value.contains("xml")
+                    });
+                    let text = String::from_utf8_lossy(&response.body);
+                    let mut doc = if xml {
+                        donnatella_xml::parse(&text).ok()?
+                    } else {
+                        donnatella_html::parse(&text)
+                    };
+                    doc.url = Some(url);
+                    Some(doc)
+                })
+            };
+            if let Some(document) = document {
+                let base = document.url.clone().filter(|url| url != "about:srcdoc")
+                    .unwrap_or_else(|| page_url.to_string());
+                let loader: donnatella_js::Loader = Rc::new(move |url: &str| {
+                    let url = donnatella_net::Url::parse(&base).and_then(|base| base.join(url)).ok()?.to_string();
+                    fetch_for_page(&base, &url).filter(|response| (200..300).contains(&response.status))
+                        .map(|response| response.body)
+                });
+                let window = engine.take_initial_frame(node, epoch).ok().flatten()
+                    .and_then(|initial| initial.document.window_proxy().cloned());
+                let origin = engine.origin().clone();
+                if let Ok(mut realm) = engine.create_window_document_realm(document, Some(loader), false, Some(&origin), window) {
+                    engine.set_frame_document(node, Some(&realm));
+                    engine.with_document(&mut realm, |engine| {
+                        engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
+                            cookies: Some(store()),
+                            ..Default::default()
+                        }));
+                        let _ = engine.run_document_scripts();
+                        let _ = engine.pump_timers_until_quiet(50);
+                        let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
+                        let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
+                    });
+                    self.realms.push(realm);
+                }
+            }
+            let _ = engine.dispatch_ui_event(node, donnatella_js::UiEvent { kind: "load", bubbles: false, cancelable: false });
+        }
+        pending.len()
+    }
+
+    /// Run due timers in every frame; returns how long until the next one.
+    fn pump(&mut self, engine: &mut donnatella_js::JsEngine) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        for realm in &mut self.realms {
+            let delay = engine.with_document(realm, |engine| {
+                let _ = engine.pump_timers();
+                engine.next_timer_delay()
+            });
+            next = match (next, delay) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        next
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut mode = None;
@@ -234,6 +342,7 @@ fn main() -> ExitCode {
     let mut canvas_bitmaps = Vec::new();
     let mut scripted_css = None;
     if run_scripts && scripting {
+        let mut frames = Frames::default();
         // run inline + external <script> elements (external resolved against --url)
         let page_url = doc.url.clone().unwrap_or_default();
         let stylesheet_page_url = page_url.clone();
@@ -271,6 +380,8 @@ fn main() -> ExitCode {
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
+        let frame_base = engine.host.doc.borrow().url.clone().unwrap_or_default();
+        frames.load(&mut engine, &frame_base);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_animation_frame();
@@ -292,8 +403,14 @@ fn main() -> ExitCode {
                 let _ = engine.pump_animation_frame();
                 let _ = engine.pump_image_tasks(viewport, &load_image);
                 let _ = engine.pump_stylesheet_tasks();
-                match engine.next_timer_delay() {
-                    None if !engine.has_animation_frames() => break,
+                let added = frames.load(&mut engine, &frame_base);
+                let in_frames = frames.pump(&mut engine);
+                let delay = match (engine.next_timer_delay(), in_frames) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match delay {
+                    None if !engine.has_animation_frames() && added == 0 => break,
                     delay => std::thread::sleep(delay.unwrap_or_default().min(Duration::from_millis(4))),
                 }
             }
