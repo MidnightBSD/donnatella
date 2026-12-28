@@ -1094,7 +1094,9 @@ fn paint_embedded_document_bounded(
             let viewport = [width, height].map(|dimension| dimension.ceil().clamp(1.0, 4096.0) as u32);
             let ObjectDocumentSource::Loaded(source) = object.source else { continue };
             let child_url = source.document.url.as_deref().unwrap_or("about:blank");
-            let child_security = if is_about_blank(child_url) { security_url } else { child_url };
+            // an object inside a sandboxed preview stays sandboxed
+            let child_security = if preview_policy.opaque_origin { "about:blank" }
+                else if is_about_blank(child_url) { security_url } else { child_url };
             let child_identity = NestedSource {
                 src: Some(child_url.to_owned()), srcdoc: None,
                 base_url: effective_base.clone(), sandbox: None,
@@ -2987,6 +2989,43 @@ mod tests {
         assert!(!preview.paint.loaded_objects.contains(&object));
         assert!(!preview.paint.images.contains_key(&object));
         assert_eq!(nested.budget.pixels, 0);
+    }
+
+    #[test]
+    fn sandboxed_previews_load_images_without_a_referrer() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let length = stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            String::from_utf8_lossy(&request[..length]).to_ascii_lowercase()
+        });
+        let mut doc = donnatella_html::parse(&format!("<img src='{origin}/x.png'>"));
+        // what an <object> in a sandboxed frame looks like: an address of its own
+        doc.url = Some(format!("{origin}/private"));
+        let client = donnatella_net::Client::default();
+        let mut responses = NestedResponseCache::default();
+        let mut iframes = crate::nested_iframes::NestedIframes::default();
+        let mut nested = NestedPaint {
+            budget: NestedBudget { remaining: 1, pixels: 100 },
+            responses: &mut responses,
+            iframes: &mut iframes,
+            load_stylesheet: &|_, _| None,
+            image_client: Some(&client),
+            preview_wake: None,
+        };
+        paint_embedded_document_bounded(
+            doc, Arc::from(""), [80,80], 1.0, &origin, &origin,
+            None, None, Default::default(), &|_| None, &|_| None, 0, &mut nested, None, false,
+            PreviewPolicy { opaque_origin: true, ..Default::default() }, None,
+        );
+        let request = server.join().unwrap();
+        assert!(request.starts_with("get /x.png"), "{request}");
+        assert!(!request.contains("referer:"), "{request}");
     }
 
     #[test]
