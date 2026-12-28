@@ -4895,8 +4895,15 @@ fn loc_set_hash(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
         // Script can read the new hash and query :target before returning to
         // the event loop. The browser records history and handles scrolling.
         doc.set_url(Some(url.clone()));
+        let revealed = doc.reveal_fragment_details();
+        drop(doc);
         *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load { url, replace: false, initiator });
         cap.host.mark_dirty();
+        if let Some(target) = revealed {
+            // A callback in the next animation frame can run before the
+            // frontend presents the same-document navigation.
+            cap.host.scroll_into_view(target, [crate::scroll::Alignment::Nearest, crate::scroll::Alignment::Start], false);
+        }
     }
     Ok(JsValue::undefined())
 }

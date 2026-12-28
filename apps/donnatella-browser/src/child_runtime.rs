@@ -351,6 +351,11 @@ impl Child {
         if let Some(initiator) = &key.blank_initiator {
             document.inherited_base_url = Some(initiator.base_url.clone());
         }
+        // A history state edit can change the URL without navigating to its
+        // fragment. An actual response's initial fragment reveals its target.
+        if !matches!(source, Source::History(entry) if document.url != entry.response.document.url) {
+            document.reveal_fragment_details();
+        }
         let initial = if let (Some(engine), Some(connection)) = (agent.as_deref_mut(), key.frame_connection) {
             engine.take_initial_frame(node, connection).ok().flatten()
         } else {
@@ -1075,10 +1080,11 @@ impl ChildDocuments {
                         doc.url = Some(new_url.clone());
                     }
                 }
-                (declaration.is_some(), declaration)
+                let revealed = activate && crate::fragment::reveal_details(doc, new_url);
+                (revealed || declaration.is_some(), declaration)
             }
             ChildDocument::Scripted(runtime) => runtime.with_engine(agent, |engine| {
-                let declaration = {
+                let (declaration, revealed) = {
                     let mut doc = engine.host.doc.borrow_mut();
                     let declaration = activate
                         .then(|| crate::fragment::activate_declared_object(&mut doc, new_url))
@@ -1091,9 +1097,13 @@ impl ChildDocuments {
                             doc.url = Some(new_url.clone());
                         }
                     }
-                    declaration
+                    let revealed = activate && crate::fragment::reveal_details(&mut doc, new_url);
+                    (declaration, revealed)
                 };
-                if same_url && !change.traversal && declaration.is_none() {
+                if revealed {
+                    engine.host.mark_dirty();
+                }
+                if same_url && !change.traversal && declaration.is_none() && !revealed {
                     return (false, None);
                 }
                 if !change.new_document {

@@ -32,6 +32,12 @@ pub(crate) fn activate_declared_object(doc: &mut Document, url: &str) -> Option<
     doc.activate_object_declaration(node).then_some(node)
 }
 
+pub(crate) fn reveal_details(doc: &mut Document, url: &str) -> bool {
+    let Some((_, fragment)) = url.split_once('#') else { return false };
+    let Some(IndicatedPart::Element(target)) = doc.indicated_part(fragment) else { return false };
+    doc.reveal_details_ancestors(target)
+}
+
 /// Apply a tab's committed fragment navigation to its live document.
 pub(crate) fn commit_tab_fragment(
     engine: &mut donnatella_js::JsEngine,
@@ -41,7 +47,7 @@ pub(crate) fn commit_tab_fragment(
     restored_viewport: Option<[f64; 2]>,
     restored_regions: Option<(&crate::history_regions::ScrollRegions, u64)>,
 ) -> Option<NodeId> {
-    let declaration = {
+    let (declaration, revealed) = {
         let mut doc = engine.host.doc.borrow_mut();
         let declaration = if traversal {
             None
@@ -50,8 +56,12 @@ pub(crate) fn commit_tab_fragment(
                 .map(|node| (node, doc.object_resource_revision(node)))
         };
         doc.set_url(Some(url.to_owned()));
-        declaration
+        let revealed = !traversal && doc.reveal_fragment_details().is_some();
+        (declaration, revealed)
     };
+    if revealed {
+        engine.host.mark_dirty();
+    }
     if traversal {
         let _ = engine.dispatch_popstate();
     }
@@ -147,6 +157,37 @@ mod tests {
         let actual = doc.get_attribute(doc.body().unwrap(), "data-events").unwrap();
         assert_eq!(actual,
             format!("{base}|{target}|{target}|true|true|true;pop:;{target}|{base}|{base}|true|true|false"));
+    }
+
+    #[test]
+    fn fragment_reveals_nested_details_except_through_the_first_summary() {
+        let mut doc = donnatella_html::parse(
+            "<details id=outer><summary><span id=outer-summary>Outer</span></summary>
+             <details id=inner><summary><span id=inner-summary>Inner</span></summary>
+             <summary id=content>Second summary is content</summary></details></details>",
+        );
+        doc.set_url(Some("https://example.test/".into()));
+        let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            const outer = document.getElementById("outer");
+            const inner = document.getElementById("inner");
+            let events = [];
+            addEventListener("hashchange", () => events.push([location.hash, outer.open, inner.open].join(":")));
+            for (const d of [inner, outer]) {
+                d.addEventListener("toggle", e => events.push([d.id, e.oldState, e.newState, e.isTrusted].join(":")));
+            }
+        "#).unwrap();
+        let base = "https://example.test/";
+        let outer_summary = format!("{base}#outer-summary");
+        let inner_summary = format!("{base}#inner-summary");
+        let content = format!("{base}#content");
+        commit_tab_fragment(&mut engine, base, &outer_summary, false, None, None);
+        commit_tab_fragment(&mut engine, &outer_summary, &inner_summary, false, None, None);
+        commit_tab_fragment(&mut engine, &inner_summary, &content, false, None, None);
+        crate::page_runtime::LiveForms::default().apply(&mut engine, &crate::form_state::FormState::default());
+        engine.pump_timers().unwrap();
+        let events = engine.eval("events.join(',')").unwrap().as_string().unwrap().to_std_string_escaped();
+        assert_eq!(events, "#outer-summary:false:false,#inner-summary:true:false,#content:true:true,outer:closed:open:true,inner:closed:open:true");
     }
 
     #[test]

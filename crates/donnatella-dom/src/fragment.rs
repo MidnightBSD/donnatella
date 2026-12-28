@@ -30,6 +30,12 @@ impl Document {
         self.fragment_target
     }
 
+    /// Reveal the disclosure ancestors of the currently indicated fragment.
+    pub fn reveal_fragment_details(&mut self) -> Option<NodeId> {
+        let target = self.fragment_target?;
+        self.reveal_details_ancestors(target).then_some(target)
+    }
+
     /// Select an HTML fragment's indicated part, preferring exact IDs to names.
     pub fn indicated_part(&self, fragment: &str) -> Option<IndicatedPart> {
         if fragment.is_empty() {

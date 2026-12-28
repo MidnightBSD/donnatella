@@ -2444,6 +2444,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             doc.take_details_toggles();
         } else {
             forms.apply_disclosures(&mut doc);
+            doc.reveal_fragment_details();
         }
         eprintln!("[donnatella] render tab={} phase=parsed", tab_id);
 

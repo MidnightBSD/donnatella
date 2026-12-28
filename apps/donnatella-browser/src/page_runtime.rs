@@ -564,9 +564,7 @@ impl LiveForms {
                     }
                 }
             }
-            delta.apply(&mut doc);
-            // applying set attributes directly; queue only the user's toggles
-            doc.take_details_toggles();
+            doc.apply_without_details_toggle_tasks(|doc| delta.apply(doc));
             for (path, old, new, revision) in &forms.pending_disclosure_toggles {
                 if self.toggles.insert(*revision) {
                     if let Some(node) = path_to_node(&doc, path).filter(|&node| doc.is_html_element(node, "details")) {

@@ -20,6 +20,15 @@ impl Document {
         details.into()
     }
 
+    /// Apply reconstructed disclosure state while preserving live queued events.
+    pub fn apply_without_details_toggle_tasks(&mut self, apply: impl FnOnce(&mut Self)) {
+        let mut pending = std::mem::take(&mut self.pending_toggle_tasks);
+        apply(self);
+        self.take_details_toggles();
+        pending.append(&mut self.pending_toggle_tasks);
+        self.pending_toggle_tasks = pending;
+    }
+
     pub fn pending_toggle_count(&self) -> usize {
         self.pending_toggle_tasks.len()
     }
@@ -55,6 +64,32 @@ impl Document {
                 self.set_attribute(details, "open", "");
             }
         }
+    }
+
+    /// Reveal the closed disclosures that hide a flat-tree descendant.
+    /// A disclosure's first summary and its descendants stay visible when closed.
+    pub fn reveal_details_ancestors(&mut self, target: NodeId) -> bool {
+        let mut hidden_by = Vec::new();
+        let mut child = target;
+        while let Some(parent) = self.flat_parent(child) {
+            if self.is_html_element(parent, "details") && !self.has_attribute(parent, "open")
+                && self.details_summary(parent) != Some(child)
+            {
+                hidden_by.push(parent);
+            }
+            child = parent;
+        }
+        let mut changed = false;
+        for details in hidden_by {
+            if !self.is_connected(details) || self.has_attribute(details, "open") {
+                break;
+            }
+            // Use the element's regular attribute steps for named groups and
+            // the queued toggle event.
+            self.set_attribute(details, "open", "");
+            changed = true;
+        }
+        changed
     }
 
     fn open_details_group(&self, details: NodeId) -> Option<&str> {

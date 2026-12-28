@@ -70,6 +70,7 @@ or test-run logs; git history and commit messages hold those.
 
 #### `details` / `summary`
 - Click and keyboard activation, named groups, `open`/`name`, `toggle` events (`ToggleEvent`), `::details-content`.
+- A direct fragment navigation or initial URL fragment opens closed `details` ancestors before scrolling in live documents. Targets within the first `summary` preserve that disclosure’s state.
 - CSSOM exposes the live style of `::details-content` and its generated `::before` and `::after` boxes, including the visibility change when `open` changes.
 
 #### `dialog`
