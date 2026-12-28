@@ -1393,8 +1393,8 @@ fn dom_selectors(text: &str) -> Vec<donnatella_css::Selector> {
 fn selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
     let text = required_string(args, ctx)?;
     // valid selectors the parser does not know yet match nothing instead
-    const UNSUPPORTED: [&str; 12] = [
-        ":has(", ":focus-", ":scope", ":host", ":fullscreen", ":-webkit-", ":-moz-",
+    const UNSUPPORTED: [&str; 11] = [
+        ":focus-", ":scope", ":host", ":fullscreen", ":-webkit-", ":-moz-",
         "::-webkit-", "::-moz-", "::placeholder", "::part(", "::slotted(",
     ];
     if donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(&text)).is_err()

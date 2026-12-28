@@ -356,7 +356,7 @@ Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRe
 
 | Area | Supported | Gaps and deviations |
 |---|---|---|
-| Selectors | `:not()`, `:is()`, `:where()`, `::before`/`::after`, `::marker`, `:dir()`, `:link`; each element ranks a selector list by its most specific match | `:has()` is rejected. `:hover`, `:active`, `:focus`, `:visited` parse but never match in documents. `::first-line` and `::first-letter` parse but have no effect. |
+| Selectors | `:not()`, `:is()`, `:where()`, `:has()` with descendant, child, and sibling relations, `::before`/`::after`, `::marker`, `:dir()`, `:link`; each element ranks a selector list by its most specific match | `:hover`, `:active`, `:focus`, `:visited` parse but never match in documents. `::first-line` and `::first-letter` parse but have no effect. |
 | At-rules | `@import` (each sheet resolves against its own URL), `@media` (`not`/`only`/`and`, range syntax, `all`/`screen`, width, height, orientation, `device-*`), `@supports`, `@container` size queries, `@font-face` | No `@keyframes`/CSS animations or transitions, no `@page`. `@layer` blocks apply without layer ordering. Container query units are unsupported. |
 | Custom properties | Case-sensitive names, inheritance, nested fallbacks, cycle detection; an unresolvable `var()` is invalid at computed-value time | No `@property`, no `var()` in `@media`/`@supports` preludes, no animation of custom properties. |
 | Lengths | `px`, `em`, `rem`, `ex`, `pt`, `pc`, `in`, `cm`, `mm`, `%`, `vw`/`vh`/`vmin`/`vmax`, `calc()`/`min()`/`max()`/`clamp()` | No `ch` or `lh`. Unitless lengths parse as px in every mode, not only quirks. |

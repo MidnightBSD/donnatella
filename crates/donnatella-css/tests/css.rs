@@ -298,6 +298,62 @@ fn match_sibling_combinators() {
     assert!(selector_matches(&d, span, &sel("p ~ span"), &state));
 }
 
+#[test]
+fn relational_selector_combinators_are_anchored_to_the_subject() {
+    let d = doc(r#"
+        <article><div id=subject>
+          <section><span class=inside></span></section>
+          <b class=child></b>
+        </div>text<!-- comment --><aside><em class=near></em></aside><footer></footer></article>
+    "#);
+    let subject = d.get_element_by_id("subject").unwrap();
+    let matches = |text| {
+        let selectors = parse_selector_list(&Tokenizer::tokenize(text)).unwrap();
+        selector_matches(&d, subject, &selectors, &PseudoState::default())
+    };
+    for selector in [
+        ":has(.inside)", ":has(> section .inside)", ":has(> .child)", ":has(+ aside > .near)",
+        ":has(~ footer)", ":has(+ aside + footer)", ":has(.missing, ~ footer)",
+        ":has(:is(:has(*), .inside))", ":not(:has(+ footer))",
+    ] {
+        assert!(matches(selector), "{selector}");
+    }
+    for selector in [
+        ":has(article .inside)", ":has(> .inside)", ":has(+ footer)", ":has(.near)",
+        ":has(~ footer + aside)", ":has(:where(:has(*)))",
+    ] {
+        assert!(!matches(selector), "{selector}");
+    }
+}
+
+#[test]
+fn relational_selectors_use_maximum_specificity_and_reject_invalid_arguments() {
+    let parse = |text| parse_selector_list(&Tokenizer::tokenize(text));
+    let selector = parse("article:has(> #preferred, .result)").unwrap();
+    assert_eq!(selector[0].specificity(), Specificity { a: 1, b: 0, c: 1 });
+    let selector = parse(":has(.result, :where(#preferred))").unwrap();
+    assert_eq!(selector[0].specificity(), Specificity { a: 0, b: 1, c: 0 });
+    for invalid in [
+        ":has()", ":has(>)", ":has(> + span)", ":has(div,)", ":has(div, 123)", ":has(:has(*))",
+        ":has(:not(:has(*)))", ":has(::before)", ":has(:after)", ":has(:not(::before))",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn relational_selector_cascade_reflects_live_select_picker_state() {
+    let mut d = doc("<div id=parent class=parent><select id=menu><option>One</option></select></div>");
+    let parent = d.get_element_by_id("parent").unwrap();
+    let menu = d.get_element_by_id("menu").unwrap();
+    let css = ".parent:has(> select:open, > #other) { color: green } .parent { color: black }";
+    assert_eq!(compute_styles(&d, css)[&parent].get("color"), Some("black"));
+    assert!(d.show_select_picker(menu));
+    assert_eq!(compute_styles(&d, css)[&parent].get("color"), Some("green"));
+    assert_eq!(d.hide_select_picker(), Some(menu));
+    assert_eq!(compute_styles(&d, css)[&parent].get("color"), Some("black"));
+}
+
 // ---- cascade ---------------------------------------------------------------------
 
 #[test]

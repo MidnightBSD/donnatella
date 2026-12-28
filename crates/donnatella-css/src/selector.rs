@@ -7,7 +7,7 @@
 //! pseudo-classes (`:first-child`, `:last-child`, `:only-child`,
 //! `:nth-child()`, `:nth-last-child()`, `:first-of-type`, `:last-of-type`,
 //! `:only-of-type`, `:nth-of-type()`, `:empty`, `:root`, `:dir()`, `:not()`,
-//! `:is()`/`:where()`, `:hover`, `:active`, `:focus`, `:link`, `:visited`,
+//! `:is()`/`:where()`, `:has()`, `:hover`, `:active`, `:focus`, `:link`, `:visited`,
 //! `:checked`, `:disabled`, `:enabled`) and pseudo-elements (`::before`,
 //! `::after`, `::first-line`, `::first-letter` — parsed, matched as the
 //! originating element for now).
@@ -89,6 +89,7 @@ pub enum PseudoClass {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
+    Has(Vec<RelativeSelector>),
     Host(Option<Box<Compound>>),
     Hover,
     Active,
@@ -152,6 +153,7 @@ impl Selector {
             PseudoClass::Is(selectors) | PseudoClass::Where(selectors) | PseudoClass::Not(selectors) => {
                 selectors.iter().any(Self::uses_cue_timing)
             }
+            PseudoClass::Has(selectors) => selectors.iter().any(|relative| relative.selector.uses_cue_timing()),
             _ => false,
         })
     }
@@ -175,6 +177,13 @@ pub struct Selector {
     /// compounds[i+1]
     pub compounds: Vec<Compound>,
     pub combinators: Vec<Combinator>,
+}
+
+/// A selector anchored at an element by an explicit or implicit combinator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelativeSelector {
+    leading: Combinator,
+    selector: Selector,
 }
 
 /// (a, b, c) specificity per CSS spec.
@@ -203,6 +212,7 @@ struct SelParser<'a> {
     tokens: &'a [Token],
     pos: usize,
     cue_context: bool,
+    inside_has: bool,
 }
 
 impl<'a> SelParser<'a> {
@@ -228,18 +238,51 @@ impl<'a> SelParser<'a> {
 
 /// Parse a selector list from prelude tokens.
 pub fn parse_selector_list(tokens: &[Token]) -> Result<Vec<Selector>, SelectorError> {
-    parse_selectors(tokens, false)
+    parse_selectors(tokens, false, false)
 }
 
-fn parse_selectors(tokens: &[Token], cue_context: bool) -> Result<Vec<Selector>, SelectorError> {
-    let mut p = SelParser { tokens, pos: 0, cue_context };
+fn parse_selectors(tokens: &[Token], cue_context: bool, inside_has: bool) -> Result<Vec<Selector>, SelectorError> {
+    parse_selector_items(SelParser { tokens, pos: 0, cue_context, inside_has }, parse_selector)
+}
+
+/// Ignore invalid branches of :is() and :where().
+fn parse_forgiving_selectors(tokens: &[Token], cue_context: bool, inside_has: bool) -> Vec<Selector> {
+    let mut depth = 0usize;
+    tokens.split(|token| match token {
+        Token::Function(_) | Token::Delim('(' | '[') => {
+            depth += 1;
+            false
+        }
+        Token::Delim(')' | ']') => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        Token::Delim(',') => depth == 0,
+        _ => false,
+    }).filter_map(|branch| {
+        let mut selectors = parse_selectors(branch, cue_context, inside_has).ok()?;
+        (selectors.len() == 1).then(|| selectors.remove(0))
+    }).collect()
+}
+
+fn parse_relative_selectors(tokens: &[Token], cue_context: bool) -> Result<Vec<RelativeSelector>, SelectorError> {
+    parse_selector_items(SelParser { tokens, pos: 0, cue_context, inside_has: true }, |p| {
+        let leading = parse_combinator(p).unwrap_or(Combinator::Descendant);
+        let selector = parse_selector(p)?;
+        Ok(RelativeSelector { leading, selector })
+    })
+}
+
+fn parse_selector_items<T>(
+    mut p: SelParser<'_>, mut parse: impl FnMut(&mut SelParser<'_>) -> Result<T, SelectorError>,
+) -> Result<Vec<T>, SelectorError> {
     let mut sels = Vec::new();
     loop {
         p.skip_ws();
         if p.peek().is_none() {
             break;
         }
-        sels.push(parse_selector(&mut p)?);
+        sels.push(parse(&mut p)?);
         p.skip_ws();
         match p.peek() {
             Some(Token::Delim(',')) => {
@@ -259,6 +302,17 @@ fn parse_selectors(tokens: &[Token], cue_context: bool) -> Result<Vec<Selector>,
     Ok(sels)
 }
 
+fn parse_combinator(p: &mut SelParser) -> Option<Combinator> {
+    let combinator = match p.peek() {
+        Some(Token::Delim('>')) => Combinator::Child,
+        Some(Token::Delim('+')) => Combinator::NextSibling,
+        Some(Token::Delim('~')) => Combinator::LaterSibling,
+        _ => return None,
+    };
+    p.bump();
+    Some(combinator)
+}
+
 fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
     let mut compounds = Vec::new();
     let mut combinators = Vec::new();
@@ -275,12 +329,7 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
             None | Some(Token::Eof) => break,
             Some(Token::Delim(',')) => break,
             Some(Token::Delim('>')) | Some(Token::Delim('+')) | Some(Token::Delim('~')) => {
-                let c = match p.bump() {
-                    Some(Token::Delim('>')) => Combinator::Child,
-                    Some(Token::Delim('+')) => Combinator::NextSibling,
-                    Some(Token::Delim('~')) => Combinator::LaterSibling,
-                    _ => unreachable!(),
-                };
+                let c = parse_combinator(p).expect("explicit combinator");
                 // a combinator stands between two compounds
                 if compounds.is_empty() || pending_combinator.is_some() {
                     return Err(SelectorError("misplaced combinator".into()));
@@ -371,13 +420,16 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
             Some(Token::Delim(':')) => {
                 p.bump();
                 if matches!(p.peek(), Some(Token::Delim(':'))) {
+                    if p.inside_has {
+                        return Err(SelectorError("pseudo-elements are not allowed inside :has()".into()));
+                    }
                     p.bump();
                     if matches!(p.peek(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("slotted")) {
                         if c.slotted.is_some() || c.pseudo_element.is_some() {
                             return Err(SelectorError("invalid ::slotted() chain".into()));
                         }
                         p.bump();
-                        c.slotted = Some(Box::new(parse_shadow_selector_argument(&consume_function_args(p))?));
+                        c.slotted = Some(Box::new(parse_shadow_selector_argument(&consume_function_args(p), false)?));
                         any = true;
                         continue;
                     }
@@ -425,6 +477,9 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                     if let Some(Token::Ident(name)) = p.peek() {
                         match name.to_ascii_lowercase().as_str() {
                             "before" | "after" | "first-line" | "first-letter" => {
+                                if p.inside_has {
+                                    return Err(SelectorError("pseudo-elements are not allowed inside :has()".into()));
+                                }
                                 if c.pseudo_element.as_ref().is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton | PseudoElement::Checkmark | PseudoElement::SelectPicker | PseudoElement::PickerIcon | PseudoElement::Placeholder) || pe.is_details_content()) {
                                     return Err(SelectorError("invalid pseudo-element chain".into()));
                                 }
@@ -544,7 +599,7 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
 /// Parse CSSOM's pseudo-element argument without accepting a full selector.
 pub fn parse_pseudo_element_selector(value: &str) -> Option<PseudoElement> {
     let tokens = crate::Tokenizer::tokenize(value);
-    let mut p = SelParser { tokens: &tokens, pos: 0, cue_context: false };
+    let mut p = SelParser { tokens: &tokens, pos: 0, cue_context: false, inside_has: false };
     if !matches!(p.bump(), Some(Token::Delim(':'))) {
         return None;
     }
@@ -613,10 +668,9 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         t => return Err(SelectorError(format!("expected pseudo-class, got {:?}", t))),
     };
     if let Some(args) = args {
-        let arg_str = crate::values::tokens_to_string(&args);
         return match name.as_str() {
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
-                let ab = parse_an_plus_b(&arg_str)?;
+                let ab = parse_an_plus_b(&crate::values::tokens_to_string(&args))?;
                 Ok(match name.as_str() {
                     "nth-child" => PseudoClass::NthChild(ab),
                     "nth-last-child" => PseudoClass::NthLastChild(ab),
@@ -624,13 +678,17 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
                     _ => PseudoClass::NthLastOfType(ab),
                 })
             }
-            "dir" => match arg_str.trim().to_ascii_lowercase().as_str() {
+            "dir" => match crate::values::tokens_to_string(&args).trim().to_ascii_lowercase().as_str() {
                 "ltr" => Ok(PseudoClass::Dir(donnatella_dom::Directionality::Ltr)),
                 "rtl" => Ok(PseudoClass::Dir(donnatella_dom::Directionality::Rtl)),
                 _ => Err(SelectorError("invalid :dir() argument".into())),
             },
             "not" | "is" | "where" => {
-                let sels = parse_selectors(&args, p.cue_context)?;
+                let sels = if name == "not" {
+                    parse_selectors(&args, p.cue_context, p.inside_has)?
+                } else {
+                    parse_forgiving_selectors(&args, p.cue_context, p.inside_has)
+                };
                 if sels.iter().any(|selector| selector.pseudo_element().is_some_and(PseudoElement::is_webvtt)) {
                     return Err(SelectorError("::cue is not allowed in a pseudo-class argument".into()));
                 }
@@ -640,8 +698,9 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
                     _ => PseudoClass::Where(sels),
                 })
             }
-            "host" => Ok(PseudoClass::Host(Some(Box::new(parse_shadow_selector_argument(&args)?)))),
-            "has" => Err(SelectorError(":has() not supported yet".into())),
+            "host" => Ok(PseudoClass::Host(Some(Box::new(parse_shadow_selector_argument(&args, p.inside_has)?)))),
+            "has" if p.inside_has => Err(SelectorError("nested :has()".into())),
+            "has" => Ok(PseudoClass::Has(parse_relative_selectors(&args, p.cue_context)?)),
             other => Err(SelectorError(format!("unknown functional pseudo :{}(...)", other))),
         };
     }
@@ -680,8 +739,8 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
     })
 }
 
-fn parse_shadow_selector_argument(tokens: &[Token]) -> Result<Compound, SelectorError> {
-    let mut selectors = parse_selector_list(tokens)?;
+fn parse_shadow_selector_argument(tokens: &[Token], inside_has: bool) -> Result<Compound, SelectorError> {
+    let mut selectors = parse_selectors(tokens, false, inside_has)?;
     let mut selector = selectors.pop().ok_or_else(|| SelectorError("empty shadow selector argument".into()))?;
     if !selectors.is_empty() || selector.compounds.len() != 1
         || selector.pseudo_element().is_some() || selector.compounds[0].slotted.is_some()
@@ -698,7 +757,7 @@ fn parse_cue_argument(p: &mut SelParser, cue_context: bool) -> Result<Selector, 
         match token {
             Token::Function(_) | Token::Delim('(') => depth += 1,
             Token::Delim(')') if depth == 0 => {
-                let mut selectors = parse_selectors(&p.tokens[start..p.pos - 1], cue_context)?;
+                let mut selectors = parse_selectors(&p.tokens[start..p.pos - 1], cue_context, false)?;
                 if selectors.len() == 1 && selectors[0].compounds.iter().all(|compound| {
                     compound.pseudo_element.is_none() && compound.slotted.is_none()
                 }) {
@@ -790,9 +849,9 @@ impl Compound {
         if c.id.is_some() {
             s.a += 1;
         }
-        // :not(), :is() and :where() count only what is inside them
+        // Functional selector lists contribute through their arguments.
         let pseudo_classes = c.pseudo_classes.iter()
-            .filter(|pc| !matches!(pc, PseudoClass::Not(_) | PseudoClass::Is(_) | PseudoClass::Where(_)));
+            .filter(|pc| !matches!(pc, PseudoClass::Not(_) | PseudoClass::Is(_) | PseudoClass::Where(_) | PseudoClass::Has(_)));
         s.b += c.classes.len() as u32 + c.attrs.len() as u32 + pseudo_classes.count() as u32;
         if c.type_selector.is_some() {
             s.c += 1;
@@ -809,11 +868,16 @@ impl Compound {
             s.c += 1;
             s.add(&slotted.specificity());
         }
-        // :not()/:is() take the specificity of their most specific argument
+        // :not(), :is(), and :has() take the maximum argument specificity.
         for pc in &c.pseudo_classes {
             match pc {
                 PseudoClass::Not(sels) | PseudoClass::Is(sels) => {
                     if let Some(max) = sels.iter().map(|s| s.specificity()).max() {
+                        s.add(&max);
+                    }
+                }
+                PseudoClass::Has(sels) => {
+                    if let Some(max) = sels.iter().map(|relative| relative.selector.specificity()).max() {
                         s.add(&max);
                     }
                 }
@@ -935,6 +999,47 @@ fn match_from(
                 previous.next().is_some_and(matches)
             } else {
                 previous.any(matches)
+            }
+        }
+    }
+}
+
+fn match_relative_from(
+    doc: &Document, anchor: NodeId, selector: &Selector, index: usize, relation: &Combinator,
+    state: &PseudoState<'_>, scope: Option<ShadowScope>,
+) -> bool {
+    let matches = |node| {
+        match_compound(doc, node, &selector.compounds[index], state, scope)
+            && selector.combinators.get(index).is_none_or(|next| {
+                match_relative_from(doc, node, selector, index + 1, next, state, scope)
+            })
+    };
+    let children_of = |node| {
+        let parent = scope.filter(|scope| node == scope.host).map_or(node, |scope| scope.root);
+        doc.children(parent)
+    };
+    match relation {
+        Combinator::Child => children_of(anchor).iter().copied()
+            .any(|node| doc.is_element(node) && matches(node)),
+        Combinator::Descendant => {
+            let mut stack: Vec<_> = children_of(anchor).iter().rev().copied().collect();
+            while let Some(node) = stack.pop() {
+                if doc.is_element(node) && matches(node) {
+                    return true;
+                }
+                stack.extend(children_of(node).iter().rev().copied());
+            }
+            false
+        }
+        Combinator::NextSibling | Combinator::LaterSibling => {
+            if scope.is_some_and(|scope| anchor == scope.host) {
+                return false;
+            }
+            let mut next = sibling_elements(doc, anchor).skip_while(|&node| node != anchor).skip(1);
+            if *relation == Combinator::NextSibling {
+                next.next().is_some_and(matches)
+            } else {
+                next.any(matches)
             }
         }
     }
@@ -1096,6 +1201,9 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         PseudoClass::Is(sels) | PseudoClass::Where(sels) => sels
             .iter()
             .any(|s| match_from(doc, el, s, s.compounds.len() - 1, state, scope)),
+        PseudoClass::Has(sels) => sels.iter().any(|relative| {
+            match_relative_from(doc, el, &relative.selector, 0, &relative.leading, state, scope)
+        }),
         PseudoClass::Hover => state.hover,
         PseudoClass::Active => state.active || doc.is_pointer_active(el),
         PseudoClass::Focus => state.focus,
