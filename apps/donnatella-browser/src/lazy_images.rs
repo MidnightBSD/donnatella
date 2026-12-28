@@ -18,6 +18,7 @@ pub(crate) struct ChildRequests {
     pub(crate) token: Arc<()>,
     pub(crate) images: VisibleImages,
     pub(crate) iframes: HashSet<u64>,
+    pub(crate) live_iframes: HashMap<NodeId, u64>,
     pub(crate) nested: Arc<ChildVisibility>,
 }
 
@@ -159,6 +160,7 @@ fn frame_viewport(
 fn has_deferred_loads(paint: &ChildPaint, children: &HashMap<NodeId, EmbeddedDocument>) -> bool {
     !paint.lazy_images.deferred.is_empty()
         || !paint.lazy_iframes.deferred.is_empty()
+        || !paint.lazy_live_iframes.deferred.is_empty()
         || children
             .values()
             .any(|child| has_deferred_loads(&child.paint, &child.nested))
@@ -172,6 +174,7 @@ fn resume_document_loads(
 ) -> bool {
     let mut changed = paint.lazy_images.resume_near_viewport(viewport);
     changed |= paint.lazy_iframes.resume_near_viewport(viewport);
+    changed |= paint.lazy_live_iframes.resume_near_viewport(viewport);
     let candidates = children
         .iter()
         .filter_map(|(&node, child)| {
@@ -226,10 +229,12 @@ pub(crate) fn child_visibility(state: &FrameState) -> ChildVisibility {
             .filter_map(|(&node, child)| requests(&child.document_token, &child.paint, &child.nested)
                 .map(|requests| (node, requests)))
             .collect();
-        (!images.is_empty() || !iframes.is_empty() || !nested.is_empty()).then(|| ChildRequests {
+        let live_iframes = &paint.lazy_live_iframes.visible_requests;
+        (!images.is_empty() || !iframes.is_empty() || !live_iframes.is_empty() || !nested.is_empty()).then(|| ChildRequests {
             token: token.clone(),
             images: images.clone(),
             iframes,
+            live_iframes: live_iframes.clone(),
             nested: Arc::new(nested),
         })
     }

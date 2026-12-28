@@ -1410,10 +1410,14 @@ impl ChildDocuments {
         embedded_objects.dpr = Some(dpr);
         embedded_objects.visible_images = visible.map_or_else(Arc::default, |requests| requests.nested.clone());
         let parent_runtime = &mut child.document;
-        let eager_iframes = scripts.enabled && matches!(parent_runtime, ChildDocument::Scripted(_));
+        let allow_live_iframes = scripts.enabled && matches!(parent_runtime, ChildDocument::Scripted(_));
         let live_iframes = &mut child.live_iframes;
         let epochs = &child.nested_navigation.epochs;
-        live_iframes.begin_pass(&document, HashMap::new());
+        live_iframes.window_loaded = !child.pending_window_load;
+        live_iframes.begin_pass(
+            &document,
+            visible.map_or_else(HashMap::new, |requests| requests.live_iframes.clone()),
+        );
         let mut render_child = |parent: &Document, node, source, viewport| {
             let render = |engine: Option<&mut JsEngine>| match source {
                 embedded::LiveChild::Resource(object) => object.render_nested(
@@ -1448,17 +1452,20 @@ impl ChildDocuments {
             &mut child.nested_responses,
             &mut child.nested_iframes,
             child.scripts.enabled && images.is_some(),
-            Some(embedded::EmbeddedObjectPaint { resources: objects, eager_iframes, render: &mut render_child }),
+            Some(embedded::EmbeddedObjectPaint { resources: objects, live_iframes: allow_live_iframes, render: &mut render_child }),
             preview_wake.as_ref(),
             embedded::PreviewPolicy { allow_meta_refresh: scripts.meta_refresh_allowed, opaque_origin: scripts.opaque_origin },
         )?;
+        snapshot.paint.lazy_live_iframes.deferred =
+            crate::lazy_images::laid_out_loads(&snapshot.tree.root, live_iframes.deferred());
+        snapshot.load_pending |= live_iframes.child_load_pending;
         if child.key.nested_context {
             child.viewport_offset = Some(snapshot.viewport_offset());
         }
         let completed_frames = child.nested_iframes.take_completed();
         child.embedded_objects.retain(|node| snapshot.nested.contains_key(&node));
         let pending_window_load = std::mem::take(&mut child.pending_window_load);
-        let waiting_for_objects = snapshot.load_pending;
+        let waiting_for_children = snapshot.load_pending;
         let dirty = child.document.with_engine(agent, |engine| {
             for tag in ["embed", "object"] {
                 for node in snapshot.document.get_elements_by_tag_name(tag) {
@@ -1537,7 +1544,7 @@ impl ChildDocuments {
                 }
             }
             if pending_window_load {
-                if waiting_for_objects || navigated || engine.host.dirty.get() {
+                if waiting_for_children || navigated || engine.host.dirty.get() {
                     child.pending_window_load = true;
                 } else {
                     finish_window_load(engine, true, image_viewport, images, security_url, &mut child.image_cache);
@@ -1574,7 +1581,7 @@ impl ChildDocuments {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
@@ -1786,7 +1793,7 @@ mod tests {
             let fetch = |url: &str| {
                 requests.borrow_mut().push(url.to_owned());
                 let (content_type, text) = match url {
-                    url if url == outer => ("text/html", r#"<iframe id=preview loading=lazy src=/wrapper></iframe>"#),
+                    url if url == outer => ("text/html", r#"<iframe id=preview src=/wrapper></iframe>"#),
                     "https://example.test/wrapper" => ("text/html", "<iframe id=inner src=/preview></iframe>"),
                     url if url == preview => (if xhtml { "application/xhtml+xml" } else { "text/html" }, docs.as_str()),
                     "https://example.test/first" => ("text/html", "<p id=resolved>First loaded</p>"),
@@ -1800,7 +1807,7 @@ mod tests {
             };
             let render = |children: &mut ChildDocuments| {
                 children.render(1, 0, Source::Url(outer), outer, None,
-                    ScriptSettings::for_frame(true, None), [320, 200], (None, None), &fetch, &|_| None,
+                    ScriptSettings::for_frame(false, None), [320, 200], (None, None), &fetch, &|_| None,
                 ).unwrap()
             };
             let mut children = ChildDocuments::default();
@@ -2435,6 +2442,74 @@ mod tests {
     }
 
     #[test]
+    fn lazy_nested_iframes_use_the_current_visibility_request_and_keep_the_window() {
+        let base = "https://example.test/outer";
+        let markup = r#"<body><div style="height:950px"></div>
+            <iframe id=frame loading=lazy src=/old width=120 height=60
+                onload="loaded++"></iframe>
+            <script>
+                let loaded = 0;
+                let parentLoaded = false;
+                const frame = document.getElementById('frame');
+                const windowBefore = frame.contentWindow;
+                window.onload = () => { parentLoaded = loaded === 0; };
+            </script>"#;
+        let fetches = RefCell::new(Vec::new());
+        let fetch = |url: &str| {
+            let source = if url == base {
+                markup
+            } else {
+                fetches.borrow_mut().push(url.to_owned());
+                "<script>window.leafRan = true;</script><p>Loaded</p>"
+            };
+            Some(EmbeddedResponse {
+                url: url.into(), content_type: "text/html".into(),
+                body: source.as_bytes().to_vec(),
+                refresh_header: None, default_style: None, referrer_policy: None,
+            })
+        };
+        let render = |children: &mut ChildDocuments| children.render(
+            1, 0, Source::Url(base), base, None,
+            ScriptSettings::for_frame(true, None), [200, 120], (None, None), &fetch, &|_| None,
+        ).unwrap();
+        let mut children = ChildDocuments::default();
+        let first = render(&mut children);
+        let frame = first.document.get_element_by_id("frame").unwrap();
+        assert_eq!(first.nested[&frame].url, "about:blank");
+        assert!(fetches.borrow().is_empty());
+        assert!(!first.load_pending);
+        let visibility = |snapshot: EmbeddedDocument| {
+            let slot = crate::frames::FrameSlot { node: 1, name: None, src: None, bounds: [0., 0., 200., 120.] };
+            let mut state = crate::frames::FrameState::default();
+            state.content.push(snapshot.into_frame(slot));
+            let view = (0., 0., 200., 120.);
+            assert!(!crate::lazy_images::resume_child_loads(&mut state, view));
+            state.content[0].offset = [0., 750.];
+            assert!(crate::lazy_images::resume_child_loads(&mut state, view));
+            crate::lazy_images::child_visibility(&state)
+        };
+        let old = visibility(first);
+        let engine = children.slots.get_mut(&1).unwrap().document.engine_mut().unwrap();
+        assert!(engine.eval("parentLoaded && loaded === 0").unwrap().to_boolean());
+        engine.host.doc.borrow_mut().set_attribute(frame, "src", "/fresh");
+
+        children.set_visible_images(1.0, old);
+        let second = render(&mut children);
+        assert_eq!(second.nested[&frame].url, "about:blank");
+        assert!(fetches.borrow().is_empty());
+        children.set_visible_images(1.0, visibility(second));
+        let third = render(&mut children);
+        assert_eq!(third.nested[&frame].url, "https://example.test/fresh");
+        assert_eq!(*fetches.borrow(), ["https://example.test/fresh"]);
+        render(&mut children);
+        assert_eq!(fetches.borrow().len(), 1);
+        assert!(children.slots.get_mut(&1).unwrap().document.engine_mut().unwrap().eval(
+            "parentLoaded && loaded === 1 && frame.contentWindow === windowBefore && \
+             windowBefore.leafRan && windowBefore.history.length === 1",
+        ).unwrap().to_boolean());
+    }
+
+    #[test]
     fn lazy_visibility_belongs_to_the_child_document_that_was_painted() {
         let mut children = ChildDocuments::with_image_client(donnatella_net::Client::default());
         let parent = "https://example.test/";
@@ -2456,7 +2531,7 @@ mod tests {
         let id = first.document.get_element_by_id("target").unwrap();
         assert_eq!(first.document.get_attribute(id, "loaded"), None);
         let visible = |token| HashMap::from([(1, crate::lazy_images::ChildRequests {
-            token, images: HashMap::from([(id, image.into())]), iframes: Default::default(), nested: Arc::default(),
+            token, images: HashMap::from([(id, image.into())]), iframes: Default::default(), live_iframes: Default::default(), nested: Arc::default(),
         })]);
         let old_visibility = visible(first.document_token);
         children.set_visible_images(1.0, old_visibility);

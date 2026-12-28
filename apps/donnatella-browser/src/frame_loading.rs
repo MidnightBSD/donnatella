@@ -35,6 +35,7 @@ struct Navigation {
     base: String,
     url: Option<String>,
     id: u64,
+    delays_parent_load: bool,
     started: bool,
     completed: bool,
     failed: bool,
@@ -145,6 +146,7 @@ impl FrameLoads {
         }
         if !slot.started {
             slot.sandbox = sandbox.map(str::to_owned);
+            slot.delays_parent_load = !lazy;
         }
         Load::Start {
             navigation: slot.id,
@@ -176,7 +178,7 @@ impl FrameLoads {
                 slot.completed = true;
                 slot.failed = !success;
                 self.completed.push((node, id));
-            } else {
+            } else if slot.delays_parent_load {
                 self.child_load_pending = true;
             }
         }
@@ -234,6 +236,7 @@ impl Navigation {
             base: base.to_owned(),
             url,
             id,
+            delays_parent_load: true,
             started: false,
             completed: false,
             failed: false,
@@ -278,6 +281,28 @@ mod tests {
         assert_eq!(loads.take_completed(), [(node, replacement)]);
         loads.note_result(node, replacement, Some(true));
         assert!(loads.take_completed().is_empty());
+    }
+
+    #[test]
+    fn a_started_lazy_request_does_not_delay_the_parent_load() {
+        let doc = donnatella_html::parse("<iframe src=lazy.html loading=lazy></iframe>");
+        let node = doc.get_elements_by_tag_name("iframe")[0];
+        let parent = "https://example.test/";
+        let mut loads = FrameLoads { window_loaded: true, ..Default::default() };
+        assert!(matches!(loads.select(&doc, node, parent, parent, None, false, 0, false), Load::Deferred));
+        let lazy = loads.deferred()[&node];
+        loads.begin_pass(&doc, HashMap::from([(node, lazy)]));
+        assert!(matches!(loads.select(&doc, node, parent, parent, None, false, 0, false),
+            Load::Start { navigation, .. } if navigation == lazy));
+        loads.note_result(node, lazy, None);
+        assert!(!loads.child_load_pending);
+        assert!(loads.take_completed().is_empty());
+
+        loads.begin_pass(&doc, HashMap::new());
+        assert!(matches!(loads.select(&doc, node, parent, parent, None, false, 0, false),
+            Load::Start { navigation, .. } if navigation == lazy));
+        loads.note_result(node, lazy, Some(true));
+        assert_eq!(loads.take_completed(), [(node, lazy)]);
     }
 
     #[test]

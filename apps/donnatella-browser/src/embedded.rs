@@ -707,7 +707,7 @@ pub(crate) enum LiveChild {
 
 pub(crate) struct EmbeddedObjectPaint<'a> {
     pub(crate) resources: ObjectResources,
-    pub(crate) eager_iframes: bool,
+    pub(crate) live_iframes: bool,
     pub(crate) render: &'a mut dyn FnMut(&Document, NodeId, LiveChild, [u32; 2]) -> Option<EmbeddedDocument>,
 }
 
@@ -992,6 +992,7 @@ fn paint_embedded_document_bounded(
             ..Default::default()
         },
         lazy_iframes: Default::default(),
+        lazy_live_iframes: Default::default(),
     };
     let y = scroll_url.split_once('#')
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
@@ -1002,9 +1003,8 @@ fn paint_embedded_document_bounded(
         for node in doc.get_elements_by_tag_name("*") {
             let source = if let Some(document) = objects.resources.documents.remove(&node) {
                 LiveChild::Resource(document)
-            } else if objects.eager_iframes && doc.is_html_element(node, "iframe")
+            } else if objects.live_iframes && doc.is_html_element(node, "iframe")
                 && !doc.in_dormant_object_declaration(node)
-                && !doc.get_attribute(node, "loading").is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"))
             {
                 live_frames.insert(node);
                 LiveChild::Iframe
@@ -1054,7 +1054,9 @@ fn paint_embedded_document_bounded(
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
     }
     let image = paint.render(&tree, offset, &metrics)?;
-    let load_pending = object_fetch_pending || nested.values().any(|child| child.load_pending);
+    // FrameLoads decides whether a live iframe's navigation delays its parent.
+    let load_pending = object_fetch_pending
+        || nested.iter().any(|(node, child)| !live_frames.contains(node) && child.load_pending);
     Some(Box::new(EmbeddedDocument {
         url: document_url,
         base_url: effective_base,
@@ -1261,6 +1263,7 @@ pub(crate) struct ChildPaint {
     object_images: HashSet<NodeId>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,
+    pub(crate) lazy_live_iframes: crate::lazy_images::LazyLoads<u64>,
     pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
     pub(crate) viewport_scroll_requested: bool,
 }

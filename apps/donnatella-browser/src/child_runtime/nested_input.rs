@@ -462,12 +462,13 @@ mod tests {
                     ),
                     "live" => (
                         "text/html",
-                        r#"<iframe id=preview loading=lazy width=230 height=120 src=/preview></iframe><script>
-                          document.querySelector("iframe").addEventListener("click", event => {
-                              event.preventDefault();
-                          }, {once:true});
-                          </script>"#
+                        r#"<iframe id=wrapper sandbox=allow-same-origin width=260 height=140 src=/wrapper
+                              onload="this.contentDocument.getElementById('preview').addEventListener('click', event => event.preventDefault(), {once:true})"></iframe>"#
                             .to_owned(),
+                    ),
+                    "wrapper" => (
+                        "text/html",
+                        "<iframe id=preview width=230 height=120 src=/preview></iframe>".into(),
                     ),
                     "preview" => (
                         if xhtml {
@@ -512,23 +513,23 @@ mod tests {
             let mut children = ChildDocuments::default();
             let first = render(&mut children, &mut engine);
             let owner = first.document.get_element_by_id("owner").unwrap();
-            let iframe = first.nested[&owner]
-                .document
-                .get_element_by_id("preview")
-                .unwrap();
+            let wrapper = first.nested[&owner].document.get_element_by_id("wrapper").unwrap();
+            let iframe = first.nested[&owner].nested[&wrapper].document.get_element_by_id("preview").unwrap();
             let make_click = |snapshot: &embedded::EmbeddedDocument, link: &str| {
                 let live = &snapshot.nested[&owner];
-                let preview = &live.nested[&iframe];
+                let wrapper_doc = &live.nested[&wrapper];
+                let preview = &wrapper_doc.nested[&iframe];
                 let node = preview.document.get_element_by_id(link).unwrap();
                 let rect =
                     crate::link_focus::fragments(&preview.document, &preview.tree.root)[&node][0];
                 let local = preview
                     .point_to_parent(
-                        &live.tree,
+                        &wrapper_doc.tree,
                         iframe,
                         [rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0],
                     )
                     .unwrap();
+                let local = wrapper_doc.point_to_parent(&live.tree, wrapper, local).unwrap();
                 let point = live.point_to_parent(&snapshot.tree, owner, local).unwrap();
                 let hit = embedded::live_nested_hit(
                     &snapshot.document,
@@ -577,14 +578,14 @@ mod tests {
                 )
                 .unwrap();
             let canceled = render(&mut children, &mut engine);
-            assert_eq!(canceled.nested[&owner].nested[&iframe].url, preview_url);
+            assert_eq!(canceled.nested[&owner].nested[&wrapper].nested[&iframe].url, preview_url);
             let mut stale = fragment.clone();
             stale.preview_ids[0] += 1;
             children
                 .interact_nested(&target, action(stale), Instant::now(), &mut engine)
                 .unwrap();
             let rejected = render(&mut children, &mut engine);
-            assert_eq!(rejected.nested[&owner].nested[&iframe].url, preview_url);
+            assert_eq!(rejected.nested[&owner].nested[&wrapper].nested[&iframe].url, preview_url);
             assert!(
                 children
                     .interact_nested(&target, action(fragment), Instant::now(), &mut engine)
@@ -592,7 +593,7 @@ mod tests {
                     .dirty
             );
             let scrolled = render(&mut children, &mut engine);
-            let preview = &scrolled.nested[&owner].nested[&iframe];
+            let preview = &scrolled.nested[&owner].nested[&wrapper].nested[&iframe];
             assert_eq!(preview.url, format!("{preview_url}#section"));
             assert!(preview.viewport_offset()[1] > 100.0);
             assert_eq!(fetched.get(), 0);
@@ -610,7 +611,7 @@ mod tests {
                     .dirty
             );
             let activated = render(&mut children, &mut engine);
-            let preview = &activated.nested[&owner].nested[&iframe];
+            let preview = &activated.nested[&owner].nested[&wrapper].nested[&iframe];
             let declared = preview.document.get_element_by_id("declared").unwrap();
             assert_eq!(preview.url, format!("{preview_url}#declared"));
             assert!(preview.nested[&declared]
