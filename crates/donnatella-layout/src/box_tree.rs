@@ -4037,16 +4037,6 @@ fn build_children_with(
                     if let Some(rs) = doc.get_attribute(child, "rowspan") {
                         b.rowspan = parse_table_span(rs, 65534);
                     }
-                    if style.get("width").is_none() {
-                        if let Some(w) = doc.get_attribute(child, "width").and_then(|a| parse_html_length(&a)) {
-                            b.props.width = Some(w);
-                        }
-                    }
-                    if style.get("height").is_none() {
-                        if let Some(h) = doc.get_attribute(child, "height").and_then(|a| parse_html_length(&a)) {
-                            b.props.height = Some(h);
-                        }
-                    }
                     if style.get("background-color").is_none() && style.get("background").is_none() {
                         if let Some(bg) = doc.get_attribute(child, "bgcolor") {
                             if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
@@ -4306,11 +4296,6 @@ fn build_children_with(
                         Some("all") => TableRules::All,
                         _ => TableRules::None,
                     };
-                    if style.get("width").is_none() {
-                        if let Some(w) = doc.get_attribute(child, "width").and_then(|a| parse_html_length(&a)) {
-                            b.props.width = Some(w);
-                        }
-                    }
                     if style.get("float").is_none() && b.props.float == FloatSide::None {
                         match doc.get_attribute(child, "align").map(|a| a.to_ascii_lowercase()) {
                             Some(a) if a == "left" => b.props.float = FloatSide::Left,
@@ -4617,7 +4602,7 @@ fn collect_table_columns(
             .and_then(|style| style.get("width"))
             .and_then(|value| donnatella_css::parse_length_raw(&donnatella_css::Tokenizer::tokenize(value)))
             .or_else(|| doc.get_attribute(node, "width")
-                .filter(|_| legacy_track(node))
+                .filter(|_| legacy_track(node) && doc.element_name(node) == Some("colgroup"))
                 .and_then(parse_html_length))
     };
     let span_of = |node| {

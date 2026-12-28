@@ -2125,6 +2125,34 @@ fn table_row_group_height_attribute_contributes_to_row_sizing() {
 }
 
 #[test]
+fn html_and_xhtml_table_dimensions_handle_zero_mutation_and_css_override() {
+    let html = donnatella_html::parse("<!doctype html><table id=t width=0 height=0><tr><td id=c width=0 height=0>abc</td></tr></table>");
+    let xhtml = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><body><table id='t' width='0' height='0'><tr><td id='c' width='0' height='0'>abc</td></tr></table></body></html>").unwrap();
+    for mut doc in [html, xhtml] {
+        let table_id = doc.get_element_by_id("t").unwrap();
+        let cell_id = doc.get_element_by_id("c").unwrap();
+        let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == Some(table_id)).unwrap();
+        let cell = find(&tree.root, &|b| b.element == Some(cell_id)).unwrap();
+        assert_eq!(table.props.width, None);
+        assert_eq!(table.props.height, Some(Length::Px(0.0)));
+        assert_eq!(cell.props.width, None);
+        assert_eq!(cell.props.height, None);
+        assert!(table.width > 0.0, "zero width attribute does not collapse content");
+
+        doc.set_attribute(table_id, "width", "200junk");
+        doc.set_attribute(cell_id, "width", "100");
+        doc.set_attribute(cell_id, "height", "25");
+        let tree = build_and_layout(&doc, "#c {width:37px}", 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == Some(table_id)).unwrap();
+        let cell = find(&tree.root, &|b| b.element == Some(cell_id)).unwrap();
+        assert_eq!(table.props.width, Some(Length::Px(200.0)));
+        assert_eq!(cell.props.width, Some(Length::Px(37.0)), "author CSS wins");
+        assert_eq!(cell.props.height, Some(Length::Px(25.0)));
+    }
+}
+
+#[test]
 fn text_indent_shifts_first_line_only() {
     let doc = donnatella_html::parse(
         "<body><p style=\"text-indent: 20px; width: 100px\">aaaa bbbb cccc dddd eeee ffff gggg</p></body>",

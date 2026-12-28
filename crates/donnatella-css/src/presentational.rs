@@ -32,7 +32,12 @@ pub(crate) fn for_element(
         Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
-        Some("table") => return table_border_hints(doc, node),
+        Some("table") => {
+            let mut hints = table_border_hints(doc, node);
+            hints.extend(table_dimension_hints(doc, node, true, false));
+            return hints;
+        }
+        Some("col") => return table_dimension_hints(doc, node, false, true),
         Some("textarea") if doc.content_attribute(node, "wrap")
             .is_some_and(|value| value.eq_ignore_ascii_case("off")) =>
         {
@@ -64,6 +69,7 @@ pub(crate) fn for_element(
             }
             if matches!(doc.element_name(node), Some("td" | "th")) {
                 hints.extend(table_cell_border_hints(doc, node));
+                hints.extend(table_dimension_hints(doc, node, true, true));
             }
             if matches!(doc.element_name(node), Some("tr" | "thead" | "tbody" | "tfoot")) {
                 if let Some(height) = doc.content_attribute(node, "height").and_then(dimension) {
@@ -92,6 +98,21 @@ pub(crate) fn for_element(
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+/// HTML table and cell dimensions use the nonzero dimension parser for
+/// widths, and cells also ignore zero heights. Column widths include zero.
+fn table_dimension_hints(doc: &Document, node: NodeId, zero_width_is_auto: bool, zero_height_is_auto: bool) -> Vec<Declaration> {
+    let mut hints = Vec::new();
+    for (name, ignore_zero) in [("width", zero_width_is_auto), ("height", zero_height_is_auto)] {
+        if name == "height" && doc.is_html_element(node, "col") { continue; }
+        let Some(value) = doc.content_attribute(node, name).and_then(dimension) else { continue };
+        if ignore_zero && matches!(&value, Token::Dimension(number, _) | Token::Percentage(number) if *number == 0.0) {
+            continue;
+        }
+        hints.push(Declaration { name: name.into(), value: vec![value], important: false });
+    }
+    hints
 }
 
 fn table_border_width(doc: &Document, table: NodeId) -> Option<f64> {
@@ -550,6 +571,29 @@ fn legacy_color(input: &str) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod image_hint_tests {
     use super::*;
+
+    #[test]
+    fn table_dimension_hints_distinguish_zero_and_author_css() {
+        let doc = donnatella_html::parse(concat!(
+            "<!doctype html><table id=t width=0 height=0><col id=col width=0>",
+            "<tr><td id=c width=0 height=0>x</td><th id=h width='100junk' height='25%'>x</th></tr></table>",
+        ));
+        let styles = crate::compute_styles(&doc, "#h {width:37px} #t {height:42px}");
+        let t = &styles[&doc.get_element_by_id("t").unwrap()];
+        let col = &styles[&doc.get_element_by_id("col").unwrap()];
+        let cell = &styles[&doc.get_element_by_id("c").unwrap()];
+        let header = &styles[&doc.get_element_by_id("h").unwrap()];
+        assert_eq!(t.get("width"), None, "table width zero is automatic");
+        assert_eq!(t.get("height"), Some("42px"), "author height wins over zero hint");
+        assert_eq!(col.get("width"), Some("0px"), "column width zero is a hint");
+        assert_eq!(cell.get("width"), None, "cell width zero is automatic");
+        assert_eq!(cell.get("height"), None, "cell height zero is automatic");
+        assert_eq!(header.get("width"), Some("37px"), "author width wins");
+        assert_eq!(header.get("height"), Some("25%"));
+        let explicit_zero = crate::compute_styles(&doc, "#t, #c {width:0}");
+        assert_eq!(explicit_zero[&doc.get_element_by_id("t").unwrap()].get("width"), Some("0"));
+        assert_eq!(explicit_zero[&doc.get_element_by_id("c").unwrap()].get("width"), Some("0"));
+    }
 
     #[test]
     fn table_row_and_group_height_hints_apply_independently_of_display() {
