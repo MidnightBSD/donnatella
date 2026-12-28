@@ -114,16 +114,43 @@ fn parse_srcset(mut input: &str) -> Vec<Candidate<'_>> {
     candidates
 }
 
+/// Rewrite the units that only the viewport can resolve into pixels.
+fn in_pixels(tokens: &[Token], viewport: ImageViewport) -> Vec<Token> {
+    // a render of the whole page has no height of its own
+    let height = viewport.height.or(Some(600.0));
+    tokens.iter().map(|token| match token {
+        Token::Dimension(value, unit) => {
+            let pixels = crate::parse::viewport_length(*value, unit, Some(viewport.width), height)
+                .or_else(|| match unit.to_ascii_lowercase().as_str() {
+                    "ch" => Some(*value * 8.0),
+                    "q" => Some(*value * 96.0 / 101.6),
+                    _ => None,
+                });
+            pixels.map_or_else(|| token.clone(), |pixels| Token::Dimension(pixels, "px".into()))
+        }
+        _ => token.clone(),
+    }).collect()
+}
+
 fn source_length(tokens: &[Token], viewport: ImageViewport) -> Option<f64> {
     let length = match tokens {
-        [Token::Dimension(value, unit)] => {
-            crate::parse::viewport_length(*value, unit, Some(viewport.width), viewport.height)
-                .or_else(|| parse_length_raw(tokens).map(|length| length.to_px(16.0, 16.0, None)))?
-        }
-        [Token::Number(0.0)] => 0.0,
+        [Token::Dimension(..)] => parse_length_raw(&in_pixels(tokens, viewport))?.to_px(16.0, 16.0, None),
+        [Token::Number(number)] if *number == 0.0 => 0.0,
         _ => return None,
     };
     length.is_finite().then_some(length)
+}
+
+/// A media condition, unlike a media query, names no media type.
+fn is_media_condition(tokens: &[Token]) -> bool {
+    let mut tokens = tokens.iter().filter(|token| !matches!(token, Token::WhiteSpace));
+    match tokens.next() {
+        None | Some(Token::Delim('(') | Token::Function(_)) => true,
+        Some(Token::Ident(word)) if word.eq_ignore_ascii_case("not") => {
+            matches!(tokens.next(), Some(Token::Delim('(') | Token::Function(_)))
+        }
+        _ => false,
+    }
 }
 
 fn source_size(sizes: Option<&str>, viewport: ImageViewport, auto_width: Option<f64>) -> f64 {
@@ -179,15 +206,12 @@ fn matching_size(group: &[Token], viewport: ImageViewport, auto_width: Option<f6
             let Token::Function(name) = &group[start] else {
                 return None;
             };
-            if !name.eq_ignore_ascii_case("calc") {
+            if !crate::math::is_math_function(name) {
                 return None;
             }
-            (
-                &group[..start],
-                crate::parse::additive_length(&group[start + 1..end - 1], |token| {
-                    source_length(std::slice::from_ref(token), viewport)
-                })?,
-            )
+            let length = crate::math::parse(&in_pixels(&group[start..end], viewport))?;
+            // a calculated size is held to the range a size allows
+            (&group[..start], length.to_px(16.0, 16.0, None).max(0.0))
         }
         _ => (
             &group[..end - 1],
@@ -197,7 +221,8 @@ fn matching_size(group: &[Token], viewport: ImageViewport, auto_width: Option<f6
     if value < 0.0 || !value.is_finite() {
         return None;
     }
-    matches_screen_media(condition, viewport.width, viewport.height).then_some(value)
+    (is_media_condition(condition)
+        && matches_screen_media(condition, viewport.width, viewport.height)).then_some(value)
 }
 
 fn is_html(doc: &Document, node: NodeId, tag: &str) -> bool {
@@ -353,4 +378,19 @@ pub fn select_image_candidate_with_width(
             (candidate.url, density)
         })
         .min_by(|a, b| compare(a.1, b.1))
+}
+
+#[cfg(test)]
+mod source_size_tests {
+    use super::*;
+
+    #[test]
+    fn sizes_take_math_functions_and_only_media_conditions() {
+        let viewport = ImageViewport { width: 1000.0, height: Some(500.0), device_pixel_ratio: 1.0 };
+        let size = |sizes| source_size(Some(sizes), viewport, None);
+        assert_eq!(size("min(50vw, 800px)"), 500.0);
+        assert_eq!(size("(min-width: 0) clamp(10px, 50vh, 100px)"), 100.0);
+        assert_eq!(size("min(-5px, 1px)"), 0.0);
+        assert_eq!(size("not print 7px, 9px"), 9.0);
+    }
 }

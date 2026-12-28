@@ -99,6 +99,18 @@ fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> 
     Some(doc)
 }
 
+/// What a document needs to load its images.
+struct ImageTasks<'a> {
+    viewport: donnatella_render::ImageViewport,
+    load: &'a dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+}
+
+impl ImageTasks<'_> {
+    fn pump(&self, engine: &mut donnatella_js::JsEngine) {
+        let _ = engine.pump_image_tasks(self.viewport, self.load);
+    }
+}
+
 /// The live documents of the page's frames, so scripts can reach them.
 #[derive(Default)]
 struct Frames {
@@ -112,7 +124,7 @@ struct Frames {
 impl Frames {
     /// Load the document of every frame not loaded yet and fire its `load`.
     /// Returns how many there were.
-    fn load(&mut self, engine: &mut donnatella_js::JsEngine, page_url: &str) -> usize {
+    fn load(&mut self, engine: &mut donnatella_js::JsEngine, page_url: &str, images: &ImageTasks) -> usize {
         let pending: Vec<FrameSource> = {
             let doc = engine.host.doc.borrow();
             doc.get_elements_by_tag_name("iframe").into_iter()
@@ -217,6 +229,7 @@ impl Frames {
                         }
                         let _ = engine.pump_timers_until_quiet(50);
                         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
+                        images.pump(engine);
                         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
                     });
                     self.realms.push(realm);
@@ -249,11 +262,12 @@ impl Frames {
     }
 
     /// Run due timers in every frame; returns how long until the next one.
-    fn pump(&mut self, engine: &mut donnatella_js::JsEngine) -> Option<Duration> {
+    fn pump(&mut self, engine: &mut donnatella_js::JsEngine, images: &ImageTasks) -> Option<Duration> {
         let mut next: Option<Duration> = None;
         for realm in &mut self.realms {
             let delay = engine.with_document(realm, |engine| {
                 let _ = engine.pump_timers();
+                images.pump(engine);
                 engine.next_timer_delay()
             });
             next = match (next, delay) {
@@ -428,6 +442,7 @@ fn main() -> ExitCode {
     let mut scripted_css = None;
     if run_scripts && scripting {
         let mut frames = Frames::default();
+        let images = ImageTasks { viewport, load: &load_image };
         // run inline + external <script> elements (external resolved against --url)
         let page_url = doc.url.clone().unwrap_or_default();
         let stylesheet_page_url = page_url.clone();
@@ -467,7 +482,7 @@ fn main() -> ExitCode {
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         let frame_base = engine.host.doc.borrow().url.clone().unwrap_or_default();
-        frames.load(&mut engine, &frame_base);
+        frames.load(&mut engine, &frame_base, &images);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_animation_frame();
@@ -489,8 +504,8 @@ fn main() -> ExitCode {
                 let _ = engine.pump_animation_frame();
                 let _ = engine.pump_image_tasks(viewport, &load_image);
                 let _ = engine.pump_stylesheet_tasks();
-                let added = frames.load(&mut engine, &frame_base);
-                let in_frames = frames.pump(&mut engine);
+                let added = frames.load(&mut engine, &frame_base, &images);
+                let in_frames = frames.pump(&mut engine, &images);
                 let delay = match (engine.next_timer_delay(), in_frames) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),

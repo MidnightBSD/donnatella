@@ -174,41 +174,6 @@ pub fn parse_length_raw(tokens: &[Token]) -> Option<Length> {
     }
 }
 
-/// Evaluate the inside of `calc()`: sums of lengths, each of which may be
-/// multiplied or divided by plain numbers. A number may also come first in a
-/// product, as in `2 * 8px`.
-pub(crate) fn additive_length(
-    terms: &[Token],
-    length: impl Fn(&Token) -> Option<f64>,
-) -> Option<f64> {
-    let mut tokens = terms.iter().filter(|token| !matches!(token, Token::WhiteSpace)).peekable();
-    let mut sum = 0.0;
-    let mut sign = 1.0;
-    loop {
-        let first = tokens.next()?;
-        let mut term = match first {
-            Token::Number(n) if matches!(tokens.peek(), Some(Token::Delim('*'))) => {
-                tokens.next();
-                n * length(tokens.next()?)?
-            }
-            token => length(token)?,
-        };
-        while matches!(tokens.peek(), Some(Token::Delim('*' | '/'))) {
-            let divide = matches!(tokens.next(), Some(Token::Delim('/')));
-            let Token::Number(n) = tokens.next()? else { return None };
-            term = if divide { term / n } else { term * n };
-        }
-        sum += sign * term;
-        sign = match tokens.next() {
-            None => break,
-            Some(Token::Delim('+')) => 1.0,
-            Some(Token::Delim('-')) => -1.0,
-            Some(_) => return None,
-        };
-    }
-    sum.is_finite().then_some(sum)
-}
-
 /// Parse a CSS color for sRGB painting, including functional and system colors.
 pub fn parse_color(tokens: &[Token]) -> Option<Color> {
     match tokens {
