@@ -1471,6 +1471,27 @@ pub(crate) fn load_nested_navigation(
     Some(child_history::Entry { response, url, state: None })
 }
 
+/// Parse a completed POST response without reissuing its request.
+pub(crate) fn load_nested_post_response(
+    parent: &Document, parent_security_url: &str, kind: EmbeddedKind,
+    response: &EmbeddedResponse,
+) -> Option<child_history::Entry> {
+    if !allowed_from(parent_security_url, &response.url) { return None; }
+    let request = ObjectRequest {
+        kind, url: Some(response.url.clone()), declared_type: String::new(),
+        epoch: 0, revision: 0, posted: true, scripting: parent.scripting_enabled,
+    };
+    let CachedObject::Document(source) = fetch_object(
+        parent, parent_security_url, &request, Some(response), true, &|_, _| None, &mut 0,
+    ) else { return None };
+    let url = source.document.url.clone()?;
+    let response = Arc::new(child_history::Response {
+        document: source.document.clone(), markup: source.markup.clone(),
+        refresh_header: source.refresh_header.clone(), inherited_origin: false, blank_initiator: None,
+    });
+    Some(child_history::Entry { response, url, state: None })
+}
+
 fn is_object_document(mime: &str) -> bool {
     mime == "text/html" || object_xml_type(mime).is_some()
 }
@@ -1680,6 +1701,25 @@ mod tests {
         let script_frame = &frames[&nodes[2]];
         assert!(script_frame.document.get_element_by_id("fallback").is_none());
         assert_ne!(&script_frame.image.rgba[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn nested_post_response_is_parsed_and_rejects_file_origin_escape() {
+        let mut parent = donnatella_html::parse("<iframe></iframe>");
+        parent.set_url(Some("https://example.test/container".into()));
+        let response = EmbeddedResponse {
+            url: "https://example.test/result".into(), content_type: "text/html".into(),
+            body: b"<!doctype html><p>posted response</p>".to_vec(),
+            refresh_header: None, default_style: None,
+        };
+        for kind in [EmbeddedKind::Object, EmbeddedKind::Embed] {
+            let entry = load_nested_post_response(&parent, "https://example.test/container", kind, &response).unwrap();
+            assert_eq!(entry.url, "https://example.test/result");
+            let node = entry.response.document.get_elements_by_tag_name("p")[0];
+            assert_eq!(entry.response.document.child_text_content(node), "posted response");
+            let mut escaped = response.clone(); escaped.url = "file:///tmp/secret".into();
+            assert!(load_nested_post_response(&parent, "https://example.test/container", kind, &escaped).is_none());
+        }
     }
 
     #[test]

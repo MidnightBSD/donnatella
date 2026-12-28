@@ -1,7 +1,7 @@
 //! Navigation and session history scoped to one containing child document.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, NavigationRequest};
@@ -12,15 +12,43 @@ use crate::embedded::{
     self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, ObjectResourceCache,
 };
 use crate::frames::InlineTarget;
+use crate::{ControlAction, Submission};
 
 #[derive(Default)]
 pub(super) struct NestedNavigation {
     pub(super) history: Histories,
     pub(super) epochs: HashMap<NodeId, u64>,
     revisions: HashMap<NodeId, u64>,
+    posts: HashMap<NodeId, PendingPost>,
+    completed_posts: Arc<Mutex<Vec<CompletedPost>>>,
+    next_post: u64,
+}
+
+struct PendingPost {
+    ticket: u64,
+    token: Arc<()>,
+    revision: u64,
+}
+struct CompletedPost {
+    node: NodeId,
+    ticket: u64,
+    response: Option<EmbeddedResponse>,
 }
 
 impl NestedNavigation {
+    pub(super) fn post_pending(&self) -> bool {
+        !self.posts.is_empty()
+    }
+    pub(super) fn post_completed(&self) -> bool {
+        let mut completed = self.completed_posts.lock().unwrap();
+        completed.retain(|result| {
+            self.posts
+                .get(&result.node)
+                .is_some_and(|post| post.ticket == result.ticket)
+        });
+        !completed.is_empty()
+    }
+
     pub(super) fn has_documents(&self) -> bool {
         !self.revisions.is_empty()
     }
@@ -55,6 +83,8 @@ impl NestedNavigation {
         self.history
             .retain_nodes(|node| self.revisions.contains_key(&node));
         self.epochs
+            .retain(|node, _| self.revisions.contains_key(node));
+        self.posts
             .retain(|node, _| self.revisions.contains_key(node));
     }
 
@@ -139,7 +169,7 @@ impl NestedNavigation {
         mut agent: Option<&mut JsEngine>,
     ) -> bool {
         let mut changed = false;
-        for navigation in outputs {
+        for mut navigation in outputs {
             let node = navigation.node;
             let current = if let Some(engine) = agent.as_ref() {
                 self.current(&engine.host.doc.borrow(), node)
@@ -148,6 +178,72 @@ impl NestedNavigation {
             };
             if !current {
                 continue;
+            }
+            // A later navigation supersedes an outstanding POST response.
+            if navigation.output.request.is_some() {
+                self.posts.remove(&node);
+            }
+            if navigation.output.request.is_none() {
+                if let Some(ControlAction::Navigate {
+                    request:
+                        Submission::Post {
+                            url,
+                            content_type,
+                            body,
+                        },
+                    target,
+                }) = navigation.output.action.take()
+                {
+                    let allowed_target = target
+                        .as_deref()
+                        .is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("_self"));
+                    let Some(child) = children.slots.get(&node) else {
+                        continue;
+                    };
+                    if allowed_target
+                        && child.scripts.forms_allowed
+                        && Arc::ptr_eq(&child.token, &navigation.token)
+                        && embedded::allowed_from(security_url, &url)
+                        && embedded::allowed_from(&child.security_url, &url)
+                    {
+                        let kind = EmbeddedKind::of(document, node).expect("current embedded node");
+                        let revision = kind.revision(document, node);
+                        self.next_post = self.next_post.wrapping_add(1);
+                        let ticket = self.next_post;
+                        self.posts.insert(
+                            node,
+                            PendingPost {
+                                ticket,
+                                token: navigation.token.clone(),
+                                revision,
+                            },
+                        );
+                        let completed = self.completed_posts.clone();
+                        let security_url = security_url.to_owned();
+                        crate::spawn_worker(move || {
+                            let response = crate::post_navigation(&url, &content_type, &body)
+                                .ok()
+                                .and_then(|response| {
+                                    if matches!(response.status, 204 | 205)
+                                        || kind == EmbeddedKind::Object
+                                            && !(200..300).contains(&response.status)
+                                        || !embedded::allowed_from(
+                                            &security_url,
+                                            &response.final_url.to_string(),
+                                        )
+                                    {
+                                        return None;
+                                    }
+                                    Some(EmbeddedResponse::from_fetch(response, "text/html"))
+                                });
+                            completed.lock().unwrap().push(CompletedPost {
+                                node,
+                                ticket,
+                                response,
+                            });
+                        });
+                    }
+                }
             }
             for edit in navigation.output.edits {
                 self.history.edit(node, edit);
@@ -222,6 +318,49 @@ impl NestedNavigation {
                 }
             }
         }
+        let completed = std::mem::take(&mut *self.completed_posts.lock().unwrap());
+        for result in completed {
+            let Some(pending) = self.posts.get(&result.node) else {
+                continue;
+            };
+            if pending.ticket != result.ticket {
+                continue;
+            }
+            let Some(child) = children.slots.get(&result.node) else {
+                self.posts.remove(&result.node);
+                continue;
+            };
+            let current = if let Some(engine) = agent.as_ref() {
+                let doc = engine.host.doc.borrow();
+                self.current(&doc, result.node)
+                    && EmbeddedKind::of(&doc, result.node)
+                        .is_some_and(|kind| kind.revision(&doc, result.node) == pending.revision)
+            } else {
+                self.current(document, result.node)
+                    && EmbeddedKind::of(document, result.node).is_some_and(|kind| {
+                        kind.revision(document, result.node) == pending.revision
+                    })
+            };
+            let token_matches = Arc::ptr_eq(&child.token, &pending.token);
+            let child_security = child.security_url.clone();
+            self.posts.remove(&result.node);
+            let Some(response) = result.response else {
+                continue;
+            };
+            if !current || !token_matches || !embedded::allowed_from(&child_security, &response.url)
+            {
+                continue;
+            }
+            let Some(kind) = EmbeddedKind::of(document, result.node) else {
+                continue;
+            };
+            if let Some(entry) =
+                embedded::load_nested_post_response(document, security_url, kind, &response)
+            {
+                self.begin_document(result.node, Update::Push, entry);
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -258,6 +397,58 @@ impl NestedNavigation {
                 update_fragment_target,
             },
             agent,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_tickets_reject_superseded_and_disconnected_sources() {
+        let mut doc = donnatella_html::parse("<object id=o data=/first></object>");
+        let node = doc.get_element_by_id("o").unwrap();
+        let revision = EmbeddedKind::Object.revision(&doc, node);
+        let mut navigation = NestedNavigation::default();
+        navigation.revisions.insert(node, revision);
+        navigation.posts.insert(
+            node,
+            PendingPost {
+                ticket: 2,
+                token: Arc::new(()),
+                revision,
+            },
+        );
+        navigation
+            .completed_posts
+            .lock()
+            .unwrap()
+            .push(CompletedPost {
+                node,
+                ticket: 1,
+                response: None,
+            });
+        assert!(
+            !navigation.post_completed(),
+            "an older request cannot wake or replace the newer request"
+        );
+        navigation
+            .completed_posts
+            .lock()
+            .unwrap()
+            .push(CompletedPost {
+                node,
+                ticket: 2,
+                response: None,
+            });
+        assert!(navigation.post_completed());
+        doc.set_attribute(node, "data", "/replacement");
+        navigation.retain_sources(&doc);
+        assert!(!navigation.post_pending());
+        assert!(
+            !navigation.post_completed(),
+            "a changed source discards its queued response"
         );
     }
 }

@@ -92,7 +92,7 @@ fn interact_in_child(
 
             // Capture a native default in the leaf realm after its listeners. The
             // containing resource may have changed while those listeners ran.
-            let (result, request) = leaf.document.with_engine(Some(engine), |leaf_engine| {
+            let (mut result, request) = leaf.document.with_engine(Some(engine), |leaf_engine| {
                 let result = leaf.events.interact_at(leaf_engine, action, input_time);
                 let request = default_request(
                     &result.effect,
@@ -113,21 +113,45 @@ fn interact_in_child(
 
             // An explicit Location write or scripted action takes precedence.
             if output.request.is_none() {
-                output.request = if let Some(action) = output.action.take() {
-                    leaf.document
-                        .with_engine(Some(engine), |leaf_engine| {
-                            default_request(
-                                &Effect::Control(action),
-                                &leaf_engine.host,
-                                leaf_engine.navigation_initiator(),
-                                &leaf.security_url,
-                                leaf.scripts.forms_allowed,
-                            )
+                if output.action.is_none()
+                    && matches!(
+                        &result.effect,
+                        Effect::Control(ControlAction::Navigate {
+                            request: Submission::Post { .. },
+                            ..
                         })
-                        .flatten()
-                } else {
-                    request
-                };
+                    )
+                {
+                    if let Effect::Control(action) =
+                        std::mem::replace(&mut result.effect, Effect::None)
+                    {
+                        output.action = Some(action);
+                    }
+                }
+                let is_post = matches!(
+                    &output.action,
+                    Some(ControlAction::Navigate {
+                        request: Submission::Post { .. },
+                        ..
+                    })
+                );
+                if !is_post {
+                    output.request = if let Some(action) = output.action.take() {
+                        leaf.document
+                            .with_engine(Some(engine), |leaf_engine| {
+                                default_request(
+                                    &Effect::Control(action),
+                                    &leaf_engine.host,
+                                    leaf_engine.navigation_initiator(),
+                                    &leaf.security_url,
+                                    leaf.scripts.forms_allowed,
+                                )
+                            })
+                            .flatten()
+                    } else {
+                        request
+                    };
+                }
             }
             let doc = host.doc.borrow().clone();
             let fetch = |url: &str| {

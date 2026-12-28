@@ -101,6 +101,12 @@ impl ScriptActions {
         }));
     }
 
+    pub(crate) fn has_post(&self) -> bool {
+        matches!(&*self.pending.borrow(), Some(ControlAction::Navigate {
+            request: crate::forms::Submission::Post { .. }, ..
+        }))
+    }
+
     pub(crate) fn take(&self) -> Option<ControlAction> {
         self.pending.borrow_mut().take()
     }
@@ -541,6 +547,18 @@ mod tests {
 
     const FORM: &str = "<form id=f><input id=u name=u><input id=p type=password name=p>
         <button id=go>Go</button></form><a id=a href=/x onclick='return false'>x</a>";
+
+    #[test]
+    fn timer_post_is_visible_to_nested_scheduler() {
+        let mut page = engine("<form id=f method=post action='/posted'><input name=q value=test></form>", "");
+        let actions = Rc::new(ScriptActions::default());
+        actions.attach(&page, true, LinkPolicy::Unrestricted);
+        page.eval("setTimeout(() => document.getElementById('f').requestSubmit(), 0)").unwrap();
+        page.pump_timers_until_quiet(50).unwrap();
+        assert!(actions.has_post());
+        assert!(matches!(actions.take(), Some(ControlAction::Navigate { request: crate::forms::Submission::Post { .. }, .. })));
+        assert!(!actions.has_post());
+    }
 
     #[test]
     fn scripted_link_uses_post_click_attributes_and_blocks_reentry() {

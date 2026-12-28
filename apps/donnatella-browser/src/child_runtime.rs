@@ -675,9 +675,11 @@ impl ChildDocuments {
 
     pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
         self.slots.values_mut().filter_map(|child| {
-            if child.pending_repaint {
+            if child.pending_repaint || child.nested_navigation.post_completed()
+                || child.events.script_actions.has_post() {
                 return Some(Duration::ZERO);
             }
+            let pending_post = child.nested_navigation.post_pending().then_some(Duration::from_millis(20));
             child.document.with_engine(agent.as_deref_mut(), |engine| {
                 if engine.host.dirty.get() || engine.has_pending_child_navigation() {
                     return Some(Duration::ZERO);
@@ -685,8 +687,8 @@ impl ChildDocuments {
                 let next_frame = engine.has_animation_frames().then_some(Duration::from_millis(16));
                 let current = engine.next_timer_delay();
                 let nested = child.embedded_objects.next_timer_delay(Some(engine));
-                current.into_iter().chain(next_frame).chain(nested).min()
-            }).unwrap_or_else(|| child.static_refresh.next_delay())
+                current.into_iter().chain(next_frame).chain(nested).chain(pending_post).min()
+            }).unwrap_or_else(|| child.static_refresh.next_delay().into_iter().chain(pending_post).min())
         }).min()
     }
 
@@ -695,7 +697,8 @@ impl ChildDocuments {
         let images = self.image_client.as_ref();
         let dpr = self.dpr.unwrap_or(1.0);
         for child in self.slots.values_mut() {
-            dirty |= child.pending_repaint;
+            dirty |= child.pending_repaint || child.nested_navigation.post_completed()
+                || child.events.script_actions.has_post();
             dirty |= child.document.with_engine(agent.as_deref_mut(), |engine| {
                 let _ = engine.pump_animation_frame();
                 if images.is_none() {
@@ -709,7 +712,8 @@ impl ChildDocuments {
                 }
                 let nested_dirty = child.embedded_objects.pump_timers(Some(engine));
                 report(engine);
-                engine.take_dirty() | nested_dirty | engine.has_pending_child_navigation()
+                engine.take_dirty() | nested_dirty | child.events.script_actions.has_post()
+                    | engine.has_pending_child_navigation()
                     | engine.next_timer_delay().is_some_and(|delay| delay.is_zero())
             }).unwrap_or_else(|| child.static_refresh.next_delay().is_some_and(|delay| delay.is_zero()));
         }
