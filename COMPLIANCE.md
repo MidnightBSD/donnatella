@@ -538,3 +538,31 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `shadow-dom` (scripts on) | 7/23 |
 
 The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes mismatch references) is not comparable with the table above: `css/css-lists` 125/160, `css/css-tables` 62/155, CSS2 tables 43/250.
+
+### Script tests (testharness.js)
+
+`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. It serves files only, so tests needing wptserve's Python handlers, substitutions, HTTPS or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (291335/443423 in all; 1848 of 5561 files pass completely), at WPT commit 632168c8:
+
+| WPT directory | Subtests passing |
+|---|---:|
+| `dom` | 31710/40844 |
+| `html/dom` | 32701/34867 |
+| `html/webappapis` | 591/1183 |
+| `html/semantics` | 11784/19178 |
+| `url` | 8654/10690 |
+| `encoding` | 172140/291969 |
+| `selection` | 28544/29007 |
+| `custom-elements` | 2626/4648 |
+| `fetch/api` | 677/2252 |
+| `shadow-dom` | 513/1121 |
+| `FileAPI` | 441/643 |
+| `domparsing` | 379/2742 |
+| `webidl` | 209/339 |
+| `xhr` | 156/1236 |
+| `js` | 112/142 |
+| `webstorage` | 59/1292 |
+| `streams` | 22/1220 |
+| `hr-time` | 10/21 |
+| `console` | 7/29 |
+
+The counts are dominated by files with thousands of generated subtests (ranges, character encodings), and a file that stops early does not count the subtests it never ran. Streams and synchronous `XMLHttpRequest` are the main missing script features.
