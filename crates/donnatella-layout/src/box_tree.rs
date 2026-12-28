@@ -117,6 +117,41 @@ pub enum GridTrack {
     Repeat(u32, Vec<GridTrack>),
     /// `repeat(auto-fill|auto-fit, <tracks>)` — count resolved at layout time
     RepeatAuto(bool, Vec<GridTrack>), // bool = is_fit
+    /// A bracketed line-name list. This is template metadata, not a track.
+    LineNames(Vec<String>),
+    /// The `subgrid` keyword. This is template metadata, not a track.
+    Subgrid,
+}
+
+/// A parsed `grid-template-columns`/`grid-template-rows` value. Line names and
+/// `subgrid` stay alongside the tracks so layout can expand repeats without
+/// losing the information needed for named placement and inheritance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTemplate {
+    pub entries: Vec<GridTrack>,
+}
+
+impl GridTemplate {
+    pub fn is_subgrid(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(entry, GridTrack::Subgrid))
+    }
+
+    /// Span used when a subgrid has automatic placement in this axis. Only
+    /// the local line-name list specifies tracks here; name-only auto-fill is
+    /// expanded later, once the parent placement has supplied a used span.
+    pub fn automatic_span(&self) -> usize {
+        fn line_lists(entries: &[GridTrack]) -> usize {
+            entries.iter().fold(0usize, |total, entry| total.saturating_add(match entry {
+                GridTrack::LineNames(_) => 1,
+                GridTrack::Repeat(count, inner) => (*count as usize).saturating_mul(line_lists(inner)),
+                GridTrack::RepeatAuto(_, _) => 0,
+                _ => 0,
+            }))
+        }
+        let local = self.entries.iter().skip_while(|entry| !matches!(entry, GridTrack::Subgrid)).skip(1);
+        let entries: Vec<GridTrack> = local.cloned().collect();
+        line_lists(&entries).saturating_sub(1).max(1)
+    }
 }
 
 /// A grid line reference (`grid-column-start` etc.).
@@ -129,6 +164,10 @@ pub enum GridLine {
     Span(i64),
     /// A named line or named area (`grid-area: header`, `grid-column: content-start`).
     Named(String),
+    /// A named line with an occurrence index (`content 2`, `content -1`).
+    NamedOccurrence(String, i64),
+    /// A span counted in lines with a particular name (`span content 2`).
+    SpanNamed(String, i64),
 }
 
 /// CSS `grid-auto-flow`.
@@ -219,16 +258,49 @@ fn split_commas(toks: &[donnatella_css::Token]) -> Vec<Vec<donnatella_css::Token
     out
 }
 
-/// Parse a `grid-template-columns/rows` track list: lengths, %, fr, auto,
-/// min-content/max-content, `minmax()`, `repeat()`, and `[line-names]`
-/// (names are skipped).
+/// Parse a track list for `grid-auto-columns/rows`. Template-only metadata is
+/// filtered out recursively; use [`parse_grid_template`] when line names matter.
 pub fn parse_track_list(value: &str) -> Vec<GridTrack> {
+    fn without_metadata(entries: Vec<GridTrack>) -> Vec<GridTrack> {
+        entries.into_iter().filter_map(|entry| match entry {
+            GridTrack::LineNames(_) | GridTrack::Subgrid => None,
+            GridTrack::Repeat(count, inner) => {
+                Some(GridTrack::Repeat(count, without_metadata(inner)))
+            }
+            GridTrack::RepeatAuto(fit, inner) => {
+                Some(GridTrack::RepeatAuto(fit, without_metadata(inner)))
+            }
+            other => Some(other),
+        }).collect()
+    }
+
+    // Keep the compatibility parser's existing treatment of ordinary idents
+    // (including `none`) instead of applying template-specific CSS-wide rules.
+    let toks: Vec<donnatella_css::Token> = donnatella_css::Tokenizer::tokenize(value)
+        .into_iter()
+        .filter(|token| !matches!(token, donnatella_css::Token::WhiteSpace | donnatella_css::Token::Eof))
+        .collect();
+    without_metadata(parse_tracks(&toks))
+}
+
+fn grid_css_wide(value: &str) -> bool {
+    matches!(value.to_ascii_lowercase().as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer")
+}
+
+/// Parse a complete grid template, preserving bracketed line names and the
+/// `subgrid` keyword for layout-time expansion and inheritance.
+pub fn parse_grid_template(value: &str) -> GridTemplate {
     use donnatella_css::Token;
     let toks: Vec<Token> = Tokenizer::tokenize(value)
         .into_iter()
         .filter(|t| !matches!(t, Token::WhiteSpace | Token::Eof))
         .collect();
-    parse_tracks(&toks)
+    if matches!(toks.as_slice(), [Token::Ident(word)] if word.eq_ignore_ascii_case("none")
+        || grid_css_wide(word))
+    {
+        return GridTemplate::default();
+    }
+    GridTemplate { entries: parse_tracks(&toks) }
 }
 
 fn parse_tracks(toks: &[donnatella_css::Token]) -> Vec<GridTrack> {
@@ -270,17 +342,23 @@ fn parse_tracks(toks: &[donnatella_css::Token]) -> Vec<GridTrack> {
                 i = next;
             }
             Token::Delim('[') => {
-                // line names: skip to matching ]
                 let mut depth = 1;
+                let mut names = Vec::new();
                 i += 1;
                 while i < toks.len() && depth > 0 {
                     match &toks[i] {
                         Token::Delim('[') => depth += 1,
                         Token::Delim(']') => depth -= 1,
+                        Token::Ident(name) if depth == 1 => names.push(name.clone()),
                         _ => {}
                     }
                     i += 1;
                 }
+                out.push(GridTrack::LineNames(names));
+            }
+            Token::Ident(word) if word.eq_ignore_ascii_case("subgrid") => {
+                out.push(GridTrack::Subgrid);
+                i += 1;
             }
             t => {
                 out.push(parse_single_track(std::slice::from_ref(t)));
@@ -408,7 +486,10 @@ fn parse_grid_axis(s: &str) -> (GridLine, GridLine) {
         parse_grid_line_tokens(&start)
     };
     let e_line = if end.is_empty() {
-        GridLine::Auto
+        match &s_line {
+            GridLine::Named(name) => GridLine::Named(name.clone()),
+            _ => GridLine::Auto,
+        }
     } else {
         parse_grid_line_tokens(&end)
     };
@@ -418,12 +499,21 @@ fn parse_grid_axis(s: &str) -> (GridLine, GridLine) {
 fn parse_grid_line_tokens(toks: &[donnatella_css::Token]) -> GridLine {
     use donnatella_css::Token;
     match toks {
-        [Token::Ident(w), Token::Number(n)] if w.eq_ignore_ascii_case("span") => GridLine::Span(*n as i64),
+        [Token::Ident(w), Token::Number(n)] if w.eq_ignore_ascii_case("span") && *n >= 1.0 => GridLine::Span(*n as i64),
+        [Token::Ident(w), Token::Ident(name)] if w.eq_ignore_ascii_case("span") => GridLine::SpanNamed(name.clone(), 1),
+        [Token::Ident(w), Token::Ident(name), Token::Number(n)] if w.eq_ignore_ascii_case("span") && *n >= 1.0 => {
+            GridLine::SpanNamed(name.clone(), *n as i64)
+        }
+        [Token::Ident(w), Token::Number(n), Token::Ident(name)] if w.eq_ignore_ascii_case("span") && *n >= 1.0 => {
+            GridLine::SpanNamed(name.clone(), *n as i64)
+        }
+        [Token::Ident(w)] if grid_css_wide(w) => GridLine::Auto,
         [Token::Ident(w)] if w.eq_ignore_ascii_case("auto") => GridLine::Auto,
         [Token::Ident(w)] if w.eq_ignore_ascii_case("span") => GridLine::Span(1),
         [Token::Ident(w)] => GridLine::Named(w.clone()),
-        [Token::Number(n)] => GridLine::Line(*n as i64),
-        [Token::Ident(_w), Token::Number(n)] => GridLine::Line(*n as i64), // named line + number
+        [Token::Number(n)] if *n != 0.0 => GridLine::Line(*n as i64),
+        [Token::Ident(name), Token::Number(n)] if *n != 0.0 => GridLine::NamedOccurrence(name.clone(), *n as i64),
+        [Token::Number(n), Token::Ident(name)] if *n != 0.0 => GridLine::NamedOccurrence(name.clone(), *n as i64),
         _ => GridLine::Auto,
     }
 }
@@ -907,8 +997,8 @@ pub struct ResolvedProps {
     pub align_self: AlignSelf,
     pub order: i64,
     // ---- grid (phase 9); container properties ----
-    pub grid_template_columns: Vec<GridTrack>,
-    pub grid_template_rows: Vec<GridTrack>,
+    pub grid_template_columns: GridTemplate,
+    pub grid_template_rows: GridTemplate,
     /// Rows of named cells from `grid-template-areas`; `None` is a null cell.
     pub grid_template_areas: Vec<Vec<Option<String>>>,
     /// `grid-auto-columns`/`grid-auto-rows` (implicit track sizes; cycled)
@@ -1007,8 +1097,8 @@ impl Default for ResolvedProps {
             flex_basis: FlexBasis::Auto,
             align_self: AlignSelf::Auto,
             order: 0,
-            grid_template_columns: Vec::new(),
-            grid_template_rows: Vec::new(),
+            grid_template_columns: GridTemplate::default(),
+            grid_template_rows: GridTemplate::default(),
             grid_template_areas: Vec::new(),
             grid_auto_columns: vec![GridTrack::Auto],
             grid_auto_rows: vec![GridTrack::Auto],
@@ -2460,23 +2550,14 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .unwrap_or(0);
     // ---- grid (phase 9) ----
     p.grid_template_columns = get("grid-template-columns")
-        .map(parse_track_list)
+        .map(parse_grid_template)
         .unwrap_or_default();
     p.grid_template_rows = get("grid-template-rows")
-        .map(parse_track_list)
+        .map(parse_grid_template)
         .unwrap_or_default();
-    let grid_subgrid = ["grid", "grid-template-columns", "grid-template-rows"]
-        .into_iter()
-        .any(|name| get(name).is_some_and(|value| value.to_ascii_lowercase().contains("subgrid")));
-    p.grid_template_areas = if grid_subgrid {
-        // Subgrid line inheritance is not implemented yet; do not apply a
-        // parent-style area map as though this were an independent grid.
-        Vec::new()
-    } else {
-        get("grid-template-areas")
-            .map(parse_grid_template_areas)
-            .unwrap_or_default()
-    };
+    p.grid_template_areas = get("grid-template-areas")
+        .map(parse_grid_template_areas)
+        .unwrap_or_default();
     p.grid_auto_columns = get("grid-auto-columns")
         .map(parse_track_list)
         .unwrap_or_else(|| vec![GridTrack::Auto]);
@@ -2516,11 +2597,17 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         "center" => JustifyItems::Center,
         _ => JustifyItems::Stretch,
     };
-    // item placement: shorthands first, then longhands override
-    let (cs, ce) = get("grid-column").map(parse_grid_axis).unwrap_or((GridLine::Auto, GridLine::Auto));
+    // Item placement: shorthands first, then longhands override. This also
+    // applies to var() shorthands, which are substituted without being
+    // expanded into longhands during cascade processing.
+    let (cs, ce) = get("grid-column")
+        .map(parse_grid_axis)
+        .unwrap_or((GridLine::Auto, GridLine::Auto));
     p.grid_column_start = cs;
     p.grid_column_end = ce;
-    let (rs, re) = get("grid-row").map(parse_grid_axis).unwrap_or((GridLine::Auto, GridLine::Auto));
+    let (rs, re) = get("grid-row")
+        .map(parse_grid_axis)
+        .unwrap_or((GridLine::Auto, GridLine::Auto));
     p.grid_row_start = rs;
     p.grid_row_end = re;
     // grid-area: <row-start> / <col-start> / <row-end> / <col-end>

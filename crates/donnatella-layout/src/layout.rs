@@ -452,6 +452,36 @@ fn layout_block_with_child_height(
     child_height: Option<Option<f64>>,
     collapsing: Option<CollapsingMargins>,
 ) -> f64 {
+    layout_block_with_child_height_context(b, x, y, containing_width, l, floats, cb, child_height, collapsing, None)
+}
+
+/// Lay out a direct grid item with the parent-axis state needed by subgrid.
+/// All measuring and recursive calls use the wrapper above and pass no state.
+fn layout_block_f_with_subgrid(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+    subgrid: SubgridContext,
+) -> f64 {
+    layout_block_with_child_height_context(b, x, y, containing_width, l, floats, cb, None, None, Some(subgrid))
+}
+
+fn layout_block_with_child_height_context(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+    child_height: Option<Option<f64>>,
+    collapsing: Option<CollapsingMargins>,
+    subgrid: Option<SubgridContext>,
+) -> f64 {
     set_replaced_image_insets(b, Some(containing_width), l);
     let props = b.props.clone();
     if matches!(props.display, Display::Table | Display::InlineTable) {
@@ -461,7 +491,7 @@ fn layout_block_with_child_height(
         return layout_flex_f(b, x, y, containing_width, l, floats, cb);
     }
     if matches!(props.display, Display::Grid | Display::InlineGrid) {
-        return layout_grid_f(b, x, y, containing_width, l, floats, cb);
+        return layout_grid_f(b, x, y, containing_width, l, floats, cb, subgrid);
     }
     let geometry = block_geometry(b, containing_width, l);
     let BlockGeometry { margin, padding, border, width, margin_left } = geometry;
@@ -1345,7 +1375,7 @@ fn layout_flex_f(
 
 // ---------------------------------------------------------------- phase 9: CSS grid
 
-use crate::box_tree::{GridAutoFlow, GridLine, GridTrack, JustifyItems};
+use crate::box_tree::{GridAutoFlow, GridLine, GridTemplate, GridTrack, JustifyItems};
 
 /// A placed grid item: track-index rectangle (0-based) + box.
 struct GridItem {
@@ -1360,7 +1390,7 @@ struct GridItem {
 /// count `n` (grid has n+1 lines; negative lines count from the end).
 pub fn resolve_grid_line(line: GridLine, n: usize) -> Option<i64> {
     match line {
-        GridLine::Auto | GridLine::Span(_) | GridLine::Named(_) => None,
+        GridLine::Auto | GridLine::Span(_) | GridLine::Named(_) | GridLine::NamedOccurrence(..) | GridLine::SpanNamed(..) => None,
         GridLine::Line(l) => {
             let l = if l < 0 { l + (n as i64 + 2) } else { l };
             Some(l.clamp(1, n as i64 + 1))
@@ -1399,40 +1429,175 @@ fn grid_align(justify: JustifyContent, align: AlignContent, is_content: bool, le
     }
 }
 
-/// Expand `repeat()` entries in a track list. `avail` is used to resolve
-/// `auto-fill`/`auto-fit` counts (None → 1 repetition).
-fn expand_tracks(tracks: &[GridTrack], avail: Option<f64>, gap: f64, l: &Layout, props: &ResolvedProps) -> Vec<GridTrack> {
-    let mut out = Vec::new();
-    for t in tracks {
-        match t {
-            GridTrack::Repeat(n, inner) => {
-                let expanded = expand_tracks(inner, avail, gap, l, props);
-                for _ in 0..*n {
-                    out.extend(expanded.iter().cloned());
+#[derive(Clone, Default)]
+struct ExpandedGridTemplate {
+    tracks: Vec<GridTrack>,
+    /// Explicit names at each line; there are tracks + 1 entries.
+    line_names: Vec<Vec<String>>,
+    subgrid: bool,
+}
+
+type AreaLines = Vec<(String, usize, usize)>;
+
+#[derive(Clone)]
+struct SubgridAxis {
+    template: ExpandedGridTemplate,
+    area_lines: AreaLines,
+    sizes: Vec<f64>,
+    /// Track offsets relative to the subgrid's parent-grid area origin.
+    offsets: Vec<f64>,
+}
+
+#[derive(Clone, Default)]
+struct SubgridContext {
+    column: Option<SubgridAxis>,
+    row: Option<SubgridAxis>,
+}
+
+/// Append an expanded repeated section, merging names on their shared line.
+fn append_template(out: &mut ExpandedGridTemplate, inner: &ExpandedGridTemplate) {
+    if let (Some(dst), Some(src)) = (out.line_names.last_mut(), inner.line_names.first()) {
+        dst.extend(src.iter().cloned());
+    }
+    for (index, track) in inner.tracks.iter().enumerate() {
+        out.tracks.push(track.clone());
+        out.line_names.push(inner.line_names.get(index + 1).cloned().unwrap_or_default());
+    }
+}
+
+/// Expand repeats while preserving line names. A syntactic subgrid without a
+/// ready parent context has used value `none`, not a fabricated auto track.
+fn expand_template_entries(
+    entries: &[GridTrack],
+    avail: Option<f64>,
+    gap: f64,
+    l: &Layout,
+    props: &ResolvedProps,
+) -> ExpandedGridTemplate {
+    let mut out = ExpandedGridTemplate { line_names: vec![Vec::new()], ..Default::default() };
+    for entry in entries {
+        match entry {
+            GridTrack::LineNames(names) => {
+                if let Some(line) = out.line_names.last_mut() {
+                    line.extend(names.iter().cloned());
+                }
+            }
+            GridTrack::Subgrid => out.subgrid = true,
+            GridTrack::Repeat(count, inner) => {
+                let expanded = expand_template_entries(inner, avail, gap, l, props);
+                for _ in 0..*count {
+                    append_template(&mut out, &expanded);
                 }
             }
             GridTrack::RepeatAuto(is_fit, inner) => {
-                let expanded = expand_tracks(inner, avail, gap, l, props);
-                // count = floor((avail + gap) / (track_min + gap)), at least 1
-                let min: f64 = expanded
-                    .iter()
-                    .map(|t| track_min_size(t, None, l, props))
+                let expanded = expand_template_entries(inner, avail, gap, l, props);
+                let min: f64 = expanded.tracks.iter()
+                    .map(|track| track_min_size(track, None, l, props))
                     .fold(f64::INFINITY, f64::min)
                     .max(0.0);
-                let count = if min > 0.0 {
+                let count = if expanded.tracks.is_empty() {
+                    0
+                } else if min > 0.0 {
                     avail.map(|a| (((a + gap) / (min + gap)).floor() as u32).max(1)).unwrap_or(1)
                 } else {
                     1
                 };
                 let _ = is_fit;
                 for _ in 0..count {
-                    out.extend(expanded.iter().cloned());
+                    append_template(&mut out, &expanded);
                 }
             }
-            other => out.push(other.clone()),
+            track => {
+                out.tracks.push(track.clone());
+                out.line_names.push(Vec::new());
+            }
         }
     }
-    out
+    if out.subgrid {
+        ExpandedGridTemplate { line_names: vec![Vec::new()], subgrid: true, ..Default::default() }
+    } else {
+        out
+    }
+}
+
+fn expand_grid_template(
+    template: &GridTemplate,
+    avail: Option<f64>,
+    gap: f64,
+    l: &Layout,
+    props: &ResolvedProps,
+) -> ExpandedGridTemplate {
+    expand_template_entries(&template.entries, avail, gap, l, props)
+}
+
+/// Number of line-name sets in a subgrid local name list. Auto-fill contributes
+/// `auto_count` repetitions; fixed integer repeats are always expanded.
+fn subgrid_name_list_len(entries: &[GridTrack], auto_count: usize) -> usize {
+    entries.iter().fold(0usize, |total, entry| total.saturating_add(match entry {
+        GridTrack::LineNames(_) => 1,
+        GridTrack::Repeat(count, inner) => (*count as usize).saturating_mul(subgrid_name_list_len(inner, auto_count)),
+        GridTrack::RepeatAuto(is_fit, inner) => {
+            if *is_fit { 0 } else { auto_count.saturating_mul(subgrid_name_list_len(inner, 0)) }
+        }
+        _ => 0,
+    }))
+}
+
+fn append_subgrid_names(entries: &[GridTrack], auto_count: usize, out: &mut Vec<Vec<String>>) {
+    for entry in entries {
+        match entry {
+            GridTrack::LineNames(names) => out.push(names.clone()),
+            GridTrack::Repeat(count, inner) => {
+                for _ in 0..*count {
+                    append_subgrid_names(inner, auto_count, out);
+                }
+            }
+            GridTrack::RepeatAuto(is_fit, inner) if !is_fit => {
+                for _ in 0..auto_count {
+                    append_subgrid_names(inner, 0, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Resolve local subgrid names against the used span supplied by parent
+/// placement. Auto-fill uses complete patterns only; excess sets are truncated
+/// and any unfilled trailing lines receive empty local name sets.
+fn resolve_subgrid_line_names(template: &GridTemplate, span: usize) -> Vec<Vec<String>> {
+    let entries = template.entries.iter()
+        .skip_while(|entry| !matches!(entry, GridTrack::Subgrid))
+        .skip(1)
+        .cloned()
+        .collect::<Vec<_>>();
+    let fixed = subgrid_name_list_len(&entries, 0);
+    let pattern = entries.iter().find_map(|entry| match entry {
+        GridTrack::RepeatAuto(is_fit, inner) if !is_fit => Some(subgrid_name_list_len(inner, 0)),
+        _ => None,
+    }).unwrap_or(0);
+    let target = span.saturating_add(1);
+    let auto_count = if pattern > 0 {
+        target.saturating_sub(fixed) / pattern
+    } else {
+        0
+    };
+    let mut names = Vec::new();
+    append_subgrid_names(&entries, auto_count, &mut names);
+    names.truncate(target);
+    names.resize_with(target, Vec::new);
+    names
+}
+
+fn merge_local_line_names(template: &mut ExpandedGridTemplate, local: &[Vec<String>]) {
+    for (index, names) in local.iter().enumerate() {
+        let Some(line) = template.line_names.get_mut(index) else { break };
+        for name in names {
+            if !line.contains(name) {
+                line.push(name.clone());
+            }
+        }
+    }
 }
 
 /// Resolve the fixed/minimum size of a track (fr/auto → 0 without content).
@@ -1442,7 +1607,7 @@ fn track_min_size(t: &GridTrack, pct_base: Option<f64>, l: &Layout, props: &Reso
         GridTrack::Fr(_) => 0.0,
         GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent => 0.0,
         GridTrack::MinMax(lo, _) => track_min_size(lo, pct_base, l, props),
-        GridTrack::Repeat(..) | GridTrack::RepeatAuto(..) => 0.0,
+        GridTrack::Repeat(..) | GridTrack::RepeatAuto(..) | GridTrack::LineNames(_) | GridTrack::Subgrid => 0.0,
     }
 }
 
@@ -1519,7 +1684,7 @@ fn size_axis_tracks(
                 };
                 (lo_v.max(0.0).min(hi_v.max(0.0)), fr)
             }
-            GridTrack::Repeat(..) | GridTrack::RepeatAuto(..) => (0.0, 0.0),
+            GridTrack::Repeat(..) | GridTrack::RepeatAuto(..) | GridTrack::LineNames(_) | GridTrack::Subgrid => (0.0, 0.0),
         };
         fr_total += fr;
         sizes.push(base);
@@ -1597,9 +1762,20 @@ fn layout_grid_f(
     l: &Layout,
     floats: &mut Vec<FloatRect>,
     cb: Cb,
+    subgrid: Option<SubgridContext>,
 ) -> f64 {
     use crate::box_tree::AlignItems;
     let props = b.props.clone();
+    let inherited_column = if props.grid_template_columns.is_subgrid() {
+        subgrid.as_ref().and_then(|context| context.column.clone())
+    } else {
+        None
+    };
+    let inherited_row = if props.grid_template_rows.is_subgrid() {
+        subgrid.as_ref().and_then(|context| context.row.clone())
+    } else {
+        None
+    };
     let margin = [
         l.resolve_len(&props.margin[0], &props, Some(containing_width)),
         l.resolve_len(&props.margin[1], &props, Some(containing_width)),
@@ -1618,9 +1794,11 @@ fn layout_grid_f(
         l.resolve_len(&props.border_width[2], &props, None),
         l.resolve_len(&props.border_width[3], &props, None),
     ];
-    let specified_width = props
-        .width
-        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
+    let specified_width = if inherited_column.is_some() {
+        None
+    } else {
+        props.width.map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width))
+    };
     let (width, ml, _mr) = match specified_width {
         Some(w) => {
             let bw = if props.box_sizing == BoxSizing::BorderBox {
@@ -1663,16 +1841,17 @@ fn layout_grid_f(
     let content_x = b.x + border[3] + padding[3];
     let content_y = b.y + border[0] + padding[0];
     let content_width = (width - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
-    let specified_content_height = props
-        .height
-        .and_then(|h| l.resolve_height(&h, &props, containing_width))
-        .map(|h| {
+    let specified_content_height = if inherited_row.is_some() {
+        None
+    } else {
+        props.height.and_then(|h| l.resolve_height(&h, &props, containing_width)).map(|h| {
             if props.box_sizing == BoxSizing::BorderBox {
                 (h - padding[0] - padding[2] - border[0] - border[2]).max(0.0)
             } else {
                 h
             }
-        });
+        })
+    };
     let gap_c = l.resolve_len(&props.gap[1], &props, Some(content_width));
     let gap_r = l.resolve_len(&props.gap[0], &props, Some(content_width));
 
@@ -1731,15 +1910,48 @@ fn layout_grid_f(
     // `order` applies to grid items too
     items.sort_by_key(|it| it.b.props.order);
 
-    // explicit track COUNTS must account for repeat() expansion, otherwise
-    // repeat(2, ...) looks like a single track and auto-placement wraps
-    // every item onto its own row
-    let n_cols_explicit = expand_tracks(&props.grid_template_columns, Some(content_width), gap_c, l, &props)
-        .len()
-        .max(props.grid_template_areas.first().map_or(0, Vec::len));
-    let n_rows_explicit = expand_tracks(&props.grid_template_rows, specified_content_height, gap_r, l, &props)
-        .len()
-        .max(props.grid_template_areas.len());
+    // Expand independent templates, or adopt the parent's resolved tracks and
+    // names. Local subgrid names are resolved only after the used span is known.
+    let col_template = if let Some(axis) = &inherited_column {
+        let mut template = axis.template.clone();
+        let local = resolve_subgrid_line_names(&props.grid_template_columns, axis.sizes.len());
+        merge_local_line_names(&mut template, &local);
+        template
+    } else {
+        expand_grid_template(&props.grid_template_columns, Some(content_width), gap_c, l, &props)
+    };
+    let row_template = if let Some(axis) = &inherited_row {
+        let mut template = axis.template.clone();
+        let local = resolve_subgrid_line_names(&props.grid_template_rows, axis.sizes.len());
+        merge_local_line_names(&mut template, &local);
+        template
+    } else {
+        expand_grid_template(&props.grid_template_rows, specified_content_height, gap_r, l, &props)
+    };
+    let mut col_area_lines = inherited_column.as_ref().map(|axis| axis.area_lines.clone()).unwrap_or_default();
+    let mut row_area_lines = inherited_row.as_ref().map(|axis| axis.area_lines.clone()).unwrap_or_default();
+    let local_col_areas = area_lines_from_areas(&props.grid_template_areas, true);
+    let local_row_areas = area_lines_from_areas(&props.grid_template_areas, false);
+    col_area_lines.extend(if inherited_column.is_some() {
+        clamp_area_lines(local_col_areas, col_template.tracks.len())
+    } else {
+        local_col_areas
+    });
+    row_area_lines.extend(if inherited_row.is_some() {
+        clamp_area_lines(local_row_areas, row_template.tracks.len())
+    } else {
+        local_row_areas
+    });
+    let n_cols_explicit = col_template.tracks.len().max(if inherited_column.is_some() {
+        0
+    } else {
+        props.grid_template_areas.first().map_or(0, Vec::len)
+    });
+    let n_rows_explicit = row_template.tracks.len().max(if inherited_row.is_some() {
+        0
+    } else {
+        props.grid_template_areas.len()
+    });
     let column_flow = matches!(props.grid_auto_flow, GridAutoFlow::Column | GridAutoFlow::ColumnDense);
 
     // ---- placement ----
@@ -1752,20 +1964,46 @@ fn layout_grid_f(
     let mut resolved: Vec<(Option<usize>, Option<usize>, usize, usize)> = Vec::with_capacity(items.len());
     for it in &items {
         let p = &it.b.props;
-        let (c, cs) = resolve_axis(
-            &p.grid_column_start,
-            &p.grid_column_end,
-            n_cols_explicit,
-            &props.grid_template_areas,
-            true,
-        );
-        let (r, rs) = resolve_axis(
-            &p.grid_row_start,
-            &p.grid_row_end,
-            n_rows_explicit,
-            &props.grid_template_areas,
-            false,
-        );
+        let column_subgrid = p.grid_template_columns.is_subgrid();
+        let row_subgrid = p.grid_template_rows.is_subgrid();
+        let (c, cs) = if inherited_column.is_some() || column_subgrid {
+            resolve_signed_axis(
+                &p.grid_column_start,
+                &p.grid_column_end,
+                n_cols_explicit,
+                &col_template.line_names,
+                &col_area_lines,
+                if column_subgrid { p.grid_template_columns.automatic_span() } else { 1 },
+                inherited_column.is_some(),
+            )
+        } else {
+            resolve_axis(
+                &p.grid_column_start,
+                &p.grid_column_end,
+                n_cols_explicit,
+                &props.grid_template_areas,
+                true,
+            )
+        };
+        let (r, rs) = if inherited_row.is_some() || row_subgrid {
+            resolve_signed_axis(
+                &p.grid_row_start,
+                &p.grid_row_end,
+                n_rows_explicit,
+                &row_template.line_names,
+                &row_area_lines,
+                if row_subgrid { p.grid_template_rows.automatic_span() } else { 1 },
+                inherited_row.is_some(),
+            )
+        } else {
+            resolve_axis(
+                &p.grid_row_start,
+                &p.grid_row_end,
+                n_rows_explicit,
+                &props.grid_template_areas,
+                false,
+            )
+        };
         resolved.push((c, r, cs, rs));
     }
     let mut cursor: (usize, usize) = (0, 0); // 0-based track indices
@@ -1779,7 +2017,7 @@ fn layout_grid_f(
             if !pred(&resolved[i]) {
                 continue;
             }
-            let (col_opt, row_opt, col_span, row_span) = resolved[i];
+            let (col_opt, row_opt, mut col_span, mut row_span) = resolved[i];
             let (mut col, mut row) = (col_opt, row_opt);
             if col.is_none() && row.is_none() {
                 // both auto: advance the sparse cursor
@@ -1833,6 +2071,30 @@ fn layout_grid_f(
                 }
                 row = Some(r);
             }
+            // Subgridded axes have no implicit tracks. Clamp each candidate
+            // before recording occupancy or extending the implicit grid.
+            if inherited_column.is_some() && n_cols_explicit > 0 {
+                col_span = col_span.max(1).min(n_cols_explicit);
+                if let Some(start) = col {
+                    if start >= n_cols_explicit {
+                        col = Some(n_cols_explicit - 1);
+                        col_span = 1;
+                    } else {
+                        col_span = col_span.min(n_cols_explicit - start).max(1);
+                    }
+                }
+            }
+            if inherited_row.is_some() && n_rows_explicit > 0 {
+                row_span = row_span.max(1).min(n_rows_explicit);
+                if let Some(start) = row {
+                    if start >= n_rows_explicit {
+                        row = Some(n_rows_explicit - 1);
+                        row_span = 1;
+                    } else {
+                        row_span = row_span.min(n_rows_explicit - start).max(1);
+                    }
+                }
+            }
             let col = col.unwrap_or(0);
             let row = row.unwrap_or(0);
             resolved[i] = (Some(col), Some(row), col_span, row_span);
@@ -1860,54 +2122,75 @@ fn layout_grid_f(
     // implicit track templates (explicit tracks already expanded above)
     let auto_col = props.grid_auto_columns.first().cloned().unwrap_or(GridTrack::Auto);
     let auto_row = props.grid_auto_rows.first().cloned().unwrap_or(GridTrack::Auto);
-    let mut col_tracks = expand_tracks(&props.grid_template_columns, Some(content_width), gap_c, l, &props);
-    while col_tracks.len() < max_col {
-        col_tracks.push(auto_col.clone());
+    let mut col_tracks = col_template.tracks.clone();
+    if inherited_column.is_none() {
+        while col_tracks.len() < max_col {
+            col_tracks.push(auto_col.clone());
+        }
     }
-    let mut row_tracks = expand_tracks(&props.grid_template_rows, specified_content_height, gap_r, l, &props);
-    while row_tracks.len() < max_row {
-        row_tracks.push(auto_row.clone());
+    let mut row_tracks = row_template.tracks.clone();
+    if inherited_row.is_none() {
+        while row_tracks.len() < max_row {
+            row_tracks.push(auto_row.clone());
+        }
     }
 
     // ---- track sizing ----
-    // columns: definite available width
-    let col_content: Vec<(f64, f64)> = (0..col_tracks.len())
-        .map(|i| track_content(&items, true, i, l, Some(content_width)))
-        .collect();
-    let mut col_sizes = size_axis_tracks(col_tracks.clone(), Some(content_width), gap_c, &col_content, l, &props);
-    if props.justify_content == crate::box_tree::JustifyContent::FlexStart {
+    // Inherited axes already have used sizes and offsets from the parent.
+    let col_content: Vec<(f64, f64)> = if inherited_column.is_some() {
+        Vec::new()
+    } else {
+        (0..col_tracks.len()).map(|i| track_content(&items, true, i, l, Some(content_width))).collect()
+    };
+    let mut col_sizes = inherited_column.as_ref().map_or_else(
+        || size_axis_tracks(col_tracks.clone(), Some(content_width), gap_c, &col_content, l, &props),
+        |axis| axis.sizes.clone(),
+    );
+    if inherited_column.is_none() && props.justify_content == crate::box_tree::JustifyContent::FlexStart {
         stretch_auto_columns(&col_tracks, &mut col_sizes, &col_content, content_width, gap_c);
     }
+    let col_offsets = inherited_column.as_ref().map_or_else(
+        || track_offsets(&col_sizes, gap_c),
+        |axis| axis.offsets.clone(),
+    );
 
-    // rows: measure item heights at their area widths first
-    let col_offsets = track_offsets(&col_sizes, gap_c);
-    let mut row_content: Vec<(f64, f64)> = vec![(0.0, 0.0); row_tracks.len()];
-    // pass 1: lay out items at x=0,y=0 with area width to measure heights
-    let mut measured_h: Vec<f64> = Vec::with_capacity(items.len());
-    for it in items.iter() {
-        let area_w = area_size(&col_sizes, &col_offsets, it.col, it.col_span, gap_c);
-        // on a copy: layout turns inline children into line boxes, which a
-        // second pass over the same box would lose
-        let h = layout_block_f(&mut it.b.clone(), 0.0, 0.0, area_w, l, &mut Vec::new(), cb);
-        measured_h.push(h);
-    }
-    for (i, it) in items.iter().enumerate() {
-        if it.row_span == 1 && it.row < row_content.len() {
-            // layout_block_f returns the margin-box height (margins included)
-            let h = measured_h[i];
-            row_content[it.row].0 = row_content[it.row].0.max(h);
-            row_content[it.row].1 = row_content[it.row].1.max(h);
+    // Rows on a standalone axis are measured at their final area widths.
+    let (row_sizes, row_offsets) = if let Some(axis) = &inherited_row {
+        (axis.sizes.clone(), axis.offsets.clone())
+    } else {
+        let mut row_content: Vec<(f64, f64)> = vec![(0.0, 0.0); row_tracks.len()];
+        let mut measured_h: Vec<f64> = Vec::with_capacity(items.len());
+        for it in items.iter() {
+            let area_w = area_size(&col_sizes, &col_offsets, it.col, it.col_span, gap_c);
+            // On a copy: layout turns inline children into line boxes, which a
+            // second pass over the same box would lose. No parent context leaks
+            // into this measuring pass.
+            let h = layout_block_f(&mut it.b.clone(), 0.0, 0.0, area_w, l, &mut Vec::new(), cb);
+            measured_h.push(h);
         }
-    }
-    let row_avail = specified_content_height;
-    let row_sizes = size_axis_tracks(row_tracks, row_avail, gap_r, &row_content, l, &props);
-    let row_offsets = track_offsets(&row_sizes, gap_r);
+        for (i, it) in items.iter().enumerate() {
+            if it.row_span == 1 && it.row < row_content.len() {
+                let h = measured_h[i];
+                row_content[it.row].0 = row_content[it.row].0.max(h);
+                row_content[it.row].1 = row_content[it.row].1.max(h);
+            }
+        }
+        let sizes = size_axis_tracks(row_tracks.clone(), specified_content_height, gap_r, &row_content, l, &props);
+        let offsets = track_offsets(&sizes, gap_r);
+        (sizes, offsets)
+    };
 
     // justify-content / align-content distribution
     let total_col: f64 = col_sizes.iter().sum::<f64>() + gap_c * col_sizes.len().saturating_sub(1) as f64;
-    let (jc_off, jc_gap) = grid_align(props.justify_content, props.align_content, false, content_width - total_col, col_sizes.len());
+    let (jc_off, jc_gap) = if inherited_column.is_some() {
+        (0.0, 0.0)
+    } else {
+        grid_align(props.justify_content, props.align_content, false, content_width - total_col, col_sizes.len())
+    };
     let total_row: f64 = row_sizes.iter().sum::<f64>() + gap_r * row_sizes.len().saturating_sub(1) as f64;
-    let (ac_off, ac_gap) = if specified_content_height.is_some() {
+    let (ac_off, ac_gap) = if inherited_row.is_some() {
+        (0.0, 0.0)
+    } else if specified_content_height.is_some() {
         grid_align(props.justify_content, props.align_content, true, specified_content_height.unwrap() - total_row, row_sizes.len())
     } else {
         (0.0, 0.0)
@@ -1916,13 +2199,55 @@ fn layout_grid_f(
     // ---- final placement of items ----
     let justify_items = props.justify_items;
     let align_items = props.align_items;
+    let mut context_col_template = col_template.clone();
+    context_col_template.tracks = col_tracks.clone();
+    context_col_template.line_names.resize(col_tracks.len() + 1, Vec::new());
+    let mut context_row_template = row_template.clone();
+    context_row_template.tracks = row_tracks.clone();
+    context_row_template.line_names.resize(row_tracks.len() + 1, Vec::new());
     for it in items.iter_mut() {
         let ax = content_x + jc_off + col_offsets[it.col] + jc_gap * it.col as f64;
         let ay = content_y + ac_off + row_offsets[it.row] + ac_gap * it.row as f64;
         let area_w = area_size(&col_sizes, &col_offsets, it.col, it.col_span, gap_c + jc_gap);
         let area_h = area_size(&row_sizes, &row_offsets, it.row, it.row_span, gap_r + ac_gap);
-        // lay out at the area origin; then apply justify/align offsets
-        layout_block_f(&mut it.b, ax, ay, area_w, l, floats, cb);
+        // Only a direct item receives parent-axis state. Measuring passes and
+        // all other recursive layout calls explicitly receive none.
+        let horizontal = !props.vertical_writing && !it.b.props.vertical_writing;
+        let item_gap_c = l.resolve_len(&it.b.props.gap[1], &it.b.props, Some(area_w));
+        let item_gap_r = l.resolve_len(&it.b.props.gap[0], &it.b.props, Some(area_w));
+        let allow_column = horizontal
+            && jc_off == 0.0
+            && gap_c + jc_gap == 0.0
+            && item_gap_c == 0.0
+            && n_cols_explicit > 0
+            && it.col.saturating_add(it.col_span) <= n_cols_explicit;
+        let allow_row = horizontal
+            && ac_off == 0.0
+            && gap_r + ac_gap == 0.0
+            && item_gap_r == 0.0
+            && n_rows_explicit > 0
+            && it.row.saturating_add(it.row_span) <= n_rows_explicit;
+        let item_context = subgrid_context_for_item(
+            it,
+            &context_col_template,
+            &col_area_lines,
+            &col_sizes,
+            &col_offsets,
+            &context_row_template,
+            &row_area_lines,
+            &row_sizes,
+            &row_offsets,
+            allow_column,
+            allow_row,
+        );
+        let item_subgrid_column = item_context.column.is_some();
+        let item_subgrid_row = item_context.row.is_some();
+        // Lay out at the area origin; then apply justify/align offsets.
+        if item_subgrid_column || item_subgrid_row {
+            layout_block_f_with_subgrid(&mut it.b, ax, ay, area_w, l, floats, cb, item_context);
+        } else {
+            layout_block_f(&mut it.b, ax, ay, area_w, l, floats, cb);
+        }
         let p = it.b.props.clone();
         let ml = l.resolve_len(&p.margin[3], &p, Some(area_w));
         let mr = l.resolve_len(&p.margin[1], &p, Some(area_w));
@@ -1931,28 +2256,36 @@ fn layout_grid_f(
         let outer_w = it.b.width + ml + mr;
         let outer_h = it.b.height + mt + mb;
         let self_justify = justify_items;
-        let dx = match self_justify {
-            JustifyItems::Start => 0.0,
-            JustifyItems::End => (area_w - outer_w).max(0.0),
-            JustifyItems::Center => (area_w - outer_w).max(0.0) / 2.0,
-            JustifyItems::Stretch => 0.0,
+        let dx = if item_subgrid_column {
+            0.0
+        } else {
+            match self_justify {
+                JustifyItems::Start => 0.0,
+                JustifyItems::End => (area_w - outer_w).max(0.0),
+                JustifyItems::Center => (area_w - outer_w).max(0.0) / 2.0,
+                JustifyItems::Stretch => 0.0,
+            }
         };
         let self_align = match p.align_self {
             crate::box_tree::AlignSelf::Auto => align_items,
             crate::box_tree::AlignSelf::Items(v) => v,
         };
-        let (dy, stretch_h) = match self_align {
-            AlignItems::Stretch => {
-                if p.height.is_none() {
-                    (0.0, Some((area_h - mt - mb).max(0.0)))
-                } else {
-                    (0.0, None)
+        let (dy, stretch_h) = if item_subgrid_row {
+            (0.0, None)
+        } else {
+            match self_align {
+                AlignItems::Stretch => {
+                    if p.height.is_none() {
+                        (0.0, Some((area_h - mt - mb).max(0.0)))
+                    } else {
+                        (0.0, None)
+                    }
                 }
+                AlignItems::FlexStart => (0.0, None),
+                AlignItems::FlexEnd => ((area_h - outer_h).max(0.0), None),
+                AlignItems::Center => ((area_h - outer_h).max(0.0) / 2.0, None),
+                AlignItems::Baseline => (0.0, None),
             }
-            AlignItems::FlexStart => (0.0, None),
-            AlignItems::FlexEnd => ((area_h - outer_h).max(0.0), None),
-            AlignItems::Center => ((area_h - outer_h).max(0.0) / 2.0, None),
-            AlignItems::Baseline => (0.0, None),
         };
         if dx != 0.0 || dy != 0.0 {
             translate(&mut it.b, dx, dy);
@@ -1975,12 +2308,16 @@ fn layout_grid_f(
     } else {
         total_row + ac_off + ac_gap * row_sizes.len().saturating_sub(1) as f64
     };
-    let used_height = l.clamp_content_height(
-        specified_content_height.unwrap_or(content_height),
-        &props,
-        l.viewport_height.get(),
-        padding[0] + padding[2] + border[0] + border[2],
-    );
+    let used_height = if inherited_row.is_some() {
+        content_height
+    } else {
+        l.clamp_content_height(
+            specified_content_height.unwrap_or(content_height),
+            &props,
+            l.viewport_height.get(),
+            padding[0] + padding[2] + border[0] + border[2],
+        )
+    };
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
     (b.y - y) + b.height + margin[2]
 }
@@ -2040,6 +2377,32 @@ fn area_bounds(areas: &[Vec<Option<String>>], name: &str) -> Option<(usize, usiz
     bounds
 }
 
+fn area_lines_from_areas(areas: &[Vec<Option<String>>], axis_col: bool) -> AreaLines {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for row in areas {
+        for cell in row {
+            let Some(name) = cell else { continue };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(bounds) = area_bounds(areas, name) {
+                let (start, end) = if axis_col { (bounds.1, bounds.3) } else { (bounds.0, bounds.2) };
+                out.push((name.clone(), start, end));
+            }
+        }
+    }
+    out
+}
+
+fn clamp_area_lines(lines: AreaLines, n_explicit: usize) -> AreaLines {
+    lines.into_iter().filter_map(|(name, start, end)| {
+        let start = start.min(n_explicit);
+        let end = end.min(n_explicit);
+        (start < end).then_some((name, start, end))
+    }).collect()
+}
+
 /// Resolve a named area or its implied `name-start`/`name-end` line to a
 /// zero-based line index. `end` distinguishes the two lines for a bare area
 /// name used by `grid-area`.
@@ -2077,18 +2440,324 @@ fn resolve_axis(
 ) -> (Option<usize>, usize) {
     let resolve = |line: &GridLine, is_end: bool| match line {
         GridLine::Named(name) => named_area_line(areas, name, axis_col, is_end),
+        GridLine::NamedOccurrence(_, occurrence) => {
+            resolve_grid_line(GridLine::Line(*occurrence), n_explicit).map(|l| (l - 1) as usize)
+        }
         _ => resolve_grid_line(line.clone(), n_explicit).map(|l| (l - 1) as usize),
     };
     let s = resolve(start, false);
     let span = match end {
         GridLine::Span(s) => (*s).max(1) as usize,
-        GridLine::Line(_) | GridLine::Named(_) => match (s, resolve(end, true)) {
+        GridLine::Line(_) | GridLine::Named(_) | GridLine::NamedOccurrence(..) => match (s, resolve(end, true)) {
             (Some(start), Some(end)) => end.saturating_sub(start).max(1),
             _ => 1,
         },
-        GridLine::Auto => 1,
+        GridLine::Auto | GridLine::SpanNamed(..) => 1,
     };
     (s, span)
+}
+
+fn explicit_line_has(line_names: &[Vec<String>], index: usize, name: &str) -> bool {
+    line_names.get(index).is_some_and(|names| names.iter().any(|candidate| candidate == name))
+}
+
+fn area_line_has(area_lines: &AreaLines, index: usize, name: &str) -> bool {
+    area_lines.iter().any(|(area, start, end)| {
+        (index == *start && name == format!("{area}-start"))
+            || (index == *end && name == format!("{area}-end"))
+    })
+}
+
+fn any_line_has(line_names: &[Vec<String>], area_lines: &AreaLines, index: usize, name: &str) -> bool {
+    explicit_line_has(line_names, index, name) || area_line_has(area_lines, index, name)
+}
+
+/// Resolve a named occurrence to a signed zero-based line. Explicit lines are
+/// `0..=n`; hypothetical implicit lines before and after that range carry every
+/// requested name, as required by CSS Grid §8.3.
+fn named_occurrence_line(
+    name: &str,
+    occurrence: i64,
+    n_explicit: usize,
+    line_names: &[Vec<String>],
+    area_lines: &AreaLines,
+) -> i64 {
+    let matching: Vec<i64> = (0..=n_explicit)
+        .filter(|&index| any_line_has(line_names, area_lines, index, name))
+        .map(|index| index as i64)
+        .collect();
+    if occurrence > 0 {
+        let occurrence = occurrence as usize;
+        if let Some(&line) = matching.get(occurrence - 1) {
+            return line;
+        }
+        let missing = occurrence - matching.len();
+        n_explicit as i64 + missing as i64
+    } else {
+        let occurrence = occurrence.unsigned_abs() as usize;
+        if occurrence <= matching.len() {
+            return matching[matching.len() - occurrence];
+        }
+        let missing = occurrence - matching.len();
+        -(missing as i64)
+    }
+}
+
+fn resolve_named_line(
+    name: &str,
+    occurrence: Option<i64>,
+    is_end: bool,
+    n_explicit: usize,
+    line_names: &[Vec<String>],
+    area_lines: &AreaLines,
+) -> i64 {
+    if occurrence.is_none() {
+        // A bare ident first prefers an explicit <name>-start/-end line, then
+        // the corresponding named-area edge, then occurrence +1 of itself.
+        let suffix = if is_end { "end" } else { "start" };
+        let target = format!("{name}-{suffix}");
+        if let Some(line) = (0..line_names.len()).find(|&index| explicit_line_has(line_names, index, &target)) {
+            return line as i64;
+        }
+        if let Some(line) = (0..=n_explicit).find(|&index| area_line_has(area_lines, index, &target)) {
+            return line as i64;
+        }
+    }
+    named_occurrence_line(name, occurrence.unwrap_or(1), n_explicit, line_names, area_lines)
+}
+
+fn resolve_signed_line(
+    line: &GridLine,
+    is_end: bool,
+    n_explicit: usize,
+    line_names: &[Vec<String>],
+    area_lines: &AreaLines,
+) -> Option<i64> {
+    match line {
+        GridLine::Auto | GridLine::Span(_) | GridLine::SpanNamed(..) => None,
+        GridLine::Line(line) if *line > 0 => Some(*line - 1),
+        GridLine::Line(line) if *line < 0 => Some(n_explicit as i64 + 1 + *line),
+        GridLine::Line(_) => None,
+        GridLine::Named(name) => Some(resolve_named_line(name, None, is_end, n_explicit, line_names, area_lines)),
+        GridLine::NamedOccurrence(name, occurrence) => {
+            Some(resolve_named_line(name, Some(*occurrence), is_end, n_explicit, line_names, area_lines))
+        }
+    }
+}
+
+/// Resolve the moving edge of a span. Numeric spans simply move by N lines;
+/// named spans count only matching lines in the search direction. Hypothetical
+/// lines are assumed to carry the name only on that side of the explicit grid.
+fn resolve_span_line(
+    origin: i64,
+    name: Option<&str>,
+    count: i64,
+    n_explicit: usize,
+    line_names: &[Vec<String>],
+    area_lines: &AreaLines,
+    endward: bool,
+) -> i64 {
+    let count = count.max(1);
+    let Some(name) = name else {
+        return if endward { origin + count } else { origin - count };
+    };
+    if endward {
+        let matching: Vec<i64> = (0..=n_explicit)
+            .filter(|&index| index as i64 > origin && any_line_has(line_names, area_lines, index, name))
+            .map(|index| index as i64)
+            .collect();
+        if count as usize <= matching.len() {
+            return matching[count as usize - 1];
+        }
+        let missing = count as usize - matching.len();
+        let next = (origin + 1).max(n_explicit as i64 + 1);
+        next + missing as i64 - 1
+    } else {
+        let matching: Vec<i64> = (0..=n_explicit)
+            .filter(|&index| (index as i64) < origin && any_line_has(line_names, area_lines, index, name))
+            .map(|index| index as i64)
+            .rev()
+            .collect();
+        if count as usize <= matching.len() {
+            return matching[count as usize - 1];
+        }
+        let missing = count as usize - matching.len();
+        let next = (origin - 1).min(-1);
+        next - missing as i64 + 1
+    }
+}
+
+fn grid_span(line: &GridLine) -> Option<(Option<&str>, i64)> {
+    match line {
+        GridLine::Span(count) => Some((None, *count)),
+        GridLine::SpanNamed(name, count) => Some((Some(name), *count)),
+        _ => None,
+    }
+}
+
+/// Convert a signed placement to track indices, clamping to the explicit grid
+/// only on a ready subgridded axis. Independent grids retain positive implicit
+/// lines; negative implicit-line geometry remains a separate limitation.
+fn finish_signed_axis(
+    start: Option<i64>,
+    span: i64,
+    n_explicit: usize,
+    clamp: bool,
+) -> (Option<usize>, usize) {
+    let span = span.max(1);
+    if !clamp {
+        return (start.map(|line| line.max(0) as usize), span as usize);
+    }
+    if n_explicit == 0 {
+        return (None, 1);
+    }
+    let n = n_explicit as i64;
+    let Some(start) = start else {
+        return (None, (span as usize).min(n_explicit).max(1));
+    };
+    let end = start.saturating_add(span);
+    if end <= 0 {
+        return (Some(0), 1);
+    }
+    if start >= n {
+        return (Some(n_explicit - 1), 1);
+    }
+    let clamped_start = start.max(0);
+    let clamped_end = end.min(n).max(clamped_start + 1);
+    (Some(clamped_start as usize), (clamped_end - clamped_start) as usize)
+}
+
+/// Signed, end-aware placement for subgrids and their items. Standalone items
+/// continue through `resolve_axis` so this change does not rewrite their path.
+fn resolve_signed_axis(
+    start: &GridLine,
+    end: &GridLine,
+    n_explicit: usize,
+    line_names: &[Vec<String>],
+    area_lines: &AreaLines,
+    automatic_span: usize,
+    clamp: bool,
+) -> (Option<usize>, usize) {
+    let automatic = automatic_span.max(1) as i64;
+    let start_span = grid_span(start);
+    // Two spans conflict: the end span is ignored.
+    let end_span = if start_span.is_some() { None } else { grid_span(end) };
+    let resolve = |line: &GridLine, is_end: bool| {
+        resolve_signed_line(line, is_end, n_explicit, line_names, area_lines)
+    };
+    let (signed_start, signed_span) = match (start_span, end_span) {
+        (Some((name, count)), _) => {
+            if let Some(end_line) = resolve(end, true) {
+                let start_line = resolve_span_line(end_line, name, count, n_explicit, line_names, area_lines, false);
+                (Some(start_line), end_line - start_line)
+            } else if name.is_some() {
+                // A placement containing only a named span becomes span 1.
+                (None, 1)
+            } else {
+                (None, count.max(1))
+            }
+        }
+        (None, Some((name, count))) => {
+            if let Some(start_line) = resolve(start, false) {
+                let end_line = resolve_span_line(start_line, name, count, n_explicit, line_names, area_lines, true);
+                (Some(start_line), end_line - start_line)
+            } else if name.is_some() {
+                (None, 1)
+            } else {
+                (None, count.max(1))
+            }
+        }
+        (None, None) => {
+            let start_line = resolve(start, false);
+            let end_line = resolve(end, true);
+            match (start_line, end_line) {
+                (Some(mut start_line), Some(mut end_line)) => {
+                    if start_line > end_line {
+                        std::mem::swap(&mut start_line, &mut end_line);
+                    }
+                    if start_line == end_line {
+                        (Some(start_line), automatic)
+                    } else {
+                        (Some(start_line), end_line - start_line)
+                    }
+                }
+                (Some(start_line), None) => (Some(start_line), automatic),
+                (None, Some(end_line)) => (Some(end_line - automatic), automatic),
+                (None, None) => (None, automatic),
+            }
+        }
+    };
+    finish_signed_axis(signed_start, signed_span, n_explicit, clamp)
+}
+
+/// Slice a parent's fixed, explicit axis for a direct subgrid item. Named-area
+/// intervals are recomputed from the actual overlap, so nested subgrids get a
+/// local area representing any partial overlap rather than stale parent lines.
+fn inherit_axis(
+    template: &ExpandedGridTemplate,
+    area_lines: &AreaLines,
+    sizes: &[f64],
+    offsets: &[f64],
+    start: usize,
+    span: usize,
+) -> Option<SubgridAxis> {
+    let end = start.checked_add(span.max(1))?;
+    if start >= sizes.len() || end > sizes.len() || end > offsets.len() || end >= template.line_names.len() {
+        return None;
+    }
+    let tracks = template.tracks.get(start..end)?;
+    // Collaborative auto/fr sizing is a separate follow-up. This slice is
+    // limited to fixed tracks whose used sizes are already known.
+    if tracks.iter().any(|track| !matches!(track, GridTrack::Length(_))) {
+        return None;
+    }
+    let base = offsets[start];
+    let inherited_areas = area_lines.iter().filter_map(|(name, area_start, area_end)| {
+        let overlap_start = (*area_start).max(start);
+        let overlap_end = (*area_end).min(end);
+        (overlap_start < overlap_end).then(|| {
+            (name.clone(), overlap_start - start, overlap_end - start)
+        })
+    }).collect();
+    Some(SubgridAxis {
+        template: ExpandedGridTemplate {
+            tracks: tracks.to_vec(),
+            line_names: template.line_names.get(start..=end)?.to_vec(),
+            subgrid: true,
+        },
+        area_lines: inherited_areas,
+        sizes: sizes.get(start..end)?.to_vec(),
+        offsets: offsets.get(start..end)?.iter().map(|offset| offset - base).collect(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subgrid_context_for_item(
+    item: &GridItem,
+    col_template: &ExpandedGridTemplate,
+    col_area_lines: &AreaLines,
+    col_sizes: &[f64],
+    col_offsets: &[f64],
+    row_template: &ExpandedGridTemplate,
+    row_area_lines: &AreaLines,
+    row_sizes: &[f64],
+    row_offsets: &[f64],
+    allow_column: bool,
+    allow_row: bool,
+) -> SubgridContext {
+    let grid_item = matches!(item.b.props.display, Display::Grid | Display::InlineGrid);
+    SubgridContext {
+        column: if grid_item && allow_column && item.b.props.grid_template_columns.is_subgrid() {
+            inherit_axis(col_template, col_area_lines, col_sizes, col_offsets, item.col, item.col_span)
+        } else {
+            None
+        },
+        row: if grid_item && allow_row && item.b.props.grid_template_rows.is_subgrid() {
+            inherit_axis(row_template, row_area_lines, row_sizes, row_offsets, item.row, item.row_span)
+        } else {
+            None
+        },
+    }
 }
 
 /// Does the rectangle (col,row,col_span,row_span) fit without overlapping

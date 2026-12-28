@@ -1011,6 +1011,7 @@ fn has_origin_rank(name: &str) -> bool {
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
+        || name.starts_with("grid-")
         || borders::initial(name).is_some()
         || LONGHANDS.iter().any(|(property, _)| name == *property)
 }
@@ -1086,6 +1087,15 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     if matches!(declaration.name.as_str(), "margin-inline" | "margin-block") {
         return logical_margin_declarations(declaration);
     }
+    if declaration.name == "grid" {
+        return grid_template_declarations(declaration);
+    }
+    if matches!(declaration.name.as_str(), "grid-column" | "grid-row") {
+        return grid_axis_declarations(declaration);
+    }
+    if declaration.name == "grid-area" {
+        return grid_area_declarations(declaration);
+    }
     if declaration.name == "flex-flow" {
         return flex_flow_declarations(declaration);
     }
@@ -1100,6 +1110,169 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     } else {
         lists::cascade_declarations(declaration)
     }
+}
+
+fn grid_single_ident(tokens: &[Token]) -> Option<&str> {
+    let filtered: Vec<&Token> = tokens.iter()
+        .filter(|token| !matches!(**token, Token::WhiteSpace | Token::Eof))
+        .collect();
+    match filtered.as_slice() {
+        [Token::Ident(value)] => Some(value),
+        _ => None,
+    }
+}
+
+fn grid_custom_ident(tokens: &[Token]) -> bool {
+    grid_single_ident(tokens).is_some_and(|value| {
+        let value = value.to_ascii_lowercase();
+        value != "auto" && value != "span" && !crate::values::css_wide(&value)
+    })
+}
+
+fn grid_parts(tokens: &[Token]) -> Vec<Vec<Token>> {
+    let mut parts = vec![Vec::new()];
+    let mut depth = 0usize;
+    for token in tokens {
+        match token {
+            Token::Function(_) => {
+                depth += 1;
+                parts.last_mut().unwrap().push(token.clone());
+            }
+            Token::Delim(')') => {
+                depth = depth.saturating_sub(1);
+                parts.last_mut().unwrap().push(token.clone());
+            }
+            Token::Delim('/') if depth == 0 => parts.push(Vec::new()),
+            _ => parts.last_mut().unwrap().push(token.clone()),
+        }
+    }
+    parts
+}
+
+fn grid_ident(value: &str) -> Vec<Token> {
+    vec![Token::Ident(value.into())]
+}
+
+fn grid_push(result: &mut Vec<Declaration>, name: &str, value: Vec<Token>, important: bool) {
+    result.push(Declaration { name: name.into(), value, important });
+}
+
+/// Expand the simple `grid: <rows> / <columns>` form before cascade selection.
+/// `grid-template`, auto-flow, and ASCII template forms remain on their existing path.
+fn grid_template_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let important = declaration.important;
+    let longhands = [
+        "grid-template-rows", "grid-template-columns", "grid-template-areas",
+        "grid-auto-rows", "grid-auto-columns", "grid-auto-flow",
+    ];
+    if let Some(keyword) = grid_single_ident(&declaration.value) {
+        let keyword = keyword.to_owned();
+        let lower = keyword.to_ascii_lowercase();
+        if crate::values::css_wide(&lower) || lower == "none" {
+            let mut result = vec![declaration];
+            for name in longhands {
+                let value = if name == "grid-auto-flow" && lower == "none" {
+                    "row"
+                } else if matches!(name, "grid-auto-rows" | "grid-auto-columns") && lower == "none" {
+                    "auto"
+                } else {
+                    keyword.as_str()
+                };
+                grid_push(&mut result, name, grid_ident(value), important);
+            }
+            return result;
+        }
+    }
+    let parts = grid_parts(&declaration.value);
+    if parts.len() != 2 || tokens_to_string(&parts[0]).trim().is_empty() {
+        return vec![declaration];
+    }
+    if parts[0].iter().any(|token| match token {
+        Token::Str(_) => true,
+        Token::Ident(value) => value.eq_ignore_ascii_case("auto-flow"),
+        _ => false,
+    }) {
+        return vec![declaration];
+    }
+    let mut result = vec![declaration];
+    grid_push(&mut result, "grid-template-rows", parts[0].clone(), important);
+    let columns = if tokens_to_string(&parts[1]).trim().is_empty() {
+        grid_ident("none")
+    } else {
+        parts[1].clone()
+    };
+    grid_push(&mut result, "grid-template-columns", columns, important);
+    grid_push(&mut result, "grid-template-areas", grid_ident("none"), important);
+    grid_push(&mut result, "grid-auto-rows", grid_ident("auto"), important);
+    grid_push(&mut result, "grid-auto-columns", grid_ident("auto"), important);
+    grid_push(&mut result, "grid-auto-flow", grid_ident("row"), important);
+    result
+}
+
+fn grid_axis_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let important = declaration.important;
+    let prefix = declaration.name.clone();
+    if let Some(keyword) = grid_single_ident(&declaration.value) {
+        let keyword = keyword.to_owned();
+        if crate::values::css_wide(&keyword.to_ascii_lowercase()) {
+            let mut result = vec![declaration];
+            grid_push(&mut result, &format!("{prefix}-start"), grid_ident(&keyword), important);
+            grid_push(&mut result, &format!("{prefix}-end"), grid_ident(&keyword), important);
+            return result;
+        }
+    }
+    let parts = grid_parts(&declaration.value);
+    if !(1..=2).contains(&parts.len()) || parts.iter().any(|part| tokens_to_string(part).trim().is_empty()) {
+        return vec![declaration];
+    }
+    let end = if parts.len() == 2 {
+        parts[1].clone()
+    } else if grid_custom_ident(&parts[0]) {
+        parts[0].clone()
+    } else {
+        grid_ident("auto")
+    };
+    let mut result = vec![declaration];
+    grid_push(&mut result, &format!("{prefix}-start"), parts[0].clone(), important);
+    grid_push(&mut result, &format!("{prefix}-end"), end, important);
+    result
+}
+
+fn grid_area_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let important = declaration.important;
+    if let Some(keyword) = grid_single_ident(&declaration.value) {
+        let keyword = keyword.to_owned();
+        if crate::values::css_wide(&keyword.to_ascii_lowercase()) {
+            let mut result = vec![declaration];
+            for name in ["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"] {
+                grid_push(&mut result, name, grid_ident(&keyword), important);
+            }
+            return result;
+        }
+    }
+    let parts = grid_parts(&declaration.value);
+    if !(1..=4).contains(&parts.len()) || parts.iter().any(|part| tokens_to_string(part).trim().is_empty()) {
+        return vec![declaration];
+    }
+    let omitted_end = |start: &[Token]| {
+        if grid_custom_ident(start) { start.to_vec() } else { grid_ident("auto") }
+    };
+    let values = if parts.len() == 1 && grid_custom_ident(&parts[0]) {
+        vec![parts[0].clone(), parts[0].clone(), parts[0].clone(), parts[0].clone()]
+    } else {
+        let row_start = parts[0].clone();
+        let column_start = parts.get(1).cloned().unwrap_or_else(|| grid_ident("auto"));
+        let row_end = parts.get(2).cloned().unwrap_or_else(|| omitted_end(&row_start));
+        let column_end = parts.get(3).cloned().unwrap_or_else(|| omitted_end(&column_start));
+        vec![row_start, column_start, row_end, column_end]
+    };
+    let mut result = vec![declaration];
+    for (name, value) in ["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"]
+        .into_iter().zip(values)
+    {
+        grid_push(&mut result, name, value, important);
+    }
+    result
 }
 
 fn flex_flow_declarations(declaration: Declaration) -> Vec<Declaration> {
@@ -1303,6 +1476,28 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
             Some("inherit" | "unset") => {
                 parent.and_then(|parent| parent.get(name)).unwrap_or(initial)
             }
+            _ => continue,
+        };
+        style.props.insert(name.into(), resolved.into());
+    }
+    // Grid longhands are not inherited by default. `inherit` still reads the
+    // parent's computed value, while `unset` and the revert keywords use the
+    // initial value when there is no lower-priority declaration to recover.
+    for (name, initial) in [
+        ("grid-template-rows", "none"),
+        ("grid-template-columns", "none"),
+        ("grid-template-areas", "none"),
+        ("grid-auto-rows", "auto"),
+        ("grid-auto-columns", "auto"),
+        ("grid-auto-flow", "row"),
+        ("grid-row-start", "auto"),
+        ("grid-column-start", "auto"),
+        ("grid-row-end", "auto"),
+        ("grid-column-end", "auto"),
+    ] {
+        let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {
+            Some("initial" | "unset" | "revert" | "revert-layer") => initial,
+            Some("inherit") => parent.and_then(|parent| parent.get(name)).unwrap_or(initial),
             _ => continue,
         };
         style.props.insert(name.into(), resolved.into());

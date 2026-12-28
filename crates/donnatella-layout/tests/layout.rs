@@ -1982,6 +1982,48 @@ fn grid_track_list_parsing() {
     );
     let t = parse_track_list("repeat(auto-fill, minmax(80px, 1fr))");
     assert!(matches!(&t[0], GridTrack::RepeatAuto(false, inner) if inner.len() == 1));
+    let t = parse_track_list("repeat(2, [a] 50px [b]) [c] none");
+    assert_eq!(
+        t,
+        vec![
+            GridTrack::Repeat(2, vec![GridTrack::Length(Length::Px(50.0))]),
+            GridTrack::Auto,
+        ]
+    );
+}
+
+#[test]
+fn grid_var_shorthands_supply_unspecified_longhands() {
+    use donnatella_layout::{box_tree::resolve_props, GridLine};
+
+    let doc = donnatella_html::parse(
+        "<body><div id=column></div><div id=row></div><div id=area></div></body>",
+    );
+    let styles = donnatella_css::compute_styles(&doc, r#"
+        #column { --value: 1 / 4; grid-column: var(--value); grid-column-start: 2; }
+        #row { --value: 1 / 4; grid-row: var(--value); grid-row-end: 3; }
+        #area { --value: 1 / 2 / 3 / 4; grid-area: var(--value); grid-column-start: 3; }
+    "#);
+    let props = |id| {
+        let element = doc.get_element_by_id(id).unwrap();
+        resolve_props(
+            &styles[&element],
+            &donnatella_css::FontSpec::default(),
+            donnatella_css::Color::BLACK,
+        )
+    };
+
+    let column = props("column");
+    assert_eq!(column.grid_column_start, GridLine::Line(2));
+    assert_eq!(column.grid_column_end, GridLine::Line(4));
+    let row = props("row");
+    assert_eq!(row.grid_row_start, GridLine::Line(1));
+    assert_eq!(row.grid_row_end, GridLine::Line(3));
+    let area = props("area");
+    assert_eq!(area.grid_row_start, GridLine::Line(1));
+    assert_eq!(area.grid_row_end, GridLine::Line(3));
+    assert_eq!(area.grid_column_start, GridLine::Line(3));
+    assert_eq!(area.grid_column_end, GridLine::Line(4));
 }
 
 #[test]

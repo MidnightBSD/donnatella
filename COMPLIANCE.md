@@ -3798,3 +3798,50 @@ stacking-context painting. `z-index` accepts `calc()`, and `min-height` and
 
 A percentage or `em` `line-height` computes to a length on the declaring
 element before inheritance; percentages previously laid text out with no height.
+
+## Update: fixed-track subgrid inheritance
+
+- Grid templates now preserve line names and the `subgrid` keyword. Direct,
+  in-flow, horizontal-writing subgrids with zero used gap on both parent and
+  child inherit fixed explicit parent track sizes and offsets, independently
+  on rows and columns, including through nested subgrids. With no parent grid,
+  `subgrid` uses `none` rather than fabricating an `auto` track. Used-zero gaps
+  such as `0%` and `0em` do not disable inheritance.
+- Local and inherited explicit line names work with fixed and `auto-fill`
+  name-only repeats. Auto-fill uses complete patterns against the used span,
+  then truncates or pads the local line list. Signed named occurrences and
+  spans resolve end-first where required, hypothetical implicit lines are used
+  for placement, and inherited-axis areas are clamped before occupancy is
+  recorded. Named-area edges are recomputed for partial overlap at each nested
+  scope. Firefox verified the hypothetical-overflow clamp behavior.
+- Simple `grid: <rows> / <columns>` and grid placement shorthands expand before
+  cascade selection, so source order and specificity work. Grid CSS-wide
+  keywords resolve to computed longhand values instead of becoming line names.
+  Variable-containing placement shorthands still supply unspecified longhands
+  before explicit longhand overrides, and `parse_track_list` recursively
+  discards nested template-only metadata as its compatibility API requires.
+- Remaining limitations: collaborative auto/fr intrinsic sizing, implicit
+  parent tracks, nonzero or differing subgrid gaps and subgrid-edge padding,
+  absolute positioning/containment, orthogonal writing modes, `grid-template`,
+  ASCII and auto-flow grid shorthand forms, and used-value CSSOM serialization.
+  These cases must not be inferred to work from the fixed-track support above.
+- Tests: `crates/donnatella-layout/tests/subgrid.rs` (13 tests),
+  `crates/donnatella-css/tests/grid.rs` (6 tests), and regressions in
+  `crates/donnatella-layout/tests/layout.rs` for variable placement shorthands
+  and nested track metadata. All 67 workspace test targets and the workspace
+  build pass at `14f4222`.
+- WPT A/B at 800px used separate isolated binaries built from clean and
+  candidate `14f4222` trees:
+
+  | WPT directory | Baseline | Candidate | New passes | Lost passes |
+  |---|---:|---:|---:|---:|
+  | `css/css-grid/subgrid` | 24/70 | 24/70 | 8 | 8 |
+  | `css/css-grid` | 291/1465 | 295/1465 | 25 | 21 |
+
+  The focused losses are in deferred nonzero-gap, implicit-parent-track,
+  vertical-writing, and subgrid-edge-padding cases. The only full-grid losses
+  outside subgrid are two unsupported `display: grid-lanes` baseline tests that
+  previously passed accidentally; no ordinary `display: grid` passes were lost.
+  Raw totals include accidental matches in unsupported absolute, vertical,
+  implicit-track, collaborative-sizing, baseline, and grid-lanes cases, so they
+  are not treated as proof of full conformance.
