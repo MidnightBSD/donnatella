@@ -296,6 +296,13 @@ impl JsEngine {
         self.host.set_viewport(width, height);
     }
 
+    /// Update the real browsing-context scale independently of its replaceable JS property.
+    pub fn set_device_pixel_ratio(&self, ratio: f64) {
+        if ratio.is_finite() && ratio > 0.0 {
+            self.host.device_pixel_ratio.set(ratio);
+        }
+    }
+
     /// Evaluate ECMAScript source in the global scope. Uncaught exceptions
     /// are also recorded in the host console sink (devtools console panel).
     pub fn eval(&mut self, src: &str) -> JsResult<JsValue> {

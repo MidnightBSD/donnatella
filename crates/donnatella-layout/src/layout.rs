@@ -4942,18 +4942,22 @@ fn replaced_border_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
 }
 
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
+    let zoom = b.props.iframe_zoom;
+    // Resolve percentages in the containing coordinate space while scaling
+    // absolute lengths into the iframe element’s displayed box.
+    let unscaled = |base: Option<f64>| base.map(|base| base / zoom);
     // `auto`, and a percentage with nothing definite to resolve against, both
     // leave a dimension unspecified.
     let definite = |length: Length, base: Option<f64>| match length {
         Length::Auto => None,
         length if length.has_percent() && base.is_none() => None,
-        length => Some(l.resolve_len(&length, &b.props, base)),
+        length => Some(l.resolve_len(&length, &b.props, unscaled(base)) * zoom),
     };
     // table cells are sized from their content, so a percentage is cyclic there
     let width_base = if l.inside_table_cell { None } else { l.containing_width };
     let mut css_w = b.props.width.and_then(|w| definite(w, width_base));
     let mut css_h = if l.inside_table_cell {
-        table_height_value(b.props.height, &b.props, l.containing_height, l)
+        table_height_value(b.props.height, &b.props, unscaled(l.containing_height), l).map(|height| height * zoom)
     } else {
         b.props.height.and_then(|h| definite(h, l.containing_height))
     };
@@ -5026,7 +5030,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
             .max(limit(b.props.min_height, l.containing_height).unwrap_or(0.0));
         return (width, height);
     }
-    let attr = |value: f64| (value > 0.0).then_some(value);
+    let attr = |value: f64| (value > 0.0).then_some(value * zoom);
     let attr_w = b.attr_size.and_then(|(w, _)| attr(w));
     let attr_h = b.attr_size.and_then(|(_, h)| attr(h));
     let natural_size = b.natural_size.filter(|_| !b.props.size_containment);
@@ -5044,11 +5048,11 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let spec_h = css_h.or(attr_h.filter(|_| !b.props.height_auto && hinted(b.props.height, css_w)));
     let fallback = if b.props.size_containment {
         let [width, height] = b.props.contain_intrinsic_size.map(|size| {
-            size.map_or(0.0, |length| l.resolve_len(&length, &b.props, None).max(0.0))
+            size.map_or(0.0, |length| l.resolve_len(&length, &b.props, None).max(0.0) * zoom)
         });
         (width, height)
     } else {
-        (300.0, 150.0)
+        (300.0 * zoom, 150.0 * zoom)
     };
     let (natural_w, natural_h) = natural_size.unwrap_or(fallback);
     let mut w = spec_w
@@ -5076,7 +5080,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         }
     }
     let constrained = if l.inside_table_cell {
-        l.clamp_height(h, &b.props, l.containing_height)
+        l.clamp_height(h / zoom, &b.props, unscaled(l.containing_height)) * zoom
     } else {
         let max_h = limit(b.props.max_height, l.containing_height)
             .map_or(f64::INFINITY, |value| (value - height_adjustment).max(0.0));

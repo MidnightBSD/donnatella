@@ -2545,6 +2545,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let script_actions = Rc::new(ScriptActions::default());
         script_actions.attach(&engine, true, page_runtime::LinkPolicy::Unrestricted);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
+        engine.set_device_pixel_ratio(dpr);
         engine.set_requester(donnatella_js::network_requester(page_client()));
         #[cfg(feature = "media")]
         engine.enable_native_media();
@@ -2591,6 +2592,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     device_pixel_ratio: request.dpr,
                 };
                 engine.set_viewport(viewport.width, viewport.height);
+                engine.set_device_pixel_ratio(viewport.device_pixel_ratio);
                 let _ = engine.pump_animation_frame();
                 let _ = engine.pump_image_tasks(viewport, &load_image);
                 children.set_visible_images(request.dpr, request.visible_child_lazy_images.clone());
@@ -3027,6 +3029,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         engine.sync_element_scroll(element_scroll);
         children.set_visible_images(dpr, visible_child_lazy_images);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
+        engine.set_device_pixel_ratio(dpr);
         live.apply(&mut engine, &forms);
         engine.set_pointer_active(pointer_active);
         if size != (width, vh) {
@@ -3197,10 +3200,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut child_documents = embedded::load_iframe_documents(
             layout_document,
             &loaded_objects,
-            &|node| {
-                let [_, _, width, height] = embedded_box_bounds(&tree.root, node)?;
-                Some([width.ceil() as u32, height.ceil() as u32])
-            },
+            &|node| embedded_box(&tree.root, node).map(child_runtime::ChildViewport::from_box),
             &|u| {
                 fetch_url(u).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html"))
             },

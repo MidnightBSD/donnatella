@@ -334,14 +334,14 @@ fn used_value(rect: &ElementBox, name: &str) -> Option<String> {
         "width" | "height" if matches!(rect.display, None | Some(Display::Inline)) => return None,
         "width" => {
             if rect.border_box {
-                rect.width
+                rect.unzoomed(rect.width)
             } else {
                 rect.content_width()
             }
         }
         "height" => {
             if rect.border_box {
-                rect.height
+                rect.unzoomed(rect.height)
             } else {
                 rect.content_height()
             }

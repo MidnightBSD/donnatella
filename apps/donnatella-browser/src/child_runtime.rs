@@ -67,6 +67,31 @@ pub(crate) struct ScriptSettings {
     pub(crate) link_policy: crate::page_runtime::LinkPolicy,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ChildViewport {
+    pub(crate) size: [u32; 2],
+    zoom: f64,
+}
+
+impl From<[u32; 2]> for ChildViewport {
+    fn from(size: [u32; 2]) -> Self {
+        Self { size, zoom: 1.0 }
+    }
+}
+
+impl ChildViewport {
+    pub(crate) fn from_box(node: &donnatella_layout::BoxNode) -> Self {
+        let zoom = node.props.iframe_zoom;
+        let size = [node.width, node.height].map(|side| (side / zoom).ceil().clamp(1.0, 4096.0) as u32);
+        Self { size, zoom }
+    }
+
+    fn device_pixel_ratio(self, parent: Option<f64>) -> f64 {
+        let ratio = parent.unwrap_or(1.0) * self.zoom;
+        if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 }
+    }
+}
+
 impl ScriptSettings {
     pub(crate) fn for_frame(scripting: bool, sandbox: Option<&str>) -> Self {
         let permits = |flag: &str| sandbox.is_none_or(|value| {
@@ -116,6 +141,7 @@ struct Child {
     document: ChildDocument,
     static_refresh: DeclarativeRefresh,
     viewport: [u32; 2],
+    iframe_zoom: f64,
     /// Last URL accepted by the browser. The live DOM may already have a
     /// different hash when a script assigns Location.hash.
     committed_url: String,
@@ -459,6 +485,7 @@ impl Child {
                 }
                 let _ = engine.set_child_history_position(&history, scripts.opaque_origin);
                 engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
+                engine.set_device_pixel_ratio(dpr);
                 engine.enable_declarative_refresh_with_meta(refresh_header.as_deref(), scripts.meta_refresh_allowed);
                 let image_viewport = image_viewport(viewport, dpr);
                 if images.is_some() {
@@ -509,6 +536,7 @@ impl Child {
             document,
             static_refresh,
             viewport,
+            iframe_zoom: 1.0,
             committed_url,
             security_url,
             context_name,
@@ -647,6 +675,7 @@ impl Child {
     ) -> Document {
         let mut document = match &mut self.document {
             ChildDocument::Scripted(runtime) => runtime.with_engine(agent, |engine| {
+                engine.set_device_pixel_ratio(image_viewport.device_pixel_ratio);
                 if self.viewport != viewport {
                     engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
                     let _ =
@@ -812,6 +841,12 @@ impl ChildDocuments {
     pub(crate) fn set_visible_images(&mut self, dpr: f64, visible: crate::lazy_images::ChildVisibility) {
         self.dpr = Some(dpr);
         self.visible_images = Arc::new(visible);
+    }
+
+    pub(crate) fn retained_iframe_viewport(&self, node: NodeId, connection: u64) -> Option<ChildViewport> {
+        let child = self.slots.get(&node)?;
+        (child.key.frame_connection == Some(connection) && child.iframe_zoom != 1.0)
+            .then_some(ChildViewport { size: child.viewport, zoom: child.iframe_zoom })
     }
 
     pub(crate) fn set_viewport_offsets(&mut self, offsets: crate::frame_scroll::Offsets) {
@@ -1094,7 +1129,7 @@ impl ChildDocuments {
         agent: Option<&mut JsEngine>,
     ) -> Option<EmbeddedDocument> {
         self.render_with_budget(
-            node, epoch, frame_connection, source, parent_url, parent_encoding, scripts, viewport,
+            node, epoch, frame_connection, source, parent_url, parent_encoding, scripts, viewport.into(),
             margins, fetch, load, agent, &mut LiveEmbedBudget::default(),
         )
     }
@@ -1108,7 +1143,7 @@ impl ChildDocuments {
         parent_url: &str,
         parent_encoding: Option<&'static str>,
         scripts: ScriptSettings,
-        viewport: [u32; 2],
+        viewport: ChildViewport,
         margins: (Option<&str>, Option<&str>),
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
@@ -1126,8 +1161,9 @@ impl ChildDocuments {
         let source = history
             .and_then(|history| history.restored.as_ref())
             .map_or(source, Source::History);
-        let viewport = viewport.map(|dimension| dimension.clamp(1, 4096));
-        let dpr = self.dpr.unwrap_or(1.0);
+        let dpr = viewport.device_pixel_ratio(self.dpr);
+        let zoom = viewport.zoom;
+        let viewport = viewport.size.map(|dimension| dimension.clamp(1, 4096));
         let images = self.image_client.as_ref();
         let blank_initiator = match source {
             Source::History(entry) => entry.response.blank_initiator.clone(),
@@ -1184,6 +1220,7 @@ impl ChildDocuments {
             self.slots.insert(node, child);
         }
         let child = self.slots.get_mut(&node)?;
+        child.iframe_zoom = zoom;
         child.embedded_objects.object_wake = self.object_wake.clone();
         Self::paint_child(
             child, viewport, margins, fetch, load, images, dpr,
@@ -1203,14 +1240,14 @@ impl ChildDocuments {
         self.render_frame_fallback_with_budget(
             node, epoch, connection, parent.url.as_deref().unwrap_or("about:blank"), base,
             parent.character_encoding, ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox")),
-            viewport, margins, fetch, load, agent, &mut LiveEmbedBudget::default(),
+            viewport.into(), margins, fetch, load, agent, &mut LiveEmbedBudget::default(),
         )
     }
 
     pub(crate) fn render_frame_fallback_with_budget(
         &mut self, node: NodeId, epoch: u64, frame_connection: u64,
         parent_url: &str, base: &str, encoding: &'static str, scripts: ScriptSettings,
-        viewport: [u32; 2], margins: (Option<&str>, Option<&str>),
+        viewport: ChildViewport, margins: (Option<&str>, Option<&str>),
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
         agent: Option<&mut JsEngine>,
@@ -1219,10 +1256,11 @@ impl ChildDocuments {
         if let Some(child) = self.slots.get_mut(&node)
             .filter(|child| child.key.frame_connection == Some(frame_connection))
         {
+            child.iframe_zoom = viewport.zoom;
             child.embedded_objects.object_wake = self.object_wake.clone();
             return Self::paint_child(
-                child, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
-                fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
+                child, viewport.size.map(|dimension| dimension.clamp(1, 4096)), margins,
+                fetch, load, self.image_client.as_ref(), viewport.device_pixel_ratio(self.dpr),
                 self.viewport_offsets.get(&node), self.visible_images.get(&node), agent, budget,
             );
         }
@@ -1419,13 +1457,13 @@ impl ChildDocuments {
             &document,
             visible.map_or_else(HashMap::new, |requests| requests.live_iframes.clone()),
         );
-        let mut render_child = |parent: &Document, node, source, viewport| {
+        let mut render_child = |parent: &Document, node, source, viewport: ChildViewport| {
             let render = |engine: Option<&mut JsEngine>| match source {
                 embedded::LiveChild::Resource(object) => object.render_nested(
-                    node, &parent_url, viewport, scripts, &safe_fetch, load,
+                    node, &parent_url, viewport.size, scripts, &safe_fetch, load,
                     embedded_objects, engine, budget,
                 ),
-                embedded::LiveChild::Iframe => budget.descend(viewport, |budget| {
+                embedded::LiveChild::Iframe => budget.descend(viewport.size, |budget| {
                     embedded::render_iframe(
                         parent, node, &embedded::document_base_url(parent), Some((security_url, scripts)),
                         viewport, epochs.get(&node).copied().unwrap_or_default(), None, None,
@@ -1654,6 +1692,35 @@ mod tests {
             };
             assert!(root.eval(check).unwrap().to_boolean());
         }
+    }
+
+    #[test]
+    fn nested_iframe_zoom_scales_device_pixels_without_scaling_the_child_viewport() {
+        const BASE: &str = "https://example.test/";
+        let mut document = donnatella_html::parse("<iframe id=outer></iframe>");
+        document.set_url(Some(BASE.into()));
+        let outer = document.get_element_by_id("outer").unwrap();
+        let connection = document.iframe_connection_epoch(outer);
+        let mut root = JsEngine::new(document).unwrap();
+        root.set_device_pixel_ratio(1.5);
+        let markup = r#"<iframe id=inner style="width:120px;height:60px;border:0;zoom:50%"
+            srcdoc="<script>window.startedAt = devicePixelRatio;</script>"></iframe>"#;
+        let mut children = ChildDocuments { dpr: Some(1.5), ..Default::default() };
+        children.render_with_budget(
+            outer, 0, Some(connection), Source::Inline { markup, inherited_base: BASE }, BASE, None,
+            ScriptSettings::for_frame(true, None),
+            ChildViewport { size: [320, 180], zoom: 2.0 }, (None, None),
+            &|url| panic!("unexpected document request {url}"), &|_| None,
+            Some(&mut root), &mut LiveEmbedBudget::default(),
+        ).unwrap();
+        assert!(root.eval(r#"
+            const outer = document.getElementById('outer');
+            const inner = outer.contentDocument.getElementById('inner');
+            devicePixelRatio === 1.5 && outer.contentWindow.devicePixelRatio === 3 &&
+                inner.contentWindow.devicePixelRatio === 1.5 && inner.contentWindow.startedAt === 1.5 &&
+                inner.contentWindow.innerWidth === 120 && inner.contentWindow.innerHeight === 60 &&
+                inner.offsetWidth === 120 && inner.getBoundingClientRect().width === 60
+        "#).unwrap().to_boolean());
     }
 
     #[test]

@@ -495,6 +495,7 @@ pub(crate) fn ensure_initial_frame(
         window,
         ctx,
     )?;
+    document.host.device_pixel_ratio.set(owner.device_pixel_ratio.get());
     document
         .host
         .ready_state

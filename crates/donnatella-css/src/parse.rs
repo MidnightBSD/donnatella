@@ -66,6 +66,22 @@ pub(crate) fn viewport_length(
     pixels.is_finite().then_some(pixels)
 }
 
+/// Parse a finite CSS zoom factor within the range supported by layout.
+pub fn parse_zoom(tokens: &[Token]) -> Option<f64> {
+    let factor = match tokens {
+        [Token::Number(value)] => *value,
+        [Token::Percentage(value)] => value / 100.0,
+        [Token::Ident(value)] if value.eq_ignore_ascii_case("normal") => 1.0,
+        _ => return None,
+    };
+    if !factor.is_finite() || factor < 0.0 {
+        return None;
+    }
+    // A zero value means normal zoom. Keep the used lengths and subsequent
+    // embedding transforms in the range that the renderer can represent.
+    Some(if factor == 0.0 { 1.0 } else { factor.clamp(0.0001, 10000.0) })
+}
+
 /// A CSS length with its unit; `Percent` is resolved by the caller against
 /// the relevant base (containing block width for width/margins, font size
 /// for line-height, etc.).

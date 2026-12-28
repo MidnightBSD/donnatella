@@ -912,6 +912,8 @@ pub struct ResolvedProps {
     /// Physical content insets for an HTML image or image-backed object.
     pub image_insets: Option<[f64; 4]>,
     pub is_html_image: bool,
+    /// Local magnification of an iframe's box in its containing document.
+    pub iframe_zoom: f64,
     /// Embedded boxes use their margin box for inline vertical alignment.
     pub(crate) inline_embedded_alignment: bool,
     pub size_containment: bool,
@@ -1077,6 +1079,7 @@ impl Default for ResolvedProps {
             aspect_ratio: None,
             image_insets: None,
             is_html_image: false,
+            iframe_zoom: 1.0,
             inline_embedded_alignment: false,
             size_containment: false,
             inline_size_containment: false,
@@ -4037,6 +4040,11 @@ fn build_children_with(
                     let dimension = |name| doc.get_attribute(child, name)
                         .and_then(|value| value.trim().parse::<u32>().ok()).map_or(0.0, f64::from);
                     b.attr_size = Some((dimension("width"), dimension("height")));
+                    if !embed {
+                        b.props.iframe_zoom = style.get("zoom")
+                            .and_then(|value| donnatella_css::parse::parse_zoom(&Tokenizer::tokenize(value)))
+                            .unwrap_or(1.0);
+                    }
                 }
                 if is_img {
                     b.props.image_insets = Some([0.0; 4]);

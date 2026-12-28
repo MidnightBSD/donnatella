@@ -12,6 +12,7 @@ use donnatella_layout::{BoxNode, BoxTree};
 use donnatella_render::{DecodedImageResource, Image, ImageResources, PangoMetrics};
 
 use crate::child_history;
+use crate::child_runtime::ChildViewport;
 
 /// Rendered state for one child browsing context. Callers retain the DOM and
 /// box tree to route hit tests within the child instead of the parent page.
@@ -708,7 +709,7 @@ pub(crate) enum LiveChild {
 pub(crate) struct EmbeddedObjectPaint<'a> {
     pub(crate) resources: ObjectResources,
     pub(crate) live_iframes: bool,
-    pub(crate) render: &'a mut dyn FnMut(&Document, NodeId, LiveChild, [u32; 2]) -> Option<EmbeddedDocument>,
+    pub(crate) render: &'a mut dyn FnMut(&Document, NodeId, LiveChild, ChildViewport) -> Option<EmbeddedDocument>,
 }
 
 #[derive(Clone, Copy)]
@@ -1011,8 +1012,8 @@ fn paint_embedded_document_bounded(
             } else {
                 continue;
             };
-            let Some([_, _, width, height]) = nested_iframe_bounds(&tree.root, node) else { continue };
-            let viewport = [width, height].map(|dimension| dimension.ceil().clamp(1.0, 4096.0) as u32);
+            let Some(frame) = nested_iframe_box(&tree.root, node) else { continue };
+            let viewport = ChildViewport::from_box(frame);
             if let Some(mut child) = (objects.render)(&doc, node, source, viewport) {
                 child.owner_resource = LiveSource::of(&doc, node);
                 paint.images.insert(node, child.image.clone());
@@ -1121,8 +1122,8 @@ fn load_nested_iframes(
         if !parent.is_html_element(node, "iframe") || live_frames.contains(&node) || nested_paint.budget.remaining == 0 {
             continue;
         }
-        let Some(bounds) = nested_iframe_bounds(&tree.root, node) else { continue };
-        let viewport = [bounds[2].ceil().clamp(1.0, 4096.0) as u32, bounds[3].ceil().clamp(1.0, 4096.0) as u32];
+        let Some(frame) = nested_iframe_box(&tree.root, node) else { continue };
+        let viewport = ChildViewport::from_box(frame).size;
         let pixels = viewport[0] as usize * viewport[1] as usize;
         if pixels > nested_paint.budget.pixels { continue; }
 
@@ -1236,10 +1237,15 @@ fn load_nested_iframes(
 }
 
 pub(crate) fn nested_iframe_bounds(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<[f64; 4]> {
+    let frame = nested_iframe_box(root, node)?;
+    Some([frame.x, frame.y, frame.width, frame.height])
+}
+
+fn nested_iframe_box(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<&donnatella_layout::BoxNode> {
     if root.kind == donnatella_layout::BoxKind::Replaced {
-        return (root.element == Some(node)).then_some([root.x, root.y, root.width, root.height]);
+        return (root.element == Some(node)).then_some(root);
     }
-    root.children.iter().find_map(|child| nested_iframe_bounds(child, node))
+    root.children.iter().find_map(|child| nested_iframe_box(child, node))
 }
 
 fn layout_child_scrollports(
@@ -1402,7 +1408,7 @@ pub(crate) fn is_about_blank(url: &str) -> bool {
 pub(crate) fn load_iframe_documents(
     parent: &Document,
     replaced_objects: &HashSet<NodeId>,
-    used_viewport: &dyn Fn(NodeId) -> Option<[u32; 2]>,
+    used_viewport: &dyn Fn(NodeId) -> Option<ChildViewport>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     navigated_urls: &HashMap<NodeId, String>,
@@ -1421,10 +1427,14 @@ pub(crate) fn load_iframe_documents(
                 .any(|ancestor| replaced_objects.contains(&ancestor))
         })
         .filter_map(|node| {
-            let viewport = used_viewport(node).unwrap_or_else(|| [
-                dimension(parent.get_attribute(node, "width"), 300),
-                dimension(parent.get_attribute(node, "height"), 150),
-            ]);
+            let viewport = used_viewport(node)
+                // A hidden frame has no box. Keep its last zoomed viewport
+                // instead of resizing the running child to the HTML defaults.
+                .or_else(|| children.retained_iframe_viewport(node, parent.iframe_connection_epoch(node)))
+                .unwrap_or_else(|| [
+                    dimension(parent.get_attribute(node, "width"), 300),
+                    dimension(parent.get_attribute(node, "height"), 150),
+                ].into());
             render_iframe(
                 parent, node, &base, None, viewport, epochs.get(&node).copied().unwrap_or_default(),
                 navigated_urls.get(&node).map(String::as_str), posted_responses.get(&node).copied(),
@@ -1440,7 +1450,7 @@ pub(crate) fn render_iframe(
     node: NodeId,
     base: &str,
     containing_child: Option<(&str, crate::child_runtime::ScriptSettings)>,
-    viewport: [u32; 2],
+    viewport: ChildViewport,
     epoch: u64,
     navigated_url: Option<&str>,
     posted_response: Option<&EmbeddedResponse>,
@@ -1745,7 +1755,7 @@ impl ObjectDocument {
         budget.descend(viewport, |budget| {
             children.render_with_budget(
                 node, epoch, None, source, parent_url, None,
-                scripts, viewport, (None, None), fetch, load, agent, budget,
+                scripts, viewport.into(), (None, None), fetch, load, agent, budget,
             )
         })
     }
@@ -2253,7 +2263,7 @@ mod tests {
         navigated_urls: &HashMap<NodeId, String>,
         posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     ) -> HashMap<NodeId, EmbeddedDocument> {
-        load_iframe_documents(parent, &HashSet::new(), used_viewport, fetch, load, navigated_urls, posted_responses,
+        load_iframe_documents(parent, &HashSet::new(), &|node| used_viewport(node).map(ChildViewport::from), fetch, load, navigated_urls, posted_responses,
             &HashMap::new(), &mut crate::child_runtime::ChildDocuments::default(), &mut Default::default(), None)
     }
 

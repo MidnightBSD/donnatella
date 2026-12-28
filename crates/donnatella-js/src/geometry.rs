@@ -40,16 +40,21 @@ pub(crate) struct ElementBox {
     pub display: Option<Display>,
     pub positioned: bool,
     pub border_box: bool,
+    pub iframe_zoom: Option<f64>,
     pub unscrolled: [f64; 2],
 }
 
 impl ElementBox {
+    pub fn unzoomed(&self, length: f64) -> f64 {
+        length / self.iframe_zoom.unwrap_or(1.0)
+    }
+
     pub fn content_width(&self) -> f64 {
-        (self.width - self.padding[1] - self.padding[3] - self.border[1] - self.border[3]).max(0.0)
+        self.unzoomed(self.width - self.padding[1] - self.padding[3] - self.border[1] - self.border[3]).max(0.0)
     }
 
     pub fn content_height(&self) -> f64 {
-        (self.height - self.padding[0] - self.padding[2] - self.border[0] - self.border[2]).max(0.0)
+        self.unzoomed(self.height - self.padding[0] - self.padding[2] - self.border[0] - self.border[2]).max(0.0)
     }
 
     fn union(&mut self, other: &ElementBox) {
@@ -602,6 +607,7 @@ fn collect(
         display: Some(props.display),
         positioned: props.position != Position::Static,
         border_box: props.box_sizing == BoxSizing::BorderBox,
+        iframe_zoom: (props.iframe_zoom != 1.0).then_some(props.iframe_zoom),
         ..rect
     };
     if let Some(element) = node.element {

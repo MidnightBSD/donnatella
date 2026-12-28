@@ -3127,6 +3127,24 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
             ctx,
         )?;
     }
+    let get_dpr = NativeFunction::from_copy_closure_with_captures(
+        |_, _, cap: &Cap, _| Ok(cap.host.device_pixel_ratio.get().into()), cap.clone(),
+    );
+    let replace_dpr = NativeFunction::from_copy_closure_with_captures(
+        |_, args, global: &JsObject, ctx| {
+            global.define_property_or_throw(js_string!("devicePixelRatio"), PropertyDescriptor::builder()
+                .value(args.first().cloned().unwrap_or_else(JsValue::undefined))
+                .writable(true).enumerable(true).configurable(true).build(), ctx)?;
+            Ok(JsValue::undefined())
+        },
+        global.clone(),
+    );
+    global.define_property_or_throw(
+        js_string!("devicePixelRatio"),
+        PropertyDescriptor::builder().get(nf(get_dpr, ctx)).set(nf(replace_dpr, ctx))
+            .enumerable(true).configurable(true).build(),
+        ctx,
+    )?;
 
     for name in ["self", "frames"] {
         ctx.register_global_property(js_string!(name), window.clone(), Attribute::all())?;

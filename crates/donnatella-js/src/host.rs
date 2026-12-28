@@ -183,6 +183,7 @@ pub struct DomHost {
     /// Set with `dirty`, but cleared only when scripts' measurements are redone.
     #[unsafe_ignore_trace]
     pub(crate) layout_stale: Cell<bool>,
+    pub(crate) device_pixel_ratio: Cell<f64>,
     #[unsafe_ignore_trace]
     pub(crate) geometry: RefCell<crate::geometry::Geometry>,
     #[unsafe_ignore_trace]
@@ -419,6 +420,7 @@ impl DomHost {
             selectedcontent_job_pending: Cell::new(false),
             slot_change_job_pending: Cell::new(false),
             layout_stale: Cell::new(false),
+            device_pixel_ratio: Cell::new(1.0),
             geometry: RefCell::default(),
             loader,
             ready_state: Cell::default(),

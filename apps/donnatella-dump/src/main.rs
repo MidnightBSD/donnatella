@@ -245,6 +245,7 @@ fn main() -> ExitCode {
             }
         };
         engine.set_viewport(width, viewport_height.map(f64::from));
+        engine.set_device_pixel_ratio(device_pixel_ratio);
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
             fetch_for_page(&stylesheet_page_url, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
         }));
