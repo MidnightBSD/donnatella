@@ -1187,3 +1187,29 @@ fn legacy_character_intrinsic_width_contains_shaped_prefix_and_suffix() {
     }
     assert!((markers[0] - markers[1]).abs() < 0.01);
 }
+
+#[test]
+fn legacy_character_intrinsic_spans_contain_shaped_prefix_and_suffix() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    fn run(node: &donnatella_layout::BoxNode) -> Option<&donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text.contains('.') { return Some(node); }
+        node.children.iter().find_map(run)
+    }
+    let doc = donnatella_html::parse_with_mode("<table><col align=char><col><tr><td id=a>111111.1</td><td>X</td></tr><tr><td id=b colspan=2>1.WWWWWW</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body {margin:0} table {width:max-content;border-spacing:0} td {padding:0;font:32px sans-serif}", 700.0, &metrics);
+    let mut markers = Vec::new();
+    for id in ["a", "b"] {
+        let cell = find(&tree.root, doc.get_element_by_id(id).unwrap()).unwrap();
+        let text = run(cell).unwrap();
+        let marker = metrics.character_position(&text.text, text.text.find('.').unwrap(), &text.props.font,
+            0.0, 0.0, text.props.resolved_bidi_level, None, false);
+        markers.push(text.x + marker);
+        assert!(text.x >= cell.x - 0.01 && text.x + text.width <= cell.x + cell.width + 0.01,
+            "{id} painted run must fit its intrinsic cell width");
+    }
+    assert!((markers[0] - markers[1]).abs() < 0.01);
+}

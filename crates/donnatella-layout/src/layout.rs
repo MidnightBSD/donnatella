@@ -4162,16 +4162,21 @@ fn layout_table_f(
         let mut char_edges = vec![0.0_f64; ncols];
         let mut char_offset_width = vec![0.0_f64; ncols];
         let mut char_unbreakable = vec![true; ncols];
+        // Each span imposes a minimum on the sum of its tracks, rather than
+        // forcing the entire suffix into its first track.
+        let mut char_spans: Vec<(usize, usize, f64, f64, Option<f64>, bool)> = Vec::new();
         for (row, placement) in rows.iter().zip(&placements) {
             if row.props.visibility == Visibility::Collapse || row.table_row_group_style.as_ref()
                 .is_some_and(|style| style.props.visibility == Visibility::Collapse) { continue; }
             for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
                 let Some(alignment) = cell.props.table_char_alignment else { continue };
-                if span != 1 || alignment.offset.is_some_and(|offset| offset.has_percent())
+                if alignment.offset.is_some_and(|offset| offset.has_percent())
                     || character_probe_has_nested_table(cell) { continue; }
                 let max = max_content_width(cell, l).max(1.0);
-                char_unbreakable[col] &= min_content_width(cell, l) + 0.01 >= max;
-                char_edges[col] = char_edges[col].max(horizontal_edges(cell, None, l));
+                let unbreakable = min_content_width(cell, l) + 0.01 >= max;
+                char_unbreakable[col] &= unbreakable;
+                let edges = horizontal_edges(cell, None, l);
+                if span == 1 { char_edges[col] = char_edges[col].max(edges); }
                 let mut probe = cell.clone();
                 let mut context = l.with_containing_height(None);
                 context.inside_table_cell = true;
@@ -4191,11 +4196,15 @@ fn layout_table_f(
                         if left.is_finite() && right.is_finite() {
                             let (before, after) = if rtl { (right - marker, marker - left) }
                                 else { (marker - left, right - marker) };
-                            if let Some(offset) = alignment.offset {
-                                let offset = l.resolve_len(&offset, &cell.props, None).max(0.0);
-                                char_offset_width[col] = char_offset_width[col].max(offset + after.max(0.0) + horizontal_edges(cell, None, l));
-                            } else {
+                            let offset = alignment.offset.map(|offset| l.resolve_len(&offset, &cell.props, None).max(0.0));
+                            if offset.is_none() {
                                 char_before[col] = char_before[col].max(before.max(0.0));
+                            }
+                            if span > 1 {
+                                char_spans.push((col, span, after.max(0.0), edges, offset, unbreakable));
+                            } else if let Some(offset) = offset {
+                                char_offset_width[col] = char_offset_width[col].max(offset + after.max(0.0) + edges);
+                            } else {
                                 char_after[col] = char_after[col].max(after.max(0.0));
                             }
                         }
@@ -4207,6 +4216,30 @@ fn layout_table_f(
             let required = (char_before[col] + char_after[col] + char_edges[col]).max(char_offset_width[col]);
             pref[col] = pref[col].max(required);
             if char_unbreakable[col] { minw[col] = minw[col].max(required); }
+        }
+        // Satisfy shorter spans first. Their constraints may also satisfy a
+        // longer span, so only distribute the remaining deficit to its tracks.
+        let has_char_spans = !char_spans.is_empty();
+        char_spans.sort_by_key(|&(_, span, _, _, _, _)| span);
+        for (col, span, after, edges, offset, unbreakable) in char_spans {
+            let before = offset.unwrap_or(char_before[col]);
+            let required = (before + after + edges - (span - 1) as f64 * hs).max(0.0);
+            let tracks = &mut pref[col..col + span];
+            let extra = (required - tracks.iter().sum::<f64>()).max(0.0) / span as f64;
+            for width in tracks { *width += extra; }
+            if unbreakable && (offset.is_some() || char_unbreakable[col]) {
+                let tracks = &mut minw[col..col + span];
+                let extra = (required - tracks.iter().sum::<f64>()).max(0.0) / span as f64;
+                for width in tracks { *width += extra; }
+            }
+        }
+        // Overlapping constraints can distribute their minimum and preferred
+        // deficits differently; a track's preferred size must still contain
+        // its computed minimum.
+        if has_char_spans {
+            for (preferred, minimum) in pref.iter_mut().zip(&minw) {
+                *preferred = preferred.max(*minimum);
+            }
         }
         // A spanned width includes its internal gutters. Contribute any
         // remaining explicit width to the tracks before sizing cell content.

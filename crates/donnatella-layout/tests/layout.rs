@@ -4202,3 +4202,60 @@ fn html4_character_fixed_offset_contributes_to_intrinsic_width() {
     assert!((run.x + 8.0 - table.x - 64.0).abs() < 0.01);
     assert!(run.x + run.width <= table.x + table.width + 0.01);
 }
+
+#[test]
+fn html4_character_intrinsic_spans_share_start_column_axis_in_both_directions() {
+    for direction in ["ltr", "rtl"] {
+        for width in ["min-content", "max-content"] {
+            let html = format!("<table dir='{direction}'><col align=char><col><tr><td id=a>12345.1</td><td>X</td></tr><tr><td id=b colspan=2>1.123456789</td></tr></table>");
+            let doc = donnatella_html::parse_with_mode(&html, donnatella_html::ParserMode::Html4);
+            let css = format!("body {{margin:0}} table {{width:{width};border-spacing:2px}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 500.0, &MockMetrics);
+            let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+            let a = run("12345.1");
+            let b = run("1.123456789");
+            let (am, bm) = if direction == "rtl" {
+                (a.x + a.width - 40.0, b.x + b.width - 8.0)
+            } else { (a.x + 40.0, b.x + 8.0) };
+            assert!((am - bm).abs() < 0.01, "{direction} {width}: markers {am} {bm}");
+            for (id, text) in [("a", a), ("b", b)] {
+                let bounds = cell(id);
+                assert!(text.x >= bounds.x - 0.01 && text.x + text.width <= bounds.x + bounds.width + 0.01,
+                    "{direction} {width} {id}: text [{},{}], cell [{},{}]", text.x, text.x + text.width, bounds.x, bounds.x + bounds.width);
+            }
+        }
+    }
+}
+
+#[test]
+fn html4_character_intrinsic_spans_honor_fixed_offsets_and_start_columns() {
+    let html = "<table><col><col align=char><col><tr><td>X</td><td id=a>12345.1</td><td>X</td></tr><tr><td>X</td><td id=b colspan=2>1.123456789</td></tr><tr><td>X</td><td id=c colspan=2 charoff=80>1.123456</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:max-content;border-spacing:2px} td {padding:0}", 500.0, &MockMetrics);
+    let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let a = run("12345.1");
+    let b = run("1.123456789");
+    let c = run("1.123456");
+    assert!((a.x + 40.0 - b.x - 8.0).abs() < 0.01);
+    assert!((c.x + 8.0 - cell("c").x - 80.0).abs() < 0.01);
+    for (id, text) in [("a", a), ("b", b), ("c", c)] {
+        assert!(text.x >= cell(id).x - 0.01 && text.x + text.width <= cell(id).x + cell(id).width + 0.01, "{id} fits");
+    }
+}
+
+#[test]
+fn html4_character_intrinsic_overlapping_spans_all_fit() {
+    let html = "<table><col align=char><col><col><tr><td id=a>12345.1</td><td>X</td><td>X</td></tr><tr><td id=b colspan=2>1.123456</td><td>X</td></tr><tr><td id=c colspan=3>1.123456789012</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:min-content;border-spacing:2px} td {padding:0}", 500.0, &MockMetrics);
+    let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let a = run("12345.1");
+    for (id, text) in [("a", a), ("b", run("1.123456")), ("c", run("1.123456789012"))] {
+        let prefix = if id == "a" { 40.0 } else { 8.0 };
+        assert!((a.x + 40.0 - text.x - prefix).abs() < 0.01, "{id} aligns");
+        assert!(text.x >= cell(id).x - 0.01 && text.x + text.width <= cell(id).x + cell(id).width + 0.01, "{id} fits");
+    }
+}
