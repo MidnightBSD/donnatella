@@ -145,7 +145,7 @@ impl ComputedStyle {
     }
 }
 
-const BOX_PSEUDOS: [PseudoElement; 7] = [
+const BOX_PSEUDOS: [PseudoElement; 8] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -153,6 +153,7 @@ const BOX_PSEUDOS: [PseudoElement; 7] = [
     PseudoElement::DetailsContent,
     PseudoElement::DetailsContentBefore,
     PseudoElement::DetailsContentAfter,
+    PseudoElement::FileSelectorButton,
 ];
 
 struct OwnedRule {

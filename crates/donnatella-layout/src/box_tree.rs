@@ -3464,6 +3464,46 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
     };
 }
 
+/// A file input renders an independently styled selector button and a file
+/// summary. Both remain part of the input for focus and activation.
+fn file_control_content(doc: &Document, node: NodeId, b: &mut BoxNode, pseudo: &PseudoStyles) {
+    b.kind = if b.props.display == Display::Block { BoxKind::Block } else { BoxKind::InlineBlock };
+    if b.kind == BoxKind::InlineBlock { b.props.display = Display::InlineBlock; }
+    b.control_label = None;
+    let mut children = Vec::new();
+    let key = (node, PseudoElement::FileSelectorButton);
+    let fallback = ComputedStyle::default();
+    let style = pseudo.get(&key).unwrap_or(&fallback);
+    let mut props = resolve_props_inherited(style, &b.props);
+    if props.display != Display::None {
+        props.display = Display::InlineBlock;
+        button_defaults(&mut props, style);
+        let mut button = BoxNode::new(BoxKind::InlineBlock, None, props);
+        button.generated_from = Some(node);
+        button.generated_pseudo = Some(PseudoElement::FileSelectorButton);
+        button.button = true;
+        button.focused = b.focused;
+        let mut label = BoxNode::new(BoxKind::TextRun, None, button.props.clone());
+        label.generated_from = Some(node);
+        label.text = "Choose file".to_owned();
+        button.children.push(label);
+        children.push(button);
+    }
+    let files = doc.selected_files(node);
+    let mut summary = BoxNode::new(BoxKind::TextRun, None, b.props.clone());
+    summary.generated_from = Some(node);
+    summary.text = match files.len() {
+        0 => "No file chosen".to_owned(),
+        1 => files[0].name.clone(),
+        count => format!("{count} files"),
+    };
+    children.push(summary);
+    // The inline formatter currently keeps these atomic control pieces in
+    // source order in an RTL paragraph; place the selector at inline-start.
+    if b.props.direction_rtl { children.reverse(); }
+    b.children = children;
+}
+
 /// XHTML isindex has a generated prompt and text field, but remains one XML
 /// element in the DOM. The field points back to that element for hit testing.
 fn legacy_isindex_boxes(doc: &Document, node: NodeId, parent: &ResolvedProps) -> Vec<BoxNode> {
@@ -4091,6 +4131,9 @@ fn build_children_with(
                     }
                 } else {
                     b.children = fixup_children(b.children, b.props.display, &b.props);
+                }
+                if doc.is_input_type(child, "file") {
+                    file_control_content(doc, child, &mut b, pseudo);
                 }
                 if is_cell && b.props.empty_cells_hide {
                     b.table_cell_empty = cell_is_empty(&b);

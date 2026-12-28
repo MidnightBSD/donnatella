@@ -256,9 +256,11 @@ fn pseudo_value(element: &ElCap, pseudo: &PseudoElement, name: &str) -> String {
         .iter()
         .find(|(property, _)| *property == name)
         .map_or("", |(_, value)| *value);
+    let file_button = *pseudo == PseudoElement::FileSelectorButton
+        && element.host.doc.borrow().is_input_type(element.node, "file");
     let display = style
         .and_then(|style| style.get("display"))
-        .unwrap_or("inline");
+        .unwrap_or(if file_button { "inline-block" } else { "inline" });
     if name == "display" {
         let parent_display = parent.and_then(|style| style.get("display"));
         if display == "inline"

@@ -1172,6 +1172,14 @@ fn paint_box_inner(
     let clip = clip_overflow(cr, b);
     if decorate {
         paint_box_decoration(cr, b, images);
+        if b.focused && matches!(b.generated_pseudo(), Some((_, donnatella_css::PseudoElement::FileSelectorButton))) {
+            cr.save().unwrap();
+            cr.rectangle(b.x + 1.0, b.y + 1.0, (b.width - 2.0).max(0.0), (b.height - 2.0).max(0.0));
+            cr.set_source_rgb(0.10, 0.45, 0.91);
+            cr.set_line_width(2.0);
+            cr.stroke().unwrap();
+            cr.restore().unwrap();
+        }
         if let Some(gauge) = b.gauge {
             paint_gauge(cr, b, gauge, containing);
         }

@@ -1296,3 +1296,29 @@ fn rowspan_growth_paints_proportional_row_boundary() {
     assert_eq!(pixel(74), 0xff0000, "first row remains red up to the 75px boundary");
     assert_eq!(pixel(75), 0x0000ff, "second row begins at the 75px boundary");
 }
+
+#[test]
+fn file_selector_button_paints_its_own_background_and_focus_ring() {
+    use donnatella_css::PseudoElement;
+    fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {
+        if pred(node) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, pred))
+    }
+    for focused in [false, true] {
+        let doc = donnatella_html::parse(&format!("<input id=f type=file {}>", if focused { "focused" } else { "" }));
+        let input = doc.get_element_by_id("f").unwrap();
+        let css = "body {margin:0} input::file-selector-button {width:140px;height:30px;background:red;color:white;border:0}";
+        let tree = donnatella_layout::build_and_layout(&doc, css, 400.0, &PangoMetrics::new());
+        let button = find(&tree.root, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).unwrap();
+        let (x,y) = (button.x as usize, button.y as usize);
+        let mut surface = donnatella_render::render_to_surface(400, 80, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let rgb = |px: usize, py: usize| {
+            let i = py * stride + px * 4;
+            u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+        };
+        assert_eq!(rgb(x + 130, y + 15), 0xff0000, "button owns red background");
+        if focused { assert_ne!(rgb(x + 1, y + 15), 0xff0000, "focused selector paints a ring"); }
+    }
+}

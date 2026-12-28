@@ -4572,3 +4572,51 @@ fn rowspan_proportional_growth_preserves_constrained_and_empty_row_fallback() {
         }
     }
 }
+
+#[test]
+fn file_selector_button_has_separate_styled_geometry_and_summary() {
+    use donnatella_css::PseudoElement;
+    let mut doc = donnatella_html::parse("<div><input id=f type=file><span>AFTER</span></div>");
+    let input = doc.get_element_by_id("f").unwrap();
+    let css = "body,div {margin:0} input {color:black} input::file-selector-button {width:140px;height:30px;color:green;background:red;border:2px solid blue}";
+    let check = |doc: &donnatella_dom::Document, expected: &str| {
+        let tree = build_and_layout(doc, css, 500.0, &MockMetrics);
+        let control = find(&tree.root, &|b| b.element == Some(input) && b.kind == BoxKind::InlineBlock).unwrap();
+        let button = find(control, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).unwrap();
+        let label = find(button, &|b| b.kind == BoxKind::TextRun && b.text == "Choose").unwrap();
+        let summary = find(control, &|b| b.kind == BoxKind::TextRun && b.text == expected).unwrap();
+        assert!((button.width - 140.0).abs() < 0.01, "button width {}", button.width);
+        assert!((button.height - 30.0).abs() < 0.01, "button height {}", button.height);
+        assert!(summary.x >= button.x + button.width, "filename follows selector");
+        assert!(label.props.color.g > label.props.color.r, "pseudo color reaches button label");
+        assert_eq!(donnatella_layout::hit_test(&tree.root, button.x + 3.0, button.y + 3.0), Some(input));
+    };
+    check(&doc, "No");
+    let file = donnatella_dom::FormFile { name: "example.txt".into(), content_type: "text/plain".into(), bytes: std::sync::Arc::from(&b"x"[..]), last_modified: 0 };
+    doc.set_selected_files(input, std::sync::Arc::from([file.clone()]));
+    check(&doc, "example.txt");
+    doc.set_attribute(input, "multiple", "");
+    doc.set_selected_files(input, std::sync::Arc::from([file.clone(), file]));
+    check(&doc, "2");
+}
+
+#[test]
+fn file_selector_button_supports_hidden_pseudo_and_rtl_input() {
+    use donnatella_css::PseudoElement;
+    for direction in ["ltr", "rtl"] {
+        let html = format!("<input id=f type=FILE dir={direction}>");
+        let doc = donnatella_html::parse(&html);
+        let input = doc.get_element_by_id("f").unwrap();
+        let css = "body {margin:0} input {width:220px} input::file-selector-button {width:80px;height:30px}";
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let control = find(&tree.root, &|b| b.element == Some(input) && b.kind == BoxKind::InlineBlock).unwrap();
+        let button = find(control, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).unwrap();
+        let label = find(control, &|b| b.kind == BoxKind::TextRun && b.text == "No").unwrap();
+        if direction == "rtl" { assert!(button.x >= label.x + label.width, "RTL button {} {} label {} {}", button.x, button.width, label.x, label.width); }
+        else { assert!(label.x >= button.x + button.width, "LTR button is at inline start"); }
+        let hidden_css = format!("{css} input::file-selector-button {{display:none}}");
+        let hidden = build_and_layout(&doc, &hidden_css, 400.0, &MockMetrics);
+        assert!(find(&hidden.root, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).is_none());
+        assert!(find(&hidden.root, &|b| b.kind == BoxKind::TextRun && b.text == "No").is_some());
+    }
+}
