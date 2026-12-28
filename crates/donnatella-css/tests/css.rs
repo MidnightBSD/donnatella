@@ -197,6 +197,39 @@ fn match_attribute_selectors() {
 }
 
 #[test]
+fn active_label_matches_its_control_without_activating_the_controls_ancestors() {
+    let mut doc = doc("<label id=label for=first><span id=hit>Choose</span></label>
+                       <div id=wrapper><progress id=first></progress><input id=second></div>
+                       <label id=implicit><span id=implicit_hit>Toggle</span><button id=third></button></label>");
+    let node = |doc: &donnatella_dom::Document, id| doc.get_element_by_id(id).unwrap();
+    let label = node(&doc, "label");
+    let hit = node(&doc, "hit");
+    let implicit_hit = node(&doc, "implicit_hit");
+    let selectors = parse_selector_list(&Tokenizer::tokenize(":active")).unwrap();
+    let active = |doc: &donnatella_dom::Document, id| {
+        selector_matches(doc, node(doc, id), &selectors, &PseudoState::default())
+    };
+
+    doc.set_pointer_active(Some(hit));
+    assert!(active(&doc, "label"));
+    assert!(active(&doc, "first"));
+    assert!(!active(&doc, "wrapper"));
+    doc.set_attribute(label, "for", "second");
+    assert!(!active(&doc, "first"));
+    assert!(active(&doc, "second"));
+    assert!(!active(&doc, "wrapper"));
+
+    doc.set_pointer_active(None);
+    assert!(!active(&doc, "label"));
+    assert!(!active(&doc, "second"));
+    doc.set_pointer_active(Some(implicit_hit));
+    assert!(active(&doc, "implicit"));
+    assert!(active(&doc, "third"));
+    doc.set_pointer_active(None);
+    assert!(!active(&doc, "third"));
+}
+
+#[test]
 fn match_structural_pseudos() {
     let d = doc("<ul> \n<li>1</li><!-- gap --><li>2</li><li>3</li> \n</ul>\n<div>text<span></span><!-- gap --></div>");
     let lis = d.get_elements_by_tag_name("li");

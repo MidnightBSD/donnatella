@@ -1447,11 +1447,18 @@ impl Document {
         std::mem::replace(&mut self.pointer_active, node) != node
     }
 
-    /// The pressed element and its flat-tree ancestors match :active.
+    /// Match the pressed element, its flat-tree ancestors and controls of any
+    /// labels on that path. A control matched through a label adds no ancestors.
     pub fn is_pointer_active(&self, node: NodeId) -> bool {
-        self.pointer_active.is_some_and(|target| {
-            self.is_connected(target)
-                && std::iter::successors(Some(target), |&id| self.flat_parent(id)).any(|id| id == node)
+        let Some(target) = self.pointer_active.filter(|&target| self.is_connected(target)) else {
+            return false;
+        };
+        let labelable = self.is_labelable(node);
+        let id = labelable.then(|| self.get_attribute(node, "id")).flatten();
+        std::iter::successors(Some(target), |&node| self.flat_parent(node)).any(|ancestor| {
+            ancestor == node || (labelable && self.is_html_element(ancestor, "label")
+                && self.get_attribute(ancestor, "for").is_none_or(|target| id == Some(target))
+                && self.labeled_control(ancestor) == Some(node))
         })
     }
 
