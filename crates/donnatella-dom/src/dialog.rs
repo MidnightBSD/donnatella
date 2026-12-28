@@ -69,8 +69,8 @@ impl Document {
     pub(crate) fn forget_open_dialog(&mut self, node: NodeId) {
         self.open_dialogs.retain(|&dialog| dialog != node);
         self.modal_dialogs.retain(|&dialog| dialog != node);
-        if self.open_popovers.contains(&node) {
-            self.open_popovers.retain(|&popover| popover != node);
+        if self.open_popovers.iter().any(|&(popover, _)| popover == node) {
+            self.open_popovers.retain(|&(popover, _)| popover != node);
             self.touch_tree();
         }
     }
@@ -91,18 +91,27 @@ impl Document {
     }
 
     pub fn is_popover_open(&self, node: NodeId) -> bool {
-        self.open_popovers.contains(&node) && self.popover_kind(node).is_some()
+        self.open_popovers.iter().any(|&(popover, kind)| popover == node && self.popover_kind(node) == Some(kind))
     }
 
     /// Showing popovers, oldest first.
-    pub fn open_popovers(&self) -> &[NodeId] {
-        &self.open_popovers
+    pub fn open_popovers(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
+        self.open_popovers.iter().map(|&(node, _)| node)
+    }
+
+    /// Close popovers that left the document or changed what kind they are.
+    pub(crate) fn close_stale_popovers(&mut self) {
+        if !self.open_popovers.is_empty() {
+            let mut popovers = std::mem::take(&mut self.open_popovers);
+            popovers.retain(|&(node, kind)| self.is_connected(node) && self.popover_kind(node) == Some(kind));
+            self.open_popovers = popovers;
+        }
     }
 
     pub fn set_popover_open(&mut self, node: NodeId, open: bool) {
-        self.open_popovers.retain(|&popover| popover != node);
-        if open {
-            self.open_popovers.push(node);
+        self.open_popovers.retain(|&(popover, _)| popover != node);
+        if let Some(kind) = self.popover_kind(node).filter(|_| open) {
+            self.open_popovers.push((node, kind));
         }
         self.touch_tree();
     }
@@ -170,6 +179,7 @@ impl Document {
     }
 
     pub(crate) fn remove_detached_dialogs(&mut self) {
+        self.close_stale_popovers();
         if !self.open_dialogs.is_empty() {
             let mut dialogs = std::mem::take(&mut self.open_dialogs);
             dialogs.retain(|&node| self.is_connected(node));

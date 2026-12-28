@@ -42,10 +42,12 @@ pub(super) fn change(
     {
         let doc = cap.host.doc.borrow();
         // a listener may have done it, or made it impossible
-        if !allowed || doc.is_popover_open(cap.node) != open || doc.popover_kind(cap.node) != kind
-            || !doc.is_connected(cap.node)
-        {
+        if !allowed || doc.is_popover_open(cap.node) != open {
             return Ok(());
+        }
+        if doc.popover_kind(cap.node) != kind || !doc.is_connected(cap.node) {
+            drop(doc);
+            return fail("InvalidStateError", "The popover changed while it was being shown", ctx);
         }
     }
     if show && kind != Some("manual") {
@@ -62,7 +64,7 @@ fn hide_others(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
         let doc = cap.host.doc.borrow();
         let around: Vec<NodeId> = std::iter::successors(Some(cap.node), |&node| doc.parent(node)).collect();
         let hint = doc.popover_kind(cap.node) == Some("hint");
-        doc.open_popovers().iter().rev().copied().filter(|&other| {
+        doc.open_popovers().rev().filter(|&other| {
             let kind = doc.popover_kind(other);
             !around.contains(&other) && (kind == Some("hint") || (!hint && kind == Some("auto")))
         }).collect()
@@ -136,7 +138,7 @@ pub(crate) fn activate(cap: &ElCap, ctx: &mut Context) -> JsResult<bool> {
 }
 
 fn automatic(doc: &donnatella_dom::Document) -> impl Iterator<Item = NodeId> + '_ {
-    doc.open_popovers().iter().rev().copied()
+    doc.open_popovers().rev()
         .filter(|&node| matches!(doc.popover_kind(node), Some("auto" | "hint")))
 }
 
@@ -189,8 +191,6 @@ fn accessor(
 fn set_or_remove(cap: &ElCap, name: &str, value: Option<&str>) {
     {
         let mut doc = cap.host.doc.borrow_mut();
-        // changing what kind of popover it is closes it
-        let before = doc.popover_kind(cap.node);
         match value {
             Some(value) => {
                 doc.set_attribute(cap.node, name, value);
@@ -198,9 +198,6 @@ fn set_or_remove(cap: &ElCap, name: &str, value: Option<&str>) {
             None => {
                 doc.remove_attribute(cap.node, name);
             }
-        }
-        if doc.popover_kind(cap.node) != before && doc.open_popovers().contains(&cap.node) {
-            doc.set_popover_open(cap.node, false);
         }
     }
     cap.host.mark_dirty();

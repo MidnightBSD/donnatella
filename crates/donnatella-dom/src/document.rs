@@ -91,7 +91,7 @@ pub struct Document {
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
     /// Popovers that are showing, oldest first.
-    pub(crate) open_popovers: Vec<NodeId>,
+    pub(crate) open_popovers: Vec<(NodeId, &'static str)>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
     pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::TextSelection>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
@@ -1247,7 +1247,7 @@ impl Document {
             assigned.retain(|node| !seen.contains(node));
         }
         source.modal_dialogs.retain(|id| !seen.contains(id));
-        source.open_popovers.retain(|id| !seen.contains(id));
+        source.open_popovers.retain(|(id, _)| !seen.contains(id));
         if source.fragment_target.is_some_and(|id| seen.contains(&id)) { source.fragment_target = None; }
         source.pending_slot_changes.retain(|id| {
             if let Some(&mapped) = nodes.get(id) {
@@ -1476,6 +1476,9 @@ impl Document {
             self.record_inline_stylesheet_association(id);
         }
         self.selection_attribute_changed(id, name_lc, !replaced, false);
+        if name_lc == "popover" {
+            self.close_stale_popovers();
+        }
     }
 
     pub fn accepts_css_type(&self, node: NodeId) -> bool {
@@ -1595,6 +1598,9 @@ impl Document {
                     self.refresh_numeric_range_value(id);
                 }
                 self.selection_attribute_changed(id, &name_lc, true, true);
+                if name_lc == "popover" {
+                    self.close_stale_popovers();
+                }
                 if name_lc == "open" && self.is_html_element(id, "details") {
                     self.queue_details_toggle(id, true, false);
                 }
