@@ -584,10 +584,16 @@ fn control_boxes(doc: &Document, root: &donnatella_layout::BoxNode, bounds: &mut
     if root.table_cell_fully_collapsed {
         return;
     }
-    if root.kind == donnatella_layout::BoxKind::Replaced && root.width > 0.0 && root.height > 0.0
+    if root.width > 0.0 && root.height > 0.0
         && root.props.visibility == donnatella_layout::Visibility::Visible
     {
-        if let Some(node) = root.element.filter(|&node| form_control_enabled(doc, node)) {
+        use donnatella_layout::BoxKind;
+        if let Some(node) = root.element.filter(|&node| {
+            let control_box = root.kind == BoxKind::Replaced
+                || matches!(root.kind, BoxKind::Block | BoxKind::InlineBlock)
+                    && doc.is_input_type(node, "file");
+            control_box && form_control_enabled(doc, node)
+        }) {
             bounds.insert(node, vec![(root.x, root.y, root.width, root.height)]);
         }
     }

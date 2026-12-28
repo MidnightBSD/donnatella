@@ -125,7 +125,7 @@ Supported:
 - Numeric, range and temporal inputs: step validation, `valueAsNumber`, `valueAsDate`, `stepUp()`/`stepDown()`. Range follows writing mode and direction, with click, drag and keys. Native pickers for date, month, week, time, datetime-local and color (including Display P3 and `alpha`; the preview is sRGB).
 - Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, rich option markup and `selectedcontent` parsing and mirroring.
 - Datalist: prefix-matched popup (keyboard and pointer) in top-level and live child documents, including nested objects and embeds. `input.list` and `datalist.options` are exposed.
-- File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists.
+- File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists. File inputs with a split selector button remain in the Tab order of embedded documents.
 - Image submit buttons with click coordinates, image sizing and `alt` fallback. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
 - `showPicker()` for temporal, color, file, datalist and select (needs user activation; origin checks apply).
 
