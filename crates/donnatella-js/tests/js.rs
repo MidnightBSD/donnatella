@@ -3052,6 +3052,13 @@ fn select_option_collection_adopts_options_and_groups_from_other_documents() {
         options[1] = replacement;
         if (options[1] !== replacement || replacement.ownerDocument !== document ||
             replacement.parentNode !== select || options.length !== 3) return false;
+
+        const oversized = foreign.createElement('option');
+        foreign.body.appendChild(oversized);
+        const beforeOversizedWrite = options.length;
+        options[100001] = oversized;
+        if (options.length !== beforeOversizedWrite || oversized.ownerDocument !== foreign ||
+            oversized.parentNode !== foreign.body) return false;
         return true;
       })();
     "#).unwrap();

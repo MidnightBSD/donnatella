@@ -296,7 +296,7 @@ pub(super) fn set_indexed_option(cap: &ElCap, index: usize, value: &JsValue, ctx
     }
     let option_cap = option_argument(value, false, ctx)?;
     let same_document = std::rc::Rc::ptr_eq(&option_cap.host, &cap.host);
-    let doc = cap.host.doc.borrow_mut();
+    let mut doc = cap.host.doc.borrow_mut();
     let options = doc.select_option_nodes(cap.node);
     if same_document {
         if let Some(&old) = options.get(index) {
@@ -308,6 +308,12 @@ pub(super) fn set_indexed_option(cap: &ElCap, index: usize, value: &JsValue, ctx
             return Err(crate::dom_exception::new_error("HierarchyRequestError", "The option cannot contain its select", ctx));
         }
     }
+    if index > options.len() {
+        doc.resize_select_options(cap.node, index);
+        if doc.select_option_nodes(cap.node).len() < index {
+            return Ok(());
+        }
+    }
     drop(doc);
     let option = if same_document { option_cap.node } else {
         super::adopt_subtree(&cap.host, option_cap.identity.location(), ctx)?
@@ -316,10 +322,6 @@ pub(super) fn set_indexed_option(cap: &ElCap, index: usize, value: &JsValue, ctx
     if let Some(&old) = doc.select_option_nodes(cap.node).get(index) {
         doc.replace_select_option(cap.node, old, option);
     } else {
-        if index > options.len() {
-            doc.resize_select_options(cap.node, index);
-            if doc.select_option_nodes(cap.node).len() < index { return Ok(()); }
-        }
         doc.append_child(cap.node, option);
     }
     drop(doc);
