@@ -33,6 +33,59 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) initiator: Option<donnatella_js::NavigationInitiator>,
 }
 
+/// An embedding element and the particular live document it displayed.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveHop {
+    pub node: NodeId,
+    kind: EmbeddedKind,
+    revision: u64,
+    pub token: Arc<()>,
+}
+
+impl LiveHop {
+    pub(crate) fn matches(&self, doc: &Document) -> bool {
+        doc.is_live_node(self.node) && doc.is_connected(self.node)
+            && EmbeddedKind::of(doc, self.node) == Some(self.kind)
+            && self.kind.revision(doc, self.node) == self.revision
+            && !doc.in_dormant_object_declaration(self.node)
+            && (self.kind != EmbeddedKind::Embed || !doc.embed_represents_nothing(self.node))
+            && doc.dialog_allows_interaction(self.node)
+            && crate::form_state::disclosure_visible(doc, self.node)
+    }
+}
+
+pub(crate) struct LiveHit<'a> {
+    pub path: Vec<LiveHop>,
+    pub document: &'a EmbeddedDocument,
+    pub node: NodeId,
+    pub point: [f64; 2],
+}
+
+/// Enter the exact live bitmap under the hit, preserving every viewport transform.
+pub(crate) fn live_nested_hit<'a>(
+    doc: &Document, tree: &BoxTree, nested: &'a HashMap<NodeId, EmbeddedDocument>,
+    hit: NodeId, point: [f64; 2],
+) -> Option<LiveHit<'a>> {
+    let child = nested.get(&hit)?;
+    let kind = EmbeddedKind::of(doc, hit)?;
+    let hop = LiveHop { node: hit, kind, revision: kind.revision(doc, hit), token: child.document_token.clone() };
+    if child.runtime.is_none() || !hop.matches(doc) { return None; }
+    let [left, top, width, height] = nested_iframe_bounds(&tree.root, hit)?;
+    if width <= 0.0 || height <= 0.0 { return None; }
+    let px = (point[0] - left) * f64::from(child.image.width) / width;
+    let py = (point[1] - top) * f64::from(child.image.height) / height;
+    if !(0.0..f64::from(child.image.width)).contains(&px) || !(0.0..f64::from(child.image.height)).contains(&py) {
+        return None;
+    }
+    let point = [px + child.offset[0], py + child.offset[1]];
+    let node = donnatella_layout::hit_test_visible_overflow(&child.tree.root, point[0], point[1])?;
+    if let Some(mut deeper) = live_nested_hit(&child.document, &child.tree, &child.nested, node, point) {
+        deeper.path.insert(0, hop);
+        return Some(deeper);
+    }
+    Some(LiveHit { path: vec![hop], document: child, node, point })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NestedSource {
     pub(crate) src: Option<String>,
@@ -965,7 +1018,7 @@ pub(crate) struct ObjectResources {
     pub(crate) completions: Vec<ObjectCompletion>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EmbeddedKind {
     Object,
     Embed,

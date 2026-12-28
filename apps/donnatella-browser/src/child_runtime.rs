@@ -2,6 +2,8 @@
 //! Inline object documents can share the parent context on that worker.
 
 mod nested_navigation;
+mod nested_input;
+
 
 use std::collections::HashMap;
 use std::rc::Rc;

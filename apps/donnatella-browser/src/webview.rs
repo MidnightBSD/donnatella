@@ -58,6 +58,7 @@ pub struct PageState {
     pub tree: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<donnatella_layout::BoxTree>>>>,
     pub(crate) frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) frame_focus: Option<crate::frames::Focus>,
+    pub(crate) nested_focus: Option<crate::child_events::NestedFocus>,
     pub(crate) forms: crate::form_state::FormState,
     pub(crate) keyboard_tip: Option<gtk4::Popover>,
     pub(crate) datalist: Option<crate::form_widgets::DatalistPopup>,

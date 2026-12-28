@@ -16,10 +16,24 @@ use crate::page_runtime::{LiveForms, ScriptActions};
 use crate::{ControlAction, RangeDrag, activate_control, child_key_default, implicit_submitter,
     start_range_drag, update_range_drag};
 
+#[derive(Clone)]
 pub(crate) struct Target {
     pub source: frames::Focus,
     pub host: frames::InlineTarget,
     pub token: Arc<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NestedTarget {
+    pub outer: Target,
+    pub outer_resource: Option<u64>,
+    pub path: Vec<crate::embedded::LiveHop>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NestedFocus {
+    pub target: NestedTarget,
+    pub node: NodeId,
 }
 
 pub(crate) enum Action {

@@ -25,7 +25,7 @@ impl NestedNavigation {
         !self.revisions.is_empty()
     }
 
-    fn current(&self, parent: &Document, node: NodeId) -> bool {
+    pub(super) fn current(&self, parent: &Document, node: NodeId) -> bool {
         parent.is_live_node(node)
             && parent.is_connected(node)
             && !parent.in_dormant_object_declaration(node)
@@ -126,6 +126,18 @@ impl NestedNavigation {
             },
             agent.as_deref_mut(),
         );
+        self.apply_outputs(children, document, security_url, fetch, outputs, agent)
+    }
+
+    pub(super) fn apply_outputs(
+        &mut self,
+        children: &mut ChildDocuments,
+        document: &Document,
+        security_url: &str,
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        outputs: impl IntoIterator<Item = super::Navigation>,
+        mut agent: Option<&mut JsEngine>,
+    ) -> bool {
         let mut changed = false;
         for navigation in outputs {
             let node = navigation.node;

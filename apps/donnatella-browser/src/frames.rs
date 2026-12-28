@@ -1211,6 +1211,26 @@ impl FrameContent {
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
     }
 
+    pub(crate) fn live_hit_at(&self, x: f64, y: f64) -> Option<crate::embedded::LiveHit<'_>> {
+        let point = self.child_position(x, y)?;
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
+        crate::embedded::live_nested_hit(&self.document, &self.tree, &self.nested, hit, point)
+    }
+
+    pub(crate) fn live_document(&self, path: &[crate::embedded::LiveHop]) -> Option<&Document> {
+        let mut doc = &self.document;
+        let mut nested = &self.nested;
+        for hop in path {
+            let child = nested.get(&hop.node)?;
+            if !hop.matches(doc) || !Arc::ptr_eq(&child.document_token, &hop.token) {
+                return None;
+            }
+            doc = &child.document;
+            nested = &child.nested;
+        }
+        Some(doc)
+    }
+
     pub(crate) fn caret_at(&self, node: NodeId, point: [f64; 2]) -> Option<u32> {
         if !self.document.text_selection_applies(node) { return None; }
         let control = crate::control_box(&self.tree.root, node)?;
