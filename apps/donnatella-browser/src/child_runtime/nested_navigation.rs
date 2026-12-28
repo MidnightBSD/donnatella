@@ -19,6 +19,7 @@ pub(super) struct NestedNavigation {
     pub(super) history: Histories,
     pub(super) epochs: HashMap<NodeId, u64>,
     revisions: HashMap<NodeId, u64>,
+    context_names: HashMap<NodeId, Option<String>>,
     posts: HashMap<NodeId, PendingPost>,
     completed_posts: Arc<Mutex<Vec<CompletedPost>>>,
     next_post: u64,
@@ -63,6 +64,10 @@ impl NestedNavigation {
         !self.revisions.is_empty()
     }
 
+    pub(super) fn context_name(&self, node: NodeId) -> Option<&str> {
+        self.context_names.get(&node).and_then(Option::as_deref)
+    }
+
     pub(super) fn current(&self, parent: &Document, node: NodeId) -> bool {
         parent.is_live_node(node)
             && parent.is_connected(node)
@@ -74,6 +79,12 @@ impl NestedNavigation {
     }
 
     pub(super) fn retain_sources(&mut self, document: &Document) {
+        self.context_names.retain(|&node, _| {
+            document.is_live_node(node) && document.is_connected(node)
+                && EmbeddedKind::of(document, node).is_some_and(|kind| {
+                    self.revisions.get(&node) == Some(&kind.revision(document, node))
+                })
+        });
         self.revisions.retain(|&node, revision| {
             if !document.is_live_node(node) || !document.is_connected(node) {
                 return false;
@@ -121,6 +132,9 @@ impl NestedNavigation {
             let Some(host) = InlineTarget::from_document(&display.document, node) else {
                 continue;
             };
+            self.context_names.entry(node).or_insert_with(|| {
+                super::nested_input::current_context_name(&display.document, node)
+            });
             self.revisions
                 .insert(node, kind.revision(&display.document, node));
             if let Some(expected) = self.history.pending_response(node) {
@@ -194,6 +208,7 @@ impl NestedNavigation {
             {
                 continue;
             }
+            let context_name = self.context_names.get(&node).cloned().flatten();
             // Scripted links and GET forms may originate in a timer or job
             // instead of a native interaction. Use the same leaf policy.
             if navigation.output.request.is_none() {
@@ -225,6 +240,7 @@ impl NestedNavigation {
                                 engine.navigation_initiator(),
                                 &child.security_url,
                                 child.scripts.forms_allowed,
+                                context_name.as_deref(),
                             )
                         })
                         .flatten();
@@ -245,9 +261,9 @@ impl NestedNavigation {
                     target,
                 }) = navigation.output.action.take()
                 {
-                    let allowed_target = target
-                        .as_deref()
-                        .is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("_self"));
+                    let allowed_target = super::nested_input::targets_current_context(
+                        target.as_deref(), context_name.as_deref(),
+                    );
                     let Some(child) = children.slots.get(&node) else {
                         continue;
                     };
@@ -575,6 +591,23 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn target_name_is_retained_for_the_live_nested_context() {
+        let mut doc = donnatella_html::parse("<object id=o name=original data=/first></object>");
+        let node = doc.get_element_by_id("o").unwrap();
+        let mut navigation = NestedNavigation::default();
+        navigation.context_names.insert(node, Some("original".into()));
+        navigation.revisions.insert(node, EmbeddedKind::Object.revision(&doc, node));
+        doc.set_attribute(node, "name", "new-name");
+        navigation.retain_sources(&doc);
+        assert_eq!(navigation.context_name(node), Some("original"));
+        let parent = doc.parent(node).unwrap();
+        doc.remove_child(parent, node);
+        doc.append_child(parent, node);
+        navigation.retain_sources(&doc);
+        assert_eq!(navigation.context_name(node), None);
     }
 
     #[test]

@@ -83,6 +83,7 @@ fn interact_in_child(
                 return None;
             }
             let route_current = || ancestors_current() && hop.matches(&host.doc.borrow());
+            let context_name = containing.nested_navigation.context_name(hop.node).map(str::to_owned);
             let children = &mut containing.embedded_objects;
             let leaf = children.slots.get_mut(&hop.node)?;
             if !Arc::ptr_eq(&leaf.token, &hop.token) {
@@ -121,6 +122,7 @@ fn interact_in_child(
                         leaf_engine.navigation_initiator(),
                         &leaf.security_url,
                         leaf.scripts.forms_allowed,
+                        context_name.as_deref(),
                     );
                     (result, request, leaf_engine.focused_node())
                 })?;
@@ -197,6 +199,7 @@ fn interact_in_child(
                                         leaf_engine.navigation_initiator(),
                                         &leaf.security_url,
                                         leaf.scripts.forms_allowed,
+                                        context_name.as_deref(),
                                     )
                                 })
                                 .flatten()
@@ -293,6 +296,7 @@ pub(super) fn default_request(
     initiator: NavigationInitiator,
     security_url: &str,
     forms_allowed: bool,
+    context_name: Option<&str>,
 ) -> Option<NavigationRequest> {
     let (url, target) = match effect {
         Effect::Link(hit) | Effect::ServerMap { image: hit, .. } => {
@@ -313,9 +317,7 @@ pub(super) fn default_request(
         }) if forms_allowed => (url.clone(), target.clone()),
         _ => return None,
     };
-    if target
-        .as_deref()
-        .is_some_and(|name| !name.is_empty() && !name.eq_ignore_ascii_case("_self"))
+    if !targets_current_context(target.as_deref(), context_name)
         || !embedded::allowed_from(security_url, &url)
     {
         return None;
@@ -327,12 +329,39 @@ pub(super) fn default_request(
     })
 }
 
+/// The current context is searched before other browsing context subtrees.
+pub(super) fn current_context_name(doc: &donnatella_dom::Document, owner: NodeId) -> Option<String> {
+    let name = doc.get_attribute(owner, "name")?;
+    (!name.is_empty() && !name.starts_with('_')).then(|| name.to_owned())
+}
+
+pub(super) fn targets_current_context(target: Option<&str>, context_name: Option<&str>) -> bool {
+    target.is_none_or(|target| target.is_empty() || target.eq_ignore_ascii_case("_self")
+        || !target.starts_with('_') && context_name == Some(target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::child_events::{RangePress, Target};
     use crate::child_runtime::{ScriptSettings, Source};
     use crate::frames::{Focus, FrameSlot, InlineTarget};
+
+    #[test]
+    fn nested_own_name_is_case_sensitive_and_precedes_other_contexts() {
+        let mut doc = donnatella_html::parse("<object id=a name=content></object><embed id=b name=other>");
+        let object = doc.get_element_by_id("a").unwrap();
+        let embed = doc.get_element_by_id("b").unwrap();
+        let name = current_context_name(&doc, object);
+        assert_eq!(name.as_deref(), Some("content"));
+        assert!(targets_current_context(Some("content"), name.as_deref()));
+        assert!(targets_current_context(Some("_SeLf"), name.as_deref()));
+        assert!(!targets_current_context(Some("Content"), name.as_deref()));
+        assert!(!targets_current_context(Some("_parent"), name.as_deref()));
+        doc.set_attribute(embed, "name", "content");
+        assert_eq!(current_context_name(&doc, object).as_deref(), Some("content"));
+        assert!(targets_current_context(Some("content"), current_context_name(&doc, object).as_deref()));
+    }
 
     #[test]
     fn nested_server_map_uses_live_href_and_self_target_policy() {
@@ -342,7 +371,7 @@ mod tests {
         let anchor = doc.get_element_by_id("a").unwrap();
         let engine = JsEngine::new(doc).unwrap();
         let effect = Effect::ServerMap { image, suffix: "?42,18".into() };
-        let request = || default_request(&effect, &engine.host, engine.navigation_initiator(), "https://example.test/child", true);
+        let request = || default_request(&effect, &engine.host, engine.navigation_initiator(), "https://example.test/child", true, None);
         assert!(matches!(request(), Some(NavigationRequest::Load { url, .. }) if url == "https://example.test/new?42,18"));
         engine.host.doc.borrow_mut().set_attribute(anchor, "target", "_top");
         assert!(request().is_none());
