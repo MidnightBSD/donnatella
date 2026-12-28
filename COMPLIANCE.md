@@ -608,27 +608,27 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 
 ### Script tests (testharness.js)
 
-`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. It serves files only, so tests needing wptserve's Python handlers, substitutions, HTTPS or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (459158/484579 in all; 1805 of 5561 files pass completely), at WPT commit 632168c8:
+`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. It serves files only, so tests needing wptserve's Python handlers, substitutions, HTTPS or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (475319/493467 in all; 1876 of 5561 files pass completely), at WPT commit 632168c8:
 
 | WPT directory | Subtests passing |
 |---|---:|
-| `dom` | 32324/37164 |
-| `html/dom` | 32702/34867 |
-| `html/webappapis` | 591/1183 |
-| `html/semantics` | 11848/19178 |
-| `url` | 8879/10690 |
+| `dom` | 34084/37164 |
+| `html/dom` | 43125/43723 |
+| `html/webappapis` | 668/1183 |
+| `html/semantics` | 12957/19211 |
+| `url` | 10229/10690 |
 | `encoding` | 336277/336701 |
 | `selection` | 28544/29007 |
 | `custom-elements` | 2912/4648 |
-| `fetch/api` | 878/2264 |
-| `shadow-dom` | 513/1121 |
+| `fetch/api` | 915/2264 |
+| `shadow-dom` | 515/1121 |
 | `FileAPI` | 449/643 |
-| `domparsing` | 379/2742 |
+| `domparsing` | 1779/2742 |
 | `webidl` | 209/339 |
-| `xhr` | 164/1246 |
+| `xhr` | 164/1245 |
 | `js` | 112/142 |
 | `webstorage` | 1229/1292 |
-| `streams` | 1131/1302 |
+| `streams` | 1134/1302 |
 | `hr-time` | 10/21 |
 | `console` | 7/29 |
 
