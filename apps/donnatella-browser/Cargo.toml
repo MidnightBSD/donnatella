@@ -14,6 +14,7 @@ gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
 gstreamer-video = { version = "0.25", optional = true }
 gtk4 = { version = "0.11", features = ["v4_22"] }
+unicode-segmentation = "1.12"
 cairo = { package = "cairo-rs", version = "0.22" }
 donnatella-dom = { path = "../../crates/donnatella-dom" }
 donnatella-html = { path = "../../crates/donnatella-html" }

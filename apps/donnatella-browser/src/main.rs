@@ -4135,7 +4135,7 @@ fn apply_key(
     }
     match key {
         gtk4::gdk::Key::BackSpace if is_text => {
-            edit_focused_value(&tab.page, path, |value| { value.pop(); });
+            edit_focused_value(&tab.page, path, text_edit::remove_last_grapheme);
             if is_datalist_input { show_datalist_popup(&tab.page, &tab.webview, path, None); }
         }
         gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
@@ -4400,7 +4400,7 @@ fn show_datalist_for_target(
             let changed = target.with_control(&page, |doc, forms, _| {
                 forms.edit(doc, &target.path, |value| {
                     if key == gtk4::gdk::Key::BackSpace {
-                        value.pop();
+                        text_edit::remove_last_grapheme(value);
                     } else if let Some(ch) = key.to_unicode().filter(|ch| !ch.is_control()) {
                         value.push(ch);
                     }
@@ -6837,7 +6837,7 @@ fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, ke
         Key::Return | Key::KP_Enter => activate_control(doc, forms, node, (0, 0), None),
         Key::space if !text => activate_control(doc, forms, node, (0, 0), None),
         Key::BackSpace if text => {
-            forms.edit(doc, &path, |value| { value.pop(); });
+            forms.edit(doc, &path, text_edit::remove_last_grapheme);
             ControlAction::Refresh
         }
         _ => {

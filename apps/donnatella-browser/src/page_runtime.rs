@@ -1173,6 +1173,29 @@ mod tests {
     }
 
     #[test]
+    fn native_grapheme_edit_reports_utf16_selection_and_trusted_deletion() {
+        use gtk4::gdk::Key;
+
+        let mut page = engine(
+            "<textarea id=t>A👩🏾‍🔬B</textarea>",
+            "var t = document.getElementById('t'), seen = [];
+             t.setSelectionRange(1, 1);
+             t.onbeforeinput = e => seen.push(e.inputType + ':' + t.value);
+             t.oninput = e => seen.push(e.isTrusted + ':' + t.value);",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("t").unwrap();
+        let mut forms = LiveForms::default();
+        let action = |page: &JsEngine, key| text_key_action(&page.host.doc.borrow(), node, key, false, false).unwrap();
+        let right = action(&page, Key::Right);
+        assert_eq!(forms.edit_text(&mut page, node, right), Some(false));
+        assert_eq!(text(&mut page, "t.selectionStart + ',' + t.selectionEnd"), "8,8");
+        let backspace = action(&page, Key::BackSpace);
+        assert_eq!(forms.edit_text(&mut page, node, backspace), Some(true));
+        assert_eq!(text(&mut page, "t.selectionStart + ',' + t.selectionEnd"), "1,1");
+        assert_eq!(text(&mut page, "seen.join()"), "deleteContentBackward:A👩🏾‍🔬B,true:AB");
+    }
+
+    #[test]
     fn native_live_value_edits_and_resets_preserve_the_markup_default() {
         let mut page = engine(
             "<form id=f action=/result><textarea id=t name=note>seed</textarea><button id=reset type=reset>Reset</button></form>",

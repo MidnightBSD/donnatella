@@ -1,6 +1,9 @@
 //! Pure text-control editing decisions over live DOM values and selections.
 
+use std::ops::Range;
+
 use donnatella_dom::{Document, NodeId, SelectionDirection, TextSelection};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -69,7 +72,7 @@ pub(crate) fn plan(doc: &Document, node: NodeId, action: Action) -> Option<Edit>
             let destination = if !extend && old.start != old.end {
                 old.start
             } else {
-                previous(&units, focus)
+                adjacent_grapheme(&value, focus, false).start
             };
             selection = moved(anchor, destination, extend);
         }
@@ -78,7 +81,7 @@ pub(crate) fn plan(doc: &Document, node: NodeId, action: Action) -> Option<Edit>
             let destination = if !extend && old.start != old.end {
                 old.end
             } else {
-                next(&units, focus)
+                adjacent_grapheme(&value, focus, true).end
             };
             selection = moved(anchor, destination, extend);
         }
@@ -104,23 +107,13 @@ pub(crate) fn plan(doc: &Document, node: NodeId, action: Action) -> Option<Edit>
             next_value = new_value;
             selection = caret_selection(caret);
         }
-        Action::Backspace if !readonly => {
-            let start = if old.start == old.end {
-                previous(&units, old.start)
+        Action::Backspace | Action::Delete if !readonly => {
+            let range = if old.start == old.end {
+                adjacent_grapheme(&value, old.start, matches!(action, Action::Delete))
             } else {
-                old.start
+                old.start..old.end
             };
-            let (new_value, caret) = replace(&units, start, old.end, "");
-            next_value = new_value;
-            selection = caret_selection(caret);
-        }
-        Action::Delete if !readonly => {
-            let end = if old.start == old.end {
-                next(&units, old.end)
-            } else {
-                old.end
-            };
-            let (new_value, caret) = replace(&units, old.start, end, "");
+            let (new_value, caret) = replace(&units, range.start, range.end, "");
             next_value = new_value;
             selection = caret_selection(caret);
         }
@@ -177,33 +170,29 @@ fn caret_selection(caret: u32) -> TextSelection {
     }
 }
 
-fn previous(units: &[u16], position: u32) -> u32 {
-    let mut index = (position as usize).min(units.len());
-    if index > 0 {
-        index -= 1;
+/// Find the cluster in the given direction, or the cluster containing a caret
+/// placed between its UTF-16 units. Empty ranges mark the edges of the value.
+fn adjacent_grapheme(value: &str, position: u32, forward: bool) -> Range<u32> {
+    if position == 0 && !forward {
+        return 0..0;
     }
-    if index > 0
-        && (0xdc00..=0xdfff).contains(&units[index])
-        && (0xd800..=0xdbff).contains(&units[index - 1])
-    {
-        index -= 1;
+    let mut start: u32 = 0;
+    for grapheme in value.graphemes(true) {
+        let len = u32::try_from(grapheme.encode_utf16().count()).unwrap_or(u32::MAX);
+        let end = start.saturating_add(len);
+        if end > position || (end == position && !forward) {
+            return start..end;
+        }
+        start = end;
     }
-    index as u32
+    start..start
 }
 
-fn next(units: &[u16], position: u32) -> u32 {
-    let mut index = (position as usize).min(units.len());
-    if index < units.len() {
-        if (0xd800..=0xdbff).contains(&units[index])
-            && units
-                .get(index + 1)
-                .is_some_and(|unit| (0xdc00..=0xdfff).contains(unit))
-        {
-            index += 1;
-        }
-        index += 1;
+/// Backspace at the end of controls without live selection state.
+pub(crate) fn remove_last_grapheme(value: &mut String) {
+    if let Some((start, _)) = value.grapheme_indices(true).next_back() {
+        value.truncate(start);
     }
-    index as u32
 }
 
 fn line_edge(units: &[u16], position: u32, end: bool) -> u32 {
@@ -258,6 +247,46 @@ mod tests {
         doc.set_text_control_value(input, "A😀B");
         doc.set_text_selection(input, 3, 3, SelectionDirection::None);
         assert_eq!(plan(&doc, input, Action::Backspace).unwrap().value, "AB");
+    }
+
+    #[test]
+    fn keyboard_moves_and_deletes_extended_grapheme_clusters() {
+        let mut doc = Document::new();
+        for tag in ["input", "textarea"] {
+            let control = doc.create_element(tag, Namespace::Html);
+            for (grapheme, units) in [("e\u{301}", 2), ("👩🏾‍🔬", 7), ("🇺🇳", 4)] {
+                let value = format!("A{grapheme}B");
+                let end = 1 + units;
+                doc.set_text_control_value(control, &value);
+                doc.set_text_selection(control, 1, 1, SelectionDirection::None);
+
+                let forward = plan(&doc, control, Action::Right { extend: true }).unwrap();
+                assert_eq!(forward.selection.start, 1);
+                assert_eq!(forward.selection.end, end);
+                assert_eq!(forward.selection.direction, SelectionDirection::Forward);
+                let delete = plan(&doc, control, Action::Delete).unwrap();
+                assert_eq!(delete.value, "AB");
+                assert_eq!(delete.selection, caret_selection(1));
+
+                doc.set_text_selection(control, end, end, SelectionDirection::None);
+                let left = plan(&doc, control, Action::Left { extend: false }).unwrap();
+                assert_eq!(left.selection, caret_selection(1));
+                let backward = plan(&doc, control, Action::Backspace).unwrap();
+                assert_eq!(backward.value, "AB");
+                assert_eq!(backward.selection, caret_selection(1));
+
+                doc.set_text_selection(control, 2, 2, SelectionDirection::None);
+                for action in [Action::Backspace, Action::Delete] {
+                    let edit = plan(&doc, control, action).unwrap();
+                    assert_eq!(edit.value, "AB");
+                    assert_eq!(edit.selection, caret_selection(1));
+                }
+
+                let mut fallback = format!("A{grapheme}");
+                remove_last_grapheme(&mut fallback);
+                assert_eq!(fallback, "A");
+            }
+        }
     }
 
     #[test]
