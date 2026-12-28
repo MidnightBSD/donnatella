@@ -1392,6 +1392,9 @@ pub(crate) enum LegendAlignment {
     Stretch,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyLegendSide { Left, Right }
+
 #[derive(Clone, Debug)]
 pub struct FieldsetLayout {
     /// Paint origin below the fieldset's flow position, relative to its top.
@@ -1399,6 +1402,10 @@ pub struct FieldsetLayout {
     /// Reserve space below the bottom border for a legacy bottom legend.
     pub border_bottom_offset: f64,
     pub(crate) legend_at_bottom: bool,
+    /// Horizontal insets for a legend centered on a legacy side border.
+    pub border_left_offset: f64,
+    pub border_right_offset: f64,
+    pub(crate) legend_side: Option<LegacyLegendSide>,
     /// Border cutout [left, top, width, height] relative to the fieldset box.
     pub legend_gap: Option<[f64; 4]>,
     /// The first child is the rendered legend when this is present.
@@ -4022,6 +4029,16 @@ fn build_children_with(
                         legend_at_bottom: legend.as_ref().is_some_and(|(node, _)| {
                             doc.legacy_html_compatibility && doc.get_attribute(*node, "align")
                                 .is_some_and(|value| value.eq_ignore_ascii_case("bottom"))
+                        }),
+                        border_left_offset: 0.0,
+                        border_right_offset: 0.0,
+                        legend_side: legend.as_ref().and_then(|(node, _)| {
+                            if !doc.legacy_html_compatibility { return None; }
+                            match doc.get_attribute(*node, "align")?.to_ascii_lowercase().as_str() {
+                                "left" => Some(LegacyLegendSide::Left),
+                                "right" => Some(LegacyLegendSide::Right),
+                                _ => None,
+                            }
                         }),
                         legend_gap: None,
                         legend_alignment: legend.as_ref().map(|(node, legend)| {

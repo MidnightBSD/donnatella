@@ -623,6 +623,27 @@ fn legacy_bottom_legend_cuts_the_bottom_border() {
 }
 
 #[test]
+fn legacy_side_legend_cuts_only_the_static_side_border() {
+    for (side, shift, side_x, legend_x) in [("left", 20, 9, 29), ("right", -20, 98, 75)] {
+        let markup = format!("<fieldset><legend align={side}></legend><div></div></fieldset>");
+        let doc = donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4);
+        let css = format!("body,fieldset {{ margin:0 }} fieldset {{ width:100px; padding:0; border:4px solid red; background:lime }} legend {{ width:20px; height:20px; padding:0; position:relative; left:{shift}px; top:8px; background:blue }} div {{ height:40px }}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 150.0, &donnatella_layout::MockMetrics);
+        let mut surface = donnatella_render::render_to_surface(150, 80, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let rgb = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+        };
+        assert_eq!(rgb(50, 1), 0xff0000, "{side}: top border remains intact");
+        assert_eq!(rgb(side_x, 10), 0x00ff00, "{side}: static cutout exposes the background");
+        assert_eq!(rgb(legend_x, 16), 0x0000ff, "{side}: relative legend paints at its visual position");
+        assert_eq!(rgb(side_x, 30), 0xff0000, "{side}: border remains below the legend");
+    }
+}
+
+#[test]
 fn unstyled_fieldset_draws_the_default_groove() {
     let doc = donnatella_html::parse("<fieldset></fieldset>");
     let tree = donnatella_layout::build_and_layout(

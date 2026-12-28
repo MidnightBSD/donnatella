@@ -914,7 +914,13 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
     };
     let offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_offset);
     let bottom_offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_bottom_offset);
-    let (x, y, width, height) = (b.x, b.y + offset, b.width, (b.height - offset - bottom_offset).max(0.0));
+    let left_offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_left_offset);
+    let right_offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_right_offset);
+    let width = if left_offset != 0.0 || right_offset != 0.0 {
+        (b.width - left_offset - right_offset).max(0.0)
+    } else { b.width };
+    let (x, y, width, height) = (b.x + left_offset, b.y + offset,
+        width, (b.height - offset - bottom_offset).max(0.0));
     let radius = radius_px(&b.props);
     let any_radius = radius.iter().any(|&r| r > 0.0);
     // background color, then background image on top (all box kinds except
@@ -947,11 +953,11 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
     }
     paint_table_backgrounds(cr, b, images);
     let cutout = b.fieldset.as_ref().and_then(|fieldset| fieldset.legend_gap).and_then(|[left, top, w, h]| {
-        let right = (left + w).min(width);
+        let right = (b.x + left + w).min(x + width);
         let bottom = (b.y + top + h).min(y + height);
-        let left = left.max(0.0);
+        let left = (b.x + left).max(x);
         let top = (b.y + top).max(y);
-        (right > left && bottom > top).then_some((x + left, top, right - left, bottom - top))
+        (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
     });
     if let Some((gx, gy, gw, gh)) = cutout {
         cr.save().unwrap();

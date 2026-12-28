@@ -98,7 +98,7 @@ or test-run logs; git history and commit messages hold those.
 - `output` (value/defaultValue/reset, `htmlFor`, `labels`); native reset works from reconstructed page state.
 - `progress`/`meter` with `appearance: none`; indeterminate is static; **no GTK accessibility widgets**.
 - `datalist`, `optgroup` (with `legend`), `option`.
-- `fieldset`/`legend`: border gap, `align`, `justify-self`; HTML4 and XHTML Transitional/Frameset also support `align=bottom`. Partial: legacy left/right alignment uses horizontal positioning on the top border, rather than the side-border placement described in HTML 4.01; flex/grid fieldsets, vertical writing, advanced overflow, positioned legend descendants (26/36 WPT static reftests).
+- `fieldset`/`legend`: border gap, `align`, `justify-self`; HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Partial: flex/grid fieldsets, vertical writing, advanced overflow, positioned legend descendants (26/36 WPT static reftests).
 
 ### Canvas
 

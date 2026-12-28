@@ -609,14 +609,17 @@ fn layout_block_with_child_height_context(
         marker.y = b.y;
     }
 
-    let content_x = b.x + border[3] + padding[3];
-    let content_width = geometry.content_width();
+    let mut content_x = b.x + border[3] + padding[3];
+    let mut content_width = geometry.content_width();
     let mut legend = None;
     let mut legend_extra = 0.0;
     let mut legend_at_bottom = false;
+    let mut side_legend_height: f64 = 0.0;
     if let Some(fieldset) = &mut b.fieldset {
         fieldset.border_offset = 0.0;
         fieldset.border_bottom_offset = 0.0;
+        fieldset.border_left_offset = 0.0;
+        fieldset.border_right_offset = 0.0;
         fieldset.legend_gap = None;
         if let Some(align) = fieldset.legend_alignment {
             let mut child = b.children.remove(0);
@@ -627,10 +630,38 @@ fn layout_block_with_child_height_context(
                 border[if legend_at_bottom { 2 } else { 0 }], l, cb,
             );
             if legend_at_bottom { child.props.margin.swap(0, 2); }
-            legend_extra = extra;
-            if legend_at_bottom { fieldset.border_bottom_offset = offset; }
-            else { fieldset.border_offset = offset; }
-            fieldset.legend_gap = Some(gap);
+            if let Some(side) = fieldset.legend_side {
+                use crate::box_tree::LegacyLegendSide;
+                let margins = child.props.margin.map(|length| l.resolve_len(&length, &child.props, Some(content_width)));
+                let side_border = border[if side == LegacyLegendSide::Left { 3 } else { 1 }];
+                let reserve = (margins[3] + child.width + margins[1] - side_border)
+                    .max(0.0).min(content_width);
+                let outside_margin = if side == LegacyLegendSide::Left { margins[3] } else { margins[1] };
+                let border_offset = (outside_margin + (child.width - side_border) / 2.0).clamp(0.0, reserve);
+                let static_x = if side == LegacyLegendSide::Left {
+                    fieldset.border_left_offset = border_offset;
+                    content_x += reserve;
+                    b.x + border_offset + side_border / 2.0 - child.width / 2.0
+                } else {
+                    fieldset.border_right_offset = border_offset;
+                    b.x + b.width - border_offset - side_border / 2.0 - child.width / 2.0
+                };
+                let static_y = b.y + border[0] + padding[0] + margins[0];
+                let (relative_x, relative_y) = if child.props.position == Position::Relative {
+                    relative_offset(&child.props, l, content_width - reserve)
+                } else { (0.0, 0.0) };
+                let dx = static_x + relative_x - child.x;
+                let dy = static_y + relative_y - child.y;
+                translate(&mut child, dx, dy);
+                fieldset.legend_gap = Some([static_x - b.x, static_y - b.y, child.width, child.height]);
+                side_legend_height = (margins[0] + child.height + margins[2]).max(0.0);
+                content_width -= reserve;
+            } else {
+                legend_extra = extra;
+                if legend_at_bottom { fieldset.border_bottom_offset = offset; }
+                else { fieldset.border_offset = offset; }
+                fieldset.legend_gap = Some(gap);
+            }
             legend = Some(child);
         }
     }
@@ -801,6 +832,7 @@ fn layout_block_with_child_height_context(
         l.percentage_height(),
         padding[0] + padding[2] + border[0] + border[2],
     ).max(legend_extra);
+    let used_height = if side_legend_height > 0.0 { used_height.max(side_legend_height) } else { used_height };
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
     if b.button {
         let offset = (used_height - content_height).max(0.0) / 2.0;
