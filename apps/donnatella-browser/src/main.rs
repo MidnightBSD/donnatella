@@ -218,6 +218,7 @@ enum InboxMsg {
         navigation: u64,
         activation: Activation,
         canceled: bool,
+        label_control: Option<NodeId>,
         checkable_default: Option<NodeId>,
         text_key: Option<bool>,
         submission: Option<(Option<NodeId>, ControlAction)>,
@@ -1032,7 +1033,7 @@ fn build_ui(app: &Application) {
                             rerender_page(&tab.page);
                         }
                     }
-                    InboxMsg::Activated { tab_id, navigation, activation, canceled, checkable_default, text_key, submission } => {
+                    InboxMsg::Activated { tab_id, navigation, activation, canceled, label_control, checkable_default, text_key, submission } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
@@ -1062,7 +1063,7 @@ fn build_ui(app: &Application) {
                         }
                         match activation {
                             Activation::Click { hit, x, y, pointer } => {
-                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, checkable_default, &url_entry, &status);
+                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, &url_entry, &status);
                             }
                             Activation::MapClick(click) => {
                                 click_map_default(&tab.page, &tab.webview, click, &url_entry, &status);
@@ -2878,10 +2879,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let submission = if canceled {
                             None
                         } else {
-                            let accepted = page_runtime::native_submission(&engine.host.doc.borrow(), &activation);
+                            let accepted = page_runtime::native_submission(&engine.host.doc.borrow(), &activation, activated.label_control);
                             accepted.and_then(|(form, button)| {
                                 let submitter = button.map(|node| {
-                                    let image_coordinates = if let Activation::Click { x, y, .. } = &activation {
+                                    let image_coordinates = if let (Activation::Click { x, y, .. }, None) = (&activation, activated.label_control) {
                                         tree_slot.lock().unwrap().as_ref()
                                             .and_then(|tree| control_box(&tree.root, node))
                                             .map_or((0, 0), |control| image_submit_coordinates(control, [*x, *y]))
@@ -2906,10 +2907,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         report(&mut engine, tab_id, navigation);
                         let picker = report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         let canceled = canceled || picker.is_some_and(|node| {
-                            page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, node)
+                            page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, activated.label_control, node)
                         });
                         inbox().lock().unwrap().push(InboxMsg::Activated {
                             tab_id, navigation, activation, canceled,
+                            label_control: activated.label_control,
                             checkable_default: activated.checkable_default, text_key, submission,
                         });
                         repaint |= engine.take_dirty();
@@ -7174,7 +7176,7 @@ fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
             }
             let pointer = page.borrow().pointer_sequence;
             if !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
-                click_default(page, widget, hit, (x, y), pointer, None, url_entry, status);
+                click_default(page, widget, hit, (x, y), pointer, None, None, url_entry, status);
             }
         }
         LinkPress::MapArea(area) => {
@@ -7299,7 +7301,7 @@ fn handle_click(
         }
     }
     if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
-        click_default(page, widget, hit, (x, y), pointer, None, url_entry, status);
+        click_default(page, widget, hit, (x, y), pointer, None, None, url_entry, status);
     }
 }
 
@@ -7333,6 +7335,7 @@ fn click_default(
     hit: NodeId,
     (x, y): (f64, f64),
     pointer: u64,
+    label_control: Option<NodeId>,
     checkable_default: Option<NodeId>,
     url_entry: &Entry,
     status: &Label,
@@ -7384,13 +7387,16 @@ fn click_default(
         return;
     }
     let action = with_document(page, |doc| {
-        if !doc.dialog_allows_interaction(hit) {
+        if !doc.dialog_allows_interaction(label_control.unwrap_or(hit)) {
             return ControlAction::None;
         }
-        if let Some(control) = hit_control(doc, hit) {
-            let image_coordinates = with_control_box(page, control, |control| {
-                image_submit_coordinates(control, [x, y])
-            }).unwrap_or_default();
+        if let Some(control) = page_runtime::click_control(doc, hit, label_control) {
+            let image_coordinates = if label_control.is_some() {
+                (0, 0)
+            } else {
+                with_control_box(page, control, |control| image_submit_coordinates(control, [x, y]))
+                    .unwrap_or_default()
+            };
             if hit == control {
                 begin_range_pointer(page, doc, control, [x, y], pointer);
             }
@@ -7405,6 +7411,9 @@ fn click_default(
                 }
             }
             return action;
+        }
+        if label_control.is_some() {
+            return ControlAction::None;
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();
         if let Some(link) = ancestor_element(doc, hit, "a") {

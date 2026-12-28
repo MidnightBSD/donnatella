@@ -66,7 +66,8 @@ pub(crate) fn labelable(doc: &Document, node: NodeId) -> bool {
 }
 
 /// The hit element, its form-control ancestor, or the control of an owning label.
-pub(crate) fn hit_control(doc: &Document, mut node: NodeId) -> Option<NodeId> {
+pub(crate) fn hit_control(doc: &Document, hit: NodeId) -> Option<NodeId> {
+    let mut node = hit;
     loop {
         if labelable(doc, node) {
             return Some(node);
@@ -76,7 +77,8 @@ pub(crate) fn hit_control(doc: &Document, mut node: NodeId) -> Option<NodeId> {
             return None;
         }
         if doc.is_html_element(node, "label") {
-            return doc.labeled_control(node).filter(|&control| labelable(doc, control));
+            return doc.label_click_target(hit).and_then(|label| doc.labeled_control(label))
+                .filter(|&control| labelable(doc, control));
         }
         node = doc.parent(node)?;
     }

@@ -11,7 +11,7 @@ use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, UiEvent};
 
 use crate::form_state::{
-    disclosure_visible, hit_control, initial_value as value_of, input_type, keeps_live_value,
+    disclosure_visible, hit_control, initial_value as value_of, input_type, keeps_live_value, labelable,
     node_path, path_to_node, FormState, NodePath,
 };
 use crate::forms::{form_owner, is_disabled, is_submit_button};
@@ -168,13 +168,14 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ActivationOutcome {
     pub(crate) canceled: bool,
-    /// A direct checkbox/radio activation was already committed by the JS
+    pub(crate) label_control: Option<NodeId>,
+    /// A checkbox/radio activation was already committed by the JS
     /// click algorithm; the UI default must only focus/sync this control.
     pub(crate) checkable_default: Option<NodeId>,
 }
 
 fn outcome(canceled: bool) -> ActivationOutcome {
-    ActivationOutcome { canceled, checkable_default: None }
+    ActivationOutcome { canceled, ..ActivationOutcome::default() }
 }
 
 pub(crate) fn activate_at_with_outcome(
@@ -215,7 +216,8 @@ pub(crate) fn activate_at_with_outcome(
         match activation {
             Activation::Click { hit, .. } => {
                 if !visible_target(&doc, *hit)
-                    || hit_control(&doc, *hit).is_some_and(|node| is_disabled(&doc, node))
+                    || (doc.label_click_target(*hit).is_none()
+                        && hit_control(&doc, *hit).is_some_and(|node| is_disabled(&doc, node)))
                 {
                     return outcome(true);
                 }
@@ -238,25 +240,29 @@ pub(crate) fn activate_at_with_outcome(
         }
     };
     engine.notify_user_activation(input_time);
-    let (click_canceled, checkable_default) = target.map_or((false, None), |node| {
-        match engine.dispatch_native_click(node) {
-            Ok((allowed, checkable)) => (!allowed, checkable.then_some(node)),
-            Err(_) => (true, None),
-        }
-    });
-    if click_canceled { return outcome(true); }
+    let click = if let Some(node) = target {
+        let Ok(click) = engine.dispatch_native_click(node) else { return outcome(true) };
+        if !click.allowed { return outcome(true); }
+        click
+    } else {
+        donnatella_js::NativeClick::default()
+    };
+    let default_control = |doc: &Document| {
+        target.and_then(|node| click_control(doc, node, click.label_control))
+            .filter(|&node| visible_target(doc, node))
+    };
     let submission = |doc: &Document| {
         if let Some((field, _)) = implicit {
             return implicit_submission(doc, field);
         }
-        let node = target.filter(|&node| visible_target(doc, node)).and_then(|node| hit_control(doc, node))?;
+        let node = default_control(doc)?;
         if is_disabled(doc, node) || !is_submit_button(doc, node) {
             return None;
         }
         form_owner(doc, node).map(|form| (form, Some(node)))
     };
     let reset_form = |doc: &Document| {
-        let node = target.filter(|&node| visible_target(doc, node)).and_then(|node| hit_control(doc, node))?;
+        let node = default_control(doc)?;
         if !matches!(doc.element_name(node), Some("input" | "button"))
             || is_disabled(doc, node) || input_type(doc, node) != "reset"
         {
@@ -266,14 +272,15 @@ pub(crate) fn activate_at_with_outcome(
     };
     let reset = reset_form(&engine.host.doc.borrow());
     if let Some(form) = reset {
-        return outcome(engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
-            || reset_form(&engine.host.doc.borrow()) != reset);
+        let canceled = engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
+            || reset_form(&engine.host.doc.borrow()) != reset;
+        return ActivationOutcome { canceled, label_control: click.label_control, checkable_default: None };
     }
     let before = submission(&engine.host.doc.borrow());
     if implicit.is_none() && before.is_none() {
         let control = {
             let doc = engine.host.doc.borrow();
-            target.filter(|&node| visible_target(&doc, node)).and_then(|node| hit_control(&doc, node))
+            default_control(&doc)
         };
         if let Some(control) = control {
             let _ = engine.activate_button_command(control);
@@ -288,13 +295,21 @@ pub(crate) fn activate_at_with_outcome(
     });
     ActivationOutcome {
         canceled,
-        checkable_default: (!canceled).then_some(checkable_default).flatten(),
+        label_control: click.label_control,
+        checkable_default: click.checkable_default,
     }
 }
 
-pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, node: NodeId) -> bool {
+pub(crate) fn click_control(doc: &Document, hit: NodeId, label_control: Option<NodeId>) -> Option<NodeId> {
+    match label_control {
+        Some(node) => (visible_target(doc, node) && labelable(doc, node)).then_some(node),
+        None => visible_target(doc, hit).then(|| hit_control(doc, hit)).flatten(),
+    }
+}
+
+pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, label_control: Option<NodeId>, node: NodeId) -> bool {
     let target = match activation {
-        Activation::Click { hit, .. } => hit_control(doc, *hit),
+        Activation::Click { hit, .. } => click_control(doc, *hit, label_control),
         Activation::Keyboard { path } => path_to_node(doc, path),
         Activation::MapClick(_) | Activation::ImplicitSubmit { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
     };
@@ -302,13 +317,13 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
 }
 
 /// Resolve an accepted native activation against the live document.
-pub(crate) fn native_submission(doc: &Document, activation: &Activation) -> Option<(NodeId, Option<NodeId>)> {
+pub(crate) fn native_submission(doc: &Document, activation: &Activation, label_control: Option<NodeId>) -> Option<(NodeId, Option<NodeId>)> {
     match activation {
         // Key events submit nothing themselves; their default action does.
         Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
         Activation::ImplicitSubmit { path } => implicit_submission(doc, path_to_node(doc, path)?),
         Activation::Click { hit, .. } => {
-            let node = hit_control(doc, *hit)?;
+            let node = click_control(doc, *hit, label_control)?;
             (visible_target(doc, node) && !is_disabled(doc, node) && is_submit_button(doc, node))
                 .then(|| form_owner(doc, node).map(|form| (form, Some(node))))
                 .flatten()
@@ -657,6 +672,52 @@ mod tests {
         assert!(actions.has_navigation());
         assert!(matches!(actions.take(), Some(ControlAction::Navigate { request: crate::forms::Submission::Post { .. }, .. })));
         assert!(!actions.has_navigation());
+    }
+
+    #[test]
+    fn native_label_click_uses_the_control_that_received_the_trusted_click() {
+        let mut engine = engine(
+            "<label id=l for=a><span id=hit>Toggle</span></label>
+             <input id=a type=checkbox><input id=b type=checkbox>",
+            "var log = [], l = document.getElementById('l'), b = document.getElementById('b');
+             l.onclick = e => { log.push(e.target.id, b.checked); l.htmlFor = 'b'; };
+             b.onclick = e => { log.push(e.target.id, e.isTrusted, b.checked); l.htmlFor = 'a'; };
+             b.oninput = e => log.push(e.type);
+             b.onchange = e => log.push(e.type);",
+        );
+        let activation = click(&engine, "hit");
+        let forwarded = engine.host.doc.borrow().get_element_by_id("b");
+        let outcome = activate_at_with_outcome(&mut engine, &activation, Instant::now());
+        assert!(!outcome.canceled);
+        assert_eq!(outcome.label_control, forwarded);
+        assert_eq!(outcome.checkable_default, forwarded);
+        assert_eq!(text(&mut engine, "log.join(',')"), "hit,false,b,true,true,input,change");
+    }
+
+    #[test]
+    fn native_label_click_cancellation_and_interactive_descendants() {
+        let mut engine = engine(
+            "<label id=l for=c><span id=hit>Toggle</span><a id=link href=/link>Link</a></label>
+             <input id=c type=checkbox disabled>",
+            "var log = [], l = document.getElementById('l'), c = document.getElementById('c');
+             l.onclick = e => log.push(e.target.id);
+             c.onclick = e => { log.push(e.target.id, c.checked); e.preventDefault(); };",
+        );
+        let activation = click(&engine, "hit");
+        assert!(activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "log.join(',')"), "hit");
+        engine.eval("log = []; c.disabled = false;").unwrap();
+        assert!(activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "[...log, c.checked].join(',')"), "hit,c,true,false");
+
+        engine.eval("log = []; l.onclick = e => { log.push(e.target.id); e.preventDefault(); };").unwrap();
+        assert!(activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "log.join(',')"), "hit");
+
+        engine.eval("log = []; l.onclick = e => log.push(e.target.id);").unwrap();
+        let link = click(&engine, "link");
+        assert!(!activate(&mut engine, &link));
+        assert_eq!(text(&mut engine, "[...log, c.checked].join(',')"), "link,false");
     }
 
     #[test]

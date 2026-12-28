@@ -152,6 +152,16 @@ fn is_about_blank(url: &donnatella_net::Url) -> bool {
     url.scheme() == "about" && url.path == "blank"
 }
 
+/// The result of processing a trusted click before front-end default actions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeClick {
+    pub allowed: bool,
+    /// The control that received a forwarded label click.
+    pub label_control: Option<NodeId>,
+    /// The checkbox or radio whose activation already ran.
+    pub checkable_default: Option<NodeId>,
+}
+
 /// A JS engine bound to one DOM document.
 pub struct JsEngine {
     pub ctx: Context,
@@ -1056,21 +1066,49 @@ impl JsEngine {
         Ok(canceled)
     }
 
-    /// Dispatch a trusted native click with checkbox/radio pre-activation.
-    /// The second result says that the native input default was handled by the
-    /// shared activation algorithm, so the front end must not toggle it again.
-    pub fn dispatch_native_click(&mut self, node: NodeId) -> JsResult<(bool, bool)> {
+    /// Dispatch a trusted click and forward it through an associated label.
+    pub fn dispatch_native_click(&mut self, node: NodeId) -> JsResult<NativeClick> {
         let host = self.host.clone();
-        let checkable = {
-            let doc = host.doc.borrow();
-            doc.is_input_type(node, "checkbox") || doc.is_input_type(node, "radio")
-        };
-        let cap = bindings::ElCap::new(host.clone(), node);
-        let allowed = checkable_activation::dispatch(&cap, &mut self.ctx, |ctx| {
-            Ok(!events::dispatch(ctx, &host, node, UiEvent::cancelable("click"), events::EventDetail::None)?)
-        })?;
+        let target = bindings::ElCap::new(host.clone(), node);
+        let label = host.doc.borrow().label_click_target(node)
+            .map(|label| bindings::ElCap::new(host.clone(), label));
+        let mut result = Self::dispatch_trusted_click(&target, &mut self.ctx)?;
+        if let Some(label) = label.filter(|_| result.allowed) {
+            result = NativeClick::default();
+            let label = label.current();
+            let control = {
+                let doc = label.host.doc.borrow();
+                doc.labeled_control(label.node)
+                    .filter(|&node| doc.is_connected(node) && !doc.form_control_disabled(node))
+            };
+            if let Some(control) = control {
+                let control = bindings::ElCap::new(label.host.clone(), control);
+                result = Self::dispatch_trusted_click(&control, &mut self.ctx)?;
+                let current = control.current();
+                if !Rc::ptr_eq(&host, &current.host) || !host.doc.borrow().is_connected(current.node) {
+                    result = NativeClick::default();
+                } else {
+                    result.label_control = Some(current.node);
+                }
+            }
+        }
         self.ctx.run_jobs()?;
-        Ok((allowed, checkable))
+        Ok(result)
+    }
+
+    fn dispatch_trusted_click(cap: &bindings::ElCap, ctx: &mut Context) -> JsResult<NativeClick> {
+        let checkable = {
+            let doc = cap.host.doc.borrow();
+            doc.is_input_type(cap.node, "checkbox") || doc.is_input_type(cap.node, "radio")
+        };
+        let allowed = checkable_activation::dispatch(cap, ctx, |ctx| {
+            Ok(!events::dispatch(ctx, &cap.host, cap.node, UiEvent::cancelable("click"), events::EventDetail::None)?)
+        })?;
+        Ok(NativeClick {
+            allowed,
+            checkable_default: (allowed && checkable).then_some(cap.node),
+            label_control: None,
+        })
     }
 
     /// Process a close request for a dialog after the UI checks its close policy.

@@ -428,30 +428,26 @@ impl State {
         {
             let doc = engine.host.doc.borrow();
             if !interactive(&doc, hit)
-                || hit_control(&doc, hit).is_some_and(|node| is_disabled(&doc, node))
+                || (doc.label_click_target(hit).is_none()
+                    && hit_control(&doc, hit).is_some_and(|node| is_disabled(&doc, node)))
             {
                 return Some(Effect::None);
             }
         }
-        let direct_checkable = {
-            let doc = engine.host.doc.borrow();
-            hit_control(&doc, hit) == Some(hit)
-                && (doc.is_input_type(hit, "checkbox") || doc.is_input_type(hit, "radio"))
-        };
-        let click_allowed = engine.dispatch_native_click(hit).is_ok_and(|(allowed, _)| allowed);
-        if !click_allowed {
-            return None;
-        }
+        let click = engine.dispatch_native_click(hit).ok().filter(|click| click.allowed)?;
         let node = {
             let doc = engine.host.doc.borrow();
-            if !interactive(&doc, hit) {
-                return Some(Effect::None);
-            }
-            hit_control(&doc, hit)
+            crate::page_runtime::click_control(&doc, hit, click.label_control)
+                .filter(|&node| interactive(&doc, node))
         };
         let Some(node) = node else {
-            return Some(nested_fragment.map_or(Effect::Link(hit), Effect::NestedFragment));
+            return if click.label_control.is_some() || !interactive(&engine.host.doc.borrow(), hit) {
+                Some(Effect::None)
+            } else {
+                Some(nested_fragment.map_or(Effect::Link(hit), Effect::NestedFragment))
+            };
         };
+        let coordinates = if click.label_control.is_some() { (0, 0) } else { coordinates };
         if self.cancel_form_default(engine, node) {
             return Some(Effect::None);
         }
@@ -482,15 +478,7 @@ impl State {
             self.range_drag = start_range_drag(&mut doc, &mut self.forms, node, press.position,
                 press.position, press.thumb_radius).map(|drag| (press.id, drag));
         }
-        let action = if direct_checkable && node == hit
-            && (doc.is_input_type(node, "checkbox") || doc.is_input_type(node, "radio"))
-        {
-            self.forms.focus_control(&doc, node);
-            self.forms.accept_native_checkable(&doc, node);
-            ControlAction::Refresh
-        } else {
-            activate_control(&mut doc, &mut self.forms, node, coordinates, None)
-        };
+        let action = activate_control(&mut doc, &mut self.forms, node, coordinates, click.checkable_default);
         Some(Effect::Control(action))
     }
 
