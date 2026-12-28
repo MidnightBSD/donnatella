@@ -1355,6 +1355,26 @@ fn placeholder_background_color_paints_behind_the_hint_text() {
 }
 
 #[test]
+fn rtl_file_selector_stays_at_inline_start_with_pango_bidi() {
+    use donnatella_css::PseudoElement;
+    fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {
+        if pred(node) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, pred))
+    }
+
+    let doc = donnatella_html::parse("<input id=f type=file dir=rtl>");
+    let input = doc.get_element_by_id("f").unwrap();
+    let css = "body { margin: 0 } input { width: 220px } input::file-selector-button { width: 80px; height: 30px; background: red }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 400.0, &PangoMetrics::new());
+    let control = find(&tree.root, &|b| b.element == Some(input) && b.kind == donnatella_layout::BoxKind::InlineBlock).unwrap();
+    let button = find(control, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).unwrap();
+    let summary = find(control, &|b| b.kind == donnatella_layout::BoxKind::TextRun && b.text == "No").unwrap();
+    assert!(button.x >= summary.x + summary.width,
+        "RTL file selector must be after the summary: button {}..{}, summary {}..{}",
+        button.x, button.x + button.width, summary.x, summary.x + summary.width);
+}
+
+#[test]
 fn file_selector_button_paints_its_own_background_and_focus_ring() {
     use donnatella_css::PseudoElement;
     fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {

@@ -3550,9 +3550,8 @@ fn file_control_content(doc: &Document, node: NodeId, b: &mut BoxNode, pseudo: &
         count => format!("{count} files"),
     };
     children.push(summary);
-    // The inline formatter currently keeps these atomic control pieces in
-    // source order in an RTL paragraph; place the selector at inline-start.
-    if b.props.direction_rtl { children.reverse(); }
+    // The inline bidi formatter places the selector at inline-start. Reversing
+    // here as well makes Pango reorder the control contents a second time.
     b.children = children;
 }
 
