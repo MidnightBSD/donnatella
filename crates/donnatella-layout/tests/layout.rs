@@ -811,6 +811,36 @@ fn html4_block_text_elements_have_ua_presentation_in_all_parser_modes() {
 }
 
 #[test]
+fn plaintext_has_preformatted_block_presentation_in_html_and_xhtml() {
+    let html = donnatella_html::parse_with_mode(
+        "<!doctype html><plaintext id='plain'>first\n  second <b>literal</b>",
+        donnatella_html::ParserMode::Html5,
+    );
+    let xhtml = donnatella_xml::parse(
+        "<html xmlns='http://www.w3.org/1999/xhtml'>\
+            <body><plaintext id='plain'>first\n  second <b>markup</b></plaintext></body>\
+         </html>",
+    )
+    .unwrap();
+    assert!(html.get_elements_by_tag_name("b").is_empty());
+    let html_plain = html.get_element_by_id("plain").unwrap();
+    assert!(html.text_content(html_plain).contains("<b>literal</b>"));
+    let xhtml_plain = xhtml.get_element_by_id("plain").unwrap();
+    assert_eq!(xhtml.text_content(xhtml_plain), "first\n  second markup");
+
+    for doc in [html, xhtml] {
+        let plain = doc.get_element_by_id("plain").unwrap();
+        let tree = build_and_layout(&doc, "", 800.0, &MockMetrics);
+        let node = find(&tree.root, &|b| b.element == Some(plain)).expect("plaintext box");
+        assert_eq!(node.props.display, donnatella_layout::Display::Block);
+        assert_eq!(node.props.font.family, "monospace");
+        assert!(node.props.white_space_pre);
+        assert_eq!(node.props.margin[0], donnatella_css::Length::Em(1.0));
+        assert_eq!(node.props.margin[2], donnatella_css::Length::Em(1.0));
+    }
+}
+
+#[test]
 fn replaced_box_gets_size() {
     let tree = layout("<body><p>a<img src=x width=\"50\" height=\"20\">b</p></body>", "img { width: 50px; height: 20px }", 400.0);
     let img = find(&tree.root, &|b| b.kind == BoxKind::Replaced);

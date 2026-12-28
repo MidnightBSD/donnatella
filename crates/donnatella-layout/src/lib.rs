@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 
 /// Minimal user-agent stylesheet (CSS 2.1 Appendix A, trimmed).
 pub const UA_STYLESHEET: &str = r#"
-html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre,
+html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, plaintext, pre,
 listing, xmp, menu, dir, form, fieldset, section, article, header, footer, nav, aside, main, figure,
 figcaption, address, center, details, summary, dialog, search, hgroup { display: block }
 search, hgroup { unicode-bidi: isolate }
@@ -159,13 +159,13 @@ h3 { font-size: 1.17em; font-weight: bold; margin-block: 1em }
 h4 { font-size: 1em; font-weight: bold; margin-block: 1.33em }
 h5 { font-size: 0.83em; font-weight: bold; margin-block: 1.67em }
 h6 { font-size: 0.67em; font-weight: bold; margin-block: 2.33em }
-blockquote, p, pre, listing, xmp { margin-block: 1em }
+blockquote, p, plaintext, pre, listing, xmp { margin-block: 1em }
 hr { display: block; margin-block: 0.5em; margin-inline: auto; color: gray; border: 1px inset currentcolor; overflow: hidden; unicode-bidi: isolate }
 ul, ol { margin: 1em 0; padding-left: 40px }
 blockquote { margin-inline: 40px }
 q::before { content: open-quote }
 q::after { content: close-quote }
-pre, listing, xmp { font-family: monospace; white-space: pre }
+plaintext, pre, listing, xmp { font-family: monospace; white-space: pre }
 menu, dir { margin: 1em 0; padding-left: 40px }
 dd { margin-inline-start: 40px }
 center { text-align: center }
