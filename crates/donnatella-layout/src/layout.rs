@@ -6389,6 +6389,8 @@ struct InlineItem {
     soft_break: bool,  // <wbr>
     inside_marker: bool,
     preserve_whitespace: bool,
+    can_wrap: bool,
+    nowrap: bool,
     break_spaces: bool,
     letter_spacing: f64,
     tab_size: f64,
@@ -6425,6 +6427,8 @@ impl InlineItem {
             soft_break: false,
             inside_marker: self.inside_marker,
             preserve_whitespace: self.preserve_whitespace,
+            can_wrap: self.can_wrap,
+            nowrap: self.nowrap,
             break_spaces: self.break_spaces,
             letter_spacing: self.letter_spacing,
             tab_size: self.tab_size,
@@ -6527,6 +6531,8 @@ fn flatten_inline_with_shift(
                         soft_break: false,
                         inside_marker,
                         preserve_whitespace: true,
+                        can_wrap: b.props.white_space.wraps(),
+                        nowrap: false,
                         break_spaces: false,
                         letter_spacing: 0.0,
                         tab_size: 8.0,
@@ -6563,6 +6569,8 @@ fn flatten_inline_with_shift(
                     soft_break: b.soft_break,
                     inside_marker,
                     preserve_whitespace: b.props.white_space_pre,
+                    can_wrap: b.props.white_space.wraps(),
+                    nowrap: b.props.white_space == crate::box_tree::WhiteSpace::Nowrap,
                     break_spaces: b.props.white_space == crate::box_tree::WhiteSpace::BreakSpaces,
                     letter_spacing: spacing.0,
                     tab_size: b.props.tab_size,
@@ -6639,6 +6647,8 @@ fn flatten_inline_with_shift(
                     soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
+                    can_wrap: true,
+                    nowrap: false,
                     break_spaces: false,
                     letter_spacing: 0.0,
                     tab_size: 8.0,
@@ -6708,6 +6718,8 @@ fn flatten_inline_with_shift(
                     soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
+                    can_wrap: true,
+                    nowrap: false,
                     break_spaces: false,
                     letter_spacing: 0.0,
                     tab_size: 8.0,
@@ -7686,6 +7698,33 @@ impl<'f> LineBuilder<'f> {
         }
     }
 
+    fn word_ends_in_collapsible_space(&self) -> bool {
+        self.word.last().is_some_and(|(item, _)| {
+            item.nowrap
+                && item.text.as_deref().is_some_and(|text| text.ends_with(' '))
+        })
+    }
+
+    fn trim_word_trailing_collapsible_space(&mut self, l: &Layout) {
+        while let Some((item, width)) = self.word.last_mut() {
+            if !item.nowrap {
+                break;
+            }
+            let Some(text) = item.text.as_mut() else { break };
+            let trimmed_len = text.trim_end_matches(' ').len();
+            if trimmed_len == text.len() {
+                break;
+            }
+            text.truncate(trimmed_len);
+            if text.is_empty() {
+                self.word.pop();
+            } else {
+                *width = item.width(l);
+                break;
+            }
+        }
+    }
+
     fn push_word(&mut self, item: &InlineItem, word: &str, pending: &mut Option<InlineItem>, l: &Layout, cb: Cb) {
         let piece = item.text_piece(word.to_owned());
         let may_break_word = self.can_wrap && self.break_all;
@@ -7776,6 +7815,15 @@ fn layout_inline_run_f(
 ) -> (Vec<BoxNode>, f64) {
     let mut items = Vec::new();
     flatten_inline(run, l, width, cb, &mut items);
+    // A non-wrapping line context (for example a synthetic ruby row) already
+    // prevents soft wraps at the line-builder level. Do not reinterpret its
+    // inherited white-space as an inline nowrap boundary: ruby rows split
+    // their base text at spaces for alignment before layout.
+    if !white_space.wraps() {
+        for item in &mut items {
+            item.nowrap = false;
+        }
+    }
     let distribute_characters = matches!(align, TextAlign::RubyJustify { spacing: RubySpacing::InterCharacter, .. });
     // Close and reopen CSS bidi scopes on either side of forced breaks,
     // then resolve each paragraph before wrapping it into visual lines.
@@ -7805,6 +7853,7 @@ fn layout_inline_run_f(
         if item.bidi_ghost {
             lb.word.push((item, 0.0));
         } else if let Some(clear) = item.break_clear {
+            lb.trim_word_trailing_collapsible_space(l);
             lb.flush_word(&mut pending_space, l, cb);
             pending_space = None;
             lb.flush(l, cb, Some(item.line_height));
@@ -7816,14 +7865,16 @@ fn layout_inline_run_f(
                 .map(|float| float.y + float.h)
                 .fold(lb.line_y, f64::max);
         } else if item.soft_break {
-            if can_wrap {
+            if can_wrap && item.can_wrap {
+                lb.trim_word_trailing_collapsible_space(l);
                 lb.flush_word(&mut pending_space, l, cb);
             }
         } else if let Some(text) = item.text.as_deref().filter(|_| !item.inside_marker) {
+            let item_can_wrap = can_wrap && item.can_wrap;
             if item.preserve_whitespace {
                 // pre / pre-wrap / break-spaces: keep every space; wrap at
                 // spaces (pre-wrap, break-spaces) — pre/nowrap never wrap
-                if !can_wrap {
+                if !item_can_wrap {
                     lb.flush_word(&mut pending_space, l, cb);
                     // push the whole segment: pango then aligns tabs to tab
                     // stops relative to the run origin (the line start)
@@ -7871,6 +7922,19 @@ fn layout_inline_run_f(
                         }
                     }
                 }
+            } else if can_wrap && !item.can_wrap {
+                // A nowrap inline descendant must keep all its collapsed
+                // spaces in one unbreakable word, even when its parent wraps.
+                let trim_leading = text.starts_with(' ')
+                    && (pending_space.is_some()
+                        || lb.word_ends_in_collapsible_space()
+                        || lb.word.is_empty() && lb.cur_width == 0.0);
+                let text = if trim_leading { text.trim_start_matches(' ') } else { text };
+                let piece = item.text_piece(text.to_owned());
+                let width = piece.width(l);
+                if !text.is_empty() {
+                    lb.word.push((piece, width));
+                }
             } else {
                 let mut words = text.split(' ').peekable();
                 while let Some(word) = words.next() {
@@ -7878,6 +7942,9 @@ fn layout_inline_run_f(
                         lb.push_word(&item, word, &mut pending_space, l, cb);
                     }
                     if words.peek().is_some() {
+                        if word.is_empty() {
+                            lb.trim_word_trailing_collapsible_space(l);
+                        }
                         lb.flush_word(&mut pending_space, l, cb);
                         if pending_space.is_none() {
                             pending_space = Some(item.text_piece(" ".to_owned()));
@@ -7891,6 +7958,7 @@ fn layout_inline_run_f(
             lb.push(item, l);
         }
     }
+    lb.trim_word_trailing_collapsible_space(l);
     lb.flush_word(&mut pending_space, l, cb);
     lb.flush_last(l, cb, None);
     let total = lb.total_height(y);

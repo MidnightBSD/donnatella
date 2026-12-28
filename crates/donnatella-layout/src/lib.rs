@@ -171,6 +171,7 @@ menu, dir { margin: 1em 0; padding-left: 40px }
 dd { margin-inline-start: 40px }
 center { text-align: center }
 address { font-style: italic }
+nobr { white-space: nowrap }
 b, strong { font-weight: bold }
 i, em, cite, dfn, var { font-style: italic }
 code, kbd, samp, tt { font-family: monospace }

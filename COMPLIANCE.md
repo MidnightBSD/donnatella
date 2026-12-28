@@ -67,6 +67,7 @@ or test-run logs; git history and commit messages hold those.
 - `q` quote marks are language-aware for a limited locale set (others use English). Gaps in inline spacing/baselines with fallback fonts.
 - `blink` alternates about every 500 ms (dump keeps the visible phase).
 - `wbr` is an optional break point.
+- The legacy `nobr` element suppresses soft wrapping across its inline descendants; author `white-space` rules can restore wrapping.
 - `noscript` fallback (dump `--no-scripting`, sandboxed iframes). No browser-wide scripting toggle.
 
 ### Interactive elements
@@ -392,7 +393,7 @@ Supported: background color; one image layer (`url()`, linear and radial gradien
 
 ### Text and inline layout
 
-Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-transform`, `text-align` and `text-align-last` including justify, `white-space` including `break-spaces`, Unicode line-break opportunities, fallback-font baseline alignment, and inline image baseline alignment with the parent font strut, including failed or empty sources.
+Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-transform`, `text-align` and `text-align-last` including justify, `white-space` including `break-spaces` and inherited inline wrapping behavior, Unicode line-break opportunities, fallback-font baseline alignment, and inline image baseline alignment with the parent font strut, including failed or empty sources.
 
 - `word-spacing` affects layout widths but is not applied to glyph painting.
 - Unicode break opportunities across styled runs, and some whitespace modes, are partial.

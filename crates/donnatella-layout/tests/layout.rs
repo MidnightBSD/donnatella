@@ -3989,6 +3989,47 @@ fn wbr_limits_min_content_width_in_html_and_xhtml() {
 }
 
 #[test]
+fn nobr_prevents_soft_wrap_in_html_and_xhtml_and_author_css_can_override() {
+    let content = "<div id='normal' class='sample'>aa bb cc</div>\
+                   <div id='nobr' class='sample'><nobr>aa <em>bb</em> cc</nobr></div>\
+                   <div id='override' class='sample'><nobr>aa bb cc</nobr></div>\
+                   <div id='spacing' class='sample'>aa <span> bb </span><nobr> cc </nobr><span> dd</span></div>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'><body>{content}</body></html>");
+    let docs = [
+        donnatella_html::parse(content),
+        donnatella_html::parse_with_mode(content, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ];
+    let css = ".sample { width:36px; font-size:16px; margin:0 } #override nobr { white-space:normal } #spacing { width:300px }";
+
+    for doc in docs {
+        let no_break = doc.get_elements_by_tag_name("nobr")[0];
+        let override_node = doc.get_elements_by_tag_name("nobr")[1];
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&no_break].get("white-space"), Some("nowrap"));
+        assert_eq!(styles[&override_node].get("white-space"), Some("normal"));
+
+        let tree = build_and_layout(&doc, css, 240.0, &MockMetrics);
+        let line_count = |id: &str| {
+            let node = doc.get_element_by_id(id).unwrap();
+            let block = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+            let mut lines = Vec::new();
+            find_all(block, &|b| b.kind == BoxKind::Line, &mut lines);
+            lines.len()
+        };
+        assert!(line_count("normal") > 1);
+        assert_eq!(line_count("nobr"), 1);
+        assert!(line_count("override") > 1);
+        let spacing_node = doc.get_element_by_id("spacing").unwrap();
+        let spacing = find(&tree.root, &|b| b.element == Some(spacing_node)).unwrap();
+        let mut lines = Vec::new();
+        find_all(spacing, &|b| b.kind == BoxKind::Line, &mut lines);
+        let text: String = lines.iter().flat_map(|line| line.children.iter().map(|run| run.text.as_str())).collect();
+        assert_eq!(text, "aa bb cc dd");
+    }
+}
+
+#[test]
 fn auto_block_width_honors_content_box_min_and_max() {
     let doc = donnatella_html::parse("<p>A</p><p>B</p><p>C</p>");
     let css = "body,p {margin:0} p {max-width:60px;padding:0 5px} p:nth-child(2) {min-width:80px} p:nth-child(3) {box-sizing:border-box; width:auto}";
