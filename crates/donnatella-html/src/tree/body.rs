@@ -211,7 +211,9 @@ impl TreeBuilder {
                 });
             }
             "table" => {
-                self.close_p();
+                if self.doc.quirks_mode != QuirksMode::Quirks {
+                    self.close_p();
+                }
                 self.insert_element(name, attrs);
                 self.mode = InsertionMode::InTable;
             }

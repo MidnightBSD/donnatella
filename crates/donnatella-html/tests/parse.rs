@@ -668,6 +668,25 @@ fn script_created_stream_classifies_doctype_when_the_token_is_complete() {
 }
 
 #[test]
+fn table_start_preserves_open_paragraph_only_in_quirks_mode() {
+    for (doctype, preserves_paragraph) in [
+        ("", true),
+        ("<!doctype html>", false),
+        ("<!doctype html public '-//W3C//DTD XHTML 1.0 Transitional//EN'>", false),
+    ] {
+        let doc = parse(&format!("{doctype}<p id=paragraph>text<table id=table><tr><td>cell</table>"));
+        let table = doc.get_element_by_id("table").unwrap();
+        let expected_parent = if preserves_paragraph {
+            doc.get_element_by_id("paragraph")
+        } else {
+            doc.body()
+        };
+        assert_eq!(doc.parent(table), expected_parent, "{doctype}");
+        assert_eq!(doc.text_content(table), "cell");
+    }
+}
+
+#[test]
 fn html4_mode_quirks_rules() {
     let strict = parse_with_mode(
         r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>x"#,

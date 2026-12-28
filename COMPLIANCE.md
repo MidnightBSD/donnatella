@@ -14,6 +14,7 @@ or test-run logs; git history and commit messages hold those.
 - Parser coverage includes all 91 HTML 4.01 element names (Strict, Transitional, Frameset). In HTML4 mode, `isindex` serializes as its generated form.
 - Adoption agency recovery, formatting reconstruction and per-template insertion modes are implemented.
 - HTML5 doctype classification uses the standard public and system identifiers for quirks and limited-quirks mode. HTML 4.01 Transitional and Frameset doctypes in this parser mode use quirks with a missing or empty system identifier and limited quirks with a nonempty one.
+- A table start tag can stay inside an open paragraph in quirks mode. In standards and limited quirks modes it closes the paragraph when it is in button scope.
 - HTML tree construction in the GTK browser and `donnatella-dump --run-scripts` pauses to run blocking scripts, including in live HTML frames. GTK uses an initial snapshot for prefetch and early painting. Parsing resumes in the source document when a script adopts an open element into another document. `document.write()` and `writeln()` throw on XML documents.
 - HTML4 mode expands `isindex` into a form (browser selects it for HTML 4.0/4.01 public doctypes). XHTML 1.0 Transitional keeps the element and adds a prompt and field. Submission uses the form submission encoding. HTML5 and XHTML Strict leave it alone.
 - `<template>` contents live in an inert `DocumentFragment` (`template.content`).
