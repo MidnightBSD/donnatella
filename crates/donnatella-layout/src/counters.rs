@@ -195,7 +195,7 @@ fn language(doc: &Document, mut node: Option<NodeId>) -> &str {
                 return &attr.value;
             }
         }
-        node = doc.parent(id);
+        node = doc.flat_parent(id);
     }
     ""
 }
@@ -262,7 +262,19 @@ fn quote_pairs(input: &CounterInput<'_>, mut node: NodeId, pseudo: &ComputedStyl
             return pairs;
         }
     }
-    automatic_quotes(language(input.doc, input.doc.parent(node))).map(str::to_owned).into()
+    let mut parent = input.doc.flat_parent(node);
+    while parent.is_some_and(|parent| {
+        input
+            .styles
+            .get(&parent)
+            .and_then(|style| style.get("display"))
+            .is_some_and(|display| display.eq_ignore_ascii_case("contents"))
+    }) {
+        parent = parent.and_then(|parent| input.doc.flat_parent(parent));
+    }
+    automatic_quotes(language(input.doc, parent))
+        .map(str::to_owned)
+        .into()
 }
 
 enum ContentPart {

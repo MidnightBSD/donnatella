@@ -739,6 +739,28 @@ fn inline_quotations_follow_nesting_language_and_author_styles() {
 }
 
 #[test]
+fn automatic_quote_language_follows_shadow_and_slot_parentage() {
+    let html = r#"<html lang="en"><body>
+        <div lang="ja"><template shadowrootmode="open"><q>shadow <q>nested</q></q></template></div>
+        <div lang="en"><template shadowrootmode="open"><section lang="ja"><slot name="quote"></slot></section></template>
+            <q slot="quote">slotted <q>nested</q></q>
+        </div>
+        <div lang="en"><template shadowrootmode="open"><section lang="ja" style="display:contents"><q>contents</q></section></template></div>
+        <div lang="en"><template shadowrootmode="open"><section lang="ja" style="display:contents"><div><q>inherited contents</q></div></section></template></div>
+        <div lang="en"><template shadowrootmode="open"><section lang="en"><slot name="boxed" lang="ja" style="display:block"></slot></section></template>
+            <q slot="boxed">boxed slot <q>nested</q></q>
+        </div>
+    </body></html>"#;
+    let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html5);
+    let rendered = collect_text(&build_and_layout(&doc, "", 800.0, &MockMetrics).root);
+    assert!(rendered.contains("「shadow 『nested』」"), "{rendered}");
+    assert!(rendered.contains("「slotted 『nested』」"), "{rendered}");
+    assert!(rendered.contains("“contents”"), "{rendered}");
+    assert!(rendered.contains("「inherited contents」"), "{rendered}");
+    assert!(rendered.contains("「boxed slot 『nested』」"), "{rendered}");
+}
+
+#[test]
 fn html4_block_text_elements_have_ua_presentation_in_all_parser_modes() {
     let html = "<html><body><center>centered</center><listing>first\n second</listing><xmp>literal text</xmp><menu><li>item</li></menu><dir><li>item</li></dir><address>contact</address></body></html>";
     let docs = [
