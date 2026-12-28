@@ -269,10 +269,10 @@ The browser keeps each page's script engine and live document until navigation. 
 
 - Of pointer input, only `click` is raised: no `mousedown`, `mouseup`, mouse movement, `dblclick` or `contextmenu`.
 - `keydown`/`keyup` reach scripts only from a focused control, for keys that edit text or have a default action. There is no `keypress` or `code`, and `altKey`/`metaKey` are always false.
-- A user click toggles a checkbox only after its `click` handlers have run; `element.click()` does not toggle checkboxes or radios.
+- A user click toggles a checkbox only after its `click` handlers have run; `element.click()` follows the HTML order (toggle, `click`, `input`, `change`).
 - Enter in a `<textarea>` with `enterkeyhint="search"` or `type="search"` submits its form (deviation from HTML); Shift+Enter adds a line.
 - `alert()` writes to the console, `confirm()` always returns `true`, and `prompt()` returns an empty string; no dialog is shown.
-- Listener options `capture` and `once` work; `passive` and `signal` are ignored.
+- Listener options `capture`, `once`, `passive` and `signal` work.
 
 ### Script APIs
 
@@ -285,15 +285,16 @@ The browser keeps each page's script engine and live document until navigation. 
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |
 | Messaging | `MessageChannel`, `window.postMessage` to the same window | No messages between windows or frames; no `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
 | Animation and matrices | `Element.animate`, `DOMMatrix` | Animations finish at once; `DOMMatrix` arithmetic is approximate |
-| Cancellation | `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`) | An aborted `fetch` rejects but its request still completes; `addEventListener` ignores `signal` |
+| Cancellation | `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`) | An aborted `fetch` rejects but its request still completes |
 | `navigator` | Firefox's shape: a `Navigator` interface with identity strings, `languages`, `sendBeacon`, `javaEnabled`, empty `plugins`/`mimeTypes`, `permissions` and `geolocation` (both always refuse) | No `serviceWorker`, `clipboard`, `mediaDevices`, `storage`, `locks`, `credentials`, `mediaSession` or `mediaCapabilities`; `sendBeacon` is same-origin text only |
-| `window` | `name`, `status`, `length`, `clientInformation`, `visualViewport`, screen position and scroll limits | `open()` returns `null`; `focus`, `blur`, `close`, `stop`, `print` and move/resize do nothing; `getSelection()` is always empty; no `on…` handler properties beyond the events raised |
-| `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint`, `createRange` or `evaluate` (XPath) |
+| `window` | `name`, `status`, `length`, `clientInformation`, `visualViewport`, screen position and scroll limits | `open()` returns `null`; `focus`, `blur`, `close`, `stop`, `print` and move/resize do nothing; no `on…` handler properties beyond the events raised |
+| `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint` or `evaluate` (XPath) |
 | Traversal and files | `TreeWalker`, `NodeIterator`, `NodeFilter`, `FileReader`, `DOMRect`, `DOMPoint` | |
+| Ranges | `Range`, `StaticRange`, `createRange`, `getSelection()`/`Selection`, `selectionchange`, `splitText`, `wholeText` | A range is not moved when other code changes the tree; a script selection is not painted and page text cannot be selected with the pointer |
 
 `customElements` supports autonomous elements: `define`, `get`, `getName`, `upgrade`, `whenDefined`, the connected, disconnected and attribute-changed callbacks (run before the DOM call returns) and `:defined`. Missing: customized built-ins (`extends`/`is`), `adoptedCallback`, `attachInternals` and form association; elements in a detached tree (including `innerHTML` there) upgrade only when connected or passed to `upgrade`; closed shadow roots declared in markup are not reached.
 
-Not implemented: `Range`, text `Selection`, streams, `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media Source Extensions (so YouTube embeds do not play).
+Not implemented: streams, `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media Source Extensions (so YouTube embeds do not play).
 
 Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRects`, scroll properties, `window.innerWidth`/`Height`) lay the page out on demand:
 
