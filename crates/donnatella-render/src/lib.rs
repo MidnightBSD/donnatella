@@ -191,6 +191,25 @@ impl FontMetrics for PangoMetrics {
             .into_iter().map(|item| (item.offset() as usize, (item.offset() + item.length()) as usize, item.analysis().level())).collect())
     }
 
+    fn character_position(&self, text: &str, index: usize, font: &FontSpec,
+        letter: f64, _word: f64, level: Option<u8>, direction: Option<donnatella_layout::box_tree::Direction>, _rtl: bool) -> f64 {
+        let wrapped = direction.map(|direction| override_text(text, direction))
+            .or_else(|| level.map(|level| bidi_level_text(text, level)));
+        let shaped = wrapped.as_deref().unwrap_or(text);
+        let layout = self.layout_for(shaped, font);
+        if letter != 0.0 {
+            if wrapped.is_some() { set_override_letter_spacing(&layout, shaped, letter); }
+            else {
+                let attrs = pango::AttrList::new();
+                attrs.insert(pango::AttrInt::new_letter_spacing((letter * SCALE as f64) as i32));
+                layout.set_attributes(Some(&attrs));
+            }
+        }
+        let offset = if wrapped.is_some() { 3 } else { 0 };
+        let rect = layout.index_to_pos((index + offset) as i32);
+        f64::from(rect.x()) / f64::from(SCALE) - if wrapped.is_some() { letter / 2.0 } else { 0.0 }
+    }
+
     fn text_width_bidi_level(&self, text: &str, font: &FontSpec, letter: f64, word: f64, level: u8) -> f64 {
         self.cached_width(text, font, letter, word, Shaping::Level(level), || {
             let wrapped = bidi_level_text(text, level);

@@ -617,11 +617,14 @@ fn rtl_legacy_character_offset_uses_shaped_run_metrics() {
     let tree = donnatella_layout::build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &metrics);
     let cell = find(&tree.root, doc.get_element_by_id("c").unwrap()).unwrap();
     let run = text(cell, "12.3").unwrap();
-    let prefix = if let Some(level) = run.props.resolved_bidi_level {
-        metrics.text_width_bidi_level("12", &run.props.font, 0.0, 0.0, level)
-    } else { metrics.text_width("12", &run.props.font) };
-    let rtl_run = run.props.resolved_bidi_level.map_or(true, |level| level % 2 != 0);
-    let marker = if rtl_run { run.x + run.width - prefix } else { run.x + prefix };
+    let wrapped = run.props.resolved_bidi_level.map(|level| {
+        let control = if level % 2 == 0 { '\u{202d}' } else { '\u{202e}' };
+        format!("{control}{}\u{202c}", run.text)
+    });
+    let layout = pango::Layout::new(metrics.context());
+    layout.set_font_description(Some(&donnatella_render::font_description(&run.props.font)));
+    layout.set_text(wrapped.as_deref().unwrap_or(&run.text));
+    let marker = run.x + f64::from(layout.index_to_pos((if wrapped.is_some() { 3 } else { 0 } + run.text.find('.').unwrap()) as i32).x()) / f64::from(pango::SCALE);
     assert!((marker - (cell.x + cell.width - 30.0)).abs() < 0.1, "RTL offset is measured from the right edge");
 }
 
@@ -1126,4 +1129,35 @@ fn hostile_svg_transforms_and_sizes_do_not_break_the_page() {
     // what follows the pictures is still painted
     assert!(has_color(&path, 255, 0, 0));
     std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn legacy_character_alignment_uses_shaped_positions_in_mixed_direction_text() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    fn run(node: &donnatella_layout::BoxNode) -> Option<&donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text.contains('ل') { return Some(node); }
+        node.children.iter().find_map(run)
+    }
+    let doc = donnatella_html::parse_with_mode("<table><col align=char char='ل' charoff=90><tr><td id=a>abc سلام</td></tr><tr><td id=b>xyz قلم</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body {margin:0} table {width:240px;border-spacing:0} td {padding:0;font: 32px sans-serif}", 300.0, &metrics);
+    for id in ["a", "b"] {
+        let cell = find(&tree.root, doc.get_element_by_id(id).unwrap()).unwrap();
+        let run = run(cell).unwrap();
+        let index = run.text.find('ل').unwrap();
+        let wrapped = run.props.resolved_bidi_level.map(|level| {
+            let control = if level % 2 == 0 { '\u{202d}' } else { '\u{202e}' };
+            format!("{control}{}\u{202c}", run.text)
+        });
+        let layout = pango::Layout::new(metrics.context());
+        layout.set_font_description(Some(&donnatella_render::font_description(&run.props.font)));
+        layout.set_text(wrapped.as_deref().unwrap_or(&run.text));
+        let expected = run.x + f64::from(layout.index_to_pos((index + if wrapped.is_some() { 3 } else { 0 }) as i32).x()) / f64::from(pango::SCALE);
+        assert!((expected - (cell.x + 90.0)).abs() < 0.01, "{id}: marker {expected}, target {}", cell.x + 90.0);
+        let old = run.x + metrics.text_width(&run.text[..index], &run.props.font);
+        if id == "b" { assert!((old - expected).abs() > 1.0, "prefix-only measurement misses the shaped position"); }
+    }
 }

@@ -418,7 +418,7 @@ Supported:
 
 - HTML4 and XHTML Transitional/Frameset tables support `align=char`, `char`, and pixel or percentage `charoff`, including inherited table, column-group, column, row-group, row, and cell hints.
 
-Remaining layout gaps include collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, and inline-table baselines. `width: fit-content` still uses the automatic width fallback. Legacy side-caption percentages use the available containing width. Cyclic sizing against the final wrapper remains open. Character alignment uses measured line text; complex bidirectional runs, character-level shaping across formatting boundaries, independent nested alignment hints, intrinsic column sizing for shifted text, and locale decimal conventions beyond the supported common languages remain limited.
+Remaining layout gaps include collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, and inline-table baselines. `width: fit-content` still uses the automatic width fallback. Legacy side-caption percentages use the available containing width. Cyclic sizing against the final wrapper remains open. Character alignment uses shaped positions within individual text runs; bidirectional ordering across runs, shaping across formatting boundaries, independent nested alignment hints, intrinsic column sizing for shifted text, and locale decimal conventions beyond the supported common languages remain limited.
 
 #### Table DOM
 

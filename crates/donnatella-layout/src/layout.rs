@@ -81,6 +81,26 @@ pub trait FontMetrics {
         let spaces = text.matches(' ').count() as f64;
         base + letter_spacing * (chars - 1.0).max(0.0) + word_spacing * spaces
     }
+    /// Horizontal position of a character in the shaped run, relative to its painted origin.
+    /// The index is a UTF-8 byte boundary. Backends without shaped geometry
+    /// use prefix measurement, matching the deterministic test metrics.
+    fn character_position(&self, text: &str, index: usize, font: &FontSpec,
+        letter: f64, word: f64, level: Option<u8>, direction: Option<crate::box_tree::Direction>, rtl: bool) -> f64 {
+        let prefix = &text[..index];
+        let width = match level {
+            Some(level) => self.text_width_bidi_level(prefix, font, letter, word, level),
+            None => self.text_width_override(prefix, font, letter, word, direction),
+        };
+        let rtl = direction.map_or_else(|| level.map_or(rtl, |level| level % 2 != 0),
+            |direction| direction == crate::box_tree::Direction::Rtl);
+        if rtl {
+            let total = match level {
+                Some(level) if direction.is_none() => self.text_width_bidi_level(text, font, letter, word, level),
+                _ => self.text_width_override(text, font, letter, word, direction),
+            };
+            total - width
+        } else { width }
+    }
     /// Resolve logical UTF-8 byte ranges to Unicode bidi embedding levels.
     /// Backends without a bidi resolver return None.
     fn bidi_levels(&self, _text: &str, _base: crate::box_tree::Direction) -> Option<Vec<(usize, usize, u8)>> { None }
@@ -3409,15 +3429,10 @@ fn character_line_marker(line: &BoxNode, character: char, rtl: bool, l: &Layout)
         if let Some(index) = run.text.find(character) {
             let letter = l.resolve_len(&run.props.letter_spacing, &run.props, None);
             let word = l.resolve_len(&run.props.word_spacing, &run.props, None);
-            let prefix = &run.text[..index];
-            let width = if let Some(level) = run.props.resolved_bidi_level {
-                l.metrics.text_width_bidi_level(prefix, &run.props.font, letter, word, level)
-            } else {
-                l.metrics.text_width_override(prefix, &run.props.font, letter, word,
-                    run.props.bidi_overrides.last().map(|scope| scope.1))
-            };
-            let run_rtl = run.props.resolved_bidi_level.map_or(rtl, |level| level % 2 != 0);
-            return Some(if run_rtl { run.x + run.width - width } else { run.x + width });
+            let direction = run.props.bidi_overrides.last().map(|scope| scope.1);
+            let position = l.metrics.character_position(&run.text, index, &run.props.font,
+                letter, word, run.props.resolved_bidi_level, direction, rtl);
+            return Some(run.x + position);
         }
     }
     fallback
