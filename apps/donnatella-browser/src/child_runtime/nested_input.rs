@@ -225,14 +225,15 @@ fn default_request(
     forms_allowed: bool,
 ) -> Option<NavigationRequest> {
     let (url, target) = match effect {
-        Effect::Link(hit) => {
+        Effect::Link(hit) | Effect::ServerMap { image: hit, .. } => {
             let doc = host.doc.borrow();
             let link = std::iter::successors(Some(*hit), |&node| doc.parent(node))
                 .find(|&node| crate::link_focus::is_link(&doc, node))?;
             if doc.content_attribute(link, "download").is_some() {
                 return None;
             }
-            let (url, target) = embedded::link_for_hit(&doc, *hit)?;
+            let (mut url, target) = embedded::link_for_hit(&doc, *hit)?;
+            if let Effect::ServerMap { suffix, .. } = effect { url.push_str(suffix); }
             (url, target)
         }
         Effect::Control(ControlAction::FollowLink(link)) => (link.url.clone(), link.target.clone()),
@@ -262,6 +263,20 @@ mod tests {
     use crate::child_events::{RangePress, Target};
     use crate::child_runtime::{ScriptSettings, Source};
     use crate::frames::{Focus, FrameSlot, InlineTarget};
+
+    #[test]
+    fn nested_server_map_uses_live_href_and_self_target_policy() {
+        let mut doc = donnatella_html::parse("<a id=a href='/new'><img id=i ismap></a>");
+        doc.set_url(Some("https://example.test/child".into()));
+        let image = doc.get_element_by_id("i").unwrap();
+        let anchor = doc.get_element_by_id("a").unwrap();
+        let engine = JsEngine::new(doc).unwrap();
+        let effect = Effect::ServerMap { image, suffix: "?42,18".into() };
+        let request = || default_request(&effect, &engine.host, engine.navigation_initiator(), "https://example.test/child", true);
+        assert!(matches!(request(), Some(NavigationRequest::Load { url, .. }) if url == "https://example.test/new?42,18"));
+        engine.host.doc.borrow_mut().set_attribute(anchor, "target", "_top");
+        assert!(request().is_none());
+    }
 
     #[test]
     fn retained_nested_route_edits_leaf_and_rejects_a_changed_owner() {

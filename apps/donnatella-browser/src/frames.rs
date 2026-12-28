@@ -846,6 +846,11 @@ pub(crate) fn link_at(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y:
     content.link_at(slots, x, y)
 }
 
+pub(crate) fn link_at_click(slots: &[FrameSlot], contents: &[FrameContent], x: f64, y: f64) -> Option<FrameLink> {
+    let content = contents.iter().find(|frame| frame.contains(x, y))?;
+    content.link_at_click(slots, x, y)
+}
+
 impl FrameState {
     pub(crate) fn resize_divider(&mut self, drag: DividerDrag, coordinate: f64) -> bool {
         if self.generation != drag.generation {
@@ -1140,6 +1145,11 @@ impl FrameState {
         Some(content.link_at(&self.slots, x, y))
     }
 
+    pub(crate) fn inline_link_at_click(&self, hit: NodeId, x: f64, y: f64) -> Option<Option<FrameLink>> {
+        let content = self.content.iter().find(|frame| frame.slot.node == hit)?;
+        Some(content.link_at_click(&self.slots, x, y))
+    }
+
     pub(crate) fn nested_fragment_at(&self, hit: NodeId, x: f64, y: f64) -> Option<(NestedFragment, Arc<()>)> {
         if self.presented != self.generation { return None; }
         let frame = self.child(hit)?;
@@ -1220,6 +1230,14 @@ impl FrameContent {
     pub(crate) fn hit_at(&self, x: f64, y: f64) -> Option<NodeId> {
         let [cx, cy] = self.child_position(x, y)?;
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
+    }
+
+    pub(crate) fn server_map_at(&self, x: f64, y: f64) -> Option<(NodeId, (f64, f64), (f64, f64, f64, f64))> {
+        let [cx, cy] = self.child_position(x, y)?;
+        let image = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
+        let rect = crate::image_rect(crate::image_map::image_box(&self.document, &self.tree.root, image)?);
+        crate::image_map::server_suffix(&self.document, image, (cx, cy), rect)?;
+        Some((image, (cx, cy), rect))
     }
 
     pub(crate) fn map_at(&self, x: f64, y: f64) -> Option<(NodeId, NodeId, (f64, f64), (f64, f64, f64, f64))> {
@@ -1457,6 +1475,15 @@ impl FrameContent {
         self.link_from_hit(slots, self.hit_at(x, y)?)
     }
 
+    fn link_at_click(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<FrameLink> {
+        if self.map_at(x, y).is_some() { return self.link_at(slots, x, y); }
+        if let Some((image, point, rect)) = self.server_map_at(x, y) {
+            let suffix = crate::image_map::server_suffix(&self.document, image, point, rect)?;
+            return self.server_map_link(slots, image, &suffix);
+        }
+        self.link_at(slots, x, y)
+    }
+
     pub(crate) fn link_from_hit(&self, slots: &[FrameSlot], node: NodeId) -> Option<FrameLink> {
         self.resolve_link(slots, self.link_node(node)?)
     }
@@ -1474,14 +1501,23 @@ impl FrameContent {
         Some(node)
     }
 
+    pub(crate) fn server_map_link(&self, slots: &[FrameSlot], image: NodeId, suffix: &str) -> Option<FrameLink> {
+        self.resolve_link_with_suffix(slots, self.link_node(image)?, suffix)
+    }
+
     fn resolve_link(&self, slots: &[FrameSlot], node: NodeId) -> Option<FrameLink> {
+        self.resolve_link_with_suffix(slots, node, "")
+    }
+
+    fn resolve_link_with_suffix(&self, slots: &[FrameSlot], node: NodeId, suffix: &str) -> Option<FrameLink> {
         let doc = &self.document;
         let href = doc.get_attribute(node, "href")?;
         let name = link_target(doc, node);
         let document_url = donnatella_net::Url::parse(doc.url.as_deref()?).ok()?;
         let base = donnatella_net::Url::parse(&self.base_url).ok().unwrap_or_else(|| document_url.clone());
         let destination = base.join(href).ok()?;
-        let url = destination.to_string();
+        let mut url = destination.to_string();
+        url.push_str(suffix);
         if !crate::embedded::allowed_from(&self.security_url, &url) { return None; }
         let download = crate::downloads::Request::from_link(doc, node, &url);
         Some(FrameLink { target: target(slots, self.slot.node, name), url, download })
@@ -1491,6 +1527,22 @@ impl FrameContent {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn child_server_map_click_uses_child_image_coordinates() {
+        let slot = FrameSlot { node: 9, name: None, src: None, bounds: [100., 50., 160., 120.] };
+        let source = "<!doctype html><style>html,body{margin:0}img{display:block;border:5px solid black}</style>
+            <a href='/route'><img id=i width=60 height=40 ismap></a>";
+        let frame = crate::embedded::render_embedded_document(
+            source, "https://example.test/child", "text/html", 80, 60, &|_| None,
+        ).unwrap().into_frame(slot.clone());
+        let image = frame.document.get_element_by_id("i").unwrap();
+        let geometry = crate::image_map::image_box(&frame.document, &frame.tree.root, image).unwrap();
+        let (x,y,_,_) = crate::image_rect(geometry);
+        let point = (100. + (x + 42.) * 2., 50. + (y + 18.) * 2.);
+        assert_eq!(frame.link_at_click(&[slot.clone()], point.0, point.1).unwrap().url, "https://example.test/route?42,18");
+        assert_eq!(frame.link_at(&[slot], point.0, point.1).unwrap().url, "https://example.test/route");
+    }
 
     #[test]
     fn child_image_map_uses_viewport_coordinates_and_exposes_focus() {

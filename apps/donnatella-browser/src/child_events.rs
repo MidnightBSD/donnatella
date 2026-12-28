@@ -91,6 +91,12 @@ pub(crate) enum Action {
         nested_fragment: Option<frames::NestedFragment>,
         caret: Option<(NodeId, u32)>,
     },
+    ServerMapClick {
+        image: NodeId,
+        focus: Option<NodeId>,
+        point: (f64, f64),
+        rect: (f64, f64, f64, f64),
+    },
     MapClick {
         image: NodeId,
         area: NodeId,
@@ -137,6 +143,7 @@ pub(crate) enum Effect {
     None,
     Control(ControlAction),
     Link(NodeId),
+    ServerMap { image: NodeId, suffix: String },
     NestedFragment(frames::NestedFragment),
     Scroll(crate::frame_scroll::Motion),
 }
@@ -201,6 +208,28 @@ impl State {
                     }
                 }
                 effect.unwrap_or(Effect::None)
+            }
+            Action::ServerMapClick { image, focus, point, rect } => {
+                self.range_drag = None;
+                if interactive(&engine.host.doc.borrow(), image) {
+                    engine.notify_user_activation(input_time);
+                }
+                match self.click(engine, image, (0, 0), None, None) {
+                    None => Effect::None,
+                    Some(effect) => {
+                        let focus = if matches!(effect, Effect::Link(_)) {
+                            let doc = engine.host.doc.borrow();
+                            std::iter::successors(Some(image), |&node| doc.parent(node))
+                                .find(|&node| crate::link_focus::is_link(&doc, node))
+                        } else { focus };
+                        self.focus(engine, focus);
+                        focus_update = Some(focus);
+                        if matches!(effect, Effect::Link(_)) {
+                            let suffix = crate::image_map::server_suffix(&engine.host.doc.borrow(), image, point, rect);
+                            suffix.map_or(effect, |suffix| Effect::ServerMap { image, suffix })
+                        } else { effect }
+                    }
+                }
             }
             Action::MapClick { image, area, point, rect } => {
                 self.range_drag = None;
@@ -633,6 +662,24 @@ mod tests {
         state.interact(&mut engine, Action::Focus(None));
         assert!(engine.host.doc.borrow().selected_files(file).is_empty());
         assert!(state.script_actions.take().is_none());
+    }
+
+    #[test]
+    fn embedded_server_map_click_uses_image_target_and_live_attributes() {
+        let doc = donnatella_html::parse("<a id=link href='/old'><img id=image ismap></a>");
+        let image = doc.get_element_by_id("image").unwrap();
+        let link = doc.get_element_by_id("link").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        let click = || Action::ServerMapClick { image, focus: Some(link), point: (52., 28.), rect: (10., 10., 100., 100.) };
+        engine.eval("var target = ''; document.getElementById('image').onclick = e => { target = e.target.id; e.preventDefault() }").unwrap();
+        assert!(matches!(state.interact(&mut engine, click()).effect, Effect::None));
+        assert!(engine.eval("target === 'image'").unwrap().to_boolean());
+        engine.eval("document.getElementById('image').onclick = () => document.getElementById('link').href = '/new'").unwrap();
+        assert!(matches!(state.interact(&mut engine, click()).effect, Effect::ServerMap { image: node, ref suffix } if node == image && suffix == "?42,18"));
+        assert_eq!(engine.host.doc.borrow().get_attribute(link, "href"), Some("/new"));
+        engine.eval("document.getElementById('image').onclick = () => document.getElementById('image').removeAttribute('ismap')").unwrap();
+        assert!(matches!(state.interact(&mut engine, click()).effect, Effect::Link(node) if node == image));
     }
 
     #[test]

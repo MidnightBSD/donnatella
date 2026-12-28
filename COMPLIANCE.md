@@ -2786,8 +2786,10 @@ navigation and link previews. GTK tests covered HTML images and HTML 4 image
 objects in direct and nested contexts, border exclusion, canceled clicks,
 association removal, and changed hrefs. A direct iframe and an HTML 4
 frameset also passed Tab and Enter, and a scrolled iframe retained correct
-map coordinates. Nested Tab traversal and hover previews, server-side
-image-map coordinates in children, and top-level region click targets
+map coordinates. Server-side `img ismap` clicks in direct and retained nested
+child documents use image-relative coordinates and the live anchor href; a
+loopback GTK fixture checked cancellation and coordinates in both contexts.
+Nested Tab traversal and hover previews and top-level region click targets
 remain open.
 
 An isolated Xvfb check verified a green SVG object, a blue HTML document object,

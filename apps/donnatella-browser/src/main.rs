@@ -4800,9 +4800,12 @@ fn inline_child_link(
     hit: NodeId,
     x: f64,
     y: f64,
+    click: bool,
 ) -> Option<Option<frames::FrameLink>> {
     let state = page.borrow().iframe_frames.clone();
-    let action = state.lock().unwrap().inline_link_at(hit, x, y)?;
+    let state = state.lock().unwrap();
+    let action = if click { state.inline_link_at_click(hit, x, y)? } else { state.inline_link_at(hit, x, y)? };
+    drop(state);
     with_document(page, |doc| doc.dialog_allows_interaction(hit))
         .unwrap_or(false)
         .then_some(action)
@@ -5518,8 +5521,15 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
                 image: hit.node, area, point, rect,
             })
         });
-        let is_map = map.is_some();
-        let action = map.unwrap_or(child_events::Action::Click {
+        let server_map = image_map::image_box(doc, &leaf.tree.root, hit.node).and_then(|image_box| {
+            let rect = image_rect(image_box);
+            let point = (hit.point[0], hit.point[1]);
+            image_map::server_suffix(doc, hit.node, point, rect).map(|_| child_events::Action::ServerMapClick {
+                image: hit.node, focus, point, rect,
+            })
+        });
+        let is_map = map.is_some() || server_map.is_some();
+        let action = map.or(server_map).unwrap_or(child_events::Action::Click {
             hit: hit.node, focus, coordinates, range, nested_fragment: None, caret,
         });
         (child_events::NestedTarget {
@@ -5560,6 +5570,11 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let hit = frame.hit_at(x, y)?;
         if let Some((image, area, point, rect)) = frame.map_at(x, y) {
             return Some(child_events::Action::MapClick { image, area, point, rect });
+        }
+        if let Some((image, point, rect)) = frame.server_map_at(x, y) {
+            return Some(child_events::Action::ServerMapClick {
+                image, focus: frame.link_node(image), point, rect,
+            });
         }
         let control = frame.control_at(x, y);
         let focus = control.map(|(node, _)| node).or_else(|| frame.link_node(hit));
@@ -5722,6 +5737,7 @@ fn finish_child_interaction(
         }
         match result.effect {
             Effect::Link(hit) => state.child(node).and_then(|frame| frame.link_from_hit(&state.slots, hit)),
+            Effect::ServerMap { image, ref suffix } => state.child(node).and_then(|frame| frame.server_map_link(&state.slots, image, suffix)),
             _ => None,
         }
     };
@@ -5738,7 +5754,7 @@ fn finish_child_interaction(
     let effect = output.action.map_or(result.effect, Effect::Control);
     let navigating = match effect {
         Effect::Control(action) => perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status),
-        Effect::Link(_) => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),
+        Effect::Link(_) | Effect::ServerMap { .. } => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),
         Effect::NestedFragment(fragment) => {
             activate_nested_fragment_target(&tab.page, &tab.webview, source, &target.token, &fragment);
             false
@@ -6246,7 +6262,7 @@ fn handle_click(
         } else {
             let focus = state.content.iter().find(|frame| frame.contains(x, y))
                 .map(|frame| frames::Focus::Frameset(frame.slot.node));
-            Some((focus, frames::link_at(&state.slots, &state.content, x, y)))
+            Some((focus, frames::link_at_click(&state.slots, &state.content, x, y)))
         }
     };
     if let Some((focus, action)) = frame_action {
@@ -6274,7 +6290,7 @@ fn handle_click(
         set_frame_focus(page, widget, None);
         return;
     };
-    if let Some(action) = inline_child_link(page, hit, x, y) {
+    if let Some(action) = inline_child_link(page, hit, x, y, true) {
         let source = frames::Focus::Inline(hit);
         let blurred_form = set_frame_focus(page, widget, Some(source));
         let navigating = if offer_child_click(page, source, x, y, pointer) {
@@ -6456,7 +6472,7 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64
             .and_then(|t| donnatella_layout::hit_test_visible_overflow(&t.root, x, y))
     };
     let Some(hit) = hit else { return };
-    if let Some(action) = inline_child_link(page, hit, x, y) {
+    if let Some(action) = inline_child_link(page, hit, x, y, false) {
         if let Some(link) = action { status.set_label(&format!("→ {}", link.url)); }
         return;
     }
