@@ -15,6 +15,16 @@ pub enum MutationKind {
     CharacterData { old: String },
 }
 
+/// A child added at, or about to be removed from, `index` of `parent`: what
+/// moving live ranges needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildChange {
+    pub parent: NodeId,
+    pub child: NodeId,
+    pub index: usize,
+    pub added: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mutation {
     pub target: NodeId,
@@ -37,6 +47,11 @@ impl Document {
         self.mutations.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// The child changes since the last call. The first call starts the log.
+    pub fn take_child_changes(&mut self) -> Vec<ChildChange> {
+        std::mem::take(self.child_changes.get_or_insert_with(Vec::new))
+    }
+
     /// `kind` runs only while recording, before or after the change as its
     /// caller needs.
     pub(crate) fn log_mutation(&mut self, target: NodeId, kind: impl FnOnce(&Document) -> MutationKind) {
@@ -54,6 +69,15 @@ impl Document {
 
     /// Log a child that is in the tree: just added, or about to be removed.
     pub(crate) fn log_child(&mut self, parent: NodeId, child: NodeId, added: bool) {
+        if self.child_changes.is_some() {
+            if let Some(index) = self.children(parent).iter().rposition(|&node| node == child) {
+                let log = self.child_changes.as_mut().unwrap();
+                if log.len() >= MAX_LOG {
+                    log.clear();
+                }
+                log.push(ChildChange { parent, child, index, added });
+            }
+        }
         self.log_mutation(parent, |doc| {
             let children = doc.children(parent);
             let index = children.iter().rposition(|&node| node == child);

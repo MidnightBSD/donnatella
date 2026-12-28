@@ -1517,6 +1517,7 @@ fn el_set_text_content(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Co
         _ => arg_string(args, 0, ctx)?,
     };
     let cap = &cap.current();
+    data_will_be_replaced(cap, &v, ctx)?;
     cap.host.doc.borrow_mut().set_text_content(cap.node, &v);
     cap.host.mark_dirty();
     crate::script::text_changed(&cap.host, cap.node, ctx)?;
@@ -1690,9 +1691,27 @@ fn el_set_node_value(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
     Ok(JsValue::undefined())
 }
 
+/// The `range.js` function that moves live ranges when a node's data is replaced.
+#[derive(Trace, Finalize, JsData)]
+pub(crate) struct DataReplacedHook(pub(crate) JsObject);
+
+fn data_will_be_replaced(cap: &ElCap, data: &str, ctx: &mut Context) -> JsResult2<()> {
+    let Some(hook) = ctx.realm().host_defined().get::<DataReplacedHook>().map(|hook| hook.0.clone()) else {
+        return Ok(());
+    };
+    let Some(old_length) = cap.host.doc.borrow().character_data(cap.node).map(|old| old.encode_utf16().count()) else {
+        return Ok(());
+    };
+    let node = node_to_js(&cap.host, cap.node, ctx)?;
+    let lengths = [old_length as u32, data.encode_utf16().count() as u32];
+    hook.call(&JsValue::undefined(), &[node, lengths[0].into(), lengths[1].into()], ctx)?;
+    Ok(())
+}
+
 fn el_set_character_data(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let data = arg_string(args, 0, ctx)?;
     let cap = &cap.current();
+    data_will_be_replaced(cap, &data, ctx)?;
     cap.host.doc.borrow_mut().set_text_content(cap.node, &data);
     cap.host.mark_dirty();
     crate::script::text_changed(&cap.host, cap.node, ctx)?;

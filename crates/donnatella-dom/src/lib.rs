@@ -47,7 +47,7 @@ pub use directionality::{Directionality, strong_direction};
 pub use fragment::{AncestorReveal, IndicatedPart};
 pub use forms::FormFile;
 pub use gauge::{Meter, MeterRegion, Progress};
-pub use mutation::{Mutation, MutationKind};
+pub use mutation::{ChildChange, Mutation, MutationKind};
 pub use microsyntax::{parse_html_float_list, parse_html_integer};
 pub use node::{Attribute, Namespace, Node, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
 pub use serialize::{debug_tree, is_void, serialize_document, serialize_fragment, serialize_node};

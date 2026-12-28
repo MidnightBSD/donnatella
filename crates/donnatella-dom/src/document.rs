@@ -82,6 +82,7 @@ pub struct Document {
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
     pub(crate) mutations: Option<Vec<crate::Mutation>>,
+    pub(crate) child_changes: Option<Vec<crate::ChildChange>>,
     pub(crate) text_track_modes: BTreeMap<NodeId, crate::TextTrackMode>,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
@@ -217,6 +218,7 @@ impl Document {
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
             mutations: None,
+            child_changes: None,
             text_track_modes: BTreeMap::new(),
             template_contents: BTreeMap::new(),
             pending_slot_changes: Vec::new(),

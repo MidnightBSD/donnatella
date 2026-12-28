@@ -168,6 +168,85 @@ fn take(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
     Ok(records.into())
 }
 
+/// `drain()` for `range.js`: the child changes since the last call as
+/// `[parent, child, index, added]`, or `null` when there are none. The first
+/// call starts the log.
+fn child_changes(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
+    let host = &cap.host;
+    let Ok(changes) = host.doc.try_borrow_mut().map(|mut doc| doc.take_child_changes()) else {
+        return Ok(JsValue::null());
+    };
+    if changes.is_empty() {
+        return Ok(JsValue::null());
+    }
+    let records = JsArray::new(ctx)?;
+    for change in changes {
+        // A node adopted by another document no longer has an object here.
+        let live = |node: NodeId| host.doc.borrow().is_live_node(node);
+        if !live(change.parent) || !live(change.child) {
+            continue;
+        }
+        let document = host.document_obj.borrow().clone();
+        let parent = match document.filter(|_| change.parent == DOCUMENT_NODE) {
+            Some(document) => document,
+            None => element_obj(host, change.parent, ctx)?,
+        };
+        let child = element_obj(host, change.child, ctx)?;
+        let record = [parent.into(), child.into(), (change.index as u32).into(), change.added.into()];
+        let record = JsArray::from_iter(record, ctx);
+        records.push(record, ctx)?;
+    }
+    Ok(records.into())
+}
+
+/// `within(ancestors, nodes)` for `range.js`: for each ancestor, the nodes
+/// that are it or lie under it.
+fn within(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
+    let host = &cap.host;
+    let mut list = |value: Option<&JsValue>, ctx: &mut Context| -> JsResult<Vec<(Option<NodeId>, JsValue)>> {
+        let Some(array) = value.and_then(JsValue::as_object) else { return Ok(Vec::new()) };
+        (0..array.get(js_string!("length"), ctx)?.to_length(ctx)?)
+            .map(|index| {
+                let value = array.get(index, ctx)?;
+                Ok((js_to_node_in(&value, host, ctx), value))
+            })
+            .collect()
+    };
+    let ancestors = list(args.first(), ctx)?;
+    let nodes = list(args.get(1), ctx)?;
+    // each node's chain is walked once, however many ancestors are asked about
+    let mut under: std::collections::HashMap<NodeId, Vec<JsValue>> = ancestors
+        .iter()
+        .filter_map(|(id, _)| Some(((*id)?, Vec::new())))
+        .collect();
+    {
+        let doc = host.doc.borrow();
+        for (id, value) in &nodes {
+            for ancestor in std::iter::successors(*id, |&node| doc.parent(node)) {
+                if let Some(found) = under.get_mut(&ancestor) {
+                    found.push(value.clone());
+                }
+            }
+        }
+    }
+    let result = JsArray::new(ctx)?;
+    for (id, _) in ancestors {
+        let found = id.and_then(|id| under.get(&id).cloned()).unwrap_or_default();
+        let found = JsArray::from_iter(found, ctx);
+        result.push(found, ctx)?;
+    }
+    Ok(result.into())
+}
+
+/// The two functions handed to `range.js`.
+pub(crate) fn range_sources(host: &Rc<DomHost>, ctx: &mut Context) -> [JsValue; 2] {
+    let cap = Cap { host: host.clone() };
+    [child_changes as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult<JsValue>, within].map(|method| {
+        let native = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
+        FunctionObjectBuilder::new(ctx.realm(), native).build().into()
+    })
+}
+
 /// The object handed to `web.js`.
 pub(crate) fn source(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<JsObject> {
     let object = JsObject::with_null_proto();

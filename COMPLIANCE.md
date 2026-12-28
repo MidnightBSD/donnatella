@@ -335,7 +335,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | `window` | `name`, `status`, `length`, `clientInformation`, `visualViewport`, screen position and scroll limits | `open()` returns `null`; `focus`, `blur`, `close`, `stop`, `print` and move/resize do nothing; no `on…` handler properties beyond the events raised |
 | `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint` or `evaluate` (XPath) |
 | Traversal and files | `TreeWalker`, `NodeIterator`, `NodeFilter`, `FileReader`, `DOMRect`, `DOMPoint` | |
-| Ranges | `Range`, `StaticRange`, `createRange`, `getSelection()`/`Selection`, `selectionchange`, `splitText`, `wholeText` | A range is not moved when other code changes the tree; a script selection is not painted and page text cannot be selected with the pointer |
+| Ranges | `Range`, `StaticRange`, `createRange`, `getSelection()`/`Selection`, `selectionchange`, `splitText`, `wholeText` | Ranges follow insertions, removals and text edits, but only the 64 most recently created ones; a script selection is not painted and page text cannot be selected with the pointer |
 
 `customElements` supports autonomous elements: `define`, `get`, `getName`, `upgrade`, `whenDefined`, the connected, disconnected and attribute-changed callbacks (run before the DOM call returns) and `:defined`. Missing: customized built-ins (`extends`/`is`), `adoptedCallback`, `attachInternals` and form association; elements in a detached tree (including `innerHTML` there) upgrade only when connected or passed to `upgrade`; closed shadow roots declared in markup are not reached.
 
@@ -608,17 +608,17 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 
 ### Script tests (testharness.js)
 
-`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. It serves files only, so tests needing wptserve's Python handlers, substitutions, HTTPS or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (1092828/1112810 in all; 1927 of 5561 files pass completely), at WPT commit 632168c8:
+`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. It serves files only, so tests needing wptserve's Python handlers, substitutions, HTTPS or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (1094917/1112811 in all; 1942 of 5561 files pass completely), at WPT commit 632168c8:
 
 | WPT directory | Subtests passing |
 |---|---:|
-| `dom` | 38871/43652 |
+| `dom` | 40958/43653 |
 | `html/dom` | 63877/64485 |
 | `html/webappapis` | 670/1183 |
 | `html/semantics` | 12985/19211 |
 | `url` | 10229/10690 |
 | `encoding` | 923075/923667 |
-| `selection` | 33677/34140 |
+| `selection` | 33679/34140 |
 | `custom-elements` | 2912/4648 |
 | `fetch/api` | 923/2264 |
 | `shadow-dom` | 515/1115 |

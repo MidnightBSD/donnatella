@@ -1,7 +1,9 @@
 // `Range`, `StaticRange` and `Selection`, as the DOM and Selection standards
-// describe them, over the node tree. Ranges are not moved when the tree is
-// changed by other code; offsets past the end of a node are clamped when read.
-(function () {
+// describe them, over the node tree. Takes the engine's log of child changes,
+// which live ranges follow, and returns the function the native `data` setter
+// calls before it replaces a node's data. Offsets past the end of a node are
+// clamped when read.
+(function (drain, within) {
   const global = globalThis;
   const { Node, Document, DOMException } = global;
   const fail = (name, message) => { throw new DOMException(message || name, name); };
@@ -87,11 +89,42 @@
     return wanted;
   };
 
+  // "ensure pre-insertion validity": nothing may change if this throws
+  const ensureInsertable = (node, parent, child) => {
+    const reject = () => fail('HierarchyRequestError');
+    const host = parent.nodeType;
+    if (host !== DOCUMENT && host !== FRAGMENT && host !== 1) reject();
+    if (contains(node, parent)) reject();
+    const type = node.nodeType;
+    if (type !== FRAGMENT && type !== DOCTYPE && type !== 1 && !isData(node)) reject();
+    if (host !== DOCUMENT) {
+      if (type === DOCTYPE) reject();
+      return;
+    }
+    if (isText(node)) reject();
+    const children = Array.from(parent.childNodes);
+    const at = child ? children.indexOf(child) : children.length;
+    const hasElement = children.some((other) => other.nodeType === 1);
+    const doctypeFollows = children.slice(at).some((other) => other.nodeType === DOCTYPE);
+    if (type === FRAGMENT) {
+      const elements = Array.from(node.childNodes).filter((other) => other.nodeType === 1).length;
+      if (elements > 1 || Array.from(node.childNodes).some(isText)) reject();
+      if (elements === 1 && (hasElement || doctypeFollows)) reject();
+    } else if (type === 1) {
+      if (hasElement || doctypeFollows) reject();
+    } else if (type === DOCTYPE) {
+      if (children.some((other) => other.nodeType === DOCTYPE)
+        || children.slice(0, at).some((other) => other.nodeType === 1)
+        || (!child && hasElement)) reject();
+    }
+  };
+
   // ---- ranges ----
   const states = new WeakMap(); // AbstractRange -> [startNode, startOffset, endNode, endOffset]
   const listeners = new WeakMap(); // Range -> function told of each change
   const raw = (range) => states.get(range) || fail('TypeError', 'Expected a Range');
   const bounds = (range) => {
+    sync();
     const state = raw(range);
     for (const at of [0, 2]) {
       const limit = length(state[at]);
@@ -104,12 +137,114 @@
     if (listener) listener();
   };
   const set = (range, startNode, startOffset, endNode, endOffset) => {
+    sync();
     const state = raw(range);
     state[0] = startNode;
     state[1] = startOffset;
     state[2] = endNode;
     state[3] = endOffset;
     changed(range);
+  };
+
+  // The newest Ranges, held weakly, so that changes to the tree can move them.
+  // The list is bounded: a script that makes ranges in a loop keeps all of
+  // them alive until it ends, and every change would otherwise visit each one.
+  const FOLLOWED = 64;
+  let live = [];
+  const track = (range) => {
+    if (live.push(new WeakRef(range)) >= 2 * FOLLOWED) live = live.slice(-FOLLOWED);
+  };
+  // Where each boundary in `node` or its parent belongs after an edit, worked
+  // out before the edit; `move` returns a new [node, offset] or nothing.
+  const rawBoundaries = (step) => {
+    const moves = [];
+    for (const ref of live) {
+      const range = ref.deref();
+      if (!range) continue;
+      const state = states.get(range);
+      for (const at of [0, 2]) {
+        const to = step(state[at], state[at + 1]);
+        if (to) moves.push([range, at, to[0], to[1]]);
+      }
+    }
+    return moves;
+  };
+  const move = (moves) => {
+    for (const [range, at, node, offset] of moves) {
+      const state = states.get(range);
+      if (state[at] === node && state[at + 1] === offset) continue;
+      state[at] = node;
+      state[at + 1] = offset;
+      changed(range);
+    }
+  };
+  const boundaries = (step) => { sync(); return rawBoundaries(step); };
+  // pending tree changes are older than `moves`, so they go first
+  const apply = (moves) => { sync(); move(moves); };
+  // the DOM standard's "replace data" steps for live ranges
+  const replacing = (node, from, removed, added) => boundaries((container, offset) => {
+    if (container !== node) return null;
+    if (offset <= from) return [node, offset];
+    return [node, offset <= from + removed ? from : offset + added - removed];
+  });
+
+  // The DOM standard's "insert" and "remove" steps for live ranges, applied to
+  // the changes the engine has logged since the last look. Boundaries are
+  // grouped by container: there are far fewer containers than ranges, and a
+  // change only concerns a few of them.
+  const hold = (containers, node, boundary) => {
+    const list = containers.get(node);
+    if (list) list.push(boundary);
+    else containers.set(node, [boundary]);
+  };
+  const group = () => {
+    const containers = new Map();
+    for (const ref of live) {
+      const range = ref.deref();
+      if (!range) continue;
+      const state = states.get(range);
+      hold(containers, state[0], [range, state, 0]);
+      hold(containers, state[2], [range, state, 2]);
+    }
+    return containers;
+  };
+  const sync = () => {
+    const events = drain();
+    if (!events) return;
+    const containers = group();
+    // which containers each removed node holds, asked for all at once since
+    // walking up from every container here is slow
+    const removals = events.filter((event) => !event[3]);
+    const candidates = new Set(containers.keys());
+    for (const [parent] of removals) candidates.add(parent);
+    const inside = removals.length
+      ? within(removals.map((event) => event[1]), Array.from(candidates)) : [];
+    let removal = 0;
+    const moved = new Set();
+    for (const [parent, child, index, added] of events) {
+      const here = containers.get(parent);
+      if (here) {
+        for (const [range, state, at] of here) {
+          if (state[at + 1] <= index) continue;
+          state[at + 1] += added ? 1 : -1;
+          moved.add(range);
+        }
+      }
+      if (added) continue;
+      for (const container of inside[removal++]) {
+        const list = containers.get(container);
+        if (!list || container === parent) continue;
+        containers.delete(container);
+        for (const boundary of list) {
+          const [range, state, at] = boundary;
+          state[at] = parent;
+          state[at + 1] = index;
+          hold(containers, parent, boundary);
+          moved.add(range);
+        }
+      }
+    }
+    for (const range of moved) changed(range);
   };
 
   const AbstractRange = function AbstractRange() { throw new TypeError('Illegal constructor'); };
@@ -130,7 +265,9 @@
 
   const Range = function Range() {
     if (!new.target) throw new TypeError("Range requires 'new'");
+    sync();
     states.set(this, [global.document, 0, global.document, 0]);
+    track(this);
   };
   subclass(Range, 'Range');
 
@@ -158,7 +295,9 @@
 
   const make = (startNode, startOffset, endNode, endOffset) => {
     const range = Object.create(Range.prototype);
+    sync();
     states.set(range, [startNode, startOffset, endNode, endOffset]);
+    track(range);
     return range;
   };
   const commonAncestor = (range) => {
@@ -197,7 +336,7 @@
       const clone = node.cloneNode(false);
       clone.data = node.data.substring(from, to);
       fragment.appendChild(clone);
-      if (extract) node.data = node.data.slice(0, from) + node.data.slice(to);
+      if (extract) node.replaceData(from, to - from, '');
     };
     if (start === end && isData(start)) {
       slice(start, startOffset, endOffset);
@@ -277,7 +416,7 @@
     deleteContents() {
       const [start, startOffset, end, endOffset] = bounds(this);
       if (start === end && startOffset === endOffset) return;
-      const cut = (node, from, to) => { node.data = node.data.slice(0, from) + node.data.slice(to); };
+      const cut = (node, from, to) => { node.replaceData(from, to - from, ''); };
       if (start === end && isData(start)) {
         cut(start, startOffset, endOffset);
         set(this, start, startOffset, start, startOffset);
@@ -315,30 +454,15 @@
         || (isText(start) && !start.parentNode) || start === node) fail('HierarchyRequestError');
       let reference = isText(start) ? start : start.childNodes[startOffset] || null;
       const parent = reference ? reference.parentNode : start;
-      if (node.nodeType === TEXT && parent.nodeType === DOCUMENT) fail('HierarchyRequestError');
-      if (node.nodeType === DOCUMENT || contains(node, parent)) fail('HierarchyRequestError');
-      const collapsed = start === end && startOffset === endOffset;
-      if (isText(start)) {
-        reference = start.splitText(startOffset);
-        if (end === start) {
-          end = reference;
-          endOffset -= startOffset;
-        } else if (end === parent && endOffset > indexOf(start)) {
-          endOffset += 1;
-        }
-      }
+      ensureInsertable(node, parent, reference);
+      if (isText(start)) reference = start.splitText(startOffset);
       if (node === reference) reference = reference.nextSibling;
-      if (node.parentNode) {
-        if (node.parentNode === end && indexOf(node) < endOffset) endOffset -= 1;
-        node.parentNode.removeChild(node);
-      }
-      let newOffset = reference ? indexOf(reference) : length(parent);
+      if (node.parentNode) node.parentNode.removeChild(node);
+      const index = reference ? indexOf(reference) : length(parent);
       const added = node.nodeType === FRAGMENT ? node.childNodes.length : 1;
-      newOffset += added;
-      if (end === parent && endOffset > newOffset - added) endOffset += added;
       parent.insertBefore(node, reference);
-      if (collapsed) set(this, start, startOffset, parent, newOffset);
-      else set(this, start, startOffset, end, endOffset);
+      [start, startOffset, end, endOffset] = bounds(this);
+      if (start === end && startOffset === endOffset) set(this, start, startOffset, parent, index + added);
     },
     surroundContents(parent) {
       requireNode(parent);
@@ -431,10 +555,20 @@
         const at = offset >>> 0;
         if (at > this.data.length) fail('IndexSizeError');
         const owner = this.ownerDocument;
-        const rest = this.nodeType === CDATA ? owner.createCDATASection(this.data.slice(at))
-          : owner.createTextNode(this.data.slice(at));
-        if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
+        // the standard makes a Text node even when a CDATA section is split
+        const rest = owner.createTextNode(this.data.slice(at));
+        const parent = this.parentNode;
+        const index = parent ? indexOf(this) : 0;
+        const moves = boundaries((container, position) => {
+          if (container === this) {
+            // without a parent the new node is not in the tree to move into
+            return parent && position > at ? [rest, position - at] : [this, Math.min(position, at)];
+          }
+          return parent && container === parent && position > index ? [parent, position + 1] : null;
+        });
+        if (parent) parent.insertBefore(rest, this.nextSibling);
         this.data = this.data.slice(0, at);
+        apply(moves);
         return rest;
       },
     });
@@ -445,6 +579,27 @@
         let text = '';
         for (let node = first; node && isText(node); node = node.nextSibling) text += node.data;
         return text;
+      },
+    });
+  }
+
+  if (global.CharacterData) {
+    const { replaceData, appendData } = global.CharacterData.prototype;
+    methods(global.CharacterData.prototype, {
+      replaceData(offset, count, text) {
+        if (arguments.length < 3) return replaceData.apply(this, arguments);
+        const from = offset >>> 0;
+        const wanted = count >>> 0;
+        const added = `${text}`;
+        const moves = replacing(this, from, Math.min(wanted, this.data.length - from), added.length);
+        replaceData.call(this, from, wanted, added);
+        apply(moves);
+      },
+      appendData(text) {
+        if (arguments.length < 1) return appendData.apply(this, arguments);
+        const moves = replacing(this, this.data.length, 0, 0);
+        appendData.call(this, text);
+        apply(moves);
       },
     });
   }
@@ -608,4 +763,5 @@
   define(global.document, 'getSelection', () => selectionFor(global.document));
   define(Document.prototype, 'getSelection', function getSelection() { return selectionFor(this); });
   define(global, 'getSelection', () => selectionFor(global.document));
-}())
+  return (node, oldLength, newLength) => apply(replacing(node, 0, oldLength, newLength));
+})

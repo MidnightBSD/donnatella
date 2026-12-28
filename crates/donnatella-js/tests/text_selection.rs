@@ -115,3 +115,37 @@ fn leaving_the_email_type_puts_the_cursor_at_the_start() {
         }
     "#).unwrap();
 }
+
+#[test]
+fn ranges_follow_changes_to_the_tree_and_to_text() {
+    let mut js = JsEngine::new(donnatella_html::parse("<div id=d><p>one</p><p>two</p></div>")).unwrap();
+    js.eval(r#"
+        const div = document.getElementById('d');
+        const text = div.firstChild.firstChild;
+        const inText = document.createRange();
+        inText.setStart(text, 1);
+        inText.setEnd(text, 3);
+        const around = document.createRange();
+        around.setStart(div, 1);
+        around.setEnd(div, 2);
+        const expect = (range, ...wanted) => {
+            const got = [range.startContainer, range.startOffset, range.endContainer, range.endOffset];
+            if (got.some((value, at) => value !== wanted[at])) throw Error('range ' + got);
+        };
+        text.insertData(0, '__');
+        expect(inText, text, 3, text, 5);
+        text.deleteData(0, 4);
+        expect(inText, text, 0, text, 1);
+        div.insertBefore(document.createElement('hr'), div.firstChild);
+        expect(around, div, 2, div, 3);
+        div.firstChild.remove();
+        expect(around, div, 1, div, 2);
+        const rest = text.splitText(0);
+        // only offsets past the split point move to the new node
+        expect(inText, text, 0, rest, 1);
+        div.firstChild.remove();
+        expect(inText, div, 0, div, 0);
+        expect(around, div, 0, div, 1);
+        text.data = 'x';
+    "#).unwrap();
+}

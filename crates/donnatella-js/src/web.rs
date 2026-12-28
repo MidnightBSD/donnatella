@@ -61,7 +61,13 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     if let Some(window) = crate::WindowProxy::in_realm(ctx.realm()) {
         window.install_messaging(host, ctx)?;
     }
-    ctx.eval(Source::from_bytes(include_str!("range.js")))?;
+    let ranges = ctx.eval(Source::from_bytes(include_str!("range.js")))?;
+    if let Some(ranges) = ranges.as_callable() {
+        let sources = crate::mutation::range_sources(host, ctx);
+        if let Some(hook) = ranges.call(&JsValue::undefined(), &sources, ctx)?.as_object() {
+            ctx.realm().host_defined_mut().insert(crate::bindings::DataReplacedHook(hook));
+        }
+    }
     crate::array_buffer::install(ctx)?;
     ctx.eval(Source::from_bytes(include_str!("streams.js")))?;
     let insertion = ctx.eval(Source::from_bytes(include_str!("html_insertion.js")))?;
