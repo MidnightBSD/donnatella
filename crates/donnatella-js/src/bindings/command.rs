@@ -57,7 +57,7 @@ pub(crate) fn command_target(host: &Rc<crate::DomHost>, node: NodeId) -> Option<
     doc.get_element_by_id_in_tree(doc.tree_root(node), id)
 }
 
-fn accessible(doc: &Document, source: NodeId, target: NodeId) -> bool {
+pub(super) fn accessible(doc: &Document, source: NodeId, target: NodeId) -> bool {
     let target_root = doc.tree_root(target);
     let mut root = doc.tree_root(source);
     loop {
@@ -166,8 +166,11 @@ pub(crate) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult<()> {
 pub(crate) fn activate(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
     let command = {
         let doc = cap.host.doc.borrow();
-        if !doc.is_html_element(cap.node, "button")
-            || doc.form_control_disabled(cap.node)
+        if !doc.is_html_element(cap.node, "button") {
+            drop(doc);
+            return super::popover::activate(cap, ctx);
+        }
+        if doc.form_control_disabled(cap.node)
             || !cap.host.has_browsing_context.get()
             || (doc.form_owner(cap.node).is_some()
                 && !matches!(
@@ -179,7 +182,7 @@ pub(crate) fn activate(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
         command_value(&doc, cap.node)
     };
     let Some(target) = command_target(&cap.host, cap.node) else {
-        return Ok(());
+        return super::popover::activate(cap, ctx);
     };
     let action = match command.as_str() {
         "show-modal" | "close" | "request-close"
@@ -188,11 +191,7 @@ pub(crate) fn activate(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
             true
         }
         "show-popover" | "hide-popover" | "toggle-popover"
-            if cap.host.doc.borrow().element_namespace(target)
-                == Some(&donnatella_dom::Namespace::Html) =>
-        {
-            false
-        }
+            if cap.host.doc.borrow().popover_mode(target).is_some() => true,
         custom if custom.starts_with("--") => false,
         _ => return Ok(()),
     };
@@ -220,6 +219,10 @@ pub(crate) fn activate(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
         }
         "request-close" => {
             super::request_dialog_close_from(&target.host, target.node, result, Some(&source), ctx)?;
+        }
+        "show-popover" | "hide-popover" | "toggle-popover" => {
+            let operation = command.strip_suffix("-popover").unwrap_or("");
+            super::popover::invoke(&source, &target, operation, ctx)?;
         }
         _ => {}
     }

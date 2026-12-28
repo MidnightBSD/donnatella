@@ -5,6 +5,7 @@ pub(crate) mod metadata;
 mod output;
 mod hyperlink;
 pub(crate) mod command;
+pub(crate) mod popover;
 pub(crate) mod command_event;
 mod token_list;
 pub(crate) mod table;
@@ -73,8 +74,9 @@ pub(crate) struct NodeIdentity {
     location: RefCell<NodeLocation>,
     pub(crate) constructing_entry_list: Cell<bool>,
     click_in_progress: Cell<bool>,
-    pub(crate) dialog_toggle_source: RefCell<Option<ElementCapture>>,
+    pub(crate) toggle_source: RefCell<Option<ElementCapture>>,
     pub(crate) command_target: RefCell<Option<(u64, std::rc::Weak<NodeIdentity>)>>,
+    pub(crate) popover_target: RefCell<Option<(u64, std::rc::Weak<NodeIdentity>)>>,
 }
 
 #[derive(Clone)]
@@ -85,7 +87,7 @@ pub(crate) struct NodeLocation {
 
 impl NodeIdentity {
     pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
-        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false), dialog_toggle_source: RefCell::new(None), command_target: RefCell::new(None) }
+        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false), toggle_source: RefCell::new(None), command_target: RefCell::new(None), popover_target: RefCell::new(None) }
     }
     pub(crate) fn relocate(&self, host: Rc<DomHost>, node: NodeId) {
         *self.location.borrow_mut() = NodeLocation { host, node };
@@ -2345,7 +2347,8 @@ fn show_dialog(cap: &ElCap, modal: bool, source: Option<&ElCap>, ctx: &mut Conte
             .map_err(|message| crate::dom_exception::new_error("InvalidStateError", message, ctx))?;
     }
     cap.host.mark_dirty();
-    *cap.identity.dialog_toggle_source.borrow_mut() = source.map(ElCap::capture);
+    *cap.identity.toggle_source.borrow_mut() = source.map(ElCap::capture);
+    if modal { popover::dismiss(&cap.host, None, ctx)?; }
     crate::focus::dialog_opened(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
@@ -2427,7 +2430,7 @@ fn close_dialog_from(
         return Ok(false);
     }
     cap.host.mark_dirty();
-    *cap.identity.dialog_toggle_source.borrow_mut() = source.map(ElCap::capture);
+    *cap.identity.toggle_source.borrow_mut() = source.map(ElCap::capture);
     crate::focus::dialog_closed(&cap.host, cap.node, was_modal, ctx)?;
     let callback = NativeFunction::from_copy_closure_with_captures(
         |_, _, cap: &ElementCapture, ctx| {

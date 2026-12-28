@@ -3481,3 +3481,25 @@ fn percent_heights_of_pictures_resolve_in_a_flex_container() {
         assert_eq!((svg.width.round(), svg.height), (157.0, 44.0), "{display}");
     }
 }
+
+#[test]
+fn closed_popover_has_no_box_and_open_popover_is_positioned_in_the_viewport() {
+    use donnatella_dom::PopoverMode;
+    let mut doc = donnatella_html::parse(concat!(
+        "<!doctype html><div id=container style='margin-top:180px'>",
+        "<div id=popup popover>Popup</div></div><dialog id=dialog></dialog>",
+    ));
+    let popup = doc.get_element_by_id("popup").unwrap();
+    let css = "#popup { width: 80px; height: 40px; padding: 0; border: 0; background: red; }";
+    let closed = build_and_layout(&doc, css, 500.0, &MockMetrics);
+    assert!(find(&closed.root, &|node| node.element == Some(popup)).is_none());
+    doc.show_popover(popup, None, PopoverMode::Auto);
+    let opened = donnatella_layout::build_and_layout_vh(&doc, css, 500.0, Some(300.0), &MockMetrics);
+    let popup_box = opened.root.children.iter().find(|node| node.element == Some(popup)).unwrap();
+    assert_eq!(popup_box.width, 80.0);
+    assert_eq!(popup_box.x, 210.0);
+    assert_eq!(popup_box.height, 40.0);
+    assert_eq!(popup_box.y, 130.0);
+    assert_eq!(popup_box.props.background, Some(donnatella_css::Color { r: 255, g: 0, b: 0, a: 1.0 }));
+    assert!(find(popup_box, &|node| node.text == "Popup").is_some());
+}

@@ -1361,6 +1361,7 @@ pub(crate) struct TableBorderStyle {
 pub(crate) enum DialogBox {
     Modeless,
     Modal,
+    Popover,
     Backdrop,
 }
 
@@ -2993,11 +2994,11 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             root.children = vec![b];
         }
     }
-    if !doc.modal_dialogs().is_empty() {
-        let mut dialogs = BTreeMap::new();
-        take_modal_boxes(doc, &mut root, &mut dialogs);
-        for &node in doc.modal_dialogs() {
-            let Some(mut dialog) = dialogs.remove(&node) else { continue };
+    if !doc.top_layer().is_empty() {
+        let mut boxes = BTreeMap::new();
+        take_top_layer_boxes(doc, &mut root, &mut boxes);
+        for &node in doc.top_layer() {
+            let Some(mut top_box) = boxes.remove(&node) else { continue };
             if let Some(style) = pseudo.get(&(node, PseudoElement::Backdrop)) {
                 if style.get("display") != Some("none") {
                     let mut backdrop = BoxNode::new(
@@ -3013,20 +3014,20 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                     root.children.push(backdrop);
                 }
             }
-            dialog.dialog_box = Some(DialogBox::Modal);
-            dialog.props.position = Position::Fixed;
-            dialog.props.z_index = Some(i32::MAX);
-            root.children.push(dialog);
+            top_box.dialog_box = Some(if doc.is_modal_dialog(node) { DialogBox::Modal } else { DialogBox::Popover });
+            top_box.props.position = Position::Fixed;
+            top_box.props.z_index = Some(i32::MAX);
+            root.children.push(top_box);
         }
     }
     BoxTree { root }
 }
 
-fn take_modal_boxes(doc: &Document, parent: &mut BoxNode, dialogs: &mut BTreeMap<NodeId, BoxNode>) {
+fn take_top_layer_boxes(doc: &Document, parent: &mut BoxNode, boxes: &mut BTreeMap<NodeId, BoxNode>) {
     for mut child in std::mem::take(&mut parent.children) {
-        take_modal_boxes(doc, &mut child, dialogs);
-        if let Some(node) = child.element.filter(|&node| child.dialog_box.is_some() && doc.is_modal_dialog(node)) {
-            dialogs.insert(node, child);
+        take_top_layer_boxes(doc, &mut child, boxes);
+        if let Some(node) = child.element.filter(|node| child.dialog_box.is_some() && doc.top_layer().contains(node)) {
+            boxes.insert(node, child);
         } else {
             parent.children.push(child);
         }
@@ -3760,7 +3761,9 @@ fn build_children_with(
                         });
                     }
                 }
-                if doc.is_html_element(child, "dialog") {
+                if doc.is_popover_open(child) {
+                    b.dialog_box = Some(DialogBox::Popover);
+                } else if doc.is_html_element(child, "dialog") {
                     b.dialog_box = Some(DialogBox::Modeless);
                 }
 

@@ -4287,3 +4287,75 @@ fn dirname_matches_pinned_wpt_input_type_matrix() {
         excluded.every(type => !data.has(type + '.dir')) && data.get('area.dir') === 'ltr';
     "#).unwrap().to_boolean());
 }
+
+#[test]
+fn popover_invokers_dispatch_cancelable_transitions_and_share_the_dialog_top_layer() {
+    let mut engine = engine_with(concat!(
+        "<button id=trigger popovertarget=popup>Show</button>",
+        "<button id=command commandfor=popup command=hide-popover>Hide</button>",
+        "<input id=opener type=button value=Open popovertargetaction=show>",
+        "<div id=popup popover><input id=inside autofocus></div><dialog id=modal></dialog>",
+    ));
+    assert!(engine.eval(r#"
+        const byId = id => document.getElementById(id);
+        const trigger = byId('trigger'), command = byId('command');
+        const popup = byId('popup'), inside = byId('inside'), modal = byId('modal');
+        const changes = [];
+        const queued = [];
+        popup.ontoggle = event => queued.push([event.oldState, event.newState, event.source.id].join(':'));
+        popup.addEventListener('beforetoggle', event => {
+            changes.push([event.oldState, event.newState, event.cancelable, event.source.id].join(':'));
+            if (changes.length === 1) event.preventDefault();
+        });
+        trigger.focus();
+        trigger.click();
+        if (popup.matches(':popover-open')) throw Error('canceled open');
+        trigger.click();
+        if (!popup.matches(':popover-open') || document.activeElement !== inside) throw Error('open with autofocus');
+        command.click();
+        if (popup.matches(':popover-open') || document.activeElement !== trigger) throw Error('close and restore');
+        changes.join(',') === 'closed:open:true:trigger,closed:open:true:trigger,open:closed:false:command'
+    "#).unwrap().to_boolean());
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval("queued.join(',') === 'closed:closed:command'").unwrap().to_boolean());
+    assert!(engine.eval(r#"
+        modal.showModal();
+        popup.popover = 'manual';
+        const opener = byId('opener');
+        opener.popoverTargetElement = popup;
+        opener.click();
+        opener.popoverTargetElement === popup && popup.matches(':popover-open') && modal.open
+    "#).unwrap().to_boolean());
+    {
+        let doc = engine.host.doc.borrow();
+        assert_eq!(doc.top_layer(), &[doc.get_element_by_id("modal").unwrap(), doc.get_element_by_id("popup").unwrap()]);
+    }
+    assert!(engine.eval("!popup.togglePopover({force: false, source: trigger}) && modal.open").unwrap().to_boolean());
+}
+
+#[test]
+fn popover_dismissal_preserves_nested_ancestors_and_manual_popups() {
+    let mut engine = engine_with(concat!(
+        "<div id=parent popover><span id=inside></span><div id=child popover></div></div>",
+        "<div id=other popover></div><div id=manual popover=manual></div>",
+    ));
+    engine.eval(r#"
+        const get = id => document.getElementById(id);
+        const parentPopup = get('parent'), childPopup = get('child'), other = get('other'), manual = get('manual');
+        const open = element => element.matches(':popover-open');
+        parentPopup.showPopover();
+        childPopup.showPopover();
+        manual.showPopover();
+        if (![parentPopup, childPopup, manual].every(open)) throw Error('nested and manual popovers');
+    "#).unwrap();
+    let inside = engine.host.doc.borrow().get_element_by_id("inside").unwrap();
+    engine.dismiss_popovers_at(Some(inside)).unwrap();
+    assert!(engine.eval("open(parentPopup) && !open(childPopup) && open(manual)").unwrap().to_boolean());
+    engine.eval("other.showPopover()").unwrap();
+    assert!(engine.eval("!open(parentPopup) && open(other) && open(manual)").unwrap().to_boolean());
+    assert!(engine.request_popover_close().unwrap());
+    assert!(!engine.request_popover_close().unwrap());
+    assert!(engine.eval("!open(other) && open(manual)").unwrap().to_boolean());
+    engine.eval("manual.remove()").unwrap();
+    assert!(engine.host.doc.borrow().top_layer().is_empty());
+}

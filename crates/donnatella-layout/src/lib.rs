@@ -63,6 +63,14 @@ dialog:modal {
     bottom: 0;
 }
 dialog::backdrop { background: rgba(0, 0, 0, 0.1); }
+[popover]:not(:popover-open):not(dialog[open]) { display: none }
+dialog:popover-open { display: block }
+[popover] {
+    position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto;
+    border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background: Canvas;
+}
+:popover-open::backdrop { position: fixed; top: 0; right: 0; bottom: 0; left: 0; pointer-events: none !important; background: transparent }
+
 details > summary:first-of-type {
     display: list-item;
     counter-increment: list-item 0;

@@ -69,6 +69,7 @@ impl Document {
     pub(crate) fn forget_open_dialog(&mut self, node: NodeId) {
         self.open_dialogs.retain(|&dialog| dialog != node);
         self.modal_dialogs.retain(|&dialog| dialog != node);
+        if !self.is_popover_open(node) { self.top_layer.retain(|&entry| entry != node); }
     }
 
     /// The top modal makes the rest of the document inert.
@@ -90,6 +91,9 @@ impl Document {
                 Err("The dialog is already open in the other mode.")
             };
         }
+        if modal && self.is_popover_open(node) {
+            return Err("An open popover cannot become a modal dialog.");
+        }
         if modal && !self.is_connected(node) {
             return Err("A modal dialog must be connected to the document.");
         }
@@ -104,6 +108,7 @@ impl Document {
         if modal {
             self.modal_dialogs.retain(|&dialog| dialog != node);
             self.modal_dialogs.push(node);
+            self.top_layer.push(node);
         }
         self.queue_toggle_task(node, false, true);
         Ok(())
@@ -141,7 +146,14 @@ impl Document {
         }
         if !self.modal_dialogs.is_empty() {
             let mut dialogs = std::mem::take(&mut self.modal_dialogs);
-            dialogs.retain(|&node| self.is_connected(node));
+            dialogs.retain(|&node| {
+                if self.is_connected(node) {
+                    true
+                } else {
+                    self.top_layer.retain(|&entry| entry != node);
+                    false
+                }
+            });
             self.modal_dialogs = dialogs;
         }
     }

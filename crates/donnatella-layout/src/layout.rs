@@ -205,7 +205,7 @@ impl<'a> Layout<'a> {
         self.measured.borrow_mut().clear();
         number_boxes(&mut tree.root, &mut 0);
         let top_layer_start = tree.root.children.iter()
-            .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Backdrop)))
+            .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Popover | DialogBox::Backdrop)))
             .unwrap_or(tree.root.children.len());
         let mut top_layer = tree.root.children.split_off(top_layer_start);
         let mut floats = Vec::new();
@@ -224,7 +224,7 @@ impl<'a> Layout<'a> {
         if !top_layer.is_empty() {
             let height = viewport_height.unwrap_or(tree.root.height);
             let mut extent = height;
-            for dialog in top_layer.iter_mut().filter(|child| child.dialog_box == Some(DialogBox::Modal)) {
+            for dialog in top_layer.iter_mut().filter(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Popover))) {
                 layout_modal_dialog(dialog, viewport_width, height, &context);
                 extent = extent.max(dialog.y + dialog.height);
             }
@@ -4869,7 +4869,7 @@ fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
         if matches!(child.props.position, Position::Absolute | Position::Fixed)
             && !matches!(
                 child.dialog_box,
-                Some(DialogBox::Modal | DialogBox::Backdrop)
+                Some(DialogBox::Modal | DialogBox::Popover | DialogBox::Backdrop)
             )
         {
             let static_position = (b.kind == BoxKind::TableCell).then_some((child.x, child.y));

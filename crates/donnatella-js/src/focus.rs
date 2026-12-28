@@ -91,7 +91,7 @@ pub(crate) fn fixup_focus(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()>
     Ok(())
 }
 
-fn visible_for_focus(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>, node: NodeId) -> bool {
+pub(crate) fn visible_for_focus(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>, node: NodeId) -> bool {
     let Some(style) = styles.get(&node) else { return false };
     !matches!(style.get("visibility"), Some("hidden" | "collapse"))
         && style.get("display") != Some("contents")

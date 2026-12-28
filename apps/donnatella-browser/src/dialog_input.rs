@@ -29,6 +29,16 @@ pub(crate) struct PointerDown {
     dialog: NodeId,
 }
 
+pub(crate) struct PopoverPointerDown {
+    navigation: u64,
+    boundary: Option<NodeId>,
+    top: NodeId,
+}
+
+fn popover_boundary(doc: &Document, hit: Option<NodeId>) -> Option<NodeId> {
+    hit.filter(|&node| doc.is_live_node(node)).and_then(|node| doc.popover_ancestor_for_target(node))
+}
+
 fn hit(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> Option<NodeId> {
     let state = page.borrow();
     let tree = state.tree.lock().unwrap();
@@ -44,7 +54,11 @@ fn dialog_ancestor(doc: &Document, hit: Option<NodeId>) -> Option<NodeId> {
 /// Remember which open dialog received the press. A modal's backdrop is
 /// outside the dialog and does not activate the content behind it.
 pub(crate) fn press(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> bool {
-    page.borrow_mut().dialog_pointer_down = None;
+    {
+        let mut state = page.borrow_mut();
+        state.dialog_pointer_down = None;
+        state.popover_pointer_down = None;
+    }
     let hit = hit(page, x, y);
     let navigation = page.borrow().navigation_seq;
     let snapshot = with_document(page, |doc| {
@@ -53,10 +67,15 @@ pub(crate) fn press(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> bool {
         let down = doc.top_open_dialog().filter(|&id| CloseRequest::OutsideClick.allowed(doc, id)).map(|dialog| {
             PointerDown { navigation, ancestor: dialog_ancestor(doc, hit), dialog }
         });
-        (inert, down)
+        let popover = doc.top_dismissible_popover().map(|top| PopoverPointerDown {
+            navigation, boundary: popover_boundary(doc, hit), top,
+        });
+        (inert, down, popover)
     });
-    if let Some((inert, down)) = snapshot {
-        page.borrow_mut().dialog_pointer_down = down;
+    if let Some((inert, down, popover)) = snapshot {
+        let mut state = page.borrow_mut();
+        state.dialog_pointer_down = down;
+        state.popover_pointer_down = popover;
         inert
     } else {
         false
@@ -64,6 +83,13 @@ pub(crate) fn press(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> bool {
 }
 
 pub(crate) fn release(page: &Rc<RefCell<PageState>>, x: f64, y: f64) {
+    let popover = page.borrow_mut().popover_pointer_down.take();
+    if let Some(down) = popover.filter(|down| down.navigation == page.borrow().navigation_seq && down.boundary != Some(down.top)) {
+        let hit = hit(page, x, y);
+        if with_document(page, |doc| popover_boundary(doc, hit) == down.boundary).unwrap_or(false) {
+            send(page, PageCmd::DismissPopovers { hit, top: down.top });
+        }
+    }
     let Some(down) = page.borrow_mut().dialog_pointer_down.take() else { return };
     if page.borrow().navigation_seq != down.navigation || down.ancestor == Some(down.dialog) {
         return;
@@ -75,8 +101,22 @@ pub(crate) fn release(page: &Rc<RefCell<PageState>>, x: f64, y: f64) {
 }
 
 pub(crate) fn escape(page: &Rc<RefCell<PageState>>) -> bool {
+    let popover = with_document(page, |doc| {
+        let popover = doc.top_dismissible_popover()?;
+        doc.top_layer().iter().rev().find(|&&node| node == popover || doc.is_modal_dialog(node))
+            .filter(|&&node| node == popover).copied()
+    }).flatten();
+    if popover.is_some_and(|node| send(page, PageCmd::ClosePopover(node))) {
+        return true;
+    }
     let Some(dialog) = with_document(page, |doc| doc.top_open_dialog()).flatten() else { return false };
     request(page, dialog, CloseRequest::Escape)
+}
+
+fn send(page: &Rc<RefCell<PageState>>, cmd: PageCmd) -> bool {
+    let state = page.borrow();
+    state.live.as_ref().is_some_and(|live| live.navigation == state.navigation_seq
+        && live.sender.send(cmd).is_ok())
 }
 
 fn request(page: &Rc<RefCell<PageState>>, dialog: NodeId, reason: CloseRequest) -> bool {
@@ -86,11 +126,7 @@ fn request(page: &Rc<RefCell<PageState>>, dialog: NodeId, reason: CloseRequest) 
     if !allowed {
         return modal;
     }
-    let sent = {
-        let state = page.borrow();
-        state.live.as_ref().is_some_and(|live| live.navigation == state.navigation_seq
-            && live.sender.send(PageCmd::RequestDialogClose(dialog, reason)).is_ok())
-    };
+    let sent = send(page, PageCmd::RequestDialogClose(dialog, reason));
     if !sent && with_document(page, |doc| page.borrow_mut().forms.close_dialog(doc, dialog, None)).unwrap_or(false) {
         rerender_page(page);
     }

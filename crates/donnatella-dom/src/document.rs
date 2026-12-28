@@ -72,6 +72,7 @@ pub struct Document {
     stylesheet_media_overrides: BTreeMap<NodeId, String>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
+    popover_target_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
     pub(crate) mutations: Option<Vec<crate::Mutation>>,
@@ -89,6 +90,8 @@ pub struct Document {
     pub(crate) pending_toggle_tasks: VecDeque<(NodeId, bool, bool)>,
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
+    pub(crate) top_layer: Vec<NodeId>,
+    pub(crate) open_popovers: Vec<crate::popover::OpenPopover>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
     pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::TextSelection>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
@@ -173,6 +176,7 @@ impl Document {
             stylesheet_media_overrides: BTreeMap::new(),
             frame_connections: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
+            popover_target_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
             mutations: None,
@@ -189,6 +193,8 @@ impl Document {
             pending_toggle_tasks: VecDeque::new(),
             open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
+            top_layer: Vec::new(),
+            open_popovers: Vec::new(),
             textarea_values: BTreeMap::new(),
             text_selections: BTreeMap::new(),
             live_input_values: BTreeMap::new(),
@@ -321,6 +327,19 @@ impl Document {
     /// Mutation generation of a button's commandfor content attribute.
     pub fn commandfor_revision(&self, node: NodeId) -> u64 {
         self.commandfor_revisions.get(&node).copied().unwrap_or_default()
+    }
+
+    pub fn popover_target_revision(&self, node: NodeId) -> u64 {
+        self.popover_target_revisions.get(&node).copied().unwrap_or_default()
+    }
+
+    fn reflected_target_changed(&mut self, node: NodeId, attribute: &str) {
+        if attribute == "commandfor" {
+            self.bump_commandfor_revision(node);
+        } else if attribute == "popovertarget" {
+            let revision = self.popover_target_revisions.entry(node).or_default();
+            *revision = revision.wrapping_add(1);
+        }
     }
 
     fn bump_commandfor_revision(&mut self, node: NodeId) {
@@ -701,6 +720,7 @@ impl Document {
             self.queue_selectedcontent_update(select);
         }
         self.remove_detached_dialogs();
+        self.remove_detached_popovers();
     }
 
     /// Remove every child as one operation, preserving each removed option's
@@ -1212,6 +1232,9 @@ impl Document {
             if let Some(revision) = source.commandfor_revisions.remove(&id) {
                 self.commandfor_revisions.insert(mapped, revision);
             }
+            if let Some(revision) = source.popover_target_revisions.remove(&id) {
+                self.popover_target_revisions.insert(mapped, revision);
+            }
             if source.text_track_nodes.remove(&id) {
                 self.text_track_nodes.insert(mapped);
             }
@@ -1237,6 +1260,8 @@ impl Document {
             assigned.retain(|node| !seen.contains(node));
         }
         source.modal_dialogs.retain(|id| !seen.contains(id));
+        source.top_layer.retain(|id| !seen.contains(id));
+        source.open_popovers.retain(|popover| !seen.contains(&popover.node));
         if source.fragment_target.is_some_and(|id| seen.contains(&id)) { source.fragment_target = None; }
         source.pending_slot_changes.retain(|id| {
             if let Some(&mapped) = nodes.get(id) {
@@ -1383,8 +1408,8 @@ impl Document {
             });
             (false, true)
         };
-        if null_namespace && name_lc == "commandfor" { self.bump_commandfor_revision(id); }
         if null_namespace {
+            self.reflected_target_changed(id, &name_lc);
             self.embedded_resource_attribute_changed(id, &name_lc);
         }
         self.update_null_namespace_attribute(id, &name_lc, replaced);
@@ -1412,7 +1437,7 @@ impl Document {
             false
         };
         if let Some(slots) = slots {
-            if name == "commandfor" { self.bump_commandfor_revision(id); }
+            self.reflected_target_changed(id, &name);
             self.embedded_resource_attribute_changed(id, &name);
             self.update_null_namespace_attribute(id, &name, replaced);
             self.finish_slot_assignment_change(slots);
@@ -1420,6 +1445,7 @@ impl Document {
     }
 
     fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool) {
+        if name_lc == "popover" { self.popover_attribute_changed(id); }
         if name_lc == "declare" && !replaced {
             self.activated_object_declarations.remove(&id);
         }
@@ -1524,8 +1550,9 @@ impl Document {
         if let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind {
             if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
                 let removed = attributes.remove(pos);
-                if removed.namespace.is_none() && removed.name == "commandfor" { self.bump_commandfor_revision(id); }
                 if removed.namespace.is_none() {
+                    self.reflected_target_changed(id, &removed.name);
+                    if removed.name == "popover" { self.popover_attribute_changed(id); }
                     self.embedded_resource_attribute_changed(id, &removed.name);
                     if removed.name == "disabled" && self.is_html_element(id, "link") {
                         self.explicitly_enabled_stylesheet_links.insert(id);

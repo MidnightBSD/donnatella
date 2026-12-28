@@ -398,7 +398,7 @@ impl JsEngine {
                     continue;
                 }
                 let identity = host.node_identity(node);
-                let source = identity.dialog_toggle_source.borrow_mut().take().map(|source| source.resolved());
+                let source = identity.toggle_source.borrow_mut().take().map(|source| source.resolved());
                 toggle_event::fire(&host, node, "toggle", (old, new, false), source.as_ref(), &mut self.ctx)?;
                 toggle_count += 1;
                 self.ctx.run_jobs()?;
@@ -1043,6 +1043,26 @@ impl JsEngine {
     /// Process a close request for a dialog after the UI checks its close policy.
     pub fn request_dialog_close(&mut self, node: NodeId) -> JsResult<bool> {
         let closed = bindings::request_dialog_close(&self.host, node, None, &mut self.ctx)?;
+        self.ctx.run_jobs()?;
+        Ok(closed)
+    }
+
+    /// Light-dismiss popovers above the popup or invoker the pointer reached.
+    pub fn dismiss_popovers_at(&mut self, hit: Option<NodeId>) -> JsResult<()> {
+        if self.host.doc.borrow().top_dismissible_popover().is_none() {
+            return Ok(());
+        }
+        let boundary = hit.and_then(|node| {
+            let doc = self.host.doc.borrow();
+            doc.is_live_node(node).then(|| doc.popover_ancestor_for_target(node)).flatten()
+        });
+        bindings::popover::dismiss(&self.host, boundary, &mut self.ctx)?;
+        self.ctx.run_jobs()
+    }
+
+    /// Handle an Escape close request on the live document.
+    pub fn request_popover_close(&mut self) -> JsResult<bool> {
+        let closed = bindings::popover::escape(&self.host, &mut self.ctx)?;
         self.ctx.run_jobs()?;
         Ok(closed)
     }

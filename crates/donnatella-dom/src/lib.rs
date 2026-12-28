@@ -21,6 +21,8 @@
 
 mod canvas;
 mod dialog;
+mod popover;
+pub use popover::PopoverMode;
 mod directionality;
 pub mod document;
 mod forms;

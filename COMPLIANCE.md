@@ -71,7 +71,7 @@ or test-run logs; git history and commit messages hold those.
 
 #### `dialog`
 - `show`/`showModal`/`close`/`requestClose`, `closedBy`, `beforetoggle`/`toggle`, modal top layer and backdrop, `method=dialog`, autofocus and focus restoration.
-- Open: scroll-aware fixed positioning, popover API, continuous animation across dump renders.
+- Open: scroll-aware fixed positioning and continuous animation across dump renders.
 
 ### Links and navigation
 
@@ -152,12 +152,13 @@ Supported:
 
 - Shadow DOM: declarative roots, `attachShadow`, named and manual slots, `slotchange`, flat-tree rendering, `:host`, `:host()`, `::slotted()`, event retargeting and `composedPath()`.
 - `moveBefore()`, `DOMParser`, `XMLSerializer`, XML creation APIs.
-- `ToggleEvent`; button `command`/`commandForElement` with dialog commands; dialog autofocus, focus delegation and focus restoration.
+- `ToggleEvent`; button `command`/`commandForElement` with dialog and popover commands; dialog autofocus, focus delegation and focus restoration.
+- HTML popover state, `:popover-open`, top-layer painting, show/hide/toggle methods, and button and input invokers. Auto and hint popovers support Escape and outside-click dismissal. Manual popovers stay open until explicitly closed.
 
 Gaps:
 
 - Shadow styling: no linked stylesheets or `@import` in shadow trees, `:host-context()` or `::part()`. Many `css-shadow` and `shadow-dom` reftests still fail.
-- No popover API or popover commands. Commands are inert in embedded documents with scripting disabled.
+- Commands and popover invokers are inert in embedded documents with scripting disabled. Popover anchor positioning and some stack, focus-order, and reentrant transition cases are incomplete.
 - Native focus and wheel events lack typed `relatedTarget`; legacy UI event initializers are missing.
 - `XMLSerializer`: no Attr nodes or legacy namespace/prefix output; quoting of attribute values follows the draft rule, which some XHTML WPT cases reject.
 

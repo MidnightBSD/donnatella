@@ -1431,6 +1431,7 @@ fn make_tab(
         range_pointer: None,
         pointer_sequence: 0,
         dialog_pointer_down: None,
+        popover_pointer_down: None,
         forms: FormState::default(),
         keyboard_tip: None,
         datalist: None,
@@ -2053,6 +2054,8 @@ enum PageCmd {
     Activate(FormState, Activation, Instant),
     PlaceCaret(FormState, NodeId, u32),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
+    DismissPopovers { hit: Option<NodeId>, top: NodeId },
+    ClosePopover(NodeId),
     ChildInteraction(child_events::Target, child_events::Action, Instant),
     NestedInteraction(child_events::NestedTarget, child_events::Action, Instant, Option<u64>),
 }
@@ -2419,7 +2422,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                             dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
                         }
-                        Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
                         #[cfg(feature = "media")]
@@ -2677,6 +2680,24 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             report_scripted_action(&engine, &script_actions, tab_id, navigation);
                             repaint |= engine.take_dirty();
                         }
+                        continue;
+                    }
+                    Ok(command @ (PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(_))) => {
+                        let top = engine.host.doc.borrow().top_dismissible_popover();
+                        match command {
+                            PageCmd::DismissPopovers { hit, top: expected } if top == Some(expected) => {
+                                let _ = engine.dismiss_popovers_at(hit);
+                            }
+                            PageCmd::ClosePopover(expected) if top == Some(expected) => {
+                                let _ = engine.request_popover_close();
+                            }
+                            _ => continue,
+                        }
+                        let _ = engine.pump_timers();
+                        *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                        report(&mut engine, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        repaint |= engine.take_dirty();
                         continue;
                     }
                     Ok(PageCmd::ChildInteraction(target, action, input_time)) => {

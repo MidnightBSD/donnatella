@@ -216,6 +216,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
     let node_proto = JsObject::from_proto_and_data(object_proto, OrdinaryObject);
     let element_proto = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     let html_element_proto = JsObject::from_proto_and_data(element_proto.clone(), OrdinaryObject);
+    super::popover::install(&html_element_proto, ctx)?;
     let character_data = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     let text = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
     let processing_instruction = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
@@ -706,6 +707,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         let prototype = &prototypes[interface as usize];
         if interface == Interface::Button {
             super::command::install(prototype, ctx)?;
+        }
+        if matches!(interface, Interface::Button | Interface::Input) {
+            super::popover::install_invoker(prototype, interface, ctx)?;
         }
         if matches!(interface, Interface::Object | Interface::Embed | Interface::IFrame | Interface::Frame) {
             super::child_document::install(prototype, interface, ctx)?;

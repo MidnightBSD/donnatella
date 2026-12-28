@@ -204,6 +204,7 @@ impl State {
                 nested_fragment,
                 caret,
             } => {
+                let _ = engine.dismiss_popovers_at(Some(hit));
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), hit) {
                     engine.notify_user_activation(input_time);
@@ -271,7 +272,7 @@ impl State {
                     .dispatch_modified_keyboard_event(node, UiEvent::cancelable("keydown"), &name, shift, control)
                     .unwrap_or(false);
                 self.sync_script_values(engine);
-                let effect = if canceled {
+                let effect = if canceled || (key == Key::Escape && engine.request_popover_close().unwrap_or(false)) {
                     Effect::None
                 } else if !shift && !control && matches!(key, Key::Down | Key::Up)
                     && engine.focused_node() == Some(node)

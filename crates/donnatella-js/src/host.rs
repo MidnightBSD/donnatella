@@ -158,6 +158,9 @@ pub struct DomHost {
     pub(crate) focus_sequence: Cell<u64>,
     #[unsafe_ignore_trace]
     pub(crate) focus_before_dialog: RefCell<HashMap<NodeId, Option<NodeId>>>,
+    #[unsafe_ignore_trace]
+    pub(crate) focus_before_popover: RefCell<HashMap<NodeId, NodeId>>,
+    pub(crate) changing_popover: Cell<bool>,
     pub(crate) animation_frames: GcRefCell<Vec<(u64, JsValue)>>,
     #[unsafe_ignore_trace]
     pub(crate) time_origin: Instant,
@@ -386,6 +389,8 @@ impl DomHost {
             focused: Cell::new(None),
             focus_sequence: Cell::new(0),
             focus_before_dialog: RefCell::new(HashMap::new()),
+            focus_before_popover: RefCell::new(HashMap::new()),
+            changing_popover: Cell::new(false),
             animation_frames: GcRefCell::new(Vec::new()),
             time_origin: Instant::now(),
             dirty: Cell::new(false),
