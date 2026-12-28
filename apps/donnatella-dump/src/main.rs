@@ -132,6 +132,16 @@ impl Frames {
                 tokens.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(flag))
             });
             let (scripting, opaque) = (permits("allow-scripts"), !permits("allow-same-origin"));
+            // an earlier frame's `load` may have changed this one: the next
+            // pass loads what it has now, rather than firing for what it had
+            let changed = {
+                let doc = engine.host.doc.borrow();
+                doc.get_attribute(node, "src") != src.as_deref()
+                    || doc.get_attribute(node, "srcdoc") != frame.3.as_deref()
+            };
+            if changed {
+                continue;
+            }
             // a page that keeps adding frames must still end
             if self.seen.len() >= 64 || !self.seen.insert(frame.clone()) {
                 continue;
