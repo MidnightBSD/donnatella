@@ -432,7 +432,7 @@ impl NestedNavigation {
                     }
                 }
             }
-            if let Some(edit) = navigation.output.edits.last() {
+            if let Some((edit, _)) = navigation.output.edits.last() {
                 if let Some(child) = children.slots.get_mut(&node) {
                     child.committed_url.clone_from(&edit.url);
                 }
@@ -448,7 +448,11 @@ impl NestedNavigation {
                 continue;
             };
             let node = destination;
-            self.history.save_viewport_offset(node, children.slots[&node].viewport_offset);
+            let child = children.slots.get_mut(&node).expect("validated navigation destination");
+            self.history.save_viewport_offset(node, child.viewport_offset);
+            if let Some(regions) = child.history_regions(agent.as_deref_mut()) {
+                self.history.save_element_scroll(node, regions);
+            }
             match request {
                 NavigationRequest::Reload => {
                     let Some((_, current, _)) = self.history.traversal(node, 0) else {
@@ -496,6 +500,7 @@ impl NestedNavigation {
                             destination_token,
                             url,
                             false,
+                            None,
                             agent.as_deref_mut(),
                         );
                         changed |= !same_url || activated;
@@ -540,8 +545,9 @@ impl NestedNavigation {
                             children,
                             node,
                             destination_token,
-                            entry.url,
+                            entry.url.clone(),
                             true,
+                            entry.restored_regions(),
                             agent.as_deref_mut(),
                         );
                         if let Some(child) = children.slots.get_mut(&node) {
@@ -617,6 +623,11 @@ impl NestedNavigation {
                 embedded::load_nested_post_response(document, security_url, kind, &response)
             {
                 self.history.save_viewport_offset(result.node, viewport_offset);
+                if let Some(regions) = children.slots.get_mut(&result.node)
+                    .and_then(|child| child.history_regions(agent.as_deref_mut()))
+                {
+                    self.history.save_element_scroll(result.node, regions);
+                }
                 self.begin_document(result.node, Update::Push, entry);
                 changed = true;
             }
@@ -636,6 +647,7 @@ impl NestedNavigation {
         token: &Arc<()>,
         url: String,
         traversal: bool,
+        restored_regions: Option<Arc<crate::history_regions::ScrollRegions>>,
         agent: Option<&mut JsEngine>,
     ) -> bool {
         let Some(child) = children.slots.get_mut(&node) else {
@@ -653,6 +665,7 @@ impl NestedNavigation {
                 traversal,
                 new_document: false,
                 update_fragment_target,
+                restored_regions,
             },
             agent,
         );
@@ -683,6 +696,7 @@ pub(crate) fn reload_entry(
     )
     .map(|mut entry| {
         entry.viewport_offset = current.viewport_offset;
+        entry.element_scroll = current.element_scroll;
         entry
     })
 }

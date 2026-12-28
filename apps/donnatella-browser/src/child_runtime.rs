@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, HistoryScrollRestoration, InitialFrame, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
+use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryPosition, HistoryScrollRestoration, InitialFrame, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, ObjectSource};
@@ -117,6 +117,7 @@ struct Child {
     embedded_objects: ChildDocuments,
     nested_navigation: nested_navigation::NestedNavigation,
     viewport_offset: Option<[f64; 2]>,
+    pending_regions: Option<Arc<crate::history_regions::ScrollRegions>>,
     nested_responses: embedded::NestedResponseCache,
     nested_iframes: crate::nested_iframes::NestedIframes,
     image_cache: HashMap<String, Option<DecodedImageResource>>,
@@ -183,7 +184,7 @@ pub(crate) struct ParentPost {
 }
 
 pub(crate) struct HistoryOutput {
-    pub(crate) edits: Vec<HistoryEdit>,
+    pub(crate) edits: Vec<child_history::ScriptEdit>,
     pub(crate) scroll_updates: Vec<(usize, HistoryScrollRestoration)>,
     pub(crate) request: Option<NavigationRequest>,
     pub(crate) refresh_referrer: Option<RefreshReferrer>,
@@ -475,6 +476,10 @@ impl Child {
             static_refresh.document_loaded();
             ChildDocument::Static(document)
         };
+        let pending_regions = match source {
+            Source::History(entry) if history.scroll_restoration == HistoryScrollRestoration::Auto => entry.element_scroll.clone(),
+            _ => None,
+        };
         let viewport_offset = match source {
             Source::History(entry) if history.scroll_restoration == HistoryScrollRestoration::Auto => entry.viewport_offset,
             _ => None,
@@ -502,6 +507,7 @@ impl Child {
             },
             nested_navigation: nested_navigation::NestedNavigation::default(),
             viewport_offset,
+            pending_regions,
             nested_responses: embedded::NestedResponseCache::default(),
             nested_iframes: crate::nested_iframes::NestedIframes::default(),
             image_cache,
@@ -563,7 +569,13 @@ impl Child {
                 refresh_referrer = Some(RefreshReferrer::capture(&engine.host.doc.borrow(), self.scripts.opaque_origin));
             }
             (
-                engine.take_history_edits(),
+                engine.take_history_edits().into_iter().map(|mut edit| {
+                    let offsets = std::mem::take(&mut edit.element_scroll);
+                    let regions = crate::history_regions::ScrollRegions::capture_child(
+                        &self.token, &engine.host.doc.borrow(), offsets,
+                    );
+                    (edit, Arc::new(regions))
+                }).collect(),
                 engine.take_history_scroll_updates(),
                 navigation.or_else(|| engine.take_due_refresh()
                     .map(|url| {
@@ -588,7 +600,7 @@ impl Child {
             }),
             None,
         ));
-        if let Some(edit) = edits.last() {
+        if let Some((edit, _)) = edits.last() {
             self.committed_url = edit.url.clone();
         }
         let request = request.filter(|request| match request {
@@ -596,6 +608,15 @@ impl Child {
             NavigationRequest::Traverse(_) | NavigationRequest::Reload => true,
         });
         HistoryOutput { edits, scroll_updates, request, refresh_referrer, action: self.events.script_actions.take().or(picker), validation_snapshot, parent_post }
+    }
+
+    fn history_regions(&mut self, agent: Option<&mut JsEngine>) -> Option<Arc<crate::history_regions::ScrollRegions>> {
+        self.document.with_engine(agent, |engine| {
+            let offsets = engine.history_element_scroll();
+            Arc::new(crate::history_regions::ScrollRegions::capture_child(
+                &self.token, &engine.host.doc.borrow(), offsets,
+            ))
+        })
     }
 
     fn snapshot(
@@ -988,6 +1009,16 @@ impl ChildDocuments {
                 if change.traversal {
                     let _ = engine.dispatch_popstate();
                 }
+                if let Some(regions) = &change.restored_regions {
+                    if engine.history_scroll_restoration() == Some(HistoryScrollRestoration::Auto) {
+                        let offsets = regions.resolve_child(token, &engine.host.doc.borrow());
+                        engine.restore_history_element_scroll(offsets);
+                    } else {
+                        // The native same-document preview used the saved mode.
+                        // Repaint if a popstate handler opted out of restoration.
+                        engine.host.mark_dirty();
+                    }
+                }
                 if !change.new_document && fragment(&old_url) != fragment(new_url) {
                     let _ = engine.dispatch_hashchange(&old_url, new_url);
                 }
@@ -1262,7 +1293,7 @@ impl ChildDocuments {
             });
             (css, images, viewport_scroll, elements, engine.navigation_initiator())
         });
-        let (css, images_from_script, viewport_scroll, elements, initiator) = script.map_or_else(
+        let (css, images_from_script, viewport_scroll, mut elements, initiator) = script.map_or_else(
             || (None, None, None, HashMap::new(), None),
             |(css, images, viewport_scroll, elements, initiator)| {
                 (Some(css), images, viewport_scroll, elements, Some(initiator))
@@ -1289,6 +1320,14 @@ impl ChildDocuments {
         } else {
             None
         };
+        let restored_regions = child.pending_regions.take().map(|regions| {
+            regions.resolve_child(&child.token, &document)
+        });
+        if let Some(restored) = &restored_regions {
+            for (&node, &offset) in restored {
+                elements.entry(node).or_insert(offset);
+            }
+        }
         let restored_offset = child.viewport_offset.filter(|_| presented_offset.is_none());
         let scroll = embedded::EmbeddedScroll {
             elements,
@@ -1446,6 +1485,11 @@ impl ChildDocuments {
             } else {
                 false
             };
+            if let Some(restored) = restored_regions {
+                engine.sync_element_scroll(restored.keys().filter_map(|node| {
+                    snapshot.paint.element_scroll.get(node).map(|&offset| (*node, offset))
+                }).collect());
+            }
             if viewport_scroll.is_some() || restored_offset.is_some() || child.key.nested_context {
                 engine.sync_viewport_scroll(
                     snapshot.viewport_offset(), viewport_scroll.map(|request| request.revision),
@@ -1495,6 +1539,7 @@ impl ChildDocuments {
             url: child.committed_url.clone(),
             state: None,
             viewport_offset: child.viewport_offset,
+            element_scroll: None,
             scroll_restoration: HistoryScrollRestoration::Auto,
         });
         Some((snapshot, dirty))
@@ -1588,6 +1633,7 @@ mod tests {
                 url: "https://example.test/child#target".into(),
                 position: HistoryPosition { length: 2, index: 1, state: None, ..Default::default() },
                 traversal: false, new_document: false, update_fragment_target: true,
+                restored_regions: None,
             };
             assert!(children.commit_fragment(1, &token, change(), None));
             let activated = render(&mut children);
@@ -1626,7 +1672,7 @@ mod tests {
             .eval("window.onhashchange = () => document.getElementById('target').remove()").unwrap();
         let change = child_history::Commit { url: "https://example.test/child#target".into(),
             position: HistoryPosition { length: 2, index: 1, state: None, ..Default::default() }, traversal: false,
-            new_document: false, update_fragment_target: true };
+            new_document: false, update_fragment_target: true, restored_regions: None };
         assert!(children.commit_fragment(1, &token, change, None));
         let after = render(&mut children);
         assert!(after.document.get_element_by_id("target").is_none());
@@ -2386,6 +2432,46 @@ mod tests {
     }
 
     #[test]
+    fn reloaded_child_scroll_regions_match_verified_locators_and_keep_startup_offsets() {
+        let parent = donnatella_html::parse("<iframe id=child></iframe>");
+        let node = parent.get_element_by_id("child").unwrap();
+        let host = crate::frames::InlineTarget::from_document(&parent, node).unwrap();
+        let url = "https://example.test/parent";
+        let markup = "<style>.port { width: 70px; height: 50px; overflow:scroll } .content { width:300px;height:400px }</style>
+            <div class=port id=restored><div class=content></div></div>
+            <div class=port id=scripted><div class=content></div></div>
+            <script>if (history.state) document.getElementById('scripted').scrollTop = 33;</script>";
+        let mut children = ChildDocuments::default();
+        let render = |children: &mut ChildDocuments, epoch| children.render(
+            node, epoch, Source::Inline { markup, inherited_base: url }, url, None,
+            ScriptSettings::for_frame(true, None), [180, 130], (None, None), &|_| None, &|_| None,
+        ).unwrap();
+        let initial = render(&mut children, 0);
+        let token = initial.document_token.clone();
+        let mut history = child_history::Histories::default();
+        let mut entry = initial.history_entry.unwrap();
+        let engine = children.slots.get_mut(&node).unwrap().document.engine_mut().unwrap();
+        engine.eval("history.replaceState({ reload: true }, '');").unwrap();
+        entry.state = Some(engine.take_history_edits().pop().unwrap().state);
+        let restored = initial.document.get_element_by_id("restored").unwrap();
+        let scripted = initial.document.get_element_by_id("scripted").unwrap();
+        entry.element_scroll = Some(Arc::new(crate::history_regions::ScrollRegions::capture_child(
+            &token, &initial.document, [(restored, [999., 999.]), (scripted, [0., 240.])],
+        )));
+        history.publish_entry(node, host, &entry);
+        history.begin_document(node, child_history::Update::Reload, Some(entry), None);
+        children.set_history(history.render_snapshot(), &parent);
+        let child = render(&mut children, 1);
+        assert!(!Arc::ptr_eq(&child.document_token, &token));
+        assert_eq!(child.paint.element_scroll[&restored], [230., 350.]);
+        assert_eq!(child.paint.element_scroll[&scripted], [0., 33.]);
+        let engine = children.slots.get_mut(&node).unwrap().document.engine_mut().unwrap();
+        assert!(engine.eval(
+            "document.getElementById('restored').scrollTop === 350 && document.getElementById('scripted').scrollTop === 33",
+        ).unwrap().to_boolean());
+    }
+
+    #[test]
     fn navigation_waits_for_its_child_and_fragment_commits_use_the_runtime_token() {
         let mut children = ChildDocuments::default();
         let scripting = ScriptSettings {
@@ -2437,6 +2523,7 @@ mod tests {
             new_document: false,
             traversal: false,
             update_fragment_target: true,
+            restored_regions: None,
         };
         let token = render(&mut children, 0);
         assert!(children.take_navigations(|_, _| false, None).is_empty());
@@ -2599,7 +2686,12 @@ mod tests {
         } else {
             "history.replaceState({value: 1}, '')"
         }).unwrap();
-        for edit in engine.take_history_edits() { state.history.edit(node, edit); }
+        for mut edit in engine.take_history_edits() {
+            let regions = crate::history_regions::ScrollRegions::capture_child(
+                &token, &engine.host.doc.borrow(), std::mem::take(&mut edit.element_scroll),
+            );
+            state.history.edit(node, (edit, Arc::new(regions)));
+        }
         assert!(state.history.position(node).state.is_some());
         state.content.push(first.into_frame(crate::frames::FrameSlot {
             node, name: None, src: None, bounds: [0., 0., 120., 80.],

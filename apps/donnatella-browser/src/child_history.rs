@@ -6,7 +6,9 @@ use std::sync::Arc;
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState, NavigationInitiator};
 
-use crate::frames::{FrameContent, InlinePosts, InlineTarget};
+use crate::{frames::{FrameContent, InlinePosts, InlineTarget}, history_regions::ScrollRegions};
+
+pub(crate) type ScriptEdit = (HistoryEdit, Arc<ScrollRegions>);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Update {
@@ -35,6 +37,7 @@ pub(crate) struct Entry {
     pub url: String,
     pub state: Option<HistoryState>,
     pub viewport_offset: Option<[f64; 2]>,
+    pub element_scroll: Option<Arc<ScrollRegions>>,
     pub scroll_restoration: HistoryScrollRestoration,
 }
 
@@ -42,6 +45,14 @@ impl Entry {
     pub fn restored_viewport(&self) -> Option<[f64; 2]> {
         (self.scroll_restoration == HistoryScrollRestoration::Auto)
             .then_some(self.viewport_offset).flatten()
+    }
+
+    pub fn restored_regions(&self) -> Option<Arc<ScrollRegions>> {
+        if self.scroll_restoration == HistoryScrollRestoration::Auto {
+            self.element_scroll.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -60,6 +71,7 @@ pub(crate) struct Commit {
     pub traversal: bool,
     pub new_document: bool,
     pub update_fragment_target: bool,
+    pub restored_regions: Option<Arc<ScrollRegions>>,
 }
 
 struct Timeline {
@@ -105,7 +117,8 @@ impl Timeline {
                 }
                 let current = &self.entries[self.current];
                 self.entries[self.current] = Entry {
-                    state: current.state.clone(), scroll_restoration: current.scroll_restoration, ..entry
+                    state: current.state.clone(), element_scroll: current.element_scroll.clone(),
+                    scroll_restoration: current.scroll_restoration, ..entry
                 };
             }
         }
@@ -160,6 +173,7 @@ impl Histories {
                 traversal: true,
                 new_document: true,
                 update_fragment_target: false,
+                restored_regions: None,
             });
         }
         self.slots.insert(node, Timeline {
@@ -227,6 +241,7 @@ impl Histories {
             url,
             state: None,
             viewport_offset: None,
+            element_scroll: current.element_scroll.clone(),
             scroll_restoration: current.scroll_restoration,
         };
         timeline.update(entry, update);
@@ -235,6 +250,12 @@ impl Histories {
     pub fn save_viewport_offset(&mut self, node: NodeId, offset: Option<[f64; 2]>) {
         if let Some(timeline) = self.slots.get_mut(&node) {
             timeline.entries[timeline.current].viewport_offset = offset;
+        }
+    }
+
+    pub fn save_element_scroll(&mut self, node: NodeId, regions: Arc<ScrollRegions>) {
+        if let Some(timeline) = self.slots.get_mut(&node) {
+            timeline.entries[timeline.current].element_scroll = Some(regions);
         }
     }
 
@@ -269,17 +290,19 @@ impl Histories {
         )
     }
 
-    pub fn edit(&mut self, node: NodeId, edit: HistoryEdit) {
+    pub fn edit(&mut self, node: NodeId, (edit, regions): ScriptEdit) {
         let Some(timeline) = self.slots.get_mut(&node) else {
             return;
         };
         let current = &mut timeline.entries[timeline.current];
         current.viewport_offset = Some(edit.viewport_offset);
+        current.element_scroll = Some(regions.clone());
         let entry = Entry {
             response: current.response.clone(),
             url: edit.url,
             state: Some(edit.state),
             viewport_offset: Some(edit.viewport_offset),
+            element_scroll: Some(regions),
             scroll_restoration: edit.scroll_restoration.unwrap_or(current.scroll_restoration),
         };
         timeline.update(

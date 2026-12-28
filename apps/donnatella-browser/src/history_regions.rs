@@ -1,14 +1,19 @@
-//! Scroll positions within the top-level document's CSS scroll regions.
+//! Scroll positions within a document's CSS scroll regions.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use donnatella_dom::{Document, Namespace, NodeId};
 
 use crate::form_state::{NodePath, node_path, path_to_node};
 
 pub(crate) struct ScrollRegions {
-    navigation: u64,
+    identity: DocumentIdentity,
     regions: Vec<Region>,
+}
+
+enum DocumentIdentity {
+    Tab(u64),
+    Child(Arc<()>),
 }
 
 struct Region {
@@ -23,6 +28,22 @@ struct Region {
 impl ScrollRegions {
     pub(crate) fn capture(
         navigation: u64,
+        doc: &Document,
+        offsets: impl IntoIterator<Item = (NodeId, [f64; 2])>,
+    ) -> Self {
+        Self::capture_with_identity(DocumentIdentity::Tab(navigation), doc, offsets)
+    }
+
+    pub(crate) fn capture_child(
+        token: &Arc<()>,
+        doc: &Document,
+        offsets: impl IntoIterator<Item = (NodeId, [f64; 2])>,
+    ) -> Self {
+        Self::capture_with_identity(DocumentIdentity::Child(token.clone()), doc, offsets)
+    }
+
+    fn capture_with_identity(
+        identity: DocumentIdentity,
         doc: &Document,
         offsets: impl IntoIterator<Item = (NodeId, [f64; 2])>,
     ) -> Self {
@@ -50,17 +71,22 @@ impl ScrollRegions {
                 })
             })
             .collect();
-        Self {
-            navigation,
-            regions,
-        }
+        Self { identity, regions }
     }
 
     pub(crate) fn resolve(&self, navigation: u64, doc: &Document) -> HashMap<NodeId, [f64; 2]> {
+        self.resolve_regions(matches!(self.identity, DocumentIdentity::Tab(saved) if navigation == saved), doc)
+    }
+
+    pub(crate) fn resolve_child(&self, token: &Arc<()>, doc: &Document) -> HashMap<NodeId, [f64; 2]> {
+        self.resolve_regions(matches!(&self.identity, DocumentIdentity::Child(saved) if Arc::ptr_eq(token, saved)), doc)
+    }
+
+    fn resolve_regions(&self, same_document: bool, doc: &Document) -> HashMap<NodeId, [f64; 2]> {
         self.regions
             .iter()
             .filter_map(|region| {
-                let node = if navigation == self.navigation {
+                let node = if same_document {
                     // A detached node can be replaced at the identical DOM path.
                     doc.is_connected(region.node).then_some(region.node)
                 } else {
@@ -89,6 +115,22 @@ impl ScrollRegions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_tokens_distinguish_reloaded_regions_from_live_replacements() {
+        let markup = "<div id=region></div>";
+        let mut doc = donnatella_html::parse(markup);
+        let token = Arc::new(());
+        let original = doc.get_element_by_id("region").unwrap();
+        let saved = ScrollRegions::capture_child(&token, &doc, [(original, [40., 150.])]);
+        let body = doc.body().unwrap();
+        doc.remove_child(body, original);
+        let replacement = doc.create_element("div", Namespace::Html);
+        doc.set_attribute(replacement, "id", "region");
+        doc.append_child(body, replacement);
+        assert!(saved.resolve_child(&token, &doc).is_empty());
+        assert_eq!(saved.resolve_child(&Arc::new(()), &doc), HashMap::from([(replacement, [40., 150.])]));
+    }
 
     #[test]
     fn resolves_live_identity_and_reloaded_regions_without_crossing_embeds() {

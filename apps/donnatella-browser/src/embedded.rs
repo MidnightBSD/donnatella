@@ -320,7 +320,7 @@ impl EmbeddedDocument {
         self.url = url.to_owned();
         self.document.set_url(Some(url.to_owned()));
         let fragment = url.split_once('#').map_or("", |(_, fragment)| fragment);
-        let tree = self.paint.layout(&self.document, metrics);
+        let (tree, _) = self.paint.layout(&self.document, None, metrics);
         let extent = ChildPaint::extent(&tree);
         let y = crate::fragment::scroll_y(&self.document, &tree.root, fragment).unwrap_or(0.0);
         let offset = self.paint.constrain_to([self.offset[0], y], extent);
@@ -934,7 +934,7 @@ fn paint_embedded_document_bounded(
     if let Some(standby) = &standby_document {
         standby.retarget_boxes(&mut tree);
     }
-    donnatella_layout::apply_scroll_offsets(&mut tree, &scroll.elements);
+    let element_scroll = layout_child_scrollports(&mut tree, &scroll.elements);
     let mut paint = ChildPaint {
         viewport: [width, height],
         extent: ChildPaint::extent(&tree),
@@ -946,7 +946,7 @@ fn paint_embedded_document_bounded(
         unavailable,
         loaded_objects,
         object_images,
-        element_scroll: scroll.elements,
+        element_scroll,
         viewport_scroll_requested: scroll.viewport.is_some(),
         lazy_images: crate::lazy_images::LazyImages {
             deferred: crate::lazy_images::laid_out_loads(&tree.root, &mut deferred),
@@ -1187,6 +1187,13 @@ pub(crate) fn nested_iframe_bounds(root: &donnatella_layout::BoxNode, node: Node
     root.children.iter().find_map(|child| nested_iframe_bounds(child, node))
 }
 
+fn layout_child_scrollports(
+    tree: &mut BoxTree, offsets: &HashMap<NodeId, [f64; 2]>,
+) -> HashMap<NodeId, [f64; 2]> {
+    donnatella_layout::apply_scroll_offsets(tree, offsets)
+        .into_iter().map(|(node, port)| (node, port.offset)).collect()
+}
+
 /// Retained layout resources for repainting a child without loading it again.
 pub(crate) struct ChildPaint {
     viewport: [u32; 2],
@@ -1201,7 +1208,7 @@ pub(crate) struct ChildPaint {
     object_images: HashSet<NodeId>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,
-    element_scroll: HashMap<NodeId, [f64; 2]>,
+    pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
     pub(crate) viewport_scroll_requested: bool,
 }
 
@@ -1214,7 +1221,12 @@ impl ChildPaint {
         self.extent
     }
 
-    pub(crate) fn layout(&self, doc: &Document, metrics: &PangoMetrics) -> BoxTree {
+    pub(crate) fn layout(
+        &self,
+        doc: &Document,
+        restored: Option<HashMap<NodeId, [f64; 2]>>,
+        metrics: &PangoMetrics,
+    ) -> (BoxTree, HashMap<NodeId, [f64; 2]>) {
         let [width, height] = self.viewport.map(f64::from);
         let styles = donnatella_layout::style_page_for_layout(doc, &self.css, width, Some(height), metrics);
         let markers = self.markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
@@ -1226,8 +1238,13 @@ impl ChildPaint {
             object_images: &self.object_images,
         });
         donnatella_layout::Layout::new(metrics).run_with_viewport(&mut tree, width, Some(height));
-        donnatella_layout::apply_scroll_offsets(&mut tree, &self.element_scroll);
-        tree
+        let offsets = restored.map(|restored| {
+            let mut offsets = self.element_scroll.clone();
+            offsets.extend(restored);
+            offsets
+        });
+        let positions = layout_child_scrollports(&mut tree, offsets.as_ref().unwrap_or(&self.element_scroll));
+        (tree, positions)
     }
 
     pub(crate) fn extent(tree: &BoxTree) -> [f64; 2] {
@@ -1997,7 +2014,7 @@ pub(crate) fn load_nested_navigation(
         initial_blank: false,
         navigation_image: source.navigation_image.clone(),
     });
-    Some(child_history::Entry { response, url, state: None, viewport_offset: None, scroll_restoration: Default::default() })
+    Some(child_history::Entry { response, url, state: None, viewport_offset: None, element_scroll: None, scroll_restoration: Default::default() })
 }
 
 /// Parse a completed POST response without reissuing its request.
@@ -2021,7 +2038,7 @@ pub(crate) fn load_nested_post_response(
         initial_blank: false,
         navigation_image: source.navigation_image.clone(),
     });
-    Some(child_history::Entry { response, url, state: None, viewport_offset: None, scroll_restoration: Default::default() })
+    Some(child_history::Entry { response, url, state: None, viewport_offset: None, element_scroll: None, scroll_restoration: Default::default() })
 }
 
 fn is_object_document(mime: &str) -> bool {
@@ -3340,6 +3357,7 @@ mod object_tests {
             url: format!("{url}#receipt"),
             state: None,
             viewport_offset: None,
+            element_scroll: None,
             scroll_restoration: Default::default(),
         };
         let history = HashMap::from([(node, child_history::RenderHistory {

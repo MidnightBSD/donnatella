@@ -978,8 +978,8 @@ impl FrameState {
         std::mem::take(&mut self.rendered_history)
     }
 
-    pub(crate) fn apply_history_edits(&mut self, node: NodeId, edits: Vec<donnatella_js::HistoryEdit>) {
-        let Some(url) = edits.last().map(|edit| edit.url.clone()) else { return };
+    pub(crate) fn apply_history_edits(&mut self, node: NodeId, edits: Vec<crate::child_history::ScriptEdit>) {
+        let Some(url) = edits.last().map(|(edit, _)| edit.url.clone()) else { return };
         for edit in edits { self.history.edit(node, edit); }
         let Some(frame) = self.child_mut(node) else { return };
         frame.document.url = Some(url.clone());
@@ -1065,8 +1065,9 @@ impl FrameState {
     }
 
     pub(crate) fn commit_reload(&mut self, node: NodeId, mut entry: crate::child_history::Entry) {
-        if let Some(offset) = self.presented_viewport_offset(node) {
-            entry.viewport_offset = Some(offset);
+        if let Some(frame) = self.presented_child(node) {
+            entry.viewport_offset = Some(frame.offset);
+            entry.element_scroll = Some(frame.history_regions());
         }
         self.inline_posts.clear_frame(node);
         self.history.begin_document(node, crate::child_history::Update::Reload, Some(entry), None);
@@ -1080,18 +1081,19 @@ impl FrameState {
         Some(receipt)
     }
 
-    fn presented_viewport_offset(&self, node: NodeId) -> Option<[f64; 2]> {
-        self.child(node).filter(|frame| self.child_was_presented(frame)).map(|frame| frame.offset)
+    fn presented_child(&self, node: NodeId) -> Option<&FrameContent> {
+        self.child(node).filter(|frame| self.child_was_presented(frame))
     }
 
-    pub(crate) fn save_presented_viewport(&mut self, node: NodeId) {
-        if let Some(offset) = self.presented_viewport_offset(node) {
+    pub(crate) fn save_presented_scroll(&mut self, node: NodeId) {
+        if let Some((offset, regions)) = self.presented_child(node).map(|frame| (frame.offset, frame.history_regions())) {
             self.history.save_viewport_offset(node, Some(offset));
+            self.history.save_element_scroll(node, regions);
         }
     }
 
     pub(crate) fn reset_scroll(&mut self, node: NodeId) {
-        self.save_presented_viewport(node);
+        self.save_presented_scroll(node);
         *self.child_epochs.entry(node).or_default() += 1;
         self.reset_on_render.insert(node);
         self.pending_fragments.remove(&node);
@@ -1313,6 +1315,7 @@ pub(crate) struct FormPaint {
     pub(crate) blink_image: Option<donnatella_render::Image>,
     offset: [f64; 2],
     extent: [f64; 2],
+    element_scroll: HashMap<NodeId, [f64; 2]>,
 }
 
 impl FrameContent {
@@ -1566,13 +1569,19 @@ impl FrameContent {
         ])
     }
 
+    fn history_regions(&self) -> Arc<crate::history_regions::ScrollRegions> {
+        Arc::new(crate::history_regions::ScrollRegions::capture_child(
+            &self.document_token, &self.document, self.paint.element_scroll.iter().map(|(&node, &offset)| (node, offset)),
+        ))
+    }
+
     pub(crate) fn paint_controls(&self, metrics: &donnatella_render::PangoMetrics) -> Option<FormPaint> {
-        self.paint_document(self.document.clone(), None, None, metrics)
+        self.paint_document(self.document.clone(), None, None, None, metrics)
     }
 
     #[cfg(test)]
     pub(crate) fn paint_fragment(&self, url: String, metrics: &donnatella_render::PangoMetrics) -> Option<(Document, FormPaint)> {
-        self.paint_history_url(url, true, None, metrics)
+        self.paint_history_url(url, true, None, None, metrics)
     }
 
     pub(crate) fn paint_history_url(
@@ -1580,6 +1589,7 @@ impl FrameContent {
         url: String,
         update_fragment_target: bool,
         restored_offset: Option<[f64; 2]>,
+        restored_regions: Option<&crate::history_regions::ScrollRegions>,
         metrics: &donnatella_render::PangoMetrics,
     ) -> Option<(Document, FormPaint)> {
         let mut document = self.document.clone();
@@ -1590,7 +1600,7 @@ impl FrameContent {
             document.url = Some(url);
             None
         };
-        let paint = self.paint_document(document.clone(), fragment, restored_offset, metrics)?;
+        let paint = self.paint_document(document.clone(), fragment, restored_offset, restored_regions, metrics)?;
         Some((document, paint))
     }
 
@@ -1599,6 +1609,7 @@ impl FrameContent {
         mut doc: Document,
         fragment: Option<&str>,
         restored_offset: Option<[f64; 2]>,
+        restored_regions: Option<&crate::history_regions::ScrollRegions>,
         metrics: &donnatella_render::PangoMetrics,
     ) -> Option<FormPaint> {
         self.forms.apply_to_snapshot(&mut doc, self.scripted);
@@ -1606,7 +1617,8 @@ impl FrameContent {
             self.forms.apply_selected_files(&mut doc);
         }
         self.forms.apply_output_resets(&mut doc);
-        let tree = self.paint.layout(&doc, metrics);
+        let restored = restored_regions.map(|regions| regions.resolve_child(&self.document_token, &doc));
+        let (tree, element_scroll) = self.paint.layout(&doc, restored, metrics);
         let extent = crate::embedded::ChildPaint::extent(&tree);
         let offset = restored_offset.unwrap_or_else(|| {
             let mut offset = self.offset;
@@ -1619,7 +1631,7 @@ impl FrameContent {
         let image = self.paint.render(&tree, offset, metrics)?;
         let blink_image = self.paint.render_blink_phase(&doc, &tree, &self.nested, offset, metrics);
         let targets = child_focus_targets(&doc, &tree);
-        Some(FormPaint { tree, targets, image, blink_image, offset, extent })
+        Some(FormPaint { tree, targets, image, blink_image, offset, extent, element_scroll })
     }
 
     pub(crate) fn install_form_paint(&mut self, paint: FormPaint) {
@@ -1628,6 +1640,7 @@ impl FrameContent {
         self.image = paint.image;
         self.offset = paint.offset;
         self.paint.set_extent(paint.extent);
+        self.paint.element_scroll = paint.element_scroll;
     }
 
     pub(crate) fn restore_child_state(&mut self, snapshots: &ChildSnapshots, metrics: &donnatella_render::PangoMetrics) {
@@ -1910,7 +1923,7 @@ mod navigation_tests {
 
         let unpresented = render(&mut children, 1).into_frame(slot.clone());
         state.content[0] = unpresented;
-        state.save_presented_viewport(node);
+        state.save_presented_scroll(node);
         assert_eq!(state.history.entry_at(node, 0).unwrap().viewport_offset, Some([24., 500.]));
 
         let (_, restored, _) = state.history.traversal(node, 0).unwrap();

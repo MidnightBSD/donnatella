@@ -477,21 +477,25 @@ pub(crate) fn repaint_fragments(
             continue;
         }
         let traversal = matches!(update, crate::child_history::Update::Traverse(_));
-        let restored_offset = match update {
-            crate::child_history::Update::Traverse(index) => state.history.entry_at(node, index).and_then(|entry| {
-                if entry.scroll_restoration == donnatella_js::HistoryScrollRestoration::Manual {
-                    state.child(node).map(|frame| frame.offset)
-                } else {
-                    entry.restored_viewport()
-                }
-            }),
+        let destination = match update {
+            crate::child_history::Update::Traverse(index) => state.history.entry_at(node, index),
             _ => None,
         };
+        let restored_regions = destination.and_then(crate::child_history::Entry::restored_regions);
+        let restored_offset = destination.and_then(|entry| {
+            if entry.scroll_restoration == donnatella_js::HistoryScrollRestoration::Manual {
+                state.child(node).map(|frame| frame.offset)
+            } else {
+                entry.restored_viewport()
+            }
+        });
         let Some((document, paint, update_fragment_target)) = state.child(node).and_then(|frame| {
             let old = frame.document.url.as_deref().and_then(|url| url.split_once('#').map(|(_, hash)| hash));
             let new = url.split_once('#').map(|(_, hash)| hash);
             let update_fragment_target = !traversal || old != new;
-            let (document, paint) = frame.paint_history_url(url.clone(), update_fragment_target, restored_offset, &metrics)?;
+            let (document, paint) = frame.paint_history_url(
+                url.clone(), update_fragment_target, restored_offset, restored_regions.as_deref(), &metrics,
+            )?;
             Some((document, paint, update_fragment_target))
         }) else {
             continue;
@@ -499,12 +503,12 @@ pub(crate) fn repaint_fragments(
         let scene = state.scene.as_ref()?;
         match scene.render_with_child_update(&state.content, &metrics, Some((node, &paint))) {
             Ok(surfaces) => {
-                state.save_presented_viewport(node);
+                state.save_presented_scroll(node);
                 state.install_fragment(node, document, paint);
                 state.history.commit_fragment(node, url.clone(), update);
                 let change = crate::child_history::Commit {
                     url, position: state.history.position(node), traversal,
-                    new_document: false, update_fragment_target,
+                    new_document: false, update_fragment_target, restored_regions,
                 };
                 committed(node, token, change);
                 painted = Some(surfaces);

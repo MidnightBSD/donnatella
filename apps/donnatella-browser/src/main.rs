@@ -5154,7 +5154,7 @@ fn navigate_child_get(
 fn apply_scripted_child_history(
     page: &Rc<RefCell<PageState>>,
     target: &child_events::Target,
-    edits: Vec<donnatella_js::HistoryEdit>,
+    edits: Vec<child_history::ScriptEdit>,
     scroll_updates: Vec<(usize, donnatella_js::HistoryScrollRestoration)>,
 ) {
     let node = target.source.node();
@@ -5291,6 +5291,7 @@ fn parse_frame_reload(parent: &Document, node: NodeId, response: embedded::Embed
         url: response.url,
         state: None,
         viewport_offset: None,
+        element_scroll: None,
         scroll_restoration: Default::default(),
     }
 }
@@ -7497,6 +7498,7 @@ mod child_reload_tests {
             url: url.into(),
             state: None,
             viewport_offset: None,
+            element_scroll: None,
             scroll_restoration: Default::default(),
         };
         let target = child_events::Target { source: frames::Focus::Inline(node), host: host.clone(),
