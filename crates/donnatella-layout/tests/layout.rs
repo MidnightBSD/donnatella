@@ -853,6 +853,27 @@ fn img_default_placeholder_size() {
 }
 
 #[test]
+fn source_less_images_without_alternate_text_have_zero_intrinsic_size() {
+    let doc = donnatella_html::parse("<!doctype html><img id=empty><img id=sized width=50 height=60>
+        <picture><img id=empty-picture><source srcset=after.jpg></picture>
+        <picture><source srcset=before.jpg><img id=with-source></picture>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 800.0, &donnatella_layout::MockMetrics);
+    let image_box = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node) && b.kind == donnatella_layout::BoxKind::Replaced).unwrap()
+    };
+    for id in ["empty", "empty-picture"] {
+        let image = image_box(id);
+        assert_eq!((image.width, image.height), (0.0, 0.0), "{id}");
+        assert_eq!(image.alt_text.as_deref(), Some(""));
+    }
+    let image = image_box("sized");
+    assert_eq!((image.width, image.height), (50.0, 60.0));
+    let image = image_box("with-source");
+    assert_eq!((image.width, image.height), (300.0, 150.0));
+}
+
+#[test]
 fn img_alt_text_carried_to_box() {
     let doc = donnatella_html::parse("<body><img src=\"x.png\" alt=\"a red square\" title=\"tooltip\"></body>");
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);

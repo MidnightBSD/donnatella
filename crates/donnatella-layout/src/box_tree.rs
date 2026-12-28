@@ -3688,6 +3688,15 @@ fn skips_until_found_content(doc: &Document, node: NodeId, style: Option<&Comput
             .is_some_and(|value| value.eq_ignore_ascii_case("hidden"))
 }
 
+fn has_authored_image_source(doc: &Document, image: NodeId) -> bool {
+    let nonempty = |node, name| doc.get_attribute(node, name).is_some_and(|value| !value.trim().is_empty());
+    ["src", "srcset", "href", "xlink:href"].into_iter().any(|name| nonempty(image, name))
+        || doc.parent(image).filter(|&node| doc.is_html_element(node, "picture")).is_some_and(|picture| {
+            doc.children(picture).iter().copied().take_while(|&node| node != image)
+                .any(|node| doc.is_html_element(node, "source") && nonempty(node, "srcset"))
+        })
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
@@ -4132,7 +4141,10 @@ fn build_children_with(
                     }
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
-                    } else if fallback == Some("") {
+                    } else if fallback == Some("") || (doc.is_html_element(child, "img")
+                        && doc.get_attribute(child, "alt").is_none_or(str::is_empty)
+                        && !has_authored_image_source(doc, child))
+                    {
                         b.natural_size = Some((0.0, 0.0));
                         b.alt_text = Some(String::new());
                     }
