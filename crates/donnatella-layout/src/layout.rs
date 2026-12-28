@@ -3865,12 +3865,12 @@ fn layout_table_f(
         l.resolve_len(&props.margin[2], &props, Some(containing_width)),
         l.resolve_len(&props.margin[3], &props, Some(containing_width)),
     ];
-    let padding = [
-        l.resolve_len(&props.padding[0], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[1], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[2], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[3], &props, Some(containing_width)),
-    ];
+    // Collapsed tables have no used padding; retain the computed value.
+    let padding = if props.border_collapse {
+        [0.0; 4]
+    } else {
+        std::array::from_fn(|side| l.resolve_len(&props.padding[side], &props, Some(containing_width)))
+    };
     let border = [
         l.resolve_len(&props.border_width[0], &props, None),
         l.resolve_len(&props.border_width[1], &props, None),
@@ -5277,7 +5277,12 @@ fn relative_offset(props: &ResolvedProps, l: &Layout, pct_base: f64) -> (f64, f6
 
 fn inline_padding_and_border(props: &ResolvedProps, l: &Layout) -> f64 {
     let to_px = |length: &Length| length.to_px(props.font.size_px, l.root_font_size, None);
-    to_px(&props.padding[1]) + to_px(&props.padding[3])
+    let padding = if props.border_collapse && matches!(props.display, Display::Table | Display::InlineTable) {
+        0.0
+    } else {
+        to_px(&props.padding[1]) + to_px(&props.padding[3])
+    };
+    padding
         + to_px(&props.border_width[1]) + to_px(&props.border_width[3])
 }
 

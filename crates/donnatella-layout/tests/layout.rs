@@ -4687,6 +4687,32 @@ fn borderless_collapsed_table_definite_columns_extend_the_grid() {
 }
 
 #[test]
+fn collapsed_table_ignores_used_padding_but_separate_table_keeps_it() {
+    for display in ["table", "inline-table"] {
+        for collapse in ["collapse", "separate"] {
+            let mut geometry = Vec::new();
+            for pad in [0, 10] {
+                let doc = donnatella_html::parse("<!doctype html><table id=t><tr><td id=c></td></tr></table>");
+                let css = format!("body,table {{margin:0}} table {{display:{display};border-collapse:{collapse};border-spacing:0;padding:{pad}px}} td {{width:40px;height:30px;padding:0}}");
+                let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+                let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+                let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+                assert_eq!(table.props.padding[0], donnatella_css::Length::Px(pad as f64));
+                geometry.push((table.width, table.height, cell.x - table.x, cell.y - table.y));
+            }
+            if collapse == "collapse" {
+                assert_eq!(geometry[0], geometry[1], "{display} collapsed padding");
+            } else {
+                assert_eq!(geometry[1].0 - geometry[0].0, 20.0, "{display} separate width");
+                assert_eq!(geometry[1].1 - geometry[0].1, 20.0, "{display} separate height");
+                assert_eq!(geometry[1].2 - geometry[0].2, 10.0, "{display} separate x");
+                assert_eq!(geometry[1].3 - geometry[0].3, 10.0, "{display} separate y");
+            }
+        }
+    }
+}
+
+#[test]
 fn collapsed_table_outer_border_and_trailing_column_geometry() {
     // These table and cell rectangles agree with Firefox for both sources of
     // a 10px winning outer edge, with and without empty trailing tracks.
