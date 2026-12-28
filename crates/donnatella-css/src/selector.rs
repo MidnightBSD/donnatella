@@ -741,7 +741,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "open" => PseudoClass::Open,
         "hover" => PseudoClass::Hover,
         "active" => PseudoClass::Active,
-        "focus" => PseudoClass::Focus,
+        "focus" | "focus-visible" => PseudoClass::Focus,
         "target" => PseudoClass::Target,
         "link" => PseudoClass::Link,
         "visited" => PseudoClass::Visited,

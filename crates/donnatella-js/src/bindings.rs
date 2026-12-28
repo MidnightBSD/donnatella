@@ -1333,7 +1333,7 @@ fn el_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut 
     let sel = selector_arg(args, ctx)?;
     let nodes = {
         let doc = cap.host.doc.borrow();
-        select(&doc, cap.node, &sel)
+        select(&doc, cap.node, &sel, cap.host.focused.get())
     };
     let items = nodes
         .into_iter()
@@ -1395,14 +1395,14 @@ fn descendants(doc: &Document, root: NodeId) -> impl Iterator<Item = NodeId> + '
     })
 }
 
-fn select(doc: &Document, root: NodeId, text: &str) -> Vec<NodeId> {
+fn select(doc: &Document, root: NodeId, text: &str, focused: Option<NodeId>) -> Vec<NodeId> {
     let selectors = dom_selectors(text);
-    descendants(doc, root).filter(|&node| matches_any_selector(doc, node, &selectors)).collect()
+    descendants(doc, root).filter(|&node| matches_any_selector(doc, node, &selectors, focused)).collect()
 }
 
-fn select_first(doc: &Document, root: NodeId, text: &str) -> Option<NodeId> {
+fn select_first(doc: &Document, root: NodeId, text: &str, focused: Option<NodeId>) -> Option<NodeId> {
     let selectors = dom_selectors(text);
-    descendants(doc, root).find(|&node| matches_any_selector(doc, node, &selectors))
+    descendants(doc, root).find(|&node| matches_any_selector(doc, node, &selectors, focused))
 }
 
 fn dom_selectors(text: &str) -> Vec<donnatella_css::Selector> {
@@ -1435,8 +1435,13 @@ fn selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
     Ok(text)
 }
 
-fn matches_any_selector(doc: &Document, node: NodeId, selectors: &[donnatella_css::Selector]) -> bool {
-    let state = donnatella_css::PseudoState::default();
+fn matches_any_selector(
+    doc: &Document,
+    node: NodeId,
+    selectors: &[donnatella_css::Selector],
+    focused: Option<NodeId>,
+) -> bool {
+    let state = donnatella_css::PseudoState { focus: focused == Some(node), ..Default::default() };
     selectors.iter().any(|selector| donnatella_css::matches_selector(doc, node, selector, &state))
 }
 
@@ -1843,7 +1848,7 @@ fn el_remove(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> Js
 
 fn el_query_selector(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let sel = selector_arg(args, ctx)?;
-    let found = select_first(&cap.host.doc.borrow(), cap.node, &sel);
+    let found = select_first(&cap.host.doc.borrow(), cap.node, &sel, cap.host.focused.get());
     match found {
         Some(n) => node_to_js(&cap.host, n, ctx),
         None => Ok(JsValue::null()),
@@ -1853,7 +1858,7 @@ fn el_query_selector(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
 fn el_matches(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let sel = selector_arg(args, ctx)?;
     let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(matches_any_selector(&doc, cap.node, &dom_selectors(&sel))))
+    Ok(JsValue::from(matches_any_selector(&doc, cap.node, &dom_selectors(&sel), cap.host.focused.get())))
 }
 
 fn el_closest(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1862,7 +1867,7 @@ fn el_closest(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) ->
     let selectors = dom_selectors(&sel);
     let mut cur = Some(cap.node);
     while let Some(n) = cur {
-        if matches_any_selector(&doc, n, &selectors) {
+        if matches_any_selector(&doc, n, &selectors, cap.host.focused.get()) {
             return node_to_js(&cap.host, n, ctx);
         }
         cur = doc.parent(n);
@@ -4696,7 +4701,7 @@ fn doc_create_document_fragment(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &m
 
 fn doc_query_selector(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let sel = selector_arg(args, ctx)?;
-    let found = select_first(&cap.host.doc.borrow(), DOCUMENT_NODE, &sel);
+    let found = select_first(&cap.host.doc.borrow(), DOCUMENT_NODE, &sel, cap.host.focused.get());
     match found {
         Some(n) => node_to_js(&cap.host, n, ctx),
         None => Ok(JsValue::null()),
@@ -4707,7 +4712,7 @@ fn doc_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut C
     let sel = selector_arg(args, ctx)?;
     let nodes = {
         let doc = cap.host.doc.borrow();
-        select(&doc, DOCUMENT_NODE, &sel)
+        select(&doc, DOCUMENT_NODE, &sel, cap.host.focused.get())
     };
     let items = nodes
         .into_iter()

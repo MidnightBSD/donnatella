@@ -79,6 +79,8 @@ pub(crate) enum Interface {
     Template,
     Slot,
     Marquee,
+    /// A tag HTML does not define and no custom element can use.
+    Unknown,
     Textarea,
 }
 
@@ -101,7 +103,7 @@ impl Interface {
             "area" => Some(Self::Area),
             "map" => Some(Self::Map),
             "div" => Some(Self::Div),
-            "pre" => Some(Self::Pre),
+            "pre" | "listing" | "xmp" => Some(Self::Pre),
             "canvas" => Some(Self::Canvas),
             "img" => Some(Self::Image),
             "picture" => Some(Self::Picture),
@@ -159,7 +161,15 @@ impl Interface {
             "slot" => Some(Self::Slot),
             "textarea" => Some(Self::Textarea),
             "marquee" => Some(Self::Marquee),
-            _ => None,
+            "abbr" | "acronym" | "address" | "article" | "aside" | "b" | "bdi" | "bdo" | "big" | "center" | "cite"
+            | "code" | "dd" | "dfn" | "dt" | "em" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "i"
+            | "kbd" | "basefont" | "main" | "mark" | "nav" | "nobr" | "noembed" | "noframes" | "noscript" | "plaintext"
+            | "rb" | "rp" | "rt" | "rtc" | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strike"
+            | "strong" | "sub" | "summary" | "sup" | "tt" | "u" | "var" | "wbr" => None,
+            // a valid custom element name is an HTMLElement until it is defined
+            name if name.contains('-') && name.starts_with(|first: char| first.is_ascii_lowercase())
+                && !name.contains(|c: char| c.is_ascii_uppercase()) => None,
+            _ => Some(Self::Unknown),
         }
     }
 
@@ -588,6 +598,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             ("shadowRootSlotAssignment", "shadowrootslotassignment", Enumerated(&["manual", "named"], "named")),
         ][..]),
         (Interface::Slot, "HTMLSlotElement", &[name][..]),
+        (Interface::Unknown, "HTMLUnknownElement", &[][..]),
         (Interface::Textarea, "HTMLTextAreaElement", &[
             name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),
             ("dirName", "dirname", DomString), ("autocomplete", "autocomplete", Autofill),
