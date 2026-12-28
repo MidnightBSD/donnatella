@@ -265,7 +265,7 @@
       set(this, node, 0, node, length(node));
     },
     compareBoundaryPoints(how, source) {
-      const kind = ((Number(how) % 65536) + 65536) % 65536 || 0;
+      const kind = Math.trunc(Number(how)) & 0xffff;
       if (kind > END_TO_START) fail('NotSupportedError');
       const mine = bounds(this);
       const theirs = bounds(source);

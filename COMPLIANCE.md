@@ -273,6 +273,7 @@ The browser keeps each page's script engine and live document until navigation. 
 - Enter in a `<textarea>` with `enterkeyhint="search"` or `type="search"` submits its form (deviation from HTML); Shift+Enter adds a line.
 - `alert()` writes to the console, `confirm()` always returns `true`, and `prompt()` returns an empty string; no dialog is shown.
 - Listener options `capture`, `once`, `passive` and `signal` work.
+- `on…` handler attributes and properties work on elements, `document` and `window`; `window.onerror` gets uncaught errors, without line or column numbers, and cannot keep them out of the console.
 
 ### Script APIs
 

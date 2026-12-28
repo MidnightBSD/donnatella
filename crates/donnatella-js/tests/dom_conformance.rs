@@ -148,3 +148,43 @@ fn errors_cloning_and_abort_order() {
         "#,
     );
 }
+
+#[test]
+fn clicks_activate_the_enclosing_control() {
+    holds(
+        "<form id=f><button><span id=s>go</span></button></form><label><input type=checkbox id=c><b id=t>x</b></label>",
+        r#"
+        let sent = 0;
+        document.getElementById('f').onsubmit = e => { sent++; e.preventDefault(); };
+        document.getElementById('s').click();
+        document.getElementById('s').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        check('submit', sent === 2);
+        const box = document.getElementById('c');
+        document.getElementById('t').click();
+        check('label', box.checked);
+        box.dispatchEvent(new MouseEvent('click'));
+        check('synthetic', !box.checked);
+        "#,
+    );
+}
+
+#[test]
+fn handler_properties_run() {
+    holds(
+        "<form id=f><input id=i></form>",
+        r#"
+        const form = document.getElementById('f'), input = document.getElementById('i'), log = [];
+        form.onsubmit = () => { log.push('submit'); return false; };
+        input.oninput = () => log.push('input');
+        input.onkeydown = () => log.push('key');
+        form.onkeydown = () => log.push('bubbled');
+        document.onkeydown = () => log.push('document');
+        window.onkeydown = () => log.push('window');
+        form.requestSubmit();
+        input.dispatchEvent(new Event('input'));
+        input.dispatchEvent(new Event('keydown', { bubbles: true }));
+        check('order', log.join() === 'submit,input,key,bubbled,document,window');
+        check('detect', 'oninput' in input && 'onscroll' in window && window.onclick === null);
+        "#,
+    );
+}

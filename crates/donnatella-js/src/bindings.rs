@@ -1289,6 +1289,10 @@ fn el_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &m
 
 fn el_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     if let Some(event) = args.first().and_then(JsValue::as_object) {
+        // a script's click acts on the element just as click() does
+        if is_mouse_click(&event, ctx)? && !cap.host.doc.borrow().form_control_disabled(cap.node) {
+            return Ok(JsValue::from(activate_click(cap, Some(&event), ctx)?));
+        }
         return Ok(JsValue::from(crate::dispatch_event_object(ctx, &cap.host, cap.node, &event, false)?));
     }
     let ty = arg_string(args, 0, ctx)?;
@@ -1821,27 +1825,49 @@ fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsR
     if cap.host.doc.borrow().form_control_disabled(cap.node) || cap.identity.click_in_progress.replace(true) {
         return Ok(JsValue::undefined());
     }
-    let result = activate_click(cap, ctx);
+    let result = activate_click(cap, None, ctx);
     cap.identity.click_in_progress.set(false);
-    result
+    result.map(|_| JsValue::undefined())
 }
 
-fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let link = {
+fn is_mouse_click(event: &JsObject, ctx: &mut Context) -> JsResult2<bool> {
+    if event.get(js_string!("type"), ctx)?.as_string().is_none_or(|kind| kind != "click") {
+        return Ok(false);
+    }
+    let Some(constructor) = ctx.global_object().get(js_string!("MouseEvent"), ctx)?.as_object() else {
+        return Ok(false);
+    };
+    JsValue::from(event.clone()).instance_of(&constructor.into(), ctx)
+}
+
+/// Click the element, with a new event or the one a script made, then do
+/// what clicking it does. Returns false if the click was canceled.
+fn activate_click(cap: &ElCap, event: Option<&JsObject>, ctx: &mut Context) -> JsResult2<bool> {
+    // the click lands on `cap`; the nearest element that does something with
+    // one, which may be an ancestor, is the one activated
+    let target = {
         let doc = cap.host.doc.borrow();
-        click_hyperlink_target(&doc, cap.node)
+        activation_target(&doc, cap.node)
     }.map(|node| ElCap::new(cap.host.clone(), node));
     // a checkbox or radio is already checked while click listeners run
-    let toggled = toggle_checkedness(cap);
-    if crate::dispatch_click(ctx, &cap.host, cap.node)? {
+    let toggled = target.as_ref().and_then(toggle_checkedness);
+    let canceled = match event {
+        Some(event) => !crate::dispatch_event_object(ctx, &cap.host, cap.node, event, false)?,
+        None => crate::dispatch_click(ctx, &cap.host, cap.node)?,
+    };
+    if canceled {
         if let Some(before) = toggled {
             let mut doc = cap.host.doc.borrow_mut();
             for (node, checked) in before {
                 doc.set_input_checked(node, checked);
             }
         }
-        return Ok(JsValue::undefined());
+        return Ok(false);
     }
+    let Some(cap) = target.map(|target| target.current()) else {
+        return Ok(true);
+    };
+    let cap = &cap;
     if toggled.is_some() {
         cap.host.mark_dirty();
         let connected = cap.host.doc.borrow().is_connected(cap.node);
@@ -1851,12 +1877,24 @@ fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
                     crate::events::UiEvent::notification(kind), crate::events::EventDetail::None)?;
             }
         }
-        return Ok(JsValue::undefined());
+        return Ok(true);
     }
-    let cap = &cap.current();
-    if let Some(link) = link {
-        follow_clicked_hyperlink(&link.current());
-        return Ok(JsValue::undefined());
+    let (is_link, labeled) = {
+        let doc = cap.host.doc.borrow();
+        (
+            doc.is_html_element(cap.node, "a") || doc.is_html_element(cap.node, "area"),
+            doc.is_html_element(cap.node, "label").then(|| doc.labeled_control(cap.node)),
+        )
+    };
+    if is_link {
+        follow_clicked_hyperlink(cap);
+        return Ok(true);
+    }
+    if let Some(control) = labeled {
+        if let Some(control) = control {
+            el_click(&JsValue::undefined(), &[], &ElCap::new(cap.host.clone(), control), ctx)?;
+        }
+        return Ok(true);
     }
     let submit_form = {
         let doc = cap.host.doc.borrow();
@@ -1867,7 +1905,7 @@ fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
         if !submission_canceled(&form, Some(cap.node), ctx)? {
             submit_form_default(&form, Some(cap.node), ctx)?;
         }
-        return Ok(JsValue::undefined());
+        return Ok(true);
     }
     let form = {
         let doc = cap.host.doc.borrow();
@@ -1887,7 +1925,7 @@ fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
             cap.host.mark_dirty();
         }
     }
-    Ok(JsValue::undefined())
+    Ok(true)
 }
 
 /// Change a clicked checkbox or radio button, returning what to restore if
@@ -1914,14 +1952,17 @@ fn toggle_checkedness(cap: &ElCap) -> Option<Vec<(NodeId, bool)>> {
     Some(before)
 }
 
-fn click_hyperlink_target(doc: &Document, node: NodeId) -> Option<NodeId> {
+fn activation_target(doc: &Document, node: NodeId) -> Option<NodeId> {
     for current in std::iter::successors(Some(node), |&node| doc.parent(node)) {
         if doc.element_namespace(current) != Some(&Namespace::Html) {
             continue;
         }
         match doc.element_name(current) {
-            Some("a" | "area") => return Some(current),
-            Some("button" | "input" | "label" | "select" | "summary" | "textarea") => return None,
+            Some("a" | "area") if doc.has_attribute(current, "href") => return Some(current),
+            Some("button" | "label" | "summary") => return Some(current),
+            Some("input") if ["checkbox", "radio", "submit", "reset", "image", "button"]
+                .iter().any(|kind| doc.is_input_type(current, kind)) => return Some(current),
+            Some("input" | "select" | "textarea") => return None,
             _ => {}
         }
     }
@@ -2711,6 +2752,18 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         Ok(JsValue::undefined())
     }, &root), ctx);
     define_accessor(&document, "onreadystatechange", get, Some(set), ctx)?;
+    for &event in ["click", "select", "selectionchange", "visibilitychange"].iter().chain(crate::events::HANDLER_EVENTS) {
+        let get = nf(NativeFunction::from_copy_closure_with_captures(
+            move |_, _, cap: &ElCap, _| Ok(cap.host.element_handler(DOCUMENT_NODE, event)), root.clone(),
+        ), ctx);
+        let set = nf(NativeFunction::from_copy_closure_with_captures(
+            move |_, args, cap: &ElCap, _| {
+                cap.host.set_element_handler(DOCUMENT_NODE, event, args.first().cloned().unwrap_or_else(JsValue::null));
+                Ok(JsValue::undefined())
+            }, root.clone(),
+        ), ctx);
+        define_accessor(&document, format!("on{event}").leak(), get, Some(set), ctx)?;
+    }
 
     {
         let document = &document;
@@ -3165,10 +3218,13 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         NativeFunction::from_copy_closure_with_captures(window_dispatch_event, cap.clone()),
     )?;
 
-    for (name, kind) in [("onhashchange", "hashchange"), ("onpopstate", "popstate"), ("onformdata", "formdata")] {
+    // `onload` and `onerror` stay plain properties, read where they are raised
+    let window_events = ["hashchange", "popstate", "formdata", "click", "select", "selectionchange"].iter()
+        .chain(crate::events::HANDLER_EVENTS.iter().filter(|&&event| !matches!(event, "load" | "error")));
+    for &kind in window_events {
         let capture = (cap.clone(), kind);
         global.define_property_or_throw(
-            js_string!(name),
+            JsString::from(format!("on{kind}")),
             PropertyDescriptor::builder()
                 .get(nf(NativeFunction::from_copy_closure_with_captures(
                     |_, _, (cap, kind): &(Cap, &'static str), _| {

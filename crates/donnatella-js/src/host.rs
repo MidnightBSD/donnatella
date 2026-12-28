@@ -222,6 +222,8 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) picker_request: Cell<Option<NodeId>>,
     #[unsafe_ignore_trace]
+    pub(crate) reporting_error: std::cell::Cell<bool>,
+    #[unsafe_ignore_trace]
     pub(crate) firing_submission_events: RefCell<HashSet<NodeId>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
     #[unsafe_ignore_trace]
@@ -425,6 +427,7 @@ impl DomHost {
             sticky_activation: Cell::new(false),
             picker_same_origin: Cell::new(true),
             picker_request: Cell::new(None),
+            reporting_error: Default::default(),
             firing_submission_events: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             declarative_refresh: RefCell::new(None),

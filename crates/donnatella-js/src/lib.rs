@@ -89,7 +89,29 @@ pub(crate) fn report_error(host: &Rc<DomHost>, ctx: &mut Context, error: &JsErro
             }
         }
     }
+    let summary = format!("Uncaught {error}");
     host.push_console("error", message);
+    call_onerror(host, ctx, &summary, error);
+}
+
+/// Tell `window.onerror`, if a script set one, about an uncaught error.
+fn call_onerror(host: &Rc<DomHost>, ctx: &mut Context, message: &str, error: &JsError) {
+    let Some(global) = bindings::document_global(host) else { return };
+    let Ok(handler) = global.get(js_string!("onerror"), ctx) else { return };
+    let Some(handler) = handler.as_callable() else { return };
+    // a handler that itself throws is not told about that
+    if host.reporting_error.replace(true) {
+        return;
+    }
+    let value = error.clone().into_opaque(ctx).unwrap_or_default();
+    let url = host.doc.borrow().url.clone().unwrap_or_default();
+    let arguments = [
+        boa_engine::JsString::from(message).into(), boa_engine::JsString::from(url.as_str()).into(), 0.into(), 0.into(), value,
+    ];
+    if let Err(failure) = handler.call(&global.clone().into(), &arguments, ctx) {
+        host.push_console("error", format!("Uncaught {failure}"));
+    }
+    host.reporting_error.set(false);
 }
 
 /// Keep a page that did not come from disk from loading local files through

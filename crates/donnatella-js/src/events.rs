@@ -566,8 +566,9 @@ fn invoke_path(
             }
             let current = location();
             let (host, id) = current.as_ref().map_or((host, WINDOW_TARGET), |location| (&location.host, location.node));
-            if capture || (id == DOCUMENT_NODE && !matches!(kind, "formdata" | "readystatechange"))
-                || (id == WINDOW_TARGET && kind != "formdata")
+            if capture
+                // these run their `window` handlers where they are raised
+                || (id == WINDOW_TARGET && matches!(kind, "load" | "hashchange" | "popstate"))
                 || active_events(ctx).0.borrow().last().is_some_and(|entry| entry.stop_immediately)
             {
                 continue;
@@ -607,6 +608,104 @@ pub(crate) fn target_object(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId)
     }
     Ok(crate::bindings::element_obj(host, node, ctx)?.into())
 }
+
+/// Events with an `on…` handler property on elements, documents and windows.
+pub(crate) const HANDLER_EVENTS: &[&str] = &[
+    "abort",
+    "animationcancel",
+    "animationend",
+    "animationiteration",
+    "animationstart",
+    "auxclick",
+    "beforecopy",
+    "beforecut",
+    "beforeinput",
+    "beforematch",
+    "beforepaste",
+    "blur",
+    "cancel",
+    "canplay",
+    "canplaythrough",
+    "change",
+    "close",
+    "contextlost",
+    "contextmenu",
+    "contextrestored",
+    "copy",
+    "cuechange",
+    "cut",
+    "dblclick",
+    "drag",
+    "dragend",
+    "dragenter",
+    "dragleave",
+    "dragover",
+    "dragstart",
+    "drop",
+    "durationchange",
+    "emptied",
+    "ended",
+    "error",
+    "focus",
+    "focusin",
+    "focusout",
+    "gotpointercapture",
+    "input",
+    "invalid",
+    "keydown",
+    "keypress",
+    "keyup",
+    "load",
+    "loadeddata",
+    "loadedmetadata",
+    "loadstart",
+    "lostpointercapture",
+    "mousedown",
+    "mouseenter",
+    "mouseleave",
+    "mousemove",
+    "mouseout",
+    "mouseover",
+    "mouseup",
+    "paste",
+    "pause",
+    "play",
+    "playing",
+    "pointercancel",
+    "pointerdown",
+    "pointerenter",
+    "pointerleave",
+    "pointermove",
+    "pointerout",
+    "pointerover",
+    "pointerup",
+    "progress",
+    "ratechange",
+    "reset",
+    "resize",
+    "scroll",
+    "scrollend",
+    "securitypolicyviolation",
+    "seeked",
+    "seeking",
+    "selectstart",
+    "stalled",
+    "submit",
+    "suspend",
+    "timeupdate",
+    "toggle",
+    "touchcancel",
+    "touchend",
+    "touchmove",
+    "touchstart",
+    "transitioncancel",
+    "transitionend",
+    "transitionrun",
+    "transitionstart",
+    "volumechange",
+    "waiting",
+    "wheel",
+];
 
 /// Compile an `on…="…"` content attribute.
 pub(crate) fn attribute_handler(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId, kind: &str) -> JsValue {
