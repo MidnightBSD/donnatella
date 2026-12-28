@@ -1763,7 +1763,7 @@ fn load_request_with_history(
             content_type: content_type.into(),
             refresh_header: response.header("refresh").map(str::to_owned),
             default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
-            referrer_policy: refresh_referrer::response_policy(&response).map(|policy| policy.as_str().to_owned()),
+            referrer_policy: response.referrer_policy().map(|policy| policy.as_str().to_owned()),
         });
     });
 }

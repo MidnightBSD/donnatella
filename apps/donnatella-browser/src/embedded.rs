@@ -426,7 +426,7 @@ impl EmbeddedResponse {
             content_type: response.header("content-type").unwrap_or(default_type).into(),
             refresh_header: response.header("refresh").map(str::to_owned),
             default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
-            referrer_policy: crate::refresh_referrer::response_policy(&response),
+            referrer_policy: response.referrer_policy(),
             body: response.body,
         }
     }

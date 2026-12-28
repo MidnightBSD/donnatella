@@ -198,6 +198,26 @@ impl FetchResponse {
             .find(|(k, _)| k.to_ascii_lowercase() == name)
             .map(|(_, v)| v.as_str())
     }
+    /// Return the last recognized token across all Referrer-Policy fields.
+    pub fn referrer_policy(&self) -> Option<ReferrerPolicy> {
+        let mut policy = None;
+        for token in self.headers.iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
+            .flat_map(|(_, value)| value.split(','))
+            .map(|token| token.trim_matches([' ', '\t']))
+        {
+            // Policy and extension tokens contain only ASCII letters and
+            // hyphens. In particular, quoted strings cannot supply a policy.
+            if !token.bytes().all(|byte| byte.is_ascii_alphabetic() || byte == b'-') {
+                return None;
+            }
+            if let Some(recognized) = ReferrerPolicy::parse(token) {
+                policy = Some(recognized);
+            }
+        }
+        policy
+    }
+
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
@@ -322,13 +342,15 @@ fn request_with(
 ) -> Result<FetchResponse> {
     let mut current = Url::parse(url)?;
     let mut crossed_origin = false;
+    let mut redirected_client = None;
     for _ in 0..=client.max_redirects {
         if http_only && !matches!(current.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(current.scheme().into()));
         }
+        let hop = redirected_client.as_ref().unwrap_or(client);
         let mut resp = match post {
-            Some(post) => post_http(client, &current, post)?,
-            None => fetch_once(client, &current)?,
+            Some(post) => post_http(hop, &current, post)?,
+            None => fetch_once(hop, &current)?,
         };
         // persist any cookies from this hop (including redirect hops)
         if matches!(current.scheme(), "http" | "https") {
@@ -348,6 +370,17 @@ fn request_with(
                     return Err(Error::UnsupportedScheme(next.scheme().into()));
                 }
                 crossed_origin |= !current.same_http_origin(&next);
+                // Main fetch stores the calculated referrer before following a
+                // redirect. A subsequent hop can further restrict this value.
+                let referer = referer_for(hop, &current);
+                let referrer_policy = if referer.is_none() {
+                    // Keep the omission explicit, including on workers with a
+                    // thread-local referrer and after a policy changes.
+                    ReferrerPolicy::NoReferrer
+                } else {
+                    resp.referrer_policy().unwrap_or(hop.referrer_policy)
+                };
+                redirected_client = Some(Client { referer, referrer_policy, ..hop.clone() });
                 current = next;
                 if matches!(resp.status, 301 | 302 | 303) {
                     post = None;

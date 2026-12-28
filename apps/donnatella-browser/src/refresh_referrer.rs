@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use donnatella_dom::Document;
-use donnatella_net::{Client, FetchResponse, ReferrerPolicy};
+use donnatella_net::{Client, ReferrerPolicy};
 
 use crate::embedded::{EmbeddedResponse, is_http_url};
 
@@ -13,13 +13,6 @@ pub(crate) struct RefreshReferrer(Arc<ReferrerContext>);
 struct ReferrerContext {
     source: Option<String>,
     policy: ReferrerPolicy,
-}
-
-/// The last recognized policy across the response's header fields and tokens.
-pub(crate) fn response_policy(response: &FetchResponse) -> Option<ReferrerPolicy> {
-    response.headers.iter().rev()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
-        .find_map(|(_, value)| value.rsplit(',').find_map(|value| ReferrerPolicy::parse(value.trim())))
 }
 
 fn effective_policy(doc: &Document) -> Option<&str> {
