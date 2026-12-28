@@ -141,7 +141,9 @@ fn node_methods_act_on_the_node_they_are_called_on() {
         check('attributes', root.getAttribute.call(d, 'id') === 'd');
         check('query', root.querySelector.call(d, 'b') === b);
         const bare = d.getAttribute;
-        check('unbound', bare('id') === 'd');
+        let thrown = null;
+        try { bare('id'); } catch (e) { thrown = e.name; }
+        check('unbound', thrown === 'TypeError');
         "#,
     );
 }

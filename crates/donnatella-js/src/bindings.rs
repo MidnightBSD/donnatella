@@ -158,6 +158,40 @@ fn node_native(method: ElementGetter, cap: &ElCap) -> NativeFunction {
     )
 }
 
+/// Every element wrapper has the same methods and accessors. Each realm makes
+/// one function for each and shares it, so a wrapper costs a few property
+/// slots rather than dozens of function objects of its own.
+#[derive(Default, Trace, Finalize, JsData)]
+struct SharedNatives(std::collections::HashMap<usize, JsValue>);
+
+/// The shared form of [`element_native`]: it acts on the element it is called on.
+fn shared_native(method: ElementGetter, ctx: &mut Context) -> JsValue {
+    let key = method as usize;
+    let realm = ctx.realm().clone();
+    if let Some(found) = realm.host_defined().get::<SharedNatives>().and_then(|shared| shared.0.get(&key)) {
+        return found.clone();
+    }
+    let function = nf(
+        NativeFunction::from_copy_closure(move |this, args, ctx| {
+            let Some(cap) = element_cap(this, ctx) else {
+                return Err(JsNativeError::typ().with_message("Illegal invocation").into());
+            };
+            let result = method(this, args, &cap, ctx);
+            finish_dom_operation(&cap.current().host, ctx);
+            result
+        }),
+        ctx,
+    );
+    let mut host_defined = realm.host_defined_mut();
+    if !host_defined.has::<SharedNatives>() {
+        host_defined.insert(SharedNatives::default());
+    }
+    if let Some(shared) = host_defined.get_mut::<SharedNatives>() {
+        shared.0.insert(key, function.clone());
+    }
+    function
+}
+
 /// The end of a method a script called: queue the follow-up work and run
 /// custom element reactions. Reactions are page script, so they must never run
 /// while an operation still holds nodes it has checked but not yet used.
@@ -281,7 +315,7 @@ mod identity_tests {
         *source_identity.location.borrow_mut() = destination_location;
         *frame_identity.location.borrow_mut() = frame_location;
         let result = engine.eval(r#"
-          getter('id') === 'destination' && source.ownerDocument === other &&
+          getter.call(source, 'id') === 'destination' && source.ownerDocument === other &&
             style.color === 'blue' && style.getPropertyValue('color') === 'blue' &&
             cells.length === 1 && cells[0].id === 'new' && cells.item(0).textContent === 'new' &&
             cells.namedItem('new') === cells[0] && Object.keys(cells).join(',') === '0' &&
@@ -710,12 +744,13 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
                 })
             })
     };
-    let obj = JsObject::from_proto_and_data(
-        prototype,
-        ElementData {
-            identity: cap.identity.clone(),
-        },
-    );
+    let data = ElementData { identity: cap.identity.clone() };
+    // a shared shape keeps the property table once for all alike wrappers,
+    // where `from_proto_and_data` would give each wrapper a copy
+    let obj = match prototype {
+        Some(prototype) => boa_engine::object::ObjectInitializer::with_native_data_and_proto(data, prototype, ctx).build(),
+        None => JsObject::from_proto_and_data(None, data),
+    };
     if matches!(host.doc.borrow().kind(node), NodeKind::Text { .. } | NodeKind::Cdata { .. }) {
         shadow::install_text_slot_getter(&obj, ctx)?;
     }
@@ -745,14 +780,10 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     }
     {
         let obj = &obj;
-        let cap = &cap;
         let mut add = |name: &str,
                        f: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>| {
-            obj.create_data_property_or_throw(
-                js_string!(name),
-                nf(node_native(f, cap), ctx),
-                ctx,
-            )
+            let function = shared_native(f, ctx);
+            obj.create_data_property_or_throw(js_string!(name), function, ctx)
         };
         // a processing instruction has attributes of its own, read from its data
         if !matches!(host.doc.borrow().kind(node), NodeKind::ProcessingInstruction { .. }) {
@@ -796,24 +827,17 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
 
     {
         let obj = &obj;
-        let cap = &cap;
         let mut accessor = |name: &str,
                             get: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>,
                             set: Option<
             fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>,
         >| {
             let mut b = PropertyDescriptor::builder()
-                .get(nf(
-                    element_native(get, cap),
-                    ctx,
-                ))
+                .get(shared_native(get, ctx))
                 .enumerable(true)
                 .configurable(true);
             if let Some(s) = set {
-                b = b.set(nf(
-                    element_native(s, cap),
-                    ctx,
-                ));
+                b = b.set(shared_native(s, ctx));
             }
             obj.define_property_or_throw(js_string!(name), b.build(), ctx)
         };

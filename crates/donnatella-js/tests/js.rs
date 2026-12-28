@@ -1741,7 +1741,7 @@ fn foreign_document_nodes_cannot_alias_local_nodes_by_arena_index() {
         if (local.tBodies[0].insertBefore(row, localRows[0]) !== row ||
             sourceRows.length !== 0 || localRows[0] !== row || cells[0] !== cell ||
             cell.ownerDocument !== document || style.color !== 'red' || cell.marker !== 42) return false;
-        write('id', 'moved-cell');
+        write.call(cell, 'id', 'moved-cell');
         row.dispatchEvent(new Event('probe'));
         if (events.join(',') !== 'move,second' || row.parentNode !== null ||
             cell.ownerDocument !== foreign || localRows.length !== 1 ||
