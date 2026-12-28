@@ -318,7 +318,7 @@ pub(crate) fn frame_layout(
             if doc.is_html_element(child, "frameset") {
                 visit(doc, child, cell, inherited_border, overrides, out, dividers);
             } else {
-                out.push(FrameSlot { node: child, name: doc.get_attribute(child, "name").map(str::to_owned), src: doc.get_attribute(child, "src").map(str::to_owned), bounds: cell });
+                out.push(FrameSlot { node: child, name: slot_name(doc, child), src: doc.get_attribute(child, "src").map(str::to_owned), bounds: cell });
             }
         }
     }
@@ -429,6 +429,22 @@ mod geometry_tests {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target { Frame(NodeId), Top, New(Option<String>) }
 
+pub(crate) fn slot_name(doc: &Document, node: NodeId) -> Option<String> {
+    if doc.is_frame_element(node) {
+        doc.frame_target_name(node).filter(|name| !name.is_empty()).map(str::to_owned)
+    } else {
+        doc.get_attribute(node, "name").map(str::to_owned)
+    }
+}
+
+pub(crate) fn refresh_frame_slot_names(doc: &Document, slots: &mut [FrameSlot], content: &mut [FrameContent]) {
+    for slot in slots.iter_mut().chain(content.iter_mut().map(|frame| &mut frame.slot)) {
+        if doc.is_frame_element(slot.node) {
+            slot.name = slot_name(doc, slot.node);
+        }
+    }
+}
+
 pub(crate) fn target(slots: &[FrameSlot], current: NodeId, name: Option<&str>) -> Target {
     target_from(slots, name, Target::Frame(current))
 }
@@ -515,6 +531,28 @@ mod target_tests {
         assert_eq!(top_level_target(&slots, Some("_BLANK")), Target::New(None));
         assert_eq!(top_level_target(&slots, Some("Main")), Target::Frame(main));
         assert_eq!(top_level_target(&slots, Some("main")), Target::New(Some("main".into())));
+    }
+
+    #[test]
+    fn frame_name_routes_before_repaint_and_skips_a_replaced_connection() {
+        let mut doc = donnatella_html::parse("<frameset><frame id='frame' name='original'></frameset>");
+        let node = doc.get_element_by_id("frame").unwrap();
+        let slots = frame_slots(&doc, 500.0, 100.0).unwrap();
+        let mut state = FrameState::default();
+        state.update_inline_sources(&doc, &slots);
+        state.slots = slots;
+
+        assert!(doc.set_frame_target_name(node, "renamed".into()));
+        state.update_frame_names(&doc.take_frame_name_changes());
+        assert_eq!(top_level_target(&state.slots, Some("renamed")), Target::Frame(node));
+        assert_eq!(top_level_target(&state.slots, Some("original")), Target::New(Some("original".into())));
+
+        let parent = doc.parent(node).unwrap();
+        doc.detach(node);
+        doc.append_child(parent, node);
+        state.update_frame_names(&doc.take_frame_name_changes());
+        assert_eq!(top_level_target(&state.slots, Some("original")), Target::New(Some("original".into())));
+        assert_eq!(top_level_target(&state.slots, Some("renamed")), Target::New(Some("renamed".into())));
     }
 }
 
@@ -932,6 +970,18 @@ impl FrameState {
             }
         }
         self.inline_sources = next;
+    }
+
+    pub(crate) fn update_frame_names(&mut self, names: &BTreeMap<NodeId, (u64, Option<String>)>) {
+        for slot in self.slots.iter_mut().chain(self.content.iter_mut().map(|frame| &mut frame.slot)) {
+            let Some((connection, name)) = names.get(&slot.node) else { continue };
+            let old_connection = match self.inline_sources.get(&slot.node) {
+                Some(InlineSource::FrameUrl(_, epoch) | InlineSource::IframeUrl(_, epoch)
+                    | InlineSource::IframeSrcdoc(_, epoch)) => epoch,
+                _ => continue,
+            };
+            slot.name = if old_connection == connection { name.clone() } else { None };
+        }
     }
 
     /// A fragment stays in the current document and uses the retained render

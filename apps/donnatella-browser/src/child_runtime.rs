@@ -1606,8 +1606,10 @@ impl ChildDocuments {
             }
             let navigated = if child.nested_navigation.has_documents() {
                 let live_parent = engine.host.doc.borrow().clone();
+                let live_name = engine.frame_target_name();
                 child.nested_navigation.process(
-                    &mut child.embedded_objects, &live_parent, security_url, child.context_name.as_deref(),
+                    &mut child.embedded_objects, &live_parent, security_url,
+                    live_name.as_deref().or(child.context_name.as_deref()),
                     &safe_fetch, &child.object_cache, Some(engine),
                 )
             } else {

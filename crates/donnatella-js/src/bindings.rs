@@ -333,7 +333,7 @@ pub(crate) fn document_global(host: &DomHost) -> Option<JsObject> {
         .then_some(global)
 }
 
-fn document_window_proxy(host: &DomHost) -> Option<crate::WindowProxy> {
+pub(crate) fn document_window_proxy(host: &DomHost) -> Option<crate::WindowProxy> {
     document_global(host)?;
     crate::WindowProxy::in_realm(&document_realm(host)?)
 }
@@ -3886,6 +3886,7 @@ fn install_window_relationships(global: &JsObject, cap: &Cap, ctx: &mut Context)
         ("top", window_top),
         ("frameElement", window_frame_element),
         ("length", window_length),
+        ("name", window_name),
     ] {
         let get = nf(NativeFunction::from_copy_closure_with_captures(getter, cap.clone()), ctx);
         let mut descriptor = PropertyDescriptor::builder().get(get)
@@ -3894,6 +3895,10 @@ fn install_window_relationships(global: &JsObject, cap: &Cap, ctx: &mut Context)
             let set = nf(NativeFunction::from_copy_closure_with_captures(
                 replace_window_relationship, (cap.clone(), name),
             ), ctx);
+            descriptor = descriptor.set(set);
+        }
+        if name == "name" {
+            let set = nf(NativeFunction::from_copy_closure_with_captures(set_window_name, cap.clone()), ctx);
             descriptor = descriptor.set(set);
         }
         global.define_property_or_throw(js_string!(name), descriptor.build(), ctx)?;
@@ -3920,6 +3925,18 @@ fn window_frame_element(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context
 
 fn window_length(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
     Ok((child_document::window_count(&cap.host) as u32).into())
+}
+
+fn window_name(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Ok(document_window_proxy(&cap.host).map_or_else(|| js_string!(), |window| window.name()).into())
+}
+
+fn set_window_name(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let name = args.get_or_undefined(0).to_string(ctx)?;
+    if let Some(window) = document_window_proxy(&cap.host) {
+        window.set_name(name);
+    }
+    Ok(JsValue::undefined())
 }
 
 fn replace_window_relationship(

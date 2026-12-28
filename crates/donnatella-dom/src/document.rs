@@ -46,6 +46,7 @@ pub struct FrameInitialization {
 struct FrameConnection {
     epoch: u64,
     initialization: FrameInitializationState,
+    target_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -74,6 +75,7 @@ pub struct Document {
     selected_stylesheet_set: Option<String>,
     stylesheet_media_overrides: BTreeMap<NodeId, String>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
+    changed_frame_names: BTreeSet<NodeId>,
     connected_navigable_containers: Vec<NodeId>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     popover_target_revisions: BTreeMap<NodeId, u64>,
@@ -207,6 +209,7 @@ impl Document {
             selected_stylesheet_set: None,
             stylesheet_media_overrides: BTreeMap::new(),
             frame_connections: BTreeMap::new(),
+            changed_frame_names: BTreeSet::new(),
             connected_navigable_containers: Vec::new(),
             commandfor_revisions: BTreeMap::new(),
             popover_target_revisions: BTreeMap::new(),
@@ -574,6 +577,38 @@ impl Document {
         self.frame_connections.get(&node).map_or(0, |connection| connection.epoch)
     }
 
+    /// The name of the current frame connection, which can differ from the
+    /// element's attribute after a script assigns to its Window.name.
+    pub fn frame_target_name(&self, node: NodeId) -> Option<&str> {
+        self.frame_connections.get(&node)?.target_name.as_deref()
+    }
+
+    pub fn set_frame_target_name(&mut self, node: NodeId, name: String) -> bool {
+        let Some(current) = self.frame_connections.get_mut(&node)
+            .and_then(|connection| connection.target_name.as_mut()) else { return false };
+        if *current == name {
+            return false;
+        }
+        *current = name;
+        self.changed_frame_names.insert(node);
+        true
+    }
+
+    /// Coalesce live target name changes before publishing them to the frontend.
+    pub fn take_frame_name_changes(&mut self) -> BTreeMap<NodeId, (u64, Option<String>)> {
+        std::mem::take(&mut self.changed_frame_names).into_iter().map(|node| {
+            let current = self.frame_target_name(node).map(str::to_owned);
+            (node, (self.frame_connection_epoch(node), current))
+        }).collect()
+    }
+
+    fn frame_name_attribute_changed(&mut self, node: NodeId, attribute: &str) {
+        if attribute == "name" && self.frame_target_name(node).is_some() {
+            let name = self.content_attribute(node, "name").unwrap_or_default().to_owned();
+            self.set_frame_target_name(node, name);
+        }
+    }
+
     /// Connection generation of an iframe.
     pub fn iframe_connection_epoch(&self, node: NodeId) -> u64 {
         self.frame_connection_epoch(node)
@@ -653,7 +688,10 @@ impl Document {
                 .or_else(|| self.inherited_base_url.clone()).or_else(|| self.url.clone()),
             base_encoding: self.character_encoding,
         };
-        self.frame_connections.get_mut(&node).unwrap().initialization = FrameInitializationState::Pending(initialization);
+        let name = self.content_attribute(node, "name").unwrap_or_default().to_owned();
+        let connection = self.frame_connections.get_mut(&node).unwrap();
+        connection.initialization = FrameInitializationState::Pending(initialization);
+        connection.target_name = Some(name);
     }
 
     /// Whether the script has been prepared already or was parsed inert.
@@ -826,6 +864,8 @@ impl Document {
                     let connection = self.frame_connections.get_mut(&frame).unwrap();
                     connection.epoch = connection.epoch.wrapping_add(1);
                     connection.initialization = FrameInitializationState::Unrecorded;
+                    connection.target_name = None;
+                    self.changed_frame_names.insert(frame);
                 }
             }
             if !self.stylesheet_revisions.is_empty() && self.is_connected(child) {
@@ -1719,6 +1759,9 @@ impl Document {
     }
 
     fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool, null_namespace: bool) {
+        if null_namespace {
+            self.frame_name_attribute_changed(id, name_lc);
+        }
         if null_namespace && name_lc == "href" && self.is_html_element(id, "base") {
             self.refresh_frozen_base(Some(id));
         }
@@ -1859,6 +1902,7 @@ impl Document {
                     self.reflected_target_changed(id, &removed.name);
                     if removed.name == "popover" { self.popover_attribute_changed(id); }
                     self.embedded_resource_attribute_changed(id, &removed.name);
+                    self.frame_name_attribute_changed(id, &removed.name);
                     if removed.name == "href" && self.is_html_element(id, "base") {
                         self.refresh_frozen_base(Some(id));
                     }

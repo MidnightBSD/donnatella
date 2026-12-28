@@ -38,9 +38,10 @@ or test-run logs; git history and commit messages hold those.
 
 #### Window named access and window relationships
 
-- IDs and legacy `name`s (`embed`, `form`, `img`, `object`) resolve on `window` and as bare identifiers; child frame names come from the container's `name`.
+- IDs and legacy `name`s (`embed`, `form`, `img`, `object`) resolve on `window` and as bare identifiers. For `frame` and `iframe`, named access and browser navigation use the live connection's target name. Changing the element's `name` updates that target name. Assigning the child Window's `name` updates it without changing the element attribute. A new document in the same child connection keeps the name. Removing the frame retires its name, and reinsertion starts a new connection.
 - `parent`, `top`, `frameElement`, initial `about:blank` documents and cross-origin `SecurityError`s work.
-- Indexed child access is described under Framesets. Open: names set via `window.name`, cross-origin access to named child windows, `window.open` and opener relationships, cross-origin child `location` writes to an ancestor.
+- At WPT revision `078ddfbdf`, `window-named-properties.html` passes 7/7 assertions (previously 5/7). A GTK loopback smoke test also verifies that a scripted link reaches the renamed iframe while preserving its WindowProxy.
+- Indexed child access is described under Framesets. Open: top-level `window.name` across document navigations and named tabs, historical names on child history traversal, scripted target names for `object` and `embed`, cross-origin access to named child windows, `window.open` and opener relationships, and cross-origin child `location` writes to an ancestor.
 
 ### Meta refresh and `Refresh` header
 

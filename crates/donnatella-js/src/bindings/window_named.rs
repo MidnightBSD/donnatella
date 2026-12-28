@@ -165,11 +165,14 @@ fn lookup(
                 members.push(node);
             }
             let is_frame = doc.is_frame_element(node);
-            if (is_frame
-                || doc.is_html_element(node, "object")
-                || doc.is_html_element(node, "embed"))
-                && doc.content_attribute(node, "name") == Some(name.as_str())
-            {
+            let target_name = if is_frame {
+                doc.frame_target_name(node)
+            } else if doc.is_html_element(node, "object") || doc.is_html_element(node, "embed") {
+                doc.content_attribute(node, "name")
+            } else {
+                None
+            };
+            if target_name == Some(name.as_str()) {
                 children.push((node, is_frame));
             }
         }

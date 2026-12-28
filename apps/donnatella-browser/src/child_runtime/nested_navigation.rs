@@ -83,8 +83,12 @@ impl NestedNavigation {
         !self.sources.is_empty()
     }
 
-    pub(super) fn context_name(&self, node: NodeId) -> Option<&str> {
-        self.context_names.get(&node).and_then(Option::as_deref)
+    pub(super) fn context_name<'a>(&'a self, document: &'a Document, node: NodeId) -> Option<&'a str> {
+        if document.is_frame_element(node) {
+            document.frame_target_name(node).filter(|name| !name.is_empty() && !name.starts_with('_'))
+        } else {
+            self.context_names.get(&node).and_then(Option::as_deref)
+        }
     }
 
     pub(super) fn has_parent_request(&self) -> bool { self.parent_request.is_some() || self.validation.is_some() }
@@ -271,7 +275,11 @@ impl NestedNavigation {
             }).flatten();
             let destination = sibling.as_ref().map_or(node, |target| target.node);
             let destination_token = sibling.as_ref().map_or(&navigation.token, |target| &target.token);
-            let source_name = self.context_names.get(&node).cloned().flatten();
+            let source_name = if let Some(engine) = agent.as_ref() {
+                self.context_name(&engine.host.doc.borrow(), node).map(str::to_owned)
+            } else {
+                self.context_name(document, node).map(str::to_owned)
+            };
             let context_name = sibling.as_ref().map(|target| target.name.as_str()).or(source_name.as_deref());
             // Scripted links and GET forms may originate in a timer or job
             // instead of a native interaction. Use the same leaf policy.
@@ -783,12 +791,12 @@ mod tests {
         navigation.sources.insert(node, LiveSource::of(&doc, node).unwrap());
         doc.set_attribute(node, "name", "new-name");
         navigation.retain_sources(&doc);
-        assert_eq!(navigation.context_name(node), Some("original"));
+        assert_eq!(navigation.context_name(&doc, node), Some("original"));
         let parent = doc.parent(node).unwrap();
         doc.remove_child(parent, node);
         doc.append_child(parent, node);
         navigation.retain_sources(&doc);
-        assert_eq!(navigation.context_name(node), None);
+        assert_eq!(navigation.context_name(&doc, node), None);
     }
 
     #[test]

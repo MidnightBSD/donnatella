@@ -93,6 +93,10 @@ impl JsEngine {
         &self.origin
     }
 
+    pub fn frame_target_name(&self) -> Option<String> {
+        crate::bindings::document_window_proxy(&self.host)?.frame_target_name()
+    }
+
     /// Initialize an embedded document in a new realm of this engine.
     pub fn create_document_realm(
         &mut self,
@@ -542,6 +546,57 @@ mod tests {
         let mut document = donnatella_html::parse(markup);
         document.set_url(Some(url.to_owned()));
         document
+    }
+
+    #[test]
+    fn frame_name_updates_the_navigable_and_survives_navigation() {
+        let mut engine = JsEngine::new(page(
+            "<iframe id='container' name='original'></iframe>",
+            "https://example.test/",
+        )).unwrap();
+        let first = engine.eval(r#"
+            const iframe = document.getElementById('container');
+            const saved = iframe.contentWindow;
+            const initial = name === '' && saved.name === 'original' && original === saved;
+            iframe.name = 'changed';
+            const reflected = saved.name === 'changed' && window.changed === saved &&
+                window.original === undefined;
+            saved.name = 'scripted';
+            initial && reflected && iframe.name === 'changed' && saved.name === 'scripted' &&
+                scripted === saved && window.changed === undefined;
+        "#).unwrap();
+        assert_eq!(first.as_boolean(), Some(true));
+        let node = engine.host.doc.borrow().get_element_by_id("container").unwrap();
+        let initial = engine.take_initial_frame(node, 0).unwrap().unwrap();
+        let mut foreign = engine.create_window_document_realm(
+            page("<p>loaded</p>", "https://other.test/"), None, false, None,
+            initial.document.window_proxy().cloned(),
+        ).unwrap();
+        engine.set_frame_document(node, Some(&foreign));
+        drop(initial);
+        engine.with_document(&mut foreign, |child| {
+            assert_eq!(child.frame_target_name().as_deref(), Some("scripted"));
+            assert_eq!(child.eval("name === 'scripted'").unwrap().as_boolean(), Some(true));
+        });
+        assert_eq!(engine.eval(r#"
+            try { saved.name; false; }
+            catch (error) { error.name === 'SecurityError'; }
+        "#).unwrap().as_boolean(), Some(true));
+
+        let local = engine.create_window_document_realm(
+            page("<p>returned</p>", "https://example.test/return"), None, false, None,
+            foreign.window_proxy().cloned(),
+        ).unwrap();
+        engine.set_frame_document(node, Some(&local));
+        let last = engine.eval(r#"
+            const returned = saved === iframe.contentWindow && saved.name === 'scripted';
+            iframe.remove();
+            saved.name = 'detached';
+            const removed = saved.name === '' && saved.closed && window.scripted === undefined;
+            document.body.append(iframe);
+            returned && removed && iframe.contentWindow !== saved && iframe.contentWindow.name === 'changed';
+        "#).unwrap();
+        assert_eq!(last.as_boolean(), Some(true));
     }
 
     #[test]

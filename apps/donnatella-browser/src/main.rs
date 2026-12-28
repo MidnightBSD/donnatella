@@ -65,9 +65,7 @@ use forms::{build_submission_with_files, default_submitter, dialog_submission, e
 use webview::{PageState, WebView};
 use donnatella_js::{JsEngine, PointerClick, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptActions};
-use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(feature = "media")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -117,6 +115,11 @@ fn cancel_navigation_scroll(page: &mut PageState) {
 }
 
 enum InboxMsg {
+    FrameNames {
+        tab_id: usize,
+        navigation: u64,
+        names: BTreeMap<NodeId, (u64, Option<String>)>,
+    },
     Loaded {
         tab_id: usize,
         seq: u64,
@@ -1154,6 +1157,16 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
+                    InboxMsg::FrameNames { tab_id, navigation, names } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }) {
+                            let page = tab.page.borrow();
+                            for state in [&page.frames, &page.iframe_frames] {
+                                state.lock().unwrap().update_frame_names(&names);
+                            }
+                        }
+                    }
                     InboxMsg::ScriptAction { tab_id, navigation, action } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
@@ -2041,6 +2054,7 @@ fn post_navigation(url: &str, content_type: &str, body: &[u8]) -> donnatella_net
 
 /// Forward what a round of script execution produced.
 fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) {
+    report_frame_names(engine, tab_id, navigation);
     for m in engine.host.take_console() {
         devtools::console_inbox().lock().unwrap().push(m);
     }
@@ -2066,6 +2080,13 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     };
     if let Some(message) = message {
         inbox().lock().unwrap().push(message);
+    }
+}
+
+fn report_frame_names(engine: &JsEngine, tab_id: usize, navigation: u64) {
+    let names = engine.host.doc.borrow_mut().take_frame_name_changes();
+    if !names.is_empty() {
+        inbox().lock().unwrap().push(InboxMsg::FrameNames { tab_id, navigation, names });
     }
 }
 
@@ -3326,7 +3347,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 let Some(bounds) = embedded_box_bounds(&tree.root, node) else { continue };
                 let slot = frames::FrameSlot {
                     node,
-                    name: doc.get_attribute(node, "name").map(str::to_owned),
+                    name: frames::slot_name(&engine.host.doc.borrow(), node),
                     src: None,
                     bounds,
                 };
@@ -3359,6 +3380,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 child_content.push(frame);
             }
         }
+        frames::refresh_frame_slot_names(&engine.host.doc.borrow(), &mut child_slots, &mut child_content);
         if iframe_state.lock().unwrap().generation != seq {
             continue 'page;
         }
@@ -3677,6 +3699,7 @@ fn report_child_navigations(
     children: &mut child_runtime::ChildDocuments,
     source: fn(NodeId) -> frames::Focus,
 ) {
+    report_frame_names(engine, tab_id, navigation);
     let state = state.lock().unwrap();
     // Collecting committed navigation requests inspects host state without executing scripts.
     let host = engine.host.clone();
@@ -3728,7 +3751,7 @@ fn render_frameset(
     let w = (width.ceil() as i32).clamp(1, 4096);
     let h = (height.ceil() as i32).clamp(1, 4096);
     let overrides = state.lock().unwrap().track_overrides.clone();
-    let (slots, dividers) = frames::frame_layout(doc, f64::from(w), f64::from(h), &overrides)
+    let (mut slots, dividers) = frames::frame_layout(doc, f64::from(w), f64::from(h), &overrides)
         .unwrap_or_default();
     children.retain(|node| slots.iter().any(|slot| slot.node == node));
     let (urls, offsets, posts, forms, epochs, history) = {
@@ -3814,6 +3837,7 @@ fn render_frameset(
             content.push(frame);
         }
     }
+    frames::refresh_frame_slot_names(&engine.host.doc.borrow(), &mut slots, &mut content);
     let scene = frame_scroll::Scene { width: w, height: h, page: None, dividers: dividers.clone() };
     let Ok((surface, blink)) = scene.render(&content, &metrics) else { return false };
     let title = doc.document_title();

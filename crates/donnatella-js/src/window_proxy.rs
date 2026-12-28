@@ -13,7 +13,7 @@ use boa_engine::property::{Attribute, PropertyDescriptor};
 use boa_engine::realm::Realm;
 use boa_engine::symbol::JsSymbol;
 use boa_engine::{
-    Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, js_string,
+    Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
 };
 use donnatella_dom::NodeId;
 
@@ -58,6 +58,8 @@ pub struct WindowProxy {
 #[derive(Trace, Finalize, JsData)]
 struct WindowTarget {
     window: GcRefCell<Option<Window>>,
+    last_origin: GcRefCell<Option<Origin>>,
+    local_name: GcRefCell<JsString>,
     proxy: GcRefCell<Option<JsObject>>,
     reflect: Reflection,
     #[unsafe_ignore_trace]
@@ -221,6 +223,8 @@ impl WindowProxy {
             None,
             WindowTarget {
                 window: GcRefCell::new(None),
+                last_origin: GcRefCell::new(None),
+                local_name: GcRefCell::new(js_string!()),
                 proxy: GcRefCell::new(None),
                 reflect,
                 owner,
@@ -357,6 +361,44 @@ impl WindowProxy {
         self.target.borrow().data().owner.as_ref()?.host.upgrade()
     }
 
+    fn name_frame(&self) -> Option<(Rc<DomHost>, NodeId)> {
+        let target = self.target.borrow();
+        let state = target.data();
+        let (node, Container::Frame(_)) = state.container.get()? else {
+            return None;
+        };
+        Some((state.owner.as_ref()?.host.upgrade()?, node))
+    }
+
+    pub(crate) fn name(&self) -> JsString {
+        if let Some(name) = self.frame_target_name() {
+            return js_string!(name);
+        }
+        self.target.borrow().data().local_name.borrow().clone()
+    }
+
+    pub(crate) fn frame_target_name(&self) -> Option<String> {
+        let (owner, node) = self.name_frame()?;
+        let name = owner.doc.borrow().frame_target_name(node)?.to_owned();
+        Some(name)
+    }
+
+    pub(crate) fn set_name(&self, name: JsString) {
+        if let Some((owner, node)) = self.name_frame() {
+            if owner.doc.borrow_mut().set_frame_target_name(node, name.to_std_string_lossy()) {
+                let mut next = Some(owner);
+                while let Some(host) = next {
+                    host.mark_dirty();
+                    next = crate::bindings::document_realm(&host)
+                        .and_then(|realm| Self::in_realm(&realm))
+                        .and_then(|proxy| proxy.owner_host());
+                }
+            }
+        } else {
+            *self.target.borrow().data().local_name.borrow_mut() = name;
+        }
+    }
+
     pub(crate) fn has_ancestor(&self, ancestor: &DomHost) -> bool {
         let mut next = self.owner_host();
         while let Some(host) = next {
@@ -371,7 +413,10 @@ impl WindowProxy {
     }
 
     pub(crate) fn attach(&self, global: JsObject, origin: Origin) {
-        *self.target.borrow().data().window.borrow_mut() = Some(Window {
+        let target = self.target.borrow();
+        let state = target.data();
+        *state.last_origin.borrow_mut() = Some(origin.clone());
+        *state.window.borrow_mut() = Some(Window {
             global,
             origin,
             location: None,
@@ -585,9 +630,20 @@ fn get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     }
     if let Some(window) = same_origin_window(&target, ctx) {
         reflect(&target, window, |reflect| &reflect.get, &args[1..], ctx)
+    } else if args[1] == js_string!("name").into() && detached_same_origin(&target, ctx) {
+        Ok(js_string!().into())
     } else {
         cross_origin_value(&target, &args[1]).ok_or_else(|| security_error(ctx))
     }
+}
+
+fn detached_same_origin(target: &JsObject<WindowTarget>, ctx: &Context) -> bool {
+    let target = target.borrow();
+    let state = target.data();
+    state.current_window().is_none()
+        && caller_origin(ctx).is_some_and(|origin| {
+            state.last_origin.borrow().as_ref().is_some_and(|last| origin.same_origin(last))
+        })
 }
 
 fn set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -597,6 +653,9 @@ fn set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
             return Ok(false.into());
         }
         return reflect(&target, window, |reflect| &reflect.set, &args[1..], ctx);
+    }
+    if args[1] == js_string!("name").into() && detached_same_origin(&target, ctx) {
+        return Ok(true.into());
     }
     if args[1] == JsValue::from(js_string!("location")) {
         let write = target

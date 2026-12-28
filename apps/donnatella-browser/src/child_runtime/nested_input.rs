@@ -83,7 +83,7 @@ fn interact_in_child(
                 return None;
             }
             let route_current = || ancestors_current() && hop.matches(&host.doc.borrow());
-            let context_name = containing.nested_navigation.context_name(hop.node).map(str::to_owned);
+            let context_name = containing.nested_navigation.context_name(&host.doc.borrow(), hop.node).map(str::to_owned);
             let children = &mut containing.embedded_objects;
             let leaf = children.slots.get_mut(&hop.node)?;
             if !Arc::ptr_eq(&leaf.token, &hop.token) {
@@ -233,11 +233,12 @@ fn interact_in_child(
                 let response = embedded::EmbeddedResponse::from_fetch(response, "text/html");
                 embedded::allowed_from(&containing.security_url, &response.url).then_some(response)
             };
+            let live_name = engine.frame_target_name();
             let changed = containing.nested_navigation.apply_outputs(
                 children,
                 &doc,
                 &containing.security_url,
-                containing.context_name.as_deref(),
+                live_name.as_deref().or(containing.context_name.as_deref()),
                 &fetch,
                 [Navigation {
                     node: hop.node,
@@ -369,8 +370,7 @@ fn navigation_destination(effect: &Effect, host: &DomHost, forms_allowed: bool) 
 
 /// The current context is searched before other browsing context subtrees.
 pub(super) fn current_context_name(doc: &donnatella_dom::Document, owner: NodeId) -> Option<String> {
-    let name = doc.get_attribute(owner, "name")?;
-    (!name.is_empty() && !name.starts_with('_')).then(|| name.to_owned())
+    crate::frames::slot_name(doc, owner).filter(|name| !name.is_empty() && !name.starts_with('_'))
 }
 
 pub(super) fn targets_current_context(target: Option<&str>, context_name: Option<&str>) -> bool {

@@ -54,7 +54,7 @@ pub(super) fn sibling_target(
         ControlAction::Navigate { target, .. } => target.as_deref()?,
         _ => return None,
     };
-    if !is_other_context_name(name, navigation.context_name(source))
+    if !is_other_context_name(name, navigation.context_name(document, source))
         || containing_name == Some(name)
     {
         return None;
@@ -73,7 +73,7 @@ pub(super) fn sibling_target(
         .into_iter()
         .find(|&node| {
             node != source
-                && navigation.context_name(node) == Some(name)
+                && navigation.context_name(document, node) == Some(name)
                 && navigation.current(document, node)
                 && children.slots.contains_key(&node)
         })?;
