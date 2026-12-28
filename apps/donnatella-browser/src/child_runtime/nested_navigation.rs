@@ -747,7 +747,7 @@ mod tests {
             content_type: "text/html".into(),
             body: b"<p>Loaded</p>".to_vec(),
             refresh_header: None,
-            default_style: None, referrer_policy: None,
+            default_style: None, referrer_policy: None, image_preloads: Default::default(),
         };
         let parent = donnatella_html::parse("<object data=/document></object>");
         let posted = embedded::load_nested_post_response(

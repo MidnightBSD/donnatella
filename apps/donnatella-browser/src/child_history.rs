@@ -24,6 +24,7 @@ pub(crate) struct Response {
     pub document: Document,
     pub markup: Arc<str>,
     pub refresh_header: Option<String>,
+    pub image_preloads: donnatella_render::ResponseImagePreloads,
     pub inherited_origin: bool,
     pub blank_initiator: Option<NavigationInitiator>,
     pub network_get: bool,

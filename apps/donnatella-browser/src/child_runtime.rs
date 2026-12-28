@@ -253,15 +253,15 @@ impl Child {
             Source::History(entry) => entry.response.inherited_origin,
             Source::Url(_) | Source::Refresh(..) | Source::Posted(_) => false,
         };
-        let (mut document, markup, refresh_header) = if let Source::History(entry) = source {
+        let (mut document, markup, refresh_header, image_preloads) = if let Source::History(entry) = source {
             if !embedded::allowed_from(&key.parent_url, &entry.url) {
                 return None;
             }
             let mut document = entry.response.document.clone();
             document.set_url(Some(entry.url.clone()));
-            (document, entry.response.markup.clone(), entry.response.refresh_header.clone())
+            (document, entry.response.markup.clone(), entry.response.refresh_header.clone(), Default::default())
         } else if let Source::Object(source) = source {
-            (source.document.clone(), source.markup.clone(), source.refresh_header.clone())
+            (source.document.clone(), source.markup.clone(), source.refresh_header.clone(), source.image_preloads.clone())
         } else {
             let parent = key.parent_url.as_str();
             let fetched;
@@ -345,7 +345,8 @@ impl Child {
                     document.set_referrer_metadata(None, Some(parent.to_owned()));
                 }
             }
-            (document, markup, response.and_then(|response| response.refresh_header.clone()))
+            let image_preloads = response.map(|response| response.image_preloads.clone()).unwrap_or_default();
+            (document, markup, response.and_then(|response| response.refresh_header.clone()), image_preloads)
         };
         if let Some(initiator) = &key.blank_initiator {
             document.inherited_base_url = Some(initiator.base_url.clone());
@@ -385,6 +386,7 @@ impl Child {
                 document: document.clone(),
                 markup: markup.clone(),
                 refresh_header: refresh_header.clone(),
+                image_preloads,
                 inherited_origin,
                 blank_initiator: key.blank_initiator.clone(),
                 navigation_image: match source {
@@ -461,6 +463,20 @@ impl Child {
         let mut static_refresh = DeclarativeRefresh::default();
         let mut image_cache: HashMap<_, _> = history_response.navigation_image.clone()
             .into_iter().map(|(url, image)| (url, Some(image))).collect();
+        let initial_image_viewport = image_viewport(viewport, dpr);
+        // Use the committed response base even when a restored history entry
+        // has a same-document URL changed by script.
+        let preload_urls = history_response.image_preloads.urls(&history_response.document, initial_image_viewport);
+        let preload = |cache: &mut HashMap<_, _>| {
+            if !preload_urls.is_empty() {
+                let client = image_client_for_document(images, &history_response.document);
+                if client.is_some() {
+                    for url in &preload_urls {
+                        let _ = cached_image(cache, client.as_deref(), &security_url, url);
+                    }
+                }
+            }
+        };
         let mut pending_window_load = false;
         let document = if let Some(mut runtime) = runtime {
             runtime.with_engine(agent, |engine| {
@@ -487,7 +503,7 @@ impl Child {
                 engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
                 engine.set_device_pixel_ratio(dpr);
                 engine.enable_declarative_refresh_with_meta(refresh_header.as_deref(), scripts.meta_refresh_allowed);
-                let image_viewport = image_viewport(viewport, dpr);
+                let image_viewport = initial_image_viewport;
                 if images.is_some() {
                     engine.enable_lazy_image_loading(image_viewport);
                 }
@@ -497,6 +513,7 @@ impl Child {
                     let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
                 }
                 let _ = engine.pump_jobs();
+                preload(&mut image_cache);
                 pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
                 let _ = engine.pump_stylesheet_tasks();
                 pending_window_load = !adopt_initial && {
@@ -511,6 +528,7 @@ impl Child {
             });
             ChildDocument::Scripted(runtime)
         } else {
+            preload(&mut image_cache);
             if let Some(header) = refresh_header.as_deref() {
                 static_refresh.observe_header(&document, header);
             }
@@ -719,10 +737,28 @@ fn pump_images(
     cache: &mut HashMap<String, Option<DecodedImageResource>>,
 ) {
     if client.is_none() && cache.is_empty() { return; }
+    let client = image_client_for_document(client, &engine.host.doc.borrow());
     let cache = std::cell::RefCell::new(cache);
     let _ = engine.pump_image_tasks(viewport, &|url| {
-        cached_image(&mut cache.borrow_mut(), client, security_url, url)
+        cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url)
     });
+}
+
+/// Embedded image loads belong to the child response, even when its
+/// resource requests run on the containing document's worker thread.
+fn image_client_for_document<'a>(
+    client: Option<&'a donnatella_net::Client>,
+    document: &Document,
+) -> Option<std::borrow::Cow<'a, donnatella_net::Client>> {
+    let client = client?;
+    let Some(url) = document.url.as_deref().filter(|url| embedded::is_http_url(url)) else {
+        return Some(std::borrow::Cow::Borrowed(client));
+    };
+    Some(std::borrow::Cow::Owned(donnatella_net::Client {
+        referer: Some(url.to_owned()),
+        referrer_policy: document.referrer_policy().and_then(donnatella_net::ReferrerPolicy::parse).unwrap_or_default(),
+        ..client.clone()
+    }))
 }
 
 fn cached_image(
@@ -1364,9 +1400,10 @@ impl ChildDocuments {
             let sources = donnatella_render::select_images_for_layout(
                 &document, &css, image_viewport, &donnatella_render::PangoMetrics::new(),
             );
+            let client = image_client_for_document(images, &document);
             let cache = std::cell::RefCell::new(&mut child.image_cache);
             let decoded = donnatella_render::load_selected_images(&sources, &|url| {
-                cached_image(&mut cache.borrow_mut(), images, security_url, url)
+                cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url)
                     .map(|resource| resource.image)
             });
             let natural = donnatella_render::image_intrinsic_sizes(&decoded, &sources);
@@ -1661,7 +1698,7 @@ mod tests {
                     };
                     Some(EmbeddedResponse {
                         url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
-                        refresh_header: None, default_style: None, referrer_policy: None,
+                        refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                     })
                 },
                 &|_| None, Some(&mut root),
@@ -1748,7 +1785,7 @@ mod tests {
                 Some(EmbeddedResponse {
                     url: url.into(), content_type: "text/html".into(),
                     body: document.as_bytes().to_vec(), refresh_header: None,
-                    default_style: None, referrer_policy: None,
+                    default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
             }, &|_| None,
         ).unwrap();
@@ -1812,7 +1849,7 @@ mod tests {
                     content_type: content_type.into(),
                     body: body.as_bytes().to_vec(),
                     refresh_header: None,
-                    default_style: None, referrer_policy: None,
+                    default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
             };
             let mut children = ChildDocuments::default();
@@ -1849,7 +1886,7 @@ mod tests {
                     "https://example.test/instance" => { fetches.set(fetches.get() + 1); ("text/html", "<p>instance</p>") },
                     _ => panic!("unexpected resource {url}"),
                 };
-                Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.as_bytes().into(), refresh_header: None, default_style: None, referrer_policy: None })
+                Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.as_bytes().into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
             };
             let mut children = ChildDocuments::default();
             let render = |children: &mut ChildDocuments| children.render(
@@ -1891,7 +1928,7 @@ mod tests {
                 br#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">
                     <object declare id=target data=/instance></object>"#
             } else { fetches.set(fetches.get() + 1); b"<p>instance</p>" };
-            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None })
+            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
         };
         let mut children = ChildDocuments::default();
         let render = |children: &mut ChildDocuments| children.render(
@@ -1940,7 +1977,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: content_type.into(),
-                    body: text.as_bytes().to_vec(), refresh_header: None, default_style: None, referrer_policy: None,
+                    body: text.as_bytes().to_vec(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
             };
             let render = |children: &mut ChildDocuments| {
@@ -2010,7 +2047,7 @@ mod tests {
             };
             Some(EmbeddedResponse {
                 url: url.into(), content_type: content_type.into(), body: body.into(),
-                refresh_header: None, default_style: None, referrer_policy: None,
+                refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
         let mut children = ChildDocuments::default();
@@ -2053,7 +2090,7 @@ mod tests {
             };
             Some(EmbeddedResponse {
                 url: url.into(), content_type: content_type.into(), body,
-                refresh_header: None, default_style: None, referrer_policy: None,
+                refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
         let mut children = ChildDocuments::default();
@@ -2138,7 +2175,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: body.into(),
                 refresh_header: None,
-                default_style: None, referrer_policy: None,
+                default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
 
@@ -2171,7 +2208,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: markup.as_bytes().to_vec(),
                 refresh_header: None,
-                default_style: None, referrer_policy: None,
+                default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
         let mut children = ChildDocuments::default();
@@ -2250,7 +2287,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: "text/html".into(),
-                    body: markup.into_bytes(), refresh_header: None, default_style: None, referrer_policy: None,
+                    body: markup.into_bytes(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
             };
             let mut children = ChildDocuments::default();
@@ -2292,7 +2329,7 @@ mod tests {
             };
             Some(EmbeddedResponse {
                 url: url.to_owned(), content_type: "text/html".into(),
-                body: markup.as_bytes().to_vec(), refresh_header: None, default_style: None, referrer_policy: None,
+                body: markup.as_bytes().to_vec(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
         let mut children = ChildDocuments::default();
@@ -2334,7 +2371,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: markup.into_bytes(),
                 refresh_header: None,
-                default_style: None, referrer_policy: None,
+                default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
         let render = |children: &mut ChildDocuments| {
@@ -2383,7 +2420,7 @@ mod tests {
                     content_type: "text/html".into(),
                     body: markup.into_bytes(),
                     refresh_header: None,
-                    default_style: None, referrer_policy: None,
+                    default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
             };
             let mut children = ChildDocuments::default();
@@ -2416,7 +2453,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: "text/html".into(), body: markup.as_bytes().to_vec(),
-                    refresh_header: None, default_style: None, referrer_policy: None,
+                    refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
             };
             let mut children = ChildDocuments::default();
@@ -2478,7 +2515,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: "text/html".into(), body: markup.into_bytes(),
-                    refresh_header: None, default_style: None, referrer_policy: None,
+                    refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
             };
             let render = |children: &mut ChildDocuments| {
@@ -2551,7 +2588,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     url: url.to_owned(), content_type: "text/html".into(), body: body.into_bytes(),
-                    refresh_header: None, default_style: None, referrer_policy: None,
+                    refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
             };
             let mut children = ChildDocuments::default();
@@ -2608,7 +2645,7 @@ mod tests {
             Some(EmbeddedResponse {
                 url: url.into(), content_type: "text/html".into(),
                 body: source.as_bytes().to_vec(),
-                refresh_header: None, default_style: None, referrer_policy: None,
+                refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
         let render = |children: &mut ChildDocuments| children.render(
@@ -2788,7 +2825,7 @@ mod tests {
         let fetch = |url: &str| {
             Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None, referrer_policy: None,
+                default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
                 body: br#"<div id=next></div><script>
@@ -2886,7 +2923,7 @@ mod tests {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None, referrer_policy: None,
+                default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
                 body: br#"<p id=status>initial</p><script>
@@ -3051,7 +3088,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: b"<meta http-equiv=refresh content='0; url=/blocked'>".to_vec(),
                 refresh_header: Some("0; url=/redirect".into()),
-                default_style: None, referrer_policy: None,
+                default_style: None, referrer_policy: None, image_preloads: Default::default(),
             }),
             &|_| None,
         ).unwrap();
@@ -3075,7 +3112,7 @@ mod tests {
             *requests.borrow_mut().entry(url.to_owned()).or_default() += 1;
             Some(EmbeddedResponse {
                 refresh_header: None,
-                default_style: None, referrer_policy: None,
+                default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: b"<p>nested</p>".to_vec(),

@@ -7650,6 +7650,7 @@ mod child_reload_tests {
                 document: frame.document.clone(),
                 markup: "<p>old".into(),
                 refresh_header: None,
+                image_preloads: Default::default(),
                 inherited_origin: false,
                 blank_initiator: None,
                 network_get: true,
