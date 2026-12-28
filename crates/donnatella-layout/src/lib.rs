@@ -120,6 +120,7 @@ table[rules="groups" i] > :is(thead, tbody, tfoot) {
     border-color: inherit;
 }
 head, title, script, style, meta, link, base, basefont, template, source, datalist, param { display: none }
+noframes { display: none }
 img[sizes="auto" i], img[sizes^="auto," i] {
     contain: size !important;
     contain-intrinsic-size: 300px 150px;

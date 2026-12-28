@@ -503,6 +503,25 @@ fn display_none_removes_box() {
 }
 
 #[test]
+fn noframes_is_hidden_by_default_in_html_and_xhtml() {
+    let html = "<html xmlns='http://www.w3.org/1999/xhtml'><head></head><body>
+        <div><noframes id='fallback'>Alternate content</noframes></div><p>Page content</p>
+        </body></html>";
+    for doc in [
+        donnatella_html::parse(html),
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(html).unwrap(),
+    ] {
+        let fallback = doc.get_element_by_id("fallback").unwrap();
+        let hidden = build_and_layout(&doc, "", 400.0, &MockMetrics);
+        assert!(find(&hidden.root, &|node| node.element == Some(fallback)).is_none());
+        assert!(collect_text(&hidden.root).contains("Page content"));
+        let shown = build_and_layout(&doc, "noframes { display: block }", 400.0, &MockMetrics);
+        assert!(collect_text(&shown.root).contains("Alternate content"));
+    }
+}
+
+#[test]
 fn datalist_options_are_not_rendered_as_fallback_content() {
     let doc = donnatella_html::parse(
         "<body><input list='hints'><datalist id='hints'><option value='alpha'>alpha fallback</option><option>beta fallback</option></datalist><p>visible</p></body>",

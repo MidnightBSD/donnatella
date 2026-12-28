@@ -22,9 +22,9 @@ pub(crate) fn frameset(doc: &Document) -> Option<NodeId> {
 /// Return the fallback source for the HTML parser.
 /// HTML noframes is raw text; XHTML noframes contains parsed XML children.
 pub(crate) fn fallback_markup(doc: &Document, is_xml: bool) -> Option<String> {
-    frameset(doc)?;
-    let node = doc.get_elements_by_tag_name("noframes").into_iter().find(|&id| {
-        doc.element_namespace(id) == Some(&Namespace::Html)
+    let root = frameset(doc)?;
+    let node = doc.children(root).iter().copied().find(|&id| {
+        doc.element_name(id) == Some("noframes") && doc.element_namespace(id) == Some(&Namespace::Html)
     })?;
     let html = if is_xml {
         let mut html = String::new();
@@ -55,6 +55,14 @@ mod tests {
         let fallback = donnatella_html::parse(&fallback_markup(&doc, true).unwrap());
         assert_eq!(fallback.text_content(fallback.get_elements_by_tag_name("p")[0]), "Fallback");
         assert!(fallback_markup(&donnatella_html::parse("<body>normal</body>"), false).is_none());
+    }
+
+    #[test]
+    fn fallback_belongs_to_the_top_level_frameset() {
+        let doc = donnatella_html::parse("<head><noframes>Ignored head fallback</noframes></head>
+            <frameset><frameset><frame src='nested'><noframes>Inner fallback</noframes></frameset>
+            <noframes>Outer fallback</noframes></frameset>");
+        assert_eq!(fallback_markup(&doc, false).as_deref(), Some("Outer fallback"));
     }
 }
 
