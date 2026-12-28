@@ -1063,7 +1063,7 @@ impl JsEngine {
         &mut self,
         form: NodeId,
         submitter: Option<form_entries::Submitter>,
-    ) -> JsResult<Option<Vec<form_entries::FormEntry>>> {
+    ) -> JsResult<Option<form_entries::SubmissionData>> {
         let cap = bindings::ElCap::new(self.host.clone(), form);
         form_data::submission_entries(&cap, submitter, &mut self.ctx)
     }

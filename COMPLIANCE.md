@@ -14,7 +14,7 @@ or test-run logs; git history and commit messages hold those.
 - Parser coverage includes all 91 HTML 4.01 element names (Strict, Transitional, Frameset). In HTML4 mode, `isindex` serializes as its generated form.
 - Adoption agency recovery, formatting reconstruction and per-template insertion modes are implemented.
 - The parser builds the whole tree before scripts run (no streaming or script-driven tree mutation during parsing). `document.write()` only appends the parsed markup to `<body>`, and throws on XML documents.
-- HTML4 mode expands `isindex` into a form (browser selects it for HTML 4.0/4.01 public doctypes). XHTML 1.0 Transitional keeps the element and adds a prompt and field. Submission is UTF-8, not document-encoding dependent. HTML5 and XHTML Strict leave it alone.
+- HTML4 mode expands `isindex` into a form (browser selects it for HTML 4.0/4.01 public doctypes). XHTML 1.0 Transitional keeps the element and adds a prompt and field. Submission uses the form submission encoding. HTML5 and XHTML Strict leave it alone.
 - `<template>` contents live in an inert `DocumentFragment` (`template.content`).
 
 ### Character encoding
@@ -135,6 +135,7 @@ Supported:
 
 - GET and POST (URL-encoded, multipart, plain text), externally associated controls, `formtarget`/`target`/`base target`, new and named tabs, named iframes and objects.
 - `submit` event with `submitter`, `requestSubmit()`, `submit()`, `method=dialog`, `FormData` and the `formdata` event.
+- Submissions use the selected `accept-charset` or document encoding, including the encoding name in hidden `_charset_` controls. HTML4 and XHTML accept comma-separated encoding lists. `new FormData(form)` uses UTF-8 for `_charset_`.
 - `form.elements`, `document.forms`, `labels`, `RadioNodeList`, named access; form ownership set by the parser survives table foster placement and moves.
 - Constraint validation: required, custom errors, email/URL type, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors.
 
@@ -142,7 +143,6 @@ Gaps:
 
 - `reportValidity()` and blocked submission show no validation prompt.
 - Constraint validation is incomplete: 104 of 130 cases pass in each of the broader WPT `checkValidity` and `reportValidity` fixtures.
-- No legacy form encodings (non-UTF-8 `accept-charset`).
 - `FormData` cannot preserve unpaired UTF-16 surrogates.
 - Synthetic mouse coordinates on image submitters and submitter reassociation during submission are not handled.
 - POST is sent over HTTP/1.x only. A GET into an embedded target may be re-fetched on relayout.

@@ -23,7 +23,7 @@ pub type FormSubmitHandler = Rc<dyn Fn(
     &Document,
     NodeId,
     Option<crate::form_entries::Submitter>,
-    Vec<crate::form_entries::FormEntry>,
+    crate::form_entries::SubmissionData,
 )>;
 
 /// Capture hyperlink activation from the live document and its browsing context.

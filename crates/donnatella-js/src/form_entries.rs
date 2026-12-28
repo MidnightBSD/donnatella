@@ -1,6 +1,7 @@
 //! Successful form controls shared by FormData and browser submission.
 
 use donnatella_dom::{Document, FormFile as UploadedFile, Namespace, NodeId, NodeKind};
+use encoding_rs::{Encoding, UTF_8};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,26 @@ fn field_type(doc: &Document, control: NodeId) -> String {
 pub enum EntryValue {
     Text(String),
     File(Option<UploadedFile>),
+}
+
+/// The encoding is captured before the formdata event can mutate the form.
+pub struct SubmissionData {
+    pub entries: Vec<FormEntry>,
+    pub encoding: &'static Encoding,
+}
+
+pub fn submission_encoding(doc: &Document, form: NodeId) -> &'static Encoding {
+    let legacy = doc.legacy_html_compatibility || doc.content_type == Some("application/xhtml+xml");
+    let document_encoding = || Encoding::for_label(doc.character_encoding.as_bytes()).unwrap_or(UTF_8);
+    let encoding = match doc.content_attribute(form, "accept-charset") {
+        None => document_encoding(),
+        Some(value) if legacy && value.trim_ascii().eq_ignore_ascii_case("UNKNOWN") => document_encoding(),
+        Some(value) => value
+            .split(|ch: char| ch.is_ascii_whitespace() || (legacy && ch == ','))
+            .find_map(|label| Encoding::for_label(label.as_bytes()))
+            .unwrap_or(UTF_8),
+    };
+    encoding.output_encoding()
 }
 
 pub struct FormEntry {
@@ -107,6 +128,7 @@ pub fn collect_entries<'a>(
     doc: &Document,
     form: NodeId,
     submitter: Option<Submitter>,
+    encoding: &'static Encoding,
     files: impl Fn(NodeId) -> Option<&'a [UploadedFile]>,
 ) -> Vec<FormEntry> {
     if doc.is_legacy_xhtml_isindex(form) {
@@ -173,7 +195,7 @@ pub fn collect_entries<'a>(
                         entries.push(FormEntry::text(name, value.unwrap_or("on")))
                     }
                     "hidden" if name.eq_ignore_ascii_case("_charset_") => {
-                        entries.push(FormEntry::text(name, "UTF-8"))
+                        entries.push(FormEntry::text(name, encoding.name()))
                     }
                     "color" => {
                         if let Some(value) = donnatella_css::color_input_value(doc, node) {

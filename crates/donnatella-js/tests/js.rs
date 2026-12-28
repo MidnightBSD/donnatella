@@ -4133,6 +4133,36 @@ fn form_data_constructor_dispatches_a_shared_event_then_copies_entries() {
 }
 
 #[test]
+fn submission_keeps_its_encoding_when_formdata_changes_accept_charset() {
+    let mut engine = engine_with(
+        "<!doctype html><form id=f accept-charset=windows-1252><input type=hidden name=_charset_></form>",
+    );
+    let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = submitted.clone();
+    engine.set_form_submitter(true, Rc::new(move |_, _, _, data| {
+        received.borrow_mut().push((
+            data.encoding.name(),
+            data.entries[0].pair_value().to_owned(),
+            data.entries[1].pair_value().to_owned(),
+        ));
+    }));
+    engine.eval(r#"
+        const form = document.getElementById('f');
+        if (new FormData(form).get('_charset_') !== 'UTF-8') throw new Error('FormData default encoding');
+        form.addEventListener('formdata', e => {
+            form.acceptCharset = 'UTF-8';
+            e.formData.append('added', 'café');
+        });
+        form.requestSubmit();
+        form.requestSubmit();
+    "#).unwrap();
+    assert_eq!(*submitted.borrow(), [
+        ("windows-1252", "windows-1252".to_owned(), "café".to_owned()),
+        ("UTF-8", "UTF-8".to_owned(), "café".to_owned()),
+    ]);
+}
+
+#[test]
 fn form_data_mutations_feed_the_submission_handler() {
     let mut e = engine_with(
         "<!doctype html><form id=f><input name=field value=original><button id=send name=send value=ok></button></form><dialog id=d open><form id=close method=dialog></form></dialog>",
@@ -4142,7 +4172,7 @@ fn form_data_mutations_feed_the_submission_handler() {
     e.set_form_submitter(
         true,
         Rc::new(move |doc, form, _, entries| {
-            let values: Vec<_> = entries
+            let values: Vec<_> = entries.entries
                 .iter()
                 .map(|entry| (entry.name.clone(), entry.pair_value().to_owned()))
                 .collect();

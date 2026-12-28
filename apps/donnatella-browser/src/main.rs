@@ -3493,7 +3493,7 @@ fn submission_navigation_from_entries(
     form: NodeId,
     submitter: Option<Submitter>,
     allow_disabled_submitter: bool,
-    entries: Vec<donnatella_js::form_entries::FormEntry>,
+    entries: donnatella_js::form_entries::SubmissionData,
     allow_local_files: bool,
 ) -> ControlAction {
     if forms::exposes_password(doc, form, submitter) {

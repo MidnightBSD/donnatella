@@ -116,7 +116,7 @@ impl Class for FormData {
         } else {
             None
         };
-        let entries = construct(&form, submitter, ctx)?.ok_or_else(|| {
+        let entries = construct(&form, submitter, encoding_rs::UTF_8, ctx)?.ok_or_else(|| {
             crate::dom_exception::new_error(
                 "InvalidStateError",
                 "The form is already constructing its entry list",
@@ -192,6 +192,7 @@ impl Drop for EntryListGuard<'_> {
 fn construct(
     form: &ElCap,
     submitter: Option<Submitter>,
+    encoding: &'static encoding_rs::Encoding,
     ctx: &mut Context,
 ) -> JsResult<Option<Vec<Entry>>> {
     let constructing = &form.identity.constructing_entry_list;
@@ -201,7 +202,7 @@ fn construct(
     let _guard = EntryListGuard(constructing);
     let entries = {
         let doc = form.host.doc.borrow();
-        collect_entries(&doc, form.node, submitter, |node| {
+        collect_entries(&doc, form.node, submitter, encoding, |node| {
             Some(doc.selected_files(node))
         })
     };
@@ -253,8 +254,9 @@ pub(crate) fn submission_entries(
     form: &ElCap,
     submitter: Option<Submitter>,
     ctx: &mut Context,
-) -> JsResult<Option<Vec<FormEntry>>> {
-    let Some(entries) = construct(form, submitter, ctx)? else {
+) -> JsResult<Option<crate::form_entries::SubmissionData>> {
+    let encoding = crate::form_entries::submission_encoding(&form.host.doc.borrow(), form.node);
+    let Some(entries) = construct(form, submitter, encoding, ctx)? else {
         return Ok(None);
     };
     let current = form.current();
@@ -268,8 +270,9 @@ pub(crate) fn submission_entries(
     {
         return Ok(None);
     }
-    Ok(Some(
-        entries
+    Ok(Some(crate::form_entries::SubmissionData {
+        encoding,
+        entries: entries
             .into_iter()
             .map(|entry| {
                 let value = match entry.value.as_string() {
@@ -294,7 +297,7 @@ pub(crate) fn submission_entries(
                 }
             })
             .collect(),
-    ))
+    }))
 }
 
 fn required(args: &[JsValue], index: usize) -> JsResult<&JsValue> {
