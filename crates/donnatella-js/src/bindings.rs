@@ -2868,6 +2868,8 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
             ("createHTMLDocument", impl_create_html_document as DocumentMethod),
             ("createDocument", impl_create_document),
             ("createDocumentType", impl_create_document_type),
+            // every feature is claimed, as the DOM standard requires
+            ("hasFeature", |_, _, _, _| Ok(true.into())),
         ] {
             implementation.create_data_property_or_throw(
                 js_string!(name),
@@ -3931,6 +3933,13 @@ fn allow_location_navigation(host: &DomHost, ctx: &mut Context) -> JsResult2<()>
 fn queue_location_load(args: &[JsValue], cap: &Cap, replace: bool, ctx: &mut Context) -> JsResult2<JsValue> {
     let url = arg_string(args, 0, ctx)?;
     allow_location_navigation(&cap.host, ctx)?;
+    // a URL that cannot be parsed is an error, not a navigation
+    let base = cap.host.doc.borrow().url.as_deref().and_then(|base| ::url::Url::parse(base).ok());
+    if let Some(Err(error)) = base.map(|base| base.join(&url)) {
+        if error != ::url::ParseError::RelativeUrlWithCannotBeABaseBase {
+            return Err(crate::dom_exception::new_error("SyntaxError", "Invalid URL", ctx));
+        }
+    }
     *cap.host.navigated_to.borrow_mut() = Some(crate::NavigationRequest::Load {
         url, replace, initiator: crate::NavigationInitiator::capture(ctx),
     });

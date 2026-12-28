@@ -393,7 +393,13 @@
     'captureEvents', 'releaseEvents']) {
     define(global, name, noop);
   }
-  define(global, 'open', () => null);
+  define(global, 'open', (url) => {
+    if (url !== undefined && `${url}` !== '') {
+      try { new global.URL(`${url}`, document.baseURI); }
+      catch (error) { throw new global.DOMException('Invalid URL', 'SyntaxError'); }
+    }
+    return null;
+  });
   define(global, 'find', () => false);
   define(global, 'print', () => console.warn('print() is not supported'));
   define(global, 'scrollByLines', (lines) => global.scrollBy(0, 16 * lines));
