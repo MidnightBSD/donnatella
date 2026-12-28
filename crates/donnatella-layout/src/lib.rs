@@ -80,7 +80,7 @@ details > summary:first-of-type {
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 details::details-content { display: block; }
 details:not([open])::details-content { content-visibility: hidden; }
-table { display: table }
+table { display: table; box-sizing: border-box }
 caption { display: table-caption; text-align: center }
 thead { display: table-header-group }
 tbody { display: table-row-group }

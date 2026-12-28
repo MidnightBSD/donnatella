@@ -715,9 +715,9 @@ pub enum TableLayout {
     Fixed,
 }
 
-/// Intrinsic width keyword on a table grid.
+/// Intrinsic width keyword for the preferred size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IntrinsicTableWidth {
+pub(crate) enum IntrinsicWidth {
     MinContent,
     MaxContent,
     FitContent,
@@ -1033,7 +1033,7 @@ pub struct ResolvedProps {
     pub(crate) table_vertical_align: Option<VAlign>,
     /// `table-layout` (table boxes)
     pub table_layout: TableLayout,
-    pub(crate) intrinsic_table_width: Option<IntrinsicTableWidth>,
+    pub(crate) intrinsic_width: Option<IntrinsicWidth>,
     /// `caption-side` (caption boxes)
     pub caption_side: CaptionSide,
     /// `text-decoration` flags
@@ -1181,7 +1181,7 @@ impl Default for ResolvedProps {
             vertical_align: VAlign::Baseline,
             table_vertical_align: None,
             table_layout: TableLayout::Auto,
-            intrinsic_table_width: None,
+            intrinsic_width: None,
             caption_side: CaptionSide::Top,
             text_decoration: TextDecoration::default(),
             text_indent: Length::Px(0.0),
@@ -2344,16 +2344,14 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.width_auto = width == Some(Length::Auto);
     p.height_auto = height == Some(Length::Auto);
     p.width = width.filter(|width| *width != Length::Auto);
-    if matches!(p.display, Display::Table | Display::InlineTable) {
-        p.intrinsic_table_width = get("width").and_then(|value| {
-            match value.to_ascii_lowercase().as_str() {
-                "min-content" => Some(IntrinsicTableWidth::MinContent),
-                "max-content" => Some(IntrinsicTableWidth::MaxContent),
-                "fit-content" => Some(IntrinsicTableWidth::FitContent),
-                _ => None,
-            }
-        });
-    }
+    p.intrinsic_width = get("width").and_then(|value| {
+        match value.to_ascii_lowercase().as_str() {
+            "min-content" => Some(IntrinsicWidth::MinContent),
+            "max-content" => Some(IntrinsicWidth::MaxContent),
+            "fit-content" => Some(IntrinsicWidth::FitContent),
+            _ => None,
+        }
+    });
     p.height = height.filter(|height| *height != Length::Auto);
     p.aspect_ratio = get("aspect-ratio")
         .and_then(|value| donnatella_css::parse_aspect_ratio(&Tokenizer::tokenize(value)));
@@ -5054,6 +5052,7 @@ fn make_anonymous_row(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNode
         None,
         ResolvedProps {
             display: Display::TableRow,
+            writing_mode: parent.writing_mode,
             text_align: align,
             text_align_last: parent.text_align_last,
             direction: parent.direction,
@@ -5097,9 +5096,11 @@ fn make_anonymous_cell(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNod
         None,
         ResolvedProps {
             display: Display::TableCell,
+            writing_mode: parent.writing_mode,
             text_align: align,
             text_align_last: parent.text_align_last,
             direction: parent.direction,
+            direction_rtl: parent.direction_rtl,
             word_break: parent.word_break,
             line_break: parent.line_break,
             text_indent: parent.text_indent,

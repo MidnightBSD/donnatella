@@ -7,7 +7,7 @@
 //! static/relative/absolute/fixed, table layout, and partial adjoining block
 //! margin collapse (remaining deviations are documented in COMPLIANCE.md).
 
-use crate::box_tree::IntrinsicTableWidth::{FitContent, MaxContent, MinContent};
+use crate::box_tree::IntrinsicWidth::{FitContent, MaxContent, MinContent};
 use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
@@ -437,30 +437,34 @@ fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeomet
     // includes them.
     let width_floor = b.fieldset.as_ref().filter(|fieldset| fieldset.min_content)
         .map(|_| min_content_width(b, l));
+    let edges = padding[1] + padding[3] + border[1] + border[3];
+    let content_box_insets = if props.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
+    let intrinsic_width = props.intrinsic_width.map(|keyword| {
+        let available = containing_width - margin[1] - margin[3];
+        let border_box = match keyword {
+            MinContent => min_content_width(b, l),
+            MaxContent => max_content_width(b, l),
+            FitContent => max_content_width(b, l).min(available).max(min_content_width(b, l)),
+        };
+        (border_box - inline_padding_and_border(props, l) + edges - content_box_insets).max(0.0)
+    });
     let specified_width = props
         .width
         .filter(|width| b.fieldset.is_none() || *width != Length::Auto)
-        .map(|w| l.clamp_width(l.resolve_len(&w, props, Some(containing_width)), props, containing_width))
+        .map(|w| l.resolve_len(&w, props, Some(containing_width)))
+        .or(intrinsic_width)
+        .map(|w| l.clamp_width(w, props, containing_width))
         .or_else(|| {
             if props.min_width.is_none() && props.max_width.is_none() {
                 return None;
             }
-            let insets = if props.box_sizing == crate::box_tree::BoxSizing::ContentBox {
-                padding[1] + padding[3] + border[1] + border[3]
-            } else {
-                0.0
-            };
-            let automatic = (containing_width - margin[1] - margin[3] - insets).max(0.0);
+            let automatic = (containing_width - margin[1] - margin[3] - content_box_insets).max(0.0);
             let clamped = l.clamp_width(automatic, props, containing_width);
             (clamped != automatic).then_some(clamped)
         });
     let (width, ml, _mr) = match specified_width {
         Some(w) => {
-            let bw = if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
-                w
-            } else {
-                w + padding[1] + padding[3] + border[1] + border[3]
-            };
+            let bw = w + content_box_insets;
             let bw = bw.max(width_floor.unwrap_or(bw));
             let total = containing_width - bw;
             let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
@@ -631,7 +635,8 @@ fn room_beside_floats(
         .map(|float| float.y + float.h)
         .fold(top, f64::max);
     let margin = [1, 3].map(|side| l.resolve_len(&b.props.margin[side], &b.props, Some(containing_width)));
-    let sized = b.props.width.is_some_and(|width| width != Length::Auto);
+    let sized = b.props.intrinsic_width.is_some()
+        || b.props.width.is_some_and(|width| width != Length::Auto);
     let mut needed = None;
     loop {
         let reach = |side| float_intrusion(floats, top, top + 1.0, side, x, x + containing_width);
@@ -3401,7 +3406,9 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
                 + inline_padding_and_border(&b.props, l)
         }
         BoxKind::Replaced => {
-            let (w, _) = replaced_size(b, l);
+            // A replaced descendant's inline percentages depend on the
+            // width we are measuring. Resolve the cyclic part against zero.
+            let (w, _) = replaced_size_with_width_base(b, l, Some(0.0));
             w + inline_padding_and_border(&b.props, l)
         }
         _ => {
@@ -3410,31 +3417,14 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
             } else if has_only_inline_children(b) {
                 measure_inline_width(&b.children, l, true)
             } else {
-                b.children.iter().map(|c| min_content_width(c, l)).fold(0.0, f64::max)
+                b.children.iter()
+                    .filter(|child| !matches!(child.props.position, Position::Absolute | Position::Fixed))
+                    .map(|child| outer_min_content_width(child, l))
+                    .fold(0.0, f64::max)
             };
             inner + inline_padding_and_border(&b.props, l)
         }
     }
-}
-
-/// A cell's intrinsic minimum includes definite boxes in its contents, even
-/// when those boxes have no unbreakable text of their own.
-fn table_descendant_width_floor(b: &BoxNode, l: &Layout) -> f64 {
-    let content = if b.props.inline_size_containment {
-        0.0
-    } else {
-        b.children.iter()
-            .filter(|child| !matches!(child.props.position, Position::Absolute | Position::Fixed))
-            .map(|child| {
-                if child.kind != BoxKind::Inline && fixed_width(&child.props).is_some() {
-                    outer_max_content_width(child, l)
-                } else {
-                    table_descendant_width_floor(child, l) + horizontal_margins(child, l)
-                }
-            })
-            .fold(0.0, f64::max)
-    };
-    content + inline_padding_and_border(&b.props, l)
 }
 
 struct TableRows {
@@ -4114,8 +4104,7 @@ fn layout_table_f(
         )
     };
 
-    let inline_table = props.display == Display::InlineTable;
-    let intrinsic_width = props.intrinsic_table_width;
+    let intrinsic_width = props.intrinsic_width;
     let specified = props.width.filter(|width| *width != Length::Auto)
         .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
     let fixed = props.table_layout == TableLayout::Fixed
@@ -4508,12 +4497,7 @@ fn layout_table_f(
                     }
                 }
                 pref[col] = pref[col].max(maximum);
-                let minimum = min_content_width(cell, l);
-                minw[col] = minw[col].max(if matches!(intrinsic_width, Some(MinContent | FitContent)) {
-                    minimum.max(table_descendant_width_floor(cell, l))
-                } else {
-                    minimum
-                });
+                minw[col] = minw[col].max(min_content_width(cell, l));
             }
         }
         // Character-aligned cells share an axis: the widest prefix and the
@@ -4635,29 +4619,21 @@ fn layout_table_f(
         let preferred: f64 = pref.iter().sum();
         let minimum: f64 = minw.iter().sum();
         let available = (avail - spacing_total).max(0.0);
-        let col_space = match (specified, intrinsic_width) {
-            (Some(width), _) => (width - table_edges).max(0.0),
-            (None, Some(keyword)) => {
-                let tracks = match keyword {
-                    MinContent => minimum,
-                    MaxContent => preferred.max(minimum),
-                    FitContent => preferred.min(available).max(minimum),
-                };
-                (l.clamp_width(tracks + table_edges, &props, containing_width) - table_edges).max(0.0)
-            }
-            (None, None) if inline_table => preferred.min(available).max(minimum),
-            (None, None) => preferred.min(available),
+        let tracks = match intrinsic_width {
+            Some(MinContent) => minimum,
+            Some(MaxContent) => preferred,
+            Some(FitContent) | None => preferred.min(available),
         };
+        let size_edges = if props.box_sizing == BoxSizing::BorderBox { table_edges } else { spacing_total };
+        let width = specified.unwrap_or_else(|| {
+            l.clamp_width(tracks + size_edges, &props, containing_width)
+        });
+        let col_space = (width - size_edges).max(minimum);
         let mut col_w = vec![None; ncols];
         for (index, (track, &width)) in col_w.iter_mut().zip(&column_widths).enumerate() {
             if width != Length::Auto {
                 let mut used = l.resolve_len(&width, &props, Some(col_space)).min(col_space);
-                let constrained = b.table_columns.get(index).and_then(|column| {
-                    column.column.as_ref().or(column.group.as_ref())
-                }).is_some_and(|style| style.props.min_width.is_some() || style.props.max_width.is_some());
-                if specified.is_none() && constrained && !width.has_percent() {
-                    used = used.max(minw[index]);
-                }
+                used = used.max(minw[index]);
                 *track = Some(used);
             }
         }
@@ -5069,7 +5045,7 @@ fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
     };
     let p = &child.props;
     let zero = |lengths: &[Length]| lengths.iter().all(|v| *v == Length::Px(0.0));
-    if cell.props.vertical_align != VAlign::Middle
+    if (cell.props.vertical_align != VAlign::Middle && cell.element.is_some())
         || child.kind != BoxKind::Block || p.display != Display::Block
         || child.outside_marker.is_some() || !child.children.is_empty()
         || p.position != Position::Static || p.float != FloatSide::None
@@ -5158,8 +5134,7 @@ fn layout_vertical_measured_grid(
     };
     if !matches!(p.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr)
         || p.table_layout != TableLayout::Auto
-        || !auto(p.width) || !auto(p.height) || p.intrinsic_table_width.is_some()
-        || p.min_width.is_some() || p.max_width.is_some() || p.min_height.is_some() || p.max_height.is_some()
+        || p.intrinsic_width.is_some()
         || p.clear != ClearSide::None || !table.table_columns.is_empty() || !table.col_widths.is_empty()
         || table.cell_padding.is_some() || p.html_align_hint.is_some() || p.html_align_char
         || ((p.margin[1] == Length::Auto) != (p.margin[3] == Length::Auto))
@@ -5283,6 +5258,16 @@ fn layout_vertical_measured_grid(
     for (start, span, minimum) in row_spans {
         grow_table_span(&mut row_widths[start..start + span], minimum, hs, EmptySpanTracks::Last);
     }
+    let block_edges = 2.0 * hs + padding[1] + padding[3] + border[1] + border[3];
+    let inline_edges = 2.0 * vs + padding[0] + padding[2] + border[0] + border[2];
+    let content_box = p.box_sizing == BoxSizing::ContentBox;
+    let block_inset = if content_box { padding[1] + padding[3] + border[1] + border[3] } else { 0.0 };
+    let inline_inset = if content_box { padding[0] + padding[2] + border[0] + border[2] } else { 0.0 };
+    let block_minimum = l.clamp_width(
+        table_height_value(p.width, &p, Some(containing_width), l).unwrap_or(0.0),
+        &p, containing_width,
+    ) + block_inset - block_edges;
+    grow_table_span(&mut row_widths, block_minimum, hs, EmptySpanTracks::Even);
     let mut col_heights = vec![0.0_f64; ncols];
     let mut cell_heights: Vec<Vec<f64>> = Vec::with_capacity(nrows);
     let mut intrinsic_content: Vec<Vec<Option<VerticalIntrinsic>>> = Vec::with_capacity(nrows);
@@ -5351,10 +5336,15 @@ fn layout_vertical_measured_grid(
         }
         first = end;
     }
+    let inline_minimum = l.clamp_height(
+        table_height_value(p.height, &p, l.containing_height, l).unwrap_or(0.0),
+        &p, l.containing_height,
+    ) + inline_inset - inline_edges;
+    grow_table_span(&mut col_heights, inline_minimum, vs, EmptySpanTracks::Even);
     let block_size = row_widths.iter().sum::<f64>() + hs * rows.len().saturating_sub(1) as f64;
     let inline_size = col_heights.iter().sum::<f64>() + vs * ncols.saturating_sub(1) as f64;
-    let width = block_size + 2.0 * hs + padding[1] + padding[3] + border[1] + border[3];
-    let height = inline_size + 2.0 * vs + padding[0] + padding[2] + border[0] + border[2];
+    let width = block_size + block_edges;
+    let height = inline_size + inline_edges;
     table.width = width;
     table.height = height;
     if !p.border_collapse { table.suppress_border_paint = false; }
@@ -5400,7 +5390,9 @@ fn layout_vertical_measured_grid(
                         }
                     }
                 } else {
-                    for child in &mut cell.children { translate(child, block_extra / 2.0, dy); }
+                    let dx = if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
+                        else if reverse_block { block_extra } else { 0.0 };
+                    for child in &mut cell.children { translate(child, dx, dy); }
                 }
             }
         }
@@ -5586,6 +5578,12 @@ fn replaced_border_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
 /// attrs > intrinsic size > 300x150, preserving aspect ratio when only one
 /// dimension is specified.
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
+    // Table cells size to their content on the first pass.
+    let width_base = if l.inside_table_cell { None } else { l.containing_width };
+    replaced_size_with_width_base(b, l, width_base)
+}
+
+fn replaced_size_with_width_base(b: &BoxNode, l: &Layout, width_base: Option<f64>) -> (f64, f64) {
     let zoom = b.props.iframe_zoom;
     // Resolve percentages in the containing coordinate space while scaling
     // absolute lengths into the iframe element’s displayed box.
@@ -5597,8 +5595,6 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         length if length.has_percent() && base.is_none() => None,
         length => Some(l.resolve_len(&length, &b.props, unscaled(base)) * zoom),
     };
-    // table cells are sized from their content, so a percentage is cyclic there
-    let width_base = if l.inside_table_cell { None } else { l.containing_width };
     let mut css_w = b.props.width.and_then(|w| definite(w, width_base));
     let mut css_h = if l.inside_table_cell {
         table_height_value(b.props.height, &b.props, unscaled(l.containing_height), l).map(|height| height * zoom)
@@ -6081,7 +6077,7 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
         && b.props.width == Some(Length::Auto)
         && side_caption_intrinsic_width(b, l, false) > 0.0
     {
-        return table_max_content_width(b, l);
+        return table_intrinsic_width(b, l, false);
     }
     if let Some(w) = fixed_width(&b.props) {
         let side = if matches!(b.props.display, Display::Table | Display::InlineTable) {
@@ -6090,7 +6086,7 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
         return l.resolve_len(&w, &b.props, None) + side;
     }
     if matches!(b.props.display, Display::Table | Display::InlineTable) {
-        return table_max_content_width(b, l);
+        return table_intrinsic_width(b, l, false);
     }
     if flex_row_container(b) && !b.props.inline_size_containment {
         return flex_intrinsic_width(b, l, false) + inline_padding_and_border(&b.props, l);
@@ -6156,15 +6152,17 @@ fn block_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     widest.max(row)
 }
 
-/// Max-content width of a table: the sum of its widest cell in each column.
+/// Intrinsic width of a table: the sum of the contributions of its columns.
 /// This only measures. Running table layout here is exponential when tables
 /// are nested.
-fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
-    fn measure(b: &BoxNode, l: &Layout, columns: &mut Vec<f64>, other: &mut f64) {
+fn table_intrinsic_width(table: &BoxNode, l: &Layout, minimum: bool) -> f64 {
+    let contribution = if minimum { outer_min_content_width } else { outer_max_content_width };
+    fn measure(b: &BoxNode, l: &Layout, contribution: fn(&BoxNode, &Layout) -> f64,
+               columns: &mut Vec<f64>, other: &mut f64) {
         for child in &b.children {
             match child.props.display {
                 Display::TableCaption if matches!(child.props.caption_side, CaptionSide::Left | CaptionSide::Right) => {},
-                Display::TableRowGroup => measure(child, l, columns, other),
+                Display::TableRowGroup => measure(child, l, contribution, columns, other),
                 Display::TableRow => {
                     let mut column = 0;
                     for cell in &child.children {
@@ -6172,7 +6170,7 @@ fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
                         if columns.len() < column + span {
                             columns.resize(column + span, 0.0);
                         }
-                        let share = outer_max_content_width(cell, l) / span as f64;
+                        let share = contribution(cell, l) / span as f64;
                         for width in &mut columns[column..column + span] {
                             *width = width.max(share);
                         }
@@ -6180,20 +6178,43 @@ fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
                     }
                 }
                 // captions and loose content
-                _ => *other = other.max(outer_max_content_width(child, l)),
+                _ => *other = other.max(contribution(child, l)),
             }
         }
     }
     let (mut columns, mut other) = (Vec::new(), 0.0);
-    measure(table, l, &mut columns, &mut other);
+    measure(table, l, contribution, &mut columns, &mut other);
     let spacing = if table.props.border_collapse {
         0.0
     } else {
         l.resolve_len(&table.props.border_spacing[0], &table.props, None)
     };
-    let cells = columns.iter().sum::<f64>() + spacing * (columns.len() + 1) as f64;
+    let cells = columns.iter().sum::<f64>()
+        + if columns.is_empty() { 0.0 } else { spacing * (columns.len() + 1) as f64 };
     cells.max(other) + inline_padding_and_border(&table.props, l)
-        + side_caption_intrinsic_width(table, l, false)
+        + side_caption_intrinsic_width(table, l, minimum)
+}
+
+/// Min-content width of a child's margin box.
+fn outer_min_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    let p = &b.props;
+    let table = matches!(p.display, Display::Table | Display::InlineTable);
+    let edges = inline_padding_and_border(p, l);
+    let insets = if p.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
+    let grid_minimum = table.then(|| table_intrinsic_width(b, l, true));
+    let preferred = if let Some(width) = fixed_width(p) {
+        l.resolve_len(&width, p, None) + insets
+    } else if p.intrinsic_width == Some(MaxContent) {
+        max_content_width(b, l)
+    } else {
+        grid_minimum.unwrap_or_else(|| min_content_width(b, l))
+    };
+    let definite = |length: Option<Length>| length.filter(|v| *v != Length::Auto && !v.has_percent())
+        .map(|v| l.resolve_len(&v, p, None) + insets);
+    let margins = l.resolve_len(&p.margin[1], p, None) + l.resolve_len(&p.margin[3], p, None);
+    preferred.min(definite(p.max_width).unwrap_or(f64::INFINITY))
+        .max(definite(p.min_width).unwrap_or_default())
+        .max(grid_minimum.unwrap_or(edges)) + margins
 }
 
 /// Max-content width of a child's margin box.

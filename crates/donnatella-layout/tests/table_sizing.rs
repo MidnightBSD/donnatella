@@ -30,6 +30,41 @@ fn empty_table_accounts_for_border_and_padding_in_both_axes() {
 }
 
 #[test]
+fn min_content_wrapper_includes_anonymous_table_cells_and_margins() {
+    let html = "<!doctype html><div id=outer><div id=table><div id=content></div></div></div>";
+    for limit in ["inline-size", "max-inline-size"] {
+        let css = format!("#outer {{ width:min-content }}
+            #table {{ display:table; {limit}:30px; block-size:100px;
+                     border-inline:10px solid; margin-inline:10px }}
+            #content {{ inline-size:60px; block-size:100px }}");
+        assert_eq!(geometry(html, &css, "outer"), (100.0, 100.0), "{limit}");
+        assert_eq!(geometry(html, &css, "table"), (80.0, 100.0), "{limit}");
+    }
+}
+
+#[test]
+fn vertical_table_inline_size_cannot_clip_anonymous_cell_content() {
+    let html = "<!doctype html><div id=outer><div id=table><div id=content></div></div></div>";
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for limit in ["inline-size", "max-inline-size"] {
+            let css = format!("#outer {{ width:min-content }}
+                #table {{ display:table; writing-mode:{mode}; {limit}:30px;
+                         block-size:100px; border-inline:10px solid }}
+                #content {{ inline-size:80px; block-size:100px }}");
+            assert_eq!(geometry(html, &css, "outer"), (100.0, 100.0), "{mode} {limit}");
+            assert_eq!(geometry(html, &css, "table"), (100.0, 100.0), "{mode} {limit}");
+        }
+    }
+}
+
+#[test]
+fn percent_width_replaced_content_does_not_inflate_an_explicit_table_width() {
+    let html = "<!doctype html><table id=table><tr><td><img width=400 height=200></td></tr></table>";
+    let css = "table { width:100px; border-spacing:0 } img { width:100%; height:100% }";
+    assert_eq!(geometry(html, css, "table").0, 100.0);
+}
+
+#[test]
 fn table_minimum_height_is_distributed_to_auto_rows() {
     let html = "<!doctype html><table id=table><tr id=fixed><td>A</td></tr><tr id=auto><td>B</td></tr></table>";
     let css = "table { min-height: 100px; border-spacing: 0; padding: 5px; border: 1px solid }
