@@ -34,6 +34,7 @@ or test-run logs; git history and commit messages hold those.
 - `base` `href`/`target` drive `baseURI`, links, images and navigation. The document keeps the first base URL across same-document address changes and freezes a new URL when the first `href` changes or another base becomes first. The base element's own `href` getter continues to resolve against the current fallback URL.
 - `q`/`blockquote` `cite`, `ins`/`del` `cite`/`dateTime`, `time`, `data`; anchor/area URL properties and `relList`; `map.areas`; `div align`, `pre width`.
 - `document.anchors` is a live collection of HTML anchors with a `name` attribute. `document.embeds` and `document.plugins` share one live collection of HTML embeds.
+- `document.images`, `document.links` and `document.scripts` are live collections of HTML images, HTML anchor and area elements with `href`, and HTML scripts respectively.
 - `DocumentFragment`, `importNode` (documents rejected). Open: Attr-node imports, scoped custom element registries.
 - `element.attributes` is a `NamedNodeMap` of `Attr` nodes (`getAttributeNode`, `setAttributeNode`, `createAttribute` and their namespace forms). `childNodes`, `children` and `getElementsByTagName`/`ClassName` are live.
 - URL parsing gaps (anchor/area setters): special vs non-special URLs, IPv4 normalization, IDNA, percent-encoding.

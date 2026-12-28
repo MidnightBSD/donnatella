@@ -1001,8 +1001,6 @@
   // ---- document and window ----
   getter(document, 'visibilityState', () => 'visible');
   getter(document, 'hidden', () => false);
-  getter(document, 'images', () => Array.from(document.querySelectorAll('img')));
-  getter(document, 'links', () => Array.from(document.querySelectorAll('a[href], area[href]')));
 
   getter(global, 'outerWidth', () => global.innerWidth);
   getter(global, 'outerHeight', () => global.innerHeight);

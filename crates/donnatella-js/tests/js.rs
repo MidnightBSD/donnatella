@@ -3920,6 +3920,36 @@ fn access_keys_use_trusted_activation_for_labels_forms_and_links() {
 }
 
 #[test]
+fn document_images_links_and_scripts_track_html_descendants() {
+    let mut engine = engine_with(r#"
+        <img id=picture><a id=anchor></a><map><area id=area href=""></map>
+        <svg><a href="#"></a><script></script></svg>
+        <script id=data type="application/json"></script>
+    "#);
+    engine.eval(r#"
+        const assert = (condition, message) => { if (!condition) throw Error(message); };
+        const {images, links, scripts} = document;
+        for (const name of ["images", "links", "scripts"]) {
+            assert(document[name] instanceof HTMLCollection, name);
+        }
+        assert(images === document.images && links === document.links && scripts === document.scripts,
+               "same collections");
+        assert(images.length === 1 && images.namedItem("picture") === images[0], "images");
+        assert(links.length === 1 && links[0].id === "area", "links with an empty href");
+        assert(scripts.length === 1 && scripts[0].id === "data", "HTML scripts only");
+        const anchor = document.getElementById("anchor");
+        anchor.setAttributeNS("urn:example", "x:href", "#");
+        assert(links.length === 1, "namespaced href is excluded");
+        anchor.href = "#";
+        assert(links.length === 2 && links[0] === anchor, "live link membership and order");
+        anchor.removeAttribute("href");
+        images[0].remove();
+        scripts[0].remove();
+        assert(links.length === 1 && images.length === 0 && scripts.length === 0, "live removal");
+    "#).unwrap();
+}
+
+#[test]
 fn document_anchors_and_embeds_are_live_html_collections() {
     let mut engine = engine_with(r#"
         <a id=empty name=""></a><a id=pending></a>

@@ -251,6 +251,9 @@ enum DocumentCollection {
     Anchors,
     Applets,
     Embeds,
+    Images,
+    Links,
+    Scripts,
 }
 
 pub(super) fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
@@ -283,14 +286,20 @@ impl Collection {
 
     fn members(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
         if let Self::Document(collection) = self {
-            let tag = match collection {
-                DocumentCollection::Anchors => "a",
-                DocumentCollection::Embeds => "embed",
-                DocumentCollection::Applets => return Vec::new(),
-            };
+            if matches!(collection, DocumentCollection::Applets) {
+                return Vec::new();
+            }
             return descendant_elements(doc, root).into_iter().filter(|&node| {
-                doc.is_html_element(node, tag) && (!matches!(collection, DocumentCollection::Anchors)
-                    || doc.content_attribute(node, "name").is_some())
+                match collection {
+                    DocumentCollection::Anchors => doc.is_html_element(node, "a")
+                        && doc.content_attribute(node, "name").is_some(),
+                    DocumentCollection::Applets => false,
+                    DocumentCollection::Embeds => doc.is_html_element(node, "embed"),
+                    DocumentCollection::Images => doc.is_html_element(node, "img"),
+                    DocumentCollection::Links => doc.content_attribute(node, "href").is_some()
+                        && (doc.is_html_element(node, "a") || doc.is_html_element(node, "area")),
+                    DocumentCollection::Scripts => doc.is_html_element(node, "script"),
+                }
             }).collect();
         }
         if matches!(self, Self::ChildNodes) {
@@ -841,6 +850,9 @@ pub(super) fn install_document_collections(prototype: &JsObject, ctx: &mut Conte
         ("applets", "applets", DocumentCollection::Applets),
         ("embeds", "embeds", DocumentCollection::Embeds),
         ("plugins", "embeds", DocumentCollection::Embeds),
+        ("images", "images", DocumentCollection::Images),
+        ("links", "links", DocumentCollection::Links),
+        ("scripts", "scripts", DocumentCollection::Scripts),
     ] {
         let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(
             move |this, _, ctx| {

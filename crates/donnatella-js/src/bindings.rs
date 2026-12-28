@@ -2914,7 +2914,6 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         accessor("defaultView", doc_get_default_view, None)?;
         accessor("location", doc_get_location, None)?;
         accessor("currentScript", doc_get_current_script, None)?;
-        accessor("scripts", doc_get_scripts, None)?;
         accessor("forms", doc_get_forms, None)?;
 
         let implementation = JsObject::with_null_proto();
@@ -5030,18 +5029,6 @@ fn doc_get_current_script(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Con
 
 fn doc_get_forms(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     table::document_forms(&cap.host, ctx)
-}
-
-fn doc_get_scripts(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let nodes = cap.host.doc.borrow().get_elements_by_tag_name("script");
-    let arr = JsArray::from_iter(
-        nodes
-            .into_iter()
-            .map(|n| node_to_js(&cap.host, n, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
-        ctx,
-    );
-    Ok(JsValue::from(arr))
 }
 
 // ---- location parts ----------------------------------------------------------
