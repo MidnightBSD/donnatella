@@ -2787,10 +2787,14 @@ objects in direct and nested contexts, border exclusion, canceled clicks,
 association removal, and changed hrefs. A direct iframe and an HTML 4
 frameset also passed Tab and Enter, and a scrolled iframe retained correct
 map coordinates. Server-side `img ismap` clicks in direct and retained nested
-child documents use image-relative coordinates and the live anchor href; a
+child documents use image-relative coordinates and the live anchor href. A
 loopback GTK fixture checked cancellation and coordinates in both contexts.
-Nested Tab traversal and hover previews and top-level region click targets
-remain open.
+
+Top-level image-map clicks also dispatch to the matched region, including
+areas without href. The default action rechecks the region and uses its
+current href. GTK verified cancellation, non-link areas, map removal, and
+live href changes for HTML images and HTML 4 image objects. Nested Tab
+traversal and hover previews remain open.
 
 An isolated Xvfb check verified a green SVG object, a blue HTML document object,
 and visible fallback for an invalid image. A separate video-only WebM check

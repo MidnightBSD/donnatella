@@ -935,6 +935,9 @@ fn build_ui(app: &Application) {
                             Activation::Click { hit, x, y, pointer } => {
                                 click_default(&tab.page, &tab.webview, hit, (x, y), pointer, &url_entry, &status);
                             }
+                            Activation::MapClick(click) => {
+                                click_map_default(&tab.page, &tab.webview, click, &url_entry, &status);
+                            }
                             Activation::Keyboard { path } => {
                                 activate_focused_default(&tab, &path, &url_entry, &status);
                             }
@@ -6312,10 +6315,48 @@ fn handle_click(
     if with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false) {
         set_frame_focus(page, widget, None);
     }
+    let map_click = with_document(page, |doc| {
+        if !image_map::has_map(doc, hit) || !doc.dialog_allows_interaction(hit) {
+            return None;
+        }
+        let rect = with_image_box(page, doc, hit, image_rect)?;
+        let point = (x, y);
+        let area = image_map::area_at(doc, hit, point, rect)?;
+        Some(page_runtime::MapClick { image: hit, area, point, rect })
+    }).flatten();
+    if let Some(click) = map_click {
+        if !offer_to_page(page, Activation::MapClick(click)) {
+            click_map_default(page, widget, click, url_entry, status);
+        }
+        return;
+    }
     let interactive = with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false);
     if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
         click_default(page, widget, hit, (x, y), pointer, url_entry, status);
     }
+}
+
+fn click_map_default(
+    page: &Rc<RefCell<PageState>>,
+    widget: &WebView,
+    click: page_runtime::MapClick,
+    url_entry: &Entry,
+    status: &Label,
+) {
+    let action = with_document(page, |doc| {
+        if !click.is_current(doc) {
+            return ControlAction::None;
+        }
+        let focused = page.borrow_mut().forms.focus.take().is_some();
+        if let Some(href) = image_map::area_href(doc, click.image, click.area) {
+            link_action(doc, click.area, image_map::link_url(doc, href))
+        } else if focused {
+            ControlAction::Refresh
+        } else {
+            ControlAction::None
+        }
+    }).unwrap_or(ControlAction::None);
+    perform_control_action(action, page, widget, click.point.0, click.point.1, url_entry, status);
 }
 
 /// What a click does when the page's handlers let it.
@@ -6398,14 +6439,6 @@ fn click_default(
             return action;
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();
-        match image_map_hit(page, doc, hit, x, y) {
-            Some(image_map::MapHit::Link { area, href }) => {
-                let url = image_map::link_url(doc, href);
-                return link_action(doc, area, url);
-            }
-            Some(image_map::MapHit::NoLink) => return if focused { ControlAction::Refresh } else { ControlAction::None },
-            None => {}
-        }
         if let Some(link) = ancestor_element(doc, hit, "a") {
             if let Some(href) = doc.get_attribute(link, "href") {
                 let mut url = image_map::link_url(doc, href);

@@ -112,10 +112,29 @@ impl ScriptActions {
     }
 }
 
+/// The region and image geometry that were presented when the user clicked.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MapClick {
+    pub(crate) image: NodeId,
+    pub(crate) area: NodeId,
+    pub(crate) point: (f64, f64),
+    pub(crate) rect: crate::link_focus::Rect,
+}
+
+impl MapClick {
+    pub(crate) fn is_current(self, doc: &Document) -> bool {
+        [self.image, self.area].into_iter().all(|node| {
+            visible_target(doc, node) && doc.dialog_allows_interaction(node)
+                && crate::image_map::allows_focus(doc, node)
+        }) && crate::image_map::area_at(doc, self.image, self.point, self.rect) == Some(self.area)
+    }
+}
+
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]
 pub(crate) enum Activation {
     Click { hit: NodeId, x: f64, y: f64, pointer: u64 },
+    MapClick(MapClick),
     Keyboard { path: NodePath },
     ImplicitSubmit { path: NodePath },
     /// A key pressed in a focused control; not canceled, the UI applies it.
@@ -146,6 +165,14 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
             .dispatch_modified_keyboard_event(node, UiEvent::cancelable("keydown"), &name, *shift, *control)
             .unwrap_or(false);
     }
+    if let Activation::MapClick(click) = activation {
+        if !click.is_current(&engine.host.doc.borrow()) {
+            return true;
+        }
+        engine.notify_user_activation(input_time);
+        return engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
+            || !click.is_current(&engine.host.doc.borrow());
+    }
     let (target, implicit) = {
         let doc = engine.host.doc.borrow();
         match activation {
@@ -163,7 +190,7 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
                 let Some(node) = node else { return true };
                 (Some(node), None)
             }
-            Activation::KeyDown { .. } | Activation::KeyUp { .. } => return false,
+            Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => return false,
             Activation::ImplicitSubmit { path } => {
                 let Some(field) = path_to_node(&doc, path).filter(|&node| visible_target(&doc, node)) else {
                     return true;
@@ -224,7 +251,7 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
     let target = match activation {
         Activation::Click { hit, .. } => hit_control(doc, *hit),
         Activation::Keyboard { path } => path_to_node(doc, path),
-        Activation::ImplicitSubmit { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
+        Activation::MapClick(_) | Activation::ImplicitSubmit { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
     };
     target == Some(node)
 }
@@ -232,8 +259,8 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
 /// Resolve an accepted native activation against the live document.
 pub(crate) fn native_submission(doc: &Document, activation: &Activation) -> Option<(NodeId, Option<NodeId>)> {
     match activation {
-        // key events submit nothing themselves; their default action does
-        Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
+        // Key events submit nothing themselves; their default action does.
+        Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
         Activation::ImplicitSubmit { path } => implicit_submission(doc, path_to_node(doc, path)?),
         Activation::Click { hit, .. } => {
             let node = hit_control(doc, *hit)?;
@@ -547,6 +574,39 @@ mod tests {
 
     const FORM: &str = "<form id=f><input id=u name=u><input id=p type=password name=p>
         <button id=go>Go</button></form><a id=a href=/x onclick='return false'>x</a>";
+
+    #[test]
+    fn document_map_click_uses_the_region_and_revalidates_after_handlers() {
+        let mut engine = engine(
+            "<img id=i usemap='#m'><map name=m><area id=a href='/first' shape=rect coords='0,0,20,20'>             <area id=b shape=default></map>",
+            "var seen = ''; document.addEventListener('click', e => { seen = e.target.id; });",
+        );
+        let click = {
+            let doc = engine.host.doc.borrow();
+            MapClick {
+                image: doc.get_element_by_id("i").unwrap(),
+                area: doc.get_element_by_id("a").unwrap(),
+                point: (10.0, 10.0),
+                rect: (0.0, 0.0, 40.0, 40.0),
+            }
+        };
+        assert!(!activate(&mut engine, &Activation::MapClick(click)));
+        assert_eq!(text(&mut engine, "seen"), "a");
+
+        engine.eval("document.getElementById('a').onclick = e => e.preventDefault()").unwrap();
+        assert!(activate(&mut engine, &Activation::MapClick(click)));
+        engine.eval("document.getElementById('a').onclick = () => document.getElementById('i').removeAttribute('usemap')").unwrap();
+        assert!(activate(&mut engine, &Activation::MapClick(click)));
+
+        engine.eval("seen = ''; document.getElementById('i').setAttribute('usemap', '#m')").unwrap();
+        let no_link = MapClick {
+            area: engine.host.doc.borrow().get_element_by_id("b").unwrap(),
+            point: (35.0, 35.0),
+            ..click
+        };
+        assert!(!activate(&mut engine, &Activation::MapClick(no_link)));
+        assert_eq!(text(&mut engine, "seen"), "b");
+    }
 
     #[test]
     fn timer_post_is_visible_to_nested_scheduler() {
