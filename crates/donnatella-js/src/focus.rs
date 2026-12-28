@@ -177,7 +177,7 @@ pub(crate) fn change_focus(
     }
     let sequence = host.focus_sequence.get().wrapping_add(1);
     host.focus_sequence.set(sequence);
-    host.focused.set(None);
+    host.set_focused_node(None);
     if let Some(prior) = prior.filter(|&node| host.doc.borrow().is_live_node(node)) {
         host.doc.borrow_mut().remove_attribute(prior, "focused");
         host.mark_dirty();
@@ -191,7 +191,7 @@ pub(crate) fn change_focus(
         return Ok(());
     }
     if let Some(node) = target.filter(|&node| host.doc.borrow().focus_allowed(node)) {
-        host.focused.set(Some(node));
+        host.set_focused_node(Some(node));
         host.doc.borrow_mut().set_attribute(node, "focused", "");
         host.mark_dirty();
         bindings::fire_focus_event(host, node, prior, "focus", ctx)?;

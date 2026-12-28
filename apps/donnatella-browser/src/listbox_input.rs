@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use donnatella_dom::NodeId;
+use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, PointerClick, UiEvent};
 use gtk4::gdk::Key;
 
@@ -30,6 +30,16 @@ pub(crate) fn takes_key(key: Key, control: bool) -> bool {
                 | Key::KP_Enter
                 | Key::space
         ) || key.to_unicode().is_some_and(|ch| !ch.is_control()))
+}
+
+pub(crate) fn focus_owner(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if doc.is_html_element(node, "select") {
+        Some(node)
+    } else if doc.is_html_element(node, "option") {
+        doc.option_select(node)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn focus_hit(engine: &mut JsEngine, select: NodeId, hit: NodeId) {
@@ -103,16 +113,7 @@ impl Keys {
         // GUI input may carry the select from the last painted snapshot.
         // Scripts can move focus to another listbox before the input arrives.
         let select = focused
-            .and_then(|node| {
-                let doc = engine.host.doc.borrow();
-                if doc.is_html_element(node, "select") {
-                    Some(node)
-                } else if doc.is_html_element(node, "option") {
-                    doc.option_select(node)
-                } else {
-                    None
-                }
-            })
+            .and_then(|node| focus_owner(&engine.host.doc.borrow(), node))
             .unwrap_or(select);
         let picker = engine.has_custom_select_picker(select);
         let options = engine.listbox_options(select);

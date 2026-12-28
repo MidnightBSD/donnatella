@@ -20,6 +20,20 @@ impl ValidationStamp {
     pub fn is_current(&self) -> bool { self.0.load(Ordering::Acquire) == self.1 }
 }
 
+/// Live DOM focus readable by the native UI while the page thread owns the DOM.
+#[derive(Clone, Default)]
+pub struct NativeFocus(Arc<AtomicU64>);
+
+impl NativeFocus {
+    pub fn get(&self) -> Option<NodeId> {
+        self.0.load(Ordering::Acquire).checked_sub(1).map(|node| node as NodeId)
+    }
+
+    fn set(&self, node: Option<NodeId>) {
+        self.0.store(node.map_or(0, |node| u64::from(node) + 1), Ordering::Release);
+    }
+}
+
 /// Fetches an external resource (script src, module imports, etc.) by URL.
 /// Returns the raw bytes, or `None` if unavailable (offline mode). Shared
 /// (`Rc`) so the classic-script path and the ES module loader use the same
@@ -169,6 +183,8 @@ pub struct DomHost {
     /// The focused element, if any (`element.focus()` / `document.activeElement`).
     #[unsafe_ignore_trace]
     pub(crate) focused: Cell<Option<NodeId>>,
+    #[unsafe_ignore_trace]
+    native_focus: RefCell<Option<NativeFocus>>,
     pub(crate) focus_sequence: Cell<u64>,
     #[unsafe_ignore_trace]
     pub(crate) focus_before_dialog: RefCell<HashMap<NodeId, Option<NodeId>>>,
@@ -382,7 +398,7 @@ impl DomHost {
         }
         // Document-local focus and picker requests cannot follow a detached subtree.
         if source.focused.get().is_some_and(|node| nodes.contains_key(&node)) {
-            source.focused.set(None);
+            source.set_focused_node(None);
             source.focus_sequence.set(source.focus_sequence.get() + 1);
         }
         source.focus_before_dialog.borrow_mut().retain(|dialog, previous| {
@@ -417,6 +433,18 @@ impl DomHost {
         Self::with_loader(doc, None)
     }
 
+    pub(crate) fn set_focused_node(&self, node: Option<NodeId>) {
+        self.focused.set(node);
+        if let Some(focus) = self.native_focus.borrow().as_ref() {
+            focus.set(node);
+        }
+    }
+
+    pub(crate) fn publish_focus_to(&self, focus: NativeFocus) {
+        focus.set(self.focused.get());
+        self.native_focus.replace(Some(focus));
+    }
+
     pub fn with_loader(doc: Document, loader: Option<Loader>) -> Rc<DomHost> {
         Self::with_storage(doc, loader, None)
     }
@@ -434,6 +462,7 @@ impl DomHost {
             timers: RefCell::new(Vec::new()),
             next_timer: Cell::new(1),
             focused: Cell::new(None),
+            native_focus: RefCell::default(),
             focus_sequence: Cell::new(0),
             focus_before_dialog: RefCell::new(HashMap::new()),
             focus_before_popover: RefCell::new(HashMap::new()),
@@ -724,4 +753,3 @@ fn same_value(a: &JsValue, b: &JsValue) -> bool {
         _ => a == b,
     }
 }
-

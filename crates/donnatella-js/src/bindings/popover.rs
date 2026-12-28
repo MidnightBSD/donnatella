@@ -111,6 +111,10 @@ pub(super) fn show(cap: &ElCap, source: Option<&ElCap>, ctx: &mut Context) -> Js
             ctx,
         ));
     }
+    let close_picker = cap.host.doc.borrow().popover_closes_select_picker(cap.node, source_node, effective_mode);
+    if close_picker {
+        crate::select_picker::hide(&cap.host, true, ctx)?;
+    }
     let previous_focus = if effective_mode != PopoverMode::Manual
         && cap.host.doc.borrow().top_dismissible_popover().is_none()
     {

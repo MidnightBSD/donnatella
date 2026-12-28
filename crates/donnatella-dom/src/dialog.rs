@@ -67,6 +67,7 @@ impl Document {
     }
 
     pub(crate) fn forget_open_dialog(&mut self, node: NodeId) {
+        self.close_descendant_select_picker(node);
         self.open_dialogs.retain(|&dialog| dialog != node);
         self.modal_dialogs.retain(|&dialog| dialog != node);
         if !self.is_popover_open(node) { self.top_layer.retain(|&entry| entry != node); }
@@ -104,6 +105,7 @@ impl Document {
         if !self.can_show_dialog(node, modal)? {
             return Ok(());
         }
+        self.hide_select_picker();
         self.set_attribute(node, "open", "");
         if modal {
             self.modal_dialogs.retain(|&dialog| dialog != node);

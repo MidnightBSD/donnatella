@@ -4916,3 +4916,57 @@ fn custom_select_dropdown_show_picker_uses_both_appearances_and_observable_open_
     e.eval("nativeSelect.showPicker()").unwrap();
     assert_eq!(e.take_picker_request(), e.host.doc.borrow().get_element_by_id("native"));
 }
+
+#[test]
+fn custom_select_dropdown_focus_observer_tracks_script_moves_and_picker_close() {
+    let mut e = engine_with(r#"
+        <style>select, select::picker(select) { appearance: base-select }</style>
+        <form id=target></form>
+        <select id=first><option>First</option></select>
+        <select id=second><button>Trigger</button><option id=choice>Second</option></select>
+    "#);
+    let focus = donnatella_js::NativeFocus::default();
+    e.publish_focus_to(focus.clone());
+    let (first, second, choice) = {
+        let doc = e.host.doc.borrow();
+        (doc.get_element_by_id("first"), doc.get_element_by_id("second"), doc.get_element_by_id("choice"))
+    };
+    e.eval("first.focus()").unwrap();
+    assert_eq!(focus.get(), first);
+    e.eval("target.appendChild(second); second.focus()").unwrap();
+    assert_eq!(focus.get(), second);
+
+    assert!(e.show_custom_select_picker(second.unwrap()).unwrap());
+    assert_eq!(focus.get(), choice);
+    assert!(e.hide_custom_select_picker(true).unwrap());
+    assert_eq!(focus.get(), second);
+    e.eval("second.blur()").unwrap();
+    assert_eq!(focus.get(), None);
+}
+
+#[test]
+fn custom_select_dropdown_dismisses_with_automatic_popovers_and_dialogs() {
+    let mut e = engine_with(r#"
+        <style>select, select::picker(select) { appearance: base-select }</style>
+        <select id=outside><option>Outside</option></select>
+        <div id=ancestor popover=auto><select id=inside><option>Inside</option></select></div>
+        <div id=manual popover=manual>Manual</div>
+        <dialog id=dialog><select id=nested><option>Dialog</option></select></dialog>
+    "#);
+    let outside = e.host.doc.borrow().get_element_by_id("outside").unwrap();
+    assert!(e.show_custom_select_picker(outside).unwrap());
+    e.eval("manual.showPopover(); if (!outside.matches(':open')) throw Error('manual popup dismissed picker')").unwrap();
+    e.eval("ancestor.showPopover(); if (outside.matches(':open')) throw Error('automatic popup left picker open')").unwrap();
+
+    let inside = e.host.doc.borrow().get_element_by_id("inside").unwrap();
+    assert!(e.show_custom_select_picker(inside).unwrap());
+    e.eval("ancestor.hidePopover(); if (inside.matches(':open')) throw Error('hidden ancestor left picker open')").unwrap();
+
+    for show in ["show", "showModal"] {
+        assert!(e.show_custom_select_picker(outside).unwrap());
+        e.eval(&format!("dialog.{show}(); if (outside.matches(':open')) throw Error('dialog left picker open')")).unwrap();
+        let nested = e.host.doc.borrow().get_element_by_id("nested").unwrap();
+        assert!(e.show_custom_select_picker(nested).unwrap());
+        e.eval("dialog.close(); if (nested.matches(':open')) throw Error('closed dialog left picker open')").unwrap();
+    }
+}

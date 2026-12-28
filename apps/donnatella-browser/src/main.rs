@@ -65,7 +65,7 @@ use donnatella_dom::{Document, NodeId, TemporalInputKind};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
-use donnatella_js::{JsEngine, PointerClick, UiEvent};
+use donnatella_js::{JsEngine, NativeFocus, PointerClick, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptActions};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender, TryRecvError};
@@ -495,21 +495,15 @@ fn build_ui(app: &Application) {
                 return glib::Propagation::Stop;
             }
             if key == gtk4::gdk::Key::Escape {
-                let path = with_document(&tab.page, |doc| doc.open_select_picker().map(|node| node_path(doc, node))).flatten();
-                if let Some(path) = path {
-                    if offer_to_page(&tab.page, Activation::KeyDown { path, key, shift, control }) {
-                        return glib::Propagation::Stop;
-                    }
+                if offer_open_select_key(&tab.page, key, shift, control) {
+                    return glib::Propagation::Stop;
                 }
             }
             if key == gtk4::gdk::Key::Escape && dialog_input::escape(&tab.page) {
                 return glib::Propagation::Stop;
             }
             if key == gtk4::gdk::Key::Tab || key == gtk4::gdk::Key::ISO_Left_Tab {
-                let path = with_document(&tab.page, |doc| doc.open_select_picker().map(|node| node_path(doc, node))).flatten();
-                if let Some(path) = path {
-                    offer_to_page(&tab.page, Activation::KeyDown { path, key, shift, control });
-                }
+                offer_open_select_key(&tab.page, key, shift, control);
                 #[cfg(feature = "media")]
                 tab.webview.clear_media_control();
                 close_datalist(&tab.page);
@@ -533,9 +527,7 @@ fn build_ui(app: &Application) {
             }
             let (path, modal) = with_document(&tab.page, |doc| {
                 let state = tab.page.borrow();
-                let target = doc.open_select_picker()
-                    .or_else(|| active_custom_select(doc, &tab.page))
-                    .or_else(|| state.forms.focus_target(doc))
+                let target = state.forms.focus_target(doc)
                     .or_else(|| active_listbox(doc));
                 let path = target.map(|node| node_path(doc, node));
                 (path, doc.active_modal_dialog().is_some())
@@ -583,6 +575,11 @@ fn build_ui(app: &Application) {
                     return glib::Propagation::Stop;
                 }
                 return scroll_outer(&tab.webview, motion);
+            }
+            if listbox_input::takes_key(key, control)
+                && offer_focused_select_key(&tab.page, key, shift, control)
+            {
+                return glib::Propagation::Stop;
             }
             let Some(path) = path else {
                 if control { return glib::Propagation::Proceed; }
@@ -2338,6 +2335,7 @@ enum PageCmd {
     ChildViewportScroll(frame_scroll::Offsets),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation, Instant),
+    SelectKey(NodeId, gtk4::gdk::Key, bool, bool, Instant),
     PlaceCaret(FormState, NodeId, u32),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
     DismissPopovers { hit: Option<NodeId>, top: NodeId },
@@ -2350,6 +2348,7 @@ enum PageCmd {
 struct LivePage {
     navigation: u64,
     sender: Sender<PageCmd>,
+    focus: NativeFocus,
 }
 
 /// Stop a closed tab's page. Its widgets may keep `PageState` alive, so
@@ -2423,11 +2422,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
     }
     let (sender, receiver) = channel();
+    let focus = NativeFocus::default();
     let (url, html, ctype, resource_is_xhtml, character_encoding, refresh_header, default_style,
         referrer_policy, image_preloads, navigation, history_position, restoration, mut restore_element_scroll) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
-        p.live = Some(LivePage { navigation, sender });
+        p.live = Some(LivePage { navigation, sender, focus: focus.clone() });
         let resource_is_xhtml = p.history.current_resource_url().unwrap_or(&p.url).ends_with(".xhtml");
         (p.url.clone(), p.html.clone(), p.content_type.clone(), resource_is_xhtml, p.character_encoding,
             p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), p.image_preloads.clone(), navigation, p.history.position(), p.history.scroll_restoration(),
@@ -2631,6 +2631,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 return;
             }
         };
+        engine.publish_focus_to(focus);
         let _ = engine.set_child_history_position(&history_position, false);
         engine.set_tab_history_scroll_restoration(restoration);
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
@@ -2780,7 +2781,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                             dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
                         }
-                        Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::SelectKey(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
                         #[cfg(feature = "media")]
@@ -2998,6 +2999,25 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     }
                     Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                         repaint |= activate_static_declaration(&mut engine, &iframe_state, &mut children, node, &token, &fragment);
+                        continue;
+                    }
+                    Ok(PageCmd::SelectKey(select, key, shift, control, time)) => {
+                        let focused_select = {
+                            let doc = engine.host.doc.borrow();
+                            doc.open_select_picker().or_else(|| {
+                                engine.focused_node().and_then(|node| listbox_input::focus_owner(&doc, node))
+                            })
+                        };
+                        if focused_select == Some(select) && listbox_keys.interact(
+                            &mut engine, select, key, shift, control, time,
+                        ) {
+                            repaint_interval = REPAINT_INTERVAL;
+                            let _ = engine.pump_timers();
+                            *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                            report(&mut engine, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
+                            repaint |= engine.take_dirty();
+                        }
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation, input_time)) => {
@@ -4518,10 +4538,34 @@ fn show_datalist_for_target(
     page.borrow_mut().datalist = Some(popup);
 }
 
-fn active_custom_select(doc: &Document, page: &Rc<RefCell<PageState>>) -> Option<NodeId> {
-    doc.get_elements_by_tag_name("select").into_iter().find(|&select| {
-        doc.has_attribute(select, "focused") && doc.focus_allowed(select)
-            && with_control_box(page, select, |b| b.custom_select_picker).unwrap_or(false)
+fn offer_open_select_key(
+    page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: bool, control: bool,
+) -> bool {
+    with_document(page, |doc| doc.open_select_picker()).flatten()
+        .is_some_and(|select| offer_select_key(page, select, key, shift, control))
+}
+
+fn offer_focused_select_key(
+    page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: bool, control: bool,
+) -> bool {
+    let focused = page.borrow().live.as_ref().and_then(|live| live.focus.get());
+    let select = with_document(page, |doc| {
+        doc.open_select_picker().or_else(|| {
+            let select = listbox_input::focus_owner(doc, focused?)?;
+            with_control_box(page, select, |b| b.is_base_select_listbox() || b.custom_select_picker)
+                .unwrap_or(false).then_some(select)
+        })
+    }).flatten();
+    select.is_some_and(|select| offer_select_key(page, select, key, shift, control))
+}
+
+fn offer_select_key(
+    page: &Rc<RefCell<PageState>>, select: NodeId, key: gtk4::gdk::Key, shift: bool, control: bool,
+) -> bool {
+    let state = page.borrow();
+    state.live.as_ref().is_some_and(|live| {
+        live.navigation == state.navigation_seq
+            && live.sender.send(PageCmd::SelectKey(select, key, shift, control, Instant::now())).is_ok()
     })
 }
 
@@ -4612,7 +4656,10 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
             if backward {
                 controls.reverse();
             }
-            let previous_control = active_listbox(doc).or_else(|| state.forms.focus_target(doc))
+            let focused = state.live.as_ref().and_then(|live| live.focus.get());
+            let previous_control = focused.filter(|&node| doc.focus_allowed(node))
+                .map(|node| listbox_input::focus_owner(doc, node).unwrap_or(node))
+                .or_else(|| active_listbox(doc)).or_else(|| state.forms.focus_target(doc))
                 .map(|node| (node, state.forms.map_area_image(doc, node)))
                 .or_else(|| controls.iter().map(|entry| entry.2)
                     .find(|&(node, _)| doc.has_attribute(node, "focused")));

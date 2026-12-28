@@ -467,7 +467,7 @@ pub(crate) fn open_input_stream(
         }
         doc.scripting_enabled && global.is_some()
     };
-    host.focused.set(None);
+    host.set_focused_node(None);
     host.parser_scripts.borrow_mut().clear();
     host.async_parser_scripts.borrow_mut().clear();
     host.dynamic_script_tasks.borrow_mut().clear();

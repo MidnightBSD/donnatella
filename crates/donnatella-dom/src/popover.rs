@@ -60,7 +60,7 @@ impl Document {
             && !(self.form_owner(node).is_some() && self.is_submit_button(node))
     }
 
-    fn contains_flat(&self, ancestor: NodeId, node: NodeId) -> bool {
+    pub(crate) fn contains_flat(&self, ancestor: NodeId, node: NodeId) -> bool {
         std::iter::successors(Some(node), |&node| self.flat_parent(node))
             .any(|node| node == ancestor)
     }
@@ -102,12 +102,24 @@ impl Document {
         (effective_mode, to_close)
     }
 
+    /// An unrelated automatic popover supersedes the select picker.
+    pub fn popover_closes_select_picker(
+        &self, node: NodeId, source: Option<NodeId>, mode: PopoverMode,
+    ) -> bool {
+        mode != PopoverMode::Manual && self.open_select_picker().is_some_and(|select| {
+            !self.contains_flat(select, source.unwrap_or(node))
+        })
+    }
+
     pub fn show_popover(&mut self, node: NodeId, source: Option<NodeId>, mode: PopoverMode) {
         let Some(attribute_mode) = self.popover_mode(node) else {
             return;
         };
         if self.is_popover_open(node) || !self.is_connected(node) {
             return;
+        }
+        if self.popover_closes_select_picker(node, source, mode) {
+            self.hide_select_picker();
         }
         self.open_popovers.push(OpenPopover {
             node,
@@ -123,6 +135,7 @@ impl Document {
         if !self.is_popover_open(node) {
             return false;
         }
+        self.close_descendant_select_picker(node);
         self.open_popovers.retain(|popover| popover.node != node);
         self.top_layer.retain(|&entry| entry != node);
         self.queue_toggle_task(node, true, false);

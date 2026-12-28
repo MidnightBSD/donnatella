@@ -74,7 +74,7 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 pub use events::UiEvent;
 pub use bindings::PointerClick;
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
-pub use host::{DomHost, ImageRequest, Loader, ValidationStamp};
+pub use host::{DomHost, ImageRequest, Loader, NativeFocus, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 pub use xhr::{network_requester, Credentials, Requester, ScriptRequest, ScriptResponse};
 
@@ -1151,6 +1151,11 @@ impl JsEngine {
     /// Run queued promise reactions, even if no timer is due.
     pub fn pump_jobs(&mut self) -> JsResult<()> {
         self.ctx.run_jobs()
+    }
+
+    /// Publish subsequent changes to the top-level DOM focus for native input routing.
+    pub fn publish_focus_to(&self, focus: NativeFocus) {
+        self.host.publish_focus_to(focus);
     }
 
     /// Update the DOM focus after an explicit focus change in the front end.

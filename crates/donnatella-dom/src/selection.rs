@@ -48,6 +48,12 @@ impl Document {
         Some(select)
     }
 
+    pub(crate) fn close_descendant_select_picker(&mut self, ancestor: NodeId) {
+        if self.open_select_picker.is_some_and(|select| self.contains_flat(ancestor, select)) {
+            self.hide_select_picker();
+        }
+    }
+
     pub fn select_option_nodes(&self, select: NodeId) -> Vec<NodeId> {
         if !self.is_html_element(select, "select") {
             return Vec::new();
