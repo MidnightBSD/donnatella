@@ -164,10 +164,24 @@ pub(crate) struct Navigation {
     pub(crate) output: HistoryOutput,
 }
 
+#[derive(Clone)]
+pub(crate) struct ParentPostSource {
+    pub(crate) node: NodeId,
+    pub(crate) token: Arc<()>,
+    pub(crate) revision: u64,
+    pub(crate) security_url: String,
+}
+
+pub(crate) struct ParentPost {
+    pub(crate) request: crate::Submission,
+    pub(crate) source: ParentPostSource,
+}
+
 pub(crate) struct HistoryOutput {
     pub(crate) edits: Vec<HistoryEdit>,
     pub(crate) request: Option<NavigationRequest>,
     pub(crate) action: Option<crate::ControlAction>,
+    pub(crate) parent_post: Option<ParentPost>,
 }
 
 impl Child {
@@ -480,11 +494,27 @@ impl Child {
         current && self.nested_iframes.navigate_fragment(fragment)
     }
 
+    fn parent_post_source_is_current(&mut self, source: &ParentPostSource, agent: Option<&mut JsEngine>) -> bool {
+        self.document.with_engine(agent, |engine| {
+            let doc = engine.host.doc.borrow();
+            self.nested_navigation.current(&doc, source.node)
+                && embedded::EmbeddedKind::of(&doc, source.node)
+                    .is_some_and(|kind| kind.revision(&doc, source.node) == source.revision)
+                && self.embedded_objects.slots.get(&source.node)
+                    .is_some_and(|child| Arc::ptr_eq(&child.token, &source.token))
+        }).unwrap_or(false)
+    }
+
     fn take_history_output(&mut self, agent: Option<&mut JsEngine>) -> HistoryOutput {
+        let mut parent_post = None;
         let (edits, request, picker) = self.document.with_engine(agent, |engine| {
-            let parent_request = self.nested_navigation.take_parent_request(
+            let parent_request = match self.nested_navigation.take_parent_request(
                 &engine.host.doc.borrow(), &self.embedded_objects,
-            );
+            ) {
+                Some(nested_navigation::ParentPayload::Get(request)) => Some(request),
+                Some(nested_navigation::ParentPayload::Post(post)) => { parent_post = Some(post); None },
+                None => None,
+            };
             (
                 engine.take_history_edits(),
                 engine.take_navigation_request().or_else(|| engine.take_due_refresh()
@@ -508,7 +538,7 @@ impl Child {
             NavigationRequest::Load { url, .. } => embedded::allowed_from(&self.security_url, url),
             NavigationRequest::Traverse(_) | NavigationRequest::Reload => true,
         });
-        HistoryOutput { edits, request, action: self.events.script_actions.take().or(picker) }
+        HistoryOutput { edits, request, action: self.events.script_actions.take().or(picker), parent_post }
     }
 
     fn snapshot(
@@ -796,7 +826,7 @@ impl ChildDocuments {
                     return None;
                 }
                 let output = child.take_history_output(agent.as_deref_mut());
-                (output.request.is_some() || output.action.is_some() || !output.edits.is_empty()).then(|| Navigation {
+                (output.request.is_some() || output.action.is_some() || output.parent_post.is_some() || !output.edits.is_empty()).then(|| Navigation {
                     node,
                     token: child.token.clone(),
                     output,

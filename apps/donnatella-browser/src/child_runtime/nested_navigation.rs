@@ -29,13 +29,19 @@ pub(super) struct NestedNavigation {
 struct ParentRequest {
     node: NodeId,
     token: Arc<()>,
-    request: NavigationRequest,
+    payload: ParentPayload,
+}
+
+pub(super) enum ParentPayload {
+    Get(NavigationRequest),
+    Post(super::ParentPost),
 }
 
 struct PendingPost {
     ticket: u64,
     token: Arc<()>,
     revision: u64,
+    source: Option<super::ParentPostSource>,
 }
 struct CompletedPost {
     node: NodeId,
@@ -78,13 +84,13 @@ impl NestedNavigation {
     pub(super) fn has_parent_request(&self) -> bool { self.parent_request.is_some() }
 
     pub(super) fn queue_parent_request(&mut self, node: NodeId, token: Arc<()>, request: NavigationRequest) {
-        self.parent_request = Some(ParentRequest { node, token, request });
+        self.parent_request = Some(ParentRequest { node, token, payload: ParentPayload::Get(request) });
     }
 
-    pub(super) fn take_parent_request(&mut self, document: &Document, children: &ChildDocuments) -> Option<NavigationRequest> {
+    pub(super) fn take_parent_request(&mut self, document: &Document, children: &ChildDocuments) -> Option<ParentPayload> {
         let pending = self.parent_request.take()?;
         (self.current(document, pending.node) && children.slots.get(&pending.node)
-            .is_some_and(|child| Arc::ptr_eq(&child.token, &pending.token))).then_some(pending.request)
+            .is_some_and(|child| Arc::ptr_eq(&child.token, &pending.token))).then_some(pending.payload)
     }
 
     pub(super) fn current(&self, parent: &Document, node: NodeId) -> bool {
@@ -227,6 +233,13 @@ impl NestedNavigation {
             {
                 continue;
             }
+            let mut post_source = None;
+            if navigation.output.request.is_none() && navigation.output.action.is_none() {
+                if let Some(post) = navigation.output.parent_post.take() {
+                    post_source = Some(post.source);
+                    navigation.output.action = Some(ControlAction::Navigate { request: post.request, target: None });
+                }
+            }
             let context_name = self.context_names.get(&node).cloned().flatten();
             // Scripted links and GET forms may originate in a timer or job
             // instead of a native interaction. Use the same leaf policy.
@@ -289,10 +302,26 @@ impl NestedNavigation {
                     let allowed_target = super::nested_input::targets_current_context(
                         target.as_deref(), context_name.as_deref(),
                     );
-                    let Some(child) = children.slots.get(&node) else {
+                    let Some(child) = children.slots.get_mut(&node) else {
                         continue;
                     };
-                    if allowed_target
+                    if post_source.as_ref().is_some_and(|source| !child.parent_post_source_is_current(source, agent.as_deref_mut())) {
+                        continue;
+                    }
+                    let parent_target = target.as_deref().is_some_and(|target| target.eq_ignore_ascii_case("_parent"));
+                    if parent_target && child.scripts.forms_allowed
+                        && child.scripts.link_policy == crate::page_runtime::LinkPolicy::Unrestricted
+                        && embedded::allowed_from(security_url, &url)
+                        && embedded::allowed_from(&child.security_url, &url)
+                    {
+                        let revision = EmbeddedKind::of(document, node).expect("current embedded node").revision(document, node);
+                        let post = super::ParentPost {
+                            request: Submission::Post { url, content_type, body },
+                            source: super::ParentPostSource { node, token: navigation.token.clone(), revision, security_url: child.security_url.clone() },
+                        };
+                        self.parent_request = Some(ParentRequest { node, token: navigation.token.clone(), payload: ParentPayload::Post(post) });
+                        changed = true;
+                    } else if allowed_target
                         && child.scripts.forms_allowed
                         && embedded::allowed_from(security_url, &url)
                         && embedded::allowed_from(&child.security_url, &url)
@@ -307,6 +336,7 @@ impl NestedNavigation {
                                 ticket,
                                 token: navigation.token.clone(),
                                 revision,
+                                source: post_source,
                             },
                         );
                         let completed = self.completed_posts.clone();
@@ -441,10 +471,14 @@ impl NestedNavigation {
             if pending.ticket != result.ticket {
                 continue;
             }
-            let Some(child) = children.slots.get(&result.node) else {
+            let Some(child) = children.slots.get_mut(&result.node) else {
                 self.posts.remove(&result.node);
                 continue;
             };
+            let source_current = pending.source.as_ref().is_none_or(|source| {
+                child.parent_post_source_is_current(source, agent.as_deref_mut())
+            });
+            let source_security = pending.source.as_ref().map(|source| source.security_url.clone());
             let current = if let Some(engine) = agent.as_ref() {
                 let doc = engine.host.doc.borrow();
                 self.current(&doc, result.node)
@@ -463,7 +497,9 @@ impl NestedNavigation {
             let Some(response) = result.response else {
                 continue;
             };
-            if !current || !token_matches || !embedded::allowed_from(&child_security, &response.url)
+            if !current || !token_matches || !source_current
+                || !embedded::allowed_from(&child_security, &response.url)
+                || source_security.as_deref().is_some_and(|source| !embedded::allowed_from(source, &response.url))
             {
                 continue;
             }
@@ -661,6 +697,7 @@ mod tests {
                 ticket: 2,
                 token: Arc::new(()),
                 revision,
+                source: None,
             },
         );
         navigation

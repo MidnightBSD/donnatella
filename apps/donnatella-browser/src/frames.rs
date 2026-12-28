@@ -783,6 +783,10 @@ impl InlinePosts {
         true
     }
 
+    fn cancel_pending(&mut self, node: NodeId) {
+        self.pending.remove(&node);
+    }
+
     fn clear_frame(&mut self, node: NodeId) {
         self.pending.remove(&node);
         if let Some(target) = self.targets.get(&node) {
@@ -932,7 +936,9 @@ impl FrameState {
         {
             return false;
         }
-        self.pending_fragments.insert(node, PendingFragment { token: frame.document_token.clone(), url: url.to_owned(), update });
+        let token = frame.document_token.clone();
+        self.inline_posts.cancel_pending(node);
+        self.pending_fragments.insert(node, PendingFragment { token, url: url.to_owned(), update });
         true
     }
 
@@ -1707,7 +1713,13 @@ mod navigation_tests {
         assert!(!state.queue_fragment(node, url, crate::child_history::Update::Push));
         assert!(!state.queue_fragment(node, "https://example.test/other#end", crate::child_history::Update::Push));
         state.generation = 1;
+        let (pending_post, _) = state.inline_posts.start(node).unwrap();
         assert!(state.queue_fragment(node, target_url, crate::child_history::Update::Push));
+        assert!(!state.inline_posts.finish(node, pending_post, Some(EmbeddedResponse {
+            refresh_header: None, default_style: None, url: "https://example.test/late".into(),
+            content_type: "text/html".into(), body: Vec::new(),
+        })));
+        assert_eq!(state.inline_posts.snapshot().values().next().unwrap().url, url);
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_none());
         state.presented = 1;
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());

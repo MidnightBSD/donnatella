@@ -164,6 +164,7 @@ enum InboxMsg {
         navigation: u64,
         node: NodeId,
         ticket: u64,
+        nested_source: Option<(Arc<()>, child_runtime::ParentPostSource, String)>,
         result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
     },
     /// A picture of the page to look at while its scripts load and run.
@@ -869,7 +870,7 @@ fn build_ui(app: &Application) {
                             present_child_fragments(&tab);
                         }
                     }
-                    InboxMsg::InlinePostLoaded { scope, tab_id, navigation, node, ticket, result } => {
+                    InboxMsg::InlinePostLoaded { scope, tab_id, navigation, node, ticket, nested_source, result } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
@@ -882,6 +883,13 @@ fn build_ui(app: &Application) {
                         {
                             let page = tab.page.borrow();
                             let mut state = page.child_frames(scope).lock().unwrap();
+                            if let Some((token, source, _)) = &nested_source {
+                                if !state.child(node).is_some_and(|frame| Arc::ptr_eq(&frame.document_token, token)
+                                    && nested_post_source_current(frame, source)) {
+                                    state.inline_posts.finish(node, ticket, None);
+                                    continue;
+                                }
+                            }
                             if !state.inline_posts.finish(node, ticket, response) { continue; }
                             if repaint {
                                 state.history.begin_document(node, child_history::Update::Push, None, None);
@@ -966,6 +974,9 @@ fn build_ui(app: &Application) {
                             let moved = output.request.is_some_and(|request| {
                                 !matches!(navigate_scripted_child(&tab.page, &target, request), ChildGet::Rejected)
                             });
+                            if let Some(post) = output.parent_post.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
+                                navigate_child_request(&tab.page, target.source, post.request, &status, None, Some(post.source));
+                            }
                             if let Some(action) = output.action.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
                                 perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status);
                             }
@@ -4673,7 +4684,7 @@ fn follow_target(
             load_request(id, page, request, entry, status);
         }
         frames::Target::Frame(node) => {
-            navigate_child_request(page, frames::Focus::Inline(node), request, status, None);
+            navigate_child_request(page, frames::Focus::Inline(node), request, status, None, None);
         }
         frames::Target::New(name) => open_target(page, request, name),
     }
@@ -4791,22 +4802,38 @@ fn traverse_child(
     ChildGet::Document
 }
 
+fn nested_post_source_current(frame: &frames::FrameContent, source: &child_runtime::ParentPostSource) -> bool {
+    let doc = &frame.document;
+    doc.is_live_node(source.node) && doc.is_connected(source.node)
+        && embedded::EmbeddedKind::of(doc, source.node).is_some_and(|kind| kind.revision(doc, source.node) == source.revision)
+        && frame.nested.get(&source.node).is_some_and(|child| {
+            embedded::LiveHop::from_presented(doc, source.node, child)
+                .is_some_and(|hop| Arc::ptr_eq(&hop.token, &source.token))
+        })
+}
+
 fn navigate_child_request(
     page: &Rc<RefCell<PageState>>, target: frames::Focus, request: Submission, status: &Label,
     initiator: Option<donnatella_js::NavigationInitiator>,
+    source: Option<child_runtime::ParentPostSource>,
 ) {
     let node = target.node();
     match request {
         Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push, initiator); }
         Submission::Post { url, content_type, body } => {
-            let (tab_id, navigation, ticket, is_object) = {
+            let (tab_id, navigation, ticket, is_object, nested_source) = {
                 let page = page.borrow();
                 let mut state = page.child_frames(target).lock().unwrap();
+                let nested_source = if let Some(source) = source {
+                    let Some(frame) = state.child(node).filter(|frame| state.child_was_presented(frame)
+                        && nested_post_source_current(frame, &source)) else { return };
+                    Some((frame.document_token.clone(), source, frame.security_url.clone()))
+                } else { None };
                 let Some((ticket, is_object)) = state.inline_posts.start(node) else {
                     status.set_label("Embedded form target is no longer available");
                     return;
                 };
-                (page.tab_id, page.navigation_seq, ticket, is_object)
+                (page.tab_id, page.navigation_seq, ticket, is_object, nested_source)
             };
             status.set_label("Submitting form to embedded frame…");
             spawn_worker(move || {
@@ -4816,13 +4843,19 @@ fn navigate_child_request(
                         if matches!(response.status, 204 | 205) {
                             return Ok(None);
                         }
+                        if nested_source.as_ref().is_some_and(|(_, source, destination)| {
+                            let url = response.final_url.to_string();
+                            !embedded::allowed_from(&source.security_url, &url) || !embedded::allowed_from(destination, &url)
+                        }) {
+                            return Err("Embedded form target rejected the response");
+                        }
                         if is_object && !(200..300).contains(&response.status) {
                             return Err("Embedded form target rejected the response");
                         }
                         Ok(Some(embedded::EmbeddedResponse::from_fetch(response, "text/html")))
                     });
                 inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
-                    scope: target, tab_id, navigation, node, ticket, result,
+                    scope: target, tab_id, navigation, node, ticket, nested_source, result,
                 });
             });
         }
@@ -5422,7 +5455,7 @@ fn navigate_child_link(
                 frames::Focus::Inline(_) => frames::Focus::Inline(node),
             };
             let initiator = child_navigation_initiator(page, source);
-            navigate_child_request(page, target, Submission::Get { url }, status, initiator);
+            navigate_child_request(page, target, Submission::Get { url }, status, initiator, None);
             true
         }
         frames::Target::Top => {
@@ -6235,7 +6268,7 @@ fn perform_child_control_action(
                     };
                     let renders = matches!(request, Submission::Get { .. });
                     let initiator = child_navigation_initiator(page, source);
-                    navigate_child_request(page, target, request, status, initiator);
+                    navigate_child_request(page, target, request, status, initiator, None);
                     return renders;
                 }
                 frames::Target::Top => {
