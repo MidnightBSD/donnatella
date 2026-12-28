@@ -91,14 +91,14 @@ or test-run logs; git history and commit messages hold those.
 ### Images
 
 - `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs, live frames and live nested object/embed documents).
-- Empty or unparseable image sources complete with an asynchronous error without making a request. An unconfigured image stays silent, and a detached lazy image with a failed source waits for connection.
+- Empty or unparseable image sources complete with an asynchronous error without making a request. An unconfigured image stays silent, and a detached lazy image with a failed source waits for connection. Images attached directly under `html` participate in layout and viewport-based lazy loading.
 - Image and picture source selection supports the tentative two-dimensional `contain`/`cover` sizes syntax and paired width and height descriptors. Lazy `sizes=auto` selection uses the CSS content box and computed `object-fit`.
 - HTML images, including `picture` sources, paint `object-fit` and `object-position` inside the content box. Natural-size fitting uses density-adjusted dimensions, and positioning supports lengths, percentages, and physical edge offsets.
 - External SVG images use the fitted rectangle as their viewport, with optional natural dimensions, `viewBox`, and `preserveAspectRatio`. Nonrepeating SVG element backgrounds draw into their resolved background tiles.
 - Markup and dynamic `link rel=preload as=image` use `imagesrcset`, `imagesizes`, `media`, and `type` to select one image. Live links dispatch load or error and share the decoded resource cache with ordinary image requests. Other `preload` and `modulepreload` links also fire `load`, or `error` for a stylesheet that cannot be fetched; of those, only stylesheets are fetched early.
 - Final HTTP `Link` response fields preload images in top-level GTK documents, live embedded documents, retained static previews, and dump renders or script runs with `--fetch`. Responsive candidates use the receiving document’s initial viewport and device pixel ratio and share its ordinary image cache. Opaque sandboxed frames and previews send no referrer on image requests.
 - Live iframe documents expose a device pixel ratio derived from the iframe element’s CSS zoom. Live and static iframe descendants use that ratio and their unzoomed viewport dimensions for responsive image selection and preloads.
-- Open: general CSS zoom on other elements and fully zoom-aware iframe borders and padding. HTTP Link preloads from 103 Early Hints, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews or on images inserted directly under `html` outside `body`, and the full asynchronous request lifecycle.
+- Open: general CSS zoom on other elements and fully zoom-aware iframe borders and padding. HTTP Link preloads from 103 Early Hints, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
 - The headless dump loads images eagerly.
 
 ### Scrolling

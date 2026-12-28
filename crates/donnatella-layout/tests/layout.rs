@@ -10,6 +10,44 @@ fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
 }
 
 #[test]
+fn layout_includes_renderable_children_before_and_after_body() {
+    use donnatella_dom::Namespace;
+
+    for mut doc in [
+        donnatella_html::parse("<!doctype html><body><div id=content></div></body>"),
+        donnatella_xml::parse(
+            "<html xmlns='http://www.w3.org/1999/xhtml'><body><div id='content'/></body></html>",
+        ).unwrap(),
+    ] {
+        let html = doc.document_element().unwrap();
+        let body = doc.body().unwrap();
+        let content = doc.get_element_by_id("content").unwrap();
+        let before = doc.create_element("img", Namespace::Html);
+        let after = doc.create_element("img", Namespace::Html);
+        doc.insert_before(html, before, Some(body));
+        doc.append_child(html, after);
+        let css = "body { margin: 0 } #content { height: 30px }
+                   html > img { display: block; width: 20px; height: 10px }";
+        let tree = build_and_layout(&doc, css, 500.0, &MockMetrics);
+        let box_for = |element| find(&tree.root, &|b| b.element == Some(element)).unwrap();
+        let before = box_for(before);
+        let content = box_for(content);
+        let after = box_for(after);
+        assert!(before.y + before.height <= content.y);
+        assert!(content.y + content.height <= after.y);
+        for image in [before, after] {
+            assert_eq!(image.kind, BoxKind::Replaced);
+            assert_eq!((image.width, image.height), (20.0, 10.0));
+        }
+
+        let hidden = build_and_layout(
+            &doc, "html > img { display: none }", 500.0, &MockMetrics,
+        );
+        assert_eq!(hidden.root.children[0].element, Some(body));
+    }
+}
+
+#[test]
 fn search_and_hgroup_are_blocks_with_overridable_ua_styles() {
     let markup = "<body><search id='query'>Query</search><hgroup id='heading'>Heading</hgroup></body>";
     let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");

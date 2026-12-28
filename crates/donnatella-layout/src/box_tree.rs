@@ -3054,8 +3054,27 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
         }
     }
     let document_element = doc.document_element();
-    let ruby_root = document_element.filter(|node| styles.get(node).is_some_and(ruby::is_container));
-    if let Some(body) = ruby_root.or_else(|| doc.body()).or(document_element) {
+    // Keep the body shortcut only when it accounts for all of the root's
+    // renderable children. Script can insert boxes on either side of the body.
+    let body = doc.body();
+    let document_box = document_element.filter(|&node| {
+        styles.get(&node).is_some_and(ruby::is_container)
+            || doc.children(node).iter().copied().any(|child| {
+                if Some(child) == body {
+                    return false;
+                }
+                match doc.kind(child) {
+                    NodeKind::Element { name, .. } => !NEVER_RENDER.contains(&name.as_str())
+                        && !doc.is_dormant_object_declaration(child)
+                        && styles.get(&child).and_then(|style| style.get("display")) != Some("none"),
+                    NodeKind::Text { data } | NodeKind::Cdata { data } => {
+                        data.chars().any(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                    }
+                    _ => false,
+                }
+            })
+    });
+    if let Some(body) = document_box.or(body).or(document_element) {
         // the body (or root element) box itself
         if let Some(style) = styles.get(&body) {
             let mut b = BoxNode::new(
@@ -3089,6 +3108,10 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                     root.children.push(b);
                 }
                 return BoxTree { root };
+            }
+            if document_element == Some(body) && doc.is_html_element(body, "html")
+                && b.props.background == root.props.background {
+                b.props.background = None;
             }
             let mut children = Vec::new();
             if let Some(head) = doc.head() {
