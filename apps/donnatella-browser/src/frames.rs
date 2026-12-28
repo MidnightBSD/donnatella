@@ -560,7 +560,7 @@ pub(crate) struct ChildFocusTarget {
 #[derive(Clone)]
 pub(crate) enum FrameTabTarget {
     Direct { node: NodeId, rect: crate::link_focus::Rect },
-    NestedMap { path: Vec<crate::embedded::LiveHop>, node: NodeId, rect: crate::link_focus::Rect },
+    NestedFocus { path: Vec<crate::embedded::LiveHop>, node: NodeId, rect: crate::link_focus::Rect },
 }
 
 pub(crate) fn form_control(doc: &Document, node: NodeId) -> bool {
@@ -611,7 +611,7 @@ pub(crate) fn child_focus_targets(doc: &Document, tree: &donnatella_layout::BoxT
     }
     let mut links: Vec<_> = doc.get_elements_by_tag_name("*").into_iter().filter_map(|node| {
         let rects = bounds.remove(&node)?;
-        if !crate::form_state::disclosure_visible(doc, node) {
+        if !crate::image_map::allows_focus(doc, node) || !doc.dialog_allows_interaction(node) {
             return None;
         }
         let index = doc.get_attribute(node, "tabindex")
@@ -1231,7 +1231,7 @@ pub(crate) struct FormPaint {
 impl FrameContent {
     pub(crate) fn tab_targets(&self) -> Vec<FrameTabTarget> {
         let mut ordered = Vec::new();
-        let mut nested = crate::embedded::live_nested_map_targets(&self.document, &self.tree, &self.nested);
+        let mut nested = crate::embedded::live_nested_focus_targets(&self.document, &self.tree, &self.nested);
         for node in self.document.get_elements_by_tag_name("*") {
             let index = self.document.get_attribute(node, "tabindex").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
             if index < 0 { continue; }
@@ -1245,7 +1245,7 @@ impl FrameContent {
                 if entry.0.first().is_some_and(|hop| hop.node == node) { selected.push(entry.clone()); false } else { true }
             });
             for (path, node, rect) in selected {
-                ordered.push((index == 0, index, FrameTabTarget::NestedMap { path, node, rect }));
+                ordered.push((index == 0, index, FrameTabTarget::NestedFocus { path, node, rect }));
             }
         }
         ordered.sort_by_key(|(ordinary, index, _)| (*ordinary, *index));

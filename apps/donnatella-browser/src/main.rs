@@ -5161,11 +5161,11 @@ fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[
     if state.presented != state.generation {
         return None;
     }
-    if let Some(nested) = page.nested_focus.as_ref().filter(|nested| nested.map_area && nested.target.outer.source == focus) {
+    if let Some(nested) = page.nested_focus.as_ref().filter(|nested| nested.sequential && nested.target.outer.source == focus) {
         let frame = state.child(focus.node())?;
         if !state.child_was_presented(frame) || !Arc::ptr_eq(&frame.document_token, &nested.target.outer.token) { return None; }
         let rect = frame.tab_targets().into_iter().find_map(|target| match target {
-            frames::FrameTabTarget::NestedMap { path, node, rect }
+            frames::FrameTabTarget::NestedFocus { path, node, rect }
                 if node == nested.node && path.len() == nested.target.path.len()
                     && path.iter().zip(&nested.target.path).all(|(a, b)| a.node == b.node && Arc::ptr_eq(&a.token, &b.token)) => Some(rect),
             _ => None,
@@ -5189,7 +5189,7 @@ fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) 
         let current = targets.iter().position(|target| match target {
             frames::FrameTabTarget::Direct { node, .. } => page.nested_focus.is_none()
                 && state.focused_node(focus.node()) == Some(*node),
-            frames::FrameTabTarget::NestedMap { path, node, .. } => page.nested_focus.as_ref().is_some_and(|current| {
+            frames::FrameTabTarget::NestedFocus { path, node, .. } => page.nested_focus.as_ref().is_some_and(|current| {
                 current.node == *node && current.target.outer.source == focus
                     && current.target.path.len() == path.len()
                     && current.target.path.iter().zip(path).all(|(a,b)| a.node == b.node && Arc::ptr_eq(&a.token, &b.token))
@@ -5217,7 +5217,7 @@ fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) 
             state.select_element(focus.node(), node);
             (None, rect)
         }
-        frames::FrameTabTarget::NestedMap { path, node, rect } => {
+        frames::FrameTabTarget::NestedFocus { path, node, rect } => {
             clear_nested_focus(&tab.page);
             offer_child_interaction(&tab.page, focus, |_, _| Some(child_events::Action::Focus(None)));
             let Some((host, outer_resource)) = with_document(&tab.page, |doc| {
@@ -5241,7 +5241,7 @@ fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) 
         frame_scroll::repaint(&mut state, focus.node(), frame_scroll::Motion::Reveal(rect))
     };
     if let Some((target, node)) = target {
-        tab.page.borrow_mut().nested_focus = Some(child_events::NestedFocus { target: target.clone(), node, map_area: true });
+        tab.page.borrow_mut().nested_focus = Some(child_events::NestedFocus { target: target.clone(), node, sequential: true });
         send_nested_input(&tab.page, target, child_events::Action::Focus(Some(node)), None);
     } else {
         offer_child_interaction(&tab.page, focus, |state, _| {
@@ -5478,7 +5478,7 @@ fn record_nested_focus(
     if page.pointer_sequence != pointer || page.frame_focus != Some(target.outer.source) {
         return;
     }
-    page.nested_focus = focus.map(|node| child_events::NestedFocus { target, node, map_area: false });
+    page.nested_focus = focus.map(|node| child_events::NestedFocus { target, node, sequential: false });
 }
 
 fn with_nested_picker<R>(
@@ -5643,8 +5643,8 @@ fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: b
         if !Arc::ptr_eq(&frame.document_token, &focus.target.outer.token) || !frames.child_was_presented(frame) {
             return false;
         }
-        if focus.map_area && !frame.tab_targets().iter().any(|target| match target {
-            frames::FrameTabTarget::NestedMap { path, node, .. } => *node == focus.node
+        if focus.sequential && !frame.tab_targets().iter().any(|target| match target {
+            frames::FrameTabTarget::NestedFocus { path, node, .. } => *node == focus.node
                 && path.len() == focus.target.path.len()
                 && path.iter().zip(&focus.target.path).all(|(a, b)| a.node == b.node && Arc::ptr_eq(&a.token, &b.token)),
             _ => false,

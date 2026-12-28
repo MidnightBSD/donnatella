@@ -34,7 +34,7 @@ pub(crate) struct NestedTarget {
 pub(crate) struct NestedFocus {
     pub target: NestedTarget,
     pub node: NodeId,
-    pub map_area: bool,
+    pub sequential: bool,
 }
 
 pub(crate) enum NestedPicker {
