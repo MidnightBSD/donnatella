@@ -1437,6 +1437,7 @@ pub(crate) fn load_object_resources(
         }
         let Some(resource) = EmbeddedKind::of(parent, node) else { continue };
         if parent.in_dormant_object_declaration(node)
+            || parent.legacy_object_has_classid(node)
             || resource == EmbeddedKind::Embed && parent.embed_represents_nothing(node)
         {
             continue;
@@ -2802,6 +2803,69 @@ mod object_tests {
               restored.baseURI === first.baseURI && first.defaultView === null &&
               first.body.textContent === 'old content';
         "#).unwrap().to_boolean());
+    }
+
+    #[test]
+    fn legacy_classid_uses_fallback_without_instantiating_param_references() {
+        let markup = r##"<body>
+            <object id="declared" declare="declare" type="image/gif" data="/referent.gif"></object>
+            <object id="viewer" classid="/viewer" type="text/html" data="/poem.html">
+              <param id="font" name="font" value="#declared" valuetype="object" />
+              <object id="alternative" type="text/html" data="/fallback.html">Text fallback</object>
+            </object>
+            </body>"##;
+        let xhtml = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml">{markup}</html>"#);
+        for mut document in [
+            donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+            donnatella_xml::parse(&xhtml).unwrap(),
+        ] {
+            document.set_url(Some("https://example.test/parent".into()));
+            let declared = document.get_element_by_id("declared").unwrap();
+            let viewer = document.get_element_by_id("viewer").unwrap();
+            let alternative = document.get_element_by_id("alternative").unwrap();
+            let font = document.get_element_by_id("font").unwrap();
+            let fetched = std::cell::RefCell::new(Vec::new());
+            let fetch = |url: &str| {
+                assert!(url.ends_with("/fallback.html") || url.ends_with("/poem.html"), "unexpected request {url}");
+                fetched.borrow_mut().push(url.to_owned());
+                Some(EmbeddedResponse {
+                    url: url.to_owned(), content_type: "text/html".into(), body: b"<p>Loaded</p>".to_vec(),
+                    refresh_header: None, default_style: None,
+                })
+            };
+            let mut cache = ObjectResourceCache::default();
+            let load = |doc: &Document, cache: &mut ObjectResourceCache| {
+                load_object_resources(
+                    doc, None, &|_, url| fetch(url), &HashMap::new(), &HashMap::new(),
+                    &HashMap::new(), &HashMap::new(), cache,
+                )
+            };
+            let initial = load(&document, &mut cache);
+            assert_eq!(initial.documents.keys().copied().collect::<Vec<_>>(), [alternative]);
+            assert!(document.is_dormant_object_declaration(declared));
+            assert_eq!(document.content_attribute(font, "value"), Some("#declared"));
+            assert_eq!(document.content_attribute(font, "valuetype"), Some("object"));
+            assert_eq!(fetched.borrow().as_slice(), ["https://example.test/fallback.html"]);
+
+            document.remove_attribute(viewer, "classid");
+            let host = crate::frames::InlineTarget::from_document(&document, viewer).unwrap();
+            let source = crate::frames::InlineSource::read(&document, viewer).unwrap();
+            let revision = document.object_resource_revision(viewer);
+            let native = load(&document, &mut cache);
+            assert_eq!(native.documents.keys().copied().collect::<Vec<_>>(), [viewer]);
+            assert!(document.is_dormant_object_declaration(declared));
+            assert_eq!(fetched.borrow().as_slice(), [
+                "https://example.test/fallback.html", "https://example.test/poem.html",
+            ]);
+
+            document.set_attribute(viewer, "classid", "/unsupported");
+            assert_ne!(document.object_resource_revision(viewer), revision);
+            assert!(host.resolve(&document).is_none());
+            assert!(!source.matches(&document, viewer));
+            let fallback = load(&document, &mut cache);
+            assert_eq!(fallback.documents.keys().copied().collect::<Vec<_>>(), [alternative]);
+            assert!(document.is_dormant_object_declaration(declared));
+        }
     }
 
     #[test]

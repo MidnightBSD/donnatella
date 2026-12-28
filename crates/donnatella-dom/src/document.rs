@@ -235,6 +235,12 @@ impl Document {
         None
     }
 
+    /// Whether a legacy object explicitly specifies its implementation.
+    pub fn legacy_object_has_classid(&self, node: NodeId) -> bool {
+        self.supports_legacy_objects() && self.is_html_element(node, "object")
+            && self.content_attribute(node, "classid").is_some_and(|value| !value.trim().is_empty())
+    }
+
     /// Whether an element declares a legacy object in this document.
     pub fn is_legacy_object_declaration(&self, node: NodeId) -> bool {
         self.supports_legacy_objects()
@@ -433,7 +439,7 @@ impl Document {
     fn embedded_resource_attribute_changed(&mut self, node: NodeId, name: &str) {
         if name == "type" || name == "data" && self.is_html_element(node, "object")
             || name == "src" && self.is_html_element(node, "embed")
-            || name == "codebase" && self.supports_legacy_objects() && self.is_html_element(node, "object")
+            || matches!(name, "codebase" | "classid") && self.supports_legacy_objects() && self.is_html_element(node, "object")
         {
             self.bump_embedded_resource_revision(node);
         }

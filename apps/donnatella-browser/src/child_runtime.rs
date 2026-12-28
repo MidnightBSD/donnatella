@@ -1658,7 +1658,7 @@ mod tests {
             let body = match url {
                 url if url == parent => br#"
                     <!doctype html><body>
-                    <object id=child data=/first onload="loaded(this)"></object>
+                    <object id=child data=/first classid=/unsupported onload="loaded(this)"></object>
                     <script>
                     const urls = [];
                     const windowProxies = [];

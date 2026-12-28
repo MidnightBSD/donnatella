@@ -659,7 +659,7 @@ impl InlineSource {
             ))
         } else if doc.is_html_element(node, "frame") {
             Some(Self::FrameUrl(attr("src"), doc.frame_connection_epoch(node)))
-        } else if doc.is_html_element(node, "object") {
+        } else if doc.is_html_element(node, "object") && !doc.legacy_object_has_classid(node) {
             Some(Self::Object {
                 data: attr("data"),
                 media_type: attr("type"),
@@ -692,6 +692,7 @@ impl InlineSource {
             Self::Embed(revision) => doc.is_html_element(node, "embed")
                 && *revision == doc.embed_resource_revision(node),
             Self::Object { data, media_type, codebase } => doc.is_html_element(node, "object")
+                && !doc.legacy_object_has_classid(node)
                 && data.as_deref() == attr("data") && media_type.as_deref() == attr("type")
                 && codebase.as_deref() == doc.legacy_object_codebase(node),
         }
@@ -711,7 +712,7 @@ pub(crate) struct InlineTarget {
 
 impl InlineTarget {
     pub(crate) fn from_document(doc: &Document, node: NodeId) -> Option<Self> {
-        if doc.in_dormant_object_declaration(node) { return None; }
+        if doc.in_dormant_object_declaration(node) || doc.legacy_object_has_classid(node) { return None; }
         let kind = ["frame", "iframe", "object", "embed"].into_iter().find(|name| doc.is_html_element(node, name))?;
         let attributes = ["name", "id", "src", "srcdoc", "data", "type", "sandbox"]
             .map(|attr| doc.get_attribute(node, attr).map(str::to_owned));

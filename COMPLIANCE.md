@@ -205,12 +205,12 @@ Gaps:
 - Navigation inside live nested objects and embeds can display supported raster images and plain text. Raster history entries retain the decoded response for traversal.
 - Static iframe previews paint objects and embeds without scripts.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
-- HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute.
+- HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute. A nonempty legacy `classid` selects fallback for the unsupported implementation, including when `data` is present. HTML5 ignores `classid`.
 
 Gaps:
 
 - No plugins (other than the audio/video path below).
-- `declare`: no `standby` text or `param` references.
+- `declare`: no `standby` text. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
 - Nested content: no `history.scrollRestoration` control or POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
 - Blob URLs are not supported.
 
