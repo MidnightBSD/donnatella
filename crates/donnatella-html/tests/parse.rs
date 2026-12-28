@@ -1,7 +1,7 @@
 //! Integration tests for donnatella-html parsing.
 
 use donnatella_dom::{serialize_document, Namespace, QuirksMode};
-use donnatella_html::{parse, parse_with_mode, ParserMode};
+use donnatella_html::{parse, parse_with_mode, ParseProgress, ParserMode, ScriptedParser};
 
 fn body_text(doc: &donnatella_dom::Document) -> String {
     doc.body().map(|b| doc.text_content(b)).unwrap_or_default()
@@ -586,11 +586,85 @@ fn doctype_public_ids_set_quirks() {
     let transitional = parse(
         r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd"><html></html>"#,
     );
-    assert_eq!(transitional.quirks_mode, QuirksMode::Quirks);
+    assert_eq!(transitional.quirks_mode, QuirksMode::LimitedQuirks);
     let legacy = parse("<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\"><html></html>");
     assert_eq!(legacy.quirks_mode, QuirksMode::Quirks);
     let bad_name = parse("<!DOCTYPE foo><html></html>");
     assert_eq!(bad_name.quirks_mode, QuirksMode::Quirks);
+}
+
+#[test]
+fn html5_doctype_modes_distinguish_public_prefixes_and_system_ids() {
+    for (public, system, mode) in [
+        ("-//iEtf//dTd html 3//en", None, QuirksMode::Quirks),
+        (
+            "-//WebTechs//DTD Mozilla HTML//EN",
+            None,
+            QuirksMode::Quirks,
+        ),
+        (
+            "-/W3C/DTD HTML 4.0 Transitional/EN",
+            None,
+            QuirksMode::Quirks,
+        ),
+        (
+            "-//W3O//DTD W3 HTML Strict 3.0//EN//",
+            None,
+            QuirksMode::Quirks,
+        ),
+        (
+            "-//W3O//DTD W3 HTML Strict 3.0//EN// suffix",
+            None,
+            QuirksMode::NoQuirks,
+        ),
+        ("HTML", None, QuirksMode::Quirks),
+        ("HTML suffix", None, QuirksMode::NoQuirks),
+        (
+            "Unknown",
+            Some("HTTP://WWW.IBM.COM/data/dtd/v11/ibmxhtml1-transitional.dtd"),
+            QuirksMode::Quirks,
+        ),
+        (
+            "-//W3C//DTD HTML 4.01 Frameset//EN",
+            None,
+            QuirksMode::Quirks,
+        ),
+        (
+            "-//W3C//DTD HTML 4.01 Frameset//EN",
+            Some(""),
+            QuirksMode::Quirks,
+        ),
+        (
+            "-//W3C//DTD HTML 4.01 Frameset//EN",
+            Some("frameset.dtd"),
+            QuirksMode::LimitedQuirks,
+        ),
+        (
+            "-//W3C//DTD XHTML 1.0 Transitional//EN",
+            None,
+            QuirksMode::LimitedQuirks,
+        ),
+    ] {
+        let system_text = system.map_or_else(String::new, |id| format!(" \"{id}\""));
+        let doc = parse(&format!(
+            "<!doctype html public \"{public}\"{system_text}><p>x"
+        ));
+        assert_eq!(doc.quirks_mode, mode, "{public} {system:?}");
+    }
+}
+
+#[test]
+fn script_created_stream_classifies_doctype_when_the_token_is_complete() {
+    let mut parser = ScriptedParser::script_created(true, true);
+    let mut doc = donnatella_dom::Document::new();
+    for markup in ["<!doctype html public", " \"-//IETF//DTD HTML 3//\""] {
+        assert!(parser.insert(markup));
+        assert_eq!(parser.advance(&mut doc), ParseProgress::InsertionPoint);
+        assert_eq!(doc.quirks_mode, QuirksMode::NoQuirks);
+    }
+    assert!(parser.insert(">"));
+    assert_eq!(parser.advance(&mut doc), ParseProgress::InsertionPoint);
+    assert_eq!(doc.quirks_mode, QuirksMode::Quirks);
 }
 
 #[test]

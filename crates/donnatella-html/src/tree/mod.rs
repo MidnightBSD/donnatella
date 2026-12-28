@@ -134,6 +134,112 @@ pub fn is_ws_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\x0C' | ' ' | '\r')
 }
 
+/// Classify an HTML5 DOCTYPE using the initial insertion mode's mode rules.
+fn html5_doctype_mode(
+    name: Option<&str>,
+    public_id: Option<&str>,
+    system_id: Option<&str>,
+    force_quirks: bool,
+) -> QuirksMode {
+    if force_quirks
+        || !name.is_some_and(|name| name.eq_ignore_ascii_case("html"))
+        || system_id.is_some_and(|id| {
+            id.eq_ignore_ascii_case("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
+        })
+    {
+        return QuirksMode::Quirks;
+    }
+
+    let Some(public_id) = public_id.map(str::to_ascii_lowercase) else {
+        return QuirksMode::NoQuirks;
+    };
+
+    const QUIRKS_PUBLIC_PREFIXES: &[&str] = &[
+        "+//silmaril//dtd html pro v0r11 19970101//",
+        "-//as//dtd html 3.0 aswedit + extensions//",
+        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+        "-//ietf//dtd html 2.0 level 1//",
+        "-//ietf//dtd html 2.0 level 2//",
+        "-//ietf//dtd html 2.0 strict level 1//",
+        "-//ietf//dtd html 2.0 strict level 2//",
+        "-//ietf//dtd html 2.0 strict//",
+        "-//ietf//dtd html 2.0//",
+        "-//ietf//dtd html 2.1e//",
+        "-//ietf//dtd html 3.0//",
+        "-//ietf//dtd html 3.2 final//",
+        "-//ietf//dtd html 3.2//",
+        "-//ietf//dtd html 3//",
+        "-//ietf//dtd html level 0//",
+        "-//ietf//dtd html level 1//",
+        "-//ietf//dtd html level 2//",
+        "-//ietf//dtd html level 3//",
+        "-//ietf//dtd html strict level 0//",
+        "-//ietf//dtd html strict level 1//",
+        "-//ietf//dtd html strict level 2//",
+        "-//ietf//dtd html strict level 3//",
+        "-//ietf//dtd html strict//",
+        "-//ietf//dtd html//",
+        "-//metrius//dtd metrius presentational//",
+        "-//microsoft//dtd internet explorer 2.0 html strict//",
+        "-//microsoft//dtd internet explorer 2.0 html//",
+        "-//microsoft//dtd internet explorer 2.0 tables//",
+        "-//microsoft//dtd internet explorer 3.0 html strict//",
+        "-//microsoft//dtd internet explorer 3.0 html//",
+        "-//microsoft//dtd internet explorer 3.0 tables//",
+        "-//netscape comm. corp.//dtd html//",
+        "-//netscape comm. corp.//dtd strict html//",
+        "-//o'reilly and associates//dtd html 2.0//",
+        "-//o'reilly and associates//dtd html extended 1.0//",
+        "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+        "-//sq//dtd html 2.0 hotmetal + extensions//",
+        "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+        "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+        "-//spyglass//dtd html 2.0 extended//",
+        "-//sun microsystems corp.//dtd hotjava html//",
+        "-//sun microsystems corp.//dtd hotjava strict html//",
+        "-//w3c//dtd html 3 1995-03-24//",
+        "-//w3c//dtd html 3.2 draft//",
+        "-//w3c//dtd html 3.2 final//",
+        "-//w3c//dtd html 3.2//",
+        "-//w3c//dtd html 3.2s draft//",
+        "-//w3c//dtd html 4.0 frameset//",
+        "-//w3c//dtd html 4.0 transitional//",
+        "-//w3c//dtd html experimental 19960712//",
+        "-//w3c//dtd html experimental 970421//",
+        "-//w3c//dtd w3 html//",
+        "-//w3o//dtd w3 html 3.0//",
+        "-//webtechs//dtd mozilla html 2.0//",
+        "-//webtechs//dtd mozilla html//",
+    ];
+    if matches!(
+        public_id.as_str(),
+        "-//w3o//dtd w3 html strict 3.0//en//" | "-/w3c/dtd html 4.0 transitional/en" | "html"
+    ) || QUIRKS_PUBLIC_PREFIXES
+        .iter()
+        .any(|prefix| public_id.starts_with(prefix))
+    {
+        return QuirksMode::Quirks;
+    }
+
+    if public_id.starts_with("-//w3c//dtd html 4.01 frameset//")
+        || public_id.starts_with("-//w3c//dtd html 4.01 transitional//")
+    {
+        return if system_id.is_none_or(str::is_empty) {
+            QuirksMode::Quirks
+        } else {
+            QuirksMode::LimitedQuirks
+        };
+    }
+
+    if public_id.starts_with("-//w3c//dtd xhtml 1.0 frameset//")
+        || public_id.starts_with("-//w3c//dtd xhtml 1.0 transitional//")
+    {
+        QuirksMode::LimitedQuirks
+    } else {
+        QuirksMode::NoQuirks
+    }
+}
+
 /// Parse `input` as HTML5.
 pub fn parse(input: &str) -> Document {
     parse_with_mode(input, ParserMode::Html5)
@@ -805,83 +911,12 @@ impl TreeBuilder {
     ) {
         self.seen_doctype = true;
         let quirks = match self.parser_mode {
-            ParserMode::Html5 => {
-                if force_quirks
-                    || name
-                        .as_deref()
-                        .map(|n| !n.eq_ignore_ascii_case("html"))
-                        .unwrap_or(true)
-                {
-                    QuirksMode::Quirks
-                } else if let Some(p) = public_id {
-                    let p = p.to_ascii_lowercase();
-                    const QUIRKS_PREFIXES: &[&str] = &[
-                        "+//silmaril//dtd html pro v0r11 19970101//",
-                        "-//as//dtd html 3.0 aswedit + extensions//",
-                        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
-                        "-//ietf//dtd html 2.0 level 0//",
-                        "-//ietf//dtd html 2.0 level 1//",
-                        "-//ietf//dtd html 2.0 level 2//",
-                        "-//ietf//dtd html 2.0 strict level 0//",
-                        "-//ietf//dtd html 2.0 strict level 1//",
-                        "-//ietf//dtd html 2.0 strict level 2//",
-                        "-//ietf//dtd html 2.0 strict//",
-                        "-//ietf//dtd html 2.0//",
-                        "-//ietf//dtd html 2 level 0//",
-                        "-//ietf//dtd html 2 level 1//",
-                        "-//ietf//dtd html 2 level 2//",
-                        "-//ietf//dtd html 2 strict level 0//",
-                        "-//ietf//dtd html 2 strict level 1//",
-                        "-//ietf//dtd html 2 strict level 2//",
-                        "-//ietf//dtd html 2 strict//",
-                        "-//ietf//dtd html 2//",
-                        "-//ietf//dtd html level 0//",
-                        "-//ietf//dtd html level 1//",
-                        "-//ietf//dtd html level 2//",
-                        "-//ietf//dtd html strict level 0//",
-                        "-//ietf//dtd html strict level 1//",
-                        "-//ietf//dtd html strict level 2//",
-                        "-//ietf//dtd html strict//",
-                        "-//w3c//dtd html 3 1995-03-24//",
-                        "-//w3c//dtd html 3.2 final//",
-                        "-//w3c//dtd html 3.2//",
-                        "-//w3c//dtd html 3.2s draft//",
-                        "-//w3c//dtd html 4.0 frameset//",
-                        "-//w3c//dtd html 4.0 transitional//",
-                        "-//w3c//dtd html 4.01 frameset//",
-                        "-//w3c//dtd html 4.01 transitional//",
-                        "-//w3o//dtd w3 html 3.0//",
-                        "-/w3c//dtd html 4.0 transitional/en",
-                        "-//w3c//dtd html experimental 19960712//",
-                        "-//w3c//dtd html experimental 970421//",
-                        "-//w3c//dtd w3 html//",
-                        "-//w3o//dtd w3 html 3.0//",
-                        "-/w3c//dtd html 4.0 transitional/en",
-                        "html",
-                    ];
-                    if QUIRKS_PREFIXES.iter().any(|pre| p.starts_with(pre)) {
-                        QuirksMode::Quirks
-                    } else if p.starts_with("-//w3c//dtd xhtml 1.0 frameset//")
-                        || p.starts_with("-//w3c//dtd xhtml 1.0 transitional//")
-                    {
-                        QuirksMode::LimitedQuirks
-                    } else {
-                        QuirksMode::NoQuirks
-                    }
-                } else if system_id
-                    .as_deref()
-                    .map(|s| {
-                        s.eq_ignore_ascii_case(
-                            "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd",
-                        )
-                    })
-                    .unwrap_or(false)
-                {
-                    QuirksMode::Quirks
-                } else {
-                    QuirksMode::NoQuirks
-                }
-            }
+            ParserMode::Html5 => html5_doctype_mode(
+                name.as_deref(),
+                public_id.as_deref(),
+                system_id.as_deref(),
+                force_quirks,
+            ),
             ParserMode::Html4 => {
                 // HTML 4: the strict DTDs give no-quirks; other doctypes are
                 // approximated as limited-quirks (transitional), and a missing
