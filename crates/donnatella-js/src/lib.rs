@@ -907,7 +907,7 @@ impl JsEngine {
         for _ in 0..50 {
             self.ctx.run_jobs()?;
             let preloads = self.pump_image_preloads(viewport, load)?;
-            let (selected, document_url) = {
+            let (selected, broken, document_url) = {
                 let doc = self.host.doc.borrow();
                 let nodes: Vec<_> = self.host.script_images.borrow().iter().copied().collect();
                 let requests = self.host.image_requests.borrow();
@@ -931,6 +931,9 @@ impl JsEngine {
                 if let Some(lazy) = &mut self.lazy_images {
                     lazy.preserve_auto_selections(&doc, viewport, &mut selected, &requests);
                 }
+                let broken = crate::image_loading::broken_image_requests(
+                    &doc, viewport, &nodes, &self.auto_image_sizes, &selected,
+                );
                 crate::image_loading::prepare_decodes(&self.host, &selected);
                 if let Some(lazy) = &mut self.lazy_images {
                     lazy.filter_requests(&doc, &mut selected, &requests);
@@ -940,7 +943,7 @@ impl JsEngine {
                 } else {
                     doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok())
                 };
-                (selected, url)
+                (selected, broken, url)
             };
             let mut selected: Vec<_> = selected.into_iter().collect();
             selected.sort_unstable_by_key(|(node, _)| *node);
@@ -950,7 +953,7 @@ impl JsEngine {
                 let bitmap = resource.map(|resource| resource.image);
                 let natural_size = bitmap.as_ref().map(|image| source.intrinsic_size(image.width, image.height));
                 (node, ImageRequest { url: source.url, natural_size, bitmap, origin_clean })
-            }))?;
+            }).chain(broken))?;
             let decoded = crate::image_loading::settle_decodes(&self.host, &mut self.ctx)?;
             // Run image selection again after load handlers and their promise
             // jobs, before a timer can resume the newly selected lazy request.

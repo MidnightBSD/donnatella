@@ -103,3 +103,58 @@ fn image_preload_handlers_process_current_requests_and_skip_other_modes() {
     let result = engine.eval("results.join(',')").unwrap();
     assert_eq!(result.as_string().unwrap().to_std_string_escaped(), "load:false:image,error,fresh");
 }
+
+#[test]
+fn broken_image_sources_complete_without_a_fetch_and_notify_once() {
+    let mut doc = donnatella_html::parse_document(
+        r#"<!doctype html><img id="empty" src=""><img id="invalid"><img id="empty-set" srcset="">
+           <picture><img id="no-picture-source"></picture><img id="no-source">
+           <picture><source srcset="good.png"><img id="valid-picture" src=""></picture>"#,
+    );
+    doc.set_url(Some("https://example.test/page".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    let viewport = donnatella_render::ImageViewport {
+        width: 800.0, height: Some(600.0), device_pixel_ratio: 1.0,
+    };
+    engine.enable_lazy_image_loading(viewport);
+    assert_eq!(engine.eval(r#"
+        const errors = [];
+        function watch(img, id) {
+            img.onerror = e => errors.push([id, e.isTrusted, e.bubbles, img.complete, img.currentSrc]);
+        }
+        for (const id of ['empty', 'invalid', 'empty-set', 'no-picture-source', 'no-source', 'valid-picture']) {
+            watch(document.getElementById(id), id);
+        }
+        const invalid = document.getElementById('invalid');
+        invalid.src = 'http://[';
+        const lazy = new Image();
+        lazy.loading = 'lazy';
+        lazy.src = '';
+        watch(lazy, 'lazy');
+        errors.length === 0 && !invalid.complete;
+    "#).unwrap().as_boolean(), Some(true));
+
+    let load = |url: &str| {
+        assert!(matches!(url, "https://example.test/good.png" | "https://example.test/recovered.png"));
+        Some(donnatella_render::DecodedImageResource::from_navigation(
+            donnatella_render::Image::from_rgba(1, 1, vec![0, 255, 0, 255]),
+            donnatella_net::Url::parse(url).unwrap(),
+        ))
+    };
+    engine.pump_image_tasks(viewport, &load).unwrap();
+    engine.pump_image_tasks(viewport, &load).unwrap();
+    assert_eq!(engine.eval(r#"
+        JSON.stringify(errors) === '[["empty",true,false,true,""],["invalid",true,false,true,"http://["]]'
+    "#).unwrap().as_boolean(), Some(true));
+
+    engine.eval(r#"
+        document.body.appendChild(lazy);
+        invalid.src = 'recovered.png';
+    "#).unwrap();
+    engine.pump_image_tasks(viewport, &load).unwrap();
+    assert_eq!(engine.eval(r#"
+        errors.length === 3 && errors[2][0] === 'lazy' && lazy.complete &&
+            invalid.complete && invalid.naturalWidth === 1 &&
+            invalid.currentSrc === 'https://example.test/recovered.png'
+    "#).unwrap().as_boolean(), Some(true));
+}

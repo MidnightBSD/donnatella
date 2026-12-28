@@ -76,6 +76,36 @@ fn wants_lazy_load(doc: &Document, node: NodeId) -> bool {
             .is_some_and(|attr| attr.eq_ignore_ascii_case("lazy"))
 }
 
+/// An authored image source can fail selection before it has a fetchable
+/// URL. Include those completions in the image task queue without passing
+/// them to a frontend loader or treating unconfigured images as failures.
+pub(crate) fn broken_image_requests(
+    doc: &Document,
+    viewport: ImageViewport,
+    script_images: &[NodeId],
+    auto_sizes: &HashMap<NodeId, donnatella_render::ImageSourceSize>,
+    selected: &HashMap<NodeId, SelectedImage>,
+) -> HashMap<NodeId, ImageRequest> {
+    doc.shadow_including_elements().into_iter()
+        .chain(script_images.iter().copied())
+        .filter(|&node| {
+            doc.is_html_element(node, "img") && !doc.in_dormant_object_declaration(node)
+                && !selected.contains_key(&node) && (doc.is_connected(node) || !wants_lazy_load(doc, node))
+        })
+        .filter_map(|node| {
+            let source = donnatella_css::select_image_candidate_with_size(
+                doc, node, viewport, auto_sizes.get(&node).copied(),
+            ).map(|(url, _)| url).or_else(|| {
+                (doc.has_attribute(node, "src") || doc.get_attribute(node, "srcset")
+                    .is_some_and(|srcset| !srcset.trim().is_empty())).then_some("")
+            })?;
+            Some((node, ImageRequest {
+                url: source.to_owned(), natural_size: None, bitmap: None, origin_clean: false,
+            }))
+        })
+        .collect()
+}
+
 impl LazyImages {
     /// Hiding or disconnecting an image is not a request mutation.
     /// Switching an already selected lazy request to eager resumes it.
