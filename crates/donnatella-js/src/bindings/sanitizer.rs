@@ -62,17 +62,12 @@ fn walk(doc: &mut Document, root: NodeId, rules: &Rules) {
         if let Some(content) = doc.template_content(parent) {
             children.extend_from_slice(doc.children(content));
         }
+        // a shadow root is a container to walk, never an element to judge
         if let Some(shadow) = doc.shadow_root(parent) {
-            children.push(shadow.node);
+            pending.push(shadow.node);
         }
         for child in children {
-            let Some(tag) = doc.element_name(child).map(str::to_owned) else {
-                // a shadow root is walked like any container
-                if doc.is_document_fragment(child) {
-                    pending.push(child);
-                }
-                continue;
-            };
+            let Some(tag) = doc.element_name(child).map(str::to_owned) else { continue };
             let svg = doc.element_namespace(child) == Some(&Namespace::Svg);
             let animates_link = svg && matches!(tag.as_str(), "animate" | "set")
                 && doc.attributes(child).unwrap_or_default().iter()

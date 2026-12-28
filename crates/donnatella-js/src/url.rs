@@ -17,6 +17,10 @@ fn argument(args: &[JsValue], index: usize, ctx: &mut Context) -> JsResult<Strin
 /// `[protocol, username, password, hostname, port, pathname, search, hash,
 /// href, origin, host]`, as the `URL` getters report them.
 fn parts(url: &Url, ctx: &mut Context) -> JsValue {
+    parts_with(url, |part| part.to_owned(), ctx)
+}
+
+fn parts_with(url: &Url, restore: impl Fn(&str) -> String, ctx: &mut Context) -> JsValue {
     let values = [
         quirks::protocol(url).to_string(),
         quirks::username(url).to_string(),
@@ -30,7 +34,7 @@ fn parts(url: &Url, ctx: &mut Context) -> JsValue {
         quirks::origin(url),
         quirks::host(url).to_string(),
     ];
-    let values = values.map(|part| JsValue::from(js_string!(part.as_str())));
+    let values = values.map(|part| JsValue::from(js_string!(restore(&part).as_str())));
     JsArray::from_iter(values, ctx).into()
 }
 
@@ -77,8 +81,31 @@ fn parse(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
         query_encoder(move |query: &str| Cow::Owned(encode_query(encoding, query)))
     });
     let encode = encode.as_ref().map(|encode| encode as &dyn Fn(&str) -> Cow<'_, [u8]>);
-    Ok(Url::options().base_url(base.as_ref()).encoding_override(encode).parse(&input)
-        .map_or_else(|_| JsValue::null(), |url| parts(&url, ctx)))
+    let options = Url::options().base_url(base.as_ref()).encoding_override(encode);
+    Ok(match options.parse(&input) {
+        Ok(url) => parts(&url, ctx),
+        Err(url::ParseError::IdnaError) => mask_punycode(&input)
+            .and_then(|masked| options.parse(&masked).ok())
+            .map_or_else(JsValue::null, |url| unmasked_parts(&url, ctx)),
+        Err(_) => JsValue::null(),
+    })
+}
+
+/// The standard only lowercases a host that is already ASCII, while the `url`
+/// crate also validates its `xn--` labels. Hide them from it.
+fn mask_punycode(input: &str) -> Option<String> {
+    let start = input.find("://")? + 3;
+    let end = input[start..].find(['/', '\\', '?', '#']).map_or(input.len(), |length| start + length);
+    let authority = input[start..end].to_ascii_lowercase();
+    if !authority.is_ascii() || !authority.contains("xn--") || authority.contains("xq--") {
+        return None;
+    }
+    Some(format!("{}{}{}", &input[..start], authority.replace("xn--", "xq--"), &input[end..]))
+}
+
+fn unmasked_parts(url: &Url, ctx: &mut Context) -> JsValue {
+    // the mask is the length of what it hides, and only hosts and user names carry it
+    parts_with(url, |part| part.replace("xq--", "xn--"), ctx)
 }
 
 /// `set(href, property, value)`: the parts after a setter, which leaves the

@@ -10,7 +10,9 @@
       .replace(/%20/g, '+');
   const decodeForm = (text) =>
     text.replace(/\+/g, ' ').replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
-      try { return decodeURIComponent(run); } catch { return run; }
+      // bytes that are not UTF-8 become replacement characters
+      const bytes = Uint8Array.from(run.slice(1).split('%'), (byte) => parseInt(byte, 16));
+      return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
     });
   const fromQuery = (query) =>
     query.split('&').filter(Boolean).map((part) => {

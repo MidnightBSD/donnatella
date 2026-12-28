@@ -402,3 +402,42 @@ fn sanitizing_cannot_be_dodged_by_names_or_closed_shadow_roots() {
         if (document.getElementById('escaped').parentNode !== d) throw new Error('escaped');
     "#).unwrap();
 }
+
+#[test]
+fn urls_keep_ascii_hosts_and_bodies_read_as_form_data() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse("<p></p>")).unwrap();
+    engine.eval(r#"
+        const url = new URL('https://xn--0.pt/xn--a?q=xn--a');
+        if (url.host !== 'xn--0.pt' || url.href !== 'https://xn--0.pt/xn--a?q=xn--a') throw new Error(url.href);
+        if (new URLSearchParams('a=%FE%41').get('a') !== '\uFFFDA') throw new Error('decode');
+        var seen = [];
+        const body = '--b\r\nContent-Disposition: form-data; name="t"\r\n\r\nv\r\n--b\r\n'
+            + 'Content-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nz\r\n--b--\r\n';
+        new Response(body, { headers: { 'content-type': 'multipart/form-data; boundary=b' } }).formData()
+            .then((form) => seen.push(form.get('t'), form.get('f').name, form.get('f').size));
+        new Request('https://a.test/', { method: 'POST', body: new URLSearchParams({ x: '1 2' }) }).formData()
+            .then((form) => seen.push(form.get('x')));
+    "#).unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    engine.eval("if (seen.sort().join() !== '1,1 2,a.txt,v') throw new Error(seen.join())").unwrap();
+}
+
+#[test]
+fn sanitizing_reaches_into_shadow_roots() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse("<div id=d></div>")).unwrap();
+    engine.eval(r#"
+        const d = document.getElementById('d');
+        const markup = (mode) => `<div><template shadowrootmode=${mode} shadowrootserializable>`
+            + '<b onclick=a()>k</b><img onerror=a()><iframe></iframe><script>a()</' + 'script></template></div>';
+        for (const mode of ['open', 'closed']) {
+            for (const [method, options] of [['setHTML', undefined], ['setHTML', { sanitizer: {} }],
+                    ['setHTML', { sanitizer: { elements: ['div', 'b', 'img'] } }],
+                    ['setHTMLUnsafe', { sanitizer: { elements: ['div', 'b'] } }]]) {
+                d[method](markup(mode), options);
+                const inside = d.getHTML({ serializableShadowRoots: true });
+                const unsafe = method === 'setHTMLUnsafe' ? /iframe|script>|<img/ : /onclick|onerror|iframe|script>/;
+                if (!inside.includes('>k</b>') || unsafe.test(inside)) throw new Error(`${mode} ${method} ${inside}`);
+            }
+        }
+    "#).unwrap();
+}

@@ -1022,6 +1022,36 @@
     for (const chunk of chunks) { all.set(chunk, at); at += chunk.length; }
     return all;
   };
+  // bytes are matched as one character each, then each part's are decoded
+  const readMultipart = (bytes, boundary, form) => {
+    let data = '';
+    for (let at = 0; at < bytes.length; at += 8192) {
+      data += String.fromCharCode.apply(null, bytes.subarray(at, at + 8192));
+    }
+    const encode = (text) => Uint8Array.from(text, (c) => c.charCodeAt(0));
+    const decode = (text) => new TextDecoder().decode(encode(text));
+    const bad = () => new TypeError('Malformed multipart body');
+    const parts = ('\r\n' + data).split('\r\n--' + boundary);
+    if (parts.length < 2) throw bad();
+    for (const part of parts.slice(1)) {
+      if (part.startsWith('--')) return;
+      const split = part.indexOf('\r\n\r\n');
+      if (!part.startsWith('\r\n') || split < 0) throw bad();
+      const head = part.slice(2, split);
+      const name = /content-disposition:[^\r\n]*?;\s*name="([^"]*)"/i.exec(head);
+      if (!name) throw bad();
+      const file = /content-disposition:[^\r\n]*?;\s*filename="([^"]*)"/i.exec(head);
+      const body = part.slice(split + 4);
+      if (file) {
+        const kind = /content-type:\s*([^\r\n]*)/i.exec(head);
+        form.append(decode(name[1]), new global.File([encode(body)], decode(file[1]),
+          { type: kind ? kind[1].trim() : 'text/plain' }));
+      } else {
+        form.append(decode(name[1]), decode(body));
+      }
+    }
+    throw bad();
+  };
   class Body {
     #text = '';
     #bytes = null;
@@ -1101,6 +1131,22 @@
     text() { return this.#take((b) => new TextDecoder().decode(b)); }
     json() { return this.text().then(JSON.parse); }
     bytes() { return this.#take((b) => b); }
+    formData() {
+      const type = this.headers.get('content-type') || '';
+      const essence = type.split(';')[0].trim().toLowerCase();
+      return this.#take((bytes) => {
+        const form = new global.FormData();
+        if (essence === 'application/x-www-form-urlencoded') {
+          const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+          for (const [name, value] of new global.URLSearchParams('&' + text)) form.append(name, value);
+          return form;
+        }
+        const boundary = /;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(type);
+        if (essence !== 'multipart/form-data' || !boundary) throw new TypeError('The body is not form data');
+        readMultipart(bytes, boundary[1] ?? boundary[2], form);
+        return form;
+      });
+    }
     arrayBuffer() { return this.#take((b) => b.buffer); }
     blob() {
       const type = (this.headers.get('content-type') || '').toLowerCase();
