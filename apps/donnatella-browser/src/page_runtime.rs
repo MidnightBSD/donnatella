@@ -162,33 +162,53 @@ pub(crate) enum Activation {
 
 /// Report an activation to the page. Returns whether its default was canceled.
 pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_time: Instant) -> bool {
+    activate_at_with_outcome(engine, activation, input_time).canceled
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ActivationOutcome {
+    pub(crate) canceled: bool,
+    /// A direct checkbox/radio activation was already committed by the JS
+    /// click algorithm; the UI default must only focus/sync this control.
+    pub(crate) checkable_default: Option<NodeId>,
+}
+
+fn outcome(canceled: bool) -> ActivationOutcome {
+    ActivationOutcome { canceled, checkable_default: None }
+}
+
+pub(crate) fn activate_at_with_outcome(
+    engine: &mut JsEngine,
+    activation: &Activation,
+    input_time: Instant,
+) -> ActivationOutcome {
     if let Activation::KeyDown { path, key, shift, control } | Activation::KeyUp { path, key, shift, control } = activation {
         let node = path_to_node(&engine.host.doc.borrow(), path);
         let Some(node) = node.filter(|&node| {
             let doc = engine.host.doc.borrow();
             visible_target(&doc, node) && !is_disabled(&doc, node)
         }) else {
-            return false;
+            return outcome(false);
         };
         let name = crate::child_events::key_value(*key);
         if matches!(activation, Activation::KeyUp { .. }) {
             let _ = engine.dispatch_modified_keyboard_event(node, UiEvent::cancelable("keyup"), &name, *shift, *control);
-            return true;
+            return outcome(true);
         }
         if *key != gtk4::gdk::Key::Escape {
             engine.notify_user_activation(input_time);
         }
-        return engine
+        return outcome(engine
             .dispatch_modified_keyboard_event(node, UiEvent::cancelable("keydown"), &name, *shift, *control)
-            .unwrap_or(false);
+            .unwrap_or(false));
     }
     if let Activation::MapClick(click) = activation {
         if !click.is_current(&engine.host.doc.borrow()) {
-            return true;
+            return outcome(true);
         }
         engine.notify_user_activation(input_time);
-        return engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
-            || !click.is_current(&engine.host.doc.borrow());
+        return outcome(engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
+            || !click.is_current(&engine.host.doc.borrow()));
     }
     let (target, implicit) = {
         let doc = engine.host.doc.borrow();
@@ -197,30 +217,34 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
                 if !visible_target(&doc, *hit)
                     || hit_control(&doc, *hit).is_some_and(|node| is_disabled(&doc, node))
                 {
-                    return true;
+                    return outcome(true);
                 }
                 (Some(*hit), None)
             }
             Activation::Keyboard { path } => {
                 let node = path_to_node(&doc, path)
                     .filter(|&node| visible_target(&doc, node) && !is_disabled(&doc, node));
-                let Some(node) = node else { return true };
+                let Some(node) = node else { return outcome(true) };
                 (Some(node), None)
             }
-            Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => return false,
+            Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => return outcome(false),
             Activation::ImplicitSubmit { path } => {
                 let Some(field) = path_to_node(&doc, path).filter(|&node| visible_target(&doc, node)) else {
-                    return true;
+                    return outcome(true);
                 };
-                let Some((form, button)) = implicit_submission(&doc, field) else { return true };
+                let Some((form, button)) = implicit_submission(&doc, field) else { return outcome(true) };
                 (button, Some((field, (form, button))))
             }
         }
     };
     engine.notify_user_activation(input_time);
-    if target.is_some_and(|node| engine.dispatch_ui_event(node, UiEvent::cancelable("click")).unwrap_or(false)) {
-        return true;
-    }
+    let (click_canceled, checkable_default) = target.map_or((false, None), |node| {
+        match engine.dispatch_native_click(node) {
+            Ok((allowed, checkable)) => (!allowed, checkable.then_some(node)),
+            Err(_) => (true, None),
+        }
+    });
+    if click_canceled { return outcome(true); }
     let submission = |doc: &Document| {
         if let Some((field, _)) = implicit {
             return implicit_submission(doc, field);
@@ -242,8 +266,8 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
     };
     let reset = reset_form(&engine.host.doc.borrow());
     if let Some(form) = reset {
-        return engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
-            || reset_form(&engine.host.doc.borrow()) != reset;
+        return outcome(engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
+            || reset_form(&engine.host.doc.borrow()) != reset);
     }
     let before = submission(&engine.host.doc.borrow());
     if implicit.is_none() && before.is_none() {
@@ -256,12 +280,16 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
         }
     }
     if implicit.is_some_and(|(_, expected)| before != Some(expected)) {
-        return true;
+        return outcome(true);
     }
-    before.is_some_and(|(form, button)| {
+    let canceled = before.is_some_and(|(form, button)| {
         engine.dispatch_submit_event(form, button).unwrap_or(true)
             || submission(&engine.host.doc.borrow()) != before
-    })
+    });
+    ActivationOutcome {
+        canceled,
+        checkable_default: (!canceled).then_some(checkable_default).flatten(),
+    }
 }
 
 pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, node: NodeId) -> bool {
@@ -629,6 +657,63 @@ mod tests {
         assert!(actions.has_navigation());
         assert!(matches!(actions.take(), Some(ControlAction::Navigate { request: crate::forms::Submission::Post { .. }, .. })));
         assert!(!actions.has_navigation());
+    }
+
+    #[test]
+    fn native_checkable_click_pre_activates_and_rolls_back_when_canceled() {
+        let mut page = engine(
+            "<input id=c type=checkbox>",
+            "var c = document.getElementById('c'), seen = []; c.indeterminate = true;\
+             c.addEventListener('click', e => seen.push('click:' + c.checked + ':' + c.indeterminate + ':' + e.isTrusted));\
+             for (const type of ['input', 'change']) c.addEventListener(type, e => seen.push(type + ':' + c.checked + ':' + e.isTrusted));",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("c").unwrap();
+        let stale_document = page.host.doc.borrow().clone();
+        let activation = click(&page, "c");
+        let accepted = activate_at_with_outcome(&mut page, &activation, Instant::now());
+        assert!(!accepted.canceled);
+        assert_eq!(accepted.checkable_default, Some(node));
+        assert!(page.host.doc.borrow().input_checked(node));
+        assert_eq!(text(&mut page, "seen.join('|')"),
+            "click:true:false:true|input:true:true|change:true:true");
+        let mut stale_forms = FormState::default();
+        stale_forms.checked.insert(node_path(&stale_document, node), false);
+        stale_forms.accept_native_checkable(&stale_document, node);
+        let mut transferred = page.host.doc.borrow().clone();
+        stale_forms.apply_to_snapshot(&mut transferred, false);
+        assert!(transferred.input_checked(node), "UI transfer must preserve the worker's committed value");
+
+        page.eval("seen = []; c.checked = false; c.indeterminate = true; c.onclick = e => { seen.push('click:' + c.checked); e.preventDefault(); }").unwrap();
+        let canceled = activate_at_with_outcome(&mut page, &activation, Instant::now());
+        assert!(canceled.canceled);
+        assert_eq!(canceled.checkable_default, None);
+        assert!(!page.host.doc.borrow().input_checked(node));
+        assert!(page.host.doc.borrow().input_indeterminate(node));
+        assert_eq!(text(&mut page, "seen.join('|')"), "click:true:false:true|click:true");
+    }
+
+    #[test]
+    fn native_keyboard_radio_click_commits_the_shared_group_once() {
+        let mut page = engine(
+            "<input id=a type=radio name=g checked><input id=b type=radio name=g>",
+            "var a = document.getElementById('a'), b = document.getElementById('b'), seen = [];\
+             b.addEventListener('click', e => seen.push('click:' + b.checked + ':' + e.isTrusted));\
+             b.addEventListener('input', () => seen.push('input')); b.addEventListener('change', () => seen.push('change'));",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("b").unwrap();
+        let path = node_path(&page.host.doc.borrow(), node);
+        let result = activate_at_with_outcome(
+            &mut page,
+            &Activation::Keyboard { path },
+            Instant::now(),
+        );
+        assert!(!result.canceled);
+        assert_eq!(result.checkable_default, Some(node));
+        let doc = page.host.doc.borrow();
+        assert!(!doc.input_checked(doc.get_element_by_id("a").unwrap()));
+        assert!(doc.input_checked(node));
+        drop(doc);
+        assert_eq!(text(&mut page, "seen.join('|')"), "click:true:true|input|change");
     }
 
     #[test]

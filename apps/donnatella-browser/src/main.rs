@@ -218,6 +218,7 @@ enum InboxMsg {
         navigation: u64,
         activation: Activation,
         canceled: bool,
+        checkable_default: Option<NodeId>,
         text_key: Option<bool>,
         submission: Option<(Option<NodeId>, ControlAction)>,
     },
@@ -1031,7 +1032,7 @@ fn build_ui(app: &Application) {
                             rerender_page(&tab.page);
                         }
                     }
-                    InboxMsg::Activated { tab_id, navigation, activation, canceled, text_key, submission } => {
+                    InboxMsg::Activated { tab_id, navigation, activation, canceled, checkable_default, text_key, submission } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
@@ -1061,13 +1062,13 @@ fn build_ui(app: &Application) {
                         }
                         match activation {
                             Activation::Click { hit, x, y, pointer } => {
-                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, &url_entry, &status);
+                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, checkable_default, &url_entry, &status);
                             }
                             Activation::MapClick(click) => {
                                 click_map_default(&tab.page, &tab.webview, click, &url_entry, &status);
                             }
                             Activation::Keyboard { path } => {
-                                activate_focused_default(&tab, &path, &url_entry, &status);
+                                activate_focused_default(&tab, &path, checkable_default, &url_entry, &status);
                             }
                             Activation::ImplicitSubmit { path } => {
                                 submit_implicitly_default(&tab.page, &tab.webview, &path, &url_entry, &status);
@@ -2859,7 +2860,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                             _ => None,
                         };
-                        let canceled = page_runtime::activate_at(&mut engine, &activation, input_time);
+                        let activated = page_runtime::activate_at_with_outcome(&mut engine, &activation, input_time);
+                        let canceled = activated.canceled;
                         let text_key = match &activation {
                             Activation::KeyDown { path, key, shift, control } if !canceled => {
                                 text_target.map(|(node, action)| {
@@ -2907,7 +2909,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, node)
                         });
                         inbox().lock().unwrap().push(InboxMsg::Activated {
-                            tab_id, navigation, activation, canceled, text_key, submission,
+                            tab_id, navigation, activation, canceled,
+                            checkable_default: activated.checkable_default, text_key, submission,
                         });
                         repaint |= engine.take_dirty();
                         continue;
@@ -4598,6 +4601,7 @@ fn activate_control(
     state: &mut FormState,
     node: NodeId,
     image_coordinates: (i32, i32),
+    checkable_default: Option<NodeId>,
 ) -> ControlAction {
     if is_disabled(doc, node) {
         return if state.focus.take().is_some() {
@@ -4610,7 +4614,11 @@ fn activate_control(
     let tag = doc.element_name(node).unwrap_or("");
     let ty = input_type(doc, node);
     if tag == "input" && matches!(ty.as_str(), "checkbox" | "radio") {
-        state.toggle(doc, node);
+        if checkable_default == Some(node) {
+            state.accept_native_checkable(doc, node);
+        } else {
+            state.toggle(doc, node);
+        }
     } else if tag == "select" {
         state.apply_to_snapshot(doc, doc.scripting_enabled);
         return ControlAction::Select {
@@ -4773,11 +4781,11 @@ fn perform_control_action(
 
 fn activate_focused_control(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
     if !offer_to_page(&tab.page, Activation::Keyboard { path: path.to_vec() }) {
-        activate_focused_default(tab, path, entry, status);
+        activate_focused_default(tab, path, None, entry, status);
     }
 }
 
-fn activate_focused_default(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
+fn activate_focused_default(tab: &Tab, path: &[usize], checkable_default: Option<NodeId>, entry: &Entry, status: &Label) {
     let action = with_document(&tab.page, |doc| {
         let node = path_to_node(doc, path)?;
         let image = tab.page.borrow().forms.map_area_image(doc, node);
@@ -4800,7 +4808,7 @@ fn activate_focused_default(tab: &Tab, path: &[usize], entry: &Entry, status: &L
             state.forms.toggle_disclosure(doc, node, details);
             ControlAction::Refresh
         } else {
-            activate_control(doc, &mut state.forms, node, (0, 0))
+            activate_control(doc, &mut state.forms, node, (0, 0), checkable_default)
         };
         Some((action, rect))
     }).flatten();
@@ -6683,8 +6691,8 @@ fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, ke
             ControlAction::Refresh
         }
         Key::Return | Key::KP_Enter if text => implicit_form_action(doc, forms, node),
-        Key::Return | Key::KP_Enter => activate_control(doc, forms, node, (0, 0)),
-        Key::space if !text => activate_control(doc, forms, node, (0, 0)),
+        Key::Return | Key::KP_Enter => activate_control(doc, forms, node, (0, 0), None),
+        Key::space if !text => activate_control(doc, forms, node, (0, 0), None),
         Key::BackSpace if text => {
             forms.edit(doc, &path, |value| { value.pop(); });
             ControlAction::Refresh
@@ -6715,7 +6723,7 @@ fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64,
         frame.forms.apply_to_snapshot(&mut doc, false);
         start_range_drag(&mut doc, &mut frame.forms, node, position, position, radius)
     });
-    let action = activate_control(&mut doc, &mut frame.forms, node, coordinates);
+    let action = activate_control(&mut doc, &mut frame.forms, node, coordinates, None);
     frame.forms.focus = None;
     let child = drag.map(|drag| ChildRangePointer {
         source: focus, node, token: frame.document_token.clone(), local: Some(drag),
@@ -7166,7 +7174,7 @@ fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
             }
             let pointer = page.borrow().pointer_sequence;
             if !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
-                click_default(page, widget, hit, (x, y), pointer, url_entry, status);
+                click_default(page, widget, hit, (x, y), pointer, None, url_entry, status);
             }
         }
         LinkPress::MapArea(area) => {
@@ -7291,7 +7299,7 @@ fn handle_click(
         }
     }
     if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
-        click_default(page, widget, hit, (x, y), pointer, url_entry, status);
+        click_default(page, widget, hit, (x, y), pointer, None, url_entry, status);
     }
 }
 
@@ -7325,6 +7333,7 @@ fn click_default(
     hit: NodeId,
     (x, y): (f64, f64),
     pointer: u64,
+    checkable_default: Option<NodeId>,
     url_entry: &Entry,
     status: &Label,
 ) {
@@ -7389,7 +7398,7 @@ fn click_default(
                 with_control_box(page, control, |b| text_caret_at(doc, control, b, [x, y])).flatten()
             }).flatten();
             let mut state = page.borrow_mut();
-            let action = activate_control(doc, &mut state.forms, control, image_coordinates);
+            let action = activate_control(doc, &mut state.forms, control, image_coordinates, checkable_default);
             if let Some(offset) = caret.filter(|_| state.forms.focus_target(doc) == Some(control)) {
                 if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
                     let _ = live.sender.send(PageCmd::PlaceCaret(state.forms.clone(), control, offset));

@@ -433,7 +433,13 @@ impl State {
                 return Some(Effect::None);
             }
         }
-        if send(engine, hit, "click") {
+        let direct_checkable = {
+            let doc = engine.host.doc.borrow();
+            hit_control(&doc, hit) == Some(hit)
+                && (doc.is_input_type(hit, "checkbox") || doc.is_input_type(hit, "radio"))
+        };
+        let click_allowed = engine.dispatch_native_click(hit).is_ok_and(|(allowed, _)| allowed);
+        if !click_allowed {
             return None;
         }
         let node = {
@@ -476,7 +482,16 @@ impl State {
             self.range_drag = start_range_drag(&mut doc, &mut self.forms, node, press.position,
                 press.position, press.thumb_radius).map(|drag| (press.id, drag));
         }
-        Some(Effect::Control(activate_control(&mut doc, &mut self.forms, node, coordinates)))
+        let action = if direct_checkable && node == hit
+            && (doc.is_input_type(node, "checkbox") || doc.is_input_type(node, "radio"))
+        {
+            self.forms.focus_control(&doc, node);
+            self.forms.accept_native_checkable(&doc, node);
+            ControlAction::Refresh
+        } else {
+            activate_control(&mut doc, &mut self.forms, node, coordinates, None)
+        };
+        Some(Effect::Control(action))
     }
 
     fn move_range(&mut self, engine: &JsEngine, id: u64, position: Option<f64>, released: bool) -> Effect {
@@ -877,6 +892,39 @@ mod tests {
                 .unwrap()
                 .to_boolean()
         );
+    }
+
+    #[test]
+    fn live_child_checkbox_uses_native_pre_activation_and_cancel_rollback() {
+        let doc = donnatella_html::parse("<input id=c type=checkbox>");
+        let node = doc.get_element_by_id("c").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            var c = document.getElementById('c'), seen = [];
+            c.indeterminate = true;
+            c.addEventListener('click', e => seen.push('click:' + c.checked + ':' + c.indeterminate + ':' + e.isTrusted));
+            for (const type of ['input', 'change']) c.addEventListener(type, e => seen.push(type + ':' + c.checked + ':' + e.isTrusted));
+        "#).unwrap();
+        let mut state = State::default();
+        let click = || Action::Click {
+            hit: node,
+            focus: Some(node),
+            coordinates: (0, 0),
+            range: None,
+            nested_fragment: None,
+            caret: None,
+        };
+        let result = state.interact(&mut engine, click());
+        assert!(matches!(result.effect, Effect::Control(ControlAction::Refresh)));
+        assert!(result.document.input_checked(node));
+        assert!(engine.eval("seen.join('|') === 'click:true:false:true|input:true:true|change:true:true'").unwrap().to_boolean());
+
+        engine.eval("seen = []; c.checked = false; c.indeterminate = true; c.onclick = e => { seen.push('click:' + c.checked); e.preventDefault(); }").unwrap();
+        let result = state.interact(&mut engine, click());
+        assert!(matches!(result.effect, Effect::None));
+        assert!(!result.document.input_checked(node));
+        assert!(result.document.input_indeterminate(node));
+        assert!(engine.eval("seen.join('|') === 'click:true:false:true|click:true'").unwrap().to_boolean());
     }
 
     #[test]

@@ -398,6 +398,26 @@ impl FormState {
         self.clear_output_resets_for_control(doc, node);
     }
 
+    /// Forget stale UI overrides after the page worker's native click
+    /// algorithm has committed a checkbox/radio state. The worker document is
+    /// authoritative, so the UI must not snapshot a possibly older value or
+    /// replay an input/change notification.
+    pub(crate) fn accept_native_checkable(&mut self, doc: &Document, node: NodeId) {
+        if !doc.is_input_type(node, "checkbox") && !doc.is_input_type(node, "radio") {
+            return;
+        }
+        let mut group = vec![node];
+        if doc.is_input_type(node, "radio") {
+            group.extend(doc.get_elements_by_tag_name("input").into_iter()
+                .filter(|&peer| peer != node && doc.is_radio_peer(node, peer)));
+        }
+        for control in group {
+            let path = node_path(doc, control);
+            self.checked.remove(&path);
+            self.live_value_edits.remove(&path);
+        }
+    }
+
     pub fn select(&mut self, doc: &mut Document, select: NodeId, option: NodeId, active: bool) {
         if is_disabled(doc, select) {
             return;

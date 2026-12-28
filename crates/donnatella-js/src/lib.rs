@@ -1056,6 +1056,23 @@ impl JsEngine {
         Ok(canceled)
     }
 
+    /// Dispatch a trusted native click with checkbox/radio pre-activation.
+    /// The second result says that the native input default was handled by the
+    /// shared activation algorithm, so the front end must not toggle it again.
+    pub fn dispatch_native_click(&mut self, node: NodeId) -> JsResult<(bool, bool)> {
+        let host = self.host.clone();
+        let checkable = {
+            let doc = host.doc.borrow();
+            doc.is_input_type(node, "checkbox") || doc.is_input_type(node, "radio")
+        };
+        let cap = bindings::ElCap::new(host.clone(), node);
+        let allowed = checkable_activation::dispatch(&cap, &mut self.ctx, |ctx| {
+            Ok(!events::dispatch(ctx, &host, node, UiEvent::cancelable("click"), events::EventDetail::None)?)
+        })?;
+        self.ctx.run_jobs()?;
+        Ok((allowed, checkable))
+    }
+
     /// Process a close request for a dialog after the UI checks its close policy.
     pub fn request_dialog_close(&mut self, node: NodeId) -> JsResult<bool> {
         let closed = bindings::request_dialog_close(&self.host, node, None, &mut self.ctx)?;
