@@ -225,6 +225,7 @@ fn document_builder(input: &str, parser_mode: ParserMode, scripting: bool) -> Tr
         template_modes: Vec::new(),
         parser_mode,
         fragment: false,
+        context: None,
         allow_declarative_shadow_roots: parser_mode == ParserMode::Html5,
         redirected_templates: BTreeMap::new(),
         select_fragment: false,
@@ -301,14 +302,19 @@ fn parse_fragment(
     let was_parsing = doc.begin_selectedcontent_parsing();
     let first_parsed_node = doc.node_count();
     let context = doc.create_element(context_name, Namespace::Html);
+    // What is parsed goes under a root of its own, as the specification has it,
+    // so that no end tag can close its way out into the document.
+    let root = doc.create_element("html", Namespace::Html);
     let in_template = context_name == "template";
+    let document_nodes = doc.children(DOCUMENT_NODE).len();
     let form = std::iter::successors(Some(parent), |&node| doc.parent(node))
         .find(|&node| doc.is_html_element(node, "form"));
     let taken = std::mem::replace(doc, Document::new());
     let mut b = TreeBuilder {
         doc: taken,
         tok: Tokenizer::new(input),
-        stack: vec![context],
+        stack: vec![root, context],
+        context: Some(context),
         afe: Vec::new(),
         // the mode the context element would leave the parser in
         mode: match context_name {
@@ -331,13 +337,18 @@ fn parse_fragment(
         parser_mode: ParserMode::Html5,
         fragment: true,
         allow_declarative_shadow_roots,
-        redirected_templates: BTreeMap::new(),
+        redirected_templates: BTreeMap::from([(context, root)]),
         select_fragment: context_name == "select",
         seen_doctype: true,
     };
     b.run();
     let mut doc2 = b.doc;
-    let nodes = doc2.remove_children(context);
+    let mut nodes = doc2.remove_children(context);
+    nodes.extend(doc2.remove_children(root));
+    // a comment after `</html>` would otherwise stay in the document
+    for node in doc2.children(DOCUMENT_NODE).split_at(document_nodes).1.to_vec() {
+        doc2.detach(node);
+    }
     *doc = doc2;
     for &n in &nodes {
         doc.append_child(parent, n);
@@ -364,6 +375,8 @@ pub struct TreeBuilder {
     pub template_modes: Vec<InsertionMode>,
     pub parser_mode: ParserMode,
     fragment: bool,
+    /// The element a fragment is parsed for, which is not part of the result.
+    pub(super) context: Option<NodeId>,
     allow_declarative_shadow_roots: bool,
     redirected_templates: BTreeMap<NodeId, NodeId>,
     select_fragment: bool,
@@ -379,7 +392,7 @@ impl TreeBuilder {
                 if self.mode == InsertionMode::InTableText {
                     self.in_table_text(Token::Eof);
                 }
-                while self.stack.iter().skip(1).any(|&node| self.doc.is_html_element(node, "template")) {
+                while self.stack.iter().skip(1 + usize::from(self.fragment)).any(|&node| self.doc.is_html_element(node, "template")) {
                     self.end_template();
                 }
                 if matches!(self.mode, InsertionMode::Initial | InsertionMode::BeforeHtml
@@ -447,7 +460,7 @@ impl TreeBuilder {
     pub fn in_button_scope(&self, target: &str) -> bool {
         // The fragment context directs insertion but is not an open real
         // paragraph or button that the fragment can close.
-        let stack = self.stack.get(usize::from(self.fragment)..).unwrap_or(&[]);
+        let stack = self.stack.get(2 * usize::from(self.fragment)..).unwrap_or(&[]);
         self.in_scope_with_boundaries(stack, &[target], &["button"])
     }
 
@@ -605,7 +618,8 @@ impl TreeBuilder {
                     self.mode = InsertionMode::InBody;
                     return;
                 }
-                "html" => {
+                // a fragment has no head still to come
+                "html" if !self.fragment => {
                     self.mode = if self.head.is_some() {
                         InsertionMode::AfterHead
                     } else {
@@ -964,7 +978,7 @@ impl TreeBuilder {
 
     fn attach_declarative_shadow(&mut self, template: NodeId) -> Option<NodeId> {
         let host = self.current_node()?;
-        if !self.allow_declarative_shadow_roots || self.stack.first() == Some(&host) {
+        if !self.allow_declarative_shadow_roots || self.stack.first() == Some(&host) || self.context == Some(host) {
             return None;
         }
         let mode = self.doc.get_attribute(template, "shadowrootmode")?;
@@ -989,7 +1003,7 @@ impl TreeBuilder {
         let Some(index) = self.stack.iter().rposition(|&node| self.doc.is_html_element(node, "template")) else {
             return;
         };
-        if index == 0 {
+        if self.context == Some(self.stack[index]) {
             // Fragment parsing uses a synthetic template as its context.
             return;
         }

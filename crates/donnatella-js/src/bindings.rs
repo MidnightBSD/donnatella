@@ -20,6 +20,7 @@ mod media_list;
 mod data_transfer;
 mod textarea;
 mod script_element;
+pub(crate) mod sanitizer;
 mod input_numeric;
 mod picker;
 mod selection;

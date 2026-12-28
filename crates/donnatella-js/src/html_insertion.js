@@ -1,6 +1,6 @@
 // setHTML and the positional and streaming HTML insertion methods, with the
 // sanitizer they share.
-((templateHost) => {
+((templateHost, sanitizeTree) => {
   'use strict';
   const global = globalThis;
   const HTML = 'http://www.w3.org/1999/xhtml';
@@ -13,8 +13,6 @@
 
   // ---- sanitizer ----
   const words = (text) => new Set(text.split(' '));
-  // what runs script or embeds another document is never safe
-  const unsafeElements = words('script frame iframe object embed');
   // the elements the default configuration keeps
   const defaultElements = words('html head title body address article aside footer header h1 h2 h3 h4 h5 h6 '
     + 'hgroup main nav section search blockquote dd div dl dt figcaption figure hr li menu ol p pre ul a abbr '
@@ -42,36 +40,10 @@
     };
   };
 
-  const scriptUrl = (value) => value.replace(/[\u0000-\u0020]/g, '').toLowerCase().startsWith('javascript:');
-
-  const sanitize = (parent, rules) => {
-    for (const child of Array.from(parent.childNodes)) {
-      if (child.nodeType !== 1) continue;
-      const tag = child.localName;
-      if ((rules.safe && (unsafeElements.has(tag) || (tag === 'use' && child.namespaceURI === SVG)))
-          || (rules.removeElements && rules.removeElements.has(tag))) {
-        child.remove();
-        continue;
-      }
-      for (const attribute of Array.from(child.attributes)) {
-        const key = attribute.name;
-        if ((rules.safe && (/^on/i.test(key)
-              || (/^(href|src|action|formaction|xlink:href)$/i.test(key) && scriptUrl(attribute.value))))
-            || (rules.removeAttributes && rules.removeAttributes.has(key))
-            || (rules.attributes && !rules.attributes.has(key))) {
-          child.removeAttribute(key);
-        }
-      }
-      if (tag === 'template' && child.content) sanitize(child.content, rules);
-      else sanitize(child, rules);
-      if (child.shadowRoot) sanitize(child.shadowRoot, rules);
-      if ((rules.unwrap && rules.unwrap.has(tag)) || (rules.elements && !rules.elements.has(tag))) {
-        // an element left out of the allowed list goes with what it contains
-        if (rules.unwrap && rules.unwrap.has(tag)) child.replaceWith(...child.childNodes);
-        else child.remove();
-      }
-    }
-  };
+  const list = (set) => (set ? Array.from(set) : null);
+  // the walk itself is native, out of reach of what the markup names
+  const sanitize = (container, rules) => sanitizeTree(container, rules.safe, list(rules.elements),
+    list(rules.removeElements), list(rules.unwrap), list(rules.attributes), list(rules.removeAttributes));
 
   // ---- parsing ----
   let inert = null;
@@ -87,8 +59,8 @@
     const holder = inert.createElementNS(namespace, tag);
     if (holder.setHTMLUnsafe) holder.setHTMLUnsafe(html);
     else holder.innerHTML = html;
+    if (rules.active) sanitize(holder, rules);
     const parsed = tag === 'template' && namespace === HTML ? holder.content : holder;
-    if (rules.active) sanitize(parsed, rules);
     return Array.from(parsed.childNodes);
   };
 

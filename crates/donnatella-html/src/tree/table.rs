@@ -6,7 +6,8 @@ use crate::tokenizer::Token;
 impl TreeBuilder {
     fn in_table_scope(&self, targets: &[&str]) -> bool {
         for &node in self.stack.iter().rev() {
-            if self.is_html_element(node) {
+            // a fragment's context element is not open as far as scopes go
+            if self.context != Some(node) && self.is_html_element(node) {
                 let name = self.doc.element_name(node).unwrap_or("");
                 if targets.contains(&name) {
                     return true;

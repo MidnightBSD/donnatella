@@ -381,3 +381,24 @@ fn html_insertion_methods_sanitize_and_stream() {
     engine.pump_timers_until_quiet(10).unwrap();
     engine.eval("if (streamed !== '<p>one two</p>') throw new Error(streamed)").unwrap();
 }
+
+#[test]
+fn sanitizing_cannot_be_dodged_by_names_or_closed_shadow_roots() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse("<div id=d></div>")).unwrap();
+    engine.eval(r#"
+        const d = document.getElementById('d');
+        for (const name of ['attributes', 'childNodes', 'localName', 'nodeType', 'remove', 'removeAttribute']) {
+            d.setHTML(`<form onclick=a()><input name=${name}><img src=x onerror=a()></form><a href="java&#9;script:a()">l</a>`);
+            if (/onerror|onclick|script:/.test(d.innerHTML)) throw new Error(name + ' ' + d.innerHTML);
+            d.setHTML(`<div><input name=${name}><img onerror=a()></div>`, { sanitizer: {} });
+            if (/onerror/.test(d.innerHTML)) throw new Error(name + ' ' + d.innerHTML);
+        }
+        d.setHTML('<div><template shadowrootmode=closed><img onerror=a()><script>a()</' + 'script></template></div>',
+            { sanitizer: {} });
+        const shadow = d.firstChild.getHTML({ serializableShadowRoots: true });
+        d.setHTMLUnsafe('<span><b>k<span>n</span></b></span>', { sanitizer: { replaceWithChildrenElements: ['span'] } });
+        if (d.innerHTML !== '<b>kn</b>') throw new Error(d.innerHTML);
+        d.appendHTML('</div><b id=escaped></b>');
+        if (document.getElementById('escaped').parentNode !== d) throw new Error('escaped');
+    "#).unwrap();
+}

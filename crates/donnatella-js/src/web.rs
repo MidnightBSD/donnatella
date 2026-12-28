@@ -46,7 +46,8 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     let insertion = ctx.eval(Source::from_bytes(include_str!("html_insertion.js")))?;
     if let Some(insertion) = insertion.as_callable() {
         let host = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(crate::bindings::template_host)).build();
-        insertion.call(&JsValue::undefined(), &[host.into()], ctx)?;
+        let sanitize = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(crate::bindings::sanitizer::sanitize)).build();
+        insertion.call(&JsValue::undefined(), &[host.into(), sanitize.into()], ctx)?;
     }
     let registry = ctx.eval(Source::from_bytes(include_str!("custom_elements.js")))?;
     if let Some(registry) = registry.as_callable() {
