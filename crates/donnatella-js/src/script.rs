@@ -385,9 +385,13 @@ fn drive_parser(host: &Rc<DomHost>, writing: bool, ctx: &mut Context) -> JsResul
                 Some(script)
             } else {
                 let mut doc = host.doc.borrow_mut();
+                let first_node = doc.node_count();
                 let progress = live.parser.advance(&mut doc);
                 doc.bootstrap_frame_initializations();
                 doc.refresh_fragment_target();
+                if let Some(refresh) = host.declarative_refresh.borrow_mut().as_mut() {
+                    refresh.observe_parser_nodes(&doc, first_node);
+                }
                 drop(doc);
                 host.mark_dirty();
                 match progress {

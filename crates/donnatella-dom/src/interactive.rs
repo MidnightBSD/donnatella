@@ -20,6 +20,13 @@ impl Document {
         details.into()
     }
 
+    /// Clear reconstructed disclosure tasks while leaving earlier live tasks queued.
+    pub fn discard_details_toggles_from(&mut self, first_node: NodeId) {
+        let mut pending = std::mem::take(&mut self.pending_toggle_tasks);
+        pending.retain(|&(node, _, _)| node < first_node || !self.is_html_element(node, "details"));
+        self.pending_toggle_tasks = pending;
+    }
+
     /// Apply reconstructed disclosure state while preserving live queued events.
     pub fn apply_without_details_toggle_tasks(&mut self, apply: impl FnOnce(&mut Self)) {
         let mut pending = std::mem::take(&mut self.pending_toggle_tasks);

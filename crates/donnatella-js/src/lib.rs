@@ -1098,13 +1098,11 @@ impl JsEngine {
 
     pub fn enable_declarative_refresh_with_meta(&self, header: Option<&str>, allow_meta: bool) {
         let doc = self.host.doc.borrow();
-        let mut refresh = DeclarativeRefresh::default();
+        let mut refresh = DeclarativeRefresh::with_meta(allow_meta);
         if let Some(header) = header {
             refresh.observe_header(&doc, header);
         }
-        if allow_meta {
-            refresh.observe_document(&doc);
-        }
+        refresh.observe_document(&doc);
         self.host.declarative_refresh.replace(Some(refresh));
     }
 

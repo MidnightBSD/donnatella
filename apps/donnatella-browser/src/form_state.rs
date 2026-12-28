@@ -512,11 +512,7 @@ impl FormState {
     }
 
     pub(crate) fn apply_disclosures(&self, doc: &mut Document) {
-        for (path, &open) in &self.disclosure_open {
-            if let Some(node) = path_to_node(doc, path).filter(|&node| doc.is_html_element(node, "details")) {
-                set_boolean(doc, node, "open", open);
-            }
-        }
+        apply_disclosures_from(doc, &self.disclosure_open, 0);
     }
 
     pub(crate) fn disclosure_states(&self, doc: &Document) -> Vec<(NodePath, bool)> {
@@ -575,6 +571,14 @@ impl FormState {
         }
         if let Some(node) = self.focus_target(doc) {
             doc.set_attribute(node, "focused", "");
+        }
+    }
+}
+
+pub(crate) fn apply_disclosures_from(doc: &mut Document, states: &HashMap<NodePath, bool>, first_node: NodeId) {
+    for (path, &open) in states {
+        if let Some(node) = path_to_node(doc, path).filter(|&node| node >= first_node && doc.is_html_element(node, "details")) {
+            set_boolean(doc, node, "open", open);
         }
     }
 }

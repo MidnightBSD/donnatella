@@ -35,6 +35,7 @@ mod prefetch;
 mod dialog_input;
 mod forms;
 mod fragment;
+mod live_html;
 mod frames;
 mod frame_scroll;
 mod frame_loading;
@@ -2449,14 +2450,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         children.set_object_wake(object_wake.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
         let mut restored_object_loads = HashMap::<NodeId, Arc<()>>::new();
-        let fallback = frames::fallback(&doc, is_xml);
+        let fallback = frames::fallback_markup(&doc, is_xml);
         let use_frameset = vh > 0.0 && frames::frameset(&doc).is_some()
             && (fallback.is_none()
                 || frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()));
-        if !use_frameset {
-            if let Some(fallback) = fallback {
-                doc = fallback;
-            }
+        let fallback = fallback.filter(|_| !use_frameset);
+        if let Some(markup) = fallback.as_deref() {
+            doc = donnatella_html::parse(markup);
         }
         doc.set_url(Some(url.clone()));
         fragment::activate_declared_object(&mut doc, &url);
@@ -2548,6 +2548,17 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             early_painter.start(snapshot);
         }
 
+        // Keep the speculative tree for early paint and build the live tree
+        // with a parser that can pause at scripts and accept document.write.
+        let restored_disclosures = forms.disclosure_open.clone();
+        let reconstructed = icon_navigation.is_none();
+        let parser = live_html::start(fallback.as_deref().unwrap_or(&html), &mut doc, move |doc, first_node| {
+            form_state::apply_disclosures_from(doc, &restored_disclosures, first_node);
+            if reconstructed {
+                doc.discard_details_toggles_from(first_node);
+            }
+        });
+
         // ECMAScript; external scripts are cached per page as well
         let script_prefetch = prefetch.clone();
         let script_wait = Rc::new(Cell::new(Duration::ZERO));
@@ -2607,9 +2618,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         engine.enable_lazy_image_loading(viewport);
         engine.set_visible_lazy_images(visible_lazy_images);
-        if let Err(e) = engine.run_document_scripts() {
+        let streamed_html = parser.is_some();
+        let script_result = match parser {
+            Some(parser) => engine.run_html_parser(parser),
+            None => engine.run_document_scripts(),
+        };
+        if let Err(e) = script_result {
             eprintln!("[donnatella] script error: {}", e);
         }
+        let use_frameset = if streamed_html && fallback.is_none() {
+            vh > 0.0 && frames::frameset(&engine.host.doc.borrow()).is_some()
+        } else {
+            use_frameset
+        };
         if icon_navigation.is_some() {
             let _ = engine.reveal_fragment_ancestors(&url);
         }

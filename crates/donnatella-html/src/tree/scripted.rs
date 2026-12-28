@@ -11,11 +11,14 @@ pub enum ParseProgress {
     Complete,
 }
 
+type SegmentHook = Box<dyn FnMut(&mut Document, NodeId)>;
+
 /// Keeps the tokenizer and open elements across script calls. The caller
 /// owns the live document between calls, so scripts can inspect or mutate it.
 pub struct ScriptedParser {
-    builder: TreeBuilder,
+    builder: Box<TreeBuilder>,
     insertion_points: Vec<usize>,
+    after_segment: Option<SegmentHook>,
 }
 
 impl ScriptedParser {
@@ -25,11 +28,17 @@ impl ScriptedParser {
         let document = std::mem::take(&mut builder.doc);
         (
             Self {
-                builder,
+                builder: Box::new(builder),
                 insertion_points: Vec::new(),
+                after_segment: None,
             },
             document,
         )
+    }
+
+    /// Apply embedding state to new nodes before scripts observe this segment.
+    pub fn after_segment(&mut self, hook: impl FnMut(&mut Document, NodeId) + 'static) {
+        self.after_segment = Some(Box::new(hook));
     }
 
     pub fn enter_script(&mut self) {
@@ -78,11 +87,14 @@ impl ScriptedParser {
             changed_select,
         );
         std::mem::swap(&mut self.builder.doc, document);
+        if let Some(hook) = self.after_segment.as_mut() {
+            hook(document, first_node as NodeId);
+        }
         progress
     }
 
     fn discard_transferred_targets(&mut self) {
-        let builder = &mut self.builder;
+        let builder = self.builder.as_mut();
         let live = |node| builder.doc.is_live_node(node);
         builder.head = builder.head.filter(|&node| live(node));
         builder.form = builder.form.filter(|&node| live(node));
@@ -118,7 +130,7 @@ impl ScriptedParser {
     }
 
     fn advance_builder(&mut self) -> ParseProgress {
-        let builder = &mut self.builder;
+        let builder = self.builder.as_mut();
         loop {
             builder.tok.foreign_content = builder.current_foreign();
             let token = match self.insertion_points.last() {

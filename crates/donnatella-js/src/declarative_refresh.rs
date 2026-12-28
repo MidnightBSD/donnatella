@@ -7,6 +7,7 @@ use donnatella_net::Url;
 
 #[derive(Default)]
 pub struct DeclarativeRefresh {
+    deny_meta: bool,
     loaded: Option<Instant>,
     accepted: bool,
     pending: Option<Pending>,
@@ -19,6 +20,10 @@ struct Pending {
 }
 
 impl DeclarativeRefresh {
+    pub(crate) fn with_meta(allow_meta: bool) -> Self {
+        Self { deny_meta: !allow_meta, ..Self::default() }
+    }
+
     pub fn observe_header(&mut self, doc: &Document, header: &str) {
         self.accept(doc, header, false);
     }
@@ -28,7 +33,7 @@ impl DeclarativeRefresh {
     }
 
     pub(crate) fn observe_subtree(&mut self, doc: &Document, root: NodeId) {
-        if self.accepted || doc.tree_root(root) != DOCUMENT_NODE {
+        if self.deny_meta || self.accepted || doc.tree_root(root) != DOCUMENT_NODE {
             return;
         }
         let mut nodes = vec![root];
@@ -42,7 +47,7 @@ impl DeclarativeRefresh {
     }
 
     pub(crate) fn observe_meta(&mut self, doc: &Document, node: NodeId) {
-        if !self.accepted
+        if !self.deny_meta && !self.accepted
             && doc.is_html_element(node, "meta")
             && doc.tree_root(node) == DOCUMENT_NODE
             && doc
@@ -51,6 +56,18 @@ impl DeclarativeRefresh {
         {
             if let Some(content) = doc.get_attribute(node, "content") {
                 self.accept(doc, content, true);
+            }
+        }
+    }
+
+    pub(crate) fn observe_parser_nodes(&mut self, doc: &Document, first_node: usize) {
+        if self.deny_meta || self.accepted {
+            return;
+        }
+        for node in first_node as NodeId..doc.node_count() as NodeId {
+            self.observe_meta(doc, node);
+            if self.accepted {
+                break;
             }
         }
     }

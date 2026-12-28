@@ -428,9 +428,14 @@ impl Child {
             Some(initial) => (None, Some(initial)),
             None => (None, None),
         };
+        let mut parser = None;
         let runtime = if let Some(document) = adopted_realm {
             Some(ScriptRuntime::Shared(document))
         } else if scripts.enabled || agent.is_some() {
+            let mut runtime_document = document.clone();
+            if scripts.enabled {
+                parser = crate::live_html::start(&markup, &mut runtime_document, |_, _| {});
+            }
             let loader_origin = security_url.clone();
             let loader: Loader = Rc::new(move |url| {
                 if !embedded::allowed_from(&loader_origin, url) {
@@ -446,17 +451,17 @@ impl Child {
                     .and_then(|initial| initial.document.window_proxy().cloned()));
                 let realm = if let Some(initiator) = &key.blank_initiator {
                     engine.create_window_document_realm_with_initiator(
-                        document.clone(), Some(loader), scripts.opaque_origin, initiator, window,
+                        runtime_document, Some(loader), scripts.opaque_origin, initiator, window,
                     )
                 } else {
                     let parent_origin = inherited_origin.then(|| engine.origin().clone());
                     engine.create_window_document_realm(
-                        document.clone(), Some(loader), scripts.opaque_origin, parent_origin.as_ref(), window,
+                        runtime_document, Some(loader), scripts.opaque_origin, parent_origin.as_ref(), window,
                     )
                 };
                 realm.ok().map(ScriptRuntime::Shared)
             } else {
-                JsEngine::for_embedded_document(document.clone(), Some(loader), scripts.opaque_origin)
+                JsEngine::for_embedded_document(runtime_document, Some(loader), scripts.opaque_origin)
                     .ok().map(|engine| ScriptRuntime::Independent(Box::new(engine)))
             }
         } else {
@@ -527,7 +532,10 @@ impl Child {
                     engine.enable_lazy_image_loading(image_viewport);
                 }
                 if !adopt_initial {
-                    let _ = engine.run_document_scripts();
+                    let _ = match parser {
+                        Some(parser) => engine.run_html_parser(parser),
+                        None => engine.run_document_scripts(),
+                    };
                     if reveal_initial_fragment {
                         let _ = engine.reveal_fragment_ancestors(&committed_url);
                     }
@@ -1721,6 +1729,34 @@ mod tests {
         // with nothing to inherit, the page worker's address is not borrowed
         let client = image_client_for_document(Some(&base), &donnatella_html::parse(""), false).unwrap();
         assert_eq!(client.referrer_policy, donnatella_net::ReferrerPolicy::NoReferrer);
+    }
+
+    #[test]
+    fn live_child_html_feeds_document_write_into_its_parser() {
+        const PAGE: &str = "https://example.test/";
+        let mut parent = donnatella_html::parse("<iframe id=host></iframe>");
+        parent.set_url(Some(PAGE.into()));
+        let node = parent.get_element_by_id("host").unwrap();
+        let connection = parent.iframe_connection_epoch(node);
+        let mut root = JsEngine::new(parent).unwrap();
+        let mut children = ChildDocuments::default();
+        let markup = r#"<!doctype html><body><section><script>
+            const laterIsAbsent = document.getElementById('later') === null;
+            document.write('<b id=written>child');
+            document.write('</b>');
+            document.body.dataset.progress = laterIsAbsent && parent.document.getElementById('host').contentDocument === document;
+        </script><i id=later>later</i></section>"#;
+        let child = children.render_with_agent(
+            node, 0, Some(connection), Source::Inline { markup, inherited_base: PAGE },
+            PAGE, None, ScriptSettings::for_frame(true, None), [320, 180],
+            (None, None), &|_| None, &|_| None, Some(&mut root),
+        ).unwrap();
+        let doc = &child.document;
+        let written = doc.get_element_by_id("written").unwrap();
+        let later = doc.get_element_by_id("later").unwrap();
+        assert_eq!(doc.text_content(written), "child");
+        assert_eq!(doc.next_sibling(written), Some(later));
+        assert_eq!(doc.get_attribute(doc.body().unwrap(), "data-progress"), Some("true"));
     }
 
     #[test]
