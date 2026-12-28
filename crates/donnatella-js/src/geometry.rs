@@ -81,6 +81,8 @@ pub(crate) struct Geometry {
     spent_on_new: Duration,
     pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
     pub(crate) scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
+    /// The last layout, scrolled as shown, for hit testing.
+    tree: Option<BoxTree>,
     pub(crate) viewport_scroll: [f64; 2],
     pub(crate) viewport_limit: [f64; 2],
     pub(crate) requested_viewport: Option<crate::scroll::ViewportScroll>,
@@ -106,6 +108,7 @@ impl Default for Geometry {
             spent_on_new: Duration::ZERO,
             element_scroll: HashMap::new(),
             scrollports: HashMap::new(),
+            tree: None,
             viewport_scroll: [0.0; 2],
             viewport_limit: [0.0; 2],
             requested_viewport: None,
@@ -252,6 +255,23 @@ impl DomHost {
         }
         drop(geometry);
         self.element_boxes().get(&node).copied()
+    }
+
+    /// The topmost element at a viewport point, `None` outside the viewport.
+    pub(crate) fn element_at(&self, x: f64, y: f64) -> Option<NodeId> {
+        self.element_boxes();
+        let [left, top] = self.scroll_position(donnatella_dom::DOCUMENT_NODE);
+        let geometry = self.geometry.borrow();
+        if !(x >= 0.0 && y >= 0.0 && x < geometry.width && y < geometry.height) {
+            return None;
+        }
+        let tree = geometry.tree.as_ref()?;
+        donnatella_layout::hit_test_visible_overflow(&tree.root, x + left, y + top)
+    }
+
+    pub(crate) fn viewport_contains(&self, x: f64, y: f64) -> bool {
+        let geometry = self.geometry.borrow();
+        x >= 0.0 && y >= 0.0 && x < geometry.width && y < geometry.height
     }
 
     pub(crate) fn element_boxes(&self) -> Boxes {
@@ -473,6 +493,7 @@ impl DomHost {
             boxes = visual;
         }
         geometry.styles = page.elements;
+        geometry.tree = Some(tree);
         boxes
     }
 

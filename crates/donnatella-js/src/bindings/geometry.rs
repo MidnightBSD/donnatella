@@ -385,6 +385,53 @@ pub(super) fn scroll_into_view(
     Ok(JsValue::undefined())
 }
 
+/// `elementFromPoint` and, with `all`, `elementsFromPoint`: the hit element
+/// and its ancestors, ignoring what else lies underneath.
+fn from_point(args: &[JsValue], cap: &Cap, all: bool, ctx: &mut Context) -> JsResult<JsValue> {
+    if args.len() < 2 {
+        return Err(boa_engine::JsNativeError::typ().with_message("A point is required").into());
+    }
+    let x = args[0].to_number(ctx)?;
+    let y = args[1].to_number(ctx)?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err(boa_engine::JsNativeError::typ().with_message("The point must be finite").into());
+    }
+    let hit = cap.host.element_at(x, y);
+    let elements = {
+        let doc = cap.host.doc.borrow();
+        let root = doc.document_element();
+        let inside = |node| std::iter::successors(Some(node), |&at| doc.parent(at))
+            .filter(|&at| doc.is_element(at))
+            .collect::<Vec<_>>();
+        let viewport = cap.host.viewport_contains(x, y);
+        // a point in the viewport that no box covers still hits the root
+        match hit.map(inside).filter(|path| root.is_some_and(|root| path.last() == Some(&root))) {
+            Some(path) => path,
+            None => root.filter(|_| viewport).into_iter().collect(),
+        }
+    };
+    if all {
+        let array = boa_engine::object::builtins::JsArray::new(ctx)?;
+        for node in elements {
+            let element = node_to_js(&cap.host, node, ctx)?;
+            array.push(element, ctx)?;
+        }
+        return Ok(array.into());
+    }
+    match elements.first() {
+        Some(&node) => node_to_js(&cap.host, node, ctx),
+        None => Ok(JsValue::null()),
+    }
+}
+
+pub(super) fn element_from_point(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
+    from_point(args, cap, false, ctx)
+}
+
+pub(super) fn elements_from_point(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
+    from_point(args, cap, true, ctx)
+}
+
 pub(super) fn document_scrolling_element(
     _: &JsValue,
     _: &[JsValue],

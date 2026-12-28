@@ -2795,6 +2795,8 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         add("getElementsByName", doc_get_elements_by_name)?;
         add("createElement", doc_create_element)?;
         add("createElementNS", doc_create_element_ns)?;
+        add("elementFromPoint", geometry::element_from_point)?;
+        add("elementsFromPoint", geometry::elements_from_point)?;
         add("importNode", doc_import_node)?;
         add("adoptNode", doc_adopt_node)?;
         add("createTextNode", doc_create_text_node)?;
