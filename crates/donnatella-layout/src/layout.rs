@@ -528,6 +528,7 @@ fn can_join_child_margins(b: &BoxNode) -> bool {
     matches!(b.props.display, Display::Block | Display::ListItem)
         && b.fieldset.is_none()
         && !b.props.separate_margin_context
+        && !aligns_block_contents(b)
         && participates_in_flow(b)
 }
 
@@ -617,10 +618,34 @@ fn layout_block_f_with_subgrid(
 fn has_own_floats(b: &BoxNode) -> bool {
     b.fieldset.is_some()
         || b.props.separate_margin_context
+        || aligns_block_contents(b)
         || !participates_in_flow(b)
         || matches!(b.kind, BoxKind::TableCell | BoxKind::InlineBlock)
         || matches!(b.props.display, Display::Table | Display::InlineTable | Display::Flex
             | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+}
+
+fn aligns_block_contents(b: &BoxNode) -> bool {
+    matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
+        && !b.props.writing_mode.is_vertical()
+        && b.props.align_content != AlignContent::Normal
+}
+
+fn block_content_offset(props: &ResolvedProps, free_space: f64) -> f64 {
+    use crate::box_tree::{AlignmentOverflow, Overflow};
+    let safe = match props.align_content_overflow {
+        AlignmentOverflow::Safe => true,
+        AlignmentOverflow::Unsafe => false,
+        AlignmentOverflow::Default => matches!(props.overflow[1], Overflow::Visible | Overflow::Clip),
+    };
+    let free = if safe { free_space.max(0.0) } else { free_space };
+    match props.align_content {
+        AlignContent::Center => free / 2.0,
+        AlignContent::FlexEnd => free,
+        AlignContent::SpaceAround | AlignContent::SpaceEvenly => free_space.max(0.0) / 2.0,
+        AlignContent::LastBaseline => free_space.max(0.0),
+        _ => 0.0,
+    }
 }
 
 /// Where a box with its own formatting context goes beside floats: what they
@@ -973,10 +998,24 @@ fn layout_block_with_child_height_context(
     ).max(legend_extra);
     let used_height = if side_legend_height > 0.0 { used_height.max(side_legend_height) } else { used_height };
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
-    if b.button {
-        let offset = (used_height - content_height).max(0.0) / 2.0;
+    let offset = if aligns_block_contents(b) {
+        block_content_offset(&props, used_height - legend_extra - content_height)
+    } else if b.button {
+        (used_height - content_height).max(0.0) / 2.0
+    } else {
+        0.0
+    };
+    if offset != 0.0 {
         for child in &mut b.children {
             translate(child, 0.0, offset);
+        }
+    }
+
+    if let Some(marker) = &mut b.outside_marker {
+        if let Some(baseline) = b.children.iter().find_map(|child| first_in_flow_baseline(child, l)) {
+            let ascent = if marker.natural_size.is_some() { marker.height }
+                else { l.metrics.text_baseline(&marker.text, &marker.props.font) };
+            marker.y = baseline - ascent;
         }
     }
 
@@ -1590,17 +1629,22 @@ fn layout_flex_f(
     // align-content: distribute leftover cross space between lines
     let extra = (container_cross - sum_lines).max(0.0);
     let (line_gap, line_start0) = match props.align_content {
-        AlignContent::FlexStart => (0.0, 0.0),
-        AlignContent::FlexEnd => (0.0, extra),
+        AlignContent::FlexStart | AlignContent::Baseline => (0.0, 0.0),
+        AlignContent::FlexEnd | AlignContent::LastBaseline => (0.0, extra),
         AlignContent::Center => (0.0, extra / 2.0),
         AlignContent::SpaceBetween => (if n > 1 { extra / (n - 1) as f64 } else { 0.0 }, 0.0),
         AlignContent::SpaceAround => {
             let g = if n > 0 { extra / n as f64 } else { 0.0 };
             (g, g / 2.0)
         }
-        AlignContent::Stretch => (0.0, 0.0),
+        AlignContent::SpaceEvenly => {
+            let g = extra / (n + 1) as f64;
+            (g, g)
+        }
+        AlignContent::Normal | AlignContent::Stretch => (0.0, 0.0),
     };
-    let eff_line_cross: Vec<f64> = if props.align_content == AlignContent::Stretch && extra > 0.0 && n > 0 {
+    let eff_line_cross: Vec<f64> = if matches!(props.align_content, AlignContent::Normal | AlignContent::Stretch)
+        && extra > 0.0 && n > 0 {
         line_cross.iter().map(|lc| lc + extra / n as f64).collect()
     } else {
         line_cross.clone()
@@ -1793,11 +1837,12 @@ pub fn resolve_grid_line(line: GridLine, n: usize) -> Option<i64> {
 fn grid_align(justify: JustifyContent, align: AlignContent, is_content: bool, leftover: f64, n: usize) -> (f64, f64) {
     let flexish = if is_content {
         match align {
-            AlignContent::FlexStart | AlignContent::Stretch => JustifyContent::FlexStart,
-            AlignContent::FlexEnd => JustifyContent::FlexEnd,
+            AlignContent::FlexStart | AlignContent::Stretch | AlignContent::Normal | AlignContent::Baseline => JustifyContent::FlexStart,
+            AlignContent::FlexEnd | AlignContent::LastBaseline => JustifyContent::FlexEnd,
             AlignContent::Center => JustifyContent::Center,
             AlignContent::SpaceBetween => JustifyContent::SpaceBetween,
             AlignContent::SpaceAround => JustifyContent::SpaceAround,
+            AlignContent::SpaceEvenly => JustifyContent::SpaceEvenly,
         }
     } else {
         justify
@@ -3709,7 +3754,7 @@ fn layout_cell_content(
     cell.width = width;
 }
 
-fn first_table_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
+fn first_in_flow_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
     if matches!(node.props.position, Position::Absolute | Position::Fixed)
         || node.props.float != FloatSide::None
     {
@@ -3720,8 +3765,10 @@ fn first_table_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
             BoxKind::TextRun | BoxKind::Marker if !child.text.is_empty() => {
                 Some(child.y + l.metrics.text_baseline(&child.text, &child.props.font))
             }
-            BoxKind::Replaced => Some(child.y + child.height),
-            BoxKind::InlineBlock => {
+            BoxKind::Replaced if child.props.vertical_align == VAlign::Baseline => {
+                Some(child.y + child.height)
+            }
+            BoxKind::InlineBlock if child.props.vertical_align == VAlign::Baseline => {
                 Some(last_inline_baseline(child, l).unwrap_or(child.y + child.height))
             }
             _ => None,
@@ -3729,10 +3776,10 @@ fn first_table_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
         return baseline.or(Some(node.y + node.height));
     }
     if node.kind == BoxKind::TableRow {
-        return node.children.iter().filter_map(|cell| first_table_baseline(cell, l)).reduce(f64::max)
+        return node.children.iter().filter_map(|cell| first_in_flow_baseline(cell, l)).reduce(f64::max)
             .or(Some(node.y + node.height));
     }
-    node.children.iter().find_map(|child| first_table_baseline(child, l))
+    node.children.iter().find_map(|child| first_in_flow_baseline(child, l))
 }
 
 fn last_inline_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
@@ -3745,7 +3792,7 @@ fn last_inline_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
         return node.children.get(index).and_then(|base| last_inline_baseline(base, l));
     }
     if node.kind == BoxKind::Line || node.props.display == Display::InlineTable {
-        return first_table_baseline(node, l);
+        return first_in_flow_baseline(node, l);
     }
     node.children.iter().rev().find_map(|child| last_inline_baseline(child, l))
 }
@@ -3757,7 +3804,7 @@ fn inline_table_first_baseline(table: &BoxNode, l: &Layout) -> f64 {
         return table.y + table.height;
     };
     let baseline = row.children.iter().filter(|cell| cell.props.vertical_align == VAlign::Baseline)
-        .filter_map(|cell| first_table_baseline(cell, l)).reduce(f64::max);
+        .filter_map(|cell| first_in_flow_baseline(cell, l)).reduce(f64::max);
     baseline.or_else(|| row.children.iter().map(|cell| {
         cell.y + cell.height - l.resolve_len(&cell.props.padding[2], &cell.props, Some(cell.width))
             - l.resolve_len(&cell.props.border_width[2], &cell.props, None)
@@ -4759,8 +4806,10 @@ fn layout_table_f(
                 cell.table_cell_source_content = Some(cell.children.clone().into());
             }
             layout_cell_content(cell, cell_x_of(col), 0.0, cw, &intrinsic_context, cb);
-            let baseline = if cell.props.vertical_align == VAlign::Baseline {
-                let baseline = first_table_baseline(cell, l).map(|baseline| baseline - cell.y);
+            let baseline = if cell.props.align_content == AlignContent::Baseline
+                || (cell.props.align_content == AlignContent::Normal && cell.props.vertical_align == VAlign::Baseline)
+            {
+                let baseline = first_in_flow_baseline(cell, l).map(|baseline| baseline - cell.y);
                 baseline.or_else(|| {
                     cell.children.iter().any(|child| {
                         child.props.float == FloatSide::None
@@ -4963,16 +5012,21 @@ fn layout_table_f(
                     layout_cell_content(cell, cx, row_y, cell.width, &final_context, cb);
                 }
             }
-            // vertical-align: shift the cell's content inside the spanned height
-            let extra = (spanned - cell.height).max(0.0);
-            let dy = match cell.props.vertical_align {
-                VAlign::Top => 0.0,
-                VAlign::Baseline | VAlign::Sub | VAlign::Super | VAlign::TextTop | VAlign::BaselineMiddle => baseline_offset(r, i),
-                VAlign::Middle => extra / 2.0,
-                VAlign::Bottom => extra,
+            // The spanned row height is the alignment container. Explicit
+            // align-content takes precedence over the legacy vertical-align.
+            let free = spanned - cell.height;
+            let dy = match cell.props.align_content {
+                AlignContent::Normal => match cell.props.vertical_align {
+                    VAlign::Top => 0.0,
+                    VAlign::Baseline | VAlign::Sub | VAlign::Super | VAlign::TextTop | VAlign::BaselineMiddle => baseline_offset(r, i),
+                    VAlign::Middle => free.max(0.0) / 2.0,
+                    VAlign::Bottom => free.max(0.0),
+                },
+                AlignContent::Baseline => baseline_offset(r, i),
+                _ => block_content_offset(&cell.props, free),
             };
             translate(cell, cx - cell.x, row_y - cell.y);
-            if dy > 0.0 {
+            if dy != 0.0 {
                 for child in &mut cell.children {
                     if !matches!(child.props.position, Position::Absolute | Position::Fixed) {
                         translate(child, 0.0, dy);

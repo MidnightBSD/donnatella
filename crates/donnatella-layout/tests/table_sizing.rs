@@ -65,6 +65,19 @@ fn percent_width_replaced_content_does_not_inflate_an_explicit_table_width() {
 }
 
 #[test]
+fn table_cell_align_content_overrides_vertical_align() {
+    let doc = donnatella_html::parse("<!doctype html><table><tr><td id=cell><div id=child></div></td></tr></table>");
+    for (align_content, expected) in [("normal", 0.0), ("center", 40.0), ("end", 80.0)] {
+        let css = format!("table {{ border-spacing:0 }} td {{ padding:0; height:100px;
+            vertical-align:top; align-content:{align_content} }} #child {{ height:20px }}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let cell = element_box(&tree.root, &doc, "cell");
+        let child = element_box(&tree.root, &doc, "child");
+        assert_eq!(child.y - cell.y, expected, "{align_content}");
+    }
+}
+
+#[test]
 fn table_minimum_height_is_distributed_to_auto_rows() {
     let html = "<!doctype html><table id=table><tr id=fixed><td>A</td></tr><tr id=auto><td>B</td></tr></table>";
     let css = "table { min-height: 100px; border-spacing: 0; padding: 5px; border: 1px solid }

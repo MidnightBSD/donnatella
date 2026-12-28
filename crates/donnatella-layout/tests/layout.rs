@@ -2509,6 +2509,39 @@ fn html_lists_use_logical_indents_and_nested_ua_defaults() {
 }
 
 #[test]
+fn block_align_content_moves_the_first_line_and_its_outside_marker() {
+    let doc = donnatella_html::parse("<!doctype html><ul><li id=item><div id=aligned>Text</div></li></ul>");
+    let css = "body, ul { margin:0 } #aligned { height:100px; line-height:20px; align-content:center }";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let item = find(&tree.root, &|b| b.element == doc.get_element_by_id("item")).unwrap();
+    let aligned = find(&tree.root, &|b| b.element == doc.get_element_by_id("aligned")).unwrap();
+    let text = find(aligned, &|b| b.kind == BoxKind::TextRun && b.text == "Text").unwrap();
+    assert_eq!(aligned.height, 100.0);
+    let line = find(aligned, &|b| b.kind == BoxKind::Line).unwrap();
+    assert_eq!(line.y - aligned.y, 40.0);
+    assert_eq!(item.outside_marker.as_ref().unwrap().y, text.y);
+}
+
+#[test]
+fn block_align_content_respects_overflow_safety_and_contains_floats() {
+    let doc = donnatella_html::parse("<!doctype html><div id=block><div id=float></div></div>");
+    for (alignment, overflow, expected) in [
+        ("center", "visible", 0.0),
+        ("center", "hidden", -10.0),
+        ("safe end", "hidden", 0.0),
+        ("unsafe end", "visible", -20.0),
+        ("space-evenly", "hidden", 0.0),
+    ] {
+        let css = format!("body {{ margin:0 }} #block {{ height:20px; align-content:{alignment}; overflow:{overflow} }}
+            #float {{ float:left; width:10px; height:40px }}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let block = find(&tree.root, &|b| b.element == doc.get_element_by_id("block")).unwrap();
+        let float = find(block, &|b| b.element == doc.get_element_by_id("float")).unwrap();
+        assert_eq!(float.y - block.y, expected, "{alignment}, overflow {overflow}");
+    }
+}
+
+#[test]
 fn inside_list_marker_participates_in_inline_layout() {
     let tree = layout(
         "<ol><li><span>one</span></li><li class=custom>two</li><li class=outside>three</li><li>four</li></ol>",

@@ -88,12 +88,24 @@ pub enum AlignItems {
 /// CSS `align-content`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlignContent {
+    Normal,
     FlexStart,
     FlexEnd,
     Center,
     SpaceBetween,
     SpaceAround,
+    SpaceEvenly,
     Stretch,
+    Baseline,
+    LastBaseline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AlignmentOverflow {
+    #[default]
+    Default,
+    Safe,
+    Unsafe,
 }
 
 /// CSS `flex-basis`.
@@ -1084,6 +1096,7 @@ pub struct ResolvedProps {
     pub justify_content: JustifyContent,
     pub align_items: AlignItems,
     pub align_content: AlignContent,
+    pub(crate) align_content_overflow: AlignmentOverflow,
     // ---- flex item properties ----
     pub flex_grow: f64,
     pub flex_shrink: f64,
@@ -1206,7 +1219,8 @@ impl Default for ResolvedProps {
             flex_wrap: FlexWrap::Nowrap,
             justify_content: JustifyContent::FlexStart,
             align_items: AlignItems::Stretch,
-            align_content: AlignContent::Stretch,
+            align_content: AlignContent::Normal,
+            align_content_overflow: AlignmentOverflow::Default,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: FlexBasis::Auto,
@@ -2706,14 +2720,26 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         "auto" => AlignSelf::Auto,
         other => AlignSelf::Items(parse_align_items(other)),
     };
-    p.align_content = match get("align-content").unwrap_or("stretch") {
-        "flex-end" | "end" => AlignContent::FlexEnd,
-        "center" => AlignContent::Center,
-        "space-between" => AlignContent::SpaceBetween,
-        "space-around" => AlignContent::SpaceAround,
-        "stretch" => AlignContent::Stretch,
-        _ => AlignContent::FlexStart,
+    let alignment = get("align-content").unwrap_or("normal").to_ascii_lowercase();
+    let mut keywords = alignment.split_ascii_whitespace();
+    let (overflow, position) = match keywords.next().unwrap_or("normal") {
+        "safe" => (AlignmentOverflow::Safe, keywords.next().unwrap_or("normal")),
+        "unsafe" => (AlignmentOverflow::Unsafe, keywords.next().unwrap_or("normal")),
+        position => (AlignmentOverflow::Default, position),
     };
+    p.align_content = match (position, keywords.next()) {
+        ("baseline", None) | ("first", Some("baseline")) => AlignContent::Baseline,
+        ("last", Some("baseline")) => AlignContent::LastBaseline,
+        ("flex-start" | "start", None) => AlignContent::FlexStart,
+        ("flex-end" | "end", None) => AlignContent::FlexEnd,
+        ("center", None) => AlignContent::Center,
+        ("space-between", None) => AlignContent::SpaceBetween,
+        ("space-around", None) => AlignContent::SpaceAround,
+        ("space-evenly", None) => AlignContent::SpaceEvenly,
+        ("stretch", None) => AlignContent::Stretch,
+        _ => AlignContent::Normal,
+    };
+    p.align_content_overflow = overflow;
     // `flex` shorthand: none | auto | [ <grow> <shrink>? || <basis> ].
     // Unlike the longhands' initial values, an omitted basis in the numeric
     // shorthand is 0%, and a basis-only shorthand defaults to `1 1`.

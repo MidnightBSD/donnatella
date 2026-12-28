@@ -377,6 +377,7 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 - Margins collapse between adjacent nonempty in-flow siblings and through parent top/bottom edges. Not collapsed: through empty blocks, or at a parent edge whose adjoining child has `clear`.
 - Percentage heights resolve against the containing block (grid area, definite flex container, definite cell). Without a definite height they are `auto`.
 - Floats and `clear`: auto-width floats shrink to fit, nest, take margins and wrap when a row is full. Lines are shortened beside floats. Boxes with their own formatting context (`overflow` other than `visible`, `display: flow-root`, tables, flex and grid containers) contain their floats and stand beside outer floats, or move below when they do not fit.
+- In horizontal block containers, non-normal `align-content` prevents margin collapse with children, contains floats and aligns the laid-out contents as a unit. This covers start, center, end, distribution fallbacks and safe or unsafe overflow. In horizontal tables, explicit cell `align-content` takes precedence over `vertical-align`. Vertical writing modes, fragmentation and static positioning of out-of-flow descendants inside aligned blocks remain limited.
 - Images keep aspect ratio with `height: auto`; `min`/`max` sizes apply.
 
 ### Positioning, stacking and transforms
@@ -440,7 +441,7 @@ The browser toggles `blink` content (generated content and embedded documents in
 - Counter styles: Latin, Greek, Roman, Armenian, Georgian; author `@counter-style` with `extends` and text-based cyclic, fixed and symbolic systems.
 - Missing: math functions in counter values, non-integer counters, custom `numeric`, `alphabetic` and `additive` counter styles, the `negative`, `pad` and `speak-as` descriptors, image symbols, other gradient syntax, full generated list-item markers, full outside-marker geometry and some writing-mode cases. See the [CSS Lists plan](CSS-LISTS-PLAN.md).
 
-WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`): **133/160** pixel matches. Logical padding fixed `outside-marker-with-text-indent.html`. It also moved the reference text in `outside-marker-with-align-content.html` to its specified position, exposing the missing block `align-content` behavior. Scripted reftests, testharness assertions, crash tests and manual checks are excluded from this count.
+WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`): **134/160** pixel matches. Logical padding fixed `outside-marker-with-text-indent.html`. Outside markers align to the first in-flow line's baseline, including when a descendant block's `align-content` shifts that line. Scripted reftests, testharness assertions, crash tests and manual checks are excluded from this count.
 
 ### Flexbox
 
