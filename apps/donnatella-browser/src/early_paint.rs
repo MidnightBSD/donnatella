@@ -31,6 +31,8 @@ pub(crate) struct EarlyPaint {
     pub(crate) title: String,
     /// Not a repaint with more images.
     pub(crate) first: bool,
+    /// Images with `loading=lazy` that are on the screen or just below it.
+    pub(crate) visible_lazy_images: HashMap<NodeId, String>,
 }
 
 /// Whether anything other than stylesheets can hold up the full render.
@@ -123,6 +125,7 @@ impl Snapshot {
             doc, &self.styles, viewport.width, viewport.height, metrics,
             &sizes, &unavailable, &HashSet::new(), &HashSet::new(), &|_| None,
         );
+        let visible_lazy_images = self.visible_lazy_images(&tree.root);
         let height = (donnatella_render::content_height(&tree).ceil() as i32).clamp(8, 16384);
         let width = (donnatella_render::content_width(&tree).ceil() as i32).max(viewport.width as i32).min(16384);
         let scene = frame_scroll::Scene {
@@ -144,7 +147,26 @@ impl Snapshot {
         Some(EarlyPaint {
             pixels: crate::packed_pixels(surface), width, height,
             title: doc.document_title(), first: loaded.images.is_empty() && loaded.backgrounds.is_empty(),
+            visible_lazy_images,
         })
+    }
+
+    /// Those that need no scrolling, or at most one screen of it. They would
+    /// otherwise wait until every script has run.
+    fn visible_lazy_images(&self, root: &donnatella_layout::BoxNode) -> HashMap<NodeId, String> {
+        let mut found = HashMap::new();
+        let Some(height) = self.viewport.height else { return found };
+        let mut boxes = vec![root];
+        while let Some(node) = boxes.pop() {
+            boxes.extend(&node.children);
+            let Some(element) = node.element.filter(|_| node.y < 2.0 * height && node.y + node.height >= 0.0) else { continue };
+            if let Some(source) = self.sources.get(&element).filter(|_| {
+                self.doc.get_attribute(element, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+            }) {
+                found.insert(element, source.url.clone());
+            }
+        }
+        found
     }
 }
 
@@ -339,6 +361,26 @@ mod tests {
         let modern = donnatella_html::parse_document(html);
         let node = modern.get_elements_by_tag_name("object")[0];
         assert!(Snapshot::object_standby(&modern, &snapshot.styles, VIEWPORT, node).is_none());
+    }
+
+    #[test]
+    fn lazy_images_on_the_first_screens_are_found() {
+        let doc = donnatella_html::parse_document(
+            "<style>body{margin:0} img{display:block;width:10px;height:150px}</style>\
+             <img loading=lazy src=http://example.test/a.png><img src=http://example.test/b.png>\
+             <img loading=LAZY src=http://example.test/c.png>",
+        );
+        let find = |height| {
+            let viewport = ImageViewport { height, ..VIEWPORT };
+            let snapshot = Snapshot::new(&doc, viewport, &PangoMetrics::new(), &|_| None);
+            let paint = snapshot.paint(&PangoMetrics::new(), &Loaded::default()).unwrap();
+            let mut urls: Vec<_> = paint.visible_lazy_images.into_values().collect();
+            urls.sort();
+            urls
+        };
+        assert_eq!(find(Some(100.0)), ["http://example.test/a.png"]);
+        assert_eq!(find(Some(200.0)), ["http://example.test/a.png", "http://example.test/c.png"]);
+        assert!(find(None).is_empty());
     }
 
     #[test]

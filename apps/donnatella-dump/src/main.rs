@@ -72,6 +72,9 @@ fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
     donnatella_net::fetch_with(&client, &url).ok()
 }
 
+/// How long to wait for the servers scripts talk to, each time.
+const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A frame element, its connection, and its `src`, `srcdoc` and `sandbox`.
 type FrameSource = (donnatella_dom::NodeId, u64, Option<String>, Option<String>, Option<String>);
 
@@ -477,13 +480,14 @@ fn main() -> ExitCode {
         engine.set_viewport(width, viewport_height.map(f64::from));
         frames.submit_into_frames(&engine);
         // XMLHttpRequest and fetch, restricted to the page's own origin
-        engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
-            cookies: Some(store()),
-            ..Default::default()
-        }));
         engine.set_device_pixel_ratio(device_pixel_ratio);
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
             fetch_for_page(&stylesheet_page_url, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
+        }));
+        engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
+            cookies: Some(store()),
+            timeout: Some(REQUEST_WAIT),
+            ..Default::default()
         }));
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[script error: {}]", e);
@@ -505,6 +509,8 @@ fn main() -> ExitCode {
             engine.allow_layout();
             let _ = engine.pump_animation_frame();
             let _ = engine.pump_timers_until_quiet(50);
+            let _ = engine.pump_requests(REQUEST_WAIT);
+            let _ = engine.pump_image_tasks(viewport, &load_image);
         }
         if let Some(ms) = wait {
             let deadline = Instant::now() + Duration::from_millis(ms);

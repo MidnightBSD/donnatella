@@ -68,7 +68,7 @@ use page_runtime::{Activation, LiveForms, ScriptActions};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "media")]
 use std::collections::BTreeMap;
-use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 const HOME_HTML: &str = "<!DOCTYPE html><html><head><title>Donnatella home</title>\
@@ -367,6 +367,8 @@ fn build_ui(app: &Application) {
     let status = Label::new(Some("ready"));
     status.set_xalign(0.0);
     status.set_margin_start(8);
+    // a long link address must not widen the window
+    status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     vbox.append(&notebook);
@@ -1033,7 +1035,7 @@ fn build_ui(app: &Application) {
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
                         if let Some(tab) = tab {
-                            rerender_page(&tab.page);
+                            repaint_page(&tab.page);
                         }
                     }
                     InboxMsg::Activated { tab_id, navigation, activation, canceled, label_control, checkable_default, text_key, submission } => {
@@ -1439,6 +1441,11 @@ fn build_ui(app: &Application) {
                             {
                                 resume_lazy_images(&tab.page, &scrolled);
                             }
+                            // A scroll by a script first has to be applied: a new
+                            // render would postpone it past the user's own scrolling.
+                            if viewport_scroll.is_none() {
+                                start_waiting_repaint(&tab.page);
+                            }
                             #[cfg(feature = "media")]
                             tab.webview.sync_media_element(|request| {
                                 let current = with_document(&tab.page, |doc| request.current(doc)).flatten()?;
@@ -1584,6 +1591,8 @@ fn make_tab(
         element_scroll_updates: Default::default(),
         scrollports: Default::default(),
         render_seq: Cell::new(0),
+        render_asked: Cell::new(Instant::now()),
+        repaint_waiting: Cell::new(false),
         dom: std::sync::Arc::new(std::sync::Mutex::new((0, None))),
         tree: std::sync::Arc::new(std::sync::Mutex::new(None)),
         frames: std::sync::Arc::new(std::sync::Mutex::new(frames::FrameState::default())),
@@ -2021,6 +2030,7 @@ fn present_viewport_scroll(tab: &Tab, seq: u64, size: [i32; 2], request: donnate
             let _ = live.sender.send(PageCmd::ViewportScroll(rendered, Some(request.revision)));
         }
         resume_lazy_images(&page, &viewport);
+        start_waiting_repaint(&page);
         glib::ControlFlow::Break
     });
 }
@@ -2068,9 +2078,6 @@ fn finish_page_load(
     engine.finish_initial_image_loading();
     let _ = engine.pump_image_tasks(viewport, load_image);
     engine.refresh_document_loaded();
-    let _ = engine.pump_timers_until_quiet(50);
-    let _ = engine.pump_animation_frame();
-    let _ = engine.pump_image_tasks(viewport, load_image);
 }
 
 #[cfg(feature = "media")]
@@ -2304,6 +2311,8 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     let mut p = page.borrow_mut();
     let seq = p.render_seq.get() + 1;
     p.render_seq.set(seq);
+    p.render_asked.set(Instant::now());
+    p.repaint_waiting.set(false);
     if let Some(drag) = p.divider_drag.as_mut() { drag.generation = seq; }
     let mut visible_child_lazy_images = {
         let mut state = p.frames.lock().unwrap();
@@ -2498,6 +2507,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // Rebuilt only when the page's fonts change: it caches measurements.
         let mut page_metrics = None;
         let mut page_styler = donnatella_layout::PageStyler::default();
+        let mut visible_lazy_images = HashMap::new();
         if !use_frameset && icon_navigation.is_some() && early_paint::is_useful(&doc) {
             let viewport = donnatella_render::ImageViewport {
                 width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
@@ -2507,7 +2517,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 early_sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| load_stylesheet(url))
                     .as_ref().map(|sheet: &donnatella_render::StylesheetResource| sheet.text.clone())
             });
-            if let Some(paint) = snapshot.paint(metrics, &Default::default()) {
+            if let Some(mut paint) = snapshot.paint(metrics, &Default::default()) {
+                visible_lazy_images = std::mem::take(&mut paint.visible_lazy_images);
+                prefetch.request_images(visible_lazy_images.values().cloned());
                 show_early(paint);
             }
             prefetch.request_responses(snapshot.background_urls());
@@ -2572,6 +2584,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             device_pixel_ratio: dpr,
         };
         engine.enable_lazy_image_loading(viewport);
+        engine.set_visible_lazy_images(visible_lazy_images);
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[donnatella] script error: {}", e);
         }
@@ -2595,6 +2608,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }).clone()
         };
         let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
+        // From here on, paint and answer the user while scripts are busy.
+        engine.set_task_slice(Duration::from_millis(100));
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         for url in header_images {
             let _ = load_image(&url);
@@ -2752,16 +2767,48 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut frame_due = Instant::now() + FRAME_INTERVAL;
         let mut shown = seq;
         let mut load_repaints = 0;
+        let mut passes_began = Instant::now();
         // a script changed the page and a repaint has not been asked for yet
         let mut repaint = false;
         #[cfg(feature = "media")]
         let mut captions = LiveCaptions::default();
         let mut asked = Instant::now();
+        // The least time between two such repaints. Large pages get fewer, so
+        // that painting does not hold up the scripts that are still loading.
+        const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+        let mut repaint_interval = REPAINT_INTERVAL;
+        // Async scripts, often large ones for analytics, and load handlers run
+        // once the page can be seen, between the user's actions.
+        let mut finishing = false;
         engine.take_dirty();
         'page: loop {
         let request = match pending.take() {
             Some(request) => request,
             None => {
+                if finishing && backlog.is_empty() {
+                    match receiver.try_recv() {
+                        Ok(command) => backlog.push_back(command),
+                        Err(TryRecvError::Disconnected) => return,
+                        Err(TryRecvError::Empty) => {
+                            if !engine.run_async_script().unwrap_or(true) {
+                                finish_page_load(&mut engine, viewport, &load_image);
+                                iframe_loads.window_loaded = true;
+                                finishing = false;
+                                repaint = true;
+                                eprintln!("[donnatella] render tab={} phase=loaded", tab_id);
+                            }
+                            report(&mut engine, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
+                            repaint |= engine.take_dirty();
+                            if repaint && asked.elapsed() >= repaint_interval {
+                                repaint = false;
+                                asked = Instant::now();
+                                inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let mut wait = engine.next_timer_delay().into_iter().chain(children.next_timer_delay(Some(&mut engine)))
                     .min().map(|d| d.max(Duration::from_millis(10)));
                 if engine.has_animation_frames() {
@@ -2769,7 +2816,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
                 }
                 if repaint {
-                    let due = Duration::from_millis(250).saturating_sub(asked.elapsed());
+                    let due = repaint_interval.saturating_sub(asked.elapsed());
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
                 }
                 let command = match (backlog.pop_front(), wait) {
@@ -2872,6 +2919,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation, input_time)) => {
+                        // show what the user's action did without delay
+                        repaint_interval = REPAINT_INTERVAL;
                         live.apply(&mut engine, &forms);
                         let text_target = match &activation {
                             Activation::KeyDown { path, key, shift, control } => {
@@ -3010,7 +3059,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= children.pump_timers(Some(&mut engine)) | engine.take_dirty();
                         report_child_navigations(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, frames::Focus::Inline);
-                        if repaint && asked.elapsed() >= Duration::from_millis(250) {
+                        if repaint && asked.elapsed() >= repaint_interval {
                             repaint = false;
                             asked = Instant::now();
                             inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
@@ -3021,9 +3070,17 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 }
             }
         };
+        let started = Instant::now();
         if shown != request.seq {
             load_repaints = 0;
+            passes_began = started;
         }
+        // Start over when a frame's or an object's handlers changed the page.
+        // Once it has loaded, do not keep the user waiting for that: paint, and
+        // show the change in the next repaint.
+        let may_retry = |passes: usize, loaded: bool| {
+            passes < 50 && (!loaded || passes_began.elapsed() < Duration::from_millis(500))
+        };
         let retry = (!iframe_loads.window_loaded || ["iframe", "object", "embed"].iter().any(|tag| {
             !engine.host.doc.borrow().get_elements_by_tag_name(tag).is_empty()
         })).then(|| {
@@ -3242,7 +3299,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         }
         dispatch_frame_loads(&mut engine, &mut iframe_loads);
-        if load_repaints < 50 && engine.host.dirty.get() {
+        if may_retry(load_repaints, iframe_loads.window_loaded) && engine.host.dirty.get() {
             if let Some(retry) = retry.as_ref() {
                 load_repaints += 1;
                 pending = Some(retry.clone());
@@ -3314,7 +3371,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     kind: completion.kind, bubbles: false, cancelable: false,
                 });
                 // A handler can replace sources or change rendering eligibility.
-                if engine.host.dirty.get() && load_repaints < 50 {
+                if engine.host.dirty.get() && may_retry(load_repaints, iframe_loads.window_loaded) {
                     if let Some(retry) = retry.as_ref() {
                         load_repaints += 1;
                         pending = Some(retry.clone());
@@ -3384,11 +3441,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             Ok(surfaces) => surfaces,
             Err(error) => {
                 eprintln!("[donnatella] render error: {error}");
-                if window_can_load {
-                    finish_page_load(&mut engine, viewport, &load_image);
-                    iframe_loads.window_loaded = true;
-                    repaint = true;
-                }
+                finishing = window_can_load;
                 continue 'page;
             }
         };
@@ -3463,16 +3516,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
         report_child_navigations(tab_id, navigation, &mut engine,
             &iframe_state, &mut children, frames::Focus::Inline);
-        // Async scripts, often large ones for analytics, and load handlers
-        // run once the page can be seen and used.
-        if window_can_load {
-            finish_page_load(&mut engine, viewport, &load_image);
-            iframe_loads.window_loaded = true;
-            eprintln!("[donnatella] render tab={} phase=loaded", tab_id);
-            report(&mut engine, tab_id, navigation);
-            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
-            repaint = true;
-        }
+        finishing = window_can_load;
+        repaint_interval = REPAINT_INTERVAL.max(3 * started.elapsed());
         }
     });
 }
@@ -3861,7 +3906,35 @@ fn resume_lazy_images(page: &Rc<RefCell<PageState>>, scrolled: &ScrolledWindow) 
         changed
     };
     if changed {
+        repaint_page(page);
+    }
+}
+
+/// Render again for something other than the user's input. A new request
+/// cancels the render in progress, so scrolling through lazy images or a busy
+/// script could keep a page from ever being painted: wait for that one first.
+fn repaint_page(page: &Rc<RefCell<PageState>>) {
+    let in_progress = {
+        let p = page.borrow();
+        let frames = p.iframe_frames.lock().unwrap();
+        p.live.as_ref().is_some_and(|live| live.navigation == p.navigation_seq)
+            && frames.presented != frames.generation
+            // a render that failed is never shown
+            && p.render_asked.get().elapsed() < Duration::from_secs(10)
+    };
+    if in_progress {
+        page.borrow().repaint_waiting.set(true);
+    } else {
         rerender_page(page);
+    }
+}
+
+/// Ask for the repaint that [`repaint_page`] held back, unless a newer render
+/// has covered it.
+fn start_waiting_repaint(page: &Rc<RefCell<PageState>>) {
+    let waiting = page.borrow().repaint_waiting.get();
+    if waiting {
+        repaint_page(page);
     }
 }
 

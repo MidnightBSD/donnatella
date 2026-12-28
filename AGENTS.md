@@ -41,7 +41,7 @@ newer language or library features, or `cargo update` to a crate whose
 
 ```sh
 cargo build --workspace
-cargo test --workspace --no-fail-fast     # full suite (currently 243 tests)
+cargo test --workspace --no-fail-fast     # full suite (about 1,300 tests)
 cargo test -p donnatella-layout             # per-crate
 ```
 
@@ -234,6 +234,21 @@ instead of reading the environment. The paths below are the defaults.
   `donnatella-js/src/geometry.rs`) on pages over their layout budget.
 - Trial layouts are cached by `measure_trial` in `layout.rs`. A property that
   layout changes on a box before measuring it must be part of `TrialKey`.
+- Custom properties: `CustomPropertyCache` in `cascade.rs` shares the resolved
+  map between elements with the same parent map and declarations.
+- Floats: `room_beside_floats` in `layout.rs` finds the free width at a height,
+  for lines and for boxes with their own formatting context.
+- Script requests: `crates/donnatella-js/src/xhr.rs` queues them for worker
+  threads and `pump_timers` delivers the answers. The CORS rules are in
+  `request_for_script` (`crates/donnatella-net/src/client/cors.rs`).
+- Script-written platform objects: the `.js` files in
+  `crates/donnatella-js/src/`, run in the order set in `web.rs`. Before adding a missing interface, check what
+  pages test for: many replace a whole API if one name is absent.
+- Busy pages: `JsEngine::set_task_slice` makes `pump_timers` and
+  `pump_image_tasks` return early. In the browser use `repaint_page` for
+  repaints the user did not cause; `rerender_page` cancels the render in
+  progress. Intersection observers are measured less often when layout is
+  expensive (`observation_delay` in `geometry.rs`).
 - Page lifetime: `render_page` in the browser's `main.rs` starts one thread per
   page that owns the `JsEngine` (boa is not `Send`) and receives `PageCmd`s.
   Rendering paints a clone of the live document. User actions go to the page

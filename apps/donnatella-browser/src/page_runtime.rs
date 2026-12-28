@@ -1238,11 +1238,11 @@ mod tests {
                 x.setRequestHeader('Cookie', 'forged=1');
                 x.send('{}');
             }");
-        page.set_requester(Box::new(|request| {
+        page.set_requester(std::sync::Arc::new(|request| {
+            if !request.url.starts_with("https://example.test/") { return None; }
             assert_eq!(request.url, "https://example.test/api/login");
             assert_eq!(request.headers, vec![
                 ("Content-Type".into(), "application/json".into()),
-                ("Origin".into(), "https://example.test".into()),
             ]);
             Some(donnatella_js::ScriptResponse {
                 url: request.url.clone(), status: 200, status_text: "OK".into(),
@@ -1251,7 +1251,8 @@ mod tests {
         }));
         page.eval("ask('/api/login'); ask('https://elsewhere.test/api/login');").unwrap();
         page.pump_timers_until_quiet(10).unwrap();
-        assert_eq!(text(&mut page, "out.join()"), "200,yes,refused");
+        page.pump_requests(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(text(&mut page, "out.sort().join()"), "200,refused,yes");
         assert_eq!(page.take_navigation().as_deref(), Some("https://example.test/home"));
     }
 

@@ -13,7 +13,7 @@ mod cors;
 mod pool;
 pub use cache::HttpCache;
 pub use cancellation::RequestCancellation;
-pub use cors::{CorsMode, fetch_cors_with};
+pub use cors::{CorsMode, Credentials, PageRequest, fetch_cors_with, request_for_script};
 
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -256,76 +256,49 @@ pub fn post_with(
     request_with(client, url, Some(PostBody { content_type, body }), true)
 }
 
-/// Send a request made by a page script. The URL must be HTTP(S), and every
-/// redirect must stay on its origin: nothing is sent anywhere else.
-pub fn request_same_origin(
+/// Send one request for a page script, without following a redirect. `headers`
+/// replace the ones the client would send itself.
+fn send_script_hop(
     client: &Client,
     method: &str,
-    url: &str,
+    url: &Url,
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<FetchResponse> {
-    let origin = Url::parse(url)?;
-    let mut current = origin.clone();
-    let mut method = method.to_owned();
-    let mut body = body;
-    for _ in 0..=client.max_redirects {
-        if !matches!(current.scheme(), "http" | "https") {
-            return Err(Error::UnsupportedScheme(current.scheme().into()));
-        }
-        let cookie = client
-            .cookies
-            .as_ref()
-            .and_then(|store| store.cookie_header(&current.to_string()));
-        let version = client.forced_version.unwrap_or(Version::Http11);
-        let mut req = http1_req(&method, &current, &current.request_target(), version, client, cookie.as_deref());
-        for (name, value) in headers {
-            http::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| Error::Http("invalid request header".into()))?;
-            http::HeaderValue::from_str(value)
-                .map_err(|_| Error::Http("invalid request header".into()))?;
-            req.headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
-            req.header(name, value);
-        }
-        let authority = current.authority();
-        let repeatable = matches!(method.as_str(), "GET" | "HEAD");
-        if let Some(cache) = client.cache.as_ref().filter(|_| !repeatable) {
-            cache.invalidate(&current);
-        }
-        let response = if repeatable && may_pool(client) {
-            pool::send_http1(client, &current, &req, || connect_http1(&current, client))?
-        } else if current.scheme() == "https" {
-            let stream = tls_connect(&current, client, &[b"http/1.1"])?;
-            http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
-        } else {
-            let stream = connect_http(&current, client)?;
-            http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
-        };
-        let response = into_fetch(response, current.clone(), client.max_response_bytes)?;
-        if let Some(store) = &client.cookies {
-            for (k, v) in &response.headers {
-                if k.eq_ignore_ascii_case("set-cookie") {
-                    store.store_set_cookie(&current.to_string(), v);
-                }
-            }
-        }
-        if response.is_redirect() {
-            if let Some(location) = response.header("location") {
-                let next = current.join(location)?;
-                if !origin.same_http_origin(&next) {
-                    return Err(Error::Http("cross-origin redirect refused".into()));
-                }
-                current = next;
-                if matches!(response.status, 301..=303) && method != "HEAD" {
-                    method = "GET".into();
-                    body = &[];
-                }
-                continue;
-            }
-        }
-        return Ok(response);
+    let cookie = client.cookies.as_ref().and_then(|store| store.cookie_header(&url.to_string()));
+    let version = client.forced_version.unwrap_or(Version::Http11);
+    let mut req = http1_req(method, url, &url.request_target(), version, client, cookie.as_deref());
+    for (name, value) in headers {
+        http::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| Error::Http("invalid request header".into()))?;
+        http::HeaderValue::from_str(value)
+            .map_err(|_| Error::Http("invalid request header".into()))?;
+        req.headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        req.header(name, value);
     }
-    Err(Error::TooManyRedirects)
+    let authority = url.authority();
+    let safe = matches!(method, "GET" | "HEAD" | "OPTIONS");
+    if let Some(cache) = client.cache.as_ref().filter(|_| !safe) {
+        cache.invalidate(url);
+    }
+    let response = if safe && may_pool(client) {
+        pool::send_http1(client, url, &req, || connect_http1(url, client))?
+    } else if url.scheme() == "https" {
+        let stream = tls_connect(url, client, &[b"http/1.1"])?;
+        http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
+    } else {
+        let stream = connect_http(url, client)?;
+        http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
+    };
+    let response = into_fetch(response, url.clone(), client.max_response_bytes)?;
+    if let Some(store) = &client.cookies {
+        for (name, value) in &response.headers {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                store.store_set_cookie(&url.to_string(), value);
+            }
+        }
+    }
+    Ok(response)
 }
 
 #[derive(Clone, Copy)]

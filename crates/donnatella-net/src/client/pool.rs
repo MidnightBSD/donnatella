@@ -140,7 +140,7 @@ pub(super) fn send_http1(
     request: &http1::Request,
     connect: impl FnOnce() -> Result<Stream>,
 ) -> Result<http1::Response> {
-    debug_assert!(matches!(request.method.as_str(), "GET" | "HEAD"));
+    debug_assert!(matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS"));
     let origin = origin_key(url);
     let authority = url.authority();
     let send = |stream| http1::exchange(stream, request, &authority, &[], client.max_response_bytes, true);

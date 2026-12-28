@@ -212,7 +212,7 @@ impl JsEngine {
             {
                 geometry.element_scroll.insert(node, offset);
                 geometry.scroll_events.insert(node);
-                self.host.layout_stale.set(true);
+                self.host.invalidate_layout();
             }
         }
     }
@@ -222,10 +222,13 @@ impl JsEngine {
     }
 
     /// Reflect the presented native scroll position. A stale acknowledgment
-    /// must not replace a newer script request.
+    /// must not replace a newer script request, but the user's scrolling does:
+    /// the next paint can be seconds away and would pull them back.
     pub fn sync_viewport_scroll(&self, offset: [f64; 2], revision: Option<u64>) {
         let mut geometry = self.host.geometry.borrow_mut();
-        if geometry.requested_viewport.map(|request| request.revision) != revision {
+        let moved = std::mem::replace(&mut geometry.native_scroll, offset) != offset;
+        let user_scrolled = revision.is_none() && moved;
+        if !user_scrolled && geometry.requested_viewport.map(|request| request.revision) != revision {
             return;
         }
         geometry.requested_viewport = None;

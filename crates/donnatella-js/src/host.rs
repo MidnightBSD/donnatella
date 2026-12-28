@@ -187,6 +187,8 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) layout_stale: Cell<bool>,
     pub(crate) device_pixel_ratio: Cell<f64>,
+    /// Counts the changes that made the layout stale.
+    pub(crate) layout_changes: Cell<u64>,
     #[unsafe_ignore_trace]
     pub(crate) geometry: RefCell<crate::geometry::Geometry>,
     #[unsafe_ignore_trace]
@@ -281,6 +283,9 @@ pub struct DomHost {
     /// Sends scripts' `XMLHttpRequest`s. `None` = offline.
     #[unsafe_ignore_trace]
     pub(crate) requester: RefCell<Option<crate::xhr::Requester>>,
+    /// Requests in progress and their callbacks, emptied by `retire`.
+    #[unsafe_ignore_trace]
+    pub(crate) requests: RefCell<crate::xhr::Requests>,
     /// Console messages captured from `console.*` calls and uncaught
     /// exceptions: (level, text). Drained by the front end's devtools.
     #[unsafe_ignore_trace]
@@ -433,6 +438,7 @@ impl DomHost {
             slot_change_job_pending: Cell::new(false),
             layout_stale: Cell::new(false),
             device_pixel_ratio: Cell::new(1.0),
+            layout_changes: Cell::new(0),
             geometry: RefCell::default(),
             loader,
             ready_state: Cell::default(),
@@ -479,6 +485,7 @@ impl DomHost {
             document_obj: GcRefCell::new(None),
             current_script: RefCell::default(),
             requester: RefCell::new(None),
+            requests: RefCell::default(),
             store,
             console_log: std::sync::Mutex::new(Vec::new()),
             media_query_lists: GcRefCell::new(Vec::new()),
@@ -512,7 +519,12 @@ impl DomHost {
     pub fn mark_dirty(&self) {
         self.validation_epoch.fetch_add(1, Ordering::AcqRel);
         self.dirty.set(true);
+        self.invalidate_layout();
+    }
+
+    pub(crate) fn invalidate_layout(&self) {
         self.layout_stale.set(true);
+        self.layout_changes.set(self.layout_changes.get() + 1);
     }
 
     pub(crate) fn observe_refresh_meta(&self, node: NodeId, attribute: &str) {
@@ -629,6 +641,7 @@ impl DomHost {
     /// Stop delivering browser work for a replaced embedded document.
     pub(crate) fn retire(&self) {
         self.retired.set(true);
+        self.requests.take();
         self.has_browsing_context.set(false);
         self.timers.borrow_mut().clear();
         self.animation_frames.borrow_mut().clear();

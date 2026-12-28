@@ -145,3 +145,247 @@ fn node_methods_act_on_the_node_they_are_called_on() {
         "#,
     );
 }
+
+#[test]
+fn dataset_is_a_live_view_of_the_data_attributes() {
+    holds(
+        r#"
+        d.setAttribute('data-foo-bar', 'a');
+        const set = d.dataset;
+        check('same', set === d.dataset);
+        check('read', set.fooBar === 'a' && 'fooBar' in set && set.nope === undefined && !('nope' in set));
+        set.itemId = 7;
+        check('write', d.getAttribute('data-item-id') === '7' && set.itemId === '7');
+        d.setAttribute('data-late', '');
+        check('live', set.late === '');
+        check('keys', Object.keys(set).join() === 'fooBar,itemId,late' && JSON.stringify({ ...set }) === '{"fooBar":"a","itemId":"7","late":""}');
+        check('delete', delete set.fooBar && !d.hasAttribute('data-foo-bar') && set.fooBar === undefined);
+        Object.assign(set, { a: 1, b: null });
+        check('assign', d.dataset.a === '1' && d.getAttribute('data-b') === 'null');
+        let thrown = '';
+        try { set['x-y'] = 1; } catch (error) { thrown = error.name; }
+        check('invalid', thrown === 'SyntaxError');
+        check('object', typeof set.hasOwnProperty === 'function' && String(set).startsWith('[object'));
+        "#,
+    );
+}
+
+#[test]
+fn streams_carry_chunks_and_bodies() {
+    let mut doc = donnatella_html::parse("<p></p>");
+    doc.url = Some("https://example.test/".into());
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.eval(
+        r#"
+        var log = [];
+        const read = async (stream) => { const out = []; for await (const chunk of stream) out.push(chunk); return out.join('|'); };
+        (async () => {
+            let control;
+            const early = new ReadableStream({ start(c) { control = c; c.enqueue('a'); } });
+            const reader = early.getReader();
+            log.push(early.locked, control.desiredSize, (await reader.read()).value);
+            const later = reader.read();
+            control.enqueue('b'); control.close();
+            log.push((await later).value, (await reader.read()).done, control.desiredSize);
+            let n = 0;
+            const pulled = new ReadableStream({ pull(c) { n < 3 ? c.enqueue(n++) : c.close(); } });
+            const [left, right] = pulled.tee();
+            log.push(await read(left), await read(right));
+            const upper = new TransformStream({ transform(chunk, c) { c.enqueue(chunk.toUpperCase()); }, flush(c) { c.enqueue('END'); } });
+            log.push(await read(ReadableStream.from(['x', 'y']).pipeThrough(upper)));
+            const bytes = new TextEncoder().encode('h\u00e9');
+            log.push(await read(ReadableStream.from([bytes.slice(0, 2), bytes.slice(2)]).pipeThrough(new TextDecoderStream())));
+            const failed = new ReadableStream({ pull() { throw new Error('no'); } });
+            log.push(await failed.getReader().read().catch((error) => error.message));
+            const response = new Response('body');
+            const copy = response.clone();
+            log.push(new TextDecoder().decode((await response.body.getReader().read()).value), await copy.text());
+            log.push(await new Response(ReadableStream.from([bytes])).text(), new Response(null).body);
+        })().catch((error) => log.push('threw ' + error));
+        "#,
+    ).unwrap();
+    engine.pump_timers_until_quiet(20).unwrap();
+    let log = engine.eval("log.map(String).join(' ')").unwrap().to_string(&mut engine.ctx).unwrap().to_std_string_lossy();
+    assert_eq!(log, "true 0 a b true 0 0|1|2 0|1|2 X|Y|END h|\u{e9} no body body h\u{e9} null");
+}
+
+#[test]
+fn tree_walkers_and_node_iterators_visit_what_the_filter_accepts() {
+    holds(
+        r#"
+        d.innerHTML = '<p>a<i>b</i></p><u><b>c</b></u><s>d</s>';
+        const names = (walker, step = 'nextNode') => { const out = []; for (let n; (n = walker[step]());) out.push(n.localName || n.data); return out.join(); };
+        check('all', names(document.createTreeWalker(d)) === 'p,a,i,b,u,b,c,s,d');
+        check('text', names(document.createTreeWalker(d, NodeFilter.SHOW_TEXT)) === 'a,b,c,d');
+        const filter = (n) => n.localName === 'u' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+        const walker = document.createTreeWalker(d, NodeFilter.SHOW_ELEMENT, { acceptNode: filter });
+        check('reject', names(walker) === 'p,i,s' && names(walker, 'previousNode') === 'i,p,div');
+        walker.currentNode = d;
+        check('steps', walker.firstChild().localName === 'p' && walker.nextSibling().localName === 's'
+            && walker.nextSibling() === null && walker.parentNode() === d && walker.lastChild().localName === 's');
+        const iterator = document.createNodeIterator(d, NodeFilter.SHOW_ELEMENT, filter);
+        check('iterator', names(iterator) === 'div,p,i,b,s' && names(iterator, 'previousNode') === 's,b,i,p,div');
+        "#,
+    );
+}
+
+#[test]
+fn the_attribute_list_is_live() {
+    holds(
+        r#"
+        const map = d.attributes;
+        d.setAttribute('data-x', '1');
+        check('same', d.attributes === map && map instanceof NamedNodeMap && map[0] instanceof Attr);
+        check('live', map.length === 2 && map[1].name === 'data-x' && map['data-x'].value === '1' && map[2] === undefined);
+        check('loops', [...map].map((a) => a.name).join() === 'id,data-x' && Object.keys(map).join() === '0,1' && 1 in map && !(2 in map));
+        const attr = d.getAttributeNode('data-x');
+        attr.value = '2';
+        check('writes', d.getAttribute('data-x') === '2' && attr.ownerElement === d);
+        check('removes', d.removeAttributeNode(attr) === attr && attr.ownerElement === null && attr.value === '2' && map.length === 1);
+        let missing;
+        try { d.removeAttributeNode(attr); } catch (error) { missing = error.name; }
+        check('missing', missing === 'NotFoundError');
+        const made = document.createAttribute('Title');
+        made.value = 'new';
+        check('sets', d.setAttributeNode(made) === null && d.title === 'new' && map.getNamedItem('title').value === 'new');
+        d.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#a');
+        check('namespaced', map['xlink:href'].prefix === 'xlink' && d.hasAttributeNS('http://www.w3.org/1999/xlink', 'href'));
+        while (map.length) d.removeAttributeNode(map[0]);
+        check('emptied', !d.hasAttributes() && d.outerHTML.startsWith('<div>'));
+        "#,
+    );
+}
+
+#[test]
+fn scripts_may_nest_a_few_thousand_calls() {
+    std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| holds(
+        r#"
+        const down = (n) => n && 1 + down(n - 1);
+        check('deep', down(3000) === 3000);
+        const each = (n) => { let r = 0; if (n) [1].forEach(() => { r = 1 + each(n - 1); }); return r; };
+        check('native', each(1500) === 1500);
+        "#,
+    )).unwrap().join().unwrap();
+}
+
+#[test]
+fn slow_requests_hold_up_neither_timers_nor_each_other() {
+    use std::sync::{Arc, Condvar, Mutex};
+    let mut doc = donnatella_html::parse("<p></p>");
+    doc.url = Some("https://example.test/".into());
+    let mut engine = JsEngine::new(doc).unwrap();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let held = gate.clone();
+    engine.set_requester(Arc::new(move |request| {
+        if request.url.ends_with("/slow") {
+            let guard = held.0.lock().unwrap();
+            drop(held.1.wait_while(guard, |open| !*open).unwrap());
+        }
+        assert!(!request.url.ends_with("/crash"), "expected by the test");
+        let mut answer = format!("{} {:?} {}", request.method, request.credentials, request.url);
+        if !request.body.is_empty() { answer += &format!(" {}", String::from_utf8_lossy(&request.body)); }
+        Some(donnatella_js::ScriptResponse {
+            url: request.url.clone(), status: 200, status_text: "OK".into(), headers: Vec::new(), body: answer.into_bytes(),
+        })
+    }));
+    engine.eval(
+        r#"
+        var log = [];
+        const note = (name) => (value) => log.push(name + ':' + (value && value.name || value));
+        const get = (url, init) => fetch(url, init).then((r) => r.text());
+        get('/slow').then(note('slow'));
+        const stop = new AbortController();
+        stop.signal.onabort = () => log.push('onabort');
+        get('/slow', { signal: stop.signal }).catch(note('stopped'));
+        get('/slow', { signal: AbortSignal.timeout(30) }).catch(note('late'));
+        fetch('/x', { signal: AbortSignal.abort() }).catch(note('never'));
+        get('/crash').catch(note('crash'));
+        get('https://other.test/api', { method: 'POST', body: new URLSearchParams({ a: 1 }), credentials: 'include' }).then(note('other'));
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', '/slow'); xhr.timeout = 30; xhr.ontimeout = () => log.push('timeout ' + xhr.readyState); xhr.send();
+        setTimeout(() => { log.push('timer'); stop.abort(); }, 20);
+        "#,
+    ).unwrap();
+    let mut done = |text: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            engine.pump_timers().unwrap();
+            let log = engine.eval("log.join('\\n')").unwrap().to_string(&mut engine.ctx).unwrap().to_std_string_lossy();
+            if log.contains(text) || std::time::Instant::now() > end { return log; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let mut log = String::new();
+    for line in ["timer", "onabort", "stopped:AbortError", "late:TimeoutError", "never:AbortError", "crash:TypeError",
+        "timeout 4", "other:POST Include https://other.test/api a=1"] {
+        log = done(line);
+        assert!(log.lines().any(|l| l == line), "{line} missing in\n{log}");
+    }
+    assert!(!log.contains("slow:"));
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    assert!(done("slow:").contains("slow:GET SameOrigin https://example.test/slow"));
+}
+
+#[test]
+fn observers_look_native_to_scripts_that_would_replace_them() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<p id=p>text</p>")).unwrap();
+    engine.eval(r#"
+        var seen = [];
+        var kept = 'IntersectionObserver' in window && 'IntersectionObserverEntry' in window
+            && 'intersectionRatio' in IntersectionObserverEntry.prototype
+            && 'isIntersecting' in IntersectionObserverEntry.prototype
+            && 'contentRect' in ResizeObserverEntry.prototype;
+        new IntersectionObserver(([entry]) => seen.push(
+            entry instanceof IntersectionObserverEntry && entry.isIntersecting && entry.target.id === 'p'
+        )).observe(document.getElementById('p'));
+        new ResizeObserver(([entry]) => seen.push(
+            entry instanceof ResizeObserverEntry && entry.contentRect.width > 0
+        )).observe(document.getElementById('p'));
+    "#).unwrap();
+    engine.pump_animation_frame().unwrap();
+    assert!(engine.eval("kept && seen.join() === 'true,true'").unwrap().to_boolean());
+}
+
+#[test]
+fn timers_run_by_deadline_unless_cleared_and_stop_after_their_slice() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<p></p>")).unwrap();
+    engine.eval(r#"
+        var log = [];
+        setTimeout(() => log.push('later'), 5);
+        setTimeout(() => { log.push('first'); clearTimeout(gone); }, 0);
+        const gone = setTimeout(() => log.push('cleared'), 1);
+        const tick = setInterval(() => { if (log.push('tick') > 6) clearInterval(tick); }, 2);
+    "#).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    engine.pump_timers().unwrap();
+    assert!(engine.eval("log.join() === 'first,tick,later'").unwrap().to_boolean());
+
+    engine.set_task_slice(std::time::Duration::ZERO);
+    engine.eval("log = []; clearInterval(tick); for (const n of [1, 2, 3]) setTimeout(() => log.push(n), 0)").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for done in ["1", "1,2", "1,2,3"] {
+        engine.pump_timers().unwrap();
+        assert!(engine.eval(&format!("log.join() === '{done}'")).unwrap().to_boolean(), "{done}");
+    }
+}
+
+#[test]
+fn scrolling_by_the_user_replaces_a_script_scroll_not_yet_shown() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<div style='height: 5000px'></div>")).unwrap();
+    engine.set_viewport(800.0, Some(600.0));
+    let offset = |engine: &mut JsEngine| engine.eval("scrollY").unwrap().as_number().unwrap();
+    engine.eval("scrollTo(0, 0)").unwrap();
+    assert!(engine.requested_viewport_scroll().is_none(), "already there");
+
+    engine.sync_viewport_scroll([0.0, 900.0], None);
+    engine.eval("scrollTo(0, 100)").unwrap();
+    // the front end repeats the position it had when the script ran
+    engine.sync_viewport_scroll([0.0, 900.0], None);
+    assert_eq!(engine.requested_viewport_scroll().map(|request| request.offset), Some([0.0, 100.0]));
+    assert_eq!(offset(&mut engine), 100.0);
+
+    engine.sync_viewport_scroll([0.0, 1000.0], None);
+    assert!(engine.requested_viewport_scroll().is_none());
+    assert_eq!(offset(&mut engine), 1000.0);
+}

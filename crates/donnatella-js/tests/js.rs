@@ -2385,6 +2385,27 @@ fn intersection_observer_reports_viewport_intersection() {
 }
 
 #[test]
+fn intersection_observer_sees_an_empty_element() {
+    let mut e = engine_with(
+        "<html><head><style>body { margin: 0 } #far { margin-top: 5000px }</style></head>\
+         <body><div id='near'></div><div id='far'></div></body></html>",
+    );
+    e.set_viewport(800.0, Some(600.0));
+    e.eval(
+        "var calls = [];\
+         var io = new IntersectionObserver(function (entries) {\
+           entries.forEach(function (entry) { calls.push(entry.target.id + ':' + entry.isIntersecting); });\
+         });\
+         io.observe(document.getElementById('near'));\
+         io.observe(document.getElementById('far'));",
+    )
+    .unwrap();
+    e.pump_intersection_observers().unwrap();
+    let v = e.eval("calls.join('|')").unwrap();
+    assert_eq!(v.to_string(&mut e.ctx).unwrap().to_std_string_escaped(), "near:true|far:false");
+}
+
+#[test]
 fn intersection_observer_root_margin_extends_the_root() {
     let mut e = engine_with(
         "<html><head><style>body { margin: 0 } #below { margin-top: 700px; width: 50px; height: 50px }</style></head>\

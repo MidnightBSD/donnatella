@@ -357,20 +357,41 @@ pub(crate) fn run_document_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsR
 }
 
 pub(crate) fn run_async_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
-    let scripts = std::mem::take(&mut *host.async_parser_scripts.borrow_mut());
-    for script in scripts {
-        execute(host, script, ctx)?;
-        ctx.run_jobs()?;
-    }
+    while run_async_script(host, ctx)? {}
     Ok(())
 }
 
-pub(crate) fn pump_dynamic_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<usize> {
-    let scripts = std::mem::take(&mut *host.dynamic_script_tasks.borrow_mut());
-    let count = scripts.len();
-    for script in scripts {
+/// Run the first async script still waiting. False if there is none.
+pub(crate) fn run_async_script(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<bool> {
+    let script = {
+        let mut scripts = host.async_parser_scripts.borrow_mut();
+        if scripts.is_empty() {
+            return Ok(false);
+        }
+        scripts.remove(0)
+    };
+    execute(host, script, ctx)?;
+    ctx.run_jobs()?;
+    Ok(true)
+}
+
+/// Run the scripts that scripts have inserted so far, until `stop` says to
+/// leave the others for the next call.
+pub(crate) fn pump_dynamic_scripts(
+    host: &Rc<DomHost>,
+    ctx: &mut Context,
+    stop: impl Fn() -> bool,
+) -> JsResult<usize> {
+    let waiting = host.dynamic_script_tasks.borrow().len();
+    let mut count = 0;
+    while count < waiting && !host.dynamic_script_tasks.borrow().is_empty() {
+        let script = host.dynamic_script_tasks.borrow_mut().remove(0);
+        count += 1;
         execute(host, script, ctx)?;
         ctx.run_jobs()?;
+        if stop() {
+            break;
+        }
     }
     Ok(count)
 }

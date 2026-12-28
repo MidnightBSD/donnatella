@@ -195,3 +195,65 @@ fn a_linked_block_image_is_centred_by_auto_margins() {
     );
     assert_eq!((found[0].0, found[0].2), (250.0, 100.0));
 }
+
+/// (x, y) of the first text on every line, with the text of the line.
+fn text_lines(css: &str, body: &str) -> Vec<(f64, f64, String)> {
+    fn walk(b: &BoxNode, out: &mut Vec<(f64, f64, String)>) {
+        if b.kind == BoxKind::Line {
+            let text: String = b.children.iter().map(|run| run.text.as_str()).collect();
+            out.push((b.x, b.y, text));
+        }
+        b.children.iter().for_each(|child| walk(child, out));
+    }
+    let (_, tree) = layout(css, body);
+    let mut out = Vec::new();
+    walk(&tree.root, &mut out);
+    out
+}
+
+const FLOAT_CSS: &str = "body { line-height: 20px } p { margin: 0; width: 200px }
+    .r { float: right; width: 100px; height: 40px } .l { float: left; width: 100px; height: 40px }";
+
+#[test]
+fn text_wraps_beside_a_float_and_uses_the_full_width_below_it() {
+    // 100px hold twelve characters of 8px, 200px hold twenty-five.
+    let words = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii";
+    for (side, x) in [("r", 0.0), ("l", 100.0)] {
+        let lines = text_lines(FLOAT_CSS, &format!("<p><span class={side}></span>{words}</p>"));
+        let expected = [
+            (x, 0.0, "aaaa bbbb"), (x, 20.0, "cccc dddd"), (0.0, 40.0, "eeee ffff gggg hhhh iiii"),
+        ];
+        assert_eq!(lines.len(), 3, "{side}: {lines:?}");
+        for (line, (x, y, text)) in lines.iter().zip(expected) {
+            assert_eq!((line.0, line.1, line.2.trim()), (x, y, text), "{side}");
+        }
+    }
+}
+
+#[test]
+fn a_word_wider_than_the_room_beside_a_float_moves_below_it() {
+    for white_space in ["normal", "nowrap"] {
+        let css = format!("{FLOAT_CSS} p {{ white-space: {white_space} }}");
+        let lines = text_lines(&css, "<p><span class=l></span>aaaaaaaaaaaaaaaa</p>");
+        assert_eq!((lines[0].0, lines[0].1), (0.0, 40.0), "{white_space}");
+    }
+}
+
+#[test]
+fn formatting_contexts_sit_beside_floats_and_contain_their_own() {
+    for style in ["overflow: hidden", "display: flow-root", "display: flex", "display: grid"] {
+        let css = format!("{FLOAT_CSS} .m {{ {style} }} .i {{ float: left; height: 60px; width: 10px }}");
+        // An automatic width shrinks to the room that is left.
+        assert_eq!(boxes(&css, "<div class=l></div><div class=m>aa</div>")[0], (100.0, 0.0, 500.0, 20.0), "{style}");
+        // A margin may lie under the float.
+        let margin = format!("{css} .m {{ margin-left: 150px }}");
+        assert_eq!(boxes(&margin, "<div class=l></div><div class=m>aa</div>")[0], (150.0, 0.0, 450.0, 20.0), "{style}");
+        // Without enough room the box moves down.
+        let wide = format!("{css} .m {{ width: 550px }}");
+        assert_eq!(boxes(&wide, "<div class=l></div><div class=m>aa</div>")[0], (0.0, 40.0, 550.0, 20.0), "{style}");
+    }
+    for style in ["overflow: hidden", "display: flow-root"] {
+        let css = format!("{FLOAT_CSS} .m {{ {style} }}");
+        assert_eq!(boxes(&css, "<div class=m><div class=l></div></div>")[0].3, 40.0, "{style}");
+    }
+}

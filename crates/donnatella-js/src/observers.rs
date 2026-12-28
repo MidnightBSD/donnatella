@@ -41,6 +41,37 @@ pub(crate) fn media_matches(query: &str, width: f64, height: f64) -> bool {
 struct ObserverPrototypes {
     intersection: JsObject,
     resize: JsObject,
+    intersection_entry: JsObject,
+    resize_entry: JsObject,
+}
+
+fn illegal_constructor(_: &JsValue, _: &[JsValue], _: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    Err(JsNativeError::typ().with_message("Illegal constructor").into())
+}
+
+/// The interface of an observer's entries. Scripts look for `members` on its
+/// prototype and replace the whole observer when they are not there; the
+/// values themselves are own properties of each entry.
+fn entry_interface(ctx: &mut Context, name: &str, members: &[&str], cap: &Cap) -> JsResult2<JsObject> {
+    let proto = observer_constructor(ctx, name, 0, illegal_constructor, cap)?;
+    for &member in members {
+        proto.define_property_or_throw(
+            js_string!(member),
+            PropertyDescriptor::builder()
+                .get(JsValue::undefined())
+                .set(JsValue::undefined())
+                .enumerable(true)
+                .configurable(true)
+                .build(),
+            ctx,
+        )?;
+    }
+    Ok(proto)
+}
+
+fn entry_object(ctx: &Context, pick: fn(&ObserverPrototypes) -> &JsObject) -> JsObject {
+    let proto = ctx.realm().host_defined().get::<ObserverPrototypes>().map(|all| pick(all).clone());
+    JsObject::from_proto_and_data(proto, boa_engine::builtins::object::OrdinaryObject)
 }
 
 type ObserverCtor = fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>;
@@ -120,7 +151,15 @@ pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
     )?;
     let intersection = observer_constructor(ctx, "IntersectionObserver", 2, intersection_observer_ctor, &cap)?;
     let resize = observer_constructor(ctx, "ResizeObserver", 1, resize_observer_ctor, &cap)?;
-    ctx.realm().host_defined_mut().insert(ObserverPrototypes { intersection, resize });
+    let intersection_entry = entry_interface(ctx, "IntersectionObserverEntry", &[
+        "time", "rootBounds", "boundingClientRect", "intersectionRect", "isIntersecting", "intersectionRatio", "target",
+    ], &cap)?;
+    let resize_entry = entry_interface(ctx, "ResizeObserverEntry", &[
+        "target", "contentRect", "borderBoxSize", "contentBoxSize",
+    ], &cap)?;
+    ctx.realm().host_defined_mut().insert(ObserverPrototypes {
+        intersection, resize, intersection_entry, resize_entry,
+    });
     Ok(())
 }
 
@@ -459,7 +498,7 @@ pub(crate) fn resize_entry_object(
     height: f64,
     ctx: &mut Context,
 ) -> JsResult2<JsObject> {
-    let e = JsObject::with_null_proto();
+    let e = entry_object(ctx, |all| &all.resize_entry);
     e.create_data_property_or_throw(js_string!("target"), JsValue::from(target.clone()), ctx)?;
     let rect = Rect {
         x: 0.0,
@@ -506,7 +545,8 @@ impl Rect {
         let y = self.y.max(other.y);
         let right = (self.x + self.w).min(other.x + other.w);
         let bottom = (self.y + self.h).min(other.y + other.h);
-        (right > x && bottom > y).then_some(Rect {
+        // Touching edges count, so an empty marker element can be seen.
+        (right >= x && bottom >= y).then_some(Rect {
             x,
             y,
             w: right - x,
@@ -543,7 +583,7 @@ pub(crate) fn intersection_entry_object(
     root_bounds: Option<&Rect>,
     ctx: &mut Context,
 ) -> JsResult2<JsObject> {
-    let e = JsObject::with_null_proto();
+    let e = entry_object(ctx, |all| &all.intersection_entry);
     e.create_data_property_or_throw(js_string!("time"), JsValue::from(time_ms), ctx)?;
     e.create_data_property_or_throw(js_string!("target"), JsValue::from(target.clone()), ctx)?;
     e.create_data_property_or_throw(

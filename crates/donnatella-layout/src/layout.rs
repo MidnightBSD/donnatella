@@ -53,7 +53,8 @@ fn float_intrusion(
 ) -> f64 {
     floats
         .iter()
-        .filter(|f| f.side == side && f.intrudes(y0, y1))
+        // A float with an empty margin box pushes nothing aside.
+        .filter(|f| f.side == side && f.w > 0.0 && f.intrudes(y0, y1))
         .filter(|f| f.x < right && f.x + f.w > left)
         .map(|f| match side {
             FloatSide::Right => right - f.x,
@@ -570,6 +571,57 @@ fn layout_block_f_with_subgrid(
     layout_block_with_child_height_context(b, x, y, containing_width, l, floats, cb, None, None, Some(subgrid))
 }
 
+/// Whether a box contains its own floats and keeps clear of those outside: it
+/// establishes a block formatting context, or its layout is not block layout.
+fn has_own_floats(b: &BoxNode) -> bool {
+    b.fieldset.is_some()
+        || b.props.separate_margin_context
+        || !participates_in_flow(b)
+        || matches!(b.kind, BoxKind::TableCell | BoxKind::InlineBlock)
+        || matches!(b.props.display, Display::Table | Display::InlineTable | Display::Flex
+            | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+}
+
+/// Where a box with its own formatting context goes beside floats: what they
+/// take from the left and right of its containing block, and its top edge,
+/// which moves down until there is enough room.
+fn room_beside_floats(
+    b: &BoxNode, x: f64, mut top: f64, containing_width: f64, l: &Layout, floats: &[FloatRect],
+) -> (f64, f64, f64) {
+    top = floats.iter()
+        .filter(|float| matches!((b.props.clear, float.side),
+            (ClearSide::Both, _) | (ClearSide::Left, FloatSide::Left) | (ClearSide::Right, FloatSide::Right)))
+        .map(|float| float.y + float.h)
+        .fold(top, f64::max);
+    let margin = [1, 3].map(|side| l.resolve_len(&b.props.margin[side], &b.props, Some(containing_width)));
+    let sized = b.props.width.is_some_and(|width| width != Length::Auto);
+    let mut needed = None;
+    loop {
+        let reach = |side| float_intrusion(floats, top, top + 1.0, side, x, x + containing_width);
+        let (left, right) = (reach(FloatSide::Left), reach(FloatSide::Right));
+        if left <= 0.0 && right <= 0.0 {
+            return (0.0, 0.0, top);
+        }
+        // The box's margins may overlap the floats, its border box may not.
+        let left = (left - margin[1]).max(0.0);
+        let right = (right - margin[0]).max(0.0);
+        let needed = *needed.get_or_insert_with(|| if sized {
+            block_geometry(b, containing_width, l).width
+        } else {
+            min_content_width(b, l)
+        });
+        let next = floats.iter()
+            .filter(|float| float.intrudes(top, top + 1.0))
+            .map(|float| float.y + float.h)
+            .fold(f64::INFINITY, f64::min);
+        if needed <= containing_width - left - right - margin[0] - margin[1] + 0.01 || !next.is_finite() || next <= top {
+            // A percentage width still refers to the whole containing block.
+            return (left, if sized { -left } else { right }, top);
+        }
+        top = next;
+    }
+}
+
 fn layout_block_with_child_height_context(
     b: &mut BoxNode,
     x: f64,
@@ -582,6 +634,20 @@ fn layout_block_with_child_height_context(
     collapsing: Option<CollapsingMargins>,
     subgrid: Option<SubgridContext>,
 ) -> f64 {
+    let own_context = has_own_floats(b);
+    if own_context && !floats.is_empty() && participates_in_flow(b) {
+        let margin_top = collapsing.map_or_else(
+            || l.resolve_len(&b.props.margin[0], &b.props, Some(containing_width)),
+            |margins| margins.top.value(),
+        );
+        let (left, right, top) = room_beside_floats(b, x, y + margin_top, containing_width, l, floats);
+        let shift = top - margin_top - y;
+        let height = layout_block_with_child_height_context(
+            b, x + left, y + shift, (containing_width - left - right).max(0.0), l, &mut Vec::new(), cb,
+            child_height, collapsing, subgrid,
+        );
+        return shift + height;
+    }
     set_replaced_image_insets(b, Some(containing_width), l);
     if b.button && b.props.width.is_none_or(|width| width == Length::Auto) {
         let available = (containing_width - horizontal_margins(b, l)).max(0.0);
@@ -696,8 +762,8 @@ fn layout_block_with_child_height_context(
         }
     }
     let content_y = b.y + border[0] + if legend_at_bottom { 0.0 } else { legend_extra } + padding[0];
-    let mut fieldset_floats = Vec::new();
-    let floats = if b.fieldset.is_some() { &mut fieldset_floats } else { floats };
+    let mut own_floats = Vec::new();
+    let floats = if own_context { &mut own_floats } else { floats };
 
     let content_box_height = |height: f64| {
         if props.box_sizing == crate::box_tree::BoxSizing::BorderBox {
@@ -839,7 +905,7 @@ fn layout_block_with_child_height_context(
         }
     }
 
-    if b.fieldset.is_some() {
+    if own_context {
         for float in &*floats {
             cursor_y = cursor_y.max(float.y + float.h);
         }
@@ -1550,9 +1616,9 @@ fn layout_flex_f(
                 }
             }
             if row {
-                layout_block_f(it, bx, by, content_main, &item_layout, floats, cb);
+                layout_block_f(it, bx, by, content_main, &item_layout, &mut Vec::new(), cb);
             } else {
-                layout_block_f(it, bx, by, content_width, &item_layout, floats, cb);
+                layout_block_f(it, bx, by, content_width, &item_layout, &mut Vec::new(), cb);
             }
             if it.props.position == Position::Relative {
                 let cw = if row { content_main } else { content_width };
@@ -2630,9 +2696,9 @@ fn layout_grid_f(
             it.b.props.height = Some(Length::Px((area_h - outside).max(0.0)));
         }
         if item_subgrid_column || item_subgrid_row {
-            layout_block_f_with_subgrid(&mut it.b, ax, ay, area_w, l, floats, cb, item_context);
+            layout_block_f_with_subgrid(&mut it.b, ax, ay, area_w, l, &mut Vec::new(), cb, item_context);
         } else {
-            layout_block_f(&mut it.b, ax, ay, width, l, floats, cb);
+            layout_block_f(&mut it.b, ax, ay, width, l, &mut Vec::new(), cb);
         }
         it.b.props.height = auto_height;
         let p = it.b.props.clone();
@@ -5206,9 +5272,9 @@ fn layout_float(
             let shrink = if matches!(b.props.display, Display::Grid) {
                 available
             } else {
-                max_content_width(b, l)
-                    .ceil()
-                    .min(min_content_width(b, l).ceil().max(available))
+                // Rounding up to whole pixels would wrap floats that fit exactly.
+                let round_up = |width: f64| (width * 64.0).ceil() / 64.0;
+                round_up(max_content_width(b, l)).min(round_up(min_content_width(b, l)).max(available))
             };
             if border_box { shrink } else { (shrink - pad_border).max(0.0) }
         }
@@ -6756,20 +6822,43 @@ impl<'f> LineBuilder<'f> {
         self.cur_width += w;
     }
 
-    fn fits(&self, w: f64) -> bool {
-        if !self.can_wrap {
-            return true; // nowrap / pre: no soft wraps
-        }
-        let avail = if self.lines.is_empty() {
-            (self.width - self.first_indent).max(0.0)
-        } else {
-            self.width
-        };
-        self.cur_width + w <= avail || self.cur_width == 0.0
+    /// How far floats on each side reach into a line of `height` at `line_y`.
+    fn intrusions(&self, height: f64) -> (f64, f64) {
+        let reach = |side| float_intrusion(
+            self.floats, self.line_y, self.line_y + height.max(1.0), side, self.x, self.x + self.width,
+        );
+        (reach(FloatSide::Left), reach(FloatSide::Right))
     }
 
-    fn has_content(&self) -> bool {
-        self.cur_width > 0.0
+    /// Room for text on the current line if it becomes `height` tall.
+    fn available(&self, height: f64) -> f64 {
+        let (left, right) = self.intrusions(self.cur_height.max(height));
+        let indent = if self.lines.is_empty() { self.first_indent } else { 0.0 };
+        (self.width - left - right - indent).max(0.0)
+    }
+
+    fn fits(&self, w: f64, height: f64) -> bool {
+        // nowrap / pre: no soft wraps
+        !self.can_wrap
+            || self.cur_width == 0.0
+            // Sums of widths can be off by a rounding error.
+            || self.cur_width + w <= self.available(height) + 0.01
+    }
+
+    /// Move a line that is too narrow for `w` below the floats beside it.
+    fn clear_narrow_line(&mut self, w: f64, height: f64) {
+        while w > self.available(height) + 0.01 {
+            let bottom = self.line_y + self.cur_height.max(height).max(1.0);
+            let next = self.floats.iter()
+                .filter(|float| float.w > 0.0 && float.intrudes(self.line_y, bottom))
+                .filter(|float| float.x < self.x + self.width && float.x + float.w > self.x)
+                .map(|float| float.y + float.h)
+                .fold(f64::INFINITY, f64::min);
+            if !next.is_finite() || next <= self.line_y {
+                break;
+            }
+            self.line_y = next;
+        }
     }
 
     fn flush(&mut self, l: &Layout, cb: Cb, break_height: Option<f64>) {
@@ -6794,12 +6883,10 @@ impl<'f> LineBuilder<'f> {
         }
         let h0 = self.cur_height.max(break_height.unwrap_or(0.0));
         // shrink the line box around floats intruding into this line's band
-        let left_intr = float_intrusion(
-            self.floats, self.line_y, self.line_y + h0, FloatSide::Left, self.x, self.x + self.width,
-        );
-        let right_intr = float_intrusion(
-            self.floats, self.line_y, self.line_y + h0, FloatSide::Right, self.x, self.x + self.width,
-        );
+        if self.cur_width > 0.0 {
+            self.clear_narrow_line(self.cur_width, h0);
+        }
+        let (left_intr, right_intr) = self.intrusions(h0);
         let first = self.lines.is_empty();
         let line_x = self.x + left_intr + if first { self.first_indent } else { 0.0 };
         let line_w = (self.width - left_intr - right_intr - if first { self.first_indent } else { 0.0 }).max(0.0);
@@ -7017,14 +7104,17 @@ impl<'f> LineBuilder<'f> {
         self.cur_height = 0.0;
     }
 
-    fn prepare_item(&mut self, width: f64, pending: &mut Option<InlineItem>, l: &Layout, cb: Cb) {
+    fn prepare_item(&mut self, width: f64, height: f64, pending: &mut Option<InlineItem>, l: &Layout, cb: Cb) {
         let gap = pending.take().filter(|_| self.cur_width > 0.0);
         let gap_width = gap.as_ref().map_or(0.0, |gap| gap.width(l));
-        if !self.fits(width + gap_width) {
+        if !self.fits(width + gap_width, height) {
             // A sequence of collapsible spaces has no width at a line edge.
             self.flush(l, cb, None);
         } else if let Some(gap) = gap {
             self.push(gap, l);
+        }
+        if self.can_wrap && self.cur_width == 0.0 {
+            self.clear_narrow_line(width, height);
         }
     }
 
@@ -7039,7 +7129,8 @@ impl<'f> LineBuilder<'f> {
             return;
         }
         let width = self.word.iter().map(|(_, width)| width).sum();
-        self.prepare_item(width, pending, l, cb);
+        let height = self.word.iter().map(|(item, _)| item.line_height).fold(0.0, f64::max);
+        self.prepare_item(width, height, pending, l, cb);
         for (piece, width) in self.word.drain(..) {
             self.cur_height = self.cur_height.max(piece.line_height);
             self.cur.push((piece, width));
@@ -7058,9 +7149,7 @@ impl<'f> LineBuilder<'f> {
         if let Some(gap) = pending.take().filter(|_| self.cur_width > 0.0) {
             self.push(gap, l);
         }
-        let first = self.lines.is_empty();
-        let indent = if first { self.first_indent } else { 0.0 };
-        let avail = (self.width - indent - self.cur_width).max(0.0);
+        let avail = (self.available(item.line_height) - self.cur_width).max(0.0);
         if width <= avail {
             // push whole; a word alone on a line overflows rather than breaks
             self.push(piece, l);
@@ -7075,12 +7164,7 @@ impl<'f> LineBuilder<'f> {
             let fw = l.metrics.text_width_override(
                 &fragment, &item.font, item.letter_spacing, item.word_spacing, item.bidi_overrides.last().map(|scope| scope.1),
             );
-            let avail = if self.cur_width > 0.0 {
-                let first = self.lines.is_empty();
-                (self.width - if first { self.first_indent } else { 0.0 } - self.cur_width).max(0.0)
-            } else {
-                self.width
-            };
+            let avail = (self.available(item.line_height) - self.cur_width).max(0.0);
             if fw > avail && fragment.len() > character.len_utf8() {
                 fragment.pop();
                 self.push(item.text_piece(std::mem::take(&mut fragment)), l);
@@ -7234,7 +7318,7 @@ fn layout_inline_run_f(
             }
         } else {
             lb.flush_word(&mut pending_space, l, cb);
-            lb.prepare_item(item.width(l), &mut pending_space, l, cb);
+            lb.prepare_item(item.width(l), item.line_height, &mut pending_space, l, cb);
             lb.push(item, l);
         }
     }

@@ -1746,6 +1746,13 @@ fn display_of(style: &ComputedStyle) -> Display {
         (Some("block"), Some("table"), None) | (Some("table"), Some("block"), None) => {
             return Display::Table;
         }
+        // Formatting contexts are tracked by `separate_margin_context`.
+        (Some("block"), Some("flow" | "flow-root"), None) | (Some("flow" | "flow-root"), Some("block"), None) => {
+            return Display::Block;
+        }
+        (Some("inline"), Some("flow-root"), None) | (Some("flow-root"), Some("inline"), None) => {
+            return Display::InlineBlock;
+        }
         (Some("block"), Some("ruby"), None) | (Some("ruby"), Some("block"), None) => {
             return Display::Block;
         }
@@ -1756,7 +1763,7 @@ fn display_of(style: &ComputedStyle) -> Display {
         "none" => Display::None,
         "table-column" => Display::TableColumn,
         "table-column-group" => Display::TableColumnGroup,
-        "block" => Display::Block,
+        "block" | "flow-root" => Display::Block,
         "grid" => Display::Grid,
         "inline-grid" => Display::InlineGrid,
         "flex" => Display::Flex,

@@ -17,7 +17,7 @@ use crate::values::{tokens_to_string, AtRuleBlock, ComponentValue, Declaration, 
 use donnatella_dom::{Document, Namespace, NodeId};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::ops::Bound;
 
@@ -603,6 +603,7 @@ impl StyleEngine {
     ) {
         let mut out: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         let mut ruby_inline_flows = BTreeSet::new();
+        let mut custom_properties = CustomPropertyCache::default();
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
         let state = PseudoState::default();
         let body_link_colors = crate::presentational::BodyLinkColors::new(doc);
@@ -785,7 +786,7 @@ impl StyleEngine {
             });
             // custom properties inherit by default; the parent's values are
             // already resolved (elements are processed in tree order)
-            resolve_variables(&mut cs, parent_style);
+            resolve_variables(&mut cs, parent_style, &mut custom_properties);
             resolve_inherited_keywords(&mut cs, parent_style);
             let box_parent = std::iter::successors(parent, |&parent| {
                 if shadow_dom { doc.flat_parent(parent).or_else(|| doc.parent(parent)) }
@@ -841,7 +842,7 @@ impl StyleEngine {
                 // Markers inherit the item's resolved font and color in
                 // box construction, where relative lengths are already known.
                 if pe == PseudoElement::Marker {
-                    resolve_variables(&mut pcs, out.get(&el));
+                    resolve_variables(&mut pcs, out.get(&el), &mut custom_properties);
                     pcs.custom = Arc::default();
                     resolve_inherited_keywords(&mut pcs, out.get(&el));
                     pcs.props.retain(|name, value| {
@@ -858,7 +859,7 @@ impl StyleEngine {
                 }
                 if pe == PseudoElement::Backdrop {
                     // The backdrop has no originating-element inheritance.
-                    resolve_variables(&mut pcs, None);
+                    resolve_variables(&mut pcs, None, &mut custom_properties);
                     resolve_inherited_keywords(&mut pcs, None);
                     apply_logical_box_properties(&mut pcs, &ms, None);
                     body_link_colors.resolve(&mut pcs);
@@ -873,7 +874,7 @@ impl StyleEngine {
                         pseudo_out.get(&(el, PseudoElement::DetailsContent)).or_else(|| out.get(&el)),
                     _ => out.get(&el),
                 };
-                resolve_variables(&mut pcs, element_style);
+                resolve_variables(&mut pcs, element_style, &mut custom_properties);
                 resolve_inherited_keywords(&mut pcs, element_style);
                 pcs.text_align_declared = pcs.props.contains_key("text-align");
                 let parent_display = element_style.and_then(|style| style.get("display"));
@@ -1049,19 +1050,54 @@ fn take_custom_properties(props: &mut BTreeMap<String, String>) -> BTreeMap<Stri
     custom
 }
 
+type CustomProperties = BTreeMap<String, String>;
+
+/// Results of [`inherit_custom_properties`] in one pass over a page. Utility
+/// classes make many elements change the same few variables, and rules for `*`
+/// change them back on every child; each time the whole map would be copied.
+#[derive(Default)]
+struct CustomPropertyCache {
+    /// By parent's map and own declarations. The values keep the maps alive
+    /// that the addresses stand for.
+    results: HashMap<(usize, CustomProperties), (Arc<CustomProperties>, Arc<CustomProperties>)>,
+    /// One map for each content.
+    maps: HashSet<Arc<CustomProperties>>,
+}
+
+impl CustomPropertyCache {
+    fn inherit(&mut self, own: CustomProperties, inherited: Arc<CustomProperties>) -> Arc<CustomProperties> {
+        if own.is_empty() {
+            return inherited;
+        }
+        let key = (Arc::as_ptr(&inherited) as usize, own);
+        if let Some((_, result)) = self.results.get(&key) {
+            return result.clone();
+        }
+        let mut result = inherit_custom_properties(&key.1, inherited.clone());
+        if !Arc::ptr_eq(&result, &inherited) {
+            match self.maps.get(&result) {
+                Some(same) => result = same.clone(),
+                None => { self.maps.insert(result.clone()); }
+            }
+        }
+        self.results.insert(key, (inherited, result.clone()));
+        result
+    }
+}
+
 /// The custom properties of an element that declares `own`.
 fn inherit_custom_properties(
-    own: BTreeMap<String, String>,
+    own: &BTreeMap<String, String>,
     inherited: Arc<BTreeMap<String, String>>,
 ) -> Arc<BTreeMap<String, String>> {
     let resolved = if own.values().any(|value| find_var_function(value).is_some()) {
         let mut resolved = BTreeMap::new();
         for name in own.keys() {
-            resolve_custom(name, &own, &inherited, &mut resolved, &mut Vec::new());
+            resolve_custom(name, own, &inherited, &mut resolved, &mut Vec::new());
         }
         Cow::Owned(resolved)
     } else {
-        Cow::Borrowed(&own)
+        Cow::Borrowed(own)
     };
     // Rules for `*` often declare the same values on every element.
     if own.keys().all(|name| inherited.get(name) == resolved.get(name)) {
@@ -1081,9 +1117,9 @@ fn inherit_custom_properties(
 /// resolved first (they may reference each other); a declaration whose
 /// `var()` cannot be resolved becomes invalid at computed-value time, so it
 /// falls back to the inherited value or is dropped (CSS Variables 1 §3).
-fn resolve_variables(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
+fn resolve_variables(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, cache: &mut CustomPropertyCache) {
     let own = take_custom_properties(&mut style.props);
-    style.custom = inherit_custom_properties(own, parent.map(|parent| parent.custom.clone()).unwrap_or_default());
+    style.custom = cache.inherit(own, parent.map(|parent| parent.custom.clone()).unwrap_or_default());
     let props = &mut style.props;
     let keys: Vec<String> = props.iter()
         .filter(|(_, v)| find_var_function(v).is_some())

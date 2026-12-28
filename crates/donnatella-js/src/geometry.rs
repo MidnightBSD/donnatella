@@ -14,6 +14,10 @@ use std::rc::Rc;
 type StylesheetLoader = Rc<dyn Fn(&str) -> Option<StylesheetResource>>;
 use std::time::{Duration, Instant};
 
+/// A layout that observers may repeat as often as they like.
+const CHEAP_LAYOUT: Duration = Duration::from_millis(20);
+/// Pause between other layouts for observers, in multiples of the last one.
+const OBSERVATION_PAUSE: u32 = 4;
 /// Once a page has spent this long on script-driven layouts, scripts keep
 /// seeing the last result for a while, so a read/write loop cannot stall the
 /// page.
@@ -22,8 +26,16 @@ const LAYOUT_BUDGET: Duration = Duration::from_secs(2);
 const LAYOUT_PAUSE: u32 = 4;
 /// Elements created since the last layout are not in its result, and a script
 /// that adds a dialog and centers it would see a size of 0x0. For this long
-/// they are laid out on their own instead.
-const NEW_ELEMENT_BUDGET: Duration = Duration::from_secs(2);
+/// they are laid out on their own instead. The same goes, with a budget of its
+/// own, for an element that a script keeps measuring while it changes the page,
+/// such as a menu that loses entries until it fits: the last result would never
+/// let it finish.
+const ALONE_BUDGET: Duration = Duration::from_secs(2);
+/// Elements that take longer than this on their own are not worth repeating.
+const CHEAP_ALONE: Duration = Duration::from_millis(250);
+/// A script that measures one element this often is waiting for a new result.
+/// Holding it back only keeps the script busy, so the page is laid out again.
+const MAX_STALE_READS: u32 = 100;
 
 /// One element's border box in document coordinates. Edges are ordered top,
 /// right, bottom, left.
@@ -70,6 +82,17 @@ impl ElementBox {
 pub(crate) type Boxes = Rc<HashMap<NodeId, ElementBox>>;
 type PseudoBoxes = BTreeMap<(NodeId, PseudoElement), ElementBox>;
 
+/// How often a script measured an element of an outdated layout.
+#[derive(Default)]
+struct StaleRead {
+    count: u32,
+    /// The page's state at the last measurement, and how often it differed.
+    change: u64,
+    changes: u32,
+    /// The element laid out on its own after that change.
+    alone: Option<Option<ElementBox>>,
+}
+
 pub(crate) struct Geometry {
     pub width: f64,
     pub height: f64,
@@ -86,9 +109,15 @@ pub(crate) struct Geometry {
     spent: Duration,
     /// When a page over budget may be laid out again.
     next_layout: Option<Instant>,
+    /// When observers may have a changed page laid out again.
+    next_observation: Option<Instant>,
     /// Nodes in the document at the last layout. Later ones have higher IDs.
     known_nodes: usize,
-    spent_on_new: Duration,
+    /// Time spent on new elements and on repeatedly measured ones.
+    spent_alone: [Duration; 2],
+    alone_took: HashMap<NodeId, Duration>,
+    /// Elements measured since the last layout.
+    stale_reads: HashMap<NodeId, StaleRead>,
     pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
     pub(crate) scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
     /// The last layout, scrolled as shown, for hit testing.
@@ -96,6 +125,8 @@ pub(crate) struct Geometry {
     pub(crate) viewport_scroll: [f64; 2],
     pub(crate) viewport_limit: [f64; 2],
     pub(crate) requested_viewport: Option<crate::scroll::ViewportScroll>,
+    /// Where the front end last said the viewport is.
+    pub(crate) native_scroll: [f64; 2],
     pub(crate) scroll_revision: u64,
     pub(crate) scroll_events: std::collections::BTreeSet<NodeId>,
 }
@@ -116,14 +147,18 @@ impl Default for Geometry {
             pseudo_boxes: BTreeMap::new(),
             spent: Duration::ZERO,
             next_layout: None,
+            next_observation: None,
             known_nodes: 0,
-            spent_on_new: Duration::ZERO,
+            spent_alone: [Duration::ZERO; 2],
+            alone_took: HashMap::new(),
+            stale_reads: HashMap::new(),
             element_scroll: HashMap::new(),
             scrollports: HashMap::new(),
             tree: None,
             viewport_scroll: [0.0; 2],
             viewport_limit: [0.0; 2],
             requested_viewport: None,
+            native_scroll: [0.0; 2],
             scroll_revision: 0,
             scroll_events: Default::default(),
         }
@@ -223,6 +258,7 @@ impl crate::JsEngine {
                 self.dispatch_ui_event(node, event)?;
                 fired = true;
             }
+            fired |= self.report_preloads()?;
             if !fired {
                 break;
             }
@@ -247,6 +283,45 @@ impl crate::JsEngine {
             return true;
         }
         false
+    }
+
+    /// Tell `<link rel=preload>` elements how their resource fared; scripts
+    /// wait for that before they use it. Stylesheets are fetched here. Other
+    /// kinds are fetched when they are used, so they always report success.
+    fn report_preloads(&mut self) -> boa_engine::JsResult<bool> {
+        let links: Vec<(NodeId, String, bool)> = {
+            let doc = self.host.doc.borrow();
+            doc.get_elements_by_tag_name("link").into_iter().filter_map(|node| {
+                let rel = doc.get_attribute(node, "rel")?;
+                if !rel.split_ascii_whitespace().any(|word| {
+                    word.eq_ignore_ascii_case("preload") || word.eq_ignore_ascii_case("modulepreload")
+                }) {
+                    return None;
+                }
+                let is = |wanted: &str| doc.get_attribute(node, "as").is_some_and(|kind| kind.eq_ignore_ascii_case(wanted));
+                // `pump_image_preloads` fetches images and reports on them
+                if is("image") {
+                    return None;
+                }
+                let url = donnatella_render::resolve_link(&doc, doc.get_attribute(node, "href")?)?;
+                let style = is("style");
+                Some((node, url, style))
+            }).collect()
+        };
+        let present: HashSet<_> = links.iter().map(|(node, ..)| *node).collect();
+        self.completed_preloads.retain(|node, _| present.contains(node));
+        let mut fired = false;
+        for (node, url, style) in links {
+            if self.completed_preloads.get(&node) == Some(&url) {
+                continue;
+            }
+            let success = !style || self.host.load_stylesheet(&self.host.geometry.borrow(), &url).is_some();
+            self.completed_preloads.insert(node, url);
+            let kind = if success { "load" } else { "error" };
+            self.dispatch_ui_event(node, crate::UiEvent { kind, bubbles: false, cancelable: false })?;
+            fired = true;
+        }
+        Ok(fired)
     }
 
     /// Use the same resource cache for the rendered page and script measurements.
@@ -277,12 +352,36 @@ impl DomHost {
 
     pub(crate) fn element_box(&self, node: NodeId) -> Option<ElementBox> {
         let mut geometry = self.geometry.borrow_mut();
-        let new = node as usize >= geometry.known_nodes;
-        if new && self.layout_stale.get() && geometry.paused() && geometry.spent_on_new < NEW_ELEMENT_BUDGET {
-            let started = Instant::now();
-            let found = self.measure_alone(&mut geometry, node);
-            geometry.spent_on_new += started.elapsed();
-            return found;
+        if self.layout_stale.get() && geometry.paused() {
+            let new = node as usize >= geometry.known_nodes;
+            let affordable = geometry.spent_alone[usize::from(!new)] < ALONE_BUDGET;
+            let change = self.layout_changes.get();
+            let read = geometry.stale_reads.entry(node).or_default();
+            read.count += 1;
+            if read.count == 1 || read.change != change {
+                read.change = change;
+                read.changes += 1;
+                read.alone = None;
+            }
+            if let Some(found) = read.alone {
+                return found;
+            }
+            let (count, repeated) = (read.count, read.changes > 1);
+            let cheap = geometry.alone_took.get(&node).is_none_or(|&took| took < CHEAP_ALONE);
+            if affordable && (new || repeated && cheap) {
+                let started = Instant::now();
+                let found = self.measure_alone(&mut geometry, node);
+                let took = started.elapsed();
+                geometry.spent_alone[usize::from(!new)] += took;
+                geometry.alone_took.insert(node, took);
+                if let Some(read) = geometry.stale_reads.get_mut(&node) {
+                    read.alone = Some(found);
+                }
+                return found;
+            }
+            if count > MAX_STALE_READS {
+                geometry.next_layout = None;
+            }
         }
         drop(geometry);
         self.element_boxes().get(&node).copied()
@@ -319,9 +418,19 @@ impl DomHost {
         let took = started.elapsed();
         geometry.spent += took;
         geometry.known_nodes = self.doc.borrow().node_count();
+        geometry.stale_reads.clear();
         geometry.next_layout = Some(Instant::now() + took * LAYOUT_PAUSE);
+        geometry.next_observation = (took > CHEAP_LAYOUT).then(|| Instant::now() + took * OBSERVATION_PAUSE);
         geometry.cache = Some(boxes.clone());
         boxes
+    }
+
+    /// How long observers have to wait before they look at the page again.
+    /// While scripts change a large page, a layout for every round of timers
+    /// would take most of the time.
+    pub(crate) fn observation_delay(&self) -> Option<Duration> {
+        let next = self.geometry.borrow().next_observation.filter(|_| self.layout_stale.get())?;
+        next.checked_duration_since(Instant::now()).filter(|delay| !delay.is_zero())
     }
 
     pub(crate) fn focus_styles(&self, doc: &Document) -> BTreeMap<NodeId, donnatella_css::ComputedStyle> {
@@ -675,5 +784,48 @@ fn include_inline(
     }
     if let Some(bounds) = bounds {
         own.insert(node, bounds);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A menu loses entries until it fits, on a page over its layout budget.
+    #[test]
+    fn a_script_that_shrinks_an_element_until_it_fits_finishes() {
+        for spent_alone in [Duration::ZERO, ALONE_BUDGET] {
+            let doc = donnatella_html::parse_document(
+                "<style>#menu{float:left} i{float:left;width:50px;height:9px}</style>\
+                 <div id=menu><i></i><i></i><i></i><i></i><i></i><i></i></div>",
+            );
+            let mut engine = crate::JsEngine::new(doc).unwrap();
+            engine.eval("var menu = document.getElementById('menu'); menu.offsetWidth").unwrap();
+            {
+                let mut geometry = engine.host.geometry.borrow_mut();
+                geometry.spent = LAYOUT_BUDGET;
+                geometry.spent_alone = [Duration::ZERO, spent_alone];
+                geometry.next_layout = Some(Instant::now() + Duration::from_secs(3600));
+            }
+            let result = engine.eval(
+                "var rounds = 0, LEFT = 4;
+                 while (menu.getBoundingClientRect().width > 210 && rounds < 1000) {
+                     rounds++;
+                     var shown = menu.querySelectorAll('i:not([hidden])');
+                     if (shown.length > LEFT) shown[shown.length - 1].hidden = true;
+                 }
+                 rounds",
+            ).unwrap().to_number(&mut engine.ctx).unwrap();
+            // The first answer is the last layout's.
+            let most = if spent_alone.is_zero() { 3.0 } else { f64::from(MAX_STALE_READS) + 1.0 };
+            assert!(result >= 2.0 && result <= most, "{result} rounds");
+            // whatever the menu used up, a new dialog can be centered
+            engine.host.geometry.borrow_mut().next_layout = Some(Instant::now() + Duration::from_secs(3600));
+            let width = engine.eval(
+                "var dialog = document.createElement('div'); dialog.style.width = '70px';
+                 document.body.appendChild(dialog); dialog.offsetWidth",
+            ).unwrap().to_number(&mut engine.ctx).unwrap();
+            assert_eq!(width, 70.0);
+        }
     }
 }

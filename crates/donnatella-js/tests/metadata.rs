@@ -478,3 +478,32 @@ fn picture_span_and_details_interfaces_preserve_disclosure_state() {
         return a.open && b.open && b.getAttribute("name") === "other";
     })()"#).unwrap().as_boolean(), Some(true));
 }
+
+#[test]
+fn preload_links_report_their_resource() {
+    let mut doc = donnatella_html::parse("<link id=early rel=preload as=font href=/a.woff2 onload='log.push(\"early\")'>");
+    doc.url = Some("https://example.test/dir/page".into());
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_stylesheet_loader(std::rc::Rc::new(|url| {
+        (url == "https://example.test/dir/good.css").then(|| b"p { width: 40px }".to_vec())
+    }));
+    engine.eval(r#"
+        var log = [];
+        const add = (rel, as, href) => {
+            const link = document.createElement('link');
+            link.rel = rel; link.as = as; link.href = href;
+            for (const type of ['load', 'error']) link.addEventListener(type, () => log.push(type + ' ' + href));
+            document.head.appendChild(link);
+            return link;
+        };
+        const good = add('preload', 'style', 'good.css');
+        add('preload', 'style', 'bad.css');
+        add('prefetch', 'style', 'later.css');
+    "#).unwrap();
+    for _ in 0..2 { engine.pump_stylesheet_tasks().unwrap(); }
+    engine.eval("good.rel = 'preload stylesheet'; good.href = 'bad.css'").unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    let log = engine.eval("log.join()").unwrap().to_string(&mut engine.ctx).unwrap().to_std_string_lossy();
+    assert!(log.starts_with("early,load good.css,error bad.css"), "{log}");
+    assert!(!log.contains("later"), "{log}");
+}

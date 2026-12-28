@@ -209,18 +209,19 @@ impl LazyImages {
         if current.is_some_and(|request| request.url == url) {
             return false;
         }
-        let lazy = wants_lazy_load(doc, node);
-        if !self.document_loaded {
-            return lazy
-                || self
-                    .initially_lazy
-                    .get(&node)
-                    .is_some_and(|initial| initial == url);
-        }
-        lazy && !self
+        if self
             .visible_requests
             .get(&node)
             .is_some_and(|ready| ready == url)
+        {
+            return false;
+        }
+        wants_lazy_load(doc, node)
+            || !self.document_loaded
+                && self
+                    .initially_lazy
+                    .get(&node)
+                    .is_some_and(|initial| initial == url)
     }
 }
 

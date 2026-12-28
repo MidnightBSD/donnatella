@@ -59,6 +59,10 @@ pub struct PageState {
     pub(crate) scrollports: std::collections::HashMap<donnatella_dom::NodeId, donnatella_layout::Scrollport>,
     /// Monotonic render generation; stale worker results are dropped.
     pub render_seq: Cell<u64>,
+    /// When the newest render was asked for.
+    pub render_asked: Cell<std::time::Instant>,
+    /// Render again once that one is shown (`repaint_page`).
+    pub repaint_waiting: Cell<bool>,
     /// (version, post-script DOM snapshot) shared with the devtools DOM
     /// inspector. Filled by the render worker after JS runs.
     pub dom: std::sync::Arc<std::sync::Mutex<(u64, Option<donnatella_dom::Document>)>>,

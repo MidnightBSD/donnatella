@@ -94,7 +94,7 @@ or test-run logs; git history and commit messages hold those.
 - Image and picture source selection supports the tentative two-dimensional `contain`/`cover` sizes syntax and paired width and height descriptors. Lazy `sizes=auto` selection uses the CSS content box and computed `object-fit`.
 - HTML images, including `picture` sources, paint `object-fit` and `object-position` inside the content box. Natural-size fitting uses density-adjusted dimensions, and positioning supports lengths, percentages, and physical edge offsets.
 - External SVG images use the fitted rectangle as their viewport, with optional natural dimensions, `viewBox`, and `preserveAspectRatio`. Nonrepeating SVG element backgrounds draw into their resolved background tiles.
-- Markup and dynamic `link rel=preload as=image` use `imagesrcset`, `imagesizes`, `media`, and `type` to select one image. Live links dispatch load or error and share the decoded resource cache with ordinary image requests.
+- Markup and dynamic `link rel=preload as=image` use `imagesrcset`, `imagesizes`, `media`, and `type` to select one image. Live links dispatch load or error and share the decoded resource cache with ordinary image requests. Other `preload` and `modulepreload` links also fire `load`, or `error` for a stylesheet that cannot be fetched; of those, only stylesheets are fetched early.
 - Final HTTP `Link` response fields preload images in top-level GTK documents, live embedded documents, retained static previews, and dump renders or script runs with `--fetch`. Responsive candidates use the receiving document’s initial viewport and device pixel ratio and share its ordinary image cache. Opaque sandboxed frames and previews send no referrer on image requests.
 - Live iframe documents expose a device pixel ratio derived from the iframe element’s CSS zoom. Live and static iframe descendants use that ratio and their unzoomed viewport dimensions for responsive image selection and preloads.
 - Open: general CSS zoom on other elements and fully zoom-aware iframe borders and padding. HTTP Link preloads from 103 Early Hints, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
@@ -281,11 +281,13 @@ Supported: classic scripts (including HTML4 `language` and `for`/`event` rules, 
 - Markup and stylesheets are painted before scripts run, even with a script pending in `<head>`, so content may show before a script changes it.
 - Script fetch-policy attributes, full module-graph scheduling, import maps, bare specifiers, JSON/CSS module attributes and top-level await across the load boundary are not supported.
 - A script that never returns stops its page responding.
-- `donnatella-dump --run-scripts` runs the page's scripts and timers once and has no `XMLHttpRequest` network.
+- After `DOMContentLoaded` the browser runs timers, inserted scripts and async scripts in slices of about 100 ms and paints in between.
+- Scripts may nest 5,000 calls.
+- `donnatella-dump --run-scripts` also answers requests, for up to 5 s, before it renders.
 
 ### Events and user input
 
-The browser keeps each page's script engine and live document until navigation. Clicks, form submits, `input`/`change`, focus events and `load` reach listeners and handler attributes; events propagate through capture and bubble phases and can be canceled. Timers keep running (script changes repaint at most four times a second).
+The browser keeps each page's script engine and live document until navigation. Clicks, form submits, `input`/`change`, focus events and `load` reach listeners and handler attributes; events propagate through capture and bubble phases and can be canceled. Timers keep running in the order they are due (script changes repaint at most four times a second, less often on pages that are slow to paint).
 
 - Of pointer input, only `click` is raised: no `mousedown`, `mouseup`, mouse movement, `dblclick` or `contextmenu`.
 - `keydown`/`keyup` reach scripts only from a focused control, for keys that edit text or have a default action. There is no `keypress` or `code`, and `altKey`/`metaKey` are always false.
@@ -300,10 +302,10 @@ The browser keeps each page's script engine and live document until navigation. 
 |---|---|---|
 | Built-ins | ECMAScript via boa with legacy built-ins and `Intl`; `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues`/`randomUUID`, `requestIdleCallback`, `reportError` | `TextEncoder` is UTF-8 only; a link query is written in the page's character set, a form submission always in UTF-8 |
 | DOM | Interface prototype chain, attribute reflection (ARIA strings and enumerations included; ARIA element references are not), `setHTML`, `setHTMLUnsafe` and the positional and streaming `…HTML` methods with a `sanitizer` dictionary (no `Sanitizer` objects; streaming parses the text received so far again on each write), processing instruction attributes (the HTML parser still makes comments of `<?…>`), `innerText`/`outerText` from computed styles (no `::first-line` or locale casing), `elementFromPoint` (`elementsFromPoint` lists only the hit element and its ancestors), `dataset`, `classList`, `append`/`before`/`replaceWith`/`insertAdjacent*`, `MutationObserver`, `attachShadow` | Many per-tag `HTML*Element`/`SVGElement` interfaces only answer `instanceof` |
-| Observers | `IntersectionObserver`, `ResizeObserver`, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
-| Network | `XMLHttpRequest`, `fetch` with `Headers`/`Request`/`Response` | Same origin only (no CORS, cross-origin redirects refused), `fetch` is asynchronous only and the network carries text: request and response bodies over it are decoded as UTF-8, though a `Request` or `Response` made by a script keeps bytes, Blobs and streams, and `formData()` reads urlencoded and multipart bodies |
+| Observers | `IntersectionObserver` and `ResizeObserver` with their entry interfaces, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
+| Network | `XMLHttpRequest` (`timeout`, `withCredentials`), `fetch` with `Headers`/`Request`/`Response`; cross-origin requests follow CORS (preflight, exposed headers, credentials modes, no `https` to `http`) | No `mode: 'no-cors'` responses; cookies go only to and from the page's own site, so no `SameSite=None` cookies elsewhere; the network carries text: request and response bodies over it are decoded as UTF-8, though a `Request` or `Response` made by a script keeps bytes, Blobs and streams, and `formData()` reads urlencoded and multipart bodies |
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |
-| Messaging | `MessageChannel`, `window.postMessage` to the same window | No messages between windows or frames; no `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
+| Messaging | `MessageChannel`, `MessagePort`, `window.postMessage` to the same window | No messages between windows or frames; no `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
 | Animation and matrices | `Element.animate`, `DOMMatrix` | Animations finish at once; `DOMMatrix` arithmetic is approximate |
 | Cancellation | `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`) | An aborted `fetch` rejects but its request still completes |
 | `navigator` | Firefox's shape: a `Navigator` interface with identity strings, `languages`, `sendBeacon`, `javaEnabled`, empty `plugins`/`mimeTypes`, `permissions` and `geolocation` (both always refuse) | No `serviceWorker`, `clipboard`, `mediaDevices`, `storage`, `locks`, `credentials`, `mediaSession` or `mediaCapabilities`; `sendBeacon` is same-origin text only |
@@ -346,7 +348,7 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 
 - Margins collapse between adjacent nonempty in-flow siblings and through parent top/bottom edges. Not collapsed: through empty blocks, or at a parent edge whose adjoining child has `clear`.
 - Percentage heights resolve against the containing block (grid area, definite flex container, definite cell). Without a definite height they are `auto`.
-- Floats and `clear`: auto-width floats shrink to fit, nest, take margins and wrap when a row is full. `overflow` and `display: flow-root` stop margin collapsing but do not contain floats.
+- Floats and `clear`: auto-width floats shrink to fit, nest, take margins and wrap when a row is full. Lines are shortened beside floats. Boxes with their own formatting context (`overflow` other than `visible`, `display: flow-root`, tables, flex and grid containers) contain their floats and stand beside outer floats, or move below when they do not fit.
 - Images keep aspect ratio with `height: auto`; `min`/`max` sizes apply.
 
 ### Positioning, stacking and transforms
@@ -499,7 +501,7 @@ In place:
 Missing:
 
 - No Content Security Policy, HSTS, `X-Frame-Options`, `X-Content-Type-Options` or Subresource Integrity enforcement.
-- CORS checks and mixed-content refusal apply to text tracks only, not to other subresources.
+- CORS checks and mixed-content refusal apply to script requests and text tracks only, not to other subresources.
 - TLS trusts the compiled-in `webpki-roots` set, not the system store.
 
 ## Browser features
@@ -515,10 +517,11 @@ Still open compared with Firefox:
 |---|---|
 | General | Font metrics differ slightly; `:hover` styles never apply |
 | midnightbsd.org, justjournal.com | Only the general differences are known |
-| cnn.com | No container query units; baselines of lines mixing text and inline blocks; weather box needs cross-origin XHR; a few lead images are empty |
+| cnn.com | No container query units; baselines of lines mixing text and inline blocks; the opening dialog appears about half a minute after opening; lead stories that are videos show an empty box without the `media` feature |
+| yahoo.com | Its scripts stay busy for most of a minute, so its `scrollTo(0, 0)` at startup can come after the reader has scrolled |
 | apple.com | Carousel content positioned by its scroll-animation scripts may be missing |
 
-Related general limits: the `font` shorthand ignores line height; `rem` outside `font-size` can assume a 16px root; `::placeholder` is not styled; `<select>` is always 300px wide; `overflow` does not fully establish block formatting contexts around floats.
+Related general limits: the `font` shorthand ignores line height; `rem` outside `font-size` can assume a 16px root; `::placeholder` is not styled; `<select>` is always 300px wide.
 
 ## Conformance testing
 
@@ -544,7 +547,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-box` | 6/7 |
 | `css/css-conditional` | 54/114 |
 | `css/css-display` | 33/84 |
-| `css/css-flexbox` | 356/629 |
+| `css/css-flexbox` | 359/629 |
 | `css/css-fonts` | 138/301 |
 | `css/css-grid` (includes `subgrid` and unsupported `grid-lanes`) | 303/1465 |
 | `css/css-grid/subgrid` | 39/70 |

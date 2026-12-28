@@ -64,6 +64,12 @@ fn sheet_base(doc: &Document) -> String {
         .map_or_else(String::new, |url| url.to_string())
 }
 
+/// The address a link element's `href` stands for.
+pub fn resolve_link(doc: &Document, href: &str) -> Option<String> {
+    let href = href.trim();
+    (!href.is_empty()).then(|| join(&sheet_base(doc), href))
+}
+
 pub fn author_sheets(doc: &Document) -> Vec<(NodeId, AuthorSheet)> {
     author_sheets_before(doc, None)
 }

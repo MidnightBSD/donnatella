@@ -1,25 +1,38 @@
-//! `XMLHttpRequest`, restricted to the page's own origin.
+//! `XMLHttpRequest`, which `fetch` is built on.
 //!
-//! A request is sent from a timer task, so it completes after the calling
-//! script has returned; the page's script thread waits for the response.
+//! Requests run on worker threads, so scripts and painting go on while a
+//! server takes its time; `JsEngine::pump_timers` delivers the responses.
+//! Other origins are reached under the rules of CORS, which
+//! `donnatella_net::request_for_script` enforces.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use boa_engine::object::ObjectInitializer;
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsObject, JsResult, JsString, JsValue, NativeFunction, Source};
+pub use donnatella_net::Credentials;
 
 use crate::bindings::Cap;
 use crate::host::DomHost;
 
-/// A request a script asked for. The URL is absolute and same-origin.
+/// Requests of one page that run at the same time.
+const WORKERS: usize = 6;
+
+/// A request a script asked for. Both URLs are absolute.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The page that asks.
+    pub page: String,
+    pub opaque_origin: bool,
+    pub credentials: Credentials,
+    pub same_origin_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -31,14 +44,26 @@ pub struct ScriptResponse {
     pub body: Vec<u8>,
 }
 
-pub type Requester = Box<dyn Fn(&ScriptRequest) -> Option<ScriptResponse>>;
+/// Performs a request; called on a worker thread.
+pub type Requester = Arc<dyn Fn(&ScriptRequest) -> Option<ScriptResponse> + Send + Sync>;
 
 /// A requester that uses the network the way `client` is set up to.
 pub fn network_requester(client: donnatella_net::Client) -> Requester {
-    Box::new(move |request| {
-        let response = donnatella_net::request_same_origin(
-            &client, &request.method, &request.url, &request.headers, &request.body,
-        ).ok()?;
+    Arc::new(move |request| {
+        let url = donnatella_net::Url::parse(&request.url).ok()?;
+        let page = donnatella_net::Url::parse(&request.page).ok()?;
+        // the page thread's referrer is not known on this one
+        let client = donnatella_net::Client { referer: Some(request.page.clone()), ..client.clone() };
+        let response = donnatella_net::request_for_script(&client, &donnatella_net::PageRequest {
+            method: &request.method,
+            url: &url,
+            headers: &request.headers,
+            body: &request.body,
+            page: &page,
+            opaque_origin: request.opaque_origin,
+            credentials: request.credentials,
+            same_origin_only: request.same_origin_only,
+        }).ok()?;
         Some(ScriptResponse {
             url: response.final_url.to_string(),
             status: response.status,
@@ -47,6 +72,109 @@ pub fn network_requester(client: donnatella_net::Client) -> Requester {
             body: response.body,
         })
     })
+}
+
+struct Job {
+    requester: Requester,
+    request: ScriptRequest,
+    reply: Sender<Option<ScriptResponse>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    workers: usize,
+}
+
+/// The requests a page is waiting for, each with the function to call.
+#[derive(Default)]
+pub(crate) struct Requests {
+    queue: Arc<Mutex<Queue>>,
+    waiting: Vec<(Receiver<Option<ScriptResponse>>, JsValue)>,
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        // what has not been sent yet is of no use without the page
+        lock(&self.queue).jobs.clear();
+    }
+}
+
+impl Requests {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    fn start(&mut self, requester: Requester, request: ScriptRequest, callback: JsValue) {
+        let (reply, response) = channel();
+        self.waiting.push((response, callback));
+        let mut queue = lock(&self.queue);
+        queue.jobs.push_back(Job { requester, request, reply });
+        if queue.workers < WORKERS {
+            let shared = self.queue.clone();
+            // without a thread, a later request's worker takes the job
+            if std::thread::Builder::new().name("script-request".into()).spawn(move || work(&shared)).is_ok() {
+                queue.workers += 1;
+            }
+        }
+    }
+
+    /// Take the requests that have finished.
+    fn finished(&mut self) -> Vec<(Option<ScriptResponse>, JsValue)> {
+        let mut finished = Vec::new();
+        self.waiting.retain(|(response, callback)| {
+            let response = match response.try_recv() {
+                Ok(response) => response,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            finished.push((response, callback.clone()));
+            false
+        });
+        finished
+    }
+}
+
+fn lock(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
+    queue.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn work(queue: &Mutex<Queue>) {
+    loop {
+        let job = {
+            let mut queue = lock(queue);
+            let Some(job) = queue.jobs.pop_front() else {
+                queue.workers -= 1;
+                return;
+            };
+            job
+        };
+        // a request that panics fails; the worker goes on
+        let run = std::panic::AssertUnwindSafe(|| (job.requester)(&job.request));
+        let _ = job.reply.send(std::panic::catch_unwind(run).unwrap_or(None));
+    }
+}
+
+/// Give finished requests to their scripts. Returns how many there were.
+pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<usize> {
+    let finished = host.requests.borrow_mut().finished();
+    let count = finished.len();
+    for (response, callback) in finished {
+        if host.retired.get() {
+            continue;
+        }
+        let response = match response {
+            Some(response) => response_object(&response, ctx),
+            None => JsValue::null(),
+        };
+        if let Some(callback) = callback.as_callable() {
+            if let Err(error) = callback.call(&JsValue::undefined(), &[response], ctx) {
+                crate::report_error(host, ctx, &error);
+            }
+            ctx.run_jobs()?;
+        }
+    }
+    Ok(count)
 }
 
 /// Headers the browser controls; scripts may not set them.
@@ -71,7 +199,7 @@ fn valid_header(name: &str, value: &str) -> bool {
 fn prepare(document_url: &str, mut request: ScriptRequest) -> Option<ScriptRequest> {
     let base = donnatella_net::Url::parse(document_url).ok()?;
     let url = base.join(&request.url).ok()?;
-    if !base.same_http_origin(&url) {
+    if ![&base, &url].iter().all(|url| matches!(url.scheme(), "http" | "https")) {
         return None;
     }
     request.url = url.to_string();
@@ -84,12 +212,7 @@ fn prepare(document_url: &str, mut request: ScriptRequest) -> Option<ScriptReque
         return None;
     }
     request.headers.retain(|(name, _)| !forbidden_header(name));
-    if !matches!(request.method.as_str(), "GET" | "HEAD") {
-        let port = url.port_or_default().filter(|&port| port != if url.scheme() == "https" { 443 } else { 80 });
-        let host = url.host_str();
-        let port = port.map(|port| format!(":{port}")).unwrap_or_default();
-        request.headers.push(("Origin".into(), format!("{}://{host}{port}", url.scheme())));
-    } else {
+    if matches!(request.method.as_str(), "GET" | "HEAD") {
         request.body.clear();
     }
     Some(request)
@@ -99,7 +222,10 @@ fn text(value: &JsValue, ctx: &mut Context) -> JsResult<String> {
     Ok(value.to_string(ctx)?.to_std_string_lossy())
 }
 
-/// `send(method, url, [name, value, …], body)` → response object or null.
+/// `send(method, url, [name, value, …], body, credentials, sameOriginOnly,
+/// callback, synchronous)` → whether the request was started. The callback gets
+/// a response object, or null after a failure; when synchronous, before `send`
+/// returns.
 fn send(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
     let argument = |index: usize| args.get(index).cloned().unwrap_or_default();
     let mut headers = Vec::new();
@@ -112,33 +238,52 @@ fn send(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
         }
     }
     let body = argument(3);
+    let document_url = cap.host.doc.borrow().url.clone().unwrap_or_default();
     let request = ScriptRequest {
         method: text(&argument(0), ctx)?,
         url: text(&argument(1), ctx)?,
         headers,
         body: if body.is_null_or_undefined() { Vec::new() } else { text(&body, ctx)?.into_bytes() },
+        page: document_url.clone(),
+        opaque_origin: cap.host.opaque_origin.get(),
+        credentials: match text(&argument(4), ctx)?.as_str() {
+            "include" => Credentials::Include,
+            "omit" => Credentials::Omit,
+            _ => Credentials::SameOrigin,
+        },
+        same_origin_only: argument(5).to_boolean(),
     };
-    let document_url = cap.host.doc.borrow().url.clone();
-    let Some(request) = document_url.and_then(|url| prepare(&url, request)) else {
-        cap.host.push_console("error", "XMLHttpRequest blocked: only same-origin HTTP(S) requests are supported".into());
-        return Ok(JsValue::null());
+    let Some(request) = prepare(&document_url, request) else {
+        cap.host.push_console("error", "XMLHttpRequest blocked: only well-formed HTTP(S) requests are supported".into());
+        return Ok(false.into());
     };
-    let response = cap.host.requester.borrow().as_ref().and_then(|requester| requester(&request));
-    let Some(response) = response else { return Ok(JsValue::null()) };
+    let Some(requester) = cap.host.requester.borrow().clone() else { return Ok(false.into()) };
+    if argument(7).to_boolean() {
+        let response = requester(&request).map_or_else(JsValue::null, |response| response_object(&response, ctx));
+        if let Some(callback) = argument(6).as_callable() {
+            callback.call(&JsValue::undefined(), &[response], ctx)?;
+        }
+        return Ok(true.into());
+    }
+    cap.host.requests.borrow_mut().start(requester, request, argument(6));
+    Ok(true.into())
+}
+
+fn response_object(response: &ScriptResponse, ctx: &mut Context) -> JsValue {
     let headers: String = response.headers.iter()
         // script must not see cookies, HttpOnly ones included
         .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("set-cookie"))
         .map(|(name, value)| format!("{}: {value}\r\n", name.to_ascii_lowercase()))
         .collect();
     let body = String::from_utf8_lossy(&response.body);
-    Ok(ObjectInitializer::new(ctx)
+    ObjectInitializer::new(ctx)
         .property(js_string!("url"), JsString::from(response.url.as_str()), Attribute::all())
         .property(js_string!("status"), response.status, Attribute::all())
         .property(js_string!("statusText"), JsString::from(response.status_text.as_str()), Attribute::all())
         .property(js_string!("headers"), JsString::from(headers.as_str()), Attribute::all())
         .property(js_string!("body"), JsString::from(body.as_ref()), Attribute::all())
         .build()
-        .into())
+        .into()
 }
 
 const PRELUDE: &str = r#"(function (global, send) {
@@ -180,42 +325,53 @@ const PRELUDE: &str = r#"(function (global, send) {
     }
   };
   proto._change = function (state) { this.readyState = state; this._fire('readystatechange'); };
+  proto._fail = function (type) {
+    this._pending = null; this.status = 0;
+    this._change(4); this._fire(type); this._fire('loadend');
+  };
   proto.send = function (body) {
-    var xhr = this, token = {};
+    var xhr = this, token = {}, active = function () { return xhr._pending === token; };
     xhr._pending = token;
     var run = function () {
-      if (xhr._pending !== token) { return; }
-      xhr._pending = null;
+      if (!active()) { return; }
       var headers = xhr._headers;
       if (body !== undefined && body !== null &&
           !headers.some(function (h, i) { return i % 2 === 0 && h.toLowerCase() === 'content-type'; })) {
-        headers = headers.concat(['Content-Type', 'text/plain;charset=UTF-8']);
+        headers = headers.concat(['Content-Type', global.URLSearchParams && body instanceof global.URLSearchParams
+          ? 'application/x-www-form-urlencoded;charset=UTF-8' : 'text/plain;charset=UTF-8']);
       }
-      var result = send(xhr._method, xhr._url, headers, body);
-      if (result === null) {
-        if (xhr._sync) {
-          xhr.readyState = 4;
-          throw new global.DOMException('The request failed', 'NetworkError');
+      var fail = function (type) {
+        if (!xhr._sync) { xhr._fail(type); return; }
+        xhr._pending = null;
+        xhr.readyState = 4;
+        throw new global.DOMException('The request failed', 'NetworkError');
+      };
+      var done = function (result) {
+        if (!active()) { return; }
+        if (result === null) { fail('error'); return; }
+        xhr._pending = null;
+        xhr.status = result.status; xhr.statusText = result.statusText;
+        xhr.responseURL = result.url; xhr._response = result.headers;
+        xhr.responseText = result.body;
+        xhr.response = result.body;
+        if (xhr.responseType === 'json') {
+          try { xhr.response = JSON.parse(result.body); } catch (error) { xhr.response = null; }
         }
-        xhr._change(4); xhr._fire('error'); xhr._fire('loadend');
-        return;
+        if (!xhr._sync) { xhr._change(2); }
+        xhr._change(4); xhr._fire('load'); xhr._fire('loadend');
+      };
+      var credentials = xhr._credentials || (xhr.withCredentials ? 'include' : 'same-origin');
+      var started = send(xhr._method, xhr._url, headers, body, credentials, !!xhr._sameOriginOnly, done, xhr._sync);
+      if (!started) { fail('error'); return; }
+      if (!xhr._sync && xhr.timeout > 0) {
+        setTimeout(function () { if (active()) { fail('timeout'); } }, xhr.timeout);
       }
-      xhr.status = result.status; xhr.statusText = result.statusText;
-      xhr.responseURL = result.url; xhr._response = result.headers;
-      xhr.responseText = result.body;
-      xhr.response = result.body;
-      if (xhr.responseType === 'json') {
-        try { xhr.response = JSON.parse(result.body); } catch (error) { xhr.response = null; }
-      }
-      if (!xhr._sync) { xhr._change(2); }
-      xhr._change(4); xhr._fire('load'); xhr._fire('loadend');
     };
     if (xhr._sync) { run(); } else { setTimeout(run, 0); }
   };
   proto.abort = function () {
-    var active = this._pending !== null && this._pending !== undefined;
+    if (this._pending !== null && this._pending !== undefined) { this._fail('abort'); }
     this._pending = null; this.status = 0;
-    if (active) { this._change(4); this._fire('abort'); this._fire('loadend'); }
     this.readyState = 0;
   };
   proto.getAllResponseHeaders = function () { return this._response; };
@@ -248,6 +404,10 @@ mod tests {
             url: "/a".into(),
             headers: vec![(name.into(), value.into())],
             body: Vec::new(),
+            page: "https://example.test/".into(),
+            opaque_origin: false,
+            credentials: Credentials::SameOrigin,
+            same_origin_only: false,
         })
     }
 

@@ -271,6 +271,7 @@
     start() {}
     close() { this.#other = null; }
   }
+  define(global, 'MessagePort', MessagePort);
   define(global, 'MessageChannel', class MessageChannel {
     constructor() { [this.port1, this.port2] = MessagePort.pair(); }
   });
@@ -1235,8 +1236,8 @@
       this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
       this.headers = new Headers(init.headers || (from && from.headers));
       this.signal = init.signal || (from && from.signal) || null;
-      this.credentials = init.credentials || 'same-origin';
-      this.mode = init.mode || 'cors';
+      this.credentials = init.credentials || (from && from.credentials) || 'same-origin';
+      this.mode = init.mode || (from && from.mode) || 'cors';
       this._setType(this.headers);
     }
     clone() { return new Request(this); }
@@ -1249,13 +1250,13 @@
       this.headers = new Headers(init.headers);
       this.url = init.url || '';
       this.redirected = false;
-      this.type = 'basic';
+      this.type = 'default';
       this._setType(this.headers);
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     clone() {
       const copy = new Response(this._fork(), this);
-      copy.url = this.url;
+      for (const name of ['url', 'redirected', 'type']) copy[name] = this[name];
       return copy;
     }
     static json(data, init = {}) {
@@ -1272,6 +1273,8 @@
       const request = new Request(input, init);
       const xhr = new global.XMLHttpRequest();
       xhr.open(request.method, request.url);
+      xhr._credentials = request.credentials;
+      xhr._sameOriginOnly = request.mode === 'same-origin';
       for (const [name, value] of request.headers) xhr.setRequestHeader(name, value);
       xhr.onload = () => {
         const headers = xhr.getAllResponseHeaders().split('\r\n').filter(Boolean)
@@ -1281,6 +1284,8 @@
         });
         // no type is made up for a response the server sent without one
         if (!headers.some(([name]) => name.toLowerCase() === 'content-type')) response.headers.delete('content-type');
+        response.redirected = !!xhr.responseURL && xhr.responseURL !== request.url.split('#')[0];
+        response.type = new URL(request.url).origin === location.origin ? 'basic' : 'cors';
         resolve(response);
       };
       xhr.onerror = () => reject(new TypeError('NetworkError when attempting to fetch resource'));

@@ -73,7 +73,7 @@ pub use bindings::PointerClick;
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
 pub use host::{DomHost, ImageRequest, Loader, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
-pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
+pub use xhr::{network_requester, Credentials, Requester, ScriptRequest, ScriptResponse};
 
 /// Report an uncaught error to the console, appending the JS stack trace
 /// when the error value carries one (boa Error objects expose `.stack`,
@@ -124,6 +124,12 @@ fn call_onerror(host: &Rc<DomHost>, ctx: &mut Context, message: &str, error: &Js
 
 /// Keep a page that did not come from disk from loading local files through
 /// its scripts and stylesheets.
+/// How often to look for the responses to scripts' requests.
+const REQUEST_POLL: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// Nested calls before a script gets an error.
+const MAX_CALL_DEPTH: usize = 5000;
+
 fn confine_to_origin_kind(allow_local_files: bool, loader: host::Loader) -> host::Loader {
     if allow_local_files {
         return loader;
@@ -200,6 +206,9 @@ pub struct JsEngine {
     lazy_images: Option<image_loading::LazyImages>,
     auto_image_sizes: std::collections::HashMap<NodeId, donnatella_render::ImageSourceSize>,
     completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
+    task_slice: Option<std::time::Duration>,
+    /// The address each preload link has reported on.
+    completed_preloads: std::collections::HashMap<NodeId, String>,
 }
 
 impl Drop for JsEngine {
@@ -252,6 +261,11 @@ impl JsEngine {
             .host_hooks(window_hooks.clone())
             .module_loader(Rc::new(module_loader::NetModuleLoader))
             .build()?;
+        // The defaults stop scripts at a depth that frameworks reach when they
+        // walk a deeply nested page. Every nested call through native code
+        // also uses the thread's stack, which has to be large enough.
+        ctx.runtime_limits_mut().set_recursion_limit(MAX_CALL_DEPTH);
+        ctx.runtime_limits_mut().set_stack_size_limit(MAX_CALL_DEPTH * 100);
         let agent = Rc::new(document_realm::RealmAgent {
             window_hooks,
             reflection: window_proxy::Reflection::new(&mut ctx)?,
@@ -269,6 +283,8 @@ impl JsEngine {
             lazy_images: None,
             auto_image_sizes: Default::default(),
             completed_stylesheets: Default::default(),
+            completed_preloads: Default::default(),
+            task_slice: None,
         })
     }
 
@@ -317,7 +333,7 @@ impl JsEngine {
     pub fn set_pointer_active(&self, node: Option<NodeId>) -> bool {
         let changed = self.host.doc.borrow_mut().set_pointer_active(node);
         if changed {
-            self.host.layout_stale.set(true);
+            self.host.invalidate_layout();
         }
         changed
     }
@@ -435,12 +451,17 @@ impl JsEngine {
     pub fn pump_timers(&mut self) -> JsResult<usize> {
         mutation::schedule(&self.host, &mut self.ctx);
         self.ctx.run_jobs()?;
-        let scripts = script::pump_dynamic_scripts(&self.host, &mut self.ctx)?;
+        let (started, slice) = (Instant::now(), self.task_slice);
+        let scripts = script::pump_dynamic_scripts(&self.host, &mut self.ctx, || {
+            slice.is_some_and(|slice| started.elapsed() >= slice)
+        })?;
         self.pump_scroll_events()?;
         bindings::media_playback::announce_seeks(&self.host, &mut self.ctx)?;
         self.pump_media_queries()?;
-        self.pump_intersection_observers()?;
-        self.pump_resize_observers()?;
+        if self.host.observation_delay().is_none() {
+            self.pump_intersection_observers()?;
+            self.pump_resize_observers()?;
+        }
         let documents = self.host.task_documents();
         let pending: Vec<_> = documents.iter().map(|host| host.doc.borrow().pending_toggle_count()).collect();
         let mut toggle_count = 0;
@@ -463,41 +484,39 @@ impl JsEngine {
         let selection_events = bindings::text_selection::pump(&mut self.ctx)?;
         let track_count = bindings::text_tracks::loading::pump(&self.host, &mut self.ctx)?;
         bindings::text_tracks::playback::refresh(&self.host, &mut self.ctx)?;
-        let (due, repeats): (Vec<JsValue>, Vec<(u64, u64, JsValue)>) = {
-            let mut timers = self.host.timers.borrow_mut();
-            let now = Instant::now();
-            let mut due = Vec::new();
-            let mut repeats = Vec::new();
-            let mut i = 0;
-            while i < timers.len() {
-                if timers[i].1 <= now {
-                    let (id, _, f, rep) = timers.remove(i);
-                    if let Some(ms) = rep {
-                        repeats.push((id, ms, f.clone()));
-                    }
-                    due.push(f);
-                } else {
-                    i += 1;
-                }
-            }
-            (due, repeats)
-        };
-        for (id, ms, f) in repeats {
-            let deadline = Instant::now() + std::time::Duration::from_millis(ms);
-            self.host
-                .timers
-                .borrow_mut()
-                .push((id, deadline, f, Some(ms)));
-        }
+        let responses = xhr::pump(&self.host, &mut self.ctx)?;
+        let now = Instant::now();
+        let mut due: Vec<_> = self.host.timers.borrow().iter()
+            .filter(|timer| timer.1 <= now)
+            .map(|timer| (timer.1, timer.0))
+            .collect();
+        due.sort_by_key(|&(deadline, _)| deadline);
         let blobs = std::mem::take(&mut *self.host.canvas_blob_tasks.borrow_mut());
-        let n = due.len() + blobs.len();
-        for f in due {
-            if let Some(c) = f.as_callable() {
+        let mut n = blobs.len();
+        for (deadline, id) in due {
+            // an earlier callback may have cleared this timer
+            let callback = {
+                let mut timers = self.host.timers.borrow_mut();
+                let Some(index) = timers.iter().position(|timer| timer.0 == id && timer.1 == deadline) else {
+                    continue;
+                };
+                if let Some(ms) = timers[index].3 {
+                    timers[index].1 = Instant::now() + std::time::Duration::from_millis(ms);
+                    timers[index].2.clone()
+                } else {
+                    timers.remove(index).2
+                }
+            };
+            n += 1;
+            if let Some(c) = callback.as_callable() {
                 // one failing timer callback must not stop the others
                 if let Err(e) = c.call(&JsValue::undefined(), &[], &mut self.ctx) {
                     self.report_error(&e);
                 }
                 self.ctx.run_jobs()?;
+            }
+            if self.slice_is_over(started) {
+                break;
             }
         }
         for mut task in blobs {
@@ -506,7 +525,7 @@ impl JsEngine {
             }
             self.ctx.run_jobs()?;
         }
-        Ok(n + toggle_count + track_count + track_events + selection_events + scripts)
+        Ok(n + toggle_count + track_count + track_events + selection_events + scripts + responses)
     }
 
     /// Re-evaluate registered MediaQueryLists and fire `change` listeners
@@ -826,6 +845,32 @@ impl JsEngine {
         Ok(ran)
     }
 
+    /// Run timers until scripts' requests are answered, for at most `limit`.
+    pub fn pump_requests(&mut self, limit: std::time::Duration) -> JsResult<()> {
+        let end = Instant::now() + limit;
+        while !self.host.requests.borrow().is_empty() && Instant::now() < end {
+            std::thread::sleep(REQUEST_POLL);
+            self.pump_timers()?;
+        }
+        Ok(())
+    }
+
+    /// Return from `pump_timers` and `pump_image_tasks` soon after `slice`,
+    /// although more tasks are due, so the front end can paint and take input.
+    pub fn set_task_slice(&mut self, slice: std::time::Duration) {
+        self.task_slice = Some(slice);
+    }
+
+    fn slice_is_over(&self, started: Instant) -> bool {
+        self.task_slice.is_some_and(|slice| started.elapsed() >= slice)
+    }
+
+    /// Run one of the async scripts that the window's `load` event waits for.
+    /// False once none are left, so front ends can paint in between.
+    pub fn run_async_script(&mut self) -> JsResult<bool> {
+        script::run_async_script(&self.host, &mut self.ctx)
+    }
+
     /// Dispatch a DOM event of type `ty` to listeners on `node` (and to
     /// document-level listeners).
     pub fn dispatch_event(&mut self, node: NodeId, ty: &str) -> JsResult<()> {
@@ -833,7 +878,7 @@ impl JsEngine {
             // Async scripts delay nothing but this event, so front ends can
             // show the page between DOMContentLoaded and load.
             script::run_async_scripts(&self.host, &mut self.ctx)?;
-            script::pump_dynamic_scripts(&self.host, &mut self.ctx)?;
+            script::pump_dynamic_scripts(&self.host, &mut self.ctx, || false)?;
             script::set_ready_state(&self.host, script::ReadyState::Complete, &mut self.ctx)?;
         }
         dispatch_event(&mut self.ctx, &self.host, node, ty)?;
@@ -858,6 +903,7 @@ impl JsEngine {
         load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
     ) -> JsResult<()> {
         let mut metrics = None;
+        let started = Instant::now();
         for _ in 0..50 {
             self.ctx.run_jobs()?;
             let preloads = self.pump_image_preloads(viewport, load)?;
@@ -908,7 +954,7 @@ impl JsEngine {
             let decoded = crate::image_loading::settle_decodes(&self.host, &mut self.ctx)?;
             // Run image selection again after load handlers and their promise
             // jobs, before a timer can resume the newly selected lazy request.
-            if preloads == 0 && count == 0 && decoded == 0 && self.pump_timers()? == 0 {
+            if preloads == 0 && count == 0 && decoded == 0 && self.pump_timers()? == 0 || self.slice_is_over(started) {
                 break;
             }
         }
@@ -942,7 +988,7 @@ impl JsEngine {
             })
         };
         if dimensions_changed {
-            self.host.layout_stale.set(true);
+            self.host.invalidate_layout();
         }
         let mut events: Vec<_> = self.host.image_requests.borrow().iter()
             .filter(|(node, request)| previous.get(node).is_none_or(|old| {
@@ -978,7 +1024,8 @@ impl JsEngine {
         self.host.dirty.replace(false)
     }
 
-    /// Let scripts' `XMLHttpRequest`s reach the network.
+    /// Let scripts' `XMLHttpRequest`s reach the network. The requester is
+    /// called on worker threads.
     pub fn set_requester(&self, requester: Requester) {
         *self.host.requester.borrow_mut() = Some(requester);
     }
@@ -1072,6 +1119,8 @@ impl JsEngine {
         self.host.timers.borrow().iter()
             .map(|timer| timer.1.saturating_duration_since(now))
             .chain(bindings::text_tracks::loading::next_delay(&self.host))
+            .chain((!self.host.requests.borrow().is_empty()).then_some(REQUEST_POLL))
+            .chain(self.host.observation_delay())
             .chain(self.host.declarative_refresh.borrow().as_ref().and_then(DeclarativeRefresh::next_delay))
             .min()
     }
