@@ -320,3 +320,28 @@ fn inner_text_follows_rendering() {
         "check('text', d.innerText === 'one two\\n\\nthree\\n\\na\\tb'); d.innerText = 'x\\ny'; check('set', d.innerHTML === 'x<br>y')",
     );
 }
+
+#[test]
+fn fetch_bodies_lock_once_consumed_and_take_bytes_and_streams() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse("<p></p>")).unwrap();
+    engine.eval(r#"
+        var seen = [];
+        const used = new Response('x');
+        used.text();
+        try { used.body.getReader(); } catch (e) { seen.push(e.name); }
+        const source = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([104, 105])); c.close(); } });
+        const streamed = new Response(source);
+        streamed.clone().text().then((t) => seen.push('copy ' + t));
+        streamed.text().then((t) => seen.push('own ' + t));
+        new Response(new Uint8Array([1, 2])).arrayBuffer().then((b) => seen.push('bytes ' + new Uint8Array(b)));
+        new Response(new Blob(['z'], { type: 'a/b' })).blob().then((b) => seen.push(b.type));
+        var order = [];
+        const id = setInterval(() => { order.push('interval'); clearInterval(id); });
+        setTimeout(() => order.push('timeout'));
+        document.body.appendChild(document.createElement('a-\u0001'));
+        customElements.define('a-\u0001', class extends HTMLElement { connectedCallback() { seen.push('upgraded'); } });
+    "#).unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    engine.eval("if (seen.sort().join() !== 'TypeError,a/b,bytes 1,2,copy hi,own hi,upgraded') throw new Error(seen.join())").unwrap();
+    engine.eval("if (order.join() !== 'interval,timeout') throw new Error(order.join())").unwrap();
+}

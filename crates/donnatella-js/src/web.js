@@ -920,51 +920,119 @@
     value: Headers.prototype.entries, writable: true, configurable: true,
   });
 
-  // bodies are text: the request machinery underneath carries no bytes
+  // the request machinery underneath carries text, so bytes are decoded to send them
+  const readAll = async (stream) => {
+    const reader = stream.getReader();
+    const chunks = [];
+    let length = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array)) throw new TypeError('Body chunk is not a Uint8Array');
+      chunks.push(value);
+      length += value.length;
+    }
+    const all = new Uint8Array(length);
+    let at = 0;
+    for (const chunk of chunks) { all.set(chunk, at); at += chunk.length; }
+    return all;
+  };
   class Body {
-    #body;
+    #text = '';
+    #bytes = null;
     #used = false;
     #none;
     #stream = null;
+    #source = false; // the body was given as a stream
+    #type = '';
     constructor(body) {
       this.#none = body === null || body === undefined;
-      this.#body = this.#none ? '' : String(body);
+      if (this.#none) return;
+      if (global.ReadableStream && body instanceof global.ReadableStream) {
+        if (body.locked) throw new TypeError('Body stream is locked');
+        this.#stream = body;
+        this.#source = true;
+      } else if (global.Blob && body instanceof global.Blob) {
+        this.#stream = body.stream();
+        this.#source = true;
+        this.#type = body.type;
+      } else if (body instanceof ArrayBuffer) {
+        this.#bytes = new Uint8Array(body.slice(0));
+      } else if (ArrayBuffer.isView(body)) {
+        this.#bytes = new Uint8Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength));
+      } else {
+        this.#text = String(body);
+        this.#type = global.URLSearchParams && body instanceof global.URLSearchParams
+          ? 'application/x-www-form-urlencoded;charset=UTF-8' : 'text/plain;charset=UTF-8';
+      }
     }
-    // reading through the stream uses the body up
+    _setType(headers) {
+      if (this.#type && !headers.has('content-type')) headers.set('content-type', this.#type);
+    }
+    #encode() { return this.#bytes ? this.#bytes.slice() : new TextEncoder().encode(this.#text); }
     get body() {
       if (this.#none) return null;
-      this.#stream ??= new global.ReadableStream({
-        type: 'bytes',
-        pull: (controller) => {
-          this.#used = true;
-          if (this.#body) controller.enqueue(new TextEncoder().encode(this.#body));
-          controller.close();
-        },
-      });
+      if (!this.#stream) {
+        this.#stream = new global.ReadableStream({
+          type: 'bytes',
+          // reading through the stream uses the body up
+          pull: (controller) => {
+            this.#used = true;
+            const bytes = this.#encode();
+            if (bytes.length) controller.enqueue(bytes);
+            controller.close();
+          },
+        });
+        if (this.#used) this.#stream.getReader();
+      }
       return this.#stream;
     }
     get bodyUsed() { return this.#used; }
-    get _text() { return this.#body; }
-    #take() {
-      if (this.#used) return Promise.reject(new TypeError('Body already read'));
-      this.#used = true;
-      return Promise.resolve(this.#body);
+    get _text() { return this.#bytes ? new TextDecoder().decode(this.#bytes) : this.#text; }
+    // what a copy of this body is made from
+    _fork() {
+      if (this.#used || (this.#stream && this.#stream.locked)) throw new TypeError('Body already read');
+      if (this.#none) return null;
+      if (!this.#source) return this.#bytes ? this.#bytes : this.#text;
+      const [kept, copy] = this.#stream.tee();
+      this.#stream = kept;
+      return copy;
     }
-    text() { return this.#take(); }
-    json() { return this.#take().then(JSON.parse); }
-    arrayBuffer() { return this.#take().then((t) => new TextEncoder().encode(t).buffer); }
-    blob() { return this.#take().then((t) => new global.Blob([t])); }
+    #take(convert) {
+      if (this.#used || (this.#stream && this.#stream.locked)) {
+        return Promise.reject(new TypeError('Body already read'));
+      }
+      if (this.#none) return Promise.resolve(this.#encode()).then(convert);
+      // a consumed body leaves its stream locked
+      if (this.#source) {
+        this.#used = true;
+        return readAll(this.#stream).then(convert);
+      }
+      // made before the body counts as used, or it would come locked already
+      this.body.getReader();
+      this.#used = true;
+      return Promise.resolve(this.#encode()).then(convert);
+    }
+    text() { return this.#take((b) => new TextDecoder().decode(b)); }
+    json() { return this.text().then(JSON.parse); }
+    bytes() { return this.#take((b) => b); }
+    arrayBuffer() { return this.#take((b) => b.buffer); }
+    blob() {
+      const type = (this.headers.get('content-type') || '').toLowerCase();
+      return this.#take((b) => new global.Blob([b], { type }));
+    }
   }
   class Request extends Body {
     constructor(input, init = {}) {
       const from = input instanceof Request ? input : null;
-      super(init.body ?? (from ? from._text : null));
+      super(init.body ?? (from ? from._fork() : null));
       this.url = from ? from.url : new URL(String(input), document.baseURI).href;
       this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
       this.headers = new Headers(init.headers || (from && from.headers));
       this.signal = init.signal || (from && from.signal) || null;
       this.credentials = init.credentials || 'same-origin';
       this.mode = init.mode || 'cors';
+      this._setType(this.headers);
     }
     clone() { return new Request(this); }
   }
@@ -977,12 +1045,17 @@
       this.url = init.url || '';
       this.redirected = false;
       this.type = 'basic';
+      this._setType(this.headers);
     }
     get ok() { return this.status >= 200 && this.status < 300; }
-    clone() { return new Response(this._text, this); }
+    clone() {
+      const copy = new Response(this._fork(), this);
+      copy.url = this.url;
+      return copy;
+    }
     static json(data, init = {}) {
       const response = new Response(JSON.stringify(data), init);
-      response.headers.set('content-type', 'application/json');
+      if (!new Headers(init.headers).has('content-type')) response.headers.set('content-type', 'application/json');
       return response;
     }
   }
@@ -998,9 +1071,12 @@
       xhr.onload = () => {
         const headers = xhr.getAllResponseHeaders().split('\r\n').filter(Boolean)
           .map((line) => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()]);
-        resolve(new Response(xhr.responseText, {
+        const response = new Response(xhr.responseText, {
           status: xhr.status, statusText: xhr.statusText, headers, url: xhr.responseURL || request.url,
-        }));
+        });
+        // no type is made up for a response the server sent without one
+        if (!headers.some(([name]) => name.toLowerCase() === 'content-type')) response.headers.delete('content-type');
+        resolve(response);
       };
       xhr.onerror = () => reject(new TypeError('NetworkError when attempting to fetch resource'));
       xhr.send(request.method === 'GET' || request.method === 'HEAD' ? null : request._text);

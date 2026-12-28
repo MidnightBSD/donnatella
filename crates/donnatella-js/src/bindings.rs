@@ -4897,8 +4897,9 @@ fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) ->
         .get(1)
         .and_then(|v| v.to_number(ctx).ok())
         .unwrap_or(0.0)
-        .max(1.0) as u64;
-    let id = cap.host.schedule_timer_repeat(ms, f, Some(ms));
+        .max(0.0) as u64;
+    // due at once like setTimeout(0), then at least 1 ms apart
+    let id = cap.host.schedule_timer_repeat(ms, f, Some(ms.max(1)));
     Ok(JsValue::from(id as i64))
 }
 

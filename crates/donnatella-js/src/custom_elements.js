@@ -239,7 +239,10 @@
       byConstructor.set(constructor, definition);
       // a native query per tree: pages define hundreds of names
       for (const tree of [document, ...shadowRoots]) {
-        for (const element of Array.from(tree.querySelectorAll(name))) {
+        // a valid element name need not be a valid selector
+        const found = /^[a-z][a-z0-9_-]*$/.test(name) ? Array.from(tree.querySelectorAll(name))
+          : Array.from(tree.querySelectorAll('*')).filter((e) => e.localName === name);
+        for (const element of found) {
           if (element.namespaceURI === HTML && element.isConnected) upgradeElement(element, definition);
         }
       }

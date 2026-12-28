@@ -283,7 +283,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | Built-ins | ECMAScript via boa with legacy built-ins and `Intl`; `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues`/`randomUUID`, `requestIdleCallback`, `reportError` | `TextEncoder` is UTF-8 only; a link query is written in the page's character set, a form submission always in UTF-8 |
 | DOM | Interface prototype chain, attribute reflection (ARIA strings and enumerations included; ARIA element references are not), `innerText`/`outerText` from computed styles (no `::first-line` or locale casing), `elementFromPoint` (`elementsFromPoint` lists only the hit element and its ancestors), `dataset`, `classList`, `append`/`before`/`replaceWith`/`insertAdjacent*`, `MutationObserver`, `attachShadow` | Many per-tag `HTML*Element`/`SVGElement` interfaces only answer `instanceof` |
 | Observers | `IntersectionObserver`, `ResizeObserver`, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
-| Network | `XMLHttpRequest`, `fetch` with `Headers`/`Request`/`Response` | Same origin only (no CORS, cross-origin redirects refused), `fetch` is asynchronous only and its bodies are text |
+| Network | `XMLHttpRequest`, `fetch` with `Headers`/`Request`/`Response` | Same origin only (no CORS, cross-origin redirects refused), `fetch` is asynchronous only and the network carries text: request and response bodies over it are decoded as UTF-8, though a `Request` or `Response` made by a script keeps bytes, Blobs and streams |
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |
 | Messaging | `MessageChannel`, `window.postMessage` to the same window | No messages between windows or frames; no `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
 | Animation and matrices | `Element.animate`, `DOMMatrix` | Animations finish at once; `DOMMatrix` arithmetic is approximate |
@@ -544,27 +544,27 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 
 ### Script tests (testharness.js)
 
-`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. It serves files only, so tests needing wptserve's Python handlers, substitutions, HTTPS or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (291335/443423 in all; 1848 of 5561 files pass completely), at WPT commit 632168c8:
+`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. It serves files only, so tests needing wptserve's Python handlers, substitutions, HTTPS or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (459158/484579 in all; 1805 of 5561 files pass completely), at WPT commit 632168c8:
 
 | WPT directory | Subtests passing |
 |---|---:|
-| `dom` | 31710/40844 |
-| `html/dom` | 32701/34867 |
+| `dom` | 32324/37164 |
+| `html/dom` | 32702/34867 |
 | `html/webappapis` | 591/1183 |
-| `html/semantics` | 11784/19178 |
-| `url` | 8654/10690 |
-| `encoding` | 172140/291969 |
+| `html/semantics` | 11848/19178 |
+| `url` | 8879/10690 |
+| `encoding` | 336277/336701 |
 | `selection` | 28544/29007 |
-| `custom-elements` | 2626/4648 |
-| `fetch/api` | 677/2252 |
+| `custom-elements` | 2912/4648 |
+| `fetch/api` | 878/2264 |
 | `shadow-dom` | 513/1121 |
-| `FileAPI` | 441/643 |
+| `FileAPI` | 449/643 |
 | `domparsing` | 379/2742 |
 | `webidl` | 209/339 |
-| `xhr` | 156/1236 |
+| `xhr` | 164/1246 |
 | `js` | 112/142 |
-| `webstorage` | 59/1292 |
-| `streams` | 22/1220 |
+| `webstorage` | 1229/1292 |
+| `streams` | 1131/1302 |
 | `hr-time` | 10/21 |
 | `console` | 7/29 |
 
