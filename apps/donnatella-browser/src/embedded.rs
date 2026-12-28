@@ -44,6 +44,13 @@ pub(crate) struct LiveHop {
 }
 
 impl LiveHop {
+    pub(crate) fn from_presented(doc: &Document, node: NodeId, child: &EmbeddedDocument) -> Option<Self> {
+        let kind = EmbeddedKind::of(doc, node)?;
+        let revision = kind.revision(doc, node);
+        let hop = Self { node, kind, revision, token: child.document_token.clone() };
+        (child.runtime.is_some() && child.owner_resource == Some((kind, revision)) && hop.matches(doc)).then_some(hop)
+    }
+
     pub(crate) fn matches(&self, doc: &Document) -> bool {
         doc.is_live_node(self.node) && doc.is_connected(self.node)
             && EmbeddedKind::of(doc, self.node) == Some(self.kind)
@@ -116,6 +123,63 @@ pub(crate) fn live_nested_map_preview(
         allowed_from(&child.security_url, &url).then_some(url)
     })();
     Some(preview)
+}
+
+/// Map-area focus targets in live descendant scopes, in document/tab order.
+pub(crate) fn live_nested_map_targets(
+    doc: &Document, tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>,
+) -> Vec<(Vec<LiveHop>, NodeId, crate::link_focus::Rect)> {
+    let mut groups = Vec::new();
+    for node in doc.get_elements_by_tag_name("*") {
+        let Some(child) = nested.get(&node) else { continue };
+        if !crate::image_map::allows_focus(doc, node) { continue; }
+        let Some(hop) = LiveHop::from_presented(doc, node, child) else { continue };
+        let Some([left, top, width, height]) = nested_iframe_bounds(&tree.root, node) else { continue };
+        if width <= 0. || height <= 0. || child.image.width == 0 || child.image.height == 0 { continue; }
+        let mut inner = child.map_focus_targets();
+        for (path, _, rect) in &mut inner {
+            path.insert(0, hop.clone());
+            rect.0 = left + (rect.0 - child.offset[0]) * width / f64::from(child.image.width);
+            rect.1 = top + (rect.1 - child.offset[1]) * height / f64::from(child.image.height);
+            rect.2 *= width / f64::from(child.image.width);
+            rect.3 *= height / f64::from(child.image.height);
+        }
+        let index = doc.get_attribute(node, "tabindex").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+        if index >= 0 { groups.push((index == 0, index, inner)); }
+    }
+    groups.sort_by_key(|(ordinary, index, _)| (*ordinary, *index));
+    groups.into_iter().flat_map(|(_, _, inner)| inner).collect()
+}
+
+impl EmbeddedDocument {
+    fn map_focus_targets(&self) -> Vec<(Vec<LiveHop>, NodeId, crate::link_focus::Rect)> {
+        let mut ordered = Vec::new();
+        let targets = crate::frames::child_focus_targets(&self.document, &self.tree);
+        let mut nested = live_nested_map_targets(&self.document, &self.tree, &self.nested);
+        for node in self.document.get_elements_by_tag_name("*") {
+            if let Some(target) = targets.iter().find(|target| target.node == node) {
+                let mapped = self.document.get_elements_by_tag_name("*").into_iter().any(|image| {
+                    crate::image_map::allows_focus(&self.document, image)
+                        && crate::image_map::image_box(&self.document, &self.tree.root, image).is_some()
+                        && crate::image_map::area_href(&self.document, image, node).is_some()
+                });
+                if mapped {
+                    if let Some(&rect) = target.rects.first() {
+                        let index = self.document.get_attribute(node, "tabindex").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+                        if index >= 0 { ordered.push((index == 0, index, (Vec::new(), node, rect))); }
+                    }
+                }
+            }
+            let mut selected = Vec::new();
+            nested.retain(|entry| {
+                if entry.0.first().is_some_and(|hop| hop.node == node) { selected.push(entry.clone()); false } else { true }
+            });
+            let index = self.document.get_attribute(node, "tabindex").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+            if index >= 0 { for item in selected { ordered.push((index == 0, index, item)); } }
+        }
+        ordered.sort_by_key(|(ordinary, index, _)| (*ordinary, *index));
+        ordered.into_iter().map(|(_, _, item)| item).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1859,7 +1923,7 @@ mod tests {
         let fetch = |url: &str| {
             let body = match url {
                 "https://example.test/outer" => "<style>html,body{margin:0}object{display:block}</style><object id=o data='/leaf' width=80 height=60></object>",
-                "https://example.test/leaf" => "<style>html,body{margin:0}img{display:block;border:5px solid black}</style><div style='height:20px'></div><map name=m><area id=a shape=rect coords='0,0,20,20' href='next'></map><img id=i width=60 height=40 usemap='#m'>",
+                "https://example.test/leaf" => "<style>html,body{margin:0}img{display:block;border:5px solid black}</style><div style='height:20px'></div><map name=m><area id=a shape=rect coords='0,0,20,20' href='next'><area id=b tabindex=2 shape=rect coords='30,0,45,20' href='other'></map><img id=i width=60 height=40 usemap='#m'>",
                 _ => panic!("unexpected request {url}"),
             };
             Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.as_bytes().into(), refresh_header: None, default_style: None })
@@ -1880,6 +1944,14 @@ mod tests {
                      y + (rect.1 + 10. - leaf.offset[1]) * h / f64::from(leaf.image.height)];
         assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point),
                    Some(Some("https://example.test/next".into())));
+        let targets = live_nested_map_targets(&outer.document, &outer.tree, &outer.nested);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].1, outer.nested[&object].document.get_element_by_id("b").unwrap(),
+            "positive tabindex precedes ordinary regions");
+        assert_eq!(targets[1].0[0].node, object);
+        assert_eq!(targets[1].1, area);
+        assert!((targets[1].2.1 - (y + (rect.1 - 10.) * h / f64::from(outer.nested[&object].image.height))).abs() < 0.01,
+            "focus geometry must account for the child viewport offset");
         outer.nested.get_mut(&object).unwrap().document.set_attribute(area, "href", "file:///tmp/private");
         assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point), Some(None));
         outer.nested.get_mut(&object).unwrap().document.set_attribute(area, "href", "/next");
@@ -1891,6 +1963,8 @@ mod tests {
         outer.document.set_attribute(object, "data", "/replacement");
         assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point), Some(None),
                    "the old bitmap must not expose links after its owner changes source");
+        assert!(live_nested_map_targets(&outer.document, &outer.tree, &outer.nested).is_empty(),
+            "the old bitmap must not expose focus targets after its owner changes source");
     }
 
     #[test]

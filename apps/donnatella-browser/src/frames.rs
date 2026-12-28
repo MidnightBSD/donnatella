@@ -550,9 +550,16 @@ pub(crate) struct NestedFragment {
 }
 
 /// Visible fragments of a sequentially focusable child element.
+#[derive(Clone)]
 pub(crate) struct ChildFocusTarget {
-    node: NodeId,
-    rects: Vec<crate::link_focus::Rect>,
+    pub(crate) node: NodeId,
+    pub(crate) rects: Vec<crate::link_focus::Rect>,
+}
+
+#[derive(Clone)]
+pub(crate) enum FrameTabTarget {
+    Direct { node: NodeId, rect: crate::link_focus::Rect },
+    NestedMap { path: Vec<crate::embedded::LiveHop>, node: NodeId, rect: crate::link_focus::Rect },
 }
 
 pub(crate) fn form_control(doc: &Document, node: NodeId) -> bool {
@@ -1200,6 +1207,29 @@ pub(crate) struct FormPaint {
 }
 
 impl FrameContent {
+    pub(crate) fn tab_targets(&self) -> Vec<FrameTabTarget> {
+        let mut ordered = Vec::new();
+        let mut nested = crate::embedded::live_nested_map_targets(&self.document, &self.tree, &self.nested);
+        for node in self.document.get_elements_by_tag_name("*") {
+            let index = self.document.get_attribute(node, "tabindex").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+            if index < 0 { continue; }
+            if let Some(target) = self.targets.iter().find(|target| target.node == node) {
+                if let Some(&rect) = target.rects.first() {
+                    ordered.push((index == 0, index, FrameTabTarget::Direct { node, rect }));
+                }
+            }
+            let mut selected = Vec::new();
+            nested.retain(|entry| {
+                if entry.0.first().is_some_and(|hop| hop.node == node) { selected.push(entry.clone()); false } else { true }
+            });
+            for (path, node, rect) in selected {
+                ordered.push((index == 0, index, FrameTabTarget::NestedMap { path, node, rect }));
+            }
+        }
+        ordered.sort_by_key(|(ordinary, index, _)| (*ordinary, *index));
+        ordered.into_iter().map(|(_, _, target)| target).collect()
+    }
+
     pub(crate) fn contains(&self, x: f64, y: f64) -> bool {
         let [left, top, width, height] = self.slot.bounds;
         x >= left && x < left + width && y >= top && y < top + height

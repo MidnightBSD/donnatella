@@ -218,12 +218,12 @@ Gaps:
 ### Image maps
 
 - Client-side `usemap` on images (rect, circle, poly, default), hover preview, click, Tab/Enter; clicks dispatch to the matched `area` (also without `href`) and cancellation is honored; server-side `ismap` (in child documents too). HTML 4 / XHTML also support `usemap` on image objects, with shaped links in block content. HTML5 ignores `usemap` on `object`.
-- Maps work in iframes, frames, objects and retained nested object/embed documents. Live nested hover previews use the leaf document's viewport, base URL and navigation restrictions.
+- Maps work in iframes, frames, objects and retained nested object/embed documents. Live nested hover previews use the leaf document's viewport, base URL and navigation restrictions. Tab and Shift+Tab reach nested map regions, with Enter dispatched to the focused region.
 
 Gaps:
 
 - Focus outlines use the bounding rectangle, also for circles and polygons.
-- Tab navigation does not traverse nested image-map regions.
+- Nested focus traversal covers map regions; other controls inside nested object/embed documents are not included. Nested viewport scrolling is not automatically adjusted when focusing an offscreen region.
 
 ## Audio and video
 

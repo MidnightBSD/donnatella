@@ -5125,25 +5125,94 @@ fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[
     if state.presented != state.generation {
         return None;
     }
+    if let Some(nested) = page.nested_focus.as_ref().filter(|nested| nested.map_area && nested.target.outer.source == focus) {
+        let frame = state.child(focus.node())?;
+        if !state.child_was_presented(frame) || !Arc::ptr_eq(&frame.document_token, &nested.target.outer.token) { return None; }
+        let rect = frame.tab_targets().into_iter().find_map(|target| match target {
+            frames::FrameTabTarget::NestedMap { path, node, rect }
+                if node == nested.node && path.len() == nested.target.path.len()
+                    && path.iter().zip(&nested.target.path).all(|(a, b)| a.node == b.node && Arc::ptr_eq(&a.token, &b.token)) => Some(rect),
+            _ => None,
+        })?;
+        let [left, top, width, height] = frame.slot.bounds;
+        let sx = width / f64::from(frame.image.width);
+        let sy = height / f64::from(frame.image.height);
+        return Some((frame.slot.bounds, vec![[left + (rect.0 - frame.offset[0]) * sx,
+            top + (rect.1 - frame.offset[1]) * sy, rect.2 * sx, rect.3 * sy]]));
+    }
     state.focus_rects(focus.node())
 }
 
 fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) -> bool {
+    let selected = {
+        let page = tab.page.borrow();
+        let state = page.child_frames(focus).lock().unwrap();
+        if state.presented != state.generation { return true; }
+        let Some(frame) = state.child(focus.node()).filter(|frame| state.child_was_presented(frame)) else { return false };
+        let targets = frame.tab_targets();
+        let current = targets.iter().position(|target| match target {
+            frames::FrameTabTarget::Direct { node, .. } => page.nested_focus.is_none()
+                && state.focused_node(focus.node()) == Some(*node),
+            frames::FrameTabTarget::NestedMap { path, node, .. } => page.nested_focus.as_ref().is_some_and(|current| {
+                current.node == *node && current.target.outer.source == focus
+                    && current.target.path.len() == path.len()
+                    && current.target.path.iter().zip(path).all(|(a,b)| a.node == b.node && Arc::ptr_eq(&a.token, &b.token))
+            }),
+        });
+        let index = match (current, backward) {
+            (Some(index), true) => index.checked_sub(1),
+            (Some(index), false) => Some(index + 1),
+            (None, true) => targets.len().checked_sub(1),
+            (None, false) => Some(0),
+        };
+        index.and_then(|index| targets.get(index).cloned())
+    };
+    let Some(selected) = selected else {
+        clear_nested_focus(&tab.page);
+        return false;
+    };
+    // A delayed pointer result must not restore an earlier focus after Tab.
+    tab.page.borrow_mut().pointer_sequence += 1;
+    let (target, rect) = match selected {
+        frames::FrameTabTarget::Direct { node, rect } => {
+            clear_nested_focus(&tab.page);
+            let page = tab.page.borrow();
+            let mut state = page.child_frames(focus).lock().unwrap();
+            state.select_element(focus.node(), node);
+            (None, rect)
+        }
+        frames::FrameTabTarget::NestedMap { path, node, rect } => {
+            clear_nested_focus(&tab.page);
+            offer_child_interaction(&tab.page, focus, |_, _| Some(child_events::Action::Focus(None)));
+            let Some((host, outer_resource)) = with_document(&tab.page, |doc| {
+                let owner = focus.node();
+                Some((frames::InlineTarget::from_document(doc, owner)?,
+                    embedded::EmbeddedKind::of(doc, owner).map(|kind| kind.revision(doc, owner))))
+            }).flatten() else { return true };
+            let page = tab.page.borrow();
+            let mut state = page.child_frames(focus).lock().unwrap();
+            let Some(frame) = state.child(focus.node()).filter(|frame| state.child_was_presented(frame)) else { return true };
+            let target = child_events::NestedTarget { outer: child_events::Target {
+                source: focus, host, token: frame.document_token.clone(),
+            }, outer_resource, path };
+            state.clear_element_focus();
+            (Some((target, node)), rect)
+        }
+    };
     let surfaces = {
         let page = tab.page.borrow();
         let mut state = page.child_frames(focus).lock().unwrap();
-        if state.presented != state.generation {
-            return true;
-        }
-        let Some(rect) = state.advance_element_focus(focus.node(), backward) else { return false };
         frame_scroll::repaint(&mut state, focus.node(), frame_scroll::Motion::Reveal(rect))
     };
-    offer_child_interaction(&tab.page, focus, |state, _| {
-        Some(child_events::Action::Focus(state.focused_node(focus.node())))
-    });
-    if !show_frame_repaint(&tab.webview, surfaces) {
-        tab.webview.queue_draw();
+    if let Some((target, node)) = target {
+        tab.page.borrow_mut().nested_focus = Some(child_events::NestedFocus { target: target.clone(), node, map_area: true });
+        send_nested_input(&tab.page, target, child_events::Action::Focus(Some(node)), None);
+    } else {
+        offer_child_interaction(&tab.page, focus, |state, _| {
+            Some(child_events::Action::Focus(state.focused_node(focus.node())))
+        });
     }
+    if !show_frame_repaint(&tab.webview, surfaces) { tab.webview.queue_draw(); }
     true
 }
 
@@ -5373,7 +5442,7 @@ fn record_nested_focus(
     if page.pointer_sequence != pointer || page.frame_focus != Some(target.outer.source) {
         return;
     }
-    page.nested_focus = focus.map(|node| child_events::NestedFocus { target, node });
+    page.nested_focus = focus.map(|node| child_events::NestedFocus { target, node, map_area: false });
 }
 
 fn with_nested_picker<R>(
@@ -5538,6 +5607,12 @@ fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: b
         if !Arc::ptr_eq(&frame.document_token, &focus.target.outer.token) || !frames.child_was_presented(frame) {
             return false;
         }
+        if focus.map_area && !frame.tab_targets().iter().any(|target| match target {
+            frames::FrameTabTarget::NestedMap { path, node, .. } => *node == focus.node
+                && path.len() == focus.target.path.len()
+                && path.iter().zip(&focus.target.path).all(|(a, b)| a.node == b.node && Arc::ptr_eq(&a.token, &b.token)),
+            _ => false,
+        }) { return false; }
         let Some((leaf, _)) = frame.live_leaf_at(&focus.target.path, None) else { return false; };
         let doc = &leaf.document;
         if !doc.is_live_node(focus.node) || !doc.is_connected(focus.node)

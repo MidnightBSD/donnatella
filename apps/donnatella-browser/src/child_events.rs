@@ -34,6 +34,7 @@ pub(crate) struct NestedTarget {
 pub(crate) struct NestedFocus {
     pub target: NestedTarget,
     pub node: NodeId,
+    pub map_area: bool,
 }
 
 pub(crate) enum NestedPicker {
@@ -381,11 +382,21 @@ impl State {
     }
 
     fn focus(&mut self, engine: &mut JsEngine, node: Option<NodeId>) {
-        self.forms.focus = {
+        {
             let doc = engine.host.doc.borrow();
-            node.filter(|&node| interactive(&doc, node) && !is_disabled(&doc, node))
-                .map(|node| node_path(&doc, node))
-        };
+            let node = node.filter(|&node| interactive(&doc, node) && !is_disabled(&doc, node));
+            let image = node.filter(|&node| doc.is_html_element(node, "area"))
+                .and_then(|area| doc.get_elements_by_tag_name("*").into_iter().find(|&image| {
+                    crate::image_map::allows_focus(&doc, image)
+                        && crate::image_map::area_href(&doc, image, area).is_some()
+                }));
+            if let (Some(area), Some(image)) = (node, image) {
+                self.forms.focus_map_area(&doc, area, image);
+            } else {
+                self.forms.focus = node.map(|node| node_path(&doc, node));
+                self.forms.map_image = None;
+            }
+        }
         self.live.apply_child(engine, &self.forms);
     }
 
@@ -703,6 +714,20 @@ mod tests {
         assert_eq!(engine.host.doc.borrow().get_attribute(link, "href"), Some("/new"));
         engine.eval("document.getElementById('image').onclick = () => document.getElementById('image').removeAttribute('ismap')").unwrap();
         assert!(matches!(state.interact(&mut engine, click()).effect, Effect::Link(node) if node == image));
+    }
+
+    #[test]
+    fn keyboard_focus_on_map_area_tracks_its_associated_image() {
+        let doc = donnatella_html::parse("<map name=m><area id=a href='/next'></map><img id=i usemap='#m'>");
+        let area = doc.get_element_by_id("a").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        engine.eval("var focused = 0; document.getElementById('a').addEventListener('focus', () => focused++)").unwrap();
+        state.interact(&mut engine, Action::Focus(Some(area)));
+        assert!(engine.eval("focused === 1").unwrap().to_boolean());
+        assert_eq!(state.forms.focus_target(&engine.host.doc.borrow()), Some(area));
+        engine.eval("document.getElementById('i').removeAttribute('usemap')").unwrap();
+        assert_eq!(state.forms.focus_target(&engine.host.doc.borrow()), None);
     }
 
     #[test]
