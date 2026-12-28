@@ -277,6 +277,23 @@ fn cascade_specificity_and_order() {
 }
 
 #[test]
+fn outline_shorthand_cascades_with_longhands_and_keeps_its_offset() {
+    let d = doc("<div><p style='outline-style: inherit'></p></div>");
+    let styles = compute_styles(&d, "
+        div { outline: green thick solid; outline-offset: -2px; outline-width: 4px }
+        p { outline: dashed blue; outline: hidden red; outline-offset: 10% }
+    ");
+    let div = &styles[&d.get_elements_by_tag_name("div")[0]];
+    assert_eq!(div.get("outline-width"), Some("4px"));
+    assert_eq!(div.get("outline-offset"), Some("-2px"));
+    let p = &styles[&d.get_elements_by_tag_name("p")[0]];
+    assert_eq!(p.get("outline-style"), Some("solid"));
+    assert_eq!(p.get("outline-width"), Some("3px"));
+    assert_eq!(p.get("outline-color"), Some("blue"));
+    assert_eq!(p.get("outline-offset"), None);
+}
+
+#[test]
 fn cascade_important_beats_inline() {
     let d = doc(r#"<p style="color: red">hi</p>"#);
     let p = d.get_elements_by_tag_name("p")[0];

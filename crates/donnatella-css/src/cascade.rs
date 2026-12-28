@@ -1171,7 +1171,8 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
     winning_declarations(matched, None).into_iter().filter_map(|(name, winner)| {
         match winner {
             Some(winner) => Some((name.into(), tokens_to_string(&winner.decl.value))),
-            None => borders::initial(name).map(|value| (name.into(), value.into())),
+            None => borders::initial(name).or_else(|| borders::outline_initial(name))
+                .map(|value| (name.into(), value.into())),
         }
     }).collect()
 }
@@ -1314,6 +1315,7 @@ fn has_origin_rank(name: &str) -> bool {
         || name.starts_with("padding")
         || name.starts_with("grid-")
         || borders::initial(name).is_some()
+        || borders::outline_initial(name).is_some()
         || LONGHANDS.iter().any(|(property, _)| name == *property)
 }
 
@@ -1345,6 +1347,8 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
             ("margin", Token::Number(0.0)),
             ("padding", Token::Number(0.0)),
             ("border", Token::Ident("initial".into())),
+            ("outline", Token::Ident("initial".into())),
+            ("outline-offset", Token::Ident("initial".into())),
             ("min-width", Token::Ident("auto".into())),
             ("object-fit", Token::Ident("initial".into())),
             ("object-position", Token::Ident("initial".into())),
@@ -1440,6 +1444,8 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     }
     if declaration.name.starts_with("border") {
         borders::cascade_declarations(declaration)
+    } else if declaration.name == "outline" || borders::outline_initial(&declaration.name).is_some() {
+        borders::outline_declarations(declaration)
     } else {
         lists::cascade_declarations(declaration)
     }
@@ -1853,7 +1859,8 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
     // The rest have no table of initial values: without a value the property
     // has its initial one, or is inherited in the next step.
     style.props.retain(|name, value| {
-        if !value.eq_ignore_ascii_case("inherit") || borders::initial(name).is_some() || name == "font" {
+        if !value.eq_ignore_ascii_case("inherit") || borders::initial(name).is_some()
+            || borders::outline_initial(name).is_some() || name == "font" {
             return true;
         }
         match parent.and_then(|parent| parent.get(name)) {
@@ -1872,7 +1879,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
         style.props.insert("ruby-align".into(), resolved);
     }
     for (name, value) in &mut style.props {
-        let Some(initial) = borders::initial(name) else { continue };
+        let Some(initial) = borders::initial(name).or_else(|| borders::outline_initial(name)) else { continue };
         let resolved = match value.to_ascii_lowercase().as_str() {
             "initial" | "unset" => initial,
             "inherit" => parent.and_then(|parent| parent.get(name)).unwrap_or(initial),

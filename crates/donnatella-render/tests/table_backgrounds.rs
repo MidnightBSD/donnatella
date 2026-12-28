@@ -73,6 +73,31 @@ fn rectangular_ridge_borders_reverse_shading_across_each_side() {
 }
 
 #[test]
+fn table_row_group_outline_uses_visible_tracks_without_changing_layout() {
+    let doc = donnatella_html::parse("<table id=t><tbody><tr class=first><td></td></tr><tr><td id=c></td></tr></tbody></table>");
+    for axis in [
+        ".first { visibility: collapse }",
+        "table { writing-mode: vertical-rl } .first { display: none }",
+    ] {
+        let css = format!("body {{ margin: 20px }} table {{ border-spacing: 10px; background: red }} td {{ padding: 0; width: 40px; height: 50px; background: lime }} {axis}");
+        let baseline = donnatella_layout::build_and_layout(&doc, &css, 280.0, &MockMetrics);
+        let tree = donnatella_layout::build_and_layout(
+            &doc, &(css + "tbody { outline: 6px solid lime }"), 280.0, &MockMetrics,
+        );
+        let table_rect = |tree: &BoxTree| {
+            let b = cell(&doc, tree, "t");
+            [b.x, b.y, b.width, b.height]
+        };
+        assert_eq!(table_rect(&baseline), table_rect(&tree));
+        let td = cell(&doc, &tree, "c");
+        let mid = td.x + td.width / 2.0;
+        let mut surface = image(&tree);
+        assert_eq!(pixel(&mut surface, mid, td.y - 2.0), [0, 255, 0]);
+        assert_eq!(pixel(&mut surface, mid, td.y - 8.0), [255, 0, 0]);
+    }
+}
+
+#[test]
 fn table_color_layers_stack_through_transparent_cells_and_leave_gaps() {
     let doc = donnatella_html::parse(
         "<table><colgroup class=group><col class=column><col></colgroup><colgroup><col></colgroup>

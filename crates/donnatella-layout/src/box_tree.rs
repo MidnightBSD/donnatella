@@ -673,6 +673,28 @@ impl BorderStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum OutlineOffset {
+    Length(Length),
+    Inset,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Outline {
+    pub width: Length,
+    pub offset: OutlineOffset,
+    pub style: BorderStyle,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TableGroupOutline {
+    pub rect: [f64; 4],
+    pub outline: Outline,
+    pub em: f64,
+    pub opacity: f64,
+}
+
 /// Alignment for table cells and inline images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VAlign {
@@ -993,6 +1015,7 @@ pub struct ResolvedProps {
     pub border_color: [Color; 4],
     /// per-side border styles: [top, right, bottom, left]
     pub border_style: [BorderStyle; 4],
+    pub outline: Option<Box<Outline>>,
     /// `background-image` url + repeat mode (painted over background-color)
     pub background_image: Option<(String, BgRepeat)>,
     pub background_gradient: Option<(std::sync::Arc<[donnatella_css::Token]>, BgRepeat)>,
@@ -1147,6 +1170,7 @@ impl Default for ResolvedProps {
             max_height: None,
             border_color: [Color::BLACK; 4],
             border_style: [BorderStyle::None; 4],
+            outline: None,
             background_image: None,
             background_gradient: None,
             background_position: [Length::Percent(0.0); 2],
@@ -1548,6 +1572,8 @@ pub struct BoxNode {
     pub(crate) table_columns: Vec<TableColumnStyle>,
     /// Solid-color backgrounds beneath the cells of a laid-out table.
     pub table_cell_backgrounds: Vec<TableCellBackground>,
+    /// Outlines of row groups flattened into this table's row children.
+    pub table_group_outlines: Option<Box<[TableGroupOutline]>>,
     /// Painted table grid [x, y, width, height] relative to the wrapper box.
     /// Captions are siblings of this grid inside the wrapper.
     pub table_grid_rect: Option<[f64; 4]>,
@@ -1705,6 +1731,7 @@ impl BoxNode {
             table_block_align: None,
             table_columns: Vec::new(),
             table_cell_backgrounds: Vec::new(),
+            table_group_outlines: None,
             table_grid_rect: None,
             table_paints_row_color: false,
             col_widths: Vec::new(),
@@ -2396,6 +2423,31 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .and_then(|v| parse_color(&Tokenizer::tokenize(v)))
         .unwrap_or(parent_color);
     let bc_default = bc.unwrap_or(p.color);
+    p.outline = get("outline-style").and_then(|style| {
+        let auto = style.eq_ignore_ascii_case("auto");
+        let outline_style = if auto { BorderStyle::Solid } else { BorderStyle::parse(style) };
+        if matches!(outline_style, BorderStyle::None | BorderStyle::Hidden) {
+            return None;
+        }
+        let length = |name| get(name).and_then(|value| parse_length_raw(&Tokenizer::tokenize(value)));
+        let offset = if get("outline-offset").is_some_and(|value| value.eq_ignore_ascii_case("inset")) {
+            OutlineOffset::Inset
+        } else {
+            OutlineOffset::Length(length("outline-offset").unwrap_or(Length::Px(0.0)))
+        };
+        let accent = || get("accent-color").and_then(|value| parse_color(&Tokenizer::tokenize(value)));
+        let color = match get("outline-color") {
+            Some(value) if !value.eq_ignore_ascii_case("auto") => parse_color(&Tokenizer::tokenize(value)),
+            _ if auto => accent(),
+            _ => None,
+        };
+        Some(Box::new(Outline {
+            width: length("outline-width").unwrap_or(Length::Px(3.0)),
+            offset,
+            style: outline_style,
+            color: color.unwrap_or(p.color),
+        }))
+    });
     p.border_color = ident4_opt(style, "border-color")
         .map(|colors| colors.map(|value| {
             if value.eq_ignore_ascii_case("currentcolor") {

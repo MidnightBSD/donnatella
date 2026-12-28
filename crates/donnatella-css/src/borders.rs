@@ -38,6 +38,7 @@ const LOGICAL_FAMILIES: [[&str; 3]; 2] = [
     ["border-inline-width", "border-inline-style", "border-inline-color"],
 ];
 const INITIAL: [&str; 3] = ["3px", "none", "currentcolor"];
+const OUTLINE: [&str; 3] = ["outline-width", "outline-style", "outline-color"];
 
 pub(crate) fn logical_longhand(name: &str) -> Option<(usize, usize)> {
     if !name.starts_with("border-block-") && !name.starts_with("border-inline-") {
@@ -118,15 +119,15 @@ fn color(value: &[Token]) -> Option<Vec<Token>> {
     .then(|| value.to_vec())
 }
 
-fn border_value(parts: &[&[Token]]) -> Option<[Vec<Token>; 3]> {
+fn stroke_value(parts: &[&[Token]], outline: bool) -> Option<[Vec<Token>; 3]> {
     let mut values = [None, None, None];
     for part in parts {
         let (index, value) = if let Some(value) = width(part) {
             (0, value)
-        } else if let Some(value) = style(part) {
+        } else if let Some(value) = if outline { outline_style(part) } else { style(part) } {
             (1, value)
         } else {
-            (2, color(part)?)
+            (2, if outline { outline_color(part)? } else { color(part)? })
         };
         if values[index].replace(value).is_some() {
             return None;
@@ -136,8 +137,72 @@ fn border_value(parts: &[&[Token]]) -> Option<[Vec<Token>; 3]> {
     Some([
         width.unwrap_or_else(|| vec![Token::Dimension(3.0, "px".into())]),
         style.unwrap_or_else(|| vec![Token::Ident(INITIAL[1].into())]),
-        color.unwrap_or_else(|| vec![Token::Ident(INITIAL[2].into())]),
+        color.unwrap_or_else(|| vec![Token::Ident(if outline { "auto" } else { INITIAL[2] }.into())]),
     ])
+}
+
+pub(crate) fn outline_initial(name: &str) -> Option<&'static str> {
+    match name {
+        "outline-color" => Some("auto"),
+        "outline-offset" => Some("0px"),
+        _ => OUTLINE.iter().position(|part| *part == name).map(|part| INITIAL[part]),
+    }
+}
+
+fn outline_style(value: &[Token]) -> Option<Vec<Token>> {
+    match value {
+        [Token::Ident(value)] if value.eq_ignore_ascii_case("auto") => Some(vec![Token::Ident("auto".into())]),
+        [Token::Ident(value)] if value.eq_ignore_ascii_case("hidden") => None,
+        _ => style(value),
+    }
+}
+
+fn outline_color(value: &[Token]) -> Option<Vec<Token>> {
+    if matches!(value, [Token::Ident(value)] if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("invert")) {
+        return Some(value.to_vec());
+    }
+    color(value)
+}
+
+pub(crate) fn outline_declarations(decl: Declaration) -> Vec<Declaration> {
+    let Some(ranges) = top_level_components(&decl.value) else { return Vec::new() };
+    let parts: Vec<_> = ranges.into_iter().map(|range| &decl.value[range]).collect();
+    let wide = matches!(parts.as_slice(), [[Token::Ident(value)]] if css_wide(&value.to_ascii_lowercase()));
+    let make = |name: &str, value: Vec<Token>| Declaration { name: name.into(), value, important: decl.important };
+    if decl.name == "outline" {
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let values = if wide {
+            std::array::from_fn(|_| parts[0].to_vec())
+        } else {
+            let Some(values) = stroke_value(&parts, true) else { return Vec::new() };
+            values
+        };
+        return std::iter::once(decl.clone())
+            .chain(OUTLINE.into_iter().zip(values).map(|(name, value)| make(name, value)))
+            .collect();
+    }
+    let [value] = parts.as_slice() else { return Vec::new() };
+    if wide {
+        return vec![decl];
+    }
+    let value = match decl.name.as_str() {
+        "outline-width" => width(value),
+        "outline-style" => outline_style(value),
+        "outline-color" => outline_color(value),
+        "outline-offset" => {
+            if matches!(value, [Token::Ident(value)] if value.eq_ignore_ascii_case("inset")) {
+                Some(vec![Token::Ident("inset".into())])
+            } else {
+                parse_length_raw(value)
+                    .filter(|length| *length != crate::Length::Auto && !length.has_percent())
+                    .map(|_| value.to_vec())
+            }
+        }
+        _ => return vec![decl],
+    };
+    value.map(|value| make(&decl.name, value)).into_iter().collect()
 }
 
 fn expand(decl: &Declaration) -> Option<Vec<Declaration>> {
@@ -206,7 +271,7 @@ fn expand(decl: &Declaration) -> Option<Vec<Declaration>> {
         let values = if wide {
             std::array::from_fn(|_| parts[0].to_vec())
         } else {
-            border_value(&parts)?
+            stroke_value(&parts, false)?
         };
         let longhands = match name {
             "border" => &SIDE_LONGHANDS[..],

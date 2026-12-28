@@ -4067,6 +4067,7 @@ fn layout_table_f(
     cb: Cb,
 ) -> f64 {
     b.table_cell_backgrounds.clear();
+    b.table_group_outlines = None;
     b.table_grid_rect = None;
     b.collapsed_borders.clear();
     CollapsedGrid::restore(b);
@@ -5027,6 +5028,17 @@ fn layout_table_f(
     b.table_cell_backgrounds = table_cell_backgrounds(
         b, &mut rows, &placements, &column_tracks, &row_tracks, content_x,
     );
+    b.table_group_outlines = table_group_outlines(&rows, &groups, |group| {
+        if row_tracks.removed[group.clone()].iter().all(|&removed| removed)
+            || column_tracks.removed.iter().all(|&removed| removed)
+        {
+            return None;
+        }
+        Some([
+            content_x - b.x, rows[group.start].y - b.y,
+            column_tracks.extent(0..ncols), row_tracks.extent(group.clone()),
+        ])
+    });
     b.children = cap_top;
     b.children.extend(rows);
     b.children.extend(side);
@@ -5392,8 +5404,33 @@ fn layout_vertical_measured_grid(
             &physical_widths, &physical_heights, origin[0] - table.x, origin[1] - table.y,
         );
     }
+    table.table_group_outlines = table_group_outlines(&rows, &groups, |group| {
+        let first = &rows[group.start];
+        let last = &rows[group.end - 1];
+        let left = first.x.min(last.x);
+        let right = (first.x + first.width).max(last.x + last.width);
+        Some([left - table.x, first.y - table.y, right - left, first.height])
+    });
     table.children = rows;
     Some(margin[0] + height + margin[2])
+}
+
+fn table_group_outlines(
+    rows: &[BoxNode],
+    groups: &[std::ops::Range<usize>],
+    bounds: impl Fn(&std::ops::Range<usize>) -> Option<[f64; 4]>,
+) -> Option<Box<[crate::box_tree::TableGroupOutline]>> {
+    let outlines: Vec<_> = groups.iter().filter_map(|group| {
+        let props = &rows[group.start].table_row_group_style.as_ref()?.props;
+        let outline = *props.outline.as_deref()?;
+        if props.visibility != Visibility::Visible || props.opacity <= 0.0 {
+            return None;
+        }
+        Some(crate::box_tree::TableGroupOutline {
+            rect: bounds(group)?, outline, em: props.font.size_px, opacity: props.opacity,
+        })
+    }).collect();
+    (!outlines.is_empty()).then(|| outlines.into_boxed_slice())
 }
 
 /// Lower layers use their track bounds to position images. The starting

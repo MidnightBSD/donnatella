@@ -20,6 +20,7 @@
 
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{Color, FontSpec};
+use donnatella_layout::box_tree::{Outline, OutlineOffset};
 use donnatella_layout::{
     BorderStyle, BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps, Visibility,
 };
@@ -549,12 +550,14 @@ fn paint_box_content(
         }
         cr.push_group();
         paint_box_inner(cr, b, containing, images, metrics, true);
+        paint_outlines(cr, b);
         cr.pop_group_to_source();
         cr.paint_with_alpha(b.props.opacity);
         cr.restore().unwrap();
         return;
     }
     paint_box_inner(cr, b, containing, images, metrics, true);
+    paint_outlines(cr, b);
 }
 
 /// The vertical extent a subtree can paint in, with generous room for glyphs
@@ -565,7 +568,7 @@ fn ink_band(b: &BoxNode) -> Option<[f64; 2]> {
             return true;
         }
         // Collapsed borders straddle the table's edge.
-        if !b.collapsed_borders.is_empty() {
+        if !b.collapsed_borders.is_empty() || b.props.outline.is_some() || b.table_group_outlines.is_some() {
             return false;
         }
         let em = b.props.font.size_px;
@@ -586,6 +589,92 @@ fn ink_band(b: &BoxNode) -> Option<[f64; 2]> {
     let mut band = [f64::INFINITY, f64::NEG_INFINITY];
     (grow(b, &mut band) && band.iter().all(|edge| edge.is_finite()))
         .then(|| [band[0].floor(), band[1].ceil()])
+}
+
+fn paint_outlines(cr: &Context, b: &BoxNode) {
+    if b.props.visibility != Visibility::Visible {
+        return;
+    }
+    if let Some(groups) = b.table_group_outlines.as_deref() {
+        for group in groups {
+            let [x, y, width, height] = group.rect;
+            let mut outline = group.outline;
+            outline.color.a *= group.opacity;
+            paint_outline(cr, [b.x + x, b.y + y, width, height], &outline, group.em);
+        }
+    }
+    if !matches!(b.kind, BoxKind::TextRun | BoxKind::Marker) {
+        if let Some(outline) = b.props.outline.as_deref() {
+            paint_outline(cr, [b.x, b.y, b.width, b.height], outline, b.props.font.size_px);
+        }
+    }
+}
+
+fn paint_outline(cr: &Context, [x, y, width, height]: [f64; 4], outline: &Outline, em: f64) {
+    let w = outline.width.to_px(em, 16.0, None);
+    let offset = match outline.offset {
+        OutlineOffset::Length(offset) => offset.to_px(em, 16.0, None),
+        OutlineOffset::Inset => -w,
+    };
+    if !w.is_finite() || !offset.is_finite() || w <= 0.0 || outline.color.a <= 0.0 {
+        return;
+    }
+    let dx = offset.max(-width / 2.0);
+    let dy = offset.max(-height / 2.0);
+    let inner = [x - dx, y - dy, width + 2.0 * dx, height + 2.0 * dy];
+    cr.save().unwrap();
+    set_color(cr, outline.color);
+    let stroke = |distance: f64, line_width: f64| {
+        cr.rectangle(inner[0] - distance, inner[1] - distance,
+            inner[2] + 2.0 * distance, inner[3] + 2.0 * distance);
+        cr.set_line_width(line_width);
+        cr.stroke().unwrap();
+    };
+    match outline.style {
+        BorderStyle::Dashed => {
+            cr.set_dash(&[w * 3.0, w * 2.0], 0.0);
+            stroke(w / 2.0, w);
+        }
+        BorderStyle::Dotted => {
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_dash(&[0.0, w * 2.0], 0.0);
+            stroke(w / 2.0, w);
+        }
+        BorderStyle::Double if w >= 3.0 => {
+            stroke(w / 6.0, w / 3.0);
+            stroke(w * 5.0 / 6.0, w / 3.0);
+        }
+        BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge => {
+            let [left, top, width, height] = inner;
+            let right = left + width;
+            let bottom = top + height;
+            let outside = [[left - w, top - w], [right + w, top - w],
+                [right + w, bottom + w], [left - w, bottom + w]];
+            let inside = [[left, top], [right, top], [right, bottom], [left, bottom]];
+            let sides = [(left - w, top - w, width + 2.0 * w, w),
+                (right, top - w, w, height + 2.0 * w),
+                (left - w, bottom, width + 2.0 * w, w),
+                (left - w, top - w, w, height + 2.0 * w)];
+            for (side, rect) in sides.into_iter().enumerate() {
+                cr.save().unwrap();
+                let next = (side + 1) % 4;
+                cr.move_to(outside[side][0], outside[side][1]);
+                for [x, y] in [outside[next], inside[next], inside[side]] {
+                    cr.line_to(x, y);
+                }
+                cr.close_path();
+                cr.clip();
+                if outline.style == BorderStyle::Groove {
+                    paint_groove_side(cr, side, rect, outline.color);
+                } else {
+                    paint_relief_side(cr, outline.style, side, rect, outline.color);
+                }
+                cr.restore().unwrap();
+            }
+        }
+        _ => stroke(w / 2.0, w),
+    }
+    cr.restore().unwrap();
 }
 
 /// Rounded-rectangle path (corner radii: [tl, tr, br, bl]).
@@ -1369,7 +1458,10 @@ fn paint_box_inner(
         let grid_clip = clip_side_caption_grid(cr, b, child);
         let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
         if prepainted {
-            paint_transformed(cr, child, || paint_box_inner(cr, child, b.width, images, metrics, false));
+            paint_transformed(cr, child, || {
+                paint_box_inner(cr, child, b.width, images, metrics, false);
+                paint_outlines(cr, child);
+            });
         } else {
             paint_box(cr, child, b.width, images, metrics);
         }
