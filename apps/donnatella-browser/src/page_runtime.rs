@@ -721,6 +721,20 @@ mod tests {
     }
 
     #[test]
+    fn native_label_inside_modal_does_not_forward_to_inert_control() {
+        let mut engine = engine(
+            "<dialog id=d><label id=l for=c>Toggle</label></dialog><input id=c type=checkbox>",
+            "var seen = [], c = document.getElementById('c');
+             c.onclick = () => seen.push('control');
+             document.getElementById('l').onclick = () => seen.push('label');
+             document.getElementById('d').showModal();",
+        );
+        let activation = click(&engine, "l");
+        assert!(activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "[...seen, c.checked].join(',')"), "label,false");
+    }
+
+    #[test]
     fn native_checkable_click_pre_activates_and_rolls_back_when_canceled() {
         let mut page = engine(
             "<input id=c type=checkbox>",

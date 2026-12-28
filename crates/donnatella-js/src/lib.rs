@@ -1079,7 +1079,8 @@ impl JsEngine {
             let control = {
                 let doc = label.host.doc.borrow();
                 doc.labeled_control(label.node)
-                    .filter(|&node| doc.is_connected(node) && !doc.form_control_disabled(node))
+                    .filter(|&node| doc.is_connected(node) && doc.dialog_allows_interaction(node)
+                        && !doc.form_control_disabled(node))
             };
             if let Some(control) = control {
                 let control = bindings::ElCap::new(label.host.clone(), control);
