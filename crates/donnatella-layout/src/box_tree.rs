@@ -3416,6 +3416,10 @@ impl BoxNode {
     pub fn is_base_select_listbox(&self) -> bool {
         matches!(self.base_select_sizing, Some(BaseSelectSizing::Listbox { .. }))
     }
+
+    pub fn is_base_select_option(&self) -> bool {
+        matches!(self.base_select_sizing, Some(BaseSelectSizing::Option { .. }))
+    }
 }
 
 fn base_select_listbox_rows(doc: &Document, node: NodeId, style: &ComputedStyle) -> Option<usize> {
@@ -4100,6 +4104,7 @@ fn build_children_with(
                     b.focused = doc.has_attribute(child, "focused") && !doc.form_control_disabled(child);
                     Some(BaseSelectSizing::Listbox { rows, horizontal })
                 } else if list_option {
+                    b.focused = doc.has_attribute(child, "focused") && !doc.form_control_disabled(child);
                     Some(BaseSelectSizing::Option { horizontal })
                 } else if list_legend {
                     Some(BaseSelectSizing::Legend { horizontal })

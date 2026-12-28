@@ -43,6 +43,7 @@ mod nested_iframes;
 mod image_map;
 mod lazy_images;
 mod link_focus;
+mod listbox_input;
 mod accessibility;
 mod gauge_accessibility;
 mod embedded_gauge_accessibility;
@@ -519,7 +520,8 @@ fn build_ui(app: &Application) {
             }
             let (path, modal) = with_document(&tab.page, |doc| {
                 let state = tab.page.borrow();
-                let path = state.forms.focus_target(doc).map(|node| node_path(doc, node));
+                let target = state.forms.focus_target(doc).or_else(|| active_listbox(doc));
+                let path = target.map(|node| node_path(doc, node));
                 (path, doc.active_modal_dialog().is_some())
             }).unwrap_or_default();
             if offer_nested_key(&tab.page, key, shift, control) {
@@ -579,8 +581,13 @@ fn build_ui(app: &Application) {
                 path_to_node(doc, &path).is_some_and(|node| page_runtime::text_key_action(doc, node, key, shift, control).is_some())
             }).unwrap_or(false);
             if control && !text_key { return glib::Propagation::Proceed; }
+            let listbox_key = listbox_input::takes_key(key, control) && with_document(&tab.page, |doc| {
+                path_to_node(doc, &path).filter(|&node| doc.is_html_element(node, "select"))
+                    .and_then(|node| with_control_box(&tab.page, node, donnatella_layout::BoxNode::is_base_select_listbox))
+                    .unwrap_or(false)
+            }).unwrap_or(false);
             // the page sees the key first, and may cancel what it would do
-            let delivered = (text_key || has_default(key) && listens_for_keys(&tab.page, &path))
+            let delivered = (listbox_key || text_key || has_default(key) && listens_for_keys(&tab.page, &path))
                 && offer_to_page(&tab.page, Activation::KeyDown { path: path.clone(), key, shift, control });
             if delivered || !control && apply_key(&tab, &path, key, shift, &url_entry, &status) {
                 glib::Propagation::Stop
@@ -2787,6 +2794,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             devtools::console_inbox().lock().unwrap().push(m);
         }
         let mut live = LiveForms::default();
+        let mut listbox_keys = listbox_input::Keys::default();
         // fetched once per page, not on every keystroke
         let resources = RefCell::new(HashMap::<String, Option<Vec<u8>>>::new());
         let resource = |u: &str| {
@@ -2977,9 +2985,25 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                             _ => None,
                         };
-                        let activated = page_runtime::activate_at_with_outcome(&mut engine, &activation, input_time);
+                        let listbox_handled = if let Activation::KeyDown { path, key, shift, control } = &activation {
+                            let select = {
+                                let doc = engine.host.doc.borrow();
+                                path_to_node(&doc, path).filter(|&node| doc.is_html_element(node, "select"))
+                            };
+                            select.is_some_and(|select| listbox_keys.interact(
+                                &mut engine, select, *key, *shift, *control, input_time,
+                            ))
+                        } else {
+                            false
+                        };
+                        let activated = if listbox_handled {
+                            page_runtime::ActivationOutcome::default()
+                        } else {
+                            page_runtime::activate_at_with_outcome(&mut engine, &activation, input_time)
+                        };
                         let canceled = activated.canceled;
                         let text_key = match &activation {
+                            _ if listbox_handled => Some(false),
                             Activation::KeyDown { path, key, shift, control } if !canceled => {
                                 text_target.map(|(node, action)| {
                                     let changed = live.edit_text(&mut engine, node, action).unwrap_or(false);
@@ -2988,6 +3012,23 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                                         page_runtime::activate_at(&mut engine, &release, input_time);
                                     }
                                     changed
+                                })
+                            }
+                            _ => None,
+                        };
+                        let base_listbox = match activation {
+                            Activation::Click { hit, .. } if !canceled => {
+                                let select = {
+                                    let doc = engine.host.doc.borrow();
+                                    page_runtime::click_control(&doc, hit, activated.label_control)
+                                        .filter(|&node| doc.is_html_element(node, "select"))
+                                };
+                                select.map(|node| {
+                                    let base = engine.is_base_select_listbox(node);
+                                    if base && activated.label_control.is_none() {
+                                        listbox_input::focus_hit(&mut engine, node, hit);
+                                    }
+                                    base
                                 })
                             }
                             _ => None,
@@ -3025,17 +3066,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let canceled = canceled || picker.is_some_and(|node| {
                             page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, activated.label_control, node)
                         });
-                        let base_listbox = match activation {
-                            Activation::Click { hit, .. } if !canceled => {
-                                let select = {
-                                    let doc = engine.host.doc.borrow();
-                                    page_runtime::click_control(&doc, hit, activated.label_control)
-                                        .filter(|&node| doc.is_html_element(node, "select"))
-                                };
-                                select.map(|node| engine.is_base_select_listbox(node))
-                            }
-                            _ => None,
-                        };
                         inbox().lock().unwrap().push(InboxMsg::Activated {
                             tab_id, navigation, activation, canceled, base_listbox,
                             label_control: activated.label_control,
@@ -4459,6 +4489,12 @@ fn show_datalist_for_target(
     page.borrow_mut().datalist = Some(popup);
 }
 
+fn active_listbox(doc: &Document) -> Option<NodeId> {
+    doc.get_elements_by_tag_name("option").into_iter()
+        .find(|&option| doc.has_attribute(option, "focused") && doc.focus_allowed(option))
+        .and_then(|option| doc.option_select(option))
+}
+
 fn focus_next_control(tab: &Tab, backward: bool) -> bool {
     let page = &tab.page;
     if let Some(focus) = focused_frame(page) {
@@ -4540,7 +4576,10 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
             if backward {
                 controls.reverse();
             }
-            let previous_control = state.forms.focus_target(doc).map(|node| (node, state.forms.map_area_image(doc, node)));
+            let previous_control = active_listbox(doc).or_else(|| state.forms.focus_target(doc))
+                .map(|node| (node, state.forms.map_area_image(doc, node)))
+                .or_else(|| controls.iter().map(|entry| entry.2)
+                    .find(|&(node, _)| doc.has_attribute(node, "focused")));
             let current = state.frame_focus.and_then(|focus| frame_at(focus.node()).map(|_| (focus.node(), None)))
                 .or(previous_control);
             let next = current.and_then(|target| controls.iter().position(|entry| entry.2 == target))

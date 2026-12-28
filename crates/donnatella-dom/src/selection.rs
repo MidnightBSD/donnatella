@@ -61,7 +61,8 @@ impl Document {
         }
     }
 
-    fn option_select(&self, mut node: NodeId) -> Option<NodeId> {
+    /// The select whose option list owns this option, if it has one.
+    pub fn option_select(&self, mut node: NodeId) -> Option<NodeId> {
         let mut grouped = false;
         while let Some(parent) = self.parent(node) {
             match self.html_form_tag(parent) {

@@ -196,6 +196,38 @@ impl crate::JsEngine {
         self.host.element_box(node).is_some_and(|element| element.base_select_listbox)
     }
 
+    /// Move to a scrollport edge, advancing one page when already at the edge.
+    pub fn listbox_page_target(&self, select: NodeId, options: &[NodeId], active: NodeId, forward: bool) -> Option<NodeId> {
+        let boxes = self.host.element_boxes();
+        let list = boxes.get(&select)?;
+        let current = boxes.get(&active)?;
+        let top = list.y + list.border[0];
+        let bottom = list.y + list.height - list.border[2];
+        let viewport = bottom - top;
+        let visible = options.iter().copied().filter(|option| {
+            boxes.get(option).is_some_and(|rect| rect.y >= top - 0.5 && rect.y + rect.height <= bottom + 0.5)
+        });
+        let edge = if forward { visible.last() } else { visible.into_iter().next() };
+        if let Some(edge) = edge.filter(|&edge| {
+            let rect = boxes[&edge];
+            if forward { rect.y > current.y } else { rect.y < current.y }
+        }) {
+            return Some(edge);
+        }
+        let index = options.iter().position(|&node| node == active)?;
+        if forward {
+            let rest = &options[index + 1..];
+            let edge = current.y + viewport;
+            rest.iter().copied().take_while(|option| boxes.get(option).is_some_and(|rect| rect.y + rect.height <= edge + 0.5))
+                .last().or_else(|| rest.first().copied())
+        } else {
+            let rest = &options[..index];
+            let edge = current.y + current.height - viewport;
+            rest.iter().rev().copied().take_while(|option| boxes.get(option).is_some_and(|rect| rect.y >= edge - 0.5))
+                .last().or_else(|| rest.last().copied())
+        }
+    }
+
     /// Let scripts measure the current page once more, even if they have used
     /// up their time for layouts. For front ends about to take a snapshot.
     pub fn allow_layout(&self) {

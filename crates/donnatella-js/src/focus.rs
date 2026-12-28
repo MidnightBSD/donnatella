@@ -23,7 +23,66 @@ pub(crate) fn active_element(host: &DomHost, root: NodeId) -> Option<NodeId> {
     }
 }
 
+// CSS visibility and attachment may change independently of selectedness.
+pub(crate) fn listbox_options(host: &DomHost, select: NodeId) -> Option<Vec<NodeId>> {
+    {
+        let doc = host.doc.borrow();
+        if !doc.is_html_element(select, "select") || !doc.focus_allowed(select)
+            || doc.form_control_disabled(select)
+        {
+            return None;
+        }
+    }
+    let boxes = host.element_boxes();
+    if !boxes.get(&select).is_some_and(|b| b.base_select_listbox) {
+        return None;
+    }
+    let doc = host.doc.borrow();
+    let geometry = host.geometry.borrow();
+    Some(doc.select_option_nodes(select).into_iter().filter(|&node| {
+        boxes.contains_key(&node) && doc.focus_allowed(node) && !doc.form_control_disabled(node)
+            && !matches!(geometry.styles.get(&node).and_then(|style| style.get("visibility")),
+                Some("hidden" | "collapse"))
+    }).collect())
+}
+
+pub(crate) fn native_focus_target(host: &DomHost, node: NodeId) -> NodeId {
+    let Some(options) = listbox_options(host, node) else { return node };
+    let selected = || {
+        let doc = host.doc.borrow();
+        doc.select_options(node).into_iter().find(|option| option.selected && options.contains(&option.node))
+            .map(|option| option.node)
+    };
+    host.focused.get().filter(|focused| options.contains(focused))
+        .or_else(selected).or_else(|| options.first().copied()).unwrap_or(node)
+}
+
+pub(crate) fn focus_listbox_option(host: &Rc<DomHost>, option: NodeId, ctx: &mut Context) -> JsResult<()> {
+    change_focus(host, Some(option), ctx)?;
+    if host.focused.get() == Some(option) {
+        use crate::scroll::Alignment::Nearest;
+        host.scroll_into_view(option, [Nearest; 2], true);
+    }
+    Ok(())
+}
+
 pub(crate) fn focus_element(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult<()> {
+    let select = {
+        let doc = host.doc.borrow();
+        doc.is_html_element(node, "option").then(|| doc.option_select(node)).flatten()
+    };
+    if let Some(select) = select {
+        if let Some(options) = listbox_options(host, select) {
+            if options.contains(&node) {
+                focus_listbox_option(host, node, ctx)?;
+            }
+            return Ok(());
+        }
+    }
+    let target = native_focus_target(host, node);
+    if target != node {
+        return focus_listbox_option(host, target, ctx);
+    }
     let candidate = {
         let doc = host.doc.borrow();
         if !doc.focus_allowed(node) {

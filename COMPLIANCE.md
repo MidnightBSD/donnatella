@@ -112,7 +112,7 @@ or test-run logs; git history and commit messages hold those.
 
 ### Scrolling
 
-- `scrollTop`/`Left`, `scrollTo`/`By`, `scrollIntoView` (instant), wheel scrolling of CSS scrollports in the top-level document.
+- `scrollTop`/`Left`, `scrollTo`/`By`, `scrollIntoView` (instant), wheel scrolling of CSS scrollports in the top-level document. Scroll ranges use the padding edge inside the scrollport border.
 - Open: smooth scrolling, scroll snap, scroll margins/padding, cross-document propagation, CSS scrollbar controls, negative offsets for reversed scroll origins, wheel scrolling of CSS scrollports in child documents. Offset geometry stays layout-relative.
 
 ### Forms-related display elements
@@ -153,7 +153,7 @@ Gaps:
 
 - No drag selection, vertical caret movement, or clipboard editing. No selection in static child previews. Editing an explicit selection that splits a surrogate pair yields U+FFFD.
 - `appearance: base-select` (also `base`) renders in-page listboxes for selects with a display size above one. Options, optgroups, legends and separators participate in layout with their own CSS boxes. Group and option labels, rich option descendants, scrollports, and the `::checkmark` pseudo-element are supported. Direct pointer activation changes live selection and dispatches `input` and `change`. Disabled choices are skipped, and appearance changes preserve option identity and selection.
-- Customizable dropdown picker rendering and listbox-specific option focus, keyboard navigation and typeahead remain open.
+- In-page customizable listboxes focus the first enabled selected option or first enabled option when entered by Tab. Arrow, Home, End, Page Up, Page Down, and typeahead move option focus and scroll it into view. Enter or Space toggles the focused option and fires trusted selection events. The native GTK picker is still used for dropdowns. Static embedded previews do not have customizable keyboard navigation.
 - HTML5 `<select>` parsing follows the current standard, so four tentative WPT cases expecting `<input>` to stay inside a select fail.
 - Native drag-and-drop and clipboard integration for `DataTransfer` are missing.
 - Activation does not propagate between browsing contexts.

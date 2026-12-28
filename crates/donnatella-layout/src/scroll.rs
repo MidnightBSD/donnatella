@@ -24,18 +24,19 @@ pub fn apply_scroll_offsets(
         b: &mut BoxNode,
         requested: &HashMap<NodeId, [f64; 2]>,
         ports: &mut HashMap<NodeId, Scrollport>,
+        root_font_size: f64,
     ) -> [f64; 2] {
         let edge = [b.x + b.width, b.y + b.height];
         if b.table_cell_fully_collapsed {
             return [f64::NEG_INFINITY; 2];
         }
-        let mut extent = edge;
+        let mut extent = [f64::NEG_INFINITY; 2];
         if let Some(marker) = &b.outside_marker {
             extent[0] = extent[0].max(marker.x + marker.width);
             extent[1] = extent[1].max(marker.y + marker.height);
         }
         for child in &mut b.children {
-            let size = apply(child, requested, ports);
+            let size = apply(child, requested, ports, root_font_size);
             for axis in 0..2 {
                 extent[axis] = extent[axis].max(size[axis]);
             }
@@ -47,7 +48,10 @@ pub fn apply_scroll_offsets(
             if let Some(id) = b.element {
                 let maximum = std::array::from_fn(|axis| {
                     if b.props.overflow[axis].programmatically_scrollable() {
-                        extent[axis] - edge[axis]
+                        let border = b.props.border_width[if axis == 0 { 1 } else { 2 }]
+                            .to_px(b.props.font.size_px, root_font_size, None).max(0.0);
+                        // The scrollport stops at the padding edge inside its own border.
+                        (extent[axis] - (edge[axis] - border)).max(0.0)
                     } else {
                         0.0
                     }
@@ -72,10 +76,13 @@ pub fn apply_scroll_offsets(
             }
         }
         let clip = b.overflow_clip_axes();
-        std::array::from_fn(|axis| if clip[axis] { edge[axis] } else { extent[axis] })
+        std::array::from_fn(|axis| {
+            if clip[axis] { edge[axis] } else { extent[axis].max(edge[axis]) }
+        })
     }
 
     let mut ports = HashMap::new();
-    apply(&mut tree.root, requested, &mut ports);
+    let root_font_size = tree.root.props.font.size_px;
+    apply(&mut tree.root, requested, &mut ports, root_font_size);
     ports
 }

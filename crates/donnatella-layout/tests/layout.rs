@@ -5480,3 +5480,30 @@ fn base_select_listboxes_lay_out_real_options_groups_and_rich_content() {
         assert!(box_for(option).is_none());
     }
 }
+
+
+#[test]
+fn scroll_ranges_end_inside_the_scrollport_border() {
+    use std::collections::HashMap;
+
+    let doc = donnatella_html::parse(
+        "<div id=outer><div id=tall></div></div><div id=fit><div id=child></div></div>",
+    );
+    let mut tree = build_and_layout(&doc, "body { margin: 0 }
+        #outer, #fit { width: 100px; height: 60px; overflow: auto; border: 5px solid }
+        #tall { width: 120px; height: 100px } #child { height: 60px }", 300.0, &MockMetrics);
+    let outer = doc.get_element_by_id("outer").unwrap();
+    let fit = doc.get_element_by_id("fit").unwrap();
+    let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &HashMap::from([(outer, [100.0; 2])]));
+    assert_eq!(scrollports[&outer].maximum, [20.0, 40.0]);
+    assert_eq!(scrollports[&outer].offset, [20.0, 40.0]);
+    assert!(!scrollports.contains_key(&fit));
+    let box_for = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node)).unwrap()
+    };
+    let viewport = box_for("outer");
+    let content = box_for("tall");
+    assert_eq!(content.x + content.width, viewport.x + viewport.width - 5.0);
+    assert_eq!(content.y + content.height, viewport.y + viewport.height - 5.0);
+}

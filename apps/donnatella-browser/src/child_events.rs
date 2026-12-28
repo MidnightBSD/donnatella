@@ -190,6 +190,7 @@ pub(crate) struct State {
     pub forms: FormState,
     pub revision: u64,
     live: LiveForms,
+    listbox_keys: crate::listbox_input::Keys,
     range_drag: Option<(u64, RangeDrag)>,
     pub(crate) script_actions: Rc<ScriptActions>,
 }
@@ -287,6 +288,8 @@ impl State {
             Action::RangeMove { id, position, released } => {
                 self.move_range(engine, id, position, released)
             }
+            Action::Key { node, key, shift, control, .. }
+                if self.listbox_keys.interact(engine, node, key, shift, control, input_time) => Effect::None,
             Action::Key { node, key, range_start, shift, control } if interactive(&engine.host.doc.borrow(), node) => {
                 if key != Key::Escape {
                     engine.notify_user_activation(input_time);
@@ -492,6 +495,10 @@ impl State {
                 press.position, press.thumb_radius).map(|drag| (press.id, drag));
         }
         let action = if doc.is_html_element(node, "select") && engine.is_base_select_listbox(node) {
+            if click.label_control.is_none() {
+                crate::listbox_input::focus_hit(engine, node, hit);
+                doc = engine.host.doc.borrow().clone();
+            }
             crate::activate_base_listbox(&mut doc, &mut self.forms, node, hit)
         } else {
             activate_control(&mut doc, &mut self.forms, node, coordinates, click.checkable_default)

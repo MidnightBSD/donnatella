@@ -1154,7 +1154,23 @@ impl JsEngine {
 
     /// Update the DOM focus after an explicit focus change in the front end.
     pub fn set_native_focus(&mut self, node: Option<NodeId>) -> JsResult<()> {
-        focus::change_focus(&self.host, node, &mut self.ctx)?;
+        let target = node.map(|node| focus::native_focus_target(&self.host, node));
+        if let Some(option) = target.filter(|_| target != node) {
+            return self.focus_listbox_option(option);
+        }
+        focus::change_focus(&self.host, target, &mut self.ctx)?;
+        self.ctx.run_jobs()
+    }
+
+    /// Visible, enabled options in an in-page customizable select.
+    pub fn listbox_options(&self, select: NodeId) -> Option<Vec<NodeId>> {
+        focus::listbox_options(&self.host, select)
+    }
+
+    /// Move the active element and reveal an option in its scrollport.
+    /// Callers first resolve the option in the current listbox options.
+    pub fn focus_listbox_option(&mut self, option: NodeId) -> JsResult<()> {
+        focus::focus_listbox_option(&self.host, option, &mut self.ctx)?;
         self.ctx.run_jobs()
     }
 
