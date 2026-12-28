@@ -281,6 +281,9 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
         let prototype = element.prototype(ctx).expect("stylesheet owner prototype");
         metadata::install_accessors(&prototype, element, &[("sheet", element_sheet, None)], ctx)?;
     }
+    let processing_instruction = ctx.realm().host_defined().get::<metadata::DomPrototypes>()
+        .expect("DOM prototypes").processing_instruction.clone();
+    getter(&processing_instruction, "sheet", processing_instruction_sheet, ctx)?;
     ctx.realm().host_defined_mut().insert(Interfaces {
         sheet,
         sheets,
@@ -357,8 +360,7 @@ fn sheet_title(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsVa
     }
     let doc = host.doc.borrow();
     Ok(nullable_string(
-        doc.content_attribute(sheet.node, "title")
-            .filter(|title| !title.is_empty()),
+        sheet.source.title(&doc, sheet.node),
     ))
 }
 
@@ -371,7 +373,7 @@ fn sheet_media(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<Js
     }
     let host = document_host(&sheet.document);
     let text = if sheet.current(&host) {
-        host.doc.borrow().stylesheet_media(sheet.node).to_owned()
+        sheet.source.media(&host.doc.borrow(), sheet.node).to_owned()
     } else {
         sheet.initial_media.clone()
     };
@@ -460,7 +462,7 @@ pub(super) fn associated_media_text(owner: &JsObject) -> Option<String> {
     if !sheet.current(&host) {
         return None;
     }
-    let text = host.doc.borrow().stylesheet_media(sheet.node).to_owned();
+    let text = sheet.source.media(&host.doc.borrow(), sheet.node).to_owned();
     Some(text)
 }
 
@@ -507,7 +509,7 @@ fn sheet_disabled(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<J
     let host = document_host(&sheet.document);
     let disabled = sheet.current(&host) && {
         let doc = host.doc.borrow();
-        doc.stylesheet_disabled_for_set(sheet.node, doc.active_stylesheet_set())
+        sheet.source.disabled_for_set(&doc, sheet.node, doc.active_stylesheet_set())
     };
     Ok(disabled.into())
 }
@@ -525,6 +527,13 @@ fn set_sheet_disabled(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsRe
         host.mark_dirty();
     }
     Ok(JsValue::undefined())
+}
+
+fn processing_instruction_sheet(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let cap = super::element_cap(this, ctx)
+        .filter(|cap| matches!(cap.host.doc.borrow().kind(cap.node), donnatella_dom::NodeKind::ProcessingInstruction { .. }))
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected a ProcessingInstruction"))?;
+    element_sheet(this, args, &cap, ctx)
 }
 
 fn element_sheet(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -550,15 +559,12 @@ fn associated_sheet(
 ) -> JsResult2<Option<JsObject>> {
     let (revision, title, disabled, initial_media) = {
         let doc = host.doc.borrow();
-        let title = doc
-            .content_attribute(node, "title")
-            .filter(|title| !title.is_empty())
-            .map(str::to_owned);
+        let title = source.title(&doc, node).map(str::to_owned);
         (
             doc.stylesheet_revision(node),
             title,
             doc.has_attribute(node, "disabled"),
-            doc.stylesheet_media(node).to_owned(),
+            source.media(&doc, node).to_owned(),
         )
     };
     let data = document
@@ -572,7 +578,7 @@ fn associated_sheet(
     }
     let (css, href, origin_clean) = match &source {
         AuthorSheet::Inline { text, .. } => (text.clone(), None, true),
-        AuthorSheet::Linked { url, encoding } => {
+        AuthorSheet::Linked { url, encoding, .. } => {
             if disabled {
                 return Ok(None);
             }

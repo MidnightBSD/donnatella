@@ -478,9 +478,37 @@ impl Document {
 
     /// The query text currently used by an associated stylesheet.
     pub fn stylesheet_media(&self, node: NodeId) -> &str {
-        self.stylesheet_media_overrides.get(&node).map(String::as_str)
-            .or_else(|| self.content_attribute(node, "media"))
-            .unwrap_or_default()
+        self.stylesheet_media_with_default(node, self.content_attribute(node, "media").unwrap_or_default())
+    }
+
+    /// Apply a CSSOM media override to the sheet owner's declared media.
+    pub fn stylesheet_media_with_default<'a>(&'a self, node: NodeId, declared: &'a str) -> &'a str {
+        self.stylesheet_media_overrides.get(&node).map_or(declared, String::as_str)
+    }
+
+    pub fn stylesheet_processing_instruction_data(&self, node: NodeId) -> Option<&str> {
+        match self.kind(node) {
+            NodeKind::ProcessingInstruction { target, data } if target == "xml-stylesheet" => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Document children before the first element.
+    pub fn prolog(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.children(DOCUMENT_NODE).iter().copied().take_while(|&node| !self.is_element(node))
+    }
+
+    fn stylesheet_prolog_nodes(&self) -> Vec<NodeId> {
+        self.prolog().filter(|&node| self.stylesheet_processing_instruction_data(node).is_some()).collect()
+    }
+
+    fn update_stylesheet_prolog(&mut self, previous: &[NodeId]) {
+        let current = self.stylesheet_prolog_nodes();
+        for node in previous.iter().copied().filter(|node| !current.contains(node))
+            .chain(current.iter().copied().filter(|node| !previous.contains(node)))
+        {
+            self.bump_stylesheet_revision(node);
+        }
     }
 
     /// CSSOM updates the sheet's media queries without changing its owner's attribute.
@@ -641,7 +669,9 @@ impl Document {
         if self.is_html_element(id, "object") || self.is_html_element(id, "embed") {
             self.embedded_resource_revisions.insert(id, 0);
         }
-        if self.is_style_element(id) || self.is_html_element(id, "link") {
+        if self.is_style_element(id) || self.is_html_element(id, "link")
+            || self.stylesheet_processing_instruction_data(id).is_some()
+        {
             self.stylesheet_revisions.insert(id, 0);
         }
         if self.is_frame_element(id) {
@@ -761,6 +791,8 @@ impl Document {
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
+            let previous_prolog = (p == DOCUMENT_NODE && self.is_element(child))
+                .then(|| self.stylesheet_prolog_nodes());
             if (!self.embedded_resource_revisions.is_empty() || !self.frame_connections.is_empty())
                 && self.is_connected(child)
             {
@@ -792,6 +824,9 @@ impl Document {
                 self.textarea_children_changed(p);
             }
             self.arena[child as usize].parent = None;
+            if let Some(previous) = previous_prolog {
+                self.update_stylesheet_prolog(&previous);
+            }
             self.finish_slot_tree_change(slots, [p]);
         }
         self.prune_past_form_names();
@@ -967,6 +1002,8 @@ impl Document {
 
     fn link_child_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
         self.touch_tree();
+        let previous_prolog = (parent == DOCUMENT_NODE && self.is_element(child))
+            .then(|| self.stylesheet_prolog_nodes());
         self.arena[child as usize].parent = Some(parent);
         let children = &mut self.arena[parent as usize].children;
         if let Some(index) = reference.and_then(|node| children.iter().position(|&child| child == node)) {
@@ -975,6 +1012,9 @@ impl Document {
             children.push(child);
         }
         self.log_child(parent, child, true);
+        if let Some(previous) = previous_prolog {
+            self.update_stylesheet_prolog(&previous);
+        }
     }
 
     /// Reparent an existing node within one tree without running removal or insertion steps.
@@ -1014,6 +1054,8 @@ impl Document {
             return Ok(());
         }
 
+        let previous_prolog = self.stylesheet_processing_instruction_data(child).is_some()
+            && self.prolog().any(|node| node == child);
         let old_select = self.select_affected_by_option_subtree(child);
         let selectedcontent = self.selectedcontent_move_owners(child);
         let slots = self.snapshot_slot_tree_change(child, [old_parent, parent]);
@@ -1023,6 +1065,12 @@ impl Document {
         let index = siblings.iter().position(|&node| node == child).expect("the old parent owns the node");
         siblings.remove(index);
         self.link_child_before(parent, child, reference);
+        if (old_parent == DOCUMENT_NODE || parent == DOCUMENT_NODE)
+            && self.stylesheet_processing_instruction_data(child).is_some()
+            && previous_prolog != self.prolog().any(|node| node == child)
+        {
+            self.bump_stylesheet_revision(child);
+        }
         self.reconcile_radio_groups(radios);
         if old_parent != parent {
             self.record_text_track_change(old_parent, child, false);
@@ -1698,7 +1746,7 @@ impl Document {
     }
 
     pub fn set_associated_sheet_disabled(&mut self, node: NodeId, disabled: bool) {
-        if self.is_html_element(node, "link") {
+        if self.is_html_element(node, "link") || self.stylesheet_processing_instruction_data(node).is_some() {
             self.stylesheet_disabled_overrides.insert(node, disabled);
         } else {
             self.set_style_element_disabled(node, disabled);
@@ -1881,6 +1929,9 @@ impl Document {
             NodeKind::Text { data } | NodeKind::Cdata { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => {
                 let old = std::mem::replace(data, text.to_owned());
                 self.log_mutation(id, |_| crate::MutationKind::CharacterData { old });
+                if self.stylesheet_processing_instruction_data(id).is_some() {
+                    self.bump_stylesheet_revision(id);
+                }
                 if let Some(parent) = self.parent(id) {
                     self.stylesheet_text_changed(parent, id);
                 }

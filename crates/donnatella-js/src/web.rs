@@ -1,8 +1,8 @@
 //! Web platform objects written in script (`web.js`) over the DOM bindings.
 
-use boa_engine::object::builtins::JsUint8Array;
+use boa_engine::object::builtins::{JsArray, JsUint8Array};
 use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::{Context, JsNativeError, JsResult, JsValue, NativeFunction, Source};
+use boa_engine::{Context, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source};
 use std::io::Read;
 
 fn random(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -22,6 +22,18 @@ fn supports(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     Ok(donnatella_css::supports_condition(&text).into())
 }
 
+fn parse_pi_attributes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let input = args.first().unwrap_or(&JsValue::undefined()).to_string(ctx)?;
+    let pairs = input.to_std_string().ok()
+        .and_then(|text| donnatella_xml::parse_pseudo_attributes(&text).map(|attributes| {
+            attributes.into_iter().map(|(name, value)| {
+                JsArray::from_iter([JsString::from(name), JsString::from(value)].map(JsValue::from), ctx).into()
+            }).collect::<Vec<_>>()
+        }))
+        .unwrap_or_default();
+    Ok(JsArray::from_iter(pairs, ctx).into())
+}
+
 /// Runs after every binding the script builds on, events and XHR included.
 pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Context) -> JsResult<()> {
     let random = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(random)).build();
@@ -31,7 +43,12 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     let mutations: JsValue = crate::mutation::source(host, ctx)?.into();
     let define = ctx.eval(Source::from_bytes(include_str!("web.js")))?;
     if let Some(define) = define.as_callable() {
-        define.call(&JsValue::undefined(), &[random.into(), supports.into(), mutations.clone(), decoder.into()], ctx)?;
+        let pi_attributes = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(parse_pi_attributes)).build();
+        define.call(
+            &JsValue::undefined(),
+            &[random.into(), supports.into(), mutations.clone(), decoder.into(), pi_attributes.into()],
+            ctx,
+        )?;
     }
     let attributes = ctx.eval(Source::from_bytes(include_str!("attributes.js")))?;
     if let Some(attributes) = attributes.as_callable() {

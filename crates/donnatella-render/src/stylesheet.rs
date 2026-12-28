@@ -25,10 +25,50 @@ pub fn default_stylesheet_set(response: &FetchResponse) -> Option<&str> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthorSheet {
     Inline { base: String, text: String, encoding: &'static Encoding },
-    Linked { url: String, encoding: &'static Encoding },
+    Linked {
+        url: String,
+        encoding: &'static Encoding,
+        instruction: Option<StylesheetInstruction>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct StylesheetInstruction {
+    title: String,
+    media: String,
+    alternate: bool,
 }
 
 impl AuthorSheet {
+    fn instruction(&self) -> Option<&StylesheetInstruction> {
+        match self {
+            Self::Linked { instruction, .. } => instruction.as_ref(),
+            Self::Inline { .. } => None,
+        }
+    }
+
+    pub fn title<'a>(&'a self, doc: &'a Document, node: NodeId) -> Option<&'a str> {
+        self.instruction().map_or_else(|| doc.content_attribute(node, "title"), |pi| Some(pi.title.as_str()))
+            .filter(|title| !title.is_empty())
+    }
+
+    pub fn media<'a>(&'a self, doc: &'a Document, node: NodeId) -> &'a str {
+        match self.instruction() {
+            Some(pi) => doc.stylesheet_media_with_default(node, &pi.media),
+            None => doc.stylesheet_media(node),
+        }
+    }
+
+    pub fn disabled_for_set(&self, doc: &Document, node: NodeId, active: Option<&str>) -> bool {
+        if self.instruction().is_some() {
+            doc.stylesheet_disabled_override(node).unwrap_or_else(|| {
+                self.title(doc, node).is_some_and(|title| Some(title) != active)
+            })
+        } else {
+            doc.stylesheet_disabled_for_set(node, active)
+        }
+    }
+
     /// The CSS that could be loaded and whether all its imports succeeded.
     pub fn load(&self, load: &dyn Fn(&str) -> Option<StylesheetResource>) -> (String, bool) {
         self.load_with_override(load, None)
@@ -42,7 +82,7 @@ impl AuthorSheet {
         let linked;
         let (base, text, encoding) = match self {
             Self::Inline { base, text, encoding } => (base, text.as_str(), *encoding),
-            Self::Linked { url, encoding } => {
+            Self::Linked { url, encoding, .. } => {
                 let Some(resource) = load(url) else {
                     return (String::new(), false);
                 };
@@ -93,10 +133,13 @@ pub fn author_sheets(doc: &Document) -> Vec<(NodeId, AuthorSheet)> {
     author_sheets_before(doc, None)
 }
 
+fn stylesheet_owners(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
+    doc.prolog().chain(doc.get_elements_by_tag_name("*"))
+}
+
 pub fn author_sheets_before(doc: &Document, before: Option<NodeId>) -> Vec<(NodeId, AuthorSheet)> {
     let base = sheet_base(doc);
-    doc.get_elements_by_tag_name("*")
-        .into_iter()
+    stylesheet_owners(doc)
         .take_while(|&node| Some(node) != before)
         .filter_map(|node| author_sheet_with_base(doc, node, &base).map(|sheet| (node, sheet)))
         .collect()
@@ -122,7 +165,7 @@ fn author_sheet_with_base(doc: &Document, node: NodeId, base: &str) -> Option<Au
 /// Candidate stylesheet owners in document tree order.
 pub fn stylesheet_candidates(doc: &Document) -> Vec<(NodeId, AuthorSheet)> {
     let base = sheet_base(doc);
-    doc.get_elements_by_tag_name("*").into_iter()
+    stylesheet_owners(doc)
         .filter_map(|node| stylesheet_candidate_with_base(doc, node, &base).map(|sheet| (node, sheet)))
         .collect()
 }
@@ -144,6 +187,32 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
             encoding: document_encoding,
         });
     }
+    if let Some(data) = doc.stylesheet_processing_instruction_data(node) {
+        if !doc.prolog().any(|child| child == node) {
+            return None;
+        }
+        let attributes = donnatella_xml::parse_pseudo_attributes(data)?;
+        let attr = |name| attributes.iter().find(|(key, _)| *key == name)
+            .map(|(_, value)| value.as_str());
+        let title = attr("title").unwrap_or_default();
+        let alternate = attr("alternate") == Some("yes");
+        if (alternate && title.is_empty())
+            || attr("type").is_some_and(|kind| !kind.eq_ignore_ascii_case("text/css"))
+        {
+            return None;
+        }
+        // Unlike an HTML link, this URL uses the URL parser's default encoding.
+        let href = attr("href")?;
+        let url = if let Ok(base) = Url::parse(base) { base.join(href) } else { Url::parse(href) }.ok()?;
+        let encoding = attr("charset").and_then(|label| Encoding::for_label(label.as_bytes()))
+            .unwrap_or(document_encoding);
+        let instruction = StylesheetInstruction {
+            title: title.to_owned(),
+            media: attr("media").unwrap_or_default().to_owned(),
+            alternate,
+        };
+        return Some(AuthorSheet::Linked { url: url.to_string(), encoding, instruction: Some(instruction) });
+    }
     if !doc.is_html_element(node, "link")
         || !doc.accepts_css_type(node)
         || !link_has_relation(doc, node, "stylesheet")
@@ -154,7 +223,7 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
     let encoding = doc.content_attribute(node, "charset")
         .and_then(|charset| Encoding::for_label(charset.as_bytes()))
         .unwrap_or(document_encoding);
-    Some(AuthorSheet::Linked { url: link_address(doc, base, href), encoding })
+    Some(AuthorSheet::Linked { url: link_address(doc, base, href), encoding, instruction: None })
 }
 
 fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {
@@ -168,16 +237,18 @@ fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {
 pub fn preferred_stylesheet_candidate<'a>(
     doc: &'a Document,
     node: NodeId,
-    sheet: &AuthorSheet,
+    sheet: &'a AuthorSheet,
     resource_available: &dyn Fn(&str) -> bool,
 ) -> Option<&'a str> {
-    let title = doc.content_attribute(node, "title").filter(|title| !title.is_empty())?;
+    let title = sheet.title(doc, node)?;
     if doc.stylesheet_disabled_override(node) == Some(true) {
         return None;
     }
     if let AuthorSheet::Linked { url, .. } = sheet {
-        let alternate = link_has_relation(doc, node, "alternate")
-            && !doc.link_stylesheet_explicitly_enabled(node);
+        let alternate = sheet.instruction().map_or_else(
+            || link_has_relation(doc, node, "alternate") && !doc.link_stylesheet_explicitly_enabled(node),
+            |pi| pi.alternate,
+        );
         if alternate || !resource_available(url) {
             return None;
         }
@@ -188,9 +259,10 @@ pub fn preferred_stylesheet_candidate<'a>(
 /// List the distinct titles of associated document sheets in document order.
 pub fn stylesheet_set_titles(doc: &Document, resource_available: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
-    author_sheets(doc).into_iter().filter_map(|(node, sheet)| {
-        let title = doc.content_attribute(node, "title").filter(|title| !title.is_empty())?;
-        if matches!(&sheet, AuthorSheet::Linked { url, .. } if !resource_available(url)) {
+    let sheets = author_sheets(doc);
+    sheets.iter().filter_map(|(node, sheet)| {
+        let title = sheet.title(doc, *node)?;
+        if matches!(sheet, AuthorSheet::Linked { url, .. } if !resource_available(url)) {
             return None;
         }
         seen.insert(title).then(|| title.to_owned())
@@ -220,16 +292,16 @@ pub fn collect_author_css(
     let active = doc.selected_stylesheet_set().or(preferred);
     let preferred_probe = preferred_probe.into_inner();
     let load = |url: &str| preferred_probe.get(url).cloned().unwrap_or_else(|| load(url));
-    for (node, sheet) in sheets {
+    for &(node, ref sheet) in &sheets {
         if doc.stylesheet_disabled_override(node) == Some(true) {
             continue;
         }
-        let media = doc.stylesheet_media(node);
-        if doc.stylesheet_disabled_for_set(node, active)
+        let media = sheet.media(doc, node);
+        if sheet.disabled_for_set(doc, node, active)
             || !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
         {
             if let AuthorSheet::Linked { url, .. } = sheet {
-                load(&url);
+                load(url);
             }
             continue;
         }

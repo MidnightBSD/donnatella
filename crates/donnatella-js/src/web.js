@@ -2,7 +2,7 @@
 // bindings already installed. `random(n)` returns n random bytes; `supports` is
 // `CSS.supports`; `mutations` is the log of DOM changes (see mutation.rs);
 // `decoder` makes the decoder behind a `TextDecoder` (see text_decoder.rs).
-(function (random, supports, mutations, decoder) {
+(function (random, supports, mutations, decoder, parsePiAttributes) {
   'use strict';
   const global = globalThis;
   const define = (target, name, value) => {
@@ -813,36 +813,7 @@
     + '\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
   const piName = `[${piStart}][${piStart}\\-.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040]*`;
   const xmlChars = /^[\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
-  const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
-  const unreference = (value) => {
-    let valid = true;
-    const text = value.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);|&/g, (all, reference) => {
-      if (!reference) { valid = false; return all; }
-      if (reference[0] !== '#') return entities[reference];
-      const code = reference[1] === 'x' ? parseInt(reference.slice(2), 16) : parseInt(reference.slice(1), 10);
-      if (!(code <= 0x10FFFF) || !xmlChars.test(String.fromCodePoint(code))) { valid = false; return all; }
-      return String.fromCodePoint(code);
-    });
-    return valid ? text : null;
-  };
-  // any mistake leaves the instruction with no attributes
-  const piAttributes = (data) => {
-    const none = new Map();
-    const attributes = new Map();
-    const next = new RegExp(`[ \\t\\r\\n]*(${piName})[ \\t\\r\\n]*=[ \\t\\r\\n]*(?:"([^"<]*)"|'([^'<]*)')`, 'uy');
-    let at = 0;
-    while (!/^[ \t\r\n]*$/.test(data.slice(at))) {
-      if (at && !/^[ \t\r\n]/.test(data.slice(at))) return none;
-      next.lastIndex = at;
-      const match = next.exec(data);
-      if (!match) return none;
-      const value = unreference(match[2] ?? match[3]);
-      if (value === null || attributes.has(match[1]) || !xmlChars.test(value)) return none;
-      attributes.set(match[1], value);
-      at = next.lastIndex;
-    }
-    return attributes;
-  };
+  const piAttributes = (data) => new Map(parsePiAttributes(data));
   const setPiAttributes = (node, attributes) => {
     node.data = Array.from(attributes, ([name, value]) => `${name}="${value.replace(/&/g, '&amp;')
       .replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}"`).join(' ');

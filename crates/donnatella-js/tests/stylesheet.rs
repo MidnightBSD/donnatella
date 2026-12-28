@@ -300,3 +300,72 @@ fn user_stylesheet_selection_updates_live_cssom_and_geometry() {
             throw Error('restored preferred set');
     "#).unwrap();
 }
+
+#[test]
+fn xml_stylesheet_instructions_use_prolog_order_and_follow_mutations() {
+    let mut doc = donnatella_xml::parse(r#"
+        <?xml-stylesheet href="a.css?key=1&amp;mode=2" media="screen" title="Default"?>
+        <?xml-stylesheet href="b.css" title="Other" alternate="yes"?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+          <head><style>p { font-weight: bold }</style></head>
+          <body><p id="text">Text</p><?xml-stylesheet href="ignored.css"?></body>
+        </html>
+        <?xml-stylesheet href="also-ignored.css"?>
+    "#).unwrap();
+    doc.set_url(Some("https://example.test/document".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_stylesheet_resource_loader(Rc::new(|url| {
+        let css = match url {
+            "https://example.test/a.css?key=1&mode=2" => b"p { color: red }".as_slice(),
+            "https://example.test/b.css" => b"p { color: green }",
+            "https://example.test/c.css" => b"p { color: blue }",
+            _ => panic!("unexpected stylesheet URL: {url}"),
+        };
+        Some(StylesheetResource::from_bytes(css.to_vec(), true))
+    }));
+    engine.pump_stylesheet_tasks().unwrap();
+    engine.eval(r#"
+        const source = document.firstChild;
+        const alternate = source.nextSibling;
+        const text = document.getElementById('text');
+        const tail = document.lastChild;
+        const nested = document.body.lastChild;
+        const color = () => getComputedStyle(text).color;
+        if (source.getAttribute('href') !== 'a.css?key=1&mode=2' ||
+            !source.sheet || source.sheet !== document.styleSheets[0] ||
+            source.sheet.ownerNode !== source || source.sheet.title !== 'Default' ||
+            source.sheet.media.mediaText !== 'screen' ||
+            document.styleSheets.length !== 3 || alternate.sheet.disabled !== true ||
+            tail.sheet !== null || nested.sheet !== null || color() !== 'rgb(255, 0, 0)')
+            throw Error('prolog order and initial metadata');
+        const original = source.sheet;
+        original.disabled = true;
+        if (!original.disabled || color() === 'rgb(255, 0, 0)')
+            throw Error('disable processing instruction sheet');
+        original.disabled = false;
+        original.media.mediaText = 'print';
+        if (color() === 'rgb(255, 0, 0)' || source.getAttribute('media') !== 'screen')
+            throw Error('CSSOM media override');
+        source.data = 'href="c.css" href="ignored.css"';
+        if (source.sheet !== null || original.ownerNode !== null)
+            throw Error('malformed replacement should disassociate old sheet');
+        source.setAttribute('href', 'c.css');
+    "#).unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    engine.eval(r#"
+        const replacement = source.sheet;
+        if (!replacement || replacement === original || replacement.ownerNode !== source ||
+            color() !== 'rgb(0, 0, 255)')
+            throw Error('attribute mutation did not associate replacement');
+        document.appendChild(source);
+        if (source.sheet !== null || replacement.ownerNode !== null)
+            throw Error('moving past the root must disassociate the stylesheet');
+        document.insertBefore(source, document.documentElement);
+    "#).unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    engine.eval(r#"
+        if (source.sheet === replacement || source.sheet !== document.styleSheets[1] ||
+            color() !== 'rgb(0, 0, 255)')
+            throw Error('returning to the prolog must create a new stylesheet');
+    "#).unwrap();
+}

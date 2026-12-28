@@ -247,6 +247,9 @@ impl crate::JsEngine {
                     success
                 };
                 self.completed_stylesheets.insert(node, sheet);
+                if self.host.doc.borrow().stylesheet_processing_instruction_data(node).is_some() {
+                    continue;
+                }
                 let event = crate::UiEvent {
                     kind: if success { "load" } else { "error" },
                     bubbles: false,

@@ -258,6 +258,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "white-space" => Some("normal"),
         "text-transform" => Some("none"),
         "visibility" => Some("visible"),
+        "z-index" => Some("auto"),
         _ => None,
     };
     if let Some(initial) = initial_keyword {

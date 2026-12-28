@@ -69,6 +69,74 @@ pub fn is_xml_name(name: &str) -> bool {
     chars.next().is_some_and(xml_name_start) && chars.all(xml_name_char)
 }
 
+/// Parse XML processing-instruction pseudo-attributes in source order.
+/// Malformed data does not supply any attributes to its consumer.
+pub fn parse_pseudo_attributes(mut data: &str) -> Option<Vec<(&str, String)>> {
+    let mut attributes = Vec::new();
+    let mut names = HashSet::new();
+    data = data.trim_start_matches(xml_space);
+    while !data.is_empty() {
+        if !data.starts_with(xml_name_start) {
+            return None;
+        }
+        let name_end = data.find(|ch| !xml_name_char(ch)).unwrap_or(data.len());
+        let name = &data[..name_end];
+        let value = data[name_end..].trim_start_matches(xml_space)
+            .strip_prefix('=')?.trim_start_matches(xml_space);
+        let quote = value.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
+        let value = &value[quote.len_utf8()..];
+        let value_end = value.find(quote)?;
+        let decoded = decode_pseudo_attribute(&value[..value_end])?;
+        if !names.insert(name) {
+            return None;
+        }
+        attributes.push((name, decoded));
+        data = &value[value_end + quote.len_utf8()..];
+        if !data.is_empty() && !data.starts_with(xml_space) {
+            return None;
+        }
+        data = data.trim_start_matches(xml_space);
+    }
+    Some(attributes)
+}
+
+fn decode_pseudo_attribute(mut value: &str) -> Option<String> {
+    if value.contains('<') || !value.chars().all(xml_character) {
+        return None;
+    }
+    let mut decoded = String::new();
+    while let Some((text, reference)) = value.split_once('&') {
+        decoded.push_str(text);
+        let (name, rest) = reference.split_once(';')?;
+        let ch = match name {
+            "amp" => '&',
+            "apos" => '\'',
+            "gt" => '>',
+            "lt" => '<',
+            "quot" => '"',
+            numeric => {
+                let (digits, radix) = if let Some(hex) = numeric.strip_prefix("#x") {
+                    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    (hex, 16)
+                } else {
+                    let decimal = numeric.strip_prefix('#')?;
+                    if !decimal.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    (decimal, 10)
+                };
+                char::from_u32(u32::from_str_radix(digits, radix).ok()?).filter(|&ch| xml_character(ch))?
+            }
+        };
+        decoded.push(ch);
+        value = rest;
+    }
+    decoded.push_str(value);
+    Some(decoded)
+}
+
 fn ns_from_uri(uri: &str) -> Namespace {
     match uri {
         XHTML_NS => Namespace::Html,
