@@ -177,7 +177,7 @@ impl NestedNavigation {
             self.revisions
                 .insert(node, kind.revision(&display.document, node));
             if let Some(expected) = self.history.pending_response(node) {
-                if !Arc::ptr_eq(&expected.response, &entry.response) {
+                if child.load_pending || !Arc::ptr_eq(&expected.response, &entry.response) {
                     continue;
                 }
                 loads.push(node);
@@ -210,13 +210,16 @@ impl NestedNavigation {
         mut agent: Option<&mut JsEngine>,
     ) -> bool {
         self.retain_sources(document);
-        // A child script may queue navigation while the initial load event
-        // is still waiting for the containing document to finish layout.
+        // A script can navigate away while a resource blocks its document's
+        // load. Retain the usual layout-before-navigation order otherwise.
         let scripted_parent = agent.is_some();
+        let loading: std::collections::HashSet<_> = children.slots.iter().filter_map(|(&node, child)| {
+            child.pending_window_load.then_some(node)
+        }).collect();
         let outputs = children.take_navigations(
             |node, _| {
                 self.revisions.contains_key(&node)
-                    && (!scripted_parent || !cache.completion_pending(node))
+                    && (!scripted_parent || !cache.completion_pending(node) || loading.contains(&node))
             },
             agent.as_deref_mut(),
         );

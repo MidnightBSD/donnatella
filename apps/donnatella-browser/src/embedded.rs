@@ -30,6 +30,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) paint: ChildPaint,
     source: Arc<str>,
     pub(crate) document_token: Arc<()>,
+    pub(crate) load_pending: bool,
     pub(crate) runtime: Option<crate::child_events::Snapshot>,
     pub(crate) history_entry: Option<crate::child_history::Entry>,
     pub(crate) initiator: Option<donnatella_js::NavigationInitiator>,
@@ -909,6 +910,7 @@ fn paint_embedded_document_bounded(
         offset,
         source,
         document_token: Arc::default(),
+        load_pending: false,
         runtime: None,
         history_entry: None,
         initiator: None,
@@ -1216,7 +1218,7 @@ pub(crate) fn load_iframe_documents(
                 ScriptSettings::for_frame(parent.scripting_enabled, sandbox.as_deref()), viewport,
                 container_margins, fetch, load, agent.as_deref_mut(),
             );
-            iframe_loads.complete(node, navigation, child.is_some());
+            iframe_loads.observe_child(node, navigation, child.as_ref());
             child.or_else(|| children.render_frame_fallback(
                 node, epoch, connection, parent, &parent_base, viewport, container_margins,
                 fetch, load, agent.as_deref_mut(),
@@ -1231,6 +1233,7 @@ pub(crate) struct ObjectResources {
     pub(crate) documents: HashMap<NodeId, ObjectDocument>,
     pub(crate) completions: Vec<ObjectCompletion>,
     pub(crate) standby: HashSet<NodeId>,
+    pub(crate) fetch_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1598,6 +1601,7 @@ pub(crate) fn load_object_resources_with_fetch(
                 Err(TryRecvError::Empty) => None,
             };
             let Some(response) = response else {
+                resources.fetch_pending = true;
                 if parent.legacy_object_standby(node).is_some() {
                     resources.standby.insert(node);
                 }

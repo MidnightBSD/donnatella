@@ -2427,7 +2427,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         break;
                     }
                     dispatch_frame_loads(&mut engine, &mut frame_loads);
-                    if !frame_loads.window_loaded {
+                    if !frame_loads.window_loaded && !frame_loads.child_load_pending {
                         if engine.host.dirty.get() && load_repaints < 16 {
                             load_repaints += 1;
                             continue;
@@ -2876,6 +2876,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             documents: mut object_documents,
             completions: object_completions,
             standby,
+            fetch_pending: _,
         } = embedded::load_object_resources_with_fetch(
             &doc,
             Some(&page_styles),
@@ -3022,6 +3023,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         let mut child_slots = Vec::new();
         let mut child_content = Vec::new();
+        let mut loading_objects = HashSet::new();
         if !child_documents.is_empty() || !object_documents.is_empty() || !iframe_loads.deferred().is_empty() {
             for node in doc.get_elements_by_tag_name("*") {
                 let iframe = child_documents.remove(&node);
@@ -3046,6 +3048,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     }
                     continue;
                 };
+                if child.load_pending && embedded::EmbeddedKind::of(&doc, node).is_some() {
+                    loading_objects.insert(node);
+                }
                 if doc.is_html_element(node, "object") {
                     engine.set_object_document(node, doc.object_resource_revision(node), children.document_realm(node));
                 } else if doc.is_html_element(node, "embed") {
@@ -3064,7 +3069,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             continue 'page;
         }
         for completion in object_completions {
-            if completion.needs_child && !child_content.iter().any(|frame| frame.slot.node == completion.node) {
+            if completion.needs_child && (loading_objects.contains(&completion.node)
+                || !child_content.iter().any(|frame| frame.slot.node == completion.node))
+            {
                 continue;
             }
             let current = object_cache.claim_completion(&completion, &engine.host.doc.borrow());
@@ -3083,6 +3090,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         }
         repaint |= engine.host.dirty.get();
+        let window_can_load = !iframe_loads.window_loaded && !iframe_loads.child_load_pending && loading_objects.is_empty();
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
         // content may overflow a height:100% root box; size the surface to fit.
         // Horizontal overflow: paint at the full content width so the
@@ -3115,7 +3123,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             Ok(surfaces) => surfaces,
             Err(error) => {
                 eprintln!("[donnatella] render error: {error}");
-                if !iframe_loads.window_loaded {
+                if window_can_load {
                     finish_page_load(&mut engine, viewport, &load_image);
                     iframe_loads.window_loaded = true;
                     repaint = true;
@@ -3194,7 +3202,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &iframe_state, &mut children, frames::Focus::Inline);
         // Async scripts, often large ones for analytics, and load handlers
         // run once the page can be seen and used.
-        if !iframe_loads.window_loaded {
+        if window_can_load {
             finish_page_load(&mut engine, viewport, &load_image);
             iframe_loads.window_loaded = true;
             eprintln!("[donnatella] render tab={} phase=loaded", tab_id);
@@ -3462,7 +3470,7 @@ fn render_frameset(
                     node, epoch, Some(connection), source, &parent_url, Some(doc.character_encoding),
                     scripts, viewport, margins, &fetch, &load, Some(engine),
                 );
-                frame_loads.complete(node, navigation, child.is_some());
+                frame_loads.observe_child(node, navigation, child.as_ref());
                 child
             }
             Load::Failed | Load::Deferred => None,

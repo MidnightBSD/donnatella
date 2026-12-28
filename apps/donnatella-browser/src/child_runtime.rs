@@ -1255,7 +1255,7 @@ impl ChildDocuments {
                 embedded::allowed_from(security_url, &response.url).then_some(response)
             };
             let background = child.embedded_objects.object_wake.as_ref().zip(images)
-                .filter(|_| initiator.is_some() && !child.pending_window_load);
+                .filter(|_| initiator.is_some());
             embedded::load_object_resources_with_fetch(
                 &document, Some(&styles), &|node, kind, url| {
                     if let Some((wake, client)) = background {
@@ -1281,6 +1281,7 @@ impl ChildDocuments {
                 .then(|| (node, (document.embed_resource_revision(node), size))))
             .collect();
         child.document.with_engine(agent.as_deref_mut(), |engine| engine.set_embed_intrinsic_sizes(embed_sizes));
+        let object_fetch_pending = objects.fetch_pending;
         let object_completions = std::mem::take(&mut objects.completions);
         let parent_url = document.url.as_deref().unwrap_or("about:blank").to_owned();
         let scripts = child.scripts;
@@ -1325,6 +1326,7 @@ impl ChildDocuments {
         let completed_frames = child.nested_iframes.take_completed();
         child.embedded_objects.retain(|node| snapshot.nested.contains_key(&node));
         let pending_window_load = std::mem::take(&mut child.pending_window_load);
+        let waiting_for_objects = object_fetch_pending || snapshot.nested.values().any(|child| child.load_pending);
         let dirty = child.document.with_engine(agent, |engine| {
             for tag in ["embed", "object"] {
                 for node in snapshot.document.get_elements_by_tag_name(tag) {
@@ -1344,7 +1346,7 @@ impl ChildDocuments {
                 if engine.host.dirty.get() {
                     break;
                 }
-                if completion.needs_child && !snapshot.nested.contains_key(&completion.node) {
+                if completion.needs_child && !snapshot.nested.get(&completion.node).is_some_and(|child| !child.load_pending) {
                     continue;
                 }
                 let current = child.object_cache.claim_completion(&completion, &engine.host.doc.borrow());
@@ -1397,7 +1399,7 @@ impl ChildDocuments {
                 }
             }
             if pending_window_load {
-                if navigated || engine.host.dirty.get() {
+                if waiting_for_objects || navigated || engine.host.dirty.get() {
                     child.pending_window_load = true;
                 } else {
                     finish_window_load(engine, true, image_viewport, images, security_url, &mut child.image_cache);
@@ -1412,6 +1414,7 @@ impl ChildDocuments {
             )
         });
         snapshot.document_token = child.token.clone();
+        snapshot.load_pending = child.pending_window_load;
         if matches!(child.document, ChildDocument::Scripted(_)) {
             snapshot.runtime = Some(child_events::Snapshot {
                 forms: child.events.forms.clone(),

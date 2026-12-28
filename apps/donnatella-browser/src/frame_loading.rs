@@ -15,6 +15,7 @@ pub(crate) struct FrameLoads {
     deferred: HashMap<NodeId, u64>,
     completed: Vec<(NodeId, u64)>,
     next_request: u64,
+    pub(crate) child_load_pending: bool,
     pub(crate) window_loaded: bool,
 }
 
@@ -35,6 +36,7 @@ struct Navigation {
     url: Option<String>,
     id: u64,
     started: bool,
+    completed: bool,
     failed: bool,
 }
 
@@ -54,6 +56,7 @@ pub(crate) enum Load {
 impl FrameLoads {
     pub(crate) fn begin_pass(&mut self, parent: &Document, visible: HashMap<NodeId, u64>) {
         self.visible = visible;
+        self.child_load_pending = false;
         self.deferred.clear();
         self.initial_navigations.retain(|&node, navigation| navigation.source.matches(parent, node));
         self.requests
@@ -151,15 +154,29 @@ impl FrameLoads {
         }
     }
 
-    pub(crate) fn complete(&mut self, node: NodeId, id: u64, success: bool) {
-        if let Some(slot) = self
-            .requests
-            .get_mut(&node)
-            .filter(|slot| slot.id == id && !slot.started)
-        {
+    pub(crate) fn observe_child(
+        &mut self, node: NodeId, id: u64, child: Option<&crate::embedded::EmbeddedDocument>,
+    ) {
+        let outcome = match child {
+            Some(child) if child.load_pending => None,
+            Some(_) => Some(true),
+            None => Some(false),
+        };
+        self.note_result(node, id, outcome);
+    }
+
+    // A paintable child can still be loading. Capture start-time settings
+    // immediately, but queue its element's event only when the same request settles.
+    fn note_result(&mut self, node: NodeId, id: u64, outcome: Option<bool>) {
+        if let Some(slot) = self.requests.get_mut(&node).filter(|slot| slot.id == id && !slot.completed) {
             slot.started = true;
-            slot.failed = !success;
-            self.completed.push((node, id));
+            if let Some(success) = outcome {
+                slot.completed = true;
+                slot.failed = !success;
+                self.completed.push((node, id));
+            } else {
+                self.child_load_pending = true;
+            }
         }
     }
 
@@ -216,6 +233,7 @@ impl Navigation {
             url,
             id,
             started: false,
+            completed: false,
             failed: false,
         }
     }
@@ -224,6 +242,41 @@ impl Navigation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_painted_child_delays_load_and_only_the_current_navigation_completes() {
+        let mut doc = donnatella_html::parse("<iframe src='slow.html' sandbox='allow-scripts'></iframe>");
+        let node = doc.get_elements_by_tag_name("iframe")[0];
+        let parent = "https://example.test/";
+        let mut loads = FrameLoads::default();
+        let navigation = |loads: &mut FrameLoads, doc: &Document| {
+            let Load::Start { navigation, sandbox, .. } = loads.select(doc, node, parent, parent, None, false, 0) else {
+                panic!("eager frame should render");
+            };
+            (navigation, sandbox)
+        };
+        let (old, _) = navigation(&mut loads, &doc);
+        loads.note_result(node, old, None);
+        assert!(loads.child_load_pending);
+        assert!(loads.take_completed().is_empty());
+
+        doc.set_attribute(node, "sandbox", "allow-same-origin");
+        loads.begin_pass(&doc, HashMap::new());
+        assert_eq!(navigation(&mut loads, &doc), (old, Some("allow-scripts".into())));
+        loads.note_result(node, old, None);
+        assert!(loads.child_load_pending);
+
+        doc.set_attribute(node, "src", "replacement.html");
+        loads.begin_pass(&doc, HashMap::new());
+        let (replacement, _) = navigation(&mut loads, &doc);
+        assert_ne!(old, replacement);
+        loads.note_result(node, old, Some(true));
+        loads.note_result(node, replacement, Some(true));
+        assert!(!loads.child_load_pending);
+        assert_eq!(loads.take_completed(), [(node, replacement)]);
+        loads.note_result(node, replacement, Some(true));
+        assert!(loads.take_completed().is_empty());
+    }
 
     #[test]
     fn a_stale_visibility_update_cannot_release_a_replacement_navigation() {
@@ -264,14 +317,14 @@ mod tests {
             url.as_deref(),
             Some("https://example.test/updated/second.html")
         );
-        loads.complete(node, navigation, true);
+        loads.note_result(node, navigation, Some(true));
         assert_eq!(loads.take_completed(), vec![(node, new)]);
         loads.begin_pass(&doc, HashMap::new());
         assert!(matches!(
             loads.select(&doc, node, updated, updated, None, false, 0),
             Load::Start { .. }
         ));
-        loads.complete(node, new, true);
+        loads.note_result(node, new, Some(true));
         assert!(loads.take_completed().is_empty());
     }
 }
