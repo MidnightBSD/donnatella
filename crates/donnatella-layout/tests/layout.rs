@@ -1274,7 +1274,7 @@ fn table_layout_fixed_splits_first_row_spans_into_column_hints() {
         ("<col style='width:60px'>", "240px", "", "auto", 0, 400.0, [60.0, 120.0, 220.0]),
         ("<col style='width:260px'>", "240px", "", "auto", 0, 400.0, [260.0, 120.0, 20.0]),
         ("", "210px", "padding:8px;border:2px solid", "auto", 10, 400.0, [110.0, 110.0, 140.0]),
-        ("", "50%", "padding:8px", "100px", 10, 400.0, [90.0, 90.0, 180.0]),
+        ("", "50%", "padding:8px", "100px", 10, 400.0, [93.0, 93.0, 174.0]),
         ("", "0px", "", "auto", 0, 400.0, [0.0, 0.0, 400.0]),
         ("", "500px", "", "auto", 0, 500.0, [250.0, 250.0, 0.0]),
     ];
@@ -1306,6 +1306,31 @@ fn table_layout_fixed_excess_goes_to_absolute_widths_before_percentages() {
     collect(&tree.root, &|b| b.kind == BoxKind::TableCell, &mut cells);
     let widths: Vec<_> = cells.iter().map(|b| b.width).collect();
     assert_eq!(widths, [180.0, 90.0, 30.0]);
+}
+
+#[test]
+fn fixed_percentage_cells_include_edges_for_content_box_only() {
+    for direction in ["ltr", "rtl"] {
+        for (collapse, sizing, percent, first, second) in [
+            ("separate", "content-box", "50%", 130.0, 70.0),
+            ("separate", "content-box", "1%", 32.0, 168.0),
+            ("separate", "border-box", "50%", 100.0, 100.0),
+            ("separate", "border-box", "1%", 2.0, 198.0),
+            ("collapse", "content-box", "50%", 123.75, 73.75),
+            ("collapse", "content-box", "1%", 26.975, 170.525),
+            ("collapse", "border-box", "50%", 98.75, 98.75),
+            ("collapse", "border-box", "1%", 1.975, 195.525),
+        ] {
+            let html = format!("<!doctype html><table dir={direction}><tr><td id=a style='box-sizing:{sizing};width:{percent};padding:0 10px;border-left:5px solid;border-right:5px solid'></td><td id=b></td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let css = format!("body,table {{margin:0}} table {{table-layout:fixed;width:200px;border-spacing:0;border-collapse:{collapse}}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let a = find(&tree.root, &|b| b.element == doc.get_element_by_id("a")).unwrap();
+            let b = find(&tree.root, &|b| b.element == doc.get_element_by_id("b")).unwrap();
+            assert!((a.width - first).abs() < 0.01, "{direction} {collapse} {sizing} {percent}: {}", a.width);
+            assert!((b.width - second).abs() < 0.01, "{direction} {collapse} {sizing} {percent}: {}", b.width);
+        }
+    }
 }
 
 #[test]

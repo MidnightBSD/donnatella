@@ -4287,14 +4287,16 @@ fn layout_table_f(
         for (track, &width) in widths.iter_mut().zip(&column_widths) {
             if width != Length::Auto {
                 let resolved = l.resolve_len(&width, &props, Some(col_space)).max(0.0);
-                *track = Some(hint(width, &props, resolved));
+                let (absolute, percentage) = hint(width, &props, resolved);
+                *track = Some((absolute, percentage, absolute));
             }
         }
         for (cell, &(col, span, _)) in rows[0].children.iter().zip(&placements[0]) {
             let Some(width) = cell.props.width.filter(|width| *width != Length::Auto) else { continue };
             let resolved = l.clamp_width(l.resolve_len(&width, &cell.props, Some(col_space)), &cell.props, col_space).max(0.0);
             let (mut absolute, percentage) = hint(width, &cell.props, resolved);
-            if !width.has_percent() {
+            let original_absolute = absolute;
+            if !width.has_percent() || cell.props.box_sizing != BoxSizing::BorderBox {
                 let edges = horizontal_edges(cell, Some(col_space), l);
                 absolute = if cell.props.box_sizing == BoxSizing::BorderBox {
                     absolute.max(edges)
@@ -4305,13 +4307,20 @@ fn layout_table_f(
             // Length hints describe a cell box that includes the gaps inside
             // its span. Percentage hints already use the width of the tracks.
             absolute = (absolute - (span - 1) as f64 * hs).max(0.0);
-            let share = (absolute / span as f64, percentage / span as f64);
+            // Edges added to a percentage hint consume space but do not turn
+            // that column into an absolute-width recipient for extra space.
+            let growth_weight = if width.has_percent() {
+                (original_absolute - (span - 1) as f64 * hs).max(0.0)
+            } else {
+                absolute
+            };
+            let share = (absolute / span as f64, percentage / span as f64, growth_weight / span as f64);
             for track in &mut widths[col..col + span] {
                 track.get_or_insert(share);
             }
         }
-        let (absolute_total, percentage_total) = widths.iter().flatten().fold((0.0, 0.0),
-            |(absolute, percentage), &(a, p)| (absolute + a, percentage + p));
+        let (absolute_total, percentage_total, growth_total) = widths.iter().flatten().fold((0.0, 0.0, 0.0),
+            |(absolute, percentage, growth), &(a, p, g)| (absolute + a, percentage + p, growth + g));
         let auto_count = widths.iter().filter(|width| width.is_none()).count();
         let percentage_budget = (col_space - absolute_total).max(0.0);
         let percentage_scale = if percentage_total > percentage_budget {
@@ -4321,11 +4330,11 @@ fn layout_table_f(
         };
         let extra = (percentage_budget - percentage_total).max(0.0);
         widths.into_iter().map(|width| {
-            let Some((absolute, percentage)) = width else { return extra / auto_count as f64 };
+            let Some((absolute, percentage, growth_weight)) = width else { return extra / auto_count as f64 };
             let growth = if auto_count > 0 {
                 0.0
-            } else if absolute_total > 0.0 {
-                extra * absolute / absolute_total
+            } else if growth_total > 0.0 {
+                extra * growth_weight / growth_total
             } else if percentage_total > 0.0 {
                 extra * percentage / percentage_total
             } else {
