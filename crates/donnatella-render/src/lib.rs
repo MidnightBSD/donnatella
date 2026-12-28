@@ -36,7 +36,7 @@ pub mod svg;
 mod table_border;
 mod responsive_image;
 mod stylesheet;
-pub use stylesheet::{AuthorSheet, author_sheet, author_sheets, author_sheets_before, collect_author_css, stylesheet_candidate, stylesheet_candidates, stylesheet_resource, stylesheet_response_body, StylesheetResource};
+pub use stylesheet::{AuthorSheet, author_sheet, author_sheets, author_sheets_before, collect_author_css, preferred_stylesheet_candidate, stylesheet_candidate, stylesheet_candidates, stylesheet_resource, stylesheet_response_body, StylesheetResource};
 pub use responsive_image::{hydrate_lazy_pictures, ImageViewport, SelectedImage, auto_image_widths, has_auto_sized_images, resolve_document_base,
     select_image_sources, select_image_requests, select_images_for_layout, select_sized_image_requests, select_video_posters};
 pub mod webfont;

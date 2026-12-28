@@ -306,6 +306,56 @@ fn stylesheet_elements_use_document_order_and_live_media_and_disabled_state() {
 }
 
 #[test]
+fn preferred_stylesheet_follows_association_order_and_survives_removal() {
+    let doc = donnatella_html::parse("<div id=box></div>");
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert!(engine.eval(r#"
+        function style(title, width) {
+            const element = document.createElement('style');
+            element.title = title;
+            element.textContent = '#box { width: ' + width + 'px }';
+            return element;
+        }
+        const width = () => getComputedStyle(document.getElementById('box')).width;
+        const preferred = style('Preferred', 20);
+        const earlier = style('Other', 30);
+        document.head.appendChild(preferred);
+        document.head.insertBefore(earlier, preferred);
+        if (width() !== '20px' || preferred.sheet.disabled || !earlier.sheet.disabled) {
+            throw Error('first associated sheet must establish the preferred set');
+        }
+        document.head.removeChild(preferred);
+        if (!earlier.disabled || width() === '30px') {
+            throw Error('preferred set must survive removing its first sheet');
+        }
+        const matching = style('Preferred', 40);
+        document.head.insertBefore(matching, earlier);
+        if (width() !== '40px') throw Error('matching sheet must use the established set');
+        earlier.sheet.disabled = false;
+        width() === '30px' && !earlier.disabled;
+    "#).unwrap().to_boolean());
+}
+
+#[test]
+fn failed_link_cannot_preempt_the_first_successful_stylesheet_set() {
+    let mut doc = donnatella_html::parse("\
+        <link rel=stylesheet title=Failed href=failed.css>
+        <link id=valid rel=stylesheet title=Preferred href=valid.css>
+        <style title=Other>#box { width: 30px }</style>
+        <div id=box></div>");
+    doc.set_url(Some("https://example.test/page".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_stylesheet_loader(std::rc::Rc::new(|url| {
+        url.ends_with("/valid.css").then(|| b"#box { width: 40px }".to_vec())
+    }));
+    engine.pump_stylesheet_tasks().unwrap();
+    assert!(engine.eval(r#"
+        !document.getElementById('valid').sheet.disabled
+            && getComputedStyle(document.getElementById('box')).width === '40px'
+    "#).unwrap().to_boolean());
+}
+
+#[test]
 fn explicitly_enabling_an_alternate_link_fetches_and_applies_its_styles() {
     let mut doc = donnatella_html::parse("\
         <style>#box { width: 20px }</style>

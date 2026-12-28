@@ -151,6 +151,7 @@ impl crate::JsEngine {
     /// Deliver the load result of each current author sheet at a document task
     /// checkpoint. Handlers may replace or detach other sheets in the batch.
     pub fn pump_stylesheet_tasks(&mut self) -> boa_engine::JsResult<()> {
+        self.host.doc.borrow_mut().start_stylesheet_associations();
         for _ in 0..50 {
             let sheets = donnatella_render::author_sheets(&self.host.doc.borrow());
             let active: std::collections::HashSet<_> = sheets.iter().map(|(node, _)| *node).collect();
@@ -164,7 +165,9 @@ impl crate::JsEngine {
                 }
                 let success = {
                     let geometry = self.host.geometry.borrow();
-                    sheet.load(&|url| self.host.load_stylesheet(&geometry, url)).1
+                    let success = sheet.load(&|url| self.host.load_stylesheet(&geometry, url)).1;
+                    self.host.record_stylesheet_association(node, &sheet, &geometry);
+                    success
                 };
                 self.completed_stylesheets.insert(node, sheet);
                 let event = crate::UiEvent {
@@ -385,10 +388,44 @@ impl DomHost {
     }
 
     pub(crate) fn load_preceding_stylesheets(&self, before: Option<NodeId>) {
+        self.doc.borrow_mut().start_stylesheet_associations();
         let sheets = donnatella_render::author_sheets_before(&self.doc.borrow(), before);
         let geometry = self.geometry.borrow();
-        for (_, sheet) in sheets {
+        for (node, sheet) in sheets {
             sheet.load(&|url| self.load_stylesheet(&geometry, url));
+            self.record_stylesheet_association(node, &sheet, &geometry);
+        }
+    }
+
+    pub(crate) fn associate_preferred_stylesheets(&self, initial_only: bool) {
+        if !self.doc.borrow_mut().start_stylesheet_associations() && initial_only {
+            return;
+        }
+        let doc = self.doc.borrow();
+        if doc.preferred_stylesheet_set().is_some() {
+            return;
+        }
+        let geometry = self.geometry.borrow();
+        for (node, sheet) in donnatella_render::author_sheets(&doc) {
+            let title = donnatella_render::preferred_stylesheet_candidate(&doc, node, &sheet, &|url| {
+                self.load_stylesheet(&geometry, url).is_some()
+            });
+            if title.is_some_and(|title| doc.record_preferred_stylesheet(title)) {
+                self.mark_dirty();
+                break;
+            }
+        }
+    }
+
+    fn record_stylesheet_association(&self, node: NodeId, sheet: &donnatella_render::AuthorSheet, geometry: &Geometry) {
+        let doc = self.doc.borrow();
+        if doc.preferred_stylesheet_set().is_none() {
+            let title = donnatella_render::preferred_stylesheet_candidate(&doc, node, sheet, &|url| {
+                geometry.sheets.borrow().get(url).is_some_and(Option::is_some)
+            });
+            if title.is_some_and(|title| doc.record_preferred_stylesheet(title)) {
+                self.mark_dirty();
+            }
         }
     }
 

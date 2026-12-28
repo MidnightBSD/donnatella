@@ -66,6 +66,8 @@ pub struct Document {
     embedded_resource_revisions: BTreeMap<NodeId, u64>,
     stylesheet_revisions: BTreeMap<NodeId, u64>,
     stylesheet_rule_overrides: BTreeMap<NodeId, String>,
+    track_stylesheet_associations: bool,
+    preferred_stylesheet_set: std::sync::OnceLock<String>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
@@ -77,7 +79,7 @@ pub struct Document {
     pub(crate) shadow_roots: BTreeMap<NodeId, crate::ShadowRoot>,
     pub(crate) shadow_hosts: BTreeMap<NodeId, NodeId>,
     pub(crate) manual_slot_nodes: BTreeMap<NodeId, Vec<NodeId>>,
-    disabled_style_elements: std::collections::BTreeSet<NodeId>,
+    stylesheet_disabled_overrides: BTreeMap<NodeId, bool>,
     explicitly_enabled_stylesheet_links: BTreeSet<NodeId>,
     started_scripts: BTreeSet<NodeId>,
     non_forced_async_scripts: BTreeSet<NodeId>,
@@ -150,6 +152,8 @@ impl Document {
             embedded_resource_revisions: BTreeMap::new(),
             stylesheet_revisions: BTreeMap::new(),
             stylesheet_rule_overrides: BTreeMap::new(),
+            track_stylesheet_associations: false,
+            preferred_stylesheet_set: std::sync::OnceLock::new(),
             frame_connections: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
@@ -160,7 +164,7 @@ impl Document {
             shadow_roots: BTreeMap::new(),
             shadow_hosts: BTreeMap::new(),
             manual_slot_nodes: BTreeMap::new(),
-            disabled_style_elements: std::collections::BTreeSet::new(),
+            stylesheet_disabled_overrides: BTreeMap::new(),
             explicitly_enabled_stylesheet_links: BTreeSet::new(),
             started_scripts: BTreeSet::new(),
             non_forced_async_scripts: BTreeSet::new(),
@@ -310,7 +314,36 @@ impl Document {
         self.stylesheet_rule_overrides.remove(&node);
         if let Some(revision) = self.stylesheet_revisions.get_mut(&node) {
             *revision = revision.wrapping_add(1);
-            self.disabled_style_elements.remove(&node);
+            self.stylesheet_disabled_overrides.remove(&node);
+        }
+    }
+
+    /// Start processing associations in lifecycle order for a live document.
+    pub fn start_stylesheet_associations(&mut self) -> bool {
+        !std::mem::replace(&mut self.track_stylesheet_associations, true)
+    }
+
+    pub fn preferred_stylesheet_set(&self) -> Option<&str> {
+        self.preferred_stylesheet_set.get().map(String::as_str)
+    }
+
+    /// The first eligible associated sheet establishes the preferred set.
+    pub fn record_preferred_stylesheet(&self, title: &str) -> bool {
+        self.track_stylesheet_associations
+            && self.preferred_stylesheet_set().is_none()
+            && !title.is_empty()
+            && self.preferred_stylesheet_set.set(title.to_owned()).is_ok()
+    }
+
+    pub(crate) fn record_inline_stylesheet_association(&self, node: NodeId) {
+        if self.track_stylesheet_associations
+            && self.preferred_stylesheet_set().is_none()
+            && self.is_css_style_element(node)
+            && self.tree_root(node) == DOCUMENT_NODE
+        {
+            if let Some(title) = self.content_attribute(node, "title") {
+                self.record_preferred_stylesheet(title);
+            }
         }
     }
 
@@ -319,6 +352,7 @@ impl Document {
             && matches!(self.kind(child), NodeKind::Text { .. } | NodeKind::Cdata { .. })
         {
             self.bump_stylesheet_revision(parent);
+            self.record_inline_stylesheet_association(parent);
         }
     }
 
@@ -465,7 +499,7 @@ impl Document {
         if self.is_html_element(id, "object") || self.is_html_element(id, "embed") {
             self.embedded_resource_revisions.insert(id, 0);
         }
-        if self.is_css_style_element(id) || self.is_html_element(id, "link") {
+        if self.is_style_element(id) || self.is_html_element(id, "link") {
             self.stylesheet_revisions.insert(id, 0);
         }
         if self.is_frame_element(id) {
@@ -603,9 +637,6 @@ impl Document {
                 self.arena[p as usize].children.remove(pos);
                 self.textarea_children_changed(p);
             }
-            let mut disabled = std::mem::take(&mut self.disabled_style_elements);
-            disabled.retain(|&style| !self.is_shadow_including_descendant(style, child));
-            self.disabled_style_elements = disabled;
             self.arena[child as usize].parent = None;
             self.finish_slot_tree_change(slots, [p]);
         }
@@ -1352,8 +1383,8 @@ impl Document {
         if matches!(name_lc, "type" | "href" | "rel" | "crossorigin") {
             self.bump_stylesheet_revision(id);
         }
-        if name_lc == "type" && !self.is_css_style_element(id) {
-            self.disabled_style_elements.remove(&id);
+        if name_lc == "type" {
+            self.record_inline_stylesheet_association(id);
         }
         self.selection_attribute_changed(id, name_lc, !replaced, false);
     }
@@ -1362,14 +1393,31 @@ impl Document {
         self.get_attribute(node, "type").is_none_or(|value| value.is_empty() || value.eq_ignore_ascii_case("text/css"))
     }
 
-    pub fn is_css_style_element(&self, node: NodeId) -> bool {
+    fn is_style_element(&self, node: NodeId) -> bool {
         self.element_name(node) == Some("style")
             && matches!(self.element_namespace(node), Some(Namespace::Html | Namespace::Svg))
-            && self.accepts_css_type(node)
+    }
+
+    pub fn is_css_style_element(&self, node: NodeId) -> bool {
+        self.is_style_element(node) && self.accepts_css_type(node)
     }
 
     pub fn style_element_disabled(&self, node: NodeId) -> bool {
-        self.disabled_style_elements.contains(&node)
+        self.is_css_style_element(node)
+            && self.stylesheet_disabled_for_set(node, self.preferred_stylesheet_set())
+    }
+
+    pub fn stylesheet_disabled_for_set(&self, node: NodeId, preferred: Option<&str>) -> bool {
+        (self.is_html_element(node, "link") && self.content_attribute(node, "disabled").is_some())
+            || self.stylesheet_disabled_override(node).unwrap_or_else(|| {
+                self.tree_root(node) == DOCUMENT_NODE
+                    && self.content_attribute(node, "title")
+                        .is_some_and(|title| !title.is_empty() && Some(title) != preferred)
+            })
+    }
+
+    pub fn stylesheet_disabled_override(&self, node: NodeId) -> Option<bool> {
+        self.stylesheet_disabled_overrides.get(&node).copied()
     }
 
     /// Whether removal of the link's disabled attribute explicitly enabled it.
@@ -1378,20 +1426,14 @@ impl Document {
     }
 
     pub fn set_style_element_disabled(&mut self, node: NodeId, disabled: bool) {
-        if disabled && self.is_css_style_element(node) && self.is_connected(node) {
-            self.disabled_style_elements.insert(node);
-        } else {
-            self.disabled_style_elements.remove(&node);
+        if self.is_css_style_element(node) && self.is_connected(node) {
+            self.stylesheet_disabled_overrides.insert(node, disabled);
         }
     }
 
     pub fn set_associated_sheet_disabled(&mut self, node: NodeId, disabled: bool) {
         if self.is_html_element(node, "link") {
-            if disabled {
-                self.disabled_style_elements.insert(node);
-            } else {
-                self.disabled_style_elements.remove(&node);
-            }
+            self.stylesheet_disabled_overrides.insert(node, disabled);
         } else {
             self.set_style_element_disabled(node, disabled);
         }
@@ -1411,6 +1453,9 @@ impl Document {
                     }
                     if matches!(removed.name.as_str(), "type" | "href" | "rel" | "crossorigin") {
                         self.bump_stylesheet_revision(id);
+                    }
+                    if removed.name == "type" {
+                        self.record_inline_stylesheet_association(id);
                     }
                 }
                 if removed.name == "declare" && removed.namespace.is_none() {

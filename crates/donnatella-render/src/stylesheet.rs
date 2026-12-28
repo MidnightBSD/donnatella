@@ -1,6 +1,7 @@
 //! Author stylesheet selection shared by painting and scripted layout.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use donnatella_css::{Tokenizer, expand_imports, matches_screen_media};
 use donnatella_dom::{Document, NodeId};
@@ -122,21 +123,25 @@ fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {
         .any(|token| token.eq_ignore_ascii_case(relation))
 }
 
-fn sheet_title(doc: &Document, node: NodeId) -> Option<&str> {
-    doc.content_attribute(node, "title")
-        .filter(|title| !title.is_empty())
-}
-
-fn preferred_sheet_title<'a>(doc: &'a Document, sheets: &[(NodeId, AuthorSheet)]) -> Option<&'a str> {
-    sheets.iter().find_map(|(node, sheet)| {
-        let alternate = matches!(sheet, AuthorSheet::Linked { .. })
-            && link_has_relation(doc, *node, "alternate")
-            && !doc.link_stylesheet_explicitly_enabled(*node);
-        if alternate || doc.style_element_disabled(*node) {
+/// A successfully associated sheet can establish its document's preferred set.
+pub fn preferred_stylesheet_candidate<'a>(
+    doc: &'a Document,
+    node: NodeId,
+    sheet: &AuthorSheet,
+    resource_available: &dyn Fn(&str) -> bool,
+) -> Option<&'a str> {
+    let title = doc.content_attribute(node, "title").filter(|title| !title.is_empty())?;
+    if doc.stylesheet_disabled_override(node) == Some(true) {
+        return None;
+    }
+    if let AuthorSheet::Linked { url } = sheet {
+        let alternate = link_has_relation(doc, node, "alternate")
+            && !doc.link_stylesheet_explicitly_enabled(node);
+        if alternate || !resource_available(url) {
             return None;
         }
-        sheet_title(doc, *node)
-    })
+    }
+    Some(title)
 }
 
 /// Collect active style and link sheets in document order. The caller supplies
@@ -148,13 +153,25 @@ pub fn collect_author_css(
 ) -> String {
     let mut css = String::new();
     let sheets = author_sheets(doc);
-    let preferred = preferred_sheet_title(doc, &sheets);
+    let preferred_probe = std::cell::RefCell::new(HashMap::new());
+    let preferred = doc.preferred_stylesheet_set().or_else(|| {
+        let title = sheets.iter().find_map(|(node, sheet)| {
+            preferred_stylesheet_candidate(doc, *node, sheet, &|url| {
+                preferred_probe.borrow_mut().entry(url.to_owned())
+                    .or_insert_with(|| load(url)).is_some()
+            })
+        })?;
+        doc.record_preferred_stylesheet(title);
+        Some(title)
+    });
+    let preferred_probe = preferred_probe.into_inner();
+    let load = |url: &str| preferred_probe.get(url).cloned().unwrap_or_else(|| load(url));
     for (node, sheet) in sheets {
-        if doc.style_element_disabled(node) {
+        if doc.stylesheet_disabled_override(node) == Some(true) {
             continue;
         }
         let media = doc.get_attribute(node, "media").unwrap_or_default();
-        if sheet_title(doc, node).is_some_and(|title| Some(title) != preferred)
+        if doc.stylesheet_disabled_for_set(node, preferred)
             || !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
         {
             if let AuthorSheet::Linked { url } = sheet {
@@ -167,9 +184,9 @@ pub fn collect_author_css(
                 AuthorSheet::Inline { base, .. } => base,
                 AuthorSheet::Linked { url } => url,
             };
-            css.push_str(&AuthorSheet::Inline { base: base.clone(), text: override_css.to_owned() }.load(load).0);
+            css.push_str(&AuthorSheet::Inline { base: base.clone(), text: override_css.to_owned() }.load(&load).0);
         } else {
-            css.push_str(&sheet.load(load).0);
+            css.push_str(&sheet.load(&load).0);
         }
         css.push('\n');
     }

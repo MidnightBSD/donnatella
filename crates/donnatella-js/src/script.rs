@@ -325,6 +325,7 @@ pub(crate) fn run_document_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsR
             Timing::Async => host.async_parser_scripts.borrow_mut().push(script),
         }
     }
+    host.associate_preferred_stylesheets(false);
     set_ready_state(host, ReadyState::Interactive, ctx)?;
     if !deferred.is_empty() {
         host.load_preceding_stylesheets(None);

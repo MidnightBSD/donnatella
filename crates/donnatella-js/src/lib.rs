@@ -287,6 +287,7 @@ impl JsEngine {
     /// — including ones thrown later from this script's timer/event
     /// callbacks — report the file they came from instead of "unknown".
     pub fn eval_named(&mut self, src: &str, name: Option<&str>) -> JsResult<JsValue> {
+        self.host.associate_preferred_stylesheets(true);
         let source = match name {
             Some(name) => Source::from_bytes(src).with_path(Path::new(name)),
             None => Source::from_bytes(src),
@@ -308,6 +309,7 @@ impl JsEngine {
     /// becomes `import.meta.url`. Load/link/evaluate errors reject the
     /// returned promise and are reported to the console like script errors.
     pub fn eval_module(&mut self, src: &str, url: &str) -> JsResult<()> {
+        self.host.associate_preferred_stylesheets(true);
         script::eval_module(&self.host, src, url, &mut self.ctx)
     }
 
