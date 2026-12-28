@@ -669,3 +669,89 @@ fn vertical_row_spans_grow_tracks_in_row_and_cell_order() {
     assert_eq!(geometry(html, css, "d").0, 75.0);
     assert_eq!(geometry(html, css, "x").0, 175.0);
 }
+
+#[test]
+fn vertical_empty_cells_support_automatic_physical_dimensions() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for direction in ["ltr", "rtl"] {
+            for collapse in ["separate", "collapse"] {
+                let html = "<table id=t><tr><td id=a></td><td id=b></td></tr><tr><td id=c></td><td id=d></td></tr></table>";
+                let css = format!("table {{ writing-mode:{mode}; direction:{direction}; border-collapse:{collapse}; border-spacing:0 }} td {{ width:auto; height:auto; padding:0 }} #a {{ width:20px }} #b {{ height:30px }} #c {{ width:40px; height:50px }}");
+                let doc = donnatella_html::parse(html);
+                let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+                let (a, b, c, d) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"));
+                assert_eq!((a.width, a.height), (20.0, 50.0), "{mode} {direction} {collapse}");
+                assert_eq!((b.width, b.height), (20.0, 30.0));
+                assert_eq!((c.width, c.height), (40.0, 50.0));
+                assert_eq!((d.width, d.height), (40.0, 30.0));
+                assert_eq!(a.x, b.x); assert_eq!(c.x, d.x);
+                assert_eq!(a.y, c.y); assert_eq!(b.y, d.y);
+                assert_eq!(a.x > c.x, mode == "vertical-rl");
+                assert_eq!(a.y > b.y, direction == "rtl");
+                assert_eq!(geometry(html, &css, "t"), (60.0, 80.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn vertical_cells_size_to_single_fixed_block_children() {
+    let html = "<table id=t><tr><td id=a><div id=ca></div></td><td id=b><div id=cb></div></td></tr><tr><td id=c><div id=cc></div></td><td id=d><div id=cd></div></td></tr></table>";
+    for (mode, direction) in [("vertical-rl", "ltr"), ("vertical-lr", "rtl")] {
+        let css = format!("table {{ writing-mode:{mode}; direction:{direction}; border-spacing:0 }} td {{ padding:0 }} #ca {{ width:20px; height:30px }} #cb {{ width:40px; height:50px }} #cc {{ width:30px; height:40px }} #cd {{ width:10px; height:20px }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "t");
+        let (a, b, c, d) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"));
+        assert_eq!((table.width, table.height), (70.0, 90.0));
+        assert_eq!((a.width, a.height), (40.0, 40.0));
+        assert_eq!((b.width, b.height), (40.0, 50.0));
+        assert_eq!((c.width, c.height), (30.0, 40.0));
+        assert_eq!((d.width, d.height), (30.0, 50.0));
+        let (ca, cb, cc, cd) = (element_box(&tree.root, &doc, "ca"), element_box(&tree.root, &doc, "cb"), element_box(&tree.root, &doc, "cc"), element_box(&tree.root, &doc, "cd"));
+        assert_eq!((ca.x - a.x, cb.x - b.x, cc.x - c.x, cd.x - d.x), (10.0, 0.0, 0.0, 10.0));
+        assert_eq!(ca.y - a.y, if direction == "rtl" { 10.0 } else { 0.0 });
+        assert_eq!(cd.y - d.y, if direction == "rtl" { 30.0 } else { 0.0 });
+    }
+}
+
+
+#[test]
+fn vertical_empty_auto_cells_account_for_padding_and_borders() {
+    let html = "<table id=t><tr><td id=a></td><td id=b></td></tr><tr><td id=c></td><td id=d></td></tr></table>";
+    for (collapse, table_size) in [("separate", (16.0, 16.0)), ("collapse", (14.0, 14.0))] {
+        let css = format!("table {{ writing-mode:vertical-rl; border-collapse:{collapse}; border-spacing:0 }} td {{ padding:2px; border:2px solid }}");
+        assert_eq!(geometry(html, &css, "t"), table_size, "{collapse}");
+        assert_eq!(geometry(html, &css, "a"), if collapse == "collapse" { (6.0, 6.0) } else { (8.0, 8.0) });
+    }
+}
+
+#[test]
+fn vertical_intrinsic_spanning_block_grows_existing_tracks() {
+    let html = "<table id=t><tr><td id=a colspan=2><div id=content></div></td></tr><tr><td id=b></td><td id=c></td></tr></table>";
+    let css = "table { writing-mode:vertical-rl; border-spacing:0 } td { padding:0 } #content { width:100px; height:100px } #b { width:20px; height:30px } #c { width:20px; height:40px }";
+    let doc = donnatella_html::parse(html);
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+    assert_eq!((a.width, a.height), (100.0, 100.0));
+    assert!((b.height - 300.0 / 7.0).abs() < 0.01);
+    assert!((c.height - 400.0 / 7.0).abs() < 0.01);
+    assert_eq!(geometry(html, css, "t"), (120.0, 100.0));
+}
+
+#[test]
+fn vertical_intrinsic_cells_preserve_mixed_authored_sizes() {
+    let html = "<table id=t><tr><td id=a><div id=ca></div></td><td id=b><div id=cb></div></td></tr><tr><td id=c><div id=cc></div></td><td id=d><div id=cd></div></td></tr></table>";
+    for (mode, direction) in [("vertical-rl", "ltr"), ("vertical-lr", "rtl")] {
+        let css = format!("table {{ writing-mode:{mode}; direction:{direction}; border-spacing:0 }} td {{ padding:0 }} #a {{ width:50px }} #b {{ height:70px }} #c {{ width:40px; height:50px }} #ca {{ width:20px; height:30px }} #cb {{ width:40px; height:50px }} #cc {{ width:30px; height:40px }} #cd {{ width:10px; height:20px }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "t");
+        assert_eq!((table.width, table.height), (90.0, 120.0));
+        for (cell_id, child_id, expected) in [("a", "ca", 15.0), ("b", "cb", 5.0), ("c", "cc", 5.0), ("d", "cd", 15.0)] {
+            let cell = element_box(&tree.root, &doc, cell_id);
+            let child = element_box(&tree.root, &doc, child_id);
+            assert_eq!(child.x - cell.x, expected, "{mode} {direction} {cell_id}");
+        }
+    }
+}

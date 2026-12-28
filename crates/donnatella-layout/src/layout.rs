@@ -3976,7 +3976,7 @@ fn layout_table_f(
     b.table_grid_rect = None;
     b.collapsed_borders.clear();
     CollapsedGrid::restore(b);
-    if let Some(height) = layout_vertical_fixed_grid(b, x, y, containing_width, l, cb) {
+    if let Some(height) = layout_vertical_measured_grid(b, x, y, containing_width, l, cb) {
         return height;
     }
     let props = b.props.clone();
@@ -4942,10 +4942,34 @@ fn layout_table_f(
     (b.y - y) + b.height + margin[2]
 }
 
-/// Lay out the supported definite-cell subset on vertical table axes.
+/// Intrinsic content we can currently measure on physical axes without a
+/// vertical text or multi-block formatting implementation.
+fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
+    let child = match cell.children.as_slice() {
+        [] => return Some([0.0, 0.0]),
+        [child] => child,
+        _ => return None,
+    };
+    let p = &child.props;
+    let zero = |lengths: &[Length]| lengths.iter().all(|v| *v == Length::Px(0.0));
+    if cell.props.vertical_align != VAlign::Middle
+        || child.kind != BoxKind::Block || p.display != Display::Block
+        || child.outside_marker.is_some() || !child.children.is_empty()
+        || p.position != Position::Static || p.float != FloatSide::None
+        || !p.transform.is_empty() || p.min_width.is_some() || p.max_width.is_some()
+        || p.min_height.is_some() || p.max_height.is_some()
+        || !zero(&p.margin) || !zero(&p.padding) || !zero(&p.border_width)
+    { return None; }
+    match (p.width, p.height) {
+        (Some(Length::Px(width)), Some(Length::Px(height))) => Some([width.max(0.0), height.max(0.0)]),
+        _ => None,
+    }
+}
+
+/// Lay out the supported definite and simple intrinsic cells on vertical axes.
 /// Complex tracks continue through the existing table path until their sizing,
 /// painting and conflict resolution can all use logical axes together.
-fn layout_vertical_fixed_grid(
+fn layout_vertical_measured_grid(
     table: &mut BoxNode,
     x: f64,
     y: f64,
@@ -4983,15 +5007,21 @@ fn layout_vertical_fixed_grid(
                 cell.props.visibility != Visibility::Visible
                     || cell.props.position != Position::Static || cell.props.table_vertical_align.is_some()
                     || cell.props.writing_mode != p.writing_mode
-                    || !matches!(cell.props.width, Some(Length::Px(_)))
-                    || !matches!(cell.props.height, Some(Length::Px(_)))
+                    || !(auto(cell.props.width) || matches!(cell.props.width, Some(Length::Px(_))))
+                    || !(auto(cell.props.height) || matches!(cell.props.height, Some(Length::Px(_))))
+                    || ((auto(cell.props.width) || auto(cell.props.height)) && vertical_simple_intrinsic(cell).is_none())
                     || cell.props.min_width.is_some() || cell.props.max_width.is_some()
                     || cell.props.min_height.is_some() || cell.props.max_height.is_some()
                     || cell.props.table_char_alignment.is_some()
+                    || cell.props.html_align_hint.is_some() || cell.props.html_align_char
                     || cell.children.iter().any(has_percentage_height)
                     || cell.props.padding.iter().any(|v| v.has_percent())
             })
     }) { return None; }
+    // When intrinsic cells participate, align every simple block child in
+    // the resulting tracks, including children of explicitly sized cells.
+    let has_intrinsic = rows.iter().flat_map(|row| &row.children)
+        .any(|cell| auto(cell.props.width) || auto(cell.props.height));
     let mut occupied = vec![Vec::new(); rows.len()];
     let mut placements = vec![Vec::new(); rows.len()];
     let mut ncols = 0;
@@ -5059,9 +5089,15 @@ fn layout_vertical_fixed_grid(
     let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], &p, Some(containing_width)));
     let outer_width = |cell: &BoxNode| {
         let edges = horizontal_edges(cell, None, l);
-        let width = l.resolve_len(&cell.props.width.unwrap(), &cell.props, None).max(0.0);
-        let specified = if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges };
-        specified.max(min_content_width(cell, l))
+        let intrinsic = if has_intrinsic {
+            vertical_simple_intrinsic(cell).unwrap_or([0.0, 0.0])
+        } else { [0.0, 0.0] };
+        let width = cell.props.width.filter(|width| *width != Length::Auto)
+            .map(|width| l.resolve_len(&width, &cell.props, None).max(0.0));
+        let specified = width.map_or(intrinsic[0] + edges, |width| {
+            if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges }
+        });
+        specified.max(intrinsic[0] + edges).max(min_content_width(cell, l))
     };
     let mut row_widths = vec![0.0_f64; nrows];
     for (r, row) in rows.iter().enumerate() {
@@ -5082,28 +5118,37 @@ fn layout_vertical_fixed_grid(
     }
     let mut col_heights = vec![0.0_f64; ncols];
     let mut cell_heights: Vec<Vec<f64>> = Vec::with_capacity(nrows);
+    let mut intrinsic_content: Vec<Vec<Option<[f64; 2]>>> = Vec::with_capacity(nrows);
     let mut context = l.with_containing_height(None);
     context.inside_table_cell = true;
     for (r, row) in rows.iter_mut().enumerate() {
         let mut measured = Vec::with_capacity(row.children.len());
+        let mut intrinsic_row = Vec::with_capacity(row.children.len());
         for (cell, &(_, cs, rs)) in row.children.iter_mut().zip(&placements[r]) {
             if !p.border_collapse { cell.suppress_border_paint = false; }
             cell.table_cell_fully_collapsed = false;
             cell.table_cell_clip = false;
             cell.suppress_empty_cell_paint = !p.border_collapse && cell.table_cell_empty;
+            let intrinsic = if has_intrinsic { vertical_simple_intrinsic(cell) } else { None };
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
             layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
             let edges = cell_vertical_edges(cell, l);
-            let height = l.resolve_len(&cell.props.height.unwrap(), &cell.props, None).max(0.0);
-            let specified = if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges };
-            let height = specified.max(cell.height);
+            let specified = cell.props.height.filter(|height| *height != Length::Auto)
+                .map(|height| l.resolve_len(&height, &cell.props, None).max(0.0))
+                .map_or(0.0, |height| {
+                    if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges }
+                });
+            let natural = intrinsic.map_or(0.0, |size| size[1] + edges);
+            let height = specified.max(natural).max(cell.height);
             measured.push(height);
+            intrinsic_row.push(intrinsic);
             if cs == 1 {
                 let column = placements[r][measured.len() - 1].0;
                 col_heights[column] = col_heights[column].max(height);
             }
         }
         cell_heights.push(measured);
+        intrinsic_content.push(intrinsic_row);
     }
     let mut column_spans = Vec::new();
     for (r, placement) in placements.iter().enumerate() {
@@ -5149,7 +5194,7 @@ fn layout_vertical_fixed_grid(
         row.width = row_w;
         row.height = row_h;
         row.suppress_border_paint = true;
-        for (cell, &(column, cs, rs)) in row.children.iter_mut().zip(&placements[row_index]) {
+        for (i, (cell, &(column, cs, rs))) in row.children.iter_mut().zip(&placements[row_index]).enumerate() {
             let inline = col_heights[..column].iter().sum::<f64>() + vs * column as f64;
             let inline_extent = col_heights[column..column + cs].iter().sum::<f64>() + vs * (cs - 1) as f64;
             let block_extent = row_widths[row_index..row_index + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
@@ -5157,6 +5202,12 @@ fn layout_vertical_fixed_grid(
             translate(cell, cx - cell.x, cy - cell.y);
             cell.width = cw;
             cell.height = ch;
+            if let Some([content_width, content_height]) = intrinsic_content[row_index][i] {
+                let block_extra = (cw - horizontal_edges(cell, None, l) - content_width).max(0.0);
+                let inline_extra = (ch - cell_vertical_edges(cell, l) - content_height).max(0.0);
+                let dy = if cell.props.direction_rtl { inline_extra } else { 0.0 };
+                for child in &mut cell.children { translate(child, block_extra / 2.0, dy); }
+            }
         }
         block += row_widths[row_index] + hs;
     }
@@ -7770,4 +7821,36 @@ fn layout_inline_run_f(
     lb.flush_last(l, cb, None);
     let total = lb.total_height(y);
     (lb.lines, total)
+}
+
+#[cfg(test)]
+mod vertical_intrinsic_tests {
+    use super::*;
+
+    #[test]
+    fn simple_intrinsic_excludes_non_block_displays_and_markers() {
+        let mut cell = BoxNode::new(BoxKind::TableCell, None, ResolvedProps::default());
+        cell.props.vertical_align = VAlign::Middle;
+        let mut child = BoxNode::new(BoxKind::Block, None, ResolvedProps::default());
+        child.props.width = Some(Length::Px(20.0));
+        child.props.height = Some(Length::Px(30.0));
+        child.props.display = Display::Block;
+        cell.children.push(child);
+        assert_eq!(vertical_simple_intrinsic(&cell), Some([20.0, 30.0]));
+        for display in [Display::ListItem, Display::Flex, Display::Grid] {
+            cell.children[0].props.display = display;
+            assert_eq!(vertical_simple_intrinsic(&cell), None, "{display:?}");
+        }
+        cell.children[0].props.display = Display::Block;
+        cell.children[0].outside_marker = Some(Box::new(BoxNode::new(
+            BoxKind::Marker, None, ResolvedProps::default(),
+        )));
+        assert_eq!(vertical_simple_intrinsic(&cell), None, "outside marker");
+        cell.children[0].outside_marker = None;
+        cell.children[0].props.padding[0] = Length::Px(1.0);
+        assert_eq!(vertical_simple_intrinsic(&cell), None, "child padding");
+        cell.children[0] = BoxNode::new(BoxKind::TextRun, None, ResolvedProps::default());
+        cell.children[0].text = "text".into();
+        assert_eq!(vertical_simple_intrinsic(&cell), None, "text content");
+    }
 }
