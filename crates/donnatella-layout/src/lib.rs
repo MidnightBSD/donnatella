@@ -23,7 +23,7 @@ pub use box_tree::{
     build_box_tree, parse_grid_template, parse_track_list, AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing,
     BoxTree, BgRepeat, CaptionSide, ClearSide, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, GridAutoFlow,
     GridLine, GridTemplate, GridTrack, JustifyContent, JustifyItems, LineHeight, ListStylePosition, ListStyleType, Position,
-    Overflow, ResolvedProps, TableLayout, TableRules, TextAlign, TextDecoration, TextTransform, VAlign, Visibility,
+    Overflow, ResolvedProps, TableLayout, TableRules, TextAlign, TextDecoration, TextTransform, VAlign, Visibility, WritingMode,
 };
 pub use layout::{layout_inline_run, resolve_grid_line, FloatRect, FontMetrics, Layout};
 pub use scroll::{Scrollport, apply_scroll_offsets};

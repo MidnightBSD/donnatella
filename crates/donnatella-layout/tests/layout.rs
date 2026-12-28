@@ -5124,3 +5124,18 @@ fn collapsed_table_outer_border_and_trailing_column_geometry() {
         }
     }
 }
+
+#[test]
+fn writing_mode_preserves_orientation_and_inheritance() {
+    use donnatella_layout::WritingMode;
+    let html = "<div id=horizontal></div><div id=vr><div id=inherited></div><div id=reset></div></div><div id=vl></div><div id=sr></div><div id=sl></div>";
+    let css = "#vr { writing-mode: vertical-rl } #vl { writing-mode: vertical-lr } #sr { writing-mode: sideways-rl } #sl { writing-mode: sideways-lr } #reset { writing-mode: horizontal-tb }";
+    let doc = donnatella_html::parse(html);
+    let tree = donnatella_layout::build_and_layout(&doc, css, 400.0, &donnatella_layout::MockMetrics);
+    for (id, expected) in [("horizontal", WritingMode::HorizontalTb), ("vr", WritingMode::VerticalRl), ("inherited", WritingMode::VerticalRl), ("reset", WritingMode::HorizontalTb), ("vl", WritingMode::VerticalLr), ("sr", WritingMode::SidewaysRl), ("sl", WritingMode::SidewaysLr)] {
+        let node = doc.get_element_by_id(id).unwrap();
+        let b = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        assert_eq!(b.props.writing_mode, expected, "{id}");
+        assert_eq!(b.props.writing_mode.is_vertical(), expected != WritingMode::HorizontalTb, "{id}");
+    }
+}

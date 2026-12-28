@@ -278,3 +278,17 @@ fn auto_table_cell_hints_account_for_edges_and_column_precedence() {
     assert_eq!(geometry(html, css, "b").0, 130.0);
     assert_eq!(geometry(html, css, "c").0, 190.0);
 }
+
+#[test]
+fn vertical_table_tracks_inherit_the_exact_writing_mode() {
+    use donnatella_layout::WritingMode;
+    for (mode, expected) in [("vertical-rl", WritingMode::VerticalRl), ("vertical-lr", WritingMode::VerticalLr)] {
+        let html = "<table id=table><tbody id=group><tr id=row><td id=cell>text</td></tr></tbody></table>";
+        let css = format!("table {{ writing-mode: {mode} }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        for id in ["table", "row", "cell"] {
+            assert_eq!(element_box(&tree.root, &doc, id).props.writing_mode, expected, "{mode} {id}");
+        }
+    }
+}

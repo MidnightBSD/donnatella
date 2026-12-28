@@ -1784,8 +1784,8 @@ impl SubgridEdges {
 fn is_subgrid_on(item: &BoxNode, parent: &ResolvedProps, rows: bool) -> bool {
     let p = &item.props;
     matches!(p.display, Display::Grid | Display::InlineGrid)
-        && !parent.vertical_writing
-        && !p.vertical_writing
+        && !parent.writing_mode.is_vertical()
+        && !p.writing_mode.is_vertical()
         && if rows { &p.grid_template_rows } else { &p.grid_template_columns }.is_subgrid()
 }
 
@@ -3218,7 +3218,7 @@ fn area_size(sizes: &[f64], offsets: &[f64], start: usize, span: usize, gap: f64
 }
 
 fn flex_row_container(b: &BoxNode) -> bool {
-    !b.props.vertical_writing
+    !b.props.writing_mode.is_vertical()
         && matches!(b.props.display, Display::Flex | Display::InlineFlex)
         && matches!(b.props.flex_direction, FlexDirection::Row | FlexDirection::RowReverse)
 }

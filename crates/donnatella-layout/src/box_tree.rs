@@ -572,6 +572,23 @@ impl Default for Direction {
     }
 }
 
+/// CSS writing mode, including the block progression direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+    SidewaysRl,
+    SidewaysLr,
+}
+
+impl WritingMode {
+    pub fn is_vertical(self) -> bool {
+        self != Self::HorizontalTb
+    }
+}
+
 /// CSS `float` (basic left/right support).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FloatSide {
@@ -954,8 +971,8 @@ pub struct ResolvedProps {
     /// Inline direction, used to lay out table columns.
     pub direction_rtl: bool,
     pub bidi_plaintext: bool,
-    /// Whether the writing mode has a vertical inline axis.
-    pub vertical_writing: bool,
+    /// The writing mode controls the physical direction of both axes.
+    pub writing_mode: WritingMode,
     pub white_space_pre: bool,
     /// full `white-space` model (normal/nowrap/pre/pre-wrap/pre-line/break-spaces)
     pub white_space: WhiteSpace,
@@ -1113,7 +1130,7 @@ impl Default for ResolvedProps {
             resolved_bidi_level: None,
             direction_rtl: false,
             bidi_plaintext: false,
-            vertical_writing: false,
+            writing_mode: WritingMode::HorizontalTb,
             white_space_pre: false,
             white_space: WhiteSpace::Normal,
             float: FloatSide::None,
@@ -2417,9 +2434,13 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.direction_rtl = get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
     p.direction = if p.direction_rtl { Direction::Rtl } else { Direction::Ltr };
     p.bidi_plaintext = get("unicode-bidi").is_some_and(|value| value.eq_ignore_ascii_case("plaintext"));
-    p.vertical_writing = get("writing-mode").is_some_and(|value| {
-        matches!(value.to_ascii_lowercase().as_str(), "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr")
-    });
+    p.writing_mode = match get("writing-mode").map(str::to_ascii_lowercase).as_deref() {
+        Some("vertical-rl") => WritingMode::VerticalRl,
+        Some("vertical-lr") => WritingMode::VerticalLr,
+        Some("sideways-rl") => WritingMode::SidewaysRl,
+        Some("sideways-lr") => WritingMode::SidewaysLr,
+        _ => WritingMode::HorizontalTb,
+    };
     p.text_align = parse_align(get("text-align")).unwrap_or(TextAlign::Start);
     p.text_align_declared = style.text_align_declared;
     p.text_align_last = get("text-align-last").and_then(|v| parse_align(Some(v)));
@@ -2871,7 +2892,7 @@ pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) ->
         p.direction = parent.direction;
     }
     if style.get("writing-mode").is_none() {
-        p.vertical_writing = parent.vertical_writing;
+        p.writing_mode = parent.writing_mode;
     }
     if style.get("visibility").is_none() {
         p.visibility = parent.visibility;
