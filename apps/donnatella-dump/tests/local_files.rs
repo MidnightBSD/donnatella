@@ -1,4 +1,4 @@
-//! A page from the web must not pull local files in as stylesheets or images.
+//! Local document handling and subresource access.
 
 use std::process::Command;
 
@@ -51,4 +51,21 @@ fn a_web_page_cannot_load_local_stylesheets_or_backgrounds() {
 fn a_local_page_still_loads_local_stylesheets_and_backgrounds() {
     let stderr = render("disk", None);
     assert!(stderr.contains("[3 images decoded]"), "{stderr}");
+}
+
+#[test]
+fn local_xhtml_extensions_select_xml_unless_mode_is_explicit() {
+    let dir = std::env::temp_dir().join(format!("donnatella-local-xhtml-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for extension in ["xhtml", "XHT"] {
+        let path = dir.join(format!("page.{extension}"));
+        std::fs::write(&path, "<html xmlns='http://www.w3.org/1999/xhtml'><body><P/></body></html>").unwrap();
+        for (arguments, tag) in [(&[][..], "<P>"), (&["--mode", "html5"][..], "<p>")] {
+            let output = Command::new(env!("CARGO_BIN_EXE_donnatella-dump"))
+                .args(arguments).arg("--serialize").arg(&path).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains(tag));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

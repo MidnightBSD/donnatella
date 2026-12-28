@@ -556,7 +556,7 @@ Related general limits: the `font` shorthand ignores line height; `rem` outside 
 
 ### Web Platform Tests
 
-`tools/wpt/run_reftests.sh WPT_ROOT DUMP_BIN OUT_DIR 800 [css dirs…]` renders each `rel=match` reftest and its reference with `donnatella-dump` at 800px, with scripts off, and compares them with ImageMagick (5% fuzz; pass if differing pixels ≤ max(50, 0.2%)). testharness.js and `rel=mismatch` tests are skipped; `/fonts/` and `/resources/` map into the WPT checkout. Raw output is `results.tsv` and `failures.txt` in `OUT_DIR`.
+`tools/wpt/run_reftests.sh WPT_ROOT DUMP_BIN OUT_DIR 800 [css dirs…]` renders each `rel=match` reftest and its reference with `donnatella-dump` at 800px, with scripts off, and compares them with ImageMagick (5% fuzz; pass if differing pixels ≤ max(50, 0.2%)). testharness.js and `rel=mismatch` tests are skipped; `/fonts/` and `/resources/` map into the WPT checkout. Local `.xhtml` and `.xht` documents use the XML parser. Earlier runs that used the HTML parser for local XHTML files are not directly comparable. Raw output is `results.tsv` and `failures.txt` in `OUT_DIR`.
 
 Most recent recorded score per directory. Rows were measured at different times and WPT revisions, so they are not summed. A match can be accidental when test and reference both omit an unsupported feature.
 

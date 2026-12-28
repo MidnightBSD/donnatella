@@ -378,6 +378,11 @@ fn main() -> ExitCode {
         }
         buf
     } else if let Some(path) = file {
+        if std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("xhtml") || extension.eq_ignore_ascii_case("xht"))
+        {
+            content_type = "application/xhtml+xml".into();
+        }
         match std::fs::read(&path) {
             Ok(s) => s,
             Err(e) => {
