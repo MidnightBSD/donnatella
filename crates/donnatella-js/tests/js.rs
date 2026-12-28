@@ -3009,6 +3009,56 @@ fn select_collection_mutations_preserve_option_order_and_element_identity() {
 }
 
 #[test]
+fn select_option_collection_adopts_options_and_groups_from_other_documents() {
+    let mut engine = engine_with("<select id=s><option id=old>Old</option></select>");
+    let result = engine.eval(r#"
+      (() => {
+        const select = document.getElementById('s');
+        const options = select.options;
+        const foreign = document.implementation.createHTMLDocument('foreign');
+        const option = foreign.createElement('option');
+        option.id = 'moving-option';
+        option.value = 'adopted';
+        option.textContent = 'Adopted';
+        option.selected = true;
+        foreign.body.appendChild(option);
+        const previousOwner = option.ownerDocument;
+        options.add(option, 0);
+        if (select.options !== options || select.length !== 2 || options[0] !== option ||
+            option.ownerDocument !== document || option.parentNode !== select || option.value !== 'adopted' ||
+            previousOwner.getElementById('moving-option') !== null) return false;
+
+        const rejected = foreign.createElement('option');
+        foreign.body.appendChild(rejected);
+        try { options.add(rejected, rejected); return false; }
+        catch (error) { if (error.name !== 'NotFoundError') return false; }
+        try { options.add(rejected, document.createElement('div')); return false; }
+        catch (error) { if (error.name !== 'NotFoundError') return false; }
+        if (rejected.ownerDocument !== foreign || rejected.parentNode !== foreign.body) return false;
+
+        const group = foreign.createElement('optgroup');
+        group.label = 'Adopted group';
+        const nested = foreign.createElement('option');
+        nested.value = 'nested';
+        nested.textContent = 'Nested';
+        group.appendChild(nested);
+        options.add(group, null);
+        if (group.ownerDocument !== document || nested.ownerDocument !== document ||
+            group.parentNode !== select || options.length !== 3 || options[0] !== option ||
+            options[2] !== nested) return false;
+
+        const replacement = foreign.createElement('option');
+        replacement.value = 'replacement';
+        options[1] = replacement;
+        if (options[1] !== replacement || replacement.ownerDocument !== document ||
+            replacement.parentNode !== select || options.length !== 3) return false;
+        return true;
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn selectedcontent_updates_on_selection_and_queues_option_removals() {
     let mut engine = engine_with(r#"
         <form id=f><select id=s><button><selectedcontent id=sc></selectedcontent></button>

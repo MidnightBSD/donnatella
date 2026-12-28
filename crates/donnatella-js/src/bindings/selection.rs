@@ -6,7 +6,6 @@ use super::{
     NativeFunction, PropertyDescriptor, element_cap, element_obj, is_descendant, js_string, node_to_js,
 };
 use boa_engine::JsNativeError;
-use donnatella_dom::NodeId;
 
 #[derive(Clone, Copy)]
 enum Property {
@@ -232,22 +231,19 @@ fn remove_option(cap: &ElCap, index: usize, ctx: &mut Context) {
     }
 }
 
-fn option_argument(cap: &ElCap, value: &JsValue, allow_group: bool, ctx: &mut Context) -> JsResult2<NodeId> {
-    let location = element_cap(value, ctx)
+fn option_argument(value: &JsValue, allow_group: bool, ctx: &mut Context) -> JsResult2<ElCap> {
+    Ok(element_cap(value, ctx)
         .filter(|location| {
             let doc = location.host.doc.borrow();
             doc.is_html_element(location.node, "option")
                 || (allow_group && doc.is_html_element(location.node, "optgroup"))
         })
-        .ok_or_else(|| JsNativeError::typ().with_message("Expected an HTML option or option group"))?;
-    if !std::rc::Rc::ptr_eq(&location.host, &cap.host) {
-        return Err(crate::dom_exception::new_error("WrongDocumentError", "The option belongs to another document", ctx));
-    }
-    Ok(location.node)
+        .ok_or_else(|| JsNativeError::typ().with_message("Expected an HTML option or option group"))?)
 }
 
 fn add_option(cap: &ElCap, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
-    let option = option_argument(cap, super::table::required_argument(args)?, true, ctx)?;
+    let option_cap = option_argument(super::table::required_argument(args)?, true, ctx)?;
+    let same_document = std::rc::Rc::ptr_eq(&option_cap.host, &cap.host);
     let before = args.get(1).filter(|value| !value.is_null_or_undefined());
     let reference = match before {
         Some(value) => {
@@ -269,13 +265,21 @@ fn add_option(cap: &ElCap, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsV
         }
         None => None,
     };
-    let mut doc = cap.host.doc.borrow_mut();
+    let doc = cap.host.doc.borrow_mut();
     let parent = reference.and_then(|reference| doc.parent(reference)).unwrap_or(cap.node);
-    if is_descendant(&doc, cap.node, option)
-        || (reference != Some(option) && (parent == option || is_descendant(&doc, parent, option)))
+    if same_document && (is_descendant(&doc, cap.node, option_cap.node)
+        || (reference != Some(option_cap.node)
+            && (parent == option_cap.node || is_descendant(&doc, parent, option_cap.node))))
     {
         return Err(crate::dom_exception::new_error("HierarchyRequestError", "The option cannot contain its parent", ctx));
     }
+    drop(doc);
+    let option = if same_document {
+        option_cap.node
+    } else {
+        super::adopt_subtree(&cap.host, option_cap.identity.location(), ctx)?
+    };
+    let mut doc = cap.host.doc.borrow_mut();
     if reference != Some(option) {
         doc.insert_before(parent, option, reference);
         cap.host.mark_dirty();
@@ -290,24 +294,31 @@ pub(super) fn set_indexed_option(cap: &ElCap, index: usize, value: &JsValue, ctx
         remove_option(cap, index, ctx);
         return Ok(());
     }
-    let option = option_argument(cap, value, false, ctx)?;
-    let mut doc = cap.host.doc.borrow_mut();
+    let option_cap = option_argument(value, false, ctx)?;
+    let same_document = std::rc::Rc::ptr_eq(&option_cap.host, &cap.host);
+    let doc = cap.host.doc.borrow_mut();
     let options = doc.select_option_nodes(cap.node);
-    if let Some(&old) = options.get(index) {
-        let parent = doc.parent(old).expect("a select option has a parent");
-        if parent == option || is_descendant(&doc, parent, option) {
-            return Err(crate::dom_exception::new_error("HierarchyRequestError", "The option cannot contain its parent", ctx));
-        }
-        doc.replace_select_option(cap.node, old, option);
-    } else {
-        if is_descendant(&doc, cap.node, option) {
+    if same_document {
+        if let Some(&old) = options.get(index) {
+            let parent = doc.parent(old).expect("a select option has a parent");
+            if parent == option_cap.node || is_descendant(&doc, parent, option_cap.node) {
+                return Err(crate::dom_exception::new_error("HierarchyRequestError", "The option cannot contain its parent", ctx));
+            }
+        } else if is_descendant(&doc, cap.node, option_cap.node) {
             return Err(crate::dom_exception::new_error("HierarchyRequestError", "The option cannot contain its select", ctx));
         }
+    }
+    drop(doc);
+    let option = if same_document { option_cap.node } else {
+        super::adopt_subtree(&cap.host, option_cap.identity.location(), ctx)?
+    };
+    let mut doc = cap.host.doc.borrow_mut();
+    if let Some(&old) = doc.select_option_nodes(cap.node).get(index) {
+        doc.replace_select_option(cap.node, old, option);
+    } else {
         if index > options.len() {
             doc.resize_select_options(cap.node, index);
-            if doc.select_option_nodes(cap.node).len() < index {
-                return Ok(());
-            }
+            if doc.select_option_nodes(cap.node).len() < index { return Ok(()); }
         }
         doc.append_child(cap.node, option);
     }

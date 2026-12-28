@@ -129,7 +129,7 @@ Supported:
 - Scripted label activation forwards clicks to its current associated control and respects cancellation, disabled state, and interactive descendants. Calling `focus()` on a label without its own focus target forwards to its associated control. Native label clicks forward a trusted click to the associated control in top-level pages and live frames, with checkbox and radio pre-activation and cancellation. Holding the pointer down on a label in the top-level document or a live frame also matches its associated control against `:active`. Native click events still lack PointerEvent metadata.
 - Text selection: `selectionStart/End/Direction`, `select()`, `setSelectionRange()`, `setRangeText()` (UTF-16 offsets); caret and highlight painting, click placement, Shift+arrows/Home/End, Ctrl+A, in top-level and live child documents.
 - Numeric, range and temporal inputs: step validation, `valueAsNumber`, `valueAsDate`, `stepUp()`/`stepDown()`. Range follows writing mode and direction, with click, drag and keys. Native pickers for date, month, week, time, datetime-local and color (including Display P3 and `alpha`; the preview is sRGB).
-- Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, rich option markup and `selectedcontent` parsing and mirroring.
+- Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, cross-document adoption of inserted options and optgroups, rich option markup and `selectedcontent` parsing and mirroring.
 - Datalist: prefix-matched popup (keyboard and pointer) in top-level and live child documents, including nested objects and embeds. `input.list` and `datalist.options` are exposed.
 - File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists. File inputs with a split selector button remain in the Tab order of embedded documents.
 - Image submit buttons with click coordinates, image sizing and `alt` fallback. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
@@ -139,7 +139,6 @@ Gaps:
 
 - No drag selection, vertical or grapheme-cluster caret movement, or clipboard editing. No selection in static child previews. Splitting a surrogate pair yields U+FFFD.
 - Customizable (rich) picker rendering is not implemented.
-- Cross-document option adoption is missing.
 - HTML5 `<select>` parsing follows the current standard, so four tentative WPT cases expecting `<input>` to stay inside a select fail.
 - Native drag-and-drop and clipboard integration for `DataTransfer` are missing.
 - Activation does not propagate between browsing contexts.
