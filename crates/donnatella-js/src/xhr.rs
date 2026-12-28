@@ -178,9 +178,14 @@ pub(crate) fn pump(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<usize> {
 }
 
 /// Headers the browser controls; scripts may not set them.
-fn forbidden_header(name: &str) -> bool {
+fn forbidden_header(name: &str, value: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.starts_with("proxy-") || name.starts_with("sec-") || matches!(name.as_str(),
+    // a method override must not smuggle in a forbidden method
+    let overrides = matches!(name.as_str(), "x-http-method-override" | "x-http-method" | "x-method-override")
+        && value.split(',').map(str::trim).any(|method| {
+            ["connect", "trace", "track"].iter().any(|forbidden| method.eq_ignore_ascii_case(forbidden))
+        });
+    overrides || name.starts_with("proxy-") || name.starts_with("sec-") || matches!(name.as_str(),
         "accept-charset" | "accept-encoding" | "access-control-request-headers"
         | "access-control-request-method" | "connection" | "content-length" | "cookie"
         | "cookie2" | "date" | "dnt" | "expect" | "host" | "keep-alive" | "origin"
@@ -211,7 +216,8 @@ fn prepare(document_url: &str, mut request: ScriptRequest) -> Option<ScriptReque
     if !request.headers.iter().all(|(name, value)| valid_header(name, value)) {
         return None;
     }
-    request.headers.retain(|(name, _)| !forbidden_header(name));
+    // the one check page script cannot get around, for fetch and XHR alike
+    request.headers.retain(|(name, value)| !forbidden_header(name, value));
     if matches!(request.method.as_str(), "GET" | "HEAD") {
         request.body.clear();
     }
@@ -433,5 +439,7 @@ mod tests {
         }
         assert_eq!(with_header("X-A", "a b").unwrap().headers.len(), 1);
         assert!(with_header("Cookie", "1").unwrap().headers.is_empty());
+        assert!(with_header("X-Method-Override", "GET, trace").unwrap().headers.is_empty());
+        assert_eq!(with_header("X-Method-Override", "PATCH").unwrap().headers.len(), 1);
     }
 }

@@ -1283,8 +1283,10 @@
       super(init.body ?? (from ? from._fork() : null));
       this.url = from ? from.url : new URL(String(input), document.baseURI).href;
       this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
+      // read first: a getter here could construct Headers and take the flag
+      const headers = init.headers || (from && from.headers);
       nextHeadersAreForRequest = true;
-      this.headers = new Headers(init.headers || (from && from.headers));
+      this.headers = new Headers(headers);
       this.signal = init.signal || (from && from.signal) || null;
       this.credentials = init.credentials || (from && from.credentials) || 'same-origin';
       this.mode = init.mode || (from && from.mode) || 'cors';
