@@ -389,17 +389,6 @@
     }, 0);
   });
 
-  // nothing in page text can be selected
-  const Selection = interfaceFor('Selection');
-  const selection = Object.create(Selection.prototype);
-  Object.assign(selection, {
-    anchorNode: null, anchorOffset: 0, focusNode: null, focusOffset: 0, isCollapsed: true, rangeCount: 0, type: 'None',
-    toString: () => '', removeAllRanges: noop, empty: noop, addRange: noop, removeRange: noop,
-    collapse: noop, selectAllChildren: noop, containsNode: () => false,
-  });
-  define(global, 'getSelection', () => selection);
-  define(document, 'getSelection', () => selection);
-
   const viewport = new global.EventTarget();
   for (const [name, get] of Object.entries({
     width: () => global.innerWidth, height: () => global.innerHeight, scale: () => 1,

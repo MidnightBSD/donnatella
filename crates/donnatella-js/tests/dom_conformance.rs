@@ -58,3 +58,33 @@ fn attributes_are_nodes() {
         "#,
     );
 }
+
+#[test]
+fn ranges_and_selection() {
+    holds(
+        "<p id=p>hello <b>bold</b> world</p>",
+        r#"
+        const p = document.getElementById('p'), first = p.firstChild;
+        const range = document.createRange();
+        check('new', range instanceof Range && range.collapsed && range.startContainer === document);
+        range.setStart(first, 2);
+        range.setEnd(p.lastChild, 3);
+        check('text', range.toString() === 'llo bold wo' && range.commonAncestorContainer === p);
+        check('clone', range.cloneContents().textContent === 'llo bold wo' && p.textContent === 'hello bold world');
+        const selection = getSelection();
+        check('empty', selection.rangeCount === 0 && selection === document.getSelection());
+        selection.addRange(range);
+        check('selected', selection.toString() === 'llo bold wo' && selection.anchorNode === first
+          && selection.getRangeAt(0) === range);
+        selection.extend(first, 0);
+        check('extend', selection.direction === 'backward' && selection.focusOffset === 0);
+        check('offset', throws('offset', () => range.setStart(first, 99)) === 'IndexSizeError');
+        range.setStart(first, 2);
+        range.setEnd(p.lastChild, 3);
+        const gone = range.extractContents();
+        check('extract', gone.textContent === 'llo bold wo' && p.textContent === 'herld' && range.collapsed);
+        range.insertNode(document.createTextNode('--'));
+        check('insert', p.textContent === 'he--rld' && range.toString() === '--');
+        "#,
+    );
+}
