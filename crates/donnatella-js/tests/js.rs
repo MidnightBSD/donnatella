@@ -3967,6 +3967,67 @@ fn document_anchors_and_embeds_are_live_html_collections() {
 }
 
 #[test]
+fn legend_access_keys_delegate_focus_and_activation_in_fieldset_tree_order() {
+    let mut engine = engine_with(r#"
+        <fieldset><div><input id=before></div><legend accesskey=a><input id=later></legend></fieldset>
+        <fieldset id=group><legend id=legend accesskey=b tabindex=0>
+          <label>Label <input id=inside></label>
+        </legend><input id=after></fieldset>
+        <fieldset><legend accesskey=c>Checkbox</legend><input type=checkbox id=check></fieldset>
+        <fieldset><legend accesskey=d>Disabled</legend><input disabled><input id=blocked></fieldset>
+        <fieldset><legend accesskey=e>Hidden</legend><input type=hidden><textarea id=visible></textarea></fieldset>
+    "#);
+    engine.eval(r#"
+        const log = [];
+        document.addEventListener("focus", event => log.push("focus " + event.target.id), true);
+        document.addEventListener("click", event =>
+            log.push("click " + event.target.id + " " + event.isTrusted));
+    "#).unwrap();
+    let now = std::time::Instant::now();
+    for key in ['a', 'b', 'c', 'e'] {
+        assert!(engine.activate_access_key(key, now));
+    }
+    assert!(!engine.activate_access_key('d', now));
+    engine.eval(r#"
+        const inside = document.getElementById("inside");
+        if (log.join(",") !== "focus before,focus inside,click check true,focus visible" ||
+            !document.getElementById("check").checked) {
+            throw Error(log.join(","));
+        }
+        inside.remove();
+    "#).unwrap();
+    assert!(engine.activate_access_key('b', now));
+    assert!(engine.eval("document.activeElement.id === 'after'").unwrap().to_boolean());
+}
+
+#[test]
+fn legend_access_keys_without_a_delegate_keep_the_legend_as_the_target() {
+    let mut engine = engine_with(r#"
+        <legend accesskey=a><input id=outside></legend>
+        <legend id=standalone accesskey=z tabindex=0>Standalone</legend>
+        <fieldset><div><legend accesskey=b>Wrapped</legend></div><input id=wrapped></fieldset>
+        <fieldset><legend accesskey=c>Empty</legend><legend tabindex=0 accesskey=f>Other</legend>
+          <label for=outside accesskey=g>Outside</label>
+        </fieldset>
+        <fieldset><legend accesskey=d>Empty fieldset</legend></fieldset><input id=trailing>
+        <input id=baseline>
+    "#);
+    engine.eval(r#"
+        document.getElementById("baseline").focus();
+        const clicks = [];
+        document.addEventListener("click", event => clicks.push(event.target.tagName));
+    "#).unwrap();
+    let now = std::time::Instant::now();
+    for key in ['a', 'b', 'c', 'd'] {
+        assert!(engine.activate_access_key(key, now));
+        assert!(engine.eval("document.activeElement.id === 'baseline'").unwrap().to_boolean());
+    }
+    assert!(engine.activate_access_key('z', now));
+    assert!(engine.eval("document.activeElement.id === 'standalone' &&
+        clicks.join(',') === 'LEGEND,LEGEND,LEGEND,LEGEND,LEGEND'").unwrap().to_boolean());
+}
+
+#[test]
 fn document_applets_is_an_empty_html_collection_per_document() {
     let mut engine = engine_with("<applet id=old></applet><object type=application/x-java-applet></object>");
     engine.eval(r#"

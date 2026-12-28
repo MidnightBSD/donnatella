@@ -2,6 +2,13 @@
 
 use crate::{Document, NodeId, Namespace, DOCUMENT_NODE};
 
+/// What a matched access key does in the current document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessKeyCommand {
+    Activate(NodeId),
+    Focus(NodeId),
+}
+
 impl Document {
     /// Get the first usable key token in the element's preference order.
     pub fn access_key(&self, node: NodeId) -> Option<char> {
@@ -17,15 +24,61 @@ impl Document {
     }
 
     /// Find an enabled command in tree order for the current keyboard input.
-    pub fn access_key_target(&self, key: char) -> Option<NodeId> {
-        self.shadow_including_elements().into_iter().find(|&node| {
-            self.access_key(node).is_some_and(|assigned| assigned.to_lowercase().eq(key.to_lowercase()))
-                && self.focus_allowed(node)
-                && !self.is_input_type(node, "hidden")
-                && !self.form_control_disabled(node)
-                && (!self.is_html_element(node, "option")
-                    || !self.option_select(node).is_some_and(|select| self.form_control_disabled(select)))
+    pub fn access_key_target(&self, key: char) -> Option<AccessKeyCommand> {
+        self.shadow_including_elements().into_iter().find_map(|node| {
+            let assigned = self.access_key(node)?;
+            if !assigned.to_lowercase().eq(key.to_lowercase()) || !self.access_key_available(node) {
+                return None;
+            }
+            let delegate = self.is_html_element(node, "legend")
+                .then(|| self.legend_access_key_delegate(node)).flatten();
+            let Some(delegate) = delegate else { return Some(AccessKeyCommand::Activate(node)); };
+            let target = match delegate {
+                AccessKeyCommand::Activate(target) | AccessKeyCommand::Focus(target) => target,
+            };
+            self.access_key_available(target).then_some(delegate)
         })
+    }
+
+    fn access_key_available(&self, node: NodeId) -> bool {
+        self.focus_allowed(node)
+            && !self.is_input_type(node, "hidden")
+            && !self.form_control_disabled(node)
+            && (!self.is_html_element(node, "option")
+                || !self.option_select(node).is_some_and(|select| self.form_control_disabled(select)))
+    }
+
+    /// A link or control with a click action even without its own access key.
+    pub fn has_access_key_click_action(&self, node: NodeId) -> bool {
+        self.is_html_element(node, "a") && self.has_attribute(node, "href")
+            || self.is_html_element(node, "button")
+            || ["submit", "reset", "image", "button", "radio", "checkbox"]
+                .into_iter().any(|kind| self.is_input_type(node, kind))
+    }
+
+    pub fn access_key_option_owner(&self, node: NodeId) -> Option<NodeId> {
+        (self.is_html_element(node, "option") && self.content_attribute(node, "value") != Some(""))
+            .then(|| self.option_select(node)).flatten()
+    }
+
+    fn legend_access_key_delegate(&self, legend: NodeId) -> Option<AccessKeyCommand> {
+        let fieldset = self.parent(legend).filter(|&node| self.is_html_element(node, "fieldset"))?;
+        let mut pending: Vec<_> = self.children(fieldset).iter().rev().copied().collect();
+        while let Some(node) = pending.pop() {
+            pending.extend(self.children(node).iter().rev().copied());
+            let tag = (self.element_namespace(node) == Some(&Namespace::Html))
+                .then(|| self.element_name(node)).flatten();
+            match tag {
+                None | Some("legend" | "label") => {}
+                Some("input") if self.is_input_type(node, "hidden") => {}
+                _ if self.has_access_key_click_action(node) || self.access_key_option_owner(node).is_some()
+                    || self.access_key(node).is_some() => return Some(AccessKeyCommand::Activate(node)),
+                // An ordinary legacy control without a command receives focus.
+                Some("input" | "select" | "textarea") => return Some(AccessKeyCommand::Focus(node)),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Retarget a node for an observer in a different DOM tree.

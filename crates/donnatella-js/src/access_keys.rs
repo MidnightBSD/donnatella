@@ -1,7 +1,7 @@
 use std::{rc::Rc, time::Instant};
 
 use boa_engine::JsResult;
-use donnatella_dom::NodeId;
+use donnatella_dom::{AccessKeyCommand, NodeId};
 
 use crate::bindings::{ActivationTargets, ElCap};
 use crate::{JsEngine, PointerClick, UiEvent, focus};
@@ -12,32 +12,27 @@ impl JsEngine {
         if !self.host.has_browsing_context.get() {
             return false;
         }
-        let target = self.host.doc.borrow().access_key_target(key);
-        let Some(node) = target else { return false };
+        let command = self.host.doc.borrow().access_key_target(key);
+        let Some(command) = command else { return false };
         self.notify_user_activation(input_time);
-        if let Err(error) = self.run_access_key_command(node) {
+        let result = match command {
+            AccessKeyCommand::Activate(node) => self.run_access_key_command(node),
+            AccessKeyCommand::Focus(node) => focus::focus_element(&self.host, node, &mut self.ctx)
+                .and_then(|()| self.ctx.run_jobs()),
+        };
+        if let Err(error) = result {
             self.report_error(&error);
         }
         true
     }
 
     fn run_access_key_command(&mut self, node: NodeId) -> JsResult<()> {
-        let select = {
-            let doc = self.host.doc.borrow();
-            (doc.is_html_element(node, "option") && doc.content_attribute(node, "value") != Some(""))
-                .then(|| doc.option_select(node)).flatten()
-        };
+        let select = self.host.doc.borrow().access_key_option_owner(node);
         if let Some(select) = select {
             return self.activate_option_access_key(select, node);
         }
 
-        let focus_first = {
-            let doc = self.host.doc.borrow();
-            !(doc.is_html_element(node, "a") && doc.has_attribute(node, "href")
-                || doc.is_html_element(node, "button")
-                || ["submit", "reset", "image", "button", "radio", "checkbox"]
-                    .into_iter().any(|kind| doc.is_input_type(node, kind)))
-        };
+        let focus_first = !self.host.doc.borrow().has_access_key_click_action(node);
         let cap = ElCap::new(self.host.clone(), node);
         if focus_first {
             focus::focus_element(&self.host, node, &mut self.ctx)?;

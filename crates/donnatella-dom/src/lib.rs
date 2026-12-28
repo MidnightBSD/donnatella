@@ -45,6 +45,7 @@ pub use document::{Document, FrameInitialization, MoveError, SubtreeTransfer, Tr
 pub use dialog::DialogCloseMode;
 pub use directionality::{Directionality, strong_direction};
 pub use fragment::{AncestorReveal, IndicatedPart};
+pub use focus::AccessKeyCommand;
 pub use forms::FormFile;
 pub use gauge::{Meter, MeterRegion, Progress};
 pub use mutation::{ChildChange, Mutation, MutationKind};
