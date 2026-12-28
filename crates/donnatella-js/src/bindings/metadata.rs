@@ -572,7 +572,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             ("dirName", "dirname", DomString), ("autocomplete", "autocomplete", DomString),
             ("maxLength", "maxlength", NonNegative), ("minLength", "minlength", NonNegative),
             ("cols", "cols", PositiveFallback(20)), ("rows", "rows", PositiveFallback(2)),
-            ("required", "required", Boolean),
+            ("required", "required", Boolean), ("readOnly", "readonly", Boolean),
         ][..]),
         (Interface::Label, "HTMLLabelElement", &[("htmlFor", "for", DomString)][..]),
         (Interface::Fieldset, "HTMLFieldSetElement", &[name, disabled][..]),

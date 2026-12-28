@@ -494,6 +494,24 @@ fn form_validation_checks_required_controls_and_live_custom_errors() {
 }
 
 #[test]
+fn textarea_required_and_readonly_reflect_and_update_validation() {
+    let mut e = engine_with("<!doctype html><form id=f><textarea id=area required></textarea></form>");
+    assert!(e.eval(r#"
+        const area = document.getElementById('area');
+        if (!area.required || area.readOnly || !area.validity.valueMissing || !area.willValidate)
+            throw Error('initial textarea constraint state');
+        area.readOnly = true;
+        if (!area.hasAttribute('readonly') || area.willValidate || !area.validity.valid)
+            throw Error('readonly reflection and validation bar');
+        area.readOnly = false;
+        if (area.hasAttribute('readonly') || !area.willValidate || !area.validity.valueMissing)
+            throw Error('readonly removal');
+        area.required = false;
+        !area.hasAttribute('required') && !area.validity.valueMissing && area.willValidate
+    "#).unwrap().to_boolean());
+}
+
+#[test]
 fn input_type_and_range_constraints_share_submit_and_selector_state() {
     let mut e = engine_with("<!doctype html><form id=f><input id=email type=email><input id=url type=url><input id=number type=number min=-1 max=3><input id=overnight type=time min=21:00 max=06:00 step=any><input id=date type=date required max=9999-12-31><input id=week type=week min=2000-W03></form>");
     let submitted = Rc::new(std::cell::Cell::new(0));
