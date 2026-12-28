@@ -11,7 +11,7 @@ or test-run logs; git history and commit messages hold those.
 
 ### HTML parsing and element coverage
 
-- All 91 HTML 4.01 element names (Strict, Transitional, Frameset) parse and serialize in HTML4, HTML5 and XHTML modes. This is parser coverage only; behavior is listed below.
+- Parser coverage includes all 91 HTML 4.01 element names (Strict, Transitional, Frameset). In HTML4 mode, `isindex` serializes as its generated form.
 - Adoption agency recovery, formatting reconstruction and per-template insertion modes are implemented.
 - The parser builds the whole tree before scripts run (no streaming or script-driven tree mutation during parsing). `document.write()` only appends the parsed markup to `<body>`, and throws on XML documents.
 - HTML4 mode expands `isindex` into a form (browser selects it for HTML 4.0/4.01 public doctypes). XHTML 1.0 Transitional keeps the element and adds a prompt and field. Submission is UTF-8, not document-encoding dependent. HTML5 and XHTML Strict leave it alone.
