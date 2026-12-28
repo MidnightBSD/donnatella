@@ -3053,8 +3053,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let deferred_iframes = lazy_images::laid_out_loads(&tree.root, iframe_loads.deferred());
         let tree = Arc::new(tree);
         let blink = blink::hidden_phase(&doc, &tree);
-        let focus = focus_rects(&forms, &doc, &tree);
-        let blink_focus = blink.as_ref().map_or_else(Vec::new, |tree| focus_rects(&forms, &doc, tree));
+        let focus = focus_outlines(&forms, &doc, &tree);
+        let blink_focus = blink.as_ref().map_or_else(Vec::new, |tree| focus_outlines(&forms, &doc, tree));
         let scene = frame_scroll::Scene {
             width: paint_width,
             height,
@@ -3157,15 +3157,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     });
 }
 
-fn focus_rects(forms: &FormState, doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<frame_scroll::Rect> {
+fn focus_outlines(forms: &FormState, doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<image_map::FocusOutline> {
     let Some(focused) = forms.focus_target(doc) else { return Vec::new() };
     if let Some(image) = forms.map_area_image(doc, focused) {
         return image_map::image_box(doc, &tree.root, image).and_then(|image_box| {
-            image_map::focus_bounds(doc, focused, image_rect(image_box))
-        }).into_iter().collect();
+            image_map::focus_outline(doc, focused, image_rect(image_box))
+        }).map(image_map::FocusOutline::Area).into_iter().collect();
     }
     if link_focus::is_link(doc, focused) {
-        return link_focus::fragments(doc, &tree.root).remove(&focused).unwrap_or_default();
+        return link_focus::fragments(doc, &tree.root).remove(&focused).unwrap_or_default()
+            .into_iter().map(image_map::FocusOutline::Rectangle).collect();
     }
     Vec::new()
 }
@@ -5316,7 +5317,12 @@ fn focused_frame(page: &Rc<RefCell<PageState>>) -> Option<frames::Focus> {
     }).flatten()
 }
 
-fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[f64; 4]>)> {
+enum FrameFocusOutline {
+    Rectangles(Vec<[f64; 4]>),
+    MapArea(image_map::AreaOutline),
+}
+
+fn focused_frame_outline(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], FrameFocusOutline)> {
     let focus = focused_frame(page)?;
     let page = page.borrow();
     let state = page.child_frames(focus).lock().unwrap();
@@ -5326,6 +5332,11 @@ fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[
     if let Some(nested) = page.nested_focus.as_ref().filter(|nested| nested.sequential && nested.target.outer.source == focus) {
         let frame = state.child(focus.node())?;
         if !state.child_was_presented(frame) || !Arc::ptr_eq(&frame.document_token, &nested.target.outer.token) { return None; }
+        if let Some(outline) = image_map::outline_in_nested(
+            &frame.document, &frame.tree, &frame.nested, &nested.target.path, nested.node,
+        ).and_then(|outline| outline.project(frame.slot.bounds, [frame.image.width, frame.image.height], frame.offset)) {
+            return Some((frame.slot.bounds, FrameFocusOutline::MapArea(outline)));
+        }
         let rect = frame.tab_targets().into_iter().find_map(|target| match target {
             frames::FrameTabTarget::NestedFocus { path, node, rect }
                 if node == nested.node && path.len() == nested.target.path.len()
@@ -5335,10 +5346,17 @@ fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[
         let [left, top, width, height] = frame.slot.bounds;
         let sx = width / f64::from(frame.image.width);
         let sy = height / f64::from(frame.image.height);
-        return Some((frame.slot.bounds, vec![[left + (rect.0 - frame.offset[0]) * sx,
-            top + (rect.1 - frame.offset[1]) * sy, rect.2 * sx, rect.3 * sy]]));
+        return Some((frame.slot.bounds, FrameFocusOutline::Rectangles(vec![[left + (rect.0 - frame.offset[0]) * sx,
+            top + (rect.1 - frame.offset[1]) * sy, rect.2 * sx, rect.3 * sy]])));
     }
-    state.focus_rects(focus.node())
+    let frame = state.child(focus.node())?;
+    if let Some(outline) = state.focused_node(focus.node())
+        .and_then(|area| image_map::outline_in_tree(&frame.document, &frame.tree, area))
+        .and_then(|outline| outline.project(frame.slot.bounds, [frame.image.width, frame.image.height], frame.offset))
+    {
+        return Some((frame.slot.bounds, FrameFocusOutline::MapArea(outline)));
+    }
+    state.focus_rects(focus.node()).map(|(bounds, rects)| (bounds, FrameFocusOutline::Rectangles(rects)))
 }
 
 fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) -> bool {

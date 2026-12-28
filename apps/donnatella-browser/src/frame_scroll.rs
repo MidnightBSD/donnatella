@@ -261,8 +261,8 @@ pub(crate) struct PagePaint {
     pub(crate) images: HashMap<NodeId, Image>,
     pub(crate) markers: MarkerImages,
     pub(crate) posters: HashMap<NodeId, Image>,
-    pub(crate) focus: Vec<Rect>,
-    pub(crate) blink_focus: Vec<Rect>,
+    pub(crate) focus: Vec<crate::image_map::FocusOutline>,
+    pub(crate) blink_focus: Vec<crate::image_map::FocusOutline>,
 }
 
 impl Scene {
@@ -335,8 +335,11 @@ impl Scene {
             let surface = donnatella_render::render_to_surface_with_resources(
                 self.width, self.height, tree, resources, metrics,
             )?;
-            for &bounds in focus {
-                crate::image_map::paint_focus(&surface, bounds)?;
+            if !focus.is_empty() {
+                let cr = cairo::Context::new(&surface)?;
+                for outline in focus {
+                    outline.paint(&cr)?;
+                }
             }
             return Ok(surface);
         }

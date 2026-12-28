@@ -214,16 +214,24 @@ mod imp {
             #[cfg(feature = "media")]
             self.media.borrow().snapshot(snapshot, &*obj);
             if obj.has_focus() {
-                let focus = obj.page().and_then(|page| crate::focused_frame_rects(&page));
-                if let Some((bounds, rects)) = focus {
+                let focus = obj.page().and_then(|page| crate::focused_frame_outline(&page));
+                if let Some((bounds, outline)) = focus {
                     let rect = |[x, y, width, height]: [f64; 4]| {
                         gtk4::graphene::Rect::new(x as f32, y as f32, width as f32, height as f32)
                     };
                     let color = gtk4::gdk::RGBA::new(0.15, 0.45, 1.0, 1.0);
                     snapshot.push_clip(&rect(bounds));
-                    for bounds in rects {
-                        let outline = gtk4::gsk::RoundedRect::from_rect(rect(bounds), 0.0);
-                        snapshot.append_border(&outline, &[2.0; 4], &[color; 4]);
+                    match outline {
+                        crate::FrameFocusOutline::Rectangles(rects) => {
+                            for bounds in rects {
+                                let outline = gtk4::gsk::RoundedRect::from_rect(rect(bounds), 0.0);
+                                snapshot.append_border(&outline, &[2.0; 4], &[color; 4]);
+                            }
+                        }
+                        crate::FrameFocusOutline::MapArea(outline) => {
+                            let cr = snapshot.append_cairo(&rect(bounds));
+                            let _ = outline.paint(&cr);
+                        }
                     }
                     snapshot.pop();
                 }
