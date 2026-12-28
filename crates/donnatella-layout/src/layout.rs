@@ -3559,6 +3559,56 @@ fn last_inline_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
     node.children.iter().rev().find_map(|child| last_inline_baseline(child, l))
 }
 
+/// The baseline of an inline table comes from its first row, not its
+/// caption. An empty table falls back to its bottom border edge.
+fn inline_table_first_baseline(table: &BoxNode, l: &Layout) -> f64 {
+    let Some(row) = table.children.iter().find(|child| child.kind == BoxKind::TableRow) else {
+        return table.y + table.height;
+    };
+    let baseline = row.children.iter().filter(|cell| cell.props.vertical_align == VAlign::Baseline)
+        .filter_map(|cell| first_table_baseline(cell, l)).reduce(f64::max);
+    baseline.or_else(|| row.children.iter().map(|cell| {
+        cell.y + cell.height - l.resolve_len(&cell.props.padding[2], &cell.props, Some(cell.width))
+            - l.resolve_len(&cell.props.border_width[2], &cell.props, None)
+    }).reduce(f64::max)).unwrap_or(row.y + row.height / 2.0)
+}
+
+/// Align baseline inline tables with ordinary text. Other inline-level boxes
+/// keep their existing placement until the general line baseline model handles
+/// all vertical-align values and the parent strut together.
+fn align_inline_tables_with_text(items: &mut [BoxNode], heights: &[f64], line_y: f64, l: &Layout) -> Option<f64> {
+    if !items.iter().any(|item| item.props.display == Display::InlineTable)
+        || items.iter().any(|item| {
+            if item.props.display == Display::InlineTable {
+                item.props.vertical_align != VAlign::Baseline || item.props.position != Position::Static
+            } else {
+                !matches!(item.kind, BoxKind::TextRun | BoxKind::Marker) || item.natural_size.is_some()
+                    || item.props.vertical_align != VAlign::Baseline
+            }
+        }) { return None; }
+    let baseline = |item: &BoxNode| {
+        if item.props.display == Display::InlineTable { inline_table_first_baseline(item, l) }
+        else { item.y + l.metrics.text_baseline(&item.text, &item.props.font) }
+    };
+    let target = items.iter().zip(heights).map(|(item, height)| {
+        if item.props.display == Display::InlineTable { baseline(item) } else {
+            let leading = (height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
+            item.y + leading + l.metrics.text_baseline(&item.text, &item.props.font)
+                .max(l.metrics.text_baseline("", &item.props.font))
+        }
+    }).fold(line_y, f64::max);
+    for item in items.iter_mut() {
+        let dy = target - baseline(item);
+        translate(item, 0.0, dy);
+    }
+    Some(items.iter().zip(heights).map(|(item, height)| {
+        if item.props.display == Display::InlineTable { item.y + item.height - line_y } else {
+            let leading = (height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
+            item.y + height - leading - line_y
+        }
+    }).fold(0.0, f64::max))
+}
+
 /// Shared track widths for a segment with at least one spanning annotation.
 fn ruby_segment_widths(node: &BoxNode, l: &Layout) -> Option<(Vec<f64>, f64)> {
     let base = node.children.get(node.ruby_base_row?)?;
@@ -6793,7 +6843,11 @@ impl<'f> LineBuilder<'f> {
             }
         }
         if !ruby {
-            h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, l);
+            if let Some(height) = align_inline_tables_with_text(&mut placed, &run_heights, self.line_y, l) {
+                h = h.max(height);
+            } else {
+                h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, l);
+            }
         }
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
         line.x = line_x;

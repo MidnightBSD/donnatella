@@ -1229,3 +1229,20 @@ fn relative_legacy_side_caption_paints_at_wrapper_percentage_offset() {
     assert_eq!(pixel(150), 0x0000ff, "caption shifts 14px using the 140px wrapper");
     assert_eq!(pixel(108), 0xffffff, "its old position is uncovered");
 }
+
+#[test]
+fn inline_table_first_row_shares_pango_baseline_with_surrounding_text() {
+    fn find<'a>(node: &'a donnatella_layout::BoxNode, text: &str) -> Option<&'a donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text == text { return Some(node); }
+        node.children.iter().find_map(|child| find(child, text))
+    }
+    let doc = donnatella_html::parse("<div>OUTER<table><caption>CAPTION</caption><tr><td>FIRST</td></tr><tr><td>SECOND</td></tr></table></div>");
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body,div {margin:0} div {font:24px sans-serif} table {display:inline-table;border-spacing:0;border:2px solid} caption {font-size:12px} td {vertical-align:baseline;padding:2px;font-size:36px}", 500.0, &metrics);
+    let outer = find(&tree.root, "OUTER").unwrap();
+    let first = find(&tree.root, "FIRST").unwrap();
+    let second = find(&tree.root, "SECOND").unwrap();
+    let baseline = |text: &donnatella_layout::BoxNode| text.y + metrics.text_baseline(&text.text, &text.props.font);
+    assert!((baseline(outer) - baseline(first)).abs() < 0.01);
+    assert!(baseline(second) > baseline(first));
+}

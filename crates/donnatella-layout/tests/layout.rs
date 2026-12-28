@@ -1,7 +1,7 @@
 //! Layout tests with deterministic mock font metrics (char = size/2 wide,
 //! line = size*1.2 high).
 
-use donnatella_layout::{build_and_layout, BoxKind, BoxNode, MockMetrics};
+use donnatella_layout::{build_and_layout, BoxKind, BoxNode, FontMetrics, MockMetrics};
 
 fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
     let doc = donnatella_html::parse(html);
@@ -4300,5 +4300,50 @@ fn legacy_xhtml_side_caption_relative_percent_uses_wrapper_width() {
         let caption = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
         let [grid_x, _, grid_width, _] = table.table_grid_rect.unwrap();
         assert!((caption.x - (table.x + grid_x + grid_width + table.width * 0.1)).abs() < 0.01, "{kind}");
+    }
+}
+
+#[test]
+fn inline_table_baseline_tracks_first_row_not_caption_or_last_row() {
+    for caption in ["", "<caption>CAPTION</caption>"] {
+        let html = format!("<div id=p><span>OUTER</span><table id=t>{caption}<tr><td style='vertical-align:baseline'>FIRST</td></tr><tr><td>SECOND</td></tr></table><span>AFTER</span></div><div id=next>NEXT</div>");
+        let doc = donnatella_html::parse(&html);
+        let css = "body,p {margin:0} table {display:inline-table;border-spacing:0;border:3px solid;padding:0} td {padding:2px} caption {padding:0}";
+        let tree = build_and_layout(&doc, css, 500.0, &MockMetrics);
+        let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+        let outer = run("OUTER");
+        let first = run("FIRST");
+        let second = run("SECOND");
+        let next = find(&tree.root, &|b| b.element == doc.get_element_by_id("next")).unwrap();
+        let baseline = |run: &donnatella_layout::BoxNode| run.y + MockMetrics.text_baseline(&run.text, &run.props.font);
+        assert!((baseline(outer) - baseline(first)).abs() < 0.01, "{caption:?}: outer {} first {}", baseline(outer), baseline(first));
+        assert!(baseline(second) > baseline(first));
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert!(next.y >= table.y + table.height - 0.01, "next line clears table");
+    }
+}
+
+#[test]
+fn empty_inline_table_uses_bottom_border_baseline() {
+    let doc = donnatella_html::parse("<div>OUTER<table id=t></table></div>");
+    let tree = build_and_layout(&doc, "body,p {margin:0} table {display:inline-table;width:30px;height:30px;border:3px solid}", 300.0, &MockMetrics);
+    let outer = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "OUTER").unwrap();
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    assert!((outer.y + MockMetrics.text_baseline(&outer.text, &outer.props.font) - table.y - table.height).abs() < 0.01);
+}
+
+#[test]
+fn inline_table_baseline_uses_first_row_without_baseline_cells() {
+    for row in ["<tr id=r style='height:20px'></tr>", "<tr id=r><td id=c style='vertical-align:middle;height:40px;padding:4px'>MID</td></tr>"] {
+        let html = format!("<div>OUTER<table id=t>{row}<tr><td>SECOND</td></tr></table></div>");
+        let doc = donnatella_html::parse(&html);
+        let tree = build_and_layout(&doc, "body,div {margin:0} table {display:inline-table;border-spacing:0;border:2px solid} td {padding:0}", 500.0, &MockMetrics);
+        let outer = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "OUTER").unwrap();
+        let first = find(&tree.root, &|b| b.element == doc.get_element_by_id("r")).unwrap();
+        let expected = if let Some(id) = doc.get_element_by_id("c") {
+            let cell = find(&tree.root, &|b| b.element == Some(id)).unwrap();
+            cell.y + cell.height - 4.0
+        } else { first.y + first.height / 2.0 };
+        assert!((outer.y + MockMetrics.text_baseline(&outer.text, &outer.props.font) - expected).abs() < 0.01, "{row}");
     }
 }
