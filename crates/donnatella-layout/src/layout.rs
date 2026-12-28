@@ -12,7 +12,7 @@ use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
-    ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
+    ClearSide, ControlAppearance, ControlKind, ControlPlaceholderStyle, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
     ResolvedProps, RubySpacing, TableCellBackground, TableLayout, TableRowGroupKind, TableRules,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
 };
@@ -5840,6 +5840,14 @@ fn layout_modal_dialog(dialog: &mut BoxNode, width: f64, height: f64, l: &Layout
     translate(dialog, x - dialog.x, y - dialog.y);
 }
 
+struct InlineControl {
+    label: String,
+    appearance: ControlAppearance,
+    focused: bool,
+    selection: Option<[usize; 2]>,
+    placeholder_style: Option<Box<ControlPlaceholderStyle>>,
+}
+
 /// One inline item: a text run or a replaced box.
 struct InlineItem {
     text: Option<String>,
@@ -5856,7 +5864,7 @@ struct InlineItem {
     element: Option<NodeId>,
     generated_from: Option<NodeId>,
     alt_text: Option<String>,
-    control: Option<(String, ControlAppearance, bool, Option<[usize; 2]>)>,
+    control: Option<InlineControl>,
     /// Replaced boxes keep their whole style: backgrounds, borders, padding.
     style: Option<Box<ResolvedProps>>,
     font: FontSpec,
@@ -6086,7 +6094,13 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     element: b.element,
                     generated_from: b.generated_from,
                     alt_text: b.alt_text.clone(),
-                    control: b.control_label.map(|label| (label, b.control_appearance, b.focused, b.control_text_selection)),
+                    control: b.control_label.map(|label| InlineControl {
+                        label,
+                        appearance: b.control_appearance,
+                        focused: b.focused,
+                        selection: b.control_text_selection,
+                        placeholder_style: b.control_placeholder_style,
+                    }),
                     style: Some(Box::new(b.props.clone())),
                     font: b.props.font.clone(),
                     color: b.props.color,
@@ -6884,11 +6898,12 @@ impl<'f> LineBuilder<'f> {
                 b.height = h0;
                 b.text = item.text.unwrap_or_default();
                 b.alt_text = item.alt_text;
-                if let Some((label, appearance, focused, selection)) = item.control {
-                    b.control_label = Some(label);
-                    b.control_text_selection = selection;
-                    b.control_appearance = appearance;
-                    b.focused = focused;
+                if let Some(control) = item.control {
+                    b.control_label = Some(control.label);
+                    b.control_text_selection = control.selection;
+                    b.control_appearance = control.appearance;
+                    b.control_placeholder_style = control.placeholder_style;
+                    b.focused = control.focused;
                 }
                 b.inline_svg = item.inline_svg;
                 b.natural_size = item.natural_size;

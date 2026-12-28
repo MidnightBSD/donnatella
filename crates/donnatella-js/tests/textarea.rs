@@ -48,6 +48,24 @@ fn reset_restores_the_latest_default_and_resumes_clean_tracking() {
 }
 
 #[test]
+fn computed_placeholder_style_tracks_the_originating_textarea() {
+    let mut js = JsEngine::new(parse(
+        "<style>textarea {color: blue; background-color: white}
+         textarea::placeholder {color: red; opacity: 0.5; background-color: inherit}
+         textarea.changed::placeholder {color: green}</style><textarea placeholder='Hint'></textarea>",
+    )).unwrap();
+    js.eval(r#"
+        const textarea = document.querySelector('textarea');
+        const hint = getComputedStyle(textarea, '::placeholder');
+        if (hint.color !== 'rgb(255, 0, 0)' || hint.opacity !== '0.5' || hint.backgroundColor !== 'rgb(255, 255, 255)' ||
+            getComputedStyle(textarea).color !== 'rgb(0, 0, 255)')
+            throw Error('placeholder style must be separate from the textarea style');
+        textarea.className = 'changed';
+        if (hint.color !== 'rgb(0, 128, 0)') throw Error('placeholder style must remain live');
+    "#).unwrap();
+}
+
+#[test]
 #[ignore = "set DONNATELLA_WPT_TEXTAREA_DIR to the pinned the-textarea-element directory"]
 fn pinned_wpt_textarea_value_cloning_and_wrapping() {
     let directory =

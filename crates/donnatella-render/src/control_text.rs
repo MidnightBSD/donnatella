@@ -161,6 +161,9 @@ pub(crate) fn paint_label(
         highlight_selection(cr, label, &text, start, end);
     }
     cr.move_to(x, y);
+    if let Some(style) = &control.control_placeholder_style {
+        set_color(cr, donnatella_css::Color { a: style.color.a * style.opacity, ..style.color });
+    }
     pangocairo::functions::show_layout(cr, &text.layout);
     if let Some([start, _]) = text.selection.filter(|[start, end]| start == end) {
         let (cursor, _) = text.layout.cursor_pos(start);

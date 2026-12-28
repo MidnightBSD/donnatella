@@ -1251,7 +1251,8 @@ fn paint_box_inner(
             return;
         }
         if let Some(label) = &b.control_label {
-            paint_form_control(cr, b, label, &|label| make_layout(cr, label, &b.props.font, 0.0, 0.0));
+            let font = b.control_placeholder_style.as_ref().map_or(&b.props.font, |style| &style.font);
+            paint_form_control(cr, b, label, &|label| make_layout(cr, label, font, 0.0, 0.0));
             if clip {
                 cr.restore().unwrap();
             }

@@ -141,6 +141,7 @@ rtc rt { font-size: inherit }
 ruby rp { display: none }
 input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
 input[type=file i]::file-selector-button { padding: 2px 6px; margin-inline-end: 4px }
+input::placeholder, textarea::placeholder { color: #999 }
 slot { display: contents }
 selectedcontent > option:not(:checked) { display: none }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }

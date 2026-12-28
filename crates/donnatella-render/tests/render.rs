@@ -1294,6 +1294,25 @@ fn rowspan_growth_paints_proportional_row_boundary() {
 }
 
 #[test]
+fn placeholder_rules_style_the_hint_without_affecting_the_control_value() {
+    let css = "body { margin: 0 } textarea { color: blue; font-size: 18px }
+               textarea::placeholder { color: red; opacity: 0.5; font-size: 24px }";
+    let doc = donnatella_html::parse("<textarea placeholder='Hint'>Value</textarea>
+                                    <textarea placeholder='Hint'></textarea>");
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &PangoMetrics::new());
+    let mut surface = donnatella_render::render_to_surface(800, 100, &tree).unwrap();
+    let data = surface.data().unwrap();
+    let mut colors = data.chunks_exact(4)
+        .map(|pixel| u32::from_ne_bytes(pixel.try_into().unwrap()) & 0x00ff_ffff);
+    assert!(colors.clone().any(|pixel| pixel == 0x0000ff), "value text uses the originating color");
+    assert!(colors.clone().any(|pixel| {
+        let g = (pixel >> 8) & 0xff;
+        pixel >> 16 == 0xff && (126..135).contains(&g) && (pixel & 0xff) == g
+    }), "placeholder text uses the translucent pseudo-element color");
+    assert!(!colors.any(|pixel| pixel == 0xff0000), "the placeholder opacity applies to the text");
+}
+
+#[test]
 fn file_selector_button_paints_its_own_background_and_focus_ring() {
     use donnatella_css::PseudoElement;
     fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {

@@ -1449,6 +1449,14 @@ pub struct FieldsetLayout {
     pub(crate) min_content: bool,
 }
 
+/// The text styling used while an empty control shows its placeholder.
+#[derive(Clone, Debug)]
+pub struct ControlPlaceholderStyle {
+    pub font: FontSpec,
+    pub color: Color,
+    pub opacity: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
@@ -1496,6 +1504,7 @@ pub struct BoxNode {
     /// Focused text selection as UTF-8 byte offsets in the painted label.
     pub control_text_selection: Option<[usize; 2]>,
     pub control_appearance: ControlAppearance,
+    pub control_placeholder_style: Option<Box<ControlPlaceholderStyle>>,
     pub gauge: Option<GaugeAppearance>,
     /// the element currently has focus (browser sets the `focused`
     /// attribute on the element); painted as a focus ring on controls
@@ -1655,6 +1664,7 @@ impl BoxNode {
             control_label: None,
             control_text_selection: None,
             control_appearance: ControlAppearance::default(),
+            control_placeholder_style: None,
             gauge: None,
             focused: false,
             colspan: 1,
@@ -4000,6 +4010,15 @@ fn build_children_with(
                     b.attr_size = Some(attributes);
                 } else if b.kind == BoxKind::Replaced && name != "img" && !loaded_object && !embed {
                     apply_control_appearance(doc, child, name, &mut b);
+                    if let Some(placeholder) = pseudo.get(&(child, PseudoElement::Placeholder)).filter(|_| {
+                        b.control_appearance.placeholder
+                            && matches!(b.control_appearance.kind, ControlKind::Field { .. } | ControlKind::Textarea { .. })
+                    }) {
+                        let props = resolve_props_inherited(placeholder, &b.props);
+                        b.control_placeholder_style = Some(Box::new(ControlPlaceholderStyle {
+                            font: props.font, color: props.color, opacity: props.opacity,
+                        }));
+                    }
                     if b.control_appearance.kind == ControlKind::Range {
                         b.control_appearance.range_start = Some(style.inline_start());
                     }
