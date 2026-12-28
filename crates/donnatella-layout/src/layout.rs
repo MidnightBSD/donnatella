@@ -342,6 +342,16 @@ impl BlockGeometry {
     }
 }
 
+fn table_aligned_margin_left(b: &BoxNode, available: f64, margins: [f64; 4]) -> f64 {
+    let surplus = (available - margins[3] - margins[1]).max(0.0);
+    let alignment = b.table_block_align.filter(|_| b.kind == BoxKind::Block && participates_in_flow(b));
+    margins[3] + match alignment {
+        Some(TextAlign::Center) => surplus / 2.0,
+        Some(TextAlign::Right) => surplus,
+        _ => 0.0,
+    }
+}
+
 fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeometry {
     let props = &b.props;
     let margin = [
@@ -402,7 +412,7 @@ fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeomet
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
-                (margin[3], margin[1])
+                (table_aligned_margin_left(b, total, margin), margin[1])
             };
             (bw, ml, mr)
         }
@@ -1071,7 +1081,7 @@ fn layout_flex_f(
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
-                (margin[3], margin[1])
+                (table_aligned_margin_left(b, total, margin), margin[1])
             };
             (bw, ml, mr)
         }
@@ -2096,7 +2106,7 @@ fn layout_grid_f(
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
-                (margin[3], margin[1])
+                (table_aligned_margin_left(b, total, margin), margin[1])
             };
             (bw, ml, mr)
         }
@@ -3315,6 +3325,21 @@ fn has_percentage_height(node: &BoxNode) -> bool {
         || node.children.iter().any(has_percentage_height)
 }
 
+fn align_table_descendants(children: &mut [BoxNode], alignment: TextAlign, text: Option<TextAlign>) {
+    for child in children {
+        let own_alignment = child.props.html_align_hint;
+        child.table_block_align = own_alignment.is_none().then_some(alignment);
+        if child.kind == BoxKind::Table || child.props.display == Display::InlineTable {
+            continue;
+        }
+        let inherited_text = text.filter(|_| !child.props.text_align_declared);
+        if let Some(text) = inherited_text {
+            child.props.text_align = text;
+        }
+        align_table_descendants(&mut child.children, own_alignment.unwrap_or(alignment), inherited_text);
+    }
+}
+
 fn layout_cell_content(
     cell: &mut BoxNode,
     x: f64,
@@ -3610,12 +3635,14 @@ fn layout_table_f(
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); nrows];
     let mut ncols = 1usize;
     for group in &groups {
-        let group_alignment = rows[group.start].table_row_group_style.as_ref()
-            .and_then(|style| style.props.table_vertical_align);
+        let group_style = rows[group.start].table_row_group_style.clone();
         for r in group.clone() {
             let mut cursor = 0usize;
             let mut pl = Vec::new();
-            let row_alignment = rows[r].props.table_vertical_align.or(group_alignment);
+            let row_vertical_align = rows[r].props.table_vertical_align
+                .or_else(|| group_style.as_ref()?.props.table_vertical_align);
+            let row_horizontal_align = rows[r].props.html_align_hint
+                .or_else(|| group_style.as_ref()?.props.html_align_hint);
             for cell in &mut rows[r].children {
                 let cs = cell.colspan.max(1);
                 let remaining = group.end - r;
@@ -3627,16 +3654,35 @@ fn layout_table_f(
                 while cursor < occupied[r].len() && occupied[r][cursor] {
                     cursor += 1;
                 }
-                let column_alignment = || {
+                let column_vertical_align = || {
                     let column = b.table_columns.get(cursor)?;
                     column.column.as_ref().and_then(|style| style.props.table_vertical_align)
                         .or_else(|| column.group.as_ref().and_then(|style| style.props.table_vertical_align))
                 };
                 cell.props.vertical_align = cell.props.table_vertical_align
-                    .or(row_alignment)
-                    .or_else(column_alignment)
+                    .or(row_vertical_align)
+                    .or_else(column_vertical_align)
                     .or(props.table_vertical_align)
                     .unwrap_or(cell.props.vertical_align);
+                let column_horizontal_align = b.table_columns.get(cursor).and_then(|column| {
+                    column.column.as_ref().and_then(|style| style.props.html_align_hint)
+                        .or_else(|| column.group.as_ref()?.props.html_align_hint)
+                });
+                let cell_alignment = cell.props.html_align_hint;
+                if let Some(alignment) = cell_alignment.or(column_horizontal_align)
+                    .or(row_horizontal_align).or(props.html_align_hint)
+                {
+                    // The DOM cascade already handles the row and cell
+                    // hints. Columns apply at the cell's actual grid slot.
+                    let table_fallback = props.html_align_hint
+                        .filter(|_| row_horizontal_align.is_none() && !props.text_align_declared);
+                    let text_override = column_horizontal_align.or(table_fallback)
+                        .filter(|_| !cell.props.text_align_declared);
+                    if let Some(text) = text_override {
+                        cell.props.text_align = text;
+                    }
+                    align_table_descendants(&mut cell.children, alignment, text_override);
+                }
                 for slots in &mut occupied[r..r + rs] {
                     if slots.len() < cursor + cs {
                         slots.resize(cursor + cs, false);

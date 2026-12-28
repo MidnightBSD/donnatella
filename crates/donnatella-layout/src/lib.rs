@@ -86,7 +86,7 @@ tbody { display: table-row-group }
 tfoot { display: table-footer-group }
 tr { display: table-row }
 td, th { display: table-cell }
-th { font-weight: bold; text-align: center }
+th { font-weight: bold }
 col { display: table-column }
 colgroup { display: table-column-group }
 table[rules="groups" i] { border-collapse: collapse; border-color: black }

@@ -923,6 +923,9 @@ pub struct ResolvedProps {
     pub font: FontSpec,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
+    pub(crate) text_align_declared: bool,
+    /// Legacy HTML alignment that also positions over-constrained blocks.
+    pub(crate) html_align_hint: Option<TextAlign>,
     /// `text-align-last` (None = auto: like start, except justify stays un-justified)
     pub text_align_last: Option<TextAlign>,
     pub direction: Direction,
@@ -1075,6 +1078,8 @@ impl Default for ResolvedProps {
             font: FontSpec::default(),
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
+            text_align_declared: false,
+            html_align_hint: None,
             text_align_last: None,
             direction: Direction::Ltr,
             bidi_overrides: Vec::new(),
@@ -1471,6 +1476,7 @@ pub struct BoxNode {
     pub(crate) table_row_group_kind: TableRowGroupKind,
     pub(crate) table_row_group_start: bool,
     pub(crate) table_row_group_style: Option<std::sync::Arc<TableTrackStyle>>,
+    pub(crate) table_block_align: Option<TextAlign>,
     pub(crate) table_columns: Vec<TableColumnStyle>,
     /// Solid-color backgrounds beneath the cells of a laid-out table.
     pub table_cell_backgrounds: Vec<TableCellBackground>,
@@ -1616,6 +1622,7 @@ impl BoxNode {
             table_row_group_kind: TableRowGroupKind::Body,
             table_row_group_start: false,
             table_row_group_style: None,
+            table_block_align: None,
             table_columns: Vec::new(),
             table_cell_backgrounds: Vec::new(),
             table_paints_row_color: false,
@@ -2341,6 +2348,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         matches!(value.to_ascii_lowercase().as_str(), "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr")
     });
     p.text_align = parse_align(get("text-align")).unwrap_or(TextAlign::Start);
+    p.text_align_declared = style.text_align_declared;
     p.text_align_last = get("text-align-last").and_then(|v| parse_align(Some(v)));
     p.white_space = match get("white-space").unwrap_or("normal") {
         "nowrap" => WhiteSpace::Nowrap,
@@ -3645,6 +3653,7 @@ fn build_children_with(
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
+                props.html_align_hint = table_horizontal_alignment(doc, child);
                 if doc.is_legacy_xhtml_isindex(child) {
                     if props.display != Display::None {
                         out.extend(legacy_isindex_boxes(doc, child, &props));
@@ -3861,16 +3870,6 @@ fn build_children_with(
                     if let Some(rs) = doc.get_attribute(child, "rowspan") {
                         b.rowspan = parse_table_span(rs, 65534);
                     }
-                    if style.get("text-align").is_none() {
-                        if let Some(a) = doc.get_attribute(child, "align") {
-                            b.props.text_align = match a.to_ascii_lowercase().as_str() {
-                                "center" => TextAlign::Center,
-                                "right" => TextAlign::Right,
-                                "justify" => TextAlign::Justify,
-                                _ => TextAlign::Left,
-                            };
-                        }
-                    }
                     if style.get("width").is_none() {
                         if let Some(w) = doc.get_attribute(child, "width").and_then(|a| parse_html_length(&a)) {
                             b.props.width = Some(w);
@@ -3961,18 +3960,6 @@ fn build_children_with(
                         if !alt.is_empty() {
                             b.alt_text = Some(alt.to_string());
                         }
-                    }
-                }
-                if is_row && style.get("text-align").is_none() {
-                    // row align, applied before children are built so cells
-                    // and their text runs inherit it
-                    if let Some(a) = doc.get_attribute(child, "align") {
-                        b.props.text_align = match a.to_ascii_lowercase().as_str() {
-                            "center" => TextAlign::Center,
-                            "right" => TextAlign::Right,
-                            "justify" => TextAlign::Justify,
-                            _ => TextAlign::Left,
-                        };
                     }
                 }
                 let mut inside_marker = None;
@@ -4072,22 +4059,6 @@ fn build_children_with(
                 }
                 if is_row {
                     // HTML4 presentational attributes on rows (CSS wins).
-                    if style.get("text-align").is_none() && b.props.text_align != TextAlign::Start {
-                        for c in &mut b.children {
-                            if c.kind == BoxKind::TableCell {
-                                let own = match c.element {
-                                    Some(e) => {
-                                        doc.get_attribute(e, "align").is_some()
-                                            || styles.get(&e).map(|s| s.get("text-align").is_some()).unwrap_or(false)
-                                    }
-                                    None => false,
-                                };
-                                if !own {
-                                    c.props.text_align = b.props.text_align;
-                                }
-                            }
-                        }
-                    }
                     if style.get("background-color").is_none() && style.get("background").is_none() {
                         if let Some(bg) = doc.get_attribute(child, "bgcolor") {
                             if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
@@ -4418,6 +4389,25 @@ fn legacy_table_vertical_align(doc: &Document, node: NodeId) -> Option<VAlign> {
     }
 }
 
+fn table_horizontal_alignment(doc: &Document, node: NodeId) -> Option<TextAlign> {
+    if doc.element_namespace(node) != Some(&donnatella_dom::Namespace::Html) {
+        return None;
+    }
+    match doc.element_name(node) {
+        Some("center") => return Some(TextAlign::Center),
+        Some("td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "div") => {}
+        Some("table" | "col" | "colgroup") if doc.legacy_html_compatibility => {}
+        _ => return None,
+    }
+    match donnatella_css::html_align_keyword(doc.content_attribute(node, "align")?)? {
+        "left" => Some(TextAlign::Left),
+        "center" => Some(TextAlign::Center),
+        "right" => Some(TextAlign::Right),
+        "justify" => Some(TextAlign::Justify),
+        _ => None,
+    }
+}
+
 /// Collect the width hints and paint styles of explicit table columns.
 fn collect_table_columns(
     doc: &Document,
@@ -4458,6 +4448,7 @@ fn collect_table_columns(
         } else {
             None
         };
+        props.html_align_hint = table_horizontal_alignment(doc, node);
         Arc::new(TableTrackStyle { node: Some(node), props })
     };
     let mut widths = Vec::new();

@@ -105,6 +105,8 @@ pub struct ComputedStyle {
     pub author_font_size: bool,
     /// A declaration on this element supplies its vertical alignment.
     pub vertical_align_declared: bool,
+    /// A local declaration supplies text alignment in place of inheritance.
+    pub text_align_declared: bool,
     /// The original pixel dimensions for the image, before author CSS.
     pub image_attr_size: Option<(f64, f64)>,
 }
@@ -757,6 +759,7 @@ impl StyleEngine {
                 custom: Arc::default(),
                 image_attr_size,
                 vertical_align_declared: false,
+                text_align_declared: false,
                 author_font_size: matched.iter()
                     .filter(|declaration| declaration.decl.name == "font-size")
                     .max_by_key(|declaration| declaration.rank())
@@ -796,6 +799,12 @@ impl StyleEngine {
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             compute_font_size(&mut cs, parent_style, root_px);
+            cs.text_align_declared = cs.props.contains_key("text-align");
+            if !cs.text_align_declared && doc.is_html_element(el, "th")
+                && parent_style.and_then(|parent| parent.get("text-align")).is_none_or(|value| value == "start")
+            {
+                cs.props.insert("text-align".into(), "center".into());
+            }
             if let Some(parent_cs) = parent_style {
                 for (k, v) in &parent_cs.props {
                     if is_inherited_property(k) && !cs.props.contains_key(k) {
@@ -860,6 +869,7 @@ impl StyleEngine {
                 };
                 resolve_variables(&mut pcs, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
+                pcs.text_align_declared = pcs.props.contains_key("text-align");
                 let parent_display = element_style.and_then(|style| style.get("display"));
                 resolve_ruby_display(
                     &mut pcs, parent_display,
@@ -1237,7 +1247,7 @@ fn apply_table_alignment_defaults(
 
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "min-width"
-        | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align")
+        | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -1729,7 +1739,7 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
     for (name, initial) in LONGHANDS.into_iter().chain([
         ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
-        ("ruby-align", "space-around"), ("text-justify", "auto"),
+        ("ruby-align", "space-around"), ("text-align", "start"), ("text-justify", "auto"),
         ("empty-cells", "show"), ("visibility", "visible"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {

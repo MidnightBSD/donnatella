@@ -41,11 +41,29 @@ pub(crate) fn for_element(
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
         Some("td" | "th" | "tr" | "thead" | "tbody" | "tfoot") => {
-            let value = doc.get_attribute(node, "valign").unwrap_or_default().to_ascii_lowercase();
-            match value.as_str() {
-                "top" | "middle" | "bottom" | "baseline" => ("vertical-align", value),
-                _ => return Vec::new(),
+            let mut hints = Vec::new();
+            let mut add = |name: &str, keyword: &str| hints.push(Declaration {
+                name: name.into(), value: vec![Token::Ident(keyword.into())], important: false,
+            });
+            let align = doc.content_attribute(node, "align").unwrap_or_default();
+            if let Some(keyword) = html_align_keyword(align) {
+                add("text-align", keyword);
+            } else if align.eq_ignore_ascii_case("absmiddle") {
+                add("text-align", "center");
             }
+            if let Some(value) = doc.content_attribute(node, "valign") {
+                let keyword = value.to_ascii_lowercase();
+                if matches!(keyword.as_str(), "top" | "middle" | "bottom" | "baseline") {
+                    add("vertical-align", &keyword);
+                }
+            }
+            if matches!(doc.element_name(node), Some("td" | "th")) && doc.has_attribute(node, "nowrap") {
+                let fixed_width_quirk = doc.quirks_mode == QuirksMode::Quirks
+                    && doc.content_attribute(node, "width").and_then(dimension)
+                        .is_some_and(|value| matches!(value, Token::Dimension(width, _) if width > 0.0));
+                add("white-space", if fixed_width_quirk { "normal" } else { "nowrap" });
+            }
+            return hints;
         }
         Some("br") => {
             let value = doc.get_attribute(node, "clear").unwrap_or_default().to_ascii_lowercase();
@@ -56,15 +74,28 @@ pub(crate) fn for_element(
             }
         }
         Some("div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
-            let value = doc.get_attribute(node, "align").unwrap_or_default().to_ascii_lowercase();
-            match value.as_str() {
-                "left" | "right" | "center" | "justify" => ("text-align", value),
-                _ => return Vec::new(),
-            }
+            let Some(value) = doc.content_attribute(node, "align")
+                .filter(|value| !value.eq_ignore_ascii_case("middle") || doc.is_html_element(node, "div"))
+                .and_then(html_align_keyword)
+            else {
+                return Vec::new();
+            };
+            ("text-align", value.into())
         }
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+/// Normalize the ASCII case-insensitive legacy horizontal alignment keywords.
+pub fn html_align_keyword(value: &str) -> Option<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        "center" | "middle" => Some("center"),
+        "justify" => Some("justify"),
+        _ => None,
+    }
 }
 
 fn embedded_hints(doc: &Document, node: NodeId, tag: &str) -> Vec<Declaration> {

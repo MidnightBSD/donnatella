@@ -1439,6 +1439,81 @@ fn table_vertical_alignment_uses_cell_row_and_group_precedence() {
 }
 
 #[test]
+fn table_alignment_positions_block_descendants_and_respects_auto_margins() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><table><tbody align='middle'>",
+        "<tr><th id='header'><div id='empty'></div><div id='centered'>Header</div></th></tr>",
+        "<tr align='right'><td id='row'><div id='right'>Right</div><div id='auto'>Auto</div></td></tr>",
+        "<tr><td id='cell' align='left'><div id='own' align='right'><div id='descendant'>Nested</div></div></td></tr>",
+        "</tbody></table>",
+    ));
+    let css = "td, th {width:100px;padding:0} div {width:40px} \
+               #auto {margin-right:auto} #own {width:60px} #centered {text-align:left}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let node = |id| {
+        let id = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(id)).unwrap()
+    };
+    assert_eq!(node("empty").x - node("header").x, 30.0);
+    assert_eq!(node("centered").x - node("header").x, 30.0);
+    assert_eq!(node("centered").props.text_align, donnatella_layout::TextAlign::Left);
+    assert_eq!(node("right").x - node("row").x, 60.0);
+    assert_eq!(node("auto").x, node("row").x);
+    assert_eq!(node("own").x, node("cell").x);
+    assert_eq!(node("descendant").x - node("own").x, 20.0);
+}
+
+#[test]
+fn table_cell_nowrap_respects_author_styles_and_the_fixed_width_quirk() {
+    let markup = "<table><tr><td id=hint width=10 nowrap>Text</td><th id=css nowrap>Text</th></tr></table>";
+    let standards = donnatella_html::parse(&format!("<!doctype html>{markup}"));
+    let quirks = donnatella_html::parse(markup);
+    for (doc, expected) in [(&standards, "nowrap"), (&quirks, "normal")] {
+        let styles = donnatella_layout::style_document(doc, "#css { white-space: normal }");
+        let style = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(style("hint").get("white-space"), Some(expected));
+        assert_eq!(style("css").get("white-space"), Some("normal"));
+    }
+}
+
+#[test]
+fn legacy_horizontal_alignment_follows_the_first_column_of_a_span() {
+    let html = concat!(
+        "<table dir='rtl'><colgroup align='right'><col align='center'/><col /></colgroup>",
+        "<tbody align='left'><tr><td rowspan='2'>Occupied</td>",
+        "<td id='spanned' colspan='2'><div id='inner'>Spanned</div></td></tr>",
+        "<tr><td id='cell' align='center'>Cell</td><td>Other</td></tr>",
+        "<tr><td id='column'>Column</td><td id='row'>Group</td><td>Other</td></tr></tbody></table>",
+    );
+    let xhtml = format!(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' \
+         'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'>\
+         <html xmlns='http://www.w3.org/1999/xhtml'><body>{html}</body></html>",
+    );
+    use donnatella_layout::TextAlign::{Center, Left, Right};
+    for (doc, legacy) in [
+        (donnatella_html::parse(html), false),
+        (donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(&xhtml).unwrap(), true),
+    ] {
+        let css = "td {width:100px;padding:0} #inner {width:40px;text-align:left}";
+        let tree = build_and_layout(&doc, css, 600.0, &MockMetrics);
+        let node = |id| {
+            let id = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(id)).unwrap()
+        };
+        assert_eq!(node("spanned").props.text_align, if legacy { Right } else { Left });
+        assert_eq!(node("cell").props.text_align, Center);
+        assert_eq!(node("column").props.text_align, if legacy { Center } else { Left });
+        assert_eq!(node("row").props.text_align, if legacy { Right } else { Left });
+        assert_eq!(node("inner").props.text_align, Left);
+        let spanned = node("spanned");
+        let inner = node("inner");
+        assert_eq!(inner.x - spanned.x, if legacy { spanned.width - inner.width } else { 0.0 });
+    }
+}
+
+#[test]
 fn legacy_table_vertical_alignment_uses_the_first_column_of_the_cell() {
     let html = concat!(
         "<table dir='rtl' valign='bottom'><colgroup valign='top'><col valign='middle' /><col /></colgroup>",
