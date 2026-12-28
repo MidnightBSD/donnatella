@@ -470,6 +470,20 @@ impl EmbeddedResponse {
     pub(crate) fn decode_markup(
         &self, media_type: &str, parent: Option<(&str, &str)>, scripting: bool,
     ) -> donnatella_html::DecodedMarkup {
+        if object_mime(media_type) == "text/plain" {
+            use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
+
+            let (encoding, skip) = Encoding::for_bom(&self.body).unwrap_or_else(|| {
+                let charset = donnatella_html::content_type_charset_parameter(self.content_type.as_bytes());
+                let encoding = charset.as_deref().and_then(Encoding::for_label_no_replacement)
+                    .unwrap_or_else(|| if std::str::from_utf8(&self.body).is_ok() { UTF_8 } else { WINDOWS_1252 });
+                (encoding, 0)
+            });
+            return donnatella_html::DecodedMarkup {
+                text: encoding.decode_without_bom_handling(&self.body[skip..]).0.into_owned(),
+                encoding: encoding.name(),
+            };
+        }
         let xml = media_type.to_ascii_lowercase().contains("xml") || self.url.ends_with(".xhtml");
         let inherited = parent.and_then(|(parent_url, encoding)| {
             let parent = donnatella_net::Url::parse(parent_url).ok()?;
@@ -668,7 +682,9 @@ pub(crate) fn parse_embedded_document(
 ) -> Document {
     let parse_html = || donnatella_html::parse_document_with_scripting(source, scripting);
     let mime = object_mime(content_type);
-    let doc = if mime.contains("xml")
+    let doc = if mime == "text/plain" {
+        plain_text_document(source, scripting)
+    } else if mime.contains("xml")
         || document_url.ends_with(".xhtml")
         || source.trim_start().starts_with("<?xml")
     {
@@ -682,6 +698,18 @@ pub(crate) fn parse_embedded_document(
         parse_html()
     };
     finish_embedded_document(doc, document_url, inherited_base, scripting, (margin_width, margin_height))
+}
+
+fn plain_text_document(source: &str, scripting: bool) -> Document {
+    let mut doc = donnatella_html::parse_document_with_scripting(
+        "<!doctype html><pre style='white-space:pre-wrap; overflow-wrap:break-word'></pre>",
+        scripting,
+    );
+    doc.content_type = Some("text/plain");
+    let pre = doc.get_elements_by_tag_name("pre")[0];
+    let text = doc.create_text(&source.replace("\r\n", "\n").replace('\r', "\n"));
+    doc.append_child(pre, text);
+    doc
 }
 
 fn finish_embedded_document(
@@ -2049,9 +2077,11 @@ fn fetch_object(
     let response_type = object_mime(&response.content_type);
     let declared = if navigated { "" } else { &request.declared_type };
     let binary = response_type == "application/octet-stream"
-        || response_type == "text/plain" && response.body.iter().copied().any(|byte| {
-            matches!(byte, 0..=8 | 11 | 14..=26 | 28..=31)
-        });
+        || response_type == "text/plain"
+            && encoding_rs::Encoding::for_bom(&response.body).is_none()
+            && response.body.iter().take(1445).copied().any(|byte| {
+                matches!(byte, 0..=8 | 11 | 14..=26 | 28..=31)
+            });
     let legacy = parent.legacy_html_compatibility || parent.content_type == Some("application/xhtml+xml");
     let inferred = if declared.is_empty() && response_type.is_empty() {
         donnatella_net::Url::parse(&response.url).ok().and_then(|url| {
@@ -2062,7 +2092,7 @@ fn fetch_object(
         }).unwrap_or("")
     } else { "" };
     let is_embed = request.kind == EmbeddedKind::Embed;
-    let kind = if is_embed && !response_type.is_empty() {
+    let kind = if (is_embed && !response_type.is_empty()) || (response_type == "text/plain" && !binary) {
         &response_type
     } else if !declared.is_empty() && (legacy || response_type.is_empty() || binary) {
         declared
@@ -2082,7 +2112,7 @@ fn fetch_object(
         Some(image) => return CachedObject::Image { image, response_url: response.url.clone() },
         None => None,
     };
-    let plain_text = (is_embed || navigated) && kind == "text/plain" && !binary;
+    let plain_text = kind == "text/plain" && !binary;
     if navigation_image.is_none() && !plain_text && !is_object_document(kind)
         && !(navigated && kind.is_empty() && !binary)
     {
@@ -2110,12 +2140,7 @@ fn fetch_object(
     } else {
         let decoded = response.decode_markup(kind, Some((base_url, parent.character_encoding)), request.scripting);
         let document = if plain_text {
-            let mut document = donnatella_html::parse_document_with_scripting("<!doctype html><pre></pre>", request.scripting);
-            document.content_type = Some("text/plain");
-            let pre = document.get_elements_by_tag_name("pre")[0];
-            let text = document.create_text(&decoded.text);
-            document.append_child(pre, text);
-            document
+            plain_text_document(&decoded.text, request.scripting)
         } else if let Some(mime) = object_xml_type(kind) {
             let Ok(mut document) = donnatella_xml::parse(&decoded.text) else {
                 return CachedObject::Error;
@@ -3461,6 +3486,72 @@ mod object_tests {
             assert_eq!(child.document.text_content(status), visits);
             assert_eq!(fetches.get(), expected_fetches);
         }
+    }
+
+    #[test]
+    fn objects_load_plain_text_without_interpreting_markup() {
+        let mut parent = donnatella_html::parse_with_mode(
+            "<object id='plain' data='/plain.xhtml' type='text/html'>fallback</object>
+             <object id='utf16' data='/utf16'>fallback</object>
+             <object id='binary' data='/binary'>fallback</object>",
+            donnatella_html::ParserMode::Html4,
+        );
+        parent.set_url(Some("https://example.test/page".into()));
+        let literal = "<meta charset=windows-1251>café\n<script>unexpected()</script>";
+        let resources = load_object_fixture(&parent, &|url| {
+            let body = match url.rsplit('/').next().unwrap() {
+                "plain.xhtml" => b"<meta charset=windows-1251>caf\xc3\xa9\r\n<script>unexpected()</script>".to_vec(),
+                "utf16" => vec![0xff, 0xfe, b'A', 0, 0xe9, 0],
+                "binary" => vec![0, 1, 2, 3],
+                _ => panic!("unexpected object URL: {url}"),
+            };
+            Some(EmbeddedResponse {
+                url: url.into(), content_type: "text/plain".into(), body,
+                refresh_header: None, default_style: None, referrer_policy: None,
+                image_preloads: Default::default(),
+            })
+        }, &HashMap::new(), &HashMap::new());
+        for (id, encoding, expected) in [("plain", "UTF-8", literal), ("utf16", "UTF-16LE", "Aé")] {
+            let node = parent.get_element_by_id(id).unwrap();
+            let ObjectDocumentSource::Loaded(source) = &resources.documents[&node].source else {
+                panic!("expected a child document");
+            };
+            let doc = &source.document;
+            assert_eq!(doc.content_type, Some("text/plain"));
+            assert_eq!(doc.character_encoding, encoding);
+            assert_eq!(doc.text_content(doc.get_elements_by_tag_name("pre")[0]), expected);
+            assert!(doc.get_elements_by_tag_name("script").is_empty());
+            assert!(doc.get_elements_by_tag_name("meta").is_empty());
+            assert!(resources.completions.iter().any(|event| event.node == node && event.kind == "load" && event.needs_child));
+        }
+        assert!(!resources.documents.contains_key(&parent.get_element_by_id("binary").unwrap()));
+    }
+
+    #[test]
+    fn frame_history_plain_text_keeps_transport_encoding_and_literal_content() {
+        let mut parent = donnatella_html::parse("<iframe sandbox marginwidth=9></iframe>");
+        parent.set_url(Some("https://example.test/page".into()));
+        let frame = parent.get_elements_by_tag_name("iframe")[0];
+        let entry = frame_history_response(
+            &parent,
+            frame,
+            EmbeddedResponse {
+                url: "https://example.test/readme.xhtml".into(),
+                content_type: "Text/Plain; charset=windows-1252".into(),
+                body: b"\n<p>caf\xe9</p>\rsecond line".to_vec(),
+                refresh_header: None, default_style: None, referrer_policy: None,
+                image_preloads: Default::default(),
+            },
+            crate::child_runtime::ScriptSettings::for_frame(true, Some("")),
+            true,
+        );
+        let doc = &entry.response.document;
+        assert_eq!(doc.content_type, Some("text/plain"));
+        assert_eq!(doc.character_encoding, "windows-1252");
+        assert_eq!(doc.container_frame_margin_width.as_deref(), Some("9"));
+        assert!(!doc.scripting_enabled);
+        assert!(doc.get_elements_by_tag_name("p").is_empty());
+        assert_eq!(doc.text_content(doc.get_elements_by_tag_name("pre")[0]), "\n<p>café</p>\nsecond line");
     }
 
     #[test]

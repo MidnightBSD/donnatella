@@ -193,7 +193,7 @@ Gaps:
 
 ### Iframes
 
-- HTML and XHTML child documents via `src` or `srcdoc`, with `contentWindow`, `contentDocument`, `getSVGDocument()`, origin checks, stable window proxies, synchronous initial `about:blank`, `parent`/`top`/`frameElement`, and load events.
+- HTML and XHTML child documents via `src` or `srcdoc`, with `contentWindow`, `contentDocument`, `getSVGDocument()`, origin checks, stable window proxies, synchronous initial `about:blank`, `parent`/`top`/`frameElement`, and load events. Plain-text responses display as literal, preformatted document text.
 - Scripts run in a separate global per frame, kept across resize and repaint. `sandbox` controls scripts, origin, forms, popups, downloads and top navigation. Network documents cannot load local files.
 - Child interaction: links, targets, form controls and submission, file, select, datalist and picker popups, focus, keyboard and wheel scrolling, overlay scrollbars (`scrolling`), `:target` and fragments.
 - `frameborder=0` (or an invalid value) removes the border; author CSS overrides.
@@ -235,7 +235,7 @@ Gaps:
 
 ### Object and embed
 
-- `object` and `embed` load HTML, XHTML, XML, SVG and raster images in the top-level and live child documents, with scripts, `contentDocument`, `getSVGDocument()`, `load`/`error` events and object fallback. Objects also have `contentWindow`; embeds add plain text.
+- `object` and `embed` load HTML, XHTML, XML, SVG, plain text and raster images in the top-level and live child documents, with scripts, `contentDocument`, `getSVGDocument()`, `load`/`error` events and object fallback. Objects also have `contentWindow`. Plain-text responses preserve the text, use the response charset or BOM, and ignore apparent markup declarations.
 - Live nested objects and embeds accept pointer and keyboard input, Tab traversal of links and form controls, native pickers, GET/POST submission and their own history. `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents while preserving the current history entry, its state and the WindowProxy.
 - Same-context scripted links and GET forms also work when triggered by timers. Nested links and forms can target the embedding context by its own non-reserved creation-time name, including POST. Unsandboxed nested links and GET/POST forms can navigate their immediate parent through `_parent` or the parent context’s creation-time name, including from timers. Unsandboxed links and GET/POST forms can target an existing live object or embed sibling by its creation-time name in the same containing document. Back and forward traversal restore the viewport offset of each live nested document history entry.
 - Navigation inside live nested objects and embeds can display supported raster images and plain text. Raster history entries retain the decoded response for traversal. The generated raster document places its image as a block at the viewport origin.
