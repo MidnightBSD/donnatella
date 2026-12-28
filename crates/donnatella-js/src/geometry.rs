@@ -4,7 +4,7 @@
 
 use crate::host::{DomHost, Loader};
 use donnatella_css::selector::PseudoElement;
-use donnatella_dom::{Document, NodeId};
+use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_layout::box_tree::{BoxKind, BoxNode, BoxSizing, BoxTree, Display, Position};
 use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
@@ -428,6 +428,49 @@ impl DomHost {
         }
         drop(geometry);
         self.element_boxes().get(&node).copied()
+    }
+
+    pub(crate) fn check_element_visibility(&self, node: NodeId, check_opacity: bool, check_visibility: bool) -> bool {
+        if !self.has_browsing_context.get() {
+            return false;
+        }
+        let boxes = self.element_boxes();
+        let doc = self.doc.borrow();
+        let geometry = self.geometry.borrow();
+        let property = |node, name| geometry.styles.get(&node).and_then(|style| style.get(name));
+        let is = |node, name, expected: &str| {
+            property(node, name).is_some_and(|value| value.eq_ignore_ascii_case(expected))
+        };
+        if is(node, "display", "contents")
+            || (check_visibility && (is(node, "visibility", "hidden") || is(node, "visibility", "collapse")))
+        {
+            return false;
+        }
+        // A native listbox represents its rows inside the select's control box.
+        let native_listbox_row = || {
+            (doc.is_html_element(node, "option") || doc.is_html_element(node, "optgroup"))
+                && doc.option_select(node).is_some_and(|select| {
+                    doc.select_display_size(select) > 1
+                        && boxes.get(&select).is_some_and(|rect| !rect.base_select_listbox)
+                })
+        };
+        if !boxes.contains_key(&node) && !native_listbox_row() {
+            return false;
+        }
+        for ancestor in std::iter::successors(Some(node), |&node| doc.flat_parent(node)) {
+            if ancestor == DOCUMENT_NODE {
+                return true;
+            }
+            if is(ancestor, "display", "none")
+                || (ancestor != node && is(ancestor, "content-visibility", "hidden"))
+                || (check_opacity && property(ancestor, "opacity").is_some_and(|value| {
+                    value.trim_end_matches('%').trim().parse::<f64>().is_ok_and(|opacity| opacity <= 0.0)
+                }))
+            {
+                return false;
+            }
+        }
+        false
     }
 
     /// The topmost element at a viewport point, `None` outside the viewport.

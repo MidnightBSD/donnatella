@@ -224,6 +224,14 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
     let object_proto = ctx.intrinsics().constructors().object().prototype();
     let node_proto = JsObject::from_proto_and_data(object_proto, OrdinaryObject);
     let element_proto = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
+    let check_visibility = FunctionObjectBuilder::new(
+        ctx.realm(), NativeFunction::from_fn_ptr(super::geometry::check_visibility),
+    ).name(js_string!("checkVisibility")).build();
+    element_proto.define_property_or_throw(
+        js_string!("checkVisibility"),
+        PropertyDescriptor::builder().value(check_visibility).writable(true).configurable(true).build(),
+        ctx,
+    )?;
     let html_element_proto = JsObject::from_proto_and_data(element_proto.clone(), OrdinaryObject);
     super::popover::install(&html_element_proto, ctx)?;
     let character_data = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);

@@ -4849,6 +4849,44 @@ fn computed_style_views_follow_flat_tree_and_frame_visibility() {
 }
 
 #[test]
+fn check_visibility_uses_layout_boxes_and_flat_tree_ancestors() {
+    let mut engine = engine_with(r#"
+        <div id=host style="opacity:0%; visibility:hidden">
+            <div id=assigned style="visibility:visible"></div>
+            <div id=unslotted slot=missing></div>
+        </div>
+        <div id=contents style="display:contents"><div id=empty></div></div>
+        <select multiple><option id=option>One</option><option id=hidden hidden>Two</option></select>
+    "#);
+    engine.eval(r#"
+        const byId = id => document.getElementById(id);
+        const host = byId("host"), assigned = byId("assigned");
+        host.attachShadow({mode:"open"}).innerHTML = "<slot></slot>";
+        const check = Element.prototype.checkVisibility;
+        if (!check.call(assigned, {visibilityProperty:true}) ||
+            check.call(assigned, {checkOpacity:true}) ||
+            check.call(assigned, {opacityProperty:true}) ||
+            check.call(host, {checkVisibilityCSS:true}) ||
+            check.call(byId("unslotted")) ||
+            check.call(byId("contents")) || !check.call(byId("empty"), null) ||
+            !check.call(byId("option")) || check.call(byId("hidden")) ||
+            check.call(document.createElement("div"))) {
+            throw Error("Incorrect box or ancestor visibility");
+        }
+        if (check.call(assigned, {
+            get contentVisibilityAuto() { host.style.contentVisibility = "hidden"; return false; }
+        }) || !check.call(host)) throw Error("Incorrect hidden contents");
+        for (const invoke of [() => check.call(null), () => check.call(assigned, true)]) {
+            try { invoke(); } catch (error) {
+                if (error instanceof TypeError) continue;
+                throw error;
+            }
+            throw Error("Expected TypeError");
+        }
+    "#).unwrap();
+}
+
+#[test]
 fn custom_select_dropdown_show_picker_uses_both_appearances_and_observable_open_state() {
     let mut e = engine_with(r#"
         <style>

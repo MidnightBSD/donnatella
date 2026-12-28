@@ -345,6 +345,7 @@ Not implemented: `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media So
 Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRects`, scroll properties, `window.innerWidth`/`Height`) lay the page out on demand:
 
 - `getComputedStyle` returns read-only live values for elements and the supported box pseudo-elements. Element queries cover geometry and selected properties, with an inline-style fallback. Pseudo-element queries use their own cascade and generated-box geometry where available. Computed declarations are empty for elements outside the flat tree or inside frames without layout boxes. Property defaults and serialization remain partial.
+- `Element.checkVisibility()` checks for a layout box and hidden content in the flat tree, with optional opacity and CSS visibility checks. The layout engine does not skip offscreen `content-visibility: auto` contents.
 - `::file-selector-button` has a live computed style and a separate rendered button alongside the selected-file summary. The button honors supported font, color, background, border, padding, size and display styles. Inline-block minimum sizing, complex bidi filenames and button-specific hover remain limited.
 - After two seconds of layout on one page, scripts see old results; elements added later are measured with only their ancestors, so in-flow positions are approximate.
 - Images not yet loaded and webfonts not yet installed are measured without them.

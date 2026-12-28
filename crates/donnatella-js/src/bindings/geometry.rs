@@ -1,6 +1,6 @@
 //! Bindings for the measurements in `crate::geometry`.
 
-use super::{Cap, ElCap, node_to_js};
+use super::{Cap, ElCap, element_cap, node_to_js};
 use crate::geometry::ElementBox;
 use crate::{
     host::DomHost,
@@ -8,8 +8,31 @@ use crate::{
 };
 use boa_engine::object::JsObject;
 use boa_engine::object::builtins::JsArray;
-use boa_engine::{Context, JsResult, JsValue, js_string};
+use boa_engine::{Context, JsArgs, JsNativeError, JsResult, JsValue, js_string};
 use donnatella_dom::{DOCUMENT_NODE, NodeId};
+
+pub(super) fn check_visibility(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let element = element_cap(this, ctx)
+        .filter(|element| element.host.doc.borrow().is_element(element.node))
+        .ok_or_else(|| JsNativeError::typ().with_message("Invalid Element receiver"))?;
+    let options = args.get_or_undefined(0);
+    let (check_opacity, check_visibility) = if options.is_null_or_undefined() {
+        (false, false)
+    } else {
+        let options = options.as_object().ok_or_else(|| {
+            JsNativeError::typ().with_message("checkVisibility options must be an object")
+        })?;
+        let legacy_opacity = options.get(js_string!("checkOpacity"), ctx)?.to_boolean();
+        let legacy_visibility = options.get(js_string!("checkVisibilityCSS"), ctx)?.to_boolean();
+        // The layout engine currently never skips content-visibility:auto.
+        options.get(js_string!("contentVisibilityAuto"), ctx)?;
+        let opacity = options.get(js_string!("opacityProperty"), ctx)?.to_boolean();
+        let visibility = options.get(js_string!("visibilityProperty"), ctx)?.to_boolean();
+        (opacity || legacy_opacity, visibility || legacy_visibility)
+    };
+    let location = element.identity.location();
+    Ok(location.host.check_element_visibility(location.node, check_opacity, check_visibility).into())
+}
 
 fn measured(cap: &ElCap) -> Option<ElementBox> {
     cap.host.element_box(cap.node)
