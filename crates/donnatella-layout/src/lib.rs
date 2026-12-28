@@ -141,6 +141,7 @@ rtc rt { font-size: inherit }
 ruby rp { display: none }
 input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
 input[type=file i]::file-selector-button { padding: 2px 6px; margin-inline-end: 4px }
+textarea { padding: 3px; border: 1px solid #757575 }
 input::placeholder, textarea::placeholder { color: #999 }
 slot { display: contents }
 selectedcontent > option:not(:checked) { display: none }

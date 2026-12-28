@@ -1,6 +1,7 @@
 //! Layout tests with deterministic mock font metrics (char = size/2 wide,
 //! line = size*1.2 high).
 
+use donnatella_css::Length;
 use donnatella_layout::{build_and_layout, BoxKind, BoxNode, FontMetrics, MockMetrics};
 
 fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
@@ -4146,8 +4147,48 @@ fn textareas_honor_size_limits_and_a_declared_zero_border() {
     );
     let mut areas = Vec::new();
     find_all(&tree.root, &|b| b.kind == BoxKind::Replaced, &mut areas);
-    assert_eq!((areas[0].height, areas[0].width), (22.0, 300.0));
-    assert!(!areas[0].props.border_declared && areas[1].props.border_declared);
+    assert_eq!((areas[0].height, areas[0].width), (30.0, 308.0));
+    assert_eq!(areas[0].props.border_width, [Length::Px(1.0); 4]);
+    assert_eq!(areas[1].props.border_width, [Length::Px(0.0); 4]);
+}
+
+#[test]
+fn textarea_rows_and_css_sizes_include_the_used_box_edges_once() {
+    let tree = layout(
+        "<textarea rows=1></textarea><textarea rows=1 id=plain></textarea>
+         <textarea rows=1 id=pct></textarea><textarea id=content></textarea>
+         <textarea id=border></textarea><textarea id=absolute></textarea>",
+        "body { margin: 0 }
+         textarea { line-height: 19.5px }
+         #plain { padding: 0; border: 0 }
+         #pct { padding: 1%; border: 0 }
+         #content, #border, #absolute { width: 90px; height: 40px; padding: 3px 5px; border: 2px solid }
+         #border { box-sizing: border-box; min-width: 93px; max-height: 37px }
+         #absolute { position: absolute; top: 0; left: 0 }",
+        1000.0,
+    );
+    let mut areas = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Replaced, &mut areas);
+    assert_eq!(areas[0].height, 27.5);
+    assert_eq!(areas[1].height, 19.5);
+    assert_eq!(areas[2].height, 39.5);
+    assert_eq!(areas[2].props.padding, [Length::Px(10.0); 4]);
+    assert_eq!((areas[3].width, areas[3].height), (104.0, 50.0));
+    assert_eq!((areas[4].width, areas[4].height), (93.0, 37.0));
+    assert_eq!((areas[5].width, areas[5].height), (104.0, 50.0));
+}
+
+#[test]
+fn textarea_flex_padding_resolves_against_the_flex_container() {
+    let tree = layout(
+        "<div><textarea rows=1></textarea></div>",
+        "body { margin: 0 } div { display: flex; width: 300px; align-items: flex-start }
+         textarea { width: 40px; line-height: 19.5px; padding: 1%; border: 0 }",
+        400.0,
+    );
+    let area = find(&tree.root, &|b| b.kind == BoxKind::Replaced).unwrap();
+    assert_eq!((area.width, area.height), (46.0, 25.5));
+    assert_eq!(area.props.padding, [Length::Px(3.0); 4]);
 }
 
 #[test]

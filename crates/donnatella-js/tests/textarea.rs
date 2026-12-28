@@ -77,6 +77,7 @@ fn pinned_wpt_textarea_value_cloning_and_wrapping() {
         ("textarea-type.html", 1),
         ("textarea-maxlength.html", 5),
         ("textarea-minlength.html", 5),
+        ("textarea-placeholder-lineheight.html", 2),
         ("wrapping-transformation.window.js", 8),
     ] {
         let contents = std::fs::read_to_string(directory.join(file)).unwrap();

@@ -648,7 +648,7 @@ fn layout_block_with_child_height_context(
         );
         return shift + height;
     }
-    set_replaced_image_insets(b, Some(containing_width), l);
+    resolve_replaced_edges(b, Some(containing_width), l);
     if b.button && b.props.width.is_none_or(|width| width == Length::Auto) {
         let available = (containing_width - horizontal_margins(b, l)).max(0.0);
         let width = max_content_width(b, l).min(available.max(min_content_width(b, l)));
@@ -1424,7 +1424,9 @@ fn layout_flex_f(
                 p.width.map(|w| l.resolve_len(&w, &it.props, Some(containing_width)))
             };
             let border_cross = match spec_cross {
-                Some(v) if p.box_sizing == BoxSizing::BorderBox && it.kind != BoxKind::Replaced => (v - info[i].c_pb).max(0.0),
+                Some(v) if p.box_sizing == BoxSizing::BorderBox
+                    && (it.kind != BoxKind::Replaced || matches!(it.control_appearance.kind, ControlKind::Textarea { .. })) =>
+                    (v - info[i].c_pb).max(0.0),
                 Some(v) => v,
                 None => {
                     if it.kind == BoxKind::Replaced {
@@ -1595,6 +1597,9 @@ fn layout_flex_f(
             };
 
             let it = &mut items[i];
+            if matches!(it.control_appearance.kind, ControlKind::Textarea { .. }) {
+                resolve_replaced_edges(it, Some(content_width), &item_layout);
+            }
             // force the resolved sizes; margins are applied manually above
             it.props.margin = [Length::Px(0.0); 4];
             it.props.clear = ClearSide::None;
@@ -5008,16 +5013,16 @@ fn table_cell_backgrounds(
     backgrounds
 }
 
-/// Compute the (w, h) of a replaced box: CSS width/height > HTML width/height
-/// attrs > intrinsic size > 300x150, preserving aspect ratio when only one
-/// dimension is specified.
-fn set_replaced_image_insets(b: &mut BoxNode, width: Option<f64>, layout: &Layout) {
-    if b.control_appearance.kind == ControlKind::ImageButton {
-        b.control_appearance.image_insets = Some(crate::box_tree::image_button_insets(
+fn resolve_replaced_edges(b: &mut BoxNode, width: Option<f64>, layout: &Layout) {
+    if matches!(b.control_appearance.kind, ControlKind::Textarea { .. }) {
+        // Paint and text hit testing need the same padding that layout used.
+        b.props.padding = b.props.padding.map(|length| Length::Px(layout.resolve_len(&length, &b.props, width)));
+    } else if b.control_appearance.kind == ControlKind::ImageButton {
+        b.control_appearance.image_insets = Some(crate::box_tree::replaced_box_insets(
             &b.props, width, layout.root_font_size,
         ));
     } else if b.props.image_insets.is_some() {
-        b.props.image_insets = Some(crate::box_tree::image_button_insets(
+        b.props.image_insets = Some(crate::box_tree::replaced_box_insets(
             &b.props, width, layout.root_font_size,
         ));
     }
@@ -5025,13 +5030,21 @@ fn set_replaced_image_insets(b: &mut BoxNode, width: Option<f64>, layout: &Layou
 
 fn replaced_border_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let (width, height) = replaced_size(b, l);
-    if let Some([top, right, bottom, left]) = b.props.image_insets {
+    let insets = if matches!(b.control_appearance.kind, ControlKind::Textarea { .. }) {
+        Some(crate::box_tree::replaced_box_insets(&b.props, l.containing_width, l.root_font_size))
+    } else {
+        b.props.image_insets
+    };
+    if let Some([top, right, bottom, left]) = insets {
         (width + left + right, height + top + bottom)
     } else {
         (width, height)
     }
 }
 
+/// Compute the (w, h) of a replaced box: CSS width/height > HTML width/height
+/// attrs > intrinsic size > 300x150, preserving aspect ratio when only one
+/// dimension is specified.
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let zoom = b.props.iframe_zoom;
     // Resolve percentages in the containing coordinate space while scaling
@@ -5055,7 +5068,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let image_button = b.control_appearance.kind == ControlKind::ImageButton;
     let ordinary_image = b.props.image_insets.is_some();
     let (horizontal_edges, vertical_edges) = if image_button || ordinary_image {
-        let [top, right, bottom, left] = crate::box_tree::image_button_insets(&b.props, width_base, l.root_font_size);
+        let [top, right, bottom, left] = crate::box_tree::replaced_box_insets(&b.props, width_base, l.root_font_size);
         (left + right, top + bottom)
     } else {
         (0.0, 0.0)
@@ -5076,8 +5089,23 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
             _ => (129.0, 16.0),
         }),
         ControlKind::Textarea { cols, rows } => {
-            let char_width = l.metrics.text_width("0", &b.props.font);
-            Some((char_width * f64::from(cols) + 8.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0))
+            let [top, right, bottom, left] =
+                crate::box_tree::replaced_box_insets(&b.props, width_base, l.root_font_size);
+            let [horizontal, vertical] = if b.props.box_sizing == BoxSizing::BorderBox {
+                [left + right, top + bottom]
+            } else {
+                [0.0; 2]
+            };
+            let content = |outer: Option<f64>, edges: f64| outer.map(|size| (size - edges).max(0.0));
+            let intrinsic_width = l.metrics.text_width("0", &b.props.font) * f64::from(cols);
+            let intrinsic_height = l.line_height_px(&b.props) * f64::from(rows);
+            let width = content(css_w, horizontal).unwrap_or(intrinsic_width)
+                .min(content(limit(b.props.max_width, width_base), horizontal).unwrap_or(f64::INFINITY))
+                .max(content(limit(b.props.min_width, width_base), horizontal).unwrap_or(0.0));
+            let height = content(css_h, vertical).unwrap_or(intrinsic_height)
+                .min(content(limit(b.props.max_height, l.containing_height), vertical).unwrap_or(f64::INFINITY))
+                .max(content(limit(b.props.min_height, l.containing_height), vertical).unwrap_or(0.0));
+            return (width, height);
         }
         ControlKind::Select { rows, .. } => Some((300.0, l.line_height_px(&b.props) * f64::from(rows) + 8.0)),
         ControlKind::Text | ControlKind::ImageButton => None,
@@ -5229,7 +5257,7 @@ fn layout_float(
     let side = |i: usize| l.resolve_len(&b.props.margin[i], &b.props, Some(content_width));
     let (mt, mr, mb, ml) = (side(0), side(1), side(2), side(3));
     if b.kind == BoxKind::Replaced {
-        set_replaced_image_insets(b, Some(content_width), l);
+        resolve_replaced_edges(b, Some(content_width), l);
         let (w, h) = replaced_border_size(b, l);
         let (x, y) = place_float(
             floats, b.props.float, content_x, content_width, y, ml + w + mr, mt + h + mb,
@@ -5727,12 +5755,12 @@ fn layout_abs_with_static(
     let bottom = off(2, h_base);
 
     if b.kind == BoxKind::Replaced {
-        let (w, h) = if b.control_appearance.kind == ControlKind::ImageButton
+        let (w, h) = if matches!(b.control_appearance.kind, ControlKind::ImageButton | ControlKind::Textarea { .. })
             || b.props.image_insets.is_some()
         {
             let mut context = l.with_containing_height(h_base);
             context.containing_width = Some(cbw);
-            set_replaced_image_insets(b, Some(cbw), &context);
+            resolve_replaced_edges(b, Some(cbw), &context);
             replaced_border_size(b, &context)
         } else {
             let (rw, rh) = replaced_size(b, l);
@@ -6162,7 +6190,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
             }
             BoxKind::Replaced => {
                 let width_base = l.containing_width.or(Some(avail));
-                set_replaced_image_insets(&mut b, width_base, l);
+                resolve_replaced_edges(&mut b, width_base, l);
                 let (w, h) = replaced_border_size(&b, l);
                 let margin = b.props.margin.map(|length| l.resolve_len(&length, &b.props, width_base));
                 let vertical_margin = if b.props.inline_embedded_alignment {

@@ -1264,7 +1264,7 @@ impl ControlKind {
     }
 }
 
-pub(crate) fn image_button_insets(props: &ResolvedProps, width: Option<f64>, root_em: f64) -> [f64; 4] {
+pub(crate) fn replaced_box_insets(props: &ResolvedProps, width: Option<f64>, root_em: f64) -> [f64; 4] {
     std::array::from_fn(|side| {
         props.padding[side].to_px(props.font.size_px, root_em, width).max(0.0)
             + props.border_width[side].to_px(props.font.size_px, root_em, None).max(0.0)
@@ -1597,7 +1597,7 @@ impl BoxNode {
             return None;
         }
         let [top, right, bottom, left] = self.control_appearance.image_insets
-            .unwrap_or_else(|| image_button_insets(&self.props, Some(self.width), 16.0));
+            .unwrap_or_else(|| replaced_box_insets(&self.props, Some(self.width), 16.0));
         Some([self.x + left, self.y + top, (self.width - left - right).max(0.0),
             (self.height - top - bottom).max(0.0)])
     }

@@ -37,14 +37,18 @@ impl LabelLayout {
         let border = border_px(&control.props);
         let padding = padding_px(&control.props, w);
         let button = kind.paints_button_face();
-        let start = if date_icon_left {
+        let start = if textarea {
+            border[3] + padding[3]
+        } else if date_icon_left {
             18.0
         } else if button {
             0.0
         } else {
             (border[3] + padding[3]).max(4.0)
         };
-        let end = if date && !date_icon_left {
+        let end = if textarea {
+            border[1] + padding[1]
+        } else if date && !date_icon_left {
             18.0
         } else if dropdown {
             14.0
@@ -59,7 +63,14 @@ impl LabelLayout {
             layout.set_wrap(pango::WrapMode::WordChar);
         }
         let (text_width, text_height) = layout.pixel_size();
-        let text_y = if multiline {
+        let (clip_y, clip_height) = if textarea {
+            (y + border[0] + padding[0], (h - border[0] - padding[0] - border[2] - padding[2]).max(0.0))
+        } else {
+            (y, h)
+        };
+        let text_y = if textarea {
+            clip_y
+        } else if multiline {
             y + 4.0
         } else {
             y + ((h - f64::from(text_height)) / 2.0).max(0.0)
@@ -69,7 +80,7 @@ impl LabelLayout {
         } else {
             0.0
         };
-        let clip = [x + start, y, width, h];
+        let clip = [x + start, clip_y, width, clip_height];
         let mut origin = [x + start + indent, text_y];
         let selection = text_selection(control, label);
         if let Some([_, end]) = selection {
@@ -77,7 +88,7 @@ impl LabelLayout {
             if textarea {
                 // Keep the last selected line visible for long values.
                 let bottom = origin[1] + pixels(cursor.y() + cursor.height());
-                origin[1] -= (bottom - (y + h - 2.0)).max(0.0);
+                origin[1] -= (bottom - (clip_y + clip_height)).max(0.0);
             } else {
                 // Leave one pixel for an insertion caret at the field edge.
                 origin[0] -= (pixels(cursor.x()) - (width - 1.0).max(0.0)).max(0.0);
