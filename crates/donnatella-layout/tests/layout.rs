@@ -1810,6 +1810,36 @@ fn table_rules_all_rows_cols_and_border_attr() {
 }
 
 #[test]
+fn table_rules_separate_borders_use_cascaded_cell_styles() {
+    use donnatella_css::Length;
+    use donnatella_layout::BorderStyle;
+    for (rules, expected) in [
+        ("none", [BorderStyle::None; 4]),
+        ("rows", [BorderStyle::None; 4]),
+        ("groups", [BorderStyle::None; 4]),
+        ("cols", [BorderStyle::None, BorderStyle::Solid, BorderStyle::None, BorderStyle::Solid]),
+        ("all", [BorderStyle::Solid; 4]),
+    ] {
+        let html = format!("<table rules='{rules}'><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>");
+        let doc = donnatella_html::parse(&html);
+        let tree = donnatella_layout::build_and_layout(&doc, "table { border-collapse: separate } tr { border: 3px solid }", 400.0, &donnatella_layout::MockMetrics);
+        let mut cells = Vec::new();
+        collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
+        assert_eq!(cells.len(), 4);
+        for cell in cells { assert_eq!(cell.props.border_style, expected, "{rules}"); }
+        let mut rows = Vec::new();
+        collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableRow, &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.suppress_border_paint), "{rules}: row borders must not paint in separate mode");
+    }
+    let doc = donnatella_html::parse("<table rules='all'><tr><td>a</td></tr></table>");
+    let tree = donnatella_layout::build_and_layout(&doc, "table { border-collapse:separate } td { border-left: 3px dashed; border-top: none }", 400.0, &donnatella_layout::MockMetrics);
+    let cell = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell).unwrap();
+    assert_eq!(cell.props.border_style, [BorderStyle::None, BorderStyle::Solid, BorderStyle::Solid, BorderStyle::Dashed]);
+    assert_eq!(cell.props.border_width[3], Length::Px(3.0));
+}
+
+#[test]
 fn table_rules_mutation_rebuilds_collapsed_edges() {
     let mut doc = donnatella_html::parse("<table id=t rules='none'><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>");
     let node = doc.get_element_by_id("t").unwrap();

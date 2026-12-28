@@ -441,7 +441,7 @@ Supported:
 - `vertical-align` including baseline; percentage row, group and cell heights in definite tables. A rowspan distributes extra height proportionally across unconstrained rows with nonzero measured heights. Static baseline-aligned inline tables share the first row baseline with adjacent baseline text, replaced elements and inline blocks; empty inline tables use their bottom edge.
 - Table, group, column, row and cell background layers (colors, images, gradients).
 - `visibility: collapse` on rows, columns and groups.
-- HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `height`, `align`, `valign`, `bgcolor`. Table and cell `width` hints ignore zero, while column `width` and table `height` accept zero. Row and row-group `height` hints apply independently of display and remain author-overridable. Table `border` uses HTML nonnegative-integer parsing, defaults invalid values to 1px, and supplies outset table and inset cell edges through the CSS cascade. Recognized `rules` values use collapsed borders: `groups` draws row- and column-group boundaries, `rows` draws row boundaries, `cols` draws column boundaries, and `all` draws both. Author CSS can override the hints.
+- HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `height`, `align`, `valign`, `bgcolor`. Table and cell `width` hints ignore zero, while column `width` and table `height` accept zero. Row and row-group `height` hints apply independently of display and remain author-overridable. Table `border` uses HTML nonnegative-integer parsing, defaults invalid values to 1px, and supplies outset table and inset cell edges through the CSS cascade. Recognized `rules` values use collapsed borders: `groups` draws row- and column-group boundaries, `rows` draws row boundaries, `cols` draws column boundaries, and `all` draws both. Author CSS can override the hints. With `border-collapse: separate`, `rules=cols` and `rules=all` retain their cell borders; row and group rules do not paint lines.
 - `valign` applies to cells, rows and row groups, using ASCII case-insensitive keywords. HTML4 and legacy XHTML also use the first column and its group as fallbacks for cells without a row or cell alignment.
 - `align` on cells, rows and row groups aligns text and block descendants with a definite width and non-auto margins. Legacy column and group hints use the first column of a spanning cell. Cells support `nowrap`, including the fixed-width quirks exception.
 
@@ -571,7 +571,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-values` | 35/106 |
 | `css/css-variables` | 125/179 |
 | `css/css-writing-modes` | 71/214 |
-| `html/rendering/non-replaced-elements/tables` | 33/37 |
+| `html/rendering/non-replaced-elements/tables` | 34/37 |
 | `shadow-dom` (scripts on) | 7/23 |
 
 The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes mismatch references) is not comparable with the table above: `css/css-lists` 125/160, `css/css-tables` 62/155, CSS2 tables 43/250.

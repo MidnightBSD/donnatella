@@ -11,9 +11,9 @@ use crate::box_tree::IntrinsicTableWidth::{FitContent, MaxContent, MinContent};
 use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
-    AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
+    AlignContent, AlignItems, AlignSelf, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
     ClearSide, ControlAppearance, ControlKind, ControlPlaceholderStyle, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
-    ResolvedProps, RubySpacing, TableCellBackground, TableLayout, TableRowGroupKind, TableRules,
+    ResolvedProps, RubySpacing, TableCellBackground, TableLayout, TableRowGroupKind,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
 };
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
@@ -4596,51 +4596,6 @@ fn layout_table_f(
         }
     }
 
-    if !collapse {
-        // separate-borders model: the HTML `rules` attribute draws 1px
-        // interior lines on cells that have no CSS border of their own
-        let one = Length::Px(1.0);
-        let solid = BorderStyle::Solid;
-        match b.table_rules {
-            TableRules::All => {
-                for row in &mut rows {
-                    for cell in &mut row.children {
-                        if !cell.css_border {
-                            cell.props.border_width = [one; 4];
-                            cell.props.border_style = [solid; 4];
-                        }
-                    }
-                }
-            }
-            TableRules::Rows => {
-                for r in 1..nrows {
-                    for cell in &mut rows[r].children {
-                        if !cell.css_border {
-                            cell.props.border_width[0] = one;
-                            cell.props.border_style[0] = solid;
-                        }
-                    }
-                }
-            }
-            TableRules::Cols => {
-                for r in 0..nrows {
-                    for (i, &(col, span, _)) in placements[r].iter().enumerate() {
-                        let (inner_edge, side) = if props.direction_rtl {
-                            (col + span < ncols, 1)
-                        } else {
-                            (col > 0, 3)
-                        };
-                        if inner_edge && !rows[r].children[i].css_border {
-                            rows[r].children[i].props.border_width[side] = one;
-                            rows[r].children[i].props.border_style[side] = solid;
-                        }
-                    }
-                }
-            }
-            TableRules::Groups | TableRules::None => {}
-        }
-    }
-
     // table box geometry, now that borders are resolved (collapse may have
     // rewritten them): width, and x with align="center" (margin auto) applied
     let border = [
@@ -4921,9 +4876,9 @@ fn layout_table_f(
         rows[r].y = row_y;
         rows[r].width = table_inner_w;
         rows[r].height = row_tracks.sizes[r];
-        if row_tracks.removed[r] {
-            rows[r].suppress_border_paint = true;
-        }
+        // Only cells and the table itself paint borders in separate mode;
+        // collapsed row borders are painted by the resolved grid instead.
+        rows[r].suppress_border_paint = true;
     }
     align_table_characters(&mut rows, &placements, ncols, props.direction_rtl, l);
     if let Some(grid) = collapsed_grid {
