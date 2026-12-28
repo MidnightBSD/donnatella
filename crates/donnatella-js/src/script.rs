@@ -294,6 +294,7 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
             else {
                 return notify(host, node, "error", ctx);
             };
+            crate::module_loader::note_fetched(&url, &host.mute_errors);
             (String::from_utf8_lossy(&bytes).into_owned(), url)
         }
     };

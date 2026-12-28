@@ -1,60 +1,71 @@
 //! The `URL` and `URLSearchParams` globals: a script (`url.js`) over the
-//! network stack's URL parser.
+//! `url` crate, which follows the WHATWG URL standard.
 
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::{Context, JsData, JsResult, JsString, JsValue, NativeFunction, Source, js_string};
-use donnatella_net::Url;
+use url::{Url, quirks};
 
-/// Percent-encode spaces, controls, non-ASCII and the characters that may not
-/// appear raw in a URL component.
-fn encode(component: &str) -> String {
-    component
-        .bytes()
-        .map(|b| match b {
-            0x21..=0x7e if !matches!(b, b'"' | b'<' | b'>' | b'`') => char::from(b).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+fn argument(args: &[JsValue], index: usize, ctx: &mut Context) -> JsResult<String> {
+    let value = args.get(index).cloned().unwrap_or_default();
+    Ok(value.to_string(ctx)?.to_std_string_lossy())
 }
 
+/// `[protocol, username, password, hostname, port, pathname, search, hash,
+/// href, origin, host]`, as the `URL` getters report them.
+fn parts(url: &Url, ctx: &mut Context) -> JsValue {
+    let values = [
+        quirks::protocol(url).to_string(),
+        quirks::username(url).to_string(),
+        quirks::password(url).to_string(),
+        quirks::hostname(url).to_string(),
+        quirks::port(url).to_string(),
+        quirks::pathname(url).to_string(),
+        quirks::search(url).to_string(),
+        quirks::hash(url).to_string(),
+        quirks::href(url).to_string(),
+        quirks::origin(url),
+        quirks::host(url).to_string(),
+    ];
+    let values = values.map(|part| JsValue::from(js_string!(part.as_str())));
+    JsArray::from_iter(values, ctx).into()
+}
+
+/// `parse(input, base)`; null when either is not a URL.
 fn parse(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let text =
-        |value: &JsValue, ctx: &mut Context| value.to_string(ctx).map(|s| s.to_std_string_lossy());
-    let input = text(args.first().unwrap_or(&JsValue::undefined()), ctx)?;
+    let input = argument(args, 0, ctx)?;
     let base = match args.get(1).filter(|value| !value.is_undefined()) {
-        Some(value) => match Url::parse(&text(value, ctx)?) {
+        Some(_) => match Url::parse(&argument(args, 1, ctx)?) {
             Ok(url) => Some(url),
             Err(_) => return Ok(JsValue::null()),
         },
         None => None,
     };
-    let Ok(url) = Url::parse_with_base(&input, base.as_ref()) else {
+    Ok(Url::options().base_url(base.as_ref()).parse(&input)
+        .map_or_else(|_| JsValue::null(), |url| parts(&url, ctx)))
+}
+
+/// `set(href, property, value)`: the parts after a setter, which leaves the
+/// URL as it was when the value is unusable.
+fn set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Ok(mut url) = Url::parse(&argument(args, 0, ctx)?) else {
         return Ok(JsValue::null());
     };
-    let optional = |prefix: char, part: &Option<String>| {
-        part.as_ref()
-            .map_or_else(String::new, |part| format!("{prefix}{}", encode(part)))
-    };
-    // `data:` payloads are opaque and kept as written
-    let path = if url.scheme == "data" {
-        url.path.clone()
-    } else {
-        encode(&url.path)
-    };
-    let parts = [
-        format!("{}:", url.scheme),
-        url.username.clone(),
-        url.password.clone().unwrap_or_default(),
-        url.host.clone().unwrap_or_default(),
-        url.port.map_or_else(String::new, |port| port.to_string()),
-        path,
-        optional('?', &url.query),
-        optional('#', &url.fragment),
-    ];
-    let values = parts.map(|part| JsValue::from(js_string!(part.as_str())));
-    Ok(JsArray::from_iter(values, ctx).into())
+    let value = argument(args, 2, ctx)?;
+    match argument(args, 1, ctx)?.as_str() {
+        "protocol" => drop(quirks::set_protocol(&mut url, &value)),
+        "username" => drop(quirks::set_username(&mut url, &value)),
+        "password" => drop(quirks::set_password(&mut url, &value)),
+        "host" => drop(quirks::set_host(&mut url, &value)),
+        "hostname" => drop(quirks::set_hostname(&mut url, &value)),
+        "port" => drop(quirks::set_port(&mut url, &value)),
+        "pathname" => quirks::set_pathname(&mut url, &value),
+        "search" => quirks::set_search(&mut url, &value),
+        "hash" => quirks::set_hash(&mut url, &value),
+        _ => {}
+    }
+    Ok(parts(&url, ctx))
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -84,9 +95,10 @@ pub(crate) fn hyperlink(
 pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
     let parser =
         FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(parse)).build();
+    let setter = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set)).build();
     let define = ctx.eval(Source::from_bytes(include_str!("url.js")))?;
     let define = define.as_callable().expect("URL initializer");
-    let accessor = define.call(&JsValue::undefined(), &[parser.into()], ctx)?;
+    let accessor = define.call(&JsValue::undefined(), &[parser.into(), setter.into()], ctx)?;
     ctx.realm().host_defined_mut().insert(HyperlinkAccessor(
         accessor.as_callable().expect("hyperlink accessor"),
     ));

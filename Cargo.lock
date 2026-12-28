@@ -610,6 +610,7 @@ dependencies = [
  "pango",
  "pangocairo",
  "png",
+ "url",
 ]
 
 [[package]]

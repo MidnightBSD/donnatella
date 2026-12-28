@@ -6,6 +6,7 @@
 //! absolute URL in each realm so repeated imports share one instance there.
 //! `import.meta.url` is filled in through the `init_import_meta` hook.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,12 +26,23 @@ struct ModuleEnvironment {
     #[unsafe_ignore_trace]
     loader: Option<Loader>,
     cache: GcRefCell<HashMap<String, Module>>,
+    #[unsafe_ignore_trace]
+    mute_errors: Rc<Cell<bool>>,
 }
 
-pub(crate) fn install(loader: Option<Loader>, realm: &Realm) {
+/// Note that a script came from `url`; see `DomHost::mute_errors`.
+pub(crate) fn note_fetched(url: &str, mute_errors: &Cell<bool>) {
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    if !scheme.eq_ignore_ascii_case("data") && !scheme.eq_ignore_ascii_case("file") {
+        mute_errors.set(true);
+    }
+}
+
+pub(crate) fn install(loader: Option<Loader>, mute_errors: Rc<Cell<bool>>, realm: &Realm) {
     realm.host_defined_mut().insert(ModuleEnvironment {
         loader,
         cache: GcRefCell::new(HashMap::new()),
+        mute_errors,
     });
 }
 
@@ -81,6 +93,7 @@ impl ModuleLoader for NetModuleLoader {
             if let Some(module) = environment.cache.borrow().get(&url) {
                 return Ok(module.clone());
             }
+            note_fetched(&url, &environment.mute_errors);
             environment.loader.clone()
         };
         let Some(code) = loader.and_then(|load| load(&url)) else {

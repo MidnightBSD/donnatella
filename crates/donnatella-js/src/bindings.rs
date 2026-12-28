@@ -2970,7 +2970,7 @@ fn impl_create_html_document(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mu
 /// on the context. Returns the `document` object.
 pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> JsResult2<JsObject> {
     host.has_browsing_context.set(true);
-    crate::module_loader::install(host.loader.clone(), ctx.realm());
+    crate::module_loader::install(host.loader.clone(), host.mute_errors.clone(), ctx.realm());
     let document = document_object(host, ctx)?;
     let cap = Cap { host: host.clone() };
 

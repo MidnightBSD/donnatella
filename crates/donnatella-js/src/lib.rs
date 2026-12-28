@@ -103,8 +103,12 @@ fn call_onerror(host: &Rc<DomHost>, ctx: &mut Context, message: &str, error: &Js
     if host.reporting_error.replace(true) {
         return;
     }
-    let value = error.clone().into_opaque(ctx).unwrap_or_default();
-    let url = host.doc.borrow().url.clone().unwrap_or_default();
+    let (message, url, value) = if host.mute_errors.get() {
+        ("Script error.", String::new(), JsValue::null())
+    } else {
+        let value = error.clone().into_opaque(ctx).unwrap_or_default();
+        (message, host.doc.borrow().url.clone().unwrap_or_default(), value)
+    };
     let arguments = [
         boa_engine::JsString::from(message).into(), boa_engine::JsString::from(url.as_str()).into(), 0.into(), 0.into(), value,
     ];

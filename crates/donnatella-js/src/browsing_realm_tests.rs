@@ -172,8 +172,8 @@ fn module_fetch_and_cache_follow_the_referrer_realm() {
     let parent_realm = engine.ctx.realm().clone();
     let parent_calls = Rc::new(Cell::new(0));
     let child_calls = Rc::new(Cell::new(0));
-    module_loader::install(Some(loader("parent", &parent_calls)), &parent_realm);
-    module_loader::install(Some(loader("child", &child_calls)), &child_realm);
+    module_loader::install(Some(loader("parent", &parent_calls)), Default::default(), &parent_realm);
+    module_loader::install(Some(loader("child", &child_calls)), Default::default(), &child_realm);
 
     const SOURCE: &str = r#"
         import { value } from './shared.js';

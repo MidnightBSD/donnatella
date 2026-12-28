@@ -223,6 +223,11 @@ pub struct DomHost {
     pub(crate) picker_request: Cell<Option<NodeId>>,
     #[unsafe_ignore_trace]
     pub(crate) reporting_error: std::cell::Cell<bool>,
+    /// Set once a script has been fetched over the network. The loader does
+    /// not say which origin answered (a redirect may have left the page's),
+    /// so from then on `window.onerror` is told no details.
+    #[unsafe_ignore_trace]
+    pub(crate) mute_errors: Rc<std::cell::Cell<bool>>,
     #[unsafe_ignore_trace]
     pub(crate) firing_submission_events: RefCell<HashSet<NodeId>>,
     pub(crate) element_handlers: GcRefCell<Vec<(NodeId, String, JsValue)>>,
@@ -428,6 +433,7 @@ impl DomHost {
             picker_same_origin: Cell::new(true),
             picker_request: Cell::new(None),
             reporting_error: Default::default(),
+            mute_errors: Default::default(),
             firing_submission_events: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             declarative_refresh: RefCell::new(None),

@@ -202,3 +202,18 @@ fn json_keeps_unpaired_surrogates() {
         "#,
     );
 }
+
+#[test]
+fn onerror_is_muted_after_fetched_scripts() {
+    use std::rc::Rc;
+    let page = "<script>window.onerror = (m, u, l, c, e) => console.log(m, e === null)</script>\
+        <script src='https://other.example/a.js'></script>";
+    let mut doc = donnatella_html::parse(page);
+    doc.url = Some("https://page.example/".into());
+    let mut engine = donnatella_js::JsEngine::with_loader(doc, Some(Rc::new(|_: &str| {
+        Some(b"secretName()".to_vec())
+    }))).unwrap();
+    engine.run_document_scripts().unwrap();
+    let log: Vec<String> = engine.host.console_log.lock().unwrap().iter().map(|entry| entry.1.clone()).collect();
+    assert!(log.iter().any(|line| line == "Script error. true"), "{log:?}");
+}
