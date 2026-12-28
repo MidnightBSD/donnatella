@@ -1217,18 +1217,28 @@ impl FrameContent {
         crate::embedded::live_nested_hit(&self.document, &self.tree, &self.nested, hit, point)
     }
 
-    pub(crate) fn live_document(&self, path: &[crate::embedded::LiveHop]) -> Option<&Document> {
+    /// Validate the retained path against the latest child snapshots and
+    /// project an optional captured pointer into the leaf's coordinates.
+    pub(crate) fn live_leaf_at(
+        &self, path: &[crate::embedded::LiveHop], point: Option<[f64; 2]>,
+    ) -> Option<(&crate::embedded::EmbeddedDocument, Option<[f64; 2]>)> {
         let mut doc = &self.document;
+        let mut tree = &self.tree;
         let mut nested = &self.nested;
+        let mut point = point.and_then(|point| self.child_point(point));
+        let mut leaf = None;
         for hop in path {
             let child = nested.get(&hop.node)?;
             if !hop.matches(doc) || !Arc::ptr_eq(&child.document_token, &hop.token) {
                 return None;
             }
+            point = point.and_then(|point| child.point_from_parent(tree, hop.node, point));
             doc = &child.document;
+            tree = &child.tree;
             nested = &child.nested;
+            leaf = Some(child);
         }
-        Some(doc)
+        Some((leaf?, point))
     }
 
     pub(crate) fn caret_at(&self, node: NodeId, point: [f64; 2]) -> Option<u32> {

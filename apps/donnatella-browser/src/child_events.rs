@@ -334,7 +334,9 @@ impl State {
             return Effect::None;
         };
         let mut doc = engine.host.doc.borrow().clone();
-        if !interactive(&doc, drag.node) || is_disabled(&doc, drag.node) {
+        if !interactive(&doc, drag.node) || !doc.is_input_type(drag.node, "range")
+            || is_disabled(&doc, drag.node)
+        {
             self.range_drag = None;
             return Effect::None;
         }

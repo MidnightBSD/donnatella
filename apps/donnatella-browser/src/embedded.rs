@@ -70,14 +70,11 @@ pub(crate) fn live_nested_hit<'a>(
     let kind = EmbeddedKind::of(doc, hit)?;
     let hop = LiveHop { node: hit, kind, revision: kind.revision(doc, hit), token: child.document_token.clone() };
     if child.runtime.is_none() || !hop.matches(doc) { return None; }
-    let [left, top, width, height] = nested_iframe_bounds(&tree.root, hit)?;
-    if width <= 0.0 || height <= 0.0 { return None; }
-    let px = (point[0] - left) * f64::from(child.image.width) / width;
-    let py = (point[1] - top) * f64::from(child.image.height) / height;
+    let point = child.point_from_parent(tree, hit, point)?;
+    let [px, py] = [point[0] - child.offset[0], point[1] - child.offset[1]];
     if !(0.0..f64::from(child.image.width)).contains(&px) || !(0.0..f64::from(child.image.height)).contains(&py) {
         return None;
     }
-    let point = [px + child.offset[0], py + child.offset[1]];
     let node = donnatella_layout::hit_test_visible_overflow(&child.tree.root, point[0], point[1])?;
     if let Some(mut deeper) = live_nested_hit(&child.document, &child.tree, &child.nested, node, point) {
         deeper.path.insert(0, hop);
@@ -119,6 +116,19 @@ impl NestedSource {
 impl EmbeddedDocument {
     pub(crate) fn viewport_offset(&self) -> [f64; 2] {
         self.offset
+    }
+
+    /// Project a parent point into this document. Captured pointers may be
+    /// outside the embedded viewport, so callers decide whether to clip.
+    pub(crate) fn point_from_parent(
+        &self, tree: &BoxTree, node: NodeId, point: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        let [left, top, width, height] = nested_iframe_bounds(&tree.root, node)?;
+        if width <= 0.0 || height <= 0.0 { return None; }
+        Some([
+            (point[0] - left) * f64::from(self.image.width) / width + self.offset[0],
+            (point[1] - top) * f64::from(self.image.height) / height + self.offset[1],
+        ])
     }
 
     pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String)> {

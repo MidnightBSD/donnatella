@@ -200,9 +200,9 @@ fn default_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::child_events::Target;
+    use crate::child_events::{RangePress, Target};
     use crate::child_runtime::{ScriptSettings, Source};
-    use crate::frames::{Focus, InlineTarget};
+    use crate::frames::{Focus, FrameSlot, InlineTarget};
 
     #[test]
     fn retained_nested_route_edits_leaf_and_rejects_a_changed_owner() {
@@ -215,7 +215,20 @@ mod tests {
             let html = match url {
                 "https://example.test/outer" => "<style>body{margin:12px}object{width:170.5px;height:100px}</style><object id=owner data=/middle></object>",
                 "https://example.test/middle" => "<style>body{margin:9px}embed{width:115.5px;height:60.5px}</style><embed id=owner src=/leaf>",
-                "https://example.test/leaf" => "<style>body{margin:6px}</style><input id=entry size=5>",
+                "https://example.test/leaf" => r#"
+                    <style>body{margin:6px}input{display:block}#slider{width:80px;direction:rtl}</style>
+                    <input id=entry size=5><input id=slider type=range min=0 max=10 value=5>
+                    <script>
+                    const slider = document.getElementById('slider');
+                    let events = '';
+                    for (const type of ['input', 'change']) {
+                        slider.addEventListener(type, () => {
+                            events += type[0] + slider.value;
+                            document.body.setAttribute('data-events', events);
+                        });
+                    }
+                    </script>
+                "#,
                 _ => panic!("unexpected fixture request: {url}"),
             };
             Some(embedded::EmbeddedResponse {
@@ -248,6 +261,11 @@ mod tests {
         let embed = middle.document.get_element_by_id("owner").unwrap();
         let leaf = &middle.nested[&embed];
         let entry = leaf.document.get_element_by_id("entry").unwrap();
+        let slider = leaf.document.get_element_by_id("slider").unwrap();
+        let slider_box = crate::control_box(&leaf.tree.root, slider).unwrap();
+        let track = slider_box.range_track().unwrap();
+        let range_start = slider_box.control_appearance.range_start.unwrap();
+        assert_eq!(range_start, donnatella_css::logical::PhysicalSide::Right);
         let input = crate::control_box(&leaf.tree.root, entry).unwrap();
         let child_point = |parent: &embedded::EmbeddedDocument,
                            node,
@@ -306,6 +324,70 @@ mod tests {
                 .unwrap()
                 .dirty
         );
+
+        // Drag well beyond the containing frame without re-hit-testing.
+        let past_end = [track.end[0] - 300.0, track.end[1]];
+        let point = child_point(middle, embed, leaf, past_end);
+        let point = child_point(&snapshot, object, middle, point);
+        let bounds = [40.0, 30.0, 300.0, 180.0];
+        let point = [
+            bounds[0] + point[0] * bounds[2] / f64::from(snapshot.image.width),
+            bounds[1] + point[1] * bounds[3] / f64::from(snapshot.image.height),
+        ];
+        let displayed = snapshot.into_frame(FrameSlot {
+            node: frame,
+            name: None,
+            src: None,
+            bounds,
+        });
+        let (_, projected) = displayed.live_leaf_at(&target.path, Some(point)).unwrap();
+        let projected = projected.unwrap();
+        assert!((projected[0] - past_end[0]).abs() < 0.01);
+        let (position, thumb_radius) = track.position(projected).unwrap();
+        assert!(position > 1.0);
+        let press = Action::Click {
+            hit: slider,
+            focus: Some(slider),
+            coordinates: (0, 0),
+            range: Some(RangePress {
+                id: 7,
+                position: 0.5,
+                thumb_radius,
+            }),
+            nested_fragment: None,
+            caret: None,
+        };
+        for action in [
+            press,
+            Action::RangeMove {
+                id: 7,
+                position: Some(position),
+                released: false,
+            },
+            Action::RangeMove {
+                id: 7,
+                position: None,
+                released: true,
+            },
+            Action::Key {
+                node: slider,
+                key: gtk4::gdk::Key::Right,
+                shift: false,
+                control: false,
+                range_start,
+            },
+            Action::Key {
+                node: slider,
+                key: gtk4::gdk::Key::Left,
+                shift: false,
+                control: false,
+                range_start,
+            },
+        ] {
+            children
+                .interact_nested(&target, action, Instant::now(), &mut engine)
+                .unwrap();
+        }
         let outer = children.slots.get_mut(&frame).unwrap();
         let middle = outer.embedded_objects.slots.get_mut(&object).unwrap();
         let leaf = middle.embedded_objects.slots.get_mut(&embed).unwrap();
@@ -318,6 +400,15 @@ mod tests {
                 .as_deref(),
             Some("g")
         );
+        let events = leaf
+            .document
+            .with_engine(Some(&mut engine), |engine| {
+                let doc = engine.host.doc.borrow();
+                doc.content_attribute(doc.get_elements_by_tag_name("body")[0], "data-events")
+                    .map(str::to_owned)
+            })
+            .flatten();
+        assert_eq!(events.as_deref(), Some("i10c10i9c9i10c10"));
         middle.document.with_engine(Some(&mut engine), |engine| {
             engine
                 .host
@@ -327,6 +418,18 @@ mod tests {
         });
         assert!(children
             .interact_nested(&target, key(), Instant::now(), &mut engine)
+            .is_none());
+        assert!(children
+            .interact_nested(
+                &target,
+                Action::RangeMove {
+                    id: 7,
+                    position: None,
+                    released: true
+                },
+                Instant::now(),
+                &mut engine
+            )
             .is_none());
     }
 }

@@ -3062,8 +3062,11 @@ document's navigation and history. GTK loopback tests covered canceled
 clicks, link navigation and return, and an Enter submission with the
 typed value in each element. A runtime test verified coordinate scaling
 through two nested documents and rejected input after a source revision
-changed. Nested POST, other navigation targets, native pickers and range
-dragging, non-document navigation destinations, per-entry scroll
+changed. Nesting also preserves range pointer capture outside the
+embedding viewport. GTK loopback tests verified LTR and RTL dragging in
+both elements, one change event per edited release, and RTL arrow-key
+adjustment. Nested POST, other navigation targets, native pickers,
+non-document navigation destinations, per-entry scroll
 restoration, network reload, Blob URLs, and obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
 

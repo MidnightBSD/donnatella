@@ -4194,7 +4194,7 @@ pub(crate) struct RangePointer {
     point: [f64; 2],
     pressed: bool,
     drag: Option<RangeDrag>,
-    child: Option<ChildRangePointer>,
+    child: Option<ChildRangeCapture>,
 }
 
 #[derive(Clone, Copy)]
@@ -4211,6 +4211,12 @@ struct ChildRangePointer {
     node: NodeId,
     token: Arc<()>,
     local: Option<RangeDrag>,
+}
+
+#[derive(Clone)]
+enum ChildRangeCapture {
+    Direct(ChildRangePointer),
+    Nested { target: child_events::NestedTarget, node: NodeId },
 }
 
 fn start_range_drag(
@@ -4292,7 +4298,11 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
         (drag, child, pointer.id, moved)
     };
     if let Some(child) = child {
-        move_child_range_pointer(page, widget, child, id, moved.then_some(point), released);
+        let point = moved.then_some(point);
+        match child {
+            ChildRangeCapture::Direct(child) => move_child_range_pointer(page, widget, child, id, point, released),
+            ChildRangeCapture::Nested { target, node } => move_nested_range_pointer(page, target, node, id, point, released),
+        }
         return true;
     }
     let Some(mut drag) = drag else { return false };
@@ -5204,15 +5214,17 @@ fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: b
         if !Arc::ptr_eq(&frame.document_token, &focus.target.outer.token) || !frames.child_was_presented(frame) {
             return false;
         }
-        let Some(doc) = frame.live_document(&focus.target.path) else { return false; };
+        let Some((leaf, _)) = frame.live_leaf_at(&focus.target.path, None) else { return false; };
+        let doc = &leaf.document;
         if !doc.is_live_node(focus.node) || !doc.is_connected(focus.node)
             || control && !doc.text_selection_applies(focus.node)
         {
             return false;
         }
-        (focus.target.clone(), child_events::Action::Key {
-            node: focus.node, key, shift, control, range_start: PhysicalSide::Left,
-        })
+        let range_start = control_box(&leaf.tree.root, focus.node)
+            .and_then(|control| control.control_appearance.range_start)
+            .unwrap_or(PhysicalSide::Left);
+        (focus.target.clone(), child_events::Action::Key { node: focus.node, key, shift, control, range_start })
     };
     send_nested_input(page, input.0, input.1, None)
 }
@@ -5226,7 +5238,7 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
     }).flatten() else {
         return false;
     };
-    let (target, action, previous) = {
+    let (target, action, previous, range_node) = {
         let state = page.borrow();
         let frames = state.child_frames(source).lock().unwrap();
         if frames.presented != frames.generation
@@ -5249,18 +5261,30 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
         });
         let focus = control.or_else(|| std::iter::successors(Some(hit.node), |&node| doc.parent(node))
             .find(|&node| link_focus::is_link(doc, node)));
+        let range = control_geometry.filter(|_| control == Some(hit.node))
+            .and_then(|geometry| geometry.range_track())
+            .and_then(|track| track.position(hit.point))
+            .map(|(position, thumb_radius)| child_events::RangePress { id: pointer, position, thumb_radius });
         let previous = state.nested_focus.as_ref().and_then(|focus| focus.target.path.last())
             .zip(hit.path.last()).is_some_and(|(old, new)| !Arc::ptr_eq(&old.token, &new.token));
         (child_events::NestedTarget {
             outer: child_events::Target { source, host, token: frame.document_token.clone() },
             outer_resource,
             path: hit.path,
-        }, child_events::Action::Click { hit: hit.node, focus, coordinates, range: None, nested_fragment: None, caret }, previous)
+        }, child_events::Action::Click { hit: hit.node, focus, coordinates, range, nested_fragment: None, caret },
+            previous, range.map(|_| hit.node))
     };
     if previous {
         clear_nested_focus(page);
     }
-    send_nested_input(page, target, action, Some(pointer))
+    let capture = range_node.map(|node| ChildRangeCapture::Nested { target: target.clone(), node });
+    let offered = send_nested_input(page, target, action, Some(pointer));
+    if offered && capture.is_some() {
+        if let Some(state) = page.borrow_mut().range_pointer.as_mut().filter(|state| state.id == pointer && state.pressed) {
+            state.child = capture;
+        }
+    }
+    offered
 }
 
 fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64) -> bool {
@@ -5300,7 +5324,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
     });
     if offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
-            current.child = child_pointer;
+            current.child = child_pointer.map(ChildRangeCapture::Direct);
         }
     }
     true
@@ -5323,6 +5347,26 @@ fn offer_child_key(page: &Rc<RefCell<PageState>>, source: frames::Focus, key: gt
             .or_else(|| FormState::default().focus_target(&frame.document))?;
         Some(child_events::Action::Key { node, key, range_start: frame.range_start(node), shift, control })
     })
+}
+
+fn move_nested_range_pointer(
+    page: &Rc<RefCell<PageState>>, target: child_events::NestedTarget, node: NodeId,
+    id: u64, point: Option<[f64; 2]>, released: bool,
+) {
+    if point.is_none() && !released { return; }
+    let position = point.and_then(|point| {
+        let page = page.borrow();
+        let source = target.outer.source;
+        let state = page.child_frames(source).lock().unwrap();
+        if !state.has_child_document(source.node(), &target.outer.token) { return None; }
+        let frame = state.child(source.node())?;
+        let (leaf, point) = frame.live_leaf_at(&target.path, Some(point))?;
+        control_box(&leaf.tree.root, node)?.range_track()?.position(point?)
+            .map(|(position, _)| position)
+    });
+    if position.is_some() || released {
+        send_nested_input(page, target, child_events::Action::RangeMove { id, position, released }, None);
+    }
 }
 
 fn move_child_range_pointer(
@@ -5353,7 +5397,7 @@ fn move_child_range_pointer(
         if !released {
             child.local = Some(drag);
             if let Some(pointer) = page.borrow_mut().range_pointer.as_mut().filter(|pointer| pointer.id == id) {
-                pointer.child = Some(child);
+                pointer.child = Some(ChildRangeCapture::Direct(child));
             }
         }
         if changed {
@@ -5546,7 +5590,7 @@ fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64,
     drop(state);
     drop(outer);
     if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
-        current.child = child;
+        current.child = child.map(ChildRangeCapture::Direct);
     }
     Some(action)
 }
