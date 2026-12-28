@@ -571,6 +571,7 @@ mod tests {
                 (target, hit.node)
             };
             let action = |hit| Action::Click {
+                input: donnatella_js::PointerClick::default(),
                 hit,
                 focus: None,
                 coordinates: (0, 0),
@@ -769,6 +770,7 @@ mod tests {
             path: hit.path,
         };
         let click = Action::Click {
+            input: donnatella_js::PointerClick::default(),
             hit: entry,
             focus: Some(entry),
             coordinates: (0, 0),
@@ -921,6 +923,7 @@ mod tests {
         let (position, thumb_radius) = track.position(projected).unwrap();
         assert!(position > 1.0);
         let press = Action::Click {
+            input: donnatella_js::PointerClick::default(),
             hit: slider,
             focus: Some(slider),
             coordinates: (0, 0),
@@ -964,6 +967,7 @@ mod tests {
                 .unwrap();
         }
         let click_control = |node| Action::Click {
+            input: donnatella_js::PointerClick::default(),
             hit: node,
             focus: Some(node),
             coordinates: (0, 0),

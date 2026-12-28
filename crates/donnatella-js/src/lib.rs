@@ -67,6 +67,7 @@ use boa_engine::{js_string, Context, JsData, JsError, JsResult, JsValue, Source}
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
+pub use bindings::PointerClick;
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
 pub use host::{DomHost, ImageRequest, Loader, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
@@ -1076,12 +1077,20 @@ impl JsEngine {
     }
 
     /// Dispatch a trusted click and forward it through an associated label.
-    pub fn dispatch_native_click(&mut self, node: NodeId) -> JsResult<NativeClick> {
+    pub fn dispatch_native_click(&mut self, node: NodeId, input: PointerClick) -> JsResult<NativeClick> {
         let host = self.host.clone();
+        let (node, label) = {
+            let doc = host.doc.borrow();
+            if !doc.is_live_node(node) {
+                return Ok(NativeClick::default());
+            }
+            let node = std::iter::successors(Some(node), |&node| doc.parent(node))
+                .find(|&node| doc.is_element(node)).unwrap_or(node);
+            (node, doc.label_click_target(node))
+        };
         let target = bindings::ElCap::new(host.clone(), node);
-        let label = host.doc.borrow().label_click_target(node)
-            .map(|label| bindings::ElCap::new(host.clone(), label));
-        let mut result = Self::dispatch_trusted_click(&target, &mut self.ctx)?;
+        let label = label.map(|label| bindings::ElCap::new(host.clone(), label));
+        let mut result = Self::dispatch_trusted_click(&target, input, &mut self.ctx)?;
         if let Some(label) = label.filter(|_| result.allowed) {
             result = NativeClick::default();
             let label = label.current();
@@ -1093,7 +1102,7 @@ impl JsEngine {
             };
             if let Some(control) = control {
                 let control = bindings::ElCap::new(label.host.clone(), control);
-                result = Self::dispatch_trusted_click(&control, &mut self.ctx)?;
+                result = Self::dispatch_trusted_click(&control, input, &mut self.ctx)?;
                 let current = control.current();
                 if !Rc::ptr_eq(&host, &current.host) || !host.doc.borrow().is_connected(current.node) {
                     result = NativeClick::default();
@@ -1106,13 +1115,13 @@ impl JsEngine {
         Ok(result)
     }
 
-    fn dispatch_trusted_click(cap: &bindings::ElCap, ctx: &mut Context) -> JsResult<NativeClick> {
+    fn dispatch_trusted_click(cap: &bindings::ElCap, input: PointerClick, ctx: &mut Context) -> JsResult<NativeClick> {
         let checkable = {
             let doc = cap.host.doc.borrow();
             doc.is_input_type(cap.node, "checkbox") || doc.is_input_type(cap.node, "radio")
         };
         let allowed = checkable_activation::dispatch(cap, ctx, |ctx| {
-            Ok(!events::dispatch(ctx, &cap.host, cap.node, UiEvent::cancelable("click"), events::EventDetail::None)?)
+            bindings::fire_click(ctx, &cap.host, cap.node, input, true)
         })?;
         Ok(NativeClick {
             allowed,
@@ -1379,7 +1388,7 @@ pub fn dispatch_event_object(
 pub(crate) fn dispatch_click(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<bool> {
     let cap = bindings::ElCap::new(host.clone(), node);
     let allowed = checkable_activation::dispatch(&cap, ctx, |ctx| {
-        Ok(!dispatch_cancelable_event(ctx, host, node, "click")?)
+        bindings::fire_click(ctx, host, node, PointerClick::default(), false)
     })?;
     Ok(!allowed)
 }

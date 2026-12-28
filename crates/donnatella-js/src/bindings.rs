@@ -29,7 +29,8 @@ mod parser;
 pub(crate) mod child_document;
 pub(crate) mod window_named;
 mod ui_events;
-pub(crate) use ui_events::{RelatedEvent, fire_focus_event};
+pub(crate) use ui_events::{RelatedEvent, fire_click, fire_focus_event};
+pub use ui_events::PointerClick;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 

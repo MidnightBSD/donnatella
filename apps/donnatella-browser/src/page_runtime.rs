@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use donnatella_dom::{Document, NodeId};
-use donnatella_js::{JsEngine, UiEvent};
+use donnatella_js::{JsEngine, PointerClick, UiEvent};
 
 use crate::form_state::{
     disclosure_visible, hit_control, initial_value as value_of, input_type, keeps_live_value, labelable,
@@ -150,7 +150,7 @@ impl MapClick {
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]
 pub(crate) enum Activation {
-    Click { hit: NodeId, x: f64, y: f64, pointer: u64 },
+    Click { hit: NodeId, x: f64, y: f64, pointer: u64, input: PointerClick },
     MapClick(MapClick),
     Keyboard { path: NodePath },
     ImplicitSubmit { path: NodePath },
@@ -241,7 +241,11 @@ pub(crate) fn activate_at_with_outcome(
     };
     engine.notify_user_activation(input_time);
     let click = if let Some(node) = target {
-        let Ok(click) = engine.dispatch_native_click(node) else { return outcome(true) };
+        let input = match activation {
+            Activation::Click { input, .. } => *input,
+            _ => PointerClick::default(),
+        };
+        let Ok(click) = engine.dispatch_native_click(node, input) else { return outcome(true) };
         if !click.allowed { return outcome(true); }
         click
     } else {
@@ -623,7 +627,7 @@ mod tests {
     }
 
     fn click(engine: &JsEngine, id: &str) -> Activation {
-        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0 }
+        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0, input: PointerClick::default() }
     }
 
     const FORM: &str = "<form id=f><input id=u name=u><input id=p type=password name=p>
@@ -692,6 +696,36 @@ mod tests {
         assert_eq!(outcome.label_control, forwarded);
         assert_eq!(outcome.checkable_default, forwarded);
         assert_eq!(text(&mut engine, "log.join(',')"), "hit,false,b,true,true,input,change");
+    }
+
+    #[test]
+    fn native_label_forwards_branded_pointer_input_and_modifiers() {
+        let mut engine = engine(
+            "<label id=l for=c>Toggle</label><input id=c type=checkbox>",
+            "var seen = [], l = document.getElementById('l'), c = document.getElementById('c');
+             for (const target of [l, c]) target.onclick = e => {
+               seen.push([e.target.id, e instanceof PointerEvent, e instanceof MouseEvent,
+                   e.isTrusted, e.pointerType, e.pointerId, e.isPrimary, e.detail,
+                   e.clientX, e.clientY, e.shiftKey, e.getModifierState('Alt')].join(':'));
+             };",
+        );
+        let hit = {
+            let doc = engine.host.doc.borrow();
+            let label = doc.get_element_by_id("l").unwrap();
+            doc.first_child(label).unwrap()
+        };
+        let input = PointerClick {
+            pointer_type: "mouse", pointer_id: 1, detail: 2, client: [21, 33],
+            shift: true, alt: true, ..PointerClick::default()
+        };
+        let activation = Activation::Click { hit, x: 21.0, y: 33.0, pointer: 0, input };
+        assert!(!activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "seen.join('|')"),
+            "l:true:true:true:mouse:1:true:2:21:33:true:true|c:true:true:true:mouse:1:true:2:21:33:true:true");
+
+        engine.eval("seen = []; l.click()").unwrap();
+        assert_eq!(text(&mut engine, "seen.join('|')"),
+            "l:true:true:false::-1:false:0:0:0:false:false|c:true:true:false::-1:false:0:0:0:false:false");
     }
 
     #[test]

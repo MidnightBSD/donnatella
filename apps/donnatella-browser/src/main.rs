@@ -63,7 +63,7 @@ use donnatella_dom::{Document, NodeId, TemporalInputKind};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, default_submitter, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
-use donnatella_js::{JsEngine, UiEvent};
+use donnatella_js::{JsEngine, PointerClick, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptActions};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "media")]
@@ -1065,7 +1065,7 @@ fn build_ui(app: &Application) {
                             continue;
                         }
                         match activation {
-                            Activation::Click { hit, x, y, pointer } => {
+                            Activation::Click { hit, x, y, pointer, .. } => {
                                 click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, &url_entry, &status);
                             }
                             Activation::MapClick(click) => {
@@ -1620,9 +1620,9 @@ fn make_tab(
         let url_entry = url_entry.clone();
         let status = status.clone();
         let widget = webview.downgrade();
-        move |x, y| {
+        move |x, y, input| {
             if let Some(widget) = widget.upgrade() {
-                handle_click(&page, &widget, x, y, &url_entry, &status);
+                handle_click(&page, &widget, x, y, input, &url_entry, &status);
             }
         }
     }));
@@ -4856,6 +4856,7 @@ enum RangeEdit {
 pub(crate) struct RangePointer {
     active_element: Option<NodeId>,
     active_child: Option<ActiveChildPointer>,
+    input: PointerClick,
     id: u64,
     point: [f64; 2],
     pressed: bool,
@@ -6371,7 +6372,7 @@ fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: b
     send_nested_input(page, input.0, input.1, None)
 }
 
-fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64) -> bool {
+fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64, input: PointerClick) -> bool {
     let Some((host, outer_resource)) = with_document(page, |doc| {
         let node = source.node();
         let host = frames::InlineTarget::from_document(doc, node)?;
@@ -6394,6 +6395,8 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
         let Some(hit) = frame.live_hit_at(x, y) else { return false; };
         let leaf = hit.document;
         let doc = &leaf.document;
+        let [sx, sy] = leaf.viewport_offset();
+        let input = input.at([hit.point[0] - sx, hit.point[1] - sy]);
         let control = hit_control(doc, hit.node).filter(|&node| !is_disabled(doc, node));
         let control_geometry = control.and_then(|node| control_box(&leaf.tree.root, node));
         let coordinates = control_geometry.map_or((0, 0), |geometry| image_submit_coordinates(geometry, hit.point));
@@ -6420,7 +6423,7 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             let rect = image_rect(image_box);
             let point = (hit.point[0], hit.point[1]);
             image_map::server_suffix(doc, hit.node, point, rect).map(|_| child_events::Action::ServerMapClick {
-                image: hit.node, focus, point, rect,
+                image: hit.node, focus, point, rect, input,
             })
         });
         let is_map = map.is_some() || server_map.is_some();
@@ -6428,7 +6431,7 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             let nested_fragment = embedded::EmbeddedDocument::static_fragment_at(
                 doc, &leaf.tree, &leaf.nested, hit.node, hit.point,
             );
-            child_events::Action::Click { hit: hit.node, focus, coordinates, range, nested_fragment, caret }
+            child_events::Action::Click { hit: hit.node, focus, coordinates, range, nested_fragment, caret, input }
         });
         (child_events::NestedTarget {
             outer: child_events::Target { source, host, token: frame.document_token.clone() },
@@ -6450,8 +6453,8 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
     offered
 }
 
-fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64) -> bool {
-    if offer_nested_click(page, source, x, y, pointer) {
+fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64, input: PointerClick) -> bool {
+    if offer_nested_click(page, source, x, y, pointer, input) {
         return true;
     }
     clear_nested_focus(page);
@@ -6467,12 +6470,14 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
             return None;
         }
         let hit = frame.hit_at(x, y)?;
+        let [client_x, client_y] = frame.child_position(x, y)?;
+        let input = input.at([client_x - frame.offset[0], client_y - frame.offset[1]]);
         if let Some((image, area, point, rect)) = frame.map_at(x, y) {
             return Some(child_events::Action::MapClick { image, area, point, rect });
         }
         if let Some((image, point, rect)) = frame.server_map_at(x, y) {
             return Some(child_events::Action::ServerMapClick {
-                image, focus: frame.link_node(image), point, rect,
+                image, focus: frame.link_node(image), point, rect, input,
             });
         }
         let control = frame.control_at(x, y);
@@ -6491,7 +6496,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let nested_fragment = state.nested_fragment_at(source.node(), x, y)
             .map(|(fragment, _)| fragment);
         let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
-        Some(child_events::Action::Click { hit, focus, coordinates, range, nested_fragment, caret })
+        Some(child_events::Action::Click { hit, focus, coordinates, range, nested_fragment, caret, input })
     });
     if let Some(target) = offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
@@ -7222,8 +7227,12 @@ fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
             if with_document(page, |doc| pressed_anchor(doc, hit)).flatten() != Some(link) {
                 return;
             }
-            let pointer = page.borrow().pointer_sequence;
-            if !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
+            let (pointer, input) = {
+                let page = page.borrow();
+                (page.pointer_sequence, page.range_pointer.as_ref().map_or_else(PointerClick::default, |p| p.input))
+            };
+            let input = viewport_click(page, x, y, input);
+            if !offer_to_page(page, Activation::Click { hit, x, y, pointer, input }) {
                 click_default(page, widget, hit, (x, y), pointer, None, None, url_entry, status);
             }
         }
@@ -7243,11 +7252,19 @@ fn page_hit(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> Option<NodeId> {
     tree.as_ref().and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y))
 }
 
+fn viewport_click(page: &Rc<RefCell<PageState>>, x: f64, y: f64, input: PointerClick) -> PointerClick {
+    let [sx, sy] = page.borrow().viewport.upgrade().map_or([0.0; 2], |viewport| {
+        [viewport.hadjustment().value(), viewport.vadjustment().value()]
+    });
+    input.at([x - sx, y - sy])
+}
+
 fn handle_click(
     page: &Rc<RefCell<PageState>>,
     widget: &WebView,
     x: f64,
     y: f64,
+    input: PointerClick,
     url_entry: &Entry,
     status: &Label,
 ) {
@@ -7259,7 +7276,7 @@ fn handle_click(
         state.pointer_sequence += 1;
         let id = state.pointer_sequence;
         state.range_pointer = Some(RangePointer {
-            id, point: [x, y], pressed: true, drag: None, child: None, active_element: None, active_child: None,
+            id, input, point: [x, y], pressed: true, drag: None, child: None, active_element: None, active_child: None,
         });
         id
     };
@@ -7290,7 +7307,7 @@ fn handle_click(
     if let Some((focus, action)) = frame_action {
         set_frame_focus(page, widget, focus);
         if let Some(source) = focus {
-            if offer_child_click(page, source, x, y, pointer) {
+            if offer_child_click(page, source, x, y, pointer, input) {
                 return;
             }
             if let Some(control) = child_control_at(page, source, x, y, pointer) {
@@ -7310,7 +7327,7 @@ fn handle_click(
     if let Some(action) = inline_child_link(page, hit, x, y, true) {
         let source = frames::Focus::Inline(hit);
         let blurred_form = set_frame_focus(page, widget, Some(source));
-        let navigating = if offer_child_click(page, source, x, y, pointer) {
+        let navigating = if offer_child_click(page, source, x, y, pointer, input) {
             false
         } else if let Some(control) = child_control_at(page, source, x, y, pointer) {
             perform_child_control_action(control, page, widget, source, url_entry, status)
@@ -7350,7 +7367,8 @@ fn handle_click(
             return;
         }
     }
-    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
+    let input = viewport_click(page, x, y, input);
+    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer, input }) {
         click_default(page, widget, hit, (x, y), pointer, None, None, url_entry, status);
     }
 }

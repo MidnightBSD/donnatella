@@ -1364,7 +1364,7 @@ impl FrameContent {
         x >= left && x < left + width && y >= top && y < top + height
     }
 
-    fn child_position(&self, x: f64, y: f64) -> Option<[f64; 2]> {
+    pub(crate) fn child_position(&self, x: f64, y: f64) -> Option<[f64; 2]> {
         if !self.contains(x, y) { return None; }
         self.child_point([x, y])
     }

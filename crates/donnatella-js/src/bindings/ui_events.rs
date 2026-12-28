@@ -1,4 +1,4 @@
-//! Script-created UI, focus, mouse, and wheel events.
+//! UI, focus, mouse, pointer, and wheel events.
 
 use boa_engine::gc::GcRefCell;
 use donnatella_dom::NodeId;
@@ -21,6 +21,63 @@ pub(crate) struct RelatedEvent {
 
 #[derive(Trace, Finalize, JsData)]
 struct FocusPrototype(JsObject);
+
+#[derive(Trace, Finalize, JsData)]
+struct PointerPrototype(JsObject);
+
+/// Input data copied onto a click and any click it forwards to a labeled control.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerClick {
+    pub pointer_type: &'static str,
+    pub pointer_id: i32,
+    pub detail: i32,
+    pub client: [i32; 2],
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl Default for PointerClick {
+    fn default() -> Self {
+        Self { pointer_type: "", pointer_id: -1, detail: 0, client: [0; 2],
+            shift: false, control: false, alt: false, meta: false }
+    }
+}
+
+impl PointerClick {
+    pub fn at(self, [x, y]: [f64; 2]) -> Self {
+        Self { client: [x.floor() as i32, y.floor() as i32], ..self }
+    }
+}
+
+pub(crate) fn fire_click(
+    ctx: &mut Context, host: &Rc<DomHost>, node: NodeId, click: PointerClick, trusted: bool,
+) -> JsResult2<bool> {
+    let proto = ctx.realm().host_defined().get::<PointerPrototype>().expect("PointerEvent prototype").0.clone();
+    let flags = [("shiftKey", click.shift), ("ctrlKey", click.control), ("altKey", click.alt), ("metaKey", click.meta)];
+    let modifiers = MODIFIERS.iter().enumerate().fold(0, |bits, (i, (_, key))| {
+        bits | (u16::from(flags.iter().any(|&(name, enabled)| name == *key && enabled)) << i)
+    });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent {
+        related: GcRefCell::new(JsValue::null()), modifiers, mouse: true,
+    });
+    initialize_event(&event, ctx, host, "click", (true, true, true), trusted)?;
+    let view = crate::window_proxy::global_this(ctx);
+    let [x, y] = click.client;
+    define_fields(&event, ctx, [
+        ("pointerType", js_string!(click.pointer_type).into()), ("pointerId", click.pointer_id.into()),
+        ("isPrimary", (click.pointer_id >= 0).into()), ("detail", click.detail.into()),
+        ("clientX", x.into()), ("clientY", y.into()), ("x", x.into()), ("y", y.into()),
+        ("view", view.into()), ("button", 0.into()), ("buttons", 0.into()),
+        ("width", 1.into()), ("height", 1.into()), ("pressure", 0.into()),
+        ("tangentialPressure", 0.into()), ("tiltX", 0.into()), ("tiltY", 0.into()), ("twist", 0.into()),
+        ("altitudeAngle", std::f64::consts::FRAC_PI_2.into()), ("azimuthAngle", 0.into()),
+        ("screenX", 0.into()), ("screenY", 0.into()),
+    ].into_iter().chain(flags.map(|(name, value)| (name, value.into()))))?;
+    events::dispatch_object(ctx, host, node, &event)
+}
+
 
 pub(crate) fn fire_focus_event(
     host: &Rc<DomHost>, node: NodeId, related: Option<NodeId>, kind: &str, ctx: &mut Context,
@@ -53,6 +110,7 @@ enum Interface {
     Mouse,
     Focus,
     Wheel,
+    Pointer,
 }
 
 pub(super) fn install(ctx: &mut Context, cap: &Cap, parent: &JsObject) -> JsResult2<()> {
@@ -62,11 +120,13 @@ pub(super) fn install(ctx: &mut Context, cap: &Cap, parent: &JsObject) -> JsResu
     let mouse = JsObject::from_proto_and_data(ui.clone(), OrdinaryObject);
     let focus = JsObject::from_proto_and_data(ui.clone(), OrdinaryObject);
     let wheel = JsObject::from_proto_and_data(mouse.clone(), OrdinaryObject);
+    let pointer = JsObject::from_proto_and_data(mouse.clone(), OrdinaryObject);
     for (name, interface, proto) in [
         ("UIEvent", Interface::Ui, &ui),
         ("MouseEvent", Interface::Mouse, &mouse),
         ("FocusEvent", Interface::Focus, &focus),
         ("WheelEvent", Interface::Wheel, &wheel),
+        ("PointerEvent", Interface::Pointer, &pointer),
     ] {
         let constructor = FunctionObjectBuilder::new(ctx.realm(),
             NativeFunction::from_copy_closure_with_captures(
@@ -110,6 +170,7 @@ pub(super) fn install(ctx: &mut Context, cap: &Cap, parent: &JsObject) -> JsResu
     mouse.define_property_or_throw(js_string!("getModifierState"),
         PropertyDescriptor::builder().value(modifier).writable(true).enumerable(true).configurable(true).build(), ctx)?;
     ctx.realm().host_defined_mut().insert(FocusPrototype(focus));
+    ctx.realm().host_defined_mut().insert(PointerPrototype(pointer));
     Ok(())
 }
 
@@ -140,7 +201,7 @@ fn construct(
     } else {
         return Err(JsNativeError::typ().with_message("UIEvent view must be a Window").into());
     };
-    let mouse = matches!(interface, Interface::Mouse | Interface::Wheel);
+    let mouse = matches!(interface, Interface::Mouse | Interface::Wheel | Interface::Pointer);
     let mut fields = Vec::new();
     let mut modifiers = 0;
     if mouse {
@@ -183,12 +244,42 @@ fn construct(
             fields.push((key, number.into()));
         }
     }
+    if interface == Interface::Pointer {
+        let pointer_type = read("pointerType", ctx)?;
+        let pointer_type = if pointer_type.is_undefined() { js_string!("") } else { pointer_type.to_string(ctx)? };
+        fields.extend([
+            ("pointerType", pointer_type.into()),
+            ("pointerId", read("pointerId", ctx)?.to_i32(ctx)?.into()),
+            ("isPrimary", read("isPrimary", ctx)?.to_boolean().into()),
+        ]);
+        for (key, default) in [
+            ("width", 1.0), ("height", 1.0), ("pressure", 0.0), ("tangentialPressure", 0.0),
+            ("altitudeAngle", std::f64::consts::FRAC_PI_2), ("azimuthAngle", 0.0),
+        ] {
+            let value = read(key, ctx)?;
+            let number = if value.is_undefined() { default } else { value.to_number(ctx)? };
+            if !number.is_finite() {
+                return Err(JsNativeError::typ().with_message("PointerEvent measurements must be finite").into());
+            }
+            fields.push((key, number.into()));
+        }
+        for key in ["tiltX", "tiltY", "twist"] {
+            fields.push((key, read(key, ctx)?.to_i32(ctx)?.into()));
+        }
+    }
     let proto = constructor.get(js_string!("prototype"), ctx)?.as_object().unwrap_or_else(|| default_proto.clone());
-    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers, mouse: matches!(interface, Interface::Mouse | Interface::Wheel) });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers, mouse });
     initialize_event(&event, ctx, &cap.host, &ty, base, false)?;
-    for (key, value) in fields.into_iter().chain([("detail", detail.into()), ("view", view)]) {
+    define_fields(&event, ctx, fields.into_iter().chain([("detail", detail.into()), ("view", view)]))?;
+    Ok(event.into())
+}
+
+fn define_fields(
+    event: &JsObject, ctx: &mut Context, fields: impl IntoIterator<Item = (&'static str, JsValue)>,
+) -> JsResult2<()> {
+    for (key, value) in fields {
         event.define_property_or_throw(js_string!(key),
             PropertyDescriptor::builder().value(value).enumerable(true).configurable(true).build(), ctx)?;
     }
-    Ok(event.into())
+    Ok(())
 }

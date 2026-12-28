@@ -232,7 +232,7 @@
 
   // ---- event interfaces ----
   if (typeof global.Event === 'function') {
-    for (const name of ['KeyboardEvent', 'InputEvent', 'PointerEvent', 'TouchEvent', 'MessageEvent',
+    for (const name of ['KeyboardEvent', 'InputEvent', 'TouchEvent', 'MessageEvent',
       'ErrorEvent', 'ProgressEvent', 'StorageEvent', 'SubmitEvent']) {
       if (name in global) continue;
       const holder = {

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{Document, NodeId, TemporalInputKind};
-use donnatella_js::{JsEngine, UiEvent};
+use donnatella_js::{JsEngine, PointerClick, UiEvent};
 use gtk4::gdk::Key;
 
 use crate::form_state::{FormState, hit_control, input_type, node_path, text_like};
@@ -104,6 +104,7 @@ pub(crate) enum Action {
     FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
         hit: NodeId,
+        input: PointerClick,
         focus: Option<NodeId>,
         coordinates: (i32, i32),
         range: Option<RangePress>,
@@ -112,6 +113,7 @@ pub(crate) enum Action {
     },
     ServerMapClick {
         image: NodeId,
+        input: PointerClick,
         focus: Option<NodeId>,
         point: (f64, f64),
         rect: (f64, f64, f64, f64),
@@ -216,6 +218,7 @@ impl State {
             }
             Action::Click {
                 hit,
+                input,
                 focus,
                 coordinates,
                 range,
@@ -228,7 +231,7 @@ impl State {
                     pointer_changed = engine.set_pointer_active(Some(hit));
                     engine.notify_user_activation(input_time);
                 }
-                let effect = self.click(engine, hit, coordinates, range, nested_fragment);
+                let effect = self.click(engine, hit, coordinates, range, nested_fragment, input);
                 if effect.is_some() {
                     self.focus(engine, focus);
                     focus_update = Some(focus);
@@ -238,13 +241,13 @@ impl State {
                 }
                 effect.unwrap_or(Effect::None)
             }
-            Action::ServerMapClick { image, focus, point, rect } => {
+            Action::ServerMapClick { image, focus, point, rect, input } => {
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), image) {
                     pointer_changed = engine.set_pointer_active(Some(image));
                     engine.notify_user_activation(input_time);
                 }
-                match self.click(engine, image, (0, 0), None, None) {
+                match self.click(engine, image, (0, 0), None, None, input) {
                     None => Effect::None,
                     Some(effect) => {
                         let focus = if matches!(effect, Effect::Link(_)) {
@@ -433,6 +436,7 @@ impl State {
         coordinates: (i32, i32),
         range: Option<RangePress>,
         nested_fragment: Option<frames::NestedFragment>,
+        input: PointerClick,
     ) -> Option<Effect> {
         {
             let doc = engine.host.doc.borrow();
@@ -443,7 +447,7 @@ impl State {
                 return Some(Effect::None);
             }
         }
-        let click = engine.dispatch_native_click(hit).ok().filter(|click| click.allowed)?;
+        let click = engine.dispatch_native_click(hit, input).ok().filter(|click| click.allowed)?;
         let node = {
             let doc = engine.host.doc.borrow();
             crate::page_runtime::click_control(&doc, hit, click.label_control)
@@ -581,7 +585,7 @@ impl State {
                     crate::image_map::allows_focus(&doc, image)
                         && crate::image_map::area_href(&doc, image, node).is_some()
                 })).flatten();
-            let effect = self.click(engine, node, (0, 0), None, None).unwrap_or(Effect::None);
+            let effect = self.click(engine, node, (0, 0), None, None, PointerClick::default()).unwrap_or(Effect::None);
             if doc.is_html_element(node, "area") && mapped_image.is_none() {
                 return (Effect::None, false);
             }
@@ -732,7 +736,7 @@ mod tests {
         let link = doc.get_element_by_id("link").unwrap();
         let mut engine = JsEngine::new(doc).unwrap();
         let mut state = State::default();
-        let click = || Action::ServerMapClick { image, focus: Some(link), point: (52., 28.), rect: (10., 10., 100., 100.) };
+        let click = || Action::ServerMapClick { image, focus: Some(link), point: (52., 28.), rect: (10., 10., 100., 100.), input: PointerClick::default() };
         engine.eval("var target = ''; document.getElementById('image').onclick = e => { target = e.target.id; e.preventDefault() }").unwrap();
         assert!(matches!(state.interact(&mut engine, click()).effect, Effect::None));
         assert!(engine.eval("target === 'image'").unwrap().to_boolean());
@@ -799,6 +803,7 @@ mod tests {
             let result = state.interact(&mut engine, Action::Click {
                 hit: button,
                 focus: Some(button),
+                input: PointerClick::default(),
                 coordinates: (0, 0),
                 range: None,
                 nested_fragment: None,
@@ -870,6 +875,7 @@ mod tests {
         let click = |hit| Action::Click {
             hit,
             focus: Some(hit),
+            input: PointerClick::default(),
             coordinates: (0, 0),
             range: None,
             nested_fragment: None,
@@ -906,6 +912,7 @@ mod tests {
         let click = || Action::Click {
             hit: node,
             focus: Some(node),
+            input: PointerClick::default(),
             coordinates: (0, 0),
             range: None,
             nested_fragment: None,
@@ -955,6 +962,7 @@ mod tests {
         let click = || Action::Click {
             hit: iframe,
             focus: None,
+            input: PointerClick::default(),
             coordinates: (0, 0),
             range: None,
             nested_fragment: Some(fragment.clone()),
@@ -978,6 +986,7 @@ mod tests {
         let click = || Action::Click {
             hit: label,
             focus: Some(checkbox),
+            input: PointerClick::default(),
             coordinates: (0, 0),
             range: None,
             nested_fragment: None,
@@ -1010,6 +1019,7 @@ mod tests {
         let click = |id| Action::Click {
             hit: node,
             focus: Some(node),
+            input: PointerClick::default(),
             coordinates: (0, 0),
             range: Some(RangePress { id, position: 0.79, thumb_radius: 0.04 }),
             nested_fragment: None,

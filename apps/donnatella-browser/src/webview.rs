@@ -9,7 +9,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use gtk4::glib;
+use donnatella_js::PointerClick;
+use gtk4::{gdk, glib};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
@@ -119,7 +120,7 @@ pub struct WebViewImp {
     pub page: RefCell<Option<Rc<RefCell<PageState>>>>,
     pub url: Cell<String>,
     /// Click handler (widget coordinates), set by the app for link/form nav.
-    pub click_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
+    pub click_handler: RefCell<Option<Box<dyn Fn(f64, f64, PointerClick)>>>,
     /// Pointer-release handler in widget coordinates.
     pub release_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
     /// Pointer-motion handler (widget coordinates), set for hover previews.
@@ -282,11 +283,23 @@ impl WebView {
         {
             let weak = obj.downgrade();
             let click = gtk4::GestureClick::new();
-            click.connect_pressed(move |_, _, x, y| {
+            click.connect_pressed(move |gesture, detail, x, y| {
                 if let Some(w) = weak.upgrade() {
                     w.grab_focus();
                     if let Some(h) = &*w.imp().click_handler.borrow() {
-                        h(x, y);
+                        let (pointer_type, pointer_id) = match gesture.current_event_device().map(|device| device.source()) {
+                            Some(gdk::InputSource::Pen) => ("pen", 2),
+                            Some(gdk::InputSource::Touchscreen) => ("touch", 3),
+                            _ => ("mouse", 1),
+                        };
+                        let state = gesture.current_event_state();
+                        h(x, y, PointerClick {
+                            pointer_type, pointer_id, detail, client: [0; 2],
+                            shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+                            control: state.contains(gdk::ModifierType::CONTROL_MASK),
+                            alt: state.contains(gdk::ModifierType::ALT_MASK),
+                            meta: state.intersects(gdk::ModifierType::META_MASK | gdk::ModifierType::SUPER_MASK),
+                        });
                     }
                 }
             });
@@ -337,7 +350,7 @@ impl WebView {
     }
 
     /// Called when the user clicks at widget coordinates `(x, y)`.
-    pub fn set_click_handler(&self, f: Box<dyn Fn(f64, f64)>) {
+    pub fn set_click_handler(&self, f: Box<dyn Fn(f64, f64, PointerClick)>) {
         *self.imp().click_handler.borrow_mut() = Some(f);
     }
 
