@@ -820,6 +820,7 @@ fn load_static_document_images(
     viewport: donnatella_render::ImageViewport,
     metrics: &PangoMetrics,
     security_url: &str,
+    opaque_origin: bool,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     nested: &mut NestedPaint<'_>,
     preview: Option<PreviewImages<'_>>,
@@ -828,7 +829,7 @@ fn load_static_document_images(
         let preloads = preview.preloads?;
         (!preloads.is_empty() && nested.iframes.start_image_preloads(preview.id)).then_some(preloads)
     });
-    let client = crate::child_runtime::image_client_for_document(nested.image_client, doc);
+    let client = crate::child_runtime::image_client_for_document(nested.image_client, doc, opaque_origin);
     let frames = std::cell::RefCell::new(&mut *nested.iframes);
     let load_resource = |url: &str| {
         if !allowed_from(security_url, url) {
@@ -904,7 +905,10 @@ fn paint_embedded_document_bounded(
     }));
     let metrics = PangoMetrics::new();
     let EmbeddedImageRequests { mut images, mut natural, mut deferred } = image_requests.unwrap_or_else(|| {
-        load_static_document_images(&doc, &css, viewport, &metrics, security_url, load, nested_paint, preview)
+        load_static_document_images(
+            &doc, &css, viewport, &metrics, security_url, preview_policy.opaque_origin,
+            load, nested_paint, preview,
+        )
     });
     let mut unavailable = donnatella_render::image::unavailable_images(&doc, &images);
     unavailable.retain(|node| !deferred.contains_key(node));
@@ -2783,6 +2787,14 @@ mod tests {
                             "<embed src=/embed.html type=text/html width=40 height=40>",
                         ),
                     ),
+                    "/opaque.html" => (
+                        "200 OK",
+                        concat!(
+                            "Content-Type: text/html\r\nReferrer-Policy: unsafe-url\r\n",
+                            "Link: </opaque.svg>; rel=preload; as=image\r\n",
+                        ),
+                        "<!doctype html><img src=/opaque.svg>",
+                    ),
                     "/object.html" => (
                         "200 OK",
                         concat!(
@@ -2810,7 +2822,10 @@ mod tests {
             requests
         });
 
-        let markup = "<iframe style='width:220px;height:80px;border:0;zoom:2' src=/preview></iframe>";
+        let markup = concat!(
+            "<iframe style='width:220px;height:80px;border:0;zoom:2' src=/preview></iframe>",
+            "<iframe sandbox src=/opaque.html></iframe>",
+        );
         let doc = parse_embedded_document(markup, &url, &url, "text/html", false, (None, None));
         let mut responses = NestedResponseCache::default();
         let mut iframes = crate::nested_iframes::NestedIframes::default();
@@ -2842,6 +2857,8 @@ mod tests {
             ("/embed.html".into(), false),
             ("/object-3.svg".into(), false),
             ("/embed-3.svg".into(), false),
+            ("/opaque.html".into(), false),
+            ("/opaque.svg".into(), false),
             // A later device scale change reselects the img. The header
             // source sets still belong to the initial viewport and DPR.
             ("/assets/low.svg".into(), false),
