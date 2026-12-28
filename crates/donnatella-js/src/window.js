@@ -247,9 +247,10 @@
       while (node !== this.root) {
         let sibling = node[along];
         while (sibling) {
-          const verdict = judge(this, sibling);
-          if (verdict === 1) return this.#take(sibling);
-          sibling = verdict === 3 && sibling[down] ? sibling[down] : sibling[along];
+          node = sibling;
+          const verdict = judge(this, node);
+          if (verdict === 1) return this.#take(node);
+          sibling = verdict !== 2 && node[down] ? node[down] : node[along];
         }
         node = node.parentNode;
         if (!node || node === this.root || judge(this, node) === 1) return null;
