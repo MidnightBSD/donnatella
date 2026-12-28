@@ -2091,7 +2091,7 @@ fn fetch_object(
 
     let (document, markup, encoding) = if let Some((url, _)) = &navigation_image {
         let mut document = donnatella_html::parse_document_with_scripting(
-            "<!doctype html><body style='margin:0'><img alt=''>", request.scripting,
+            "<!doctype html><body style='margin:0'><img style='display:block' alt=''>", request.scripting,
         );
         let img = document.get_elements_by_tag_name("img")[0];
         document.set_attribute(img, "src", url);
