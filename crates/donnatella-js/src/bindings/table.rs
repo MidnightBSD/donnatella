@@ -1,12 +1,15 @@
 //! HTML table collections and index-based edits.
 
+use std::rc::Rc;
+
+use crate::DomHost;
 use super::{arg_string, element_native, element_obj, nf, node_to_js, ElCap, ElementCapture, ElementData, JsResult2};
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::{builtins::{JsArray, JsProxy, JsWeakMap}, FunctionObjectBuilder, JsObject};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::symbol::JsSymbol;
 use boa_engine::{js_string, Context, JsData, JsError, JsNativeError, JsString, JsValue, NativeFunction};
-use donnatella_dom::{Document, Namespace, NodeId};
+use donnatella_dom::{Document, Namespace, NodeId, DOCUMENT_NODE};
 
 #[derive(Clone, Copy)]
 pub(super) enum TablePart {
@@ -250,6 +253,7 @@ enum Collection {
     FieldsetControls,
     NamedFormControls(String),
     NamedFormImages(String),
+    WindowNamed(String),
     Classes(Vec<String>),
     QualifiedTag { namespace: String, local: String },
 }
@@ -260,7 +264,7 @@ enum CollectionProperty {
     RadioList(Collection),
 }
 
-fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
+pub(super) fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
     let mut result = Vec::new();
     let mut pending: Vec<_> = doc.children(root).iter().rev().copied().collect();
     while let Some(node) = pending.pop() {
@@ -287,6 +291,9 @@ impl Collection {
         }
         if let Self::NamedFormImages(name) = self {
             return doc.form_images(root).filter(|&node| collection_name_matches(doc, node, name)).collect();
+        }
+        if let Self::WindowNamed(name) = self {
+            return window_named_members(doc, name);
         }
         if matches!(self, Self::FormElement | Self::FormControls | Self::NamedFormControls(_)) {
             return doc.form_controls(root).filter(|&node| {
@@ -365,6 +372,25 @@ impl Collection {
             })
             .collect()
     }
+}
+
+pub(super) fn window_named_member(doc: &Document, node: NodeId, name: &str) -> bool {
+    doc.content_attribute(node, "id") == Some(name)
+        || matches!(html_name(doc, node), Some("embed" | "form" | "img" | "object"))
+            && doc.content_attribute(node, "name") == Some(name)
+}
+
+fn window_named_members(doc: &Document, name: &str) -> Vec<NodeId> {
+    descendant_elements(doc, DOCUMENT_NODE).into_iter()
+        .filter(|&node| window_named_member(doc, node, name)).collect()
+}
+
+pub(super) fn window_named_collection(
+    host: &Rc<DomHost>, name: String, ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    super::in_document_realm(host, ctx, |ctx| {
+        new_collection(&ElCap::new(host.clone(), DOCUMENT_NODE), Collection::WindowNamed(name), ctx)
+    })
 }
 
 fn collection_name_matches(doc: &Document, node: NodeId, name: &str) -> bool {

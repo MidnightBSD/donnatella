@@ -2957,10 +2957,41 @@ and XHTML, origin filtering, raster pixels in object fallback and in a
 standalone embed, and the load event for an HTTP 404 response. At WPT revision `078ddfbdf5`, the SVG MIME
 checks, parser callback, and source-change sizing checks passed with a
 local assertion shim. The MIME fixture's Blob URLs used loopback HTTP
-responses. The SVG-to-blank sizing fixture passed after explicitly looking
-up the element by ID because named window properties remain open.
+responses. After Window named access was enabled, the original
+`embed-svg-navigation-resets-size.html` assertions passed in GTK using a
+local testharness reporter and the fixture's own named element access.
 Live nested embeds, Blob URLs, and obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
+
+### Window named element access
+
+The Window prototype chain exposes nonempty IDs and the legacy `name`
+attributes on HTML `embed`, `form`, `img`, and `object` elements in its own
+document tree. Both `window` property access and bare identifiers see live
+changes, including adoption and removal. Multiple element matches yield a
+live `HTMLCollection` in tree order. The first named child window takes
+priority when it shares the window's origin or an element also supplies the
+name. Cross-origin WindowProxy checks still govern access to that child.
+Child names currently come from the container's `name` attribute.
+
+Ordinary Window and Window prototype properties shadow named values. A direct
+lookup on the named-properties object still exposes those values, following
+the pinned `prototype.html` assertions. The current Web IDL visibility
+algorithm also checks the realm Window and its prototype chain for those
+collisions. An inherited `Object.prototype`
+property also shadows the value on that object. The full `EventTarget`
+prototype chain, navigable target names set through `window.name`, indexed
+child access, and cross-origin access to eligible named child windows remain
+open.
+
+At WPT revision `078ddfbdf5`, all 59 cases in nine named-access fixtures
+passed using a headless assertion shim. The fixtures cover mutations,
+ordinary property shadowing, non-HTML IDs, supported legacy names, retained
+collections, document scoping, and empty names. Rust tests exercise bare
+identifier access, shadow-tree exclusion, malformed UTF-16 keys, and frame
+and embed child window priority.
+[HTML Window named access](https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object).
+[Web IDL named properties objects](https://webidl.spec.whatwg.org/#named-properties-object).
 
 Frame and iframe scripts get the ancestor WindowProxy from `parent` and
 `top`. A same-origin caller also gets the embedding element through

@@ -265,6 +265,7 @@ impl JsEngine {
         observers::install(&host, ctx)?;
         matrix::install(ctx)?;
         web::install(ctx)?;
+        bindings::window_named::install(&host, origin, ctx)?;
         bindings::schedule_dom_updates(&host, ctx);
         Ok(host)
     }

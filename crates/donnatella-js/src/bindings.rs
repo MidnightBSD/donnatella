@@ -24,6 +24,7 @@ pub(crate) mod text_selection;
 mod shadow;
 mod parser;
 pub(crate) mod child_document;
+pub(crate) mod window_named;
 mod ui_events;
 pub(crate) use ui_events::{RelatedEvent, fire_focus_event};
 
@@ -3096,6 +3097,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
 
     let window = crate::window_proxy::global_this(ctx);
     ctx.register_global_property(js_string!("window"), window.clone(), Attribute::all())?;
+    ctx.register_global_property(js_string!("onload"), JsValue::undefined(), Attribute::all())?;
     for (name, getter) in [
         ("innerWidth", inner_width as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>),
         ("innerHeight", inner_height),
