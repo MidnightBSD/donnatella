@@ -426,7 +426,7 @@ Supported:
 - `vertical-align` including baseline; percentage row, group and cell heights in definite tables. A rowspan distributes extra height proportionally across unconstrained rows with nonzero measured heights. Static baseline-aligned inline tables share the first row baseline with adjacent baseline text, replaced elements and inline blocks; empty inline tables use their bottom edge.
 - Table, group, column, row and cell background layers (colors, images, gradients).
 - `visibility: collapse` on rows, columns and groups.
-- HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `align`, `valign`, `bgcolor`. `rules=groups` adds collapsed rules at row- and column-group boundaries, using logical border properties that author CSS can override.
+- HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `align`, `valign`, `bgcolor`. Recognized `rules` values use collapsed borders: `groups` draws row- and column-group boundaries, `rows` draws row boundaries, `cols` draws column boundaries, and `all` draws both. Author CSS can override the hints.
 - `valign` applies to cells, rows and row groups, using ASCII case-insensitive keywords. HTML4 and legacy XHTML also use the first column and its group as fallbacks for cells without a row or cell alignment.
 - `align` on cells, rows and row groups aligns text and block descendants with a definite width and non-auto margins. Legacy column and group hints use the first column of a spanning cell. Cells support `nowrap`, including the fixed-width quirks exception.
 

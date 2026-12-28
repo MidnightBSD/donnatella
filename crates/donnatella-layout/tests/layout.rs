@@ -1643,43 +1643,59 @@ fn table_cellpadding_attr_and_css_wins() {
 fn table_rules_all_rows_cols_and_border_attr() {
     use donnatella_css::Length;
     let one = Length::Px(1.0);
-    // rules=all: every cell gets 1px on all sides
-    let doc = donnatella_html::parse("<body><table rules=\"all\"><tr><td>a</td><td>b</td></tr></table></body>");
-    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut cells = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    for c in &cells {
-        assert_eq!(c.props.border_width, [one; 4], "rules=all gives 1px all sides");
+    // The outer hidden border suppresses the rules at the grid perimeter;
+    // only the internal winning segments are painted.
+    for (rules, rows, columns, horizontal, vertical) in [
+        ("all", 2, 2, 1, 1), ("rows", 2, 2, 1, 0), ("cols", 2, 2, 0, 1),
+    ] {
+        let row = format!("<tr>{}</tr>", "<td>a</td>".repeat(columns));
+        let html = format!("<table rules='{rules}'>{}</table>", row.repeat(rows));
+        let doc = donnatella_html::parse(&html);
+        let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+        let table = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table).unwrap();
+        assert!(table.props.border_collapse, "{rules} uses collapsed borders");
+        let h = table.collapsed_borders.iter().filter(|edge| edge.horizontal).count();
+        let v = table.collapsed_borders.iter().filter(|edge| !edge.horizontal).count();
+        assert_eq!((h, v), (horizontal, vertical), "{rules} internal segments");
     }
-    // rules=rows: line between rows only (top border of rows after the first)
-    let doc = donnatella_html::parse("<body><table rules=\"rows\"><tr><td>a</td></tr><tr><td>b</td></tr></table></body>");
-    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut rows = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableRow, &mut rows);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].children[0].props.border_width[0], Length::Px(0.0), "first row no top line");
-    assert_eq!(rows[1].children[0].props.border_width[0], one, "second row gets the line");
-    // rules=cols: vertical line between columns (left border of col>0 cells)
-    let doc = donnatella_html::parse("<body><table rules=\"cols\"><tr><td>a</td><td>b</td></tr></table></body>");
-    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut cells = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    assert_eq!(cells[0].props.border_width[3], Length::Px(0.0), "first col no left line");
-    assert_eq!(cells[1].props.border_width[3], one, "second col gets the line");
     // border attr > 0 implies rules=all
     let doc = donnatella_html::parse("<body><table border=\"1\"><tr><td>a</td></tr></table></body>");
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
     let mut cells = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
     assert_eq!(cells[0].props.border_width, [one; 4], "border=1 implies rules=all");
-    // CSS border on a cell wins over rules
-    let doc = donnatella_html::parse(
-        "<body><table rules=\"all\"><tr><td style=\"border: 3px solid\">a</td></tr></table></body>",
-    );
+    // Author CSS wins at an internal edge even when the rules hint is present.
+    let doc = donnatella_html::parse("<table rules='all'><tr><td>a</td><td>b</td></tr></table>");
+    let tree = donnatella_layout::build_and_layout(&doc, "td {border-right:3px solid}", 400.0, &donnatella_layout::MockMetrics);
+    let table = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table).unwrap();
+    assert!(table.collapsed_borders.iter().any(|edge| !edge.horizontal && edge.width == 3.0));
+
+    let doc = donnatella_html::parse("<table rules='all' border='0'><tr><td>a</td><td>b</td></tr></table>");
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut cells = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    assert_eq!(cells[0].props.border_width, [Length::Px(3.0); 4], "CSS border beats rules");
+    let table = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table).unwrap();
+    assert_eq!(table.collapsed_borders.iter().filter(|edge| !edge.horizontal).count(), 1,
+        "a zero border suppresses outer edges");
+
+    let doc = donnatella_html::parse("<table rules='all' style='border:4px solid; border-collapse:separate'><tr><td>a</td></tr></table>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let table = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table).unwrap();
+    assert!(!table.props.border_collapse, "author border-collapse overrides the rules hint");
+    assert_eq!(table.props.border_width, [Length::Px(4.0); 4], "author table border wins");
+
+}
+
+#[test]
+fn table_rules_mutation_rebuilds_collapsed_edges() {
+    let mut doc = donnatella_html::parse("<table id=t rules='none'><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>");
+    let node = doc.get_element_by_id("t").unwrap();
+    for (rules, horizontal, vertical) in [("none", 0, 0), ("rows", 1, 0), ("cols", 0, 1), ("all", 1, 1), ("none", 0, 0)] {
+        doc.set_attribute(node, "rules", rules);
+        let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+        let table = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        let h = table.collapsed_borders.iter().filter(|edge| edge.horizontal).count();
+        let v = table.collapsed_borders.iter().filter(|edge| !edge.horizontal).count();
+        assert_eq!((h, v), (horizontal, vertical), "{rules}");
+    }
 }
 
 #[test]

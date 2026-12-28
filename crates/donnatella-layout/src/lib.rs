@@ -89,8 +89,26 @@ td, th { display: table-cell }
 th { font-weight: bold }
 col { display: table-column }
 colgroup { display: table-column-group }
-table[rules="groups" i] { border-collapse: collapse; border-color: black }
-table[rules="groups" i]:not([border]):not([frame]) { border-style: hidden }
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
+    border-collapse: collapse; border-color: black;
+}
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]):not([border]):not([frame]) { border-style: hidden }
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i]) > :is(thead, tbody, tfoot) > tr > :is(td, th),
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i]) > tr > :is(td, th) {
+    border-width: 1px; border-style: none; border-color: black;
+}
+table[rules="cols" i] > :is(thead, tbody, tfoot) > tr > :is(td, th),
+table[rules="cols" i] > tr > :is(td, th) {
+    border-width: 1px; border-block-style: none; border-inline-style: solid; border-color: black;
+}
+table[rules="all" i] > :is(thead, tbody, tfoot) > tr > :is(td, th),
+table[rules="all" i] > tr > :is(td, th) {
+    border: 1px solid black;
+}
+table[rules="rows" i] > :is(thead, tbody, tfoot) > tr,
+table[rules="rows" i] > tr {
+    border-block-width: 1px; border-block-style: solid; border-color: inherit;
+}
 table[rules="groups" i] > colgroup {
     border-inline-width: 1px;
     border-inline-style: solid;

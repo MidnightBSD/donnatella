@@ -4247,7 +4247,7 @@ fn build_children_with(
                         }
                         let w = if border_attr > 0.0 { border_attr } else { 1.0 };
                         for (i, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
-                            if (sides[i] || b.table_rules == TableRules::Groups)
+                            if (sides[i] || matches!(rules.as_deref(), Some("none" | "groups" | "rows" | "cols" | "all")))
                                 && style.get(&format!("border-{side}-width")).is_none()
                                 && style.get(&format!("border-{side}-style")).is_none()
                             {
