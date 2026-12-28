@@ -399,14 +399,14 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 
 Supported:
 
-- CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering.
+- CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering. Fixed layout divides definite first-row cell widths across spanned columns, with explicit column widths taking precedence.
 - `border-collapse` with per-segment conflict resolution, joins and relief shading; `border-spacing`; `empty-cells`; captions with `caption-side`; RTL column order.
 - `vertical-align` including baseline; percentage row, group and cell heights in definite tables.
 - Table, group, column, row and cell background layers (colors, images, gradients).
 - `visibility: collapse` on rows, columns and groups.
 - HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `align`, `valign`, `bgcolor`.
 
-Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, inline-table baselines. `rules=groups` draws only between row groups; `table-layout: fixed` ignores first-row cells with `colspan` > 1.
+Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, inline-table baselines. `rules=groups` draws only between row groups. Fixed-layout block tables use a containing-block fallback for `width: auto` and intrinsic width keywords.
 
 #### Table DOM
 
@@ -522,7 +522,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 35/167 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 50/104 |
+| `css/css-tables` | 58/104 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |

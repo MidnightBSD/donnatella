@@ -1118,6 +1118,47 @@ fn table_layout_fixed_ignores_content_width() {
 }
 
 #[test]
+fn table_layout_fixed_splits_first_row_spans_into_column_hints() {
+    let cases = [
+        ("", "240px", "", "80px", 0, 400.0, [150.0, 150.0, 100.0]),
+        ("<col style='width:60px'>", "240px", "", "auto", 0, 400.0, [60.0, 120.0, 220.0]),
+        ("<col style='width:260px'>", "240px", "", "auto", 0, 400.0, [260.0, 120.0, 20.0]),
+        ("", "210px", "padding:8px;border:2px solid", "auto", 10, 400.0, [110.0, 110.0, 140.0]),
+        ("", "50%", "padding:8px", "100px", 10, 400.0, [90.0, 90.0, 180.0]),
+        ("", "0px", "", "auto", 0, 400.0, [0.0, 0.0, 400.0]),
+        ("", "500px", "", "auto", 0, 500.0, [250.0, 250.0, 0.0]),
+    ];
+    for (cols, span, edges, trailing, gap, table_width, expected) in cases {
+        let html = format!(concat!(
+            "<!doctype html><table id=table style='table-layout:fixed;width:400px;border-spacing:{4}px'>",
+            "{0}<tr><td colspan=2 style='width:{1};{2}'></td><td style='width:{3}'></td></tr>",
+            "<tr><td id=a style='width:300px'></td><td id=b></td><td id=c></td></tr></table>",
+        ), cols, span, edges, trailing, gap);
+        let doc = donnatella_html::parse(&html);
+        let tree = build_and_layout(&doc, "td { padding:0 }", 800.0, &MockMetrics);
+        let width = |id| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+        };
+        assert_eq!(width("table"), table_width, "{cols} {span}");
+        assert_eq!([width("a"), width("b"), width("c")], expected, "{cols} {span} {edges}");
+    }
+}
+
+#[test]
+fn table_layout_fixed_excess_goes_to_absolute_widths_before_percentages() {
+    let tree = layout(concat!(
+        "<!doctype html><table style='table-layout:fixed;width:300px;border-collapse:collapse'>",
+        "<tr><td style='width:20px'></td><td style='width:10px'></td>",
+        "<td style='width:10%'></td></tr></table>",
+    ), "td { padding: 0 }", 800.0);
+    let mut cells = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::TableCell, &mut cells);
+    let widths: Vec<_> = cells.iter().map(|b| b.width).collect();
+    assert_eq!(widths, [180.0, 90.0, 30.0]);
+}
+
+#[test]
 fn table_layout_fixed_auto_width_fills_containing_block() {
     let doc = donnatella_html::parse(
         "<body><table style=\"table-layout: fixed\"><tr><td>a</td><td>b</td></tr></table></body>",

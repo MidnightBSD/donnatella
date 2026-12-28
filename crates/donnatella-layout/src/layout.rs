@@ -3640,52 +3640,67 @@ fn layout_table_f(
         Some(_) => (content_w - spacing_total).max(0.0),
         None => (avail - spacing_total).max(0.0),
     };
-    // resolve <col> widths (% against col_space)
-    let mut col_w = vec![None::<f64>; ncols];
-    for (c, wl) in b.col_widths.iter().enumerate().take(ncols) {
-        if !matches!(wl, Length::Auto) {
-            col_w[c] = Some(l.resolve_len(wl, &props, Some(col_space)).min(col_space));
-        }
-    }
     let mut cols: Vec<f64> = if fixed {
-        // CSS 2.1 §17.5.2.1 fixed layout: column widths come from <col> widths
-        // and the first row's cells' `width`; the rest split the remainder
-        // evenly. Cell contents never influence column widths.
-        let mut cols = vec![0.0f64; ncols];
-        let mut have = vec![false; ncols];
-        for c in 0..ncols {
-            if let Some(w) = col_w[c] {
-                cols[c] = w;
-                have[c] = true;
+        // Keep the resolved length and percentage contributions separate:
+        // percentage widths yield to length widths if the budget is tight.
+        let hint = |width: Length, style: &ResolvedProps, resolved: f64| {
+            let absolute = if width.has_percent() {
+                l.resolve_len(&width, style, Some(0.0)).clamp(0.0, resolved)
+            } else {
+                resolved
+            };
+            (absolute, resolved - absolute)
+        };
+        let mut widths = vec![None; ncols];
+        for (track, &width) in widths.iter_mut().zip(&b.col_widths) {
+            if width != Length::Auto {
+                let resolved = l.resolve_len(&width, &props, Some(col_space)).max(0.0);
+                *track = Some(hint(width, &props, resolved));
             }
         }
-        for (i, &(col, cs, _rs)) in placements[0].iter().enumerate() {
-            if cs == 1 && col < ncols && !have[col] {
-                let cell = &rows[0].children[i];
-                if let Some(w) = cell.props.width {
-                    let cw = l.clamp_width(l.resolve_len(&w, &cell.props, Some(col_space)), &cell.props, col_space);
-                    cols[col] = cw.min(col_space);
-                    have[col] = true;
-                }
+        for (cell, &(col, span, _)) in rows[0].children.iter().zip(&placements[0]) {
+            let Some(width) = cell.props.width.filter(|width| *width != Length::Auto) else { continue };
+            let resolved = l.clamp_width(l.resolve_len(&width, &cell.props, Some(col_space)), &cell.props, col_space).max(0.0);
+            let (mut absolute, percentage) = hint(width, &cell.props, resolved);
+            if !width.has_percent() {
+                let edges = horizontal_edges(cell, Some(col_space), l);
+                absolute = if cell.props.box_sizing == BoxSizing::BorderBox {
+                    absolute.max(edges)
+                } else {
+                    absolute + edges
+                };
+            }
+            // Length hints describe a cell box that includes the gaps inside
+            // its span. Percentage hints already use the width of the tracks.
+            absolute = (absolute - (span - 1) as f64 * hs).max(0.0);
+            let share = (absolute / span as f64, percentage / span as f64);
+            for track in &mut widths[col..col + span] {
+                track.get_or_insert(share);
             }
         }
-        let used: f64 = (0..ncols).filter(|&c| have[c]).map(|c| cols[c]).sum();
-        let rem = (col_space - used).max(0.0);
-        let nfree = (0..ncols).filter(|&c| !have[c]).count();
-        if nfree > 0 {
-            for c in 0..ncols {
-                if !have[c] {
-                    cols[c] = rem / nfree as f64;
-                }
-            }
+        let (absolute_total, percentage_total) = widths.iter().flatten().fold((0.0, 0.0),
+            |(absolute, percentage), &(a, p)| (absolute + a, percentage + p));
+        let auto_count = widths.iter().filter(|width| width.is_none()).count();
+        let percentage_budget = (col_space - absolute_total).max(0.0);
+        let percentage_scale = if percentage_total > percentage_budget {
+            percentage_budget / percentage_total
         } else {
-            // all columns specified: leftover table width splits evenly
-            let extra = rem / ncols as f64;
-            for c in 0..ncols {
-                cols[c] += extra;
-            }
-        }
-        cols
+            1.0
+        };
+        let extra = (percentage_budget - percentage_total).max(0.0);
+        widths.into_iter().map(|width| {
+            let Some((absolute, percentage)) = width else { return extra / auto_count as f64 };
+            let growth = if auto_count > 0 {
+                0.0
+            } else if absolute_total > 0.0 {
+                extra * absolute / absolute_total
+            } else if percentage_total > 0.0 {
+                extra * percentage / percentage_total
+            } else {
+                extra / ncols as f64
+            };
+            absolute + percentage * percentage_scale + growth
+        }).collect()
     } else {
         // automatic layout: <col> widths first, then preferred/min content widths
         let mut pref = vec![0.0f64; ncols];
@@ -3731,10 +3746,10 @@ fn layout_table_f(
                 .max(minw.iter().sum::<f64>()),
             None => content_w.min((avail - spacing_total).max(0.0)),
         };
-        // re-resolve <col> widths against the final col_space
-        for c in 0..ncols {
-            if c < b.col_widths.len() && !matches!(b.col_widths[c], Length::Auto) {
-                col_w[c] = Some(l.resolve_len(&b.col_widths[c], &props, Some(col_space)).min(col_space));
+        let mut col_w = vec![None; ncols];
+        for (track, &width) in col_w.iter_mut().zip(&b.col_widths) {
+            if width != Length::Auto {
+                *track = Some(l.resolve_len(&width, &props, Some(col_space)).min(col_space));
             }
         }
         let mut cols = vec![0.0f64; ncols];
