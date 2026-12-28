@@ -456,6 +456,33 @@ fn stylesheet_events_follow_current_sources_and_share_cached_responses() {
 }
 
 #[test]
+fn stylesheet_link_uses_legacy_encoding_for_request_and_reflected_query() {
+    let mut doc = donnatella_html::parse_document("<body><p id=sample>Text</p></body>");
+    doc.set_url(Some("https://example.test/page".into()));
+    doc.character_encoding = "windows-1252";
+    let expected = "https://example.test/stra%C3%9Fe.css?test=%DF#%C3%A9";
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_stylesheet_loader(std::rc::Rc::new(move |url| {
+        (url == expected).then(|| b"p { color: green }".to_vec())
+    }));
+    engine.eval(r#"
+        const sheet = document.createElement('link');
+        sheet.rel = 'stylesheet';
+        sheet.href = '/straße.css?test=ß#é';
+        document.head.appendChild(sheet);
+    "#).unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    let result = engine.eval(r#"
+        [sheet.href, document.styleSheets[0].href,
+         getComputedStyle(document.getElementById('sample')).color].join(',')
+    "#).unwrap();
+    assert_eq!(
+        result.as_string().unwrap().to_std_string_escaped(),
+        format!("{expected},{expected},rgb(0, 128, 0)")
+    );
+}
+
+#[test]
 fn picture_span_and_details_interfaces_preserve_disclosure_state() {
     let doc = donnatella_xml::parse(r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:x="urn:foreign"><body>
             <picture id="p"/><span id="s"/>

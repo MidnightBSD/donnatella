@@ -6,7 +6,8 @@
 //! path is stored as-is (percent-encoding of unsafe characters happens when
 //! building a request target).
 
-use std::fmt;
+use encoding_rs::{Encoding, EncoderResult, UTF_8};
+use std::{borrow::Cow, fmt};
 
 /// Schemes we treat as "special" (hierarchical, default ports, slash paths).
 const SPECIAL_SCHEMES: [&str; 6] = ["http", "https", "ws", "wss", "ftp", "file"];
@@ -64,6 +65,35 @@ pub fn is_special(scheme: &str) -> bool {
     SPECIAL_SCHEMES.contains(&scheme)
 }
 
+/// Encode a query in a document's character set, writing what it cannot hold
+/// as a percent-encoded numeric character reference.
+fn encode_query(encoding: &'static Encoding, query: &str) -> Vec<u8> {
+    let mut encoder = encoding.new_encoder();
+    let (mut out, mut rest) = (Vec::with_capacity(query.len() + 16), query);
+    loop {
+        out.reserve(rest.len() + 16);
+        let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, true);
+        rest = &rest[read..];
+        match result {
+            EncoderResult::InputEmpty => return out,
+            EncoderResult::OutputFull => {}
+            EncoderResult::Unmappable(c) => out.extend(format!("%26%23{}%3B", u32::from(c)).bytes()),
+        }
+    }
+}
+
+/// Legacy document encodings affect URL query bytes, while paths and
+/// fragments continue to use UTF-8.
+pub fn query_encoding_override(label: &str) -> Option<impl Fn(&str) -> Cow<'_, [u8]> + use<>> {
+    let encoding = Encoding::for_label(label.as_bytes())?.output_encoding();
+    (encoding != UTF_8).then_some(query_encoder(move |query: &str| Cow::Owned(encode_query(encoding, query))))
+}
+
+// Supply the higher-ranked closure signature required by the URL parser.
+fn query_encoder<F: Fn(&str) -> Cow<'_, [u8]>>(encode: F) -> F {
+    encode
+}
+
 impl Url {
     pub fn parse(input: &str) -> Result<Url, ParseError> {
         Self::parse_with_base(input, None)
@@ -75,10 +105,21 @@ impl Url {
     /// standard, which is what scripts see, so that the host a script reads
     /// from a URL is the host that gets fetched.
     pub fn parse_with_base(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
+        Self::parse_address(input, base, None)
+    }
+
+    /// Parse a web resource address with its document's query encoding.
+    pub fn parse_with_base_and_encoding(input: &str, base: Option<&Url>, encoding: &str) -> Result<Url, ParseError> {
+        Self::parse_address(input, base, Some(encoding))
+    }
+
+    fn parse_address(input: &str, base: Option<&Url>, encoding: Option<&str>) -> Result<Url, ParseError> {
         let web = |scheme: &str| matches!(scheme, "http" | "https" | "ws" | "wss");
         let written = Self::parse_written(input, base);
         let base = base.and_then(|base| url::Url::parse(&base.to_string()).ok());
-        match url::Url::options().base_url(base.as_ref()).parse(input) {
+        let encode = encoding.and_then(query_encoding_override);
+        let encode = encode.as_ref().map(|encode| encode as &dyn Fn(&str) -> Cow<'_, [u8]>);
+        match url::Url::options().base_url(base.as_ref()).encoding_override(encode).parse(input) {
             Ok(standard) if web(standard.scheme()) => Self::parse_written(standard.as_str(), None),
             Err(_) if written.as_ref().is_ok_and(|url| web(&url.scheme)) => {
                 Err(ParseError::InvalidHost)

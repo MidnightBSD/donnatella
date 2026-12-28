@@ -67,7 +67,13 @@ fn sheet_base(doc: &Document) -> String {
 /// The address a link element's `href` stands for.
 pub fn resolve_link(doc: &Document, href: &str) -> Option<String> {
     let href = href.trim();
-    (!href.is_empty()).then(|| join(&sheet_base(doc), href))
+    (!href.is_empty()).then(|| link_address(doc, &sheet_base(doc), href))
+}
+
+fn link_address(doc: &Document, base: &str, href: &str) -> String {
+    let base = Url::parse(base).ok();
+    Url::parse_with_base_and_encoding(href, base.as_ref(), doc.character_encoding)
+        .map_or_else(|_| href.to_owned(), |url| url.to_string())
 }
 
 pub fn author_sheets(doc: &Document) -> Vec<(NodeId, AuthorSheet)> {
@@ -130,7 +136,7 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
         return None;
     }
     let href = doc.content_attribute(node, "href").filter(|href| !href.trim().is_empty())?;
-    Some(AuthorSheet::Linked { url: join(base, href) })
+    Some(AuthorSheet::Linked { url: link_address(doc, base, href) })
 }
 
 fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {
