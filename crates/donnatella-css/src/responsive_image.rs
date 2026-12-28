@@ -396,32 +396,59 @@ pub fn select_image_candidate_with_size(
     let (candidates, sizes) = picture
         .map(|source| (source.candidates, source.sizes))
         .unwrap_or_else(|| {
-            let mut candidates = parse_srcset(doc.get_attribute(node, "srcset").unwrap_or(""));
-            if !candidates.iter().any(|source| {
-                matches!(
-                    source.descriptor,
-                    Descriptor::Width { .. } | Descriptor::Density(1.0)
-                )
-            }) {
-                // The HTML parser aliases legacy <image> to <img>. Keep the
-                // existing href fallback for such documents.
-                if let Some(src) = ["src", "href", "xlink:href"].into_iter().find_map(|name| {
-                    doc.get_attribute(node, name)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                }) {
-                    candidates.push(Candidate {
-                        url: src,
-                        descriptor: Descriptor::Density(1.0),
-                    });
-                }
-            }
+            // The HTML parser aliases legacy <image> to <img>. Retain its href fallback.
+            let default = ["src", "href", "xlink:href"].into_iter()
+                .find_map(|name| nonempty_attribute(doc, node, name));
+            let candidates = source_set(doc.get_attribute(node, "srcset"), default);
             (candidates, doc.get_attribute(node, "sizes"))
         });
     let auto_size = auto_size.filter(|_| allows_auto_sizes(doc, node));
     let size = source_size(sizes, viewport, auto_size);
     let attribute_ratio = dimension_attribute_ratio(doc, dimension_node);
-    let target = viewport.device_pixel_ratio;
+    select_source(candidates, size, attribute_ratio, viewport.device_pixel_ratio)
+}
+
+/// Choose the image candidate of an eligible preload link before URL resolution.
+pub fn select_image_preload_candidate(doc: &Document, node: NodeId, viewport: ImageViewport) -> Option<&str> {
+    if !doc.is_html_element(node, "link")
+        || !doc.get_attribute(node, "rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace().any(|keyword| keyword.eq_ignore_ascii_case("preload"))
+        })
+        || !doc.get_attribute(node, "as").is_some_and(|value| value.eq_ignore_ascii_case("image"))
+        || nonempty_attribute(doc, node, "type").is_some_and(|value| !supports_type(value))
+        || doc.get_attribute(node, "media").is_some_and(|media| {
+            !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
+        })
+    {
+        return None;
+    }
+    let candidates = source_set(doc.get_attribute(node, "imagesrcset"), nonempty_attribute(doc, node, "href"));
+    let size = source_size(doc.get_attribute(node, "imagesizes"), viewport, None);
+    select_source(candidates, size, None, viewport.device_pixel_ratio).map(|(url, _)| url)
+}
+
+fn nonempty_attribute<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
+    doc.get_attribute(node, name).map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn source_set<'a>(srcset: Option<&'a str>, default: Option<&'a str>) -> Vec<Candidate<'a>> {
+    let mut candidates = parse_srcset(srcset.unwrap_or(""));
+    if let Some(url) = default {
+        if !candidates.iter().any(|source| {
+            matches!(source.descriptor, Descriptor::Width { .. } | Descriptor::Density(1.0))
+        }) {
+            candidates.push(Candidate { url, descriptor: Descriptor::Density(1.0) });
+        }
+    }
+    candidates
+}
+
+fn select_source(
+    candidates: Vec<Candidate<'_>>,
+    size: ImageSourceSize,
+    attribute_ratio: Option<(f64, f64)>,
+    target: f64,
+) -> Option<(&str, f64)> {
     let compare = |a: f64, b: f64| match (a >= target, b >= target) {
         (true, true) => a.total_cmp(&b),
         (false, false) => b.total_cmp(&a),

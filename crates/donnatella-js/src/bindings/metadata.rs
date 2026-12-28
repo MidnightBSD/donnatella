@@ -416,6 +416,10 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         "no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin",
         "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url",
     ], ""));
+    let cross_origin = ("crossOrigin", "crossorigin", EnumeratedDefaults {
+        keywords: &["anonymous", "use-credentials"], missing: None,
+        empty: "anonymous", invalid: "anonymous",
+    });
     let mut media_constructor = None;
     for (interface, name, attributes) in [
         (Interface::Html, "HTMLHtmlElement", &[("version", "version", DomString)][..]),
@@ -432,6 +436,12 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         ][..]),
         (Interface::Link, "HTMLLinkElement", &[
             ("href", "href", UsvUrl), ("rel", "rel", DomString), media, media_type, disabled,
+            ("as", "as", Enumerated(&[
+                "fetch", "font", "image", "script", "style", "track", "audioworklet",
+                "paintworklet", "serviceworker", "sharedworker", "worker",
+            ], "")),
+            ("imageSrcset", "imagesrcset", UsvString), ("imageSizes", "imagesizes", DomString),
+            ("integrity", "integrity", DomString), cross_origin, referrer_policy,
             ("relList", "rel", TokenList(token_list::LINK_REL)),
             ("sizes", "sizes", TokenList(token_list::LINK_SIZES)),
             ("hreflang", "hreflang", DomString), ("target", "target", DomString),
@@ -455,10 +465,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             src, ("alt", "alt", DomString), ("srcset", "srcset", UsvString),
             ("sizes", "sizes", DomString), ("useMap", "usemap", DomString),
             ("isMap", "ismap", Boolean), ("controls", "controls", Boolean),
-            ("crossOrigin", "crossorigin", EnumeratedDefaults {
-                keywords: &["anonymous", "use-credentials"], missing: None,
-                empty: "anonymous", invalid: "anonymous",
-            }),
+            cross_origin,
             referrer_policy,
             ("decoding", "decoding", Enumerated(&["sync", "async", "auto"], "auto")),
             ("loading", "loading", Enumerated(&["eager", "lazy"], "eager")),

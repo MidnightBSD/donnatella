@@ -2459,7 +2459,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 .filter(|&(node, _)| !doc.get_attribute(node, "loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy")))
                 .collect();
             images.sort_unstable_by_key(|&(node, _)| node);
-            prefetch.request_images(images.into_iter().map(|(_, image)| image.url));
+            let preloads = donnatella_render::image_preloads(&doc, viewport).into_iter().map(|(_, url)| url);
+            prefetch.request_images(preloads.chain(images.into_iter().map(|(_, image)| image.url)));
         }
 
         // Stylesheets the early paint has loaded, for the script engine to take.

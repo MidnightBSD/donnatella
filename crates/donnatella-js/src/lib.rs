@@ -812,6 +812,7 @@ impl JsEngine {
         let mut metrics = None;
         for _ in 0..50 {
             self.ctx.run_jobs()?;
+            let preloads = self.pump_image_preloads(viewport, load)?;
             let (selected, document_url) = {
                 let doc = self.host.doc.borrow();
                 let nodes: Vec<_> = self.host.script_images.borrow().iter().copied().collect();
@@ -859,7 +860,7 @@ impl JsEngine {
             let decoded = crate::image_loading::settle_decodes(&self.host, &mut self.ctx)?;
             // Run image selection again after load handlers and their promise
             // jobs, before a timer can resume the newly selected lazy request.
-            if count == 0 && decoded == 0 && self.pump_timers()? == 0 {
+            if preloads == 0 && count == 0 && decoded == 0 && self.pump_timers()? == 0 {
                 break;
             }
         }

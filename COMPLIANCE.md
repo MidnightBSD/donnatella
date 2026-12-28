@@ -93,7 +93,8 @@ or test-run logs; git history and commit messages hold those.
 - Image and picture source selection supports the tentative two-dimensional `contain`/`cover` sizes syntax and paired width and height descriptors. Lazy `sizes=auto` selection uses the CSS content box and computed `object-fit`.
 - HTML images, including `picture` sources, paint `object-fit` and `object-position` inside the content box. Natural-size fitting uses density-adjusted dimensions, and positioning supports lengths, percentages, and physical edge offsets.
 - External SVG images use the fitted rectangle as their viewport, with optional natural dimensions, `viewBox`, and `preserveAspectRatio`. Nonrepeating SVG element backgrounds draw into their resolved background tiles.
-- Open: responsive image preload selection, iframe CSS zoom in source selection, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
+- Markup and dynamic `link rel=preload as=image` use `imagesrcset`, `imagesizes`, `media`, and `type` to select one image. Live links dispatch load or error and share the decoded resource cache with ordinary image requests.
+- Open: image preloads from HTTP Link headers, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, iframe CSS zoom in source selection, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
 - The headless dump loads images eagerly.
 
 ### Scrolling

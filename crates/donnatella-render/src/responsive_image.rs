@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 pub use donnatella_css::{ImageSourceSize, ImageViewport};
-use donnatella_css::{allows_auto_sizes, select_image_candidate_with_size};
+use donnatella_css::{allows_auto_sizes, select_image_candidate_with_size, select_image_preload_candidate};
 use donnatella_dom::{Document, Namespace, NodeId};
 use donnatella_layout::{BoxKind, BoxNode, FontMetrics, Layout};
 use donnatella_net::Url;
@@ -46,6 +46,31 @@ pub fn select_image_sources(
     viewport: ImageViewport,
 ) -> HashMap<NodeId, SelectedImage> {
     select_image_requests(doc, viewport, &[])
+}
+
+/// Select the URL of a connected image preload that can use the regular image loader.
+pub fn image_preload_url(doc: &Document, node: NodeId, viewport: ImageViewport) -> Option<String> {
+    if !doc.is_connected(node) || doc.in_dormant_object_declaration(node)
+        || doc.has_attribute(node, "crossorigin")
+        || ["integrity", "referrerpolicy"].into_iter().any(|name| {
+            doc.get_attribute(node, name).is_some_and(|value| !value.trim().is_empty())
+        })
+    {
+        return None;
+    }
+    let url = select_image_preload_candidate(doc, node, viewport)?;
+    let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+    let base = resolve_document_base(doc, document_url.as_ref());
+    let url = Url::parse_with_base(url, base.as_ref()).ok()?;
+    matches!(url.scheme(), "http" | "https" | "file" | "data").then(|| url.to_string())
+}
+
+/// Image preload links in document order, including links in a connected shadow tree.
+pub fn image_preloads(doc: &Document, viewport: ImageViewport) -> Vec<(NodeId, String)> {
+    doc.shadow_including_elements().into_iter()
+        .filter(|&node| doc.is_html_element(node, "link"))
+        .filter_map(|node| Some((node, image_preload_url(doc, node, viewport)?)))
+        .collect()
 }
 
 /// Select both document images and detached elements tracked by the script engine.

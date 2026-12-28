@@ -312,6 +312,11 @@ fn main() -> ExitCode {
         eprintln!("[{} webfonts installed]", nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
         // fetch + decode <img> resources (http(s), file, data: URIs)
+        if !run_scripts || !scripting {
+            for (_, url) in donnatella_render::image_preloads(&doc, viewport) {
+                let _ = load_image(&url);
+            }
+        }
         let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
         let unavailable = donnatella_render::image::unavailable_images(&doc, &images);

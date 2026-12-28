@@ -198,6 +198,8 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub image_requests: RefCell<HashMap<NodeId, ImageRequest>>,
     #[unsafe_ignore_trace]
+    pub(crate) completed_image_preloads: RefCell<HashMap<NodeId, String>>,
+    #[unsafe_ignore_trace]
     pub(crate) script_images: RefCell<BTreeSet<NodeId>>,
     pub(crate) image_decodes: GcRefCell<Vec<crate::image_loading::DecodeTask>>,
     pub(crate) canvases: GcRefCell<HashMap<NodeId, crate::canvas::Canvas>>,
@@ -424,6 +426,7 @@ impl DomHost {
             async_parser_scripts: RefCell::default(),
             dynamic_script_tasks: RefCell::default(),
             image_requests: RefCell::new(HashMap::new()),
+            completed_image_preloads: RefCell::default(),
             script_images: RefCell::new(BTreeSet::new()),
             image_decodes: GcRefCell::new(Vec::new()),
             canvases: GcRefCell::new(HashMap::new()),
@@ -585,6 +588,7 @@ impl DomHost {
         self.timers.borrow_mut().clear();
         self.animation_frames.borrow_mut().clear();
         self.dynamic_script_tasks.borrow_mut().clear();
+        self.completed_image_preloads.borrow_mut().clear();
         self.form_submitter.borrow_mut().take();
         self.link_activation.borrow_mut().take();
         self.declarative_refresh.borrow_mut().take();
