@@ -35,6 +35,24 @@ impl LinkPolicy {
         }
     }
 
+    pub(crate) fn intersect(self, child: Self) -> Self {
+        match (self, child) {
+            (Self::Unrestricted, policy) | (policy, Self::Unrestricted) => policy,
+            (
+                Self::Sandboxed { top, top_with_activation, escaping_popups, downloads },
+                Self::Sandboxed {
+                    top: child_top, top_with_activation: child_activation,
+                    escaping_popups: child_popups, downloads: child_downloads,
+                },
+            ) => Self::Sandboxed {
+                top: top && child_top,
+                top_with_activation: (top || top_with_activation) && (child_top || child_activation),
+                escaping_popups: escaping_popups && child_popups,
+                downloads: downloads && child_downloads,
+            },
+        }
+    }
+
     pub(crate) fn allows_downloads(self) -> bool {
         matches!(self, Self::Unrestricted | Self::Sandboxed { downloads: true, .. })
     }

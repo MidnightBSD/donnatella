@@ -25,7 +25,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) nested: HashMap<NodeId, EmbeddedDocument>,
     embedding_source: Option<NestedSource>,
     static_iframe_id: Option<u64>,
-    owner_resource: Option<(EmbeddedKind, u64)>,
+    owner_resource: Option<LiveSource>,
     offset: [f64; 2],
     pub(crate) paint: ChildPaint,
     source: Arc<str>,
@@ -36,35 +36,72 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) initiator: Option<donnatella_js::NavigationInitiator>,
 }
 
+/// Identifies the author-selected source of a live embedded document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LiveSource {
+    Resource(EmbeddedKind, u64),
+    Iframe(Arc<LiveIframeSource>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LiveIframeSource {
+    source: crate::frames::InlineSource,
+    sandbox: Option<String>,
+}
+
+impl LiveSource {
+    pub(crate) fn of(doc: &Document, node: NodeId) -> Option<Self> {
+        if doc.is_html_element(node, "iframe") {
+            Some(Self::Iframe(Arc::new(LiveIframeSource {
+                source: crate::frames::InlineSource::read(doc, node)?,
+                sandbox: doc.get_attribute(node, "sandbox").map(str::to_owned),
+            })))
+        } else {
+            let kind = EmbeddedKind::of(doc, node)?;
+            Some(Self::Resource(kind, kind.revision(doc, node)))
+        }
+    }
+
+    pub(crate) fn matches(&self, doc: &Document, node: NodeId) -> bool {
+        if !doc.is_live_node(node) || !doc.is_connected(node) || doc.in_dormant_object_declaration(node) {
+            return false;
+        }
+        match self {
+            Self::Resource(kind, revision) => EmbeddedKind::of(doc, node) == Some(*kind)
+                && kind.revision(doc, node) == *revision
+                && (*kind != EmbeddedKind::Embed || !doc.embed_represents_nothing(node)),
+            Self::Iframe(source) => source.source.matches(doc, node)
+                && source.sandbox.as_deref() == doc.get_attribute(node, "sandbox"),
+        }
+    }
+
+    pub(crate) fn is_iframe(&self) -> bool {
+        matches!(self, Self::Iframe(_))
+    }
+}
+
 /// An embedding element and the particular live document it displayed.
 #[derive(Clone, Debug)]
 pub(crate) struct LiveHop {
     pub node: NodeId,
-    kind: EmbeddedKind,
-    revision: u64,
+    source: LiveSource,
     pub token: Arc<()>,
 }
 
 impl LiveHop {
     pub(crate) fn from_runtime(doc: &Document, node: NodeId, token: Arc<()>) -> Option<Self> {
-        let kind = EmbeddedKind::of(doc, node)?;
-        let hop = Self { node, kind, revision: kind.revision(doc, node), token };
+        let hop = Self { node, source: LiveSource::of(doc, node)?, token };
         hop.matches(doc).then_some(hop)
     }
 
     pub(crate) fn from_presented(doc: &Document, node: NodeId, child: &EmbeddedDocument) -> Option<Self> {
-        let kind = EmbeddedKind::of(doc, node)?;
-        let revision = kind.revision(doc, node);
-        let hop = Self { node, kind, revision, token: child.document_token.clone() };
-        (child.runtime.is_some() && child.owner_resource == Some((kind, revision)) && hop.matches(doc)).then_some(hop)
+        child.runtime.as_ref()?;
+        let hop = Self { node, source: child.owner_resource.clone()?, token: child.document_token.clone() };
+        hop.matches(doc).then_some(hop)
     }
 
     pub(crate) fn matches(&self, doc: &Document) -> bool {
-        doc.is_live_node(self.node) && doc.is_connected(self.node)
-            && EmbeddedKind::of(doc, self.node) == Some(self.kind)
-            && self.kind.revision(doc, self.node) == self.revision
-            && !doc.in_dormant_object_declaration(self.node)
-            && (self.kind != EmbeddedKind::Embed || !doc.embed_represents_nothing(self.node))
+        self.source.matches(doc, self.node)
             && doc.dialog_allows_interaction(self.node)
             && crate::form_state::disclosure_visible(doc, self.node)
     }
@@ -83,9 +120,7 @@ pub(crate) fn live_nested_hit<'a>(
     hit: NodeId, point: [f64; 2],
 ) -> Option<LiveHit<'a>> {
     let child = nested.get(&hit)?;
-    let kind = EmbeddedKind::of(doc, hit)?;
-    let hop = LiveHop { node: hit, kind, revision: kind.revision(doc, hit), token: child.document_token.clone() };
-    if child.runtime.is_none() || !hop.matches(doc) { return None; }
+    let hop = LiveHop::from_presented(doc, hit, child)?;
     let point = child.point_from_parent(tree, hit, point)?;
     let [px, py] = [point[0] - child.offset[0], point[1] - child.offset[1]];
     if !(0.0..f64::from(child.image.width)).contains(&px) || !(0.0..f64::from(child.image.height)).contains(&py) {
@@ -105,16 +140,14 @@ pub(crate) fn live_nested_map_preview(
     doc: &Document, tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>,
     hit: NodeId, point: [f64; 2],
 ) -> Option<Option<String>> {
+    let stale = |doc: &Document, children: &HashMap<NodeId, EmbeddedDocument>, node| {
+        children.get(&node).and_then(|child| child.owner_resource.as_ref())
+            .is_some_and(|source| !source.matches(doc, node))
+    };
+    if stale(doc, nested, hit) { return Some(None); }
     let hit = live_nested_hit(doc, tree, nested, hit, point)?;
-    let mut descendants = nested;
-    for hop in &hit.path {
-        let child = descendants.get(&hop.node)?;
-        if child.owner_resource != Some((hop.kind, hop.revision)) {
-            return Some(None);
-        }
-        descendants = &child.nested;
-    }
     let child = hit.document;
+    if stale(&child.document, &child.nested, hit.node) { return Some(None); }
     let doc = &child.document;
     if !crate::image_map::has_map(doc, hit.node) { return None; }
     let preview = (|| {
@@ -667,9 +700,15 @@ fn finish_embedded_document(
     doc
 }
 
+pub(crate) enum LiveChild {
+    Resource(ObjectDocument),
+    Iframe,
+}
+
 pub(crate) struct EmbeddedObjectPaint<'a> {
     pub(crate) resources: ObjectResources,
-    pub(crate) render: &'a mut dyn FnMut(NodeId, ObjectDocument, [u32; 2]) -> Option<EmbeddedDocument>,
+    pub(crate) eager_iframes: bool,
+    pub(crate) render: &'a mut dyn FnMut(&Document, NodeId, LiveChild, [u32; 2]) -> Option<EmbeddedDocument>,
 }
 
 #[derive(Clone, Copy)]
@@ -958,13 +997,24 @@ fn paint_embedded_document_bounded(
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
     let offset = paint.constrain(scroll.viewport.unwrap_or([0.0, y]));
     let mut nested = HashMap::new();
+    let mut live_frames = HashSet::new();
     if let Some(mut objects) = objects {
         for node in doc.get_elements_by_tag_name("*") {
-            let Some(document) = objects.resources.documents.remove(&node) else { continue };
+            let source = if let Some(document) = objects.resources.documents.remove(&node) {
+                LiveChild::Resource(document)
+            } else if objects.eager_iframes && doc.is_html_element(node, "iframe")
+                && !doc.in_dormant_object_declaration(node)
+                && !doc.get_attribute(node, "loading").is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"))
+            {
+                live_frames.insert(node);
+                LiveChild::Iframe
+            } else {
+                continue;
+            };
             let Some([_, _, width, height]) = nested_iframe_bounds(&tree.root, node) else { continue };
             let viewport = [width, height].map(|dimension| dimension.ceil().clamp(1.0, 4096.0) as u32);
-            if let Some(mut child) = (objects.render)(node, document, viewport) {
-                child.owner_resource = EmbeddedKind::of(&doc, node).map(|kind| (kind, kind.revision(&doc, node)));
+            if let Some(mut child) = (objects.render)(&doc, node, source, viewport) {
+                child.owner_resource = LiveSource::of(&doc, node);
                 paint.images.insert(node, child.image.clone());
                 nested.insert(node, child);
             }
@@ -999,7 +1049,7 @@ fn paint_embedded_document_bounded(
         let mut deferred = HashMap::new();
         load_nested_iframes(
             &mut paint.images, &mut nested, layout_document, &tree, &effective_base, security_url,
-            fetch, load, depth, nested_paint, owner, allow_lazy, preview_policy, &mut deferred,
+            fetch, load, depth, nested_paint, owner, allow_lazy, preview_policy, &live_frames, &mut deferred,
         );
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
     }
@@ -1062,10 +1112,13 @@ fn load_nested_iframes(
     owner: Option<u64>,
     allow_lazy: bool,
     preview_policy: PreviewPolicy,
+    live_frames: &HashSet<NodeId>,
     deferred: &mut HashMap<NodeId, u64>,
 ) {
     for node in parent.get_elements_by_tag_name("iframe") {
-        if !parent.is_html_element(node, "iframe") || nested_paint.budget.remaining == 0 { continue; }
+        if !parent.is_html_element(node, "iframe") || live_frames.contains(&node) || nested_paint.budget.remaining == 0 {
+            continue;
+        }
         let Some(bounds) = nested_iframe_bounds(&tree.root, node) else { continue };
         let viewport = [bounds[2].ceil().clamp(1.0, 4096.0) as u32, bounds[3].ceil().clamp(1.0, 4096.0) as u32];
         let pixels = viewport[0] as usize * viewport[1] as usize;
@@ -1356,12 +1409,8 @@ pub(crate) fn load_iframe_documents(
     iframe_loads: &mut crate::frame_loading::FrameLoads,
     mut agent: Option<&mut donnatella_js::JsEngine>,
 ) -> HashMap<NodeId, EmbeddedDocument> {
-    use crate::child_runtime::{ScriptSettings, Source};
-    use crate::frame_loading::Load;
-    let nodes = parent.get_elements_by_tag_name("iframe");
-    let parent_url = parent.url.as_deref().unwrap_or("about:blank");
-    let parent_base = document_base_url(parent);
-    nodes.into_iter()
+    let base = document_base_url(parent);
+    parent.get_elements_by_tag_name("iframe").into_iter()
         .filter(|&node| parent.is_html_element(node, "iframe"))
         .filter(|&node| !parent.in_dormant_object_declaration(node))
         .filter(|&node| {
@@ -1369,59 +1418,81 @@ pub(crate) fn load_iframe_documents(
                 .any(|ancestor| replaced_objects.contains(&ancestor))
         })
         .filter_map(|node| {
-            let container_margins = (
-                parent.get_attribute(node, "marginwidth"),
-                parent.get_attribute(node, "marginheight"),
-            );
-            let container_margins = (container_margins.0.as_deref(), container_margins.1.as_deref());
             let viewport = used_viewport(node).unwrap_or_else(|| [
                 dimension(parent.get_attribute(node, "width"), 300),
                 dimension(parent.get_attribute(node, "height"), 150),
             ]);
-            let epoch = epochs.get(&node).copied().unwrap_or_default();
-            let connection = parent.iframe_connection_epoch(node);
-            iframe_loads.collect_initial_navigation(parent, node, agent.as_deref_mut());
-            let (navigation, parent_url, base, url, sandbox, initiator) = match iframe_loads.select(
-                parent, node, parent_url, &parent_base,
-                navigated_urls.get(&node).map(String::as_str), posted_responses.contains_key(&node), epoch,
-                children.restored_document_matches(node, parent),
-            ) {
-                Load::Deferred | Load::Failed => return children.render_frame_fallback(
-                    node, epoch, connection, parent, &parent_base, viewport, container_margins,
-                    fetch, load, agent.as_deref_mut(),
-                ).map(|child| (node, child)),
-                Load::Start { navigation, parent_url, base, url, sandbox, initiator } => {
-                    (navigation, parent_url, base, url, sandbox, initiator)
-                }
-            };
-            let refresh_referrer = children.refresh_referrer(node);
-            let source = if let Some(response) = posted_responses.get(&node) {
-                Source::Posted(response)
-            } else if let Some(url) = &url {
-                if is_about_blank(url) {
-                    Source::Blank { url, inherited_base: &base, initiator: initiator.as_ref() }
-                } else if let Some(referrer) = refresh_referrer.as_ref() {
-                    Source::Refresh(url, referrer)
-                } else {
-                    Source::Url(url)
-                }
-            } else if let Some(markup) = parent.get_attribute(node, "srcdoc") {
-                Source::Inline { markup, inherited_base: &base }
-            } else {
-                Source::Blank { url: "about:blank", inherited_base: &base, initiator: None }
-            };
-            let child = children.render_with_agent(
-                node, epoch, Some(connection), source, &parent_url, Some(parent.character_encoding),
-                ScriptSettings::for_frame(parent.scripting_enabled, sandbox.as_deref()), viewport,
-                container_margins, fetch, load, agent.as_deref_mut(),
-            );
-            iframe_loads.observe_child(node, navigation, child.as_ref());
-            child.or_else(|| children.render_frame_fallback(
-                node, epoch, connection, parent, &parent_base, viewport, container_margins,
-                fetch, load, agent.as_deref_mut(),
-            )).map(|child| (node, child))
+            render_iframe(
+                parent, node, &base, None, viewport, epochs.get(&node).copied().unwrap_or_default(),
+                navigated_urls.get(&node).map(String::as_str), posted_responses.get(&node).copied(),
+                fetch, load, children, iframe_loads, agent.as_deref_mut(),
+                &mut crate::child_runtime::LiveEmbedBudget::default(),
+            ).map(|child| (node, child))
         })
         .collect()
+}
+
+pub(crate) fn render_iframe(
+    parent: &Document,
+    node: NodeId,
+    base: &str,
+    containing_child: Option<(&str, crate::child_runtime::ScriptSettings)>,
+    viewport: [u32; 2],
+    epoch: u64,
+    navigated_url: Option<&str>,
+    posted_response: Option<&EmbeddedResponse>,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    children: &mut crate::child_runtime::ChildDocuments,
+    loads: &mut crate::frame_loading::FrameLoads,
+    mut agent: Option<&mut donnatella_js::JsEngine>,
+    budget: &mut crate::child_runtime::LiveEmbedBudget,
+) -> Option<EmbeddedDocument> {
+    use crate::child_runtime::{ScriptSettings, Source};
+    use crate::frame_loading::Load;
+
+    let parent_url = parent.url.as_deref().unwrap_or("about:blank");
+    let connection = parent.iframe_connection_epoch(node);
+    let margins = (parent.get_attribute(node, "marginwidth"), parent.get_attribute(node, "marginheight"));
+    let settings = |sandbox: Option<&str>| containing_child.map_or_else(
+        || ScriptSettings::for_frame(parent.scripting_enabled, sandbox),
+        |(_, scripts)| scripts.for_descendant_frame(sandbox),
+    );
+    let security = containing_child.map_or(parent_url, |(url, _)| url);
+    loads.collect_initial_navigation(parent, node, agent.as_deref_mut());
+    let selection = loads.select(parent, node, parent_url, base, navigated_url, posted_response.is_some(), epoch,
+        children.restored_document_matches(node, parent));
+    if let Load::Start { navigation, parent_url, base, url, sandbox, initiator } = selection {
+        let referrer = children.refresh_referrer(node);
+        let source = if let Some(response) = posted_response {
+            Source::Posted(response)
+        } else if let Some(url) = &url {
+            if is_about_blank(url) {
+                Source::Blank { url, inherited_base: &base, initiator: initiator.as_ref() }
+            } else if let Some(referrer) = referrer.as_ref() {
+                Source::Refresh(url, referrer)
+            } else {
+                Source::Url(url)
+            }
+        } else if let Some(markup) = parent.get_attribute(node, "srcdoc") {
+            Source::Inline { markup, inherited_base: &base }
+        } else {
+            Source::Blank { url: "about:blank", inherited_base: &base, initiator: None }
+        };
+        let effective_parent = containing_child.map_or(parent_url.as_str(), |_| security);
+        let child = children.render_with_budget(
+            node, epoch, Some(connection), source, effective_parent, Some(parent.character_encoding),
+            settings(sandbox.as_deref()), viewport, margins, fetch, load, agent.as_deref_mut(), budget,
+        );
+        loads.observe_child(node, navigation, child.as_ref());
+        if child.is_some() {
+            return child;
+        }
+    }
+    children.render_frame_fallback_with_budget(
+        node, epoch, connection, security, base, parent.character_encoding,
+        settings(parent.get_attribute(node, "sandbox")), viewport, margins, fetch, load, agent, budget,
+    )
 }
 
 #[derive(Default)]
@@ -1993,12 +2064,13 @@ pub(crate) fn load_nested_navigation(
     parent_security_url: &str,
     url: String,
     initiator: Option<donnatella_js::NavigationInitiator>,
+    scripting: bool,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
 ) -> Option<child_history::Entry> {
     let inherited_origin = is_about_blank(&url);
     let request = ObjectRequest {
         kind: EmbeddedKind::Embed, url: Some(url), declared_type: String::new(),
-        epoch: 0, revision: 0, posted: false, scripting: parent.scripting_enabled,
+        epoch: 0, revision: 0, posted: false, scripting,
     };
     let CachedObject::Document(source) = fetch_object(
         parent, parent_security_url, &request, None, true, |_, url| ObjectFetch::Complete(fetch(url)), &mut 0,

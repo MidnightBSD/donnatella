@@ -80,6 +80,18 @@ impl ScriptSettings {
             link_policy: crate::page_runtime::LinkPolicy::from_sandbox(sandbox),
         }
     }
+
+    pub(crate) fn for_descendant_frame(self, sandbox: Option<&str>) -> Self {
+        let child = Self::for_frame(self.enabled, sandbox);
+        Self {
+            opaque_origin: self.opaque_origin || child.opaque_origin,
+            forms_allowed: self.forms_allowed && child.forms_allowed,
+            meta_refresh_allowed: self.meta_refresh_allowed && child.meta_refresh_allowed,
+            link_policy: self.link_policy.intersect(child.link_policy),
+            ..child
+        }
+    }
+
 }
 
 #[derive(PartialEq, Eq)]
@@ -120,6 +132,7 @@ struct Child {
     pending_regions: Option<Arc<crate::history_regions::ScrollRegions>>,
     nested_responses: embedded::NestedResponseCache,
     nested_iframes: crate::nested_iframes::NestedIframes,
+    live_iframes: crate::frame_loading::FrameLoads,
     image_cache: HashMap<String, Option<DecodedImageResource>>,
 }
 
@@ -332,7 +345,11 @@ impl Child {
             let live_doc = initial.document.host().doc.borrow();
             document.inherited_base_url.clone_from(&live_doc.inherited_base_url);
             document.scripting_enabled = live_doc.scripting_enabled;
-            ScriptSettings::for_frame(live_doc.scripting_enabled, initial.initialization.sandbox.as_deref())
+            if key.nested_context {
+                key.scripts.for_descendant_frame(initial.initialization.sandbox.as_deref())
+            } else {
+                ScriptSettings::for_frame(live_doc.scripting_enabled, initial.initialization.sandbox.as_deref())
+            }
         } else {
             key.scripts
         };
@@ -510,6 +527,7 @@ impl Child {
             pending_regions,
             nested_responses: embedded::NestedResponseCache::default(),
             nested_iframes: crate::nested_iframes::NestedIframes::default(),
+            live_iframes: crate::frame_loading::FrameLoads::default(),
             image_cache,
         })
     }
@@ -1181,38 +1199,37 @@ impl ChildDocuments {
         parent: &Document, base: &str, viewport: [u32; 2], margins: (Option<&str>, Option<&str>),
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
-        mut agent: Option<&mut JsEngine>,
+        agent: Option<&mut JsEngine>,
     ) -> Option<EmbeddedDocument> {
-        self.paint_current(node, connection, viewport, margins, fetch, load, agent.as_deref_mut())
-            .or_else(|| {
-                let agent = agent?;
-                self.render_with_agent(
-                    node, epoch, Some(connection), Source::InitialBlank { inherited_base: base },
-                    parent.url.as_deref().unwrap_or("about:blank"), Some(parent.character_encoding),
-                    ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox")),
-                    viewport, margins, fetch, load, Some(agent),
-                )
-            })
+        self.render_frame_fallback_with_budget(
+            node, epoch, connection, parent.url.as_deref().unwrap_or("about:blank"), base,
+            parent.character_encoding, ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox")),
+            viewport, margins, fetch, load, agent, &mut LiveEmbedBudget::default(),
+        )
     }
 
-    /// A deferred replacement leaves the current document alive and painted.
-    pub(crate) fn paint_current(
-        &mut self,
-        node: NodeId,
-        frame_connection: u64,
-        viewport: [u32; 2],
-        margins: (Option<&str>, Option<&str>),
+    pub(crate) fn render_frame_fallback_with_budget(
+        &mut self, node: NodeId, epoch: u64, frame_connection: u64,
+        parent_url: &str, base: &str, encoding: &'static str, scripts: ScriptSettings,
+        viewport: [u32; 2], margins: (Option<&str>, Option<&str>),
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
         agent: Option<&mut JsEngine>,
+        budget: &mut LiveEmbedBudget,
     ) -> Option<EmbeddedDocument> {
-        let child = self.slots.get_mut(&node)
-            .filter(|child| child.key.frame_connection == Some(frame_connection))?;
-        child.embedded_objects.object_wake = self.object_wake.clone();
-        Self::paint_child(
-            child, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
-            fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
-            self.viewport_offsets.get(&node), self.visible_images.get(&node), agent, &mut LiveEmbedBudget::default(),
+        if let Some(child) = self.slots.get_mut(&node)
+            .filter(|child| child.key.frame_connection == Some(frame_connection))
+        {
+            child.embedded_objects.object_wake = self.object_wake.clone();
+            return Self::paint_child(
+                child, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
+                fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
+                self.viewport_offsets.get(&node), self.visible_images.get(&node), agent, budget,
+            );
+        }
+        self.render_with_budget(
+            node, epoch, Some(frame_connection), Source::InitialBlank { inherited_base: base },
+            parent_url, Some(encoding), scripts, viewport, margins, fetch, load, Some(agent?), budget,
         )
     }
 
@@ -1393,19 +1410,27 @@ impl ChildDocuments {
         embedded_objects.dpr = Some(dpr);
         embedded_objects.visible_images = visible.map_or_else(Arc::default, |requests| requests.nested.clone());
         let parent_runtime = &mut child.document;
-        let mut render_object = |node, object: embedded::ObjectDocument, viewport| {
-            if let ChildDocument::Scripted(runtime) = parent_runtime {
-                runtime.with_engine(agent.as_deref_mut(), |engine| {
-                    object.render_nested(
-                        node, &parent_url, viewport, scripts, &safe_fetch, load,
-                        embedded_objects, Some(engine), budget,
-                    )
-                })
-            } else {
-                object.render_nested(
+        let eager_iframes = scripts.enabled && matches!(parent_runtime, ChildDocument::Scripted(_));
+        let live_iframes = &mut child.live_iframes;
+        let epochs = &child.nested_navigation.epochs;
+        live_iframes.begin_pass(&document, HashMap::new());
+        let mut render_child = |parent: &Document, node, source, viewport| {
+            let render = |engine: Option<&mut JsEngine>| match source {
+                embedded::LiveChild::Resource(object) => object.render_nested(
                     node, &parent_url, viewport, scripts, &safe_fetch, load,
-                    embedded_objects, None, budget,
-                )
+                    embedded_objects, engine, budget,
+                ),
+                embedded::LiveChild::Iframe => budget.descend(viewport, |budget| {
+                    embedded::render_iframe(
+                        parent, node, &embedded::document_base_url(parent), Some((security_url, scripts)),
+                        viewport, epochs.get(&node).copied().unwrap_or_default(), None, None,
+                        &safe_fetch, load, embedded_objects, live_iframes, engine, budget,
+                    )
+                }),
+            };
+            match parent_runtime {
+                ChildDocument::Scripted(runtime) => runtime.with_engine(agent.as_deref_mut(), |engine| render(Some(engine))),
+                ChildDocument::Static(_) => render(None),
             }
         };
         let mut snapshot = embedded::paint_embedded_document(
@@ -1423,7 +1448,7 @@ impl ChildDocuments {
             &mut child.nested_responses,
             &mut child.nested_iframes,
             child.scripts.enabled && images.is_some(),
-            Some(embedded::EmbeddedObjectPaint { resources: objects, render: &mut render_object }),
+            Some(embedded::EmbeddedObjectPaint { resources: objects, eager_iframes, render: &mut render_child }),
             preview_wake.as_ref(),
             embedded::PreviewPolicy { allow_meta_refresh: scripts.meta_refresh_allowed, opaque_origin: scripts.opaque_origin },
         )?;
@@ -1462,6 +1487,7 @@ impl ChildDocuments {
                     let _ = engine.pump_jobs();
                 }
             }
+            crate::dispatch_frame_loads(engine, &mut child.live_iframes);
             for node in restored_loads {
                 let current = {
                     let live = engine.host.doc.borrow();
@@ -1551,6 +1577,67 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn eager_nested_iframes_commit_live_srcdoc_and_inherit_sandbox() {
+        let parent = "https://example.test/path/parent";
+        let markup = r#"<!doctype html>
+            <iframe id=live src=/ignored width=120 height=60
+                srcdoc="<script>window.inside = 17;</script><p id=initial>Live</p>"></iframe>
+            <iframe id=opaque sandbox="allow-scripts" width=120 height=60
+                srcdoc="<body><script>try { parent.document; } catch (error) {
+                    document.body.setAttribute('data-result', error.name);
+                }</script>"></iframe>
+            <iframe id=blocked sandbox="allow-same-origin" width=120 height=60
+                srcdoc="<script>window.inside = 42;</script><noscript><p id=fallback>Blocked</p></noscript>"></iframe>"#;
+        let mut children = ChildDocuments::default();
+        let render = |children: &mut ChildDocuments| children.render(
+            1, 0, Source::Url(parent),
+            parent, None, ScriptSettings::for_frame(true, None), [480, 240], (None, None),
+            &|url| {
+                let document = match url {
+                    url if url == parent => markup,
+                    "https://example.test/path/next" => "<p id=next>Next</p>",
+                    _ => panic!("unexpected child fetch: {url}"),
+                };
+                Some(EmbeddedResponse {
+                    url: url.into(), content_type: "text/html".into(),
+                    body: document.as_bytes().to_vec(), refresh_header: None,
+                    default_style: None, referrer_policy: None,
+                })
+            }, &|_| None,
+        ).unwrap();
+        let first = render(&mut children);
+        let live = first.document.get_element_by_id("live").unwrap();
+        let opaque = first.document.get_element_by_id("opaque").unwrap();
+        let opaque = &first.nested[&opaque].document;
+        assert_eq!(opaque.get_attribute(opaque.body().unwrap(), "data-result"), Some("SecurityError"));
+        assert_eq!(first.nested[&live].url, "about:srcdoc");
+        let parent_engine = children.slots.get_mut(&1).unwrap().document.engine_mut().unwrap();
+        assert!(parent_engine.eval(r#"
+            const live = document.getElementById('live');
+            const originalWindow = live.contentWindow;
+            const originalDocument = live.contentDocument;
+            const blocked = document.getElementById('blocked');
+            originalWindow.inside === 17 && originalDocument.baseURI === 'https://example.test/path/parent' &&
+                originalWindow.parent === window && document.getElementById('opaque').contentDocument === null &&
+                blocked.contentDocument.getElementById('fallback') !== null && blocked.contentWindow.inside === undefined
+        "#).unwrap().to_boolean());
+        parent_engine.eval("originalWindow.location.assign('next')").unwrap();
+        let second = render(&mut children);
+        assert_eq!(second.nested[&live].url, "https://example.test/path/next");
+        let parent_engine = children.slots.get_mut(&1).unwrap().document.engine_mut().unwrap();
+        assert!(parent_engine.eval(r#"
+            live.contentWindow === originalWindow && live.contentDocument !== originalDocument &&
+                live.contentDocument.getElementById('next') !== null &&
+                live.contentWindow.history.length === 2
+        "#).unwrap().to_boolean());
+        parent_engine.eval("originalWindow.history.back()").unwrap();
+        let restored = render(&mut children);
+        assert_eq!(restored.nested[&live].url, "about:srcdoc");
+        assert!(Arc::ptr_eq(&first.document_token, &restored.document_token));
+        assert!(!Arc::ptr_eq(&first.nested[&live].document_token, &restored.nested[&live].document_token));
+    }
 
     #[test]
     fn legacy_child_initial_fragment_activates_only_the_referenced_object() {
@@ -1699,7 +1786,7 @@ mod tests {
             let fetch = |url: &str| {
                 requests.borrow_mut().push(url.to_owned());
                 let (content_type, text) = match url {
-                    url if url == outer => ("text/html", r#"<iframe id=preview src=/wrapper></iframe>"#),
+                    url if url == outer => ("text/html", r#"<iframe id=preview loading=lazy src=/wrapper></iframe>"#),
                     "https://example.test/wrapper" => ("text/html", "<iframe id=inner src=/preview></iframe>"),
                     url if url == preview => (if xhtml { "application/xhtml+xml" } else { "text/html" }, docs.as_str()),
                     "https://example.test/first" => ("text/html", "<p id=resolved>First loaded</p>"),

@@ -635,7 +635,7 @@ struct ChildElementFocus {
 }
 
 /// Source attributes that identify a child across paints of its parent.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InlineSource {
     FrameUrl(Option<String>, u64),
     IframeUrl(Option<String>, u64),
@@ -1018,10 +1018,7 @@ impl FrameState {
     fn retained_srcdoc(&self, node: NodeId, token: &Arc<()>) -> Option<crate::child_history::Entry> {
         if !self.has_child_document(node, token) { return None; }
         let (_, entry, _) = self.history.traversal(node, 0)?;
-        (entry.response.inherited_origin && !entry.response.network_get
-            && entry.response.document.url.as_deref() == Some("about:srcdoc")
-            && crate::fragment::same_document(&entry.url, "about:srcdoc"))
-            .then_some(entry)
+        entry.is_srcdoc().then_some(entry)
     }
 
     /// A declarative refresh replaces the current entry with the inline response.

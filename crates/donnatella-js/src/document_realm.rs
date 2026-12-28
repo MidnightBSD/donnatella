@@ -504,15 +504,16 @@ pub(crate) fn ensure_initial_frame(
         .host
         .forms_allowed
         .set(owner.forms_allowed.get() && permits("allow-forms"));
-    if initialization.sandbox.is_some() {
-        document
-            .host
-            .navigation_sandbox
-            .set(owner.navigation_sandbox.get().restrict(
-                permits("allow-top-navigation"),
-                permits("allow-top-navigation-by-user-activation"),
-            ));
-    }
+    let inherited_navigation = owner.navigation_sandbox.get();
+    let navigation = if initialization.sandbox.is_some() {
+        inherited_navigation.restrict(
+            permits("allow-top-navigation"),
+            permits("allow-top-navigation-by-user-activation"),
+        )
+    } else {
+        inherited_navigation
+    };
+    document.host.navigation_sandbox.set(navigation);
     register_child_document(
         owner,
         &owner_origin,

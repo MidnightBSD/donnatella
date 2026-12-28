@@ -462,7 +462,7 @@ mod tests {
                     ),
                     "live" => (
                         "text/html",
-                        r#"<iframe id=preview width=230 height=120 src=/preview></iframe><script>
+                        r#"<iframe id=preview loading=lazy width=230 height=120 src=/preview></iframe><script>
                           document.querySelector("iframe").addEventListener("click", event => {
                               event.preventDefault();
                           }, {once:true});

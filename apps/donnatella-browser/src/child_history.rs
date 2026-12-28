@@ -42,6 +42,12 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    pub fn is_srcdoc(&self) -> bool {
+        self.response.inherited_origin && !self.response.network_get
+            && self.response.document.url.as_deref() == Some("about:srcdoc")
+            && crate::fragment::same_document(&self.url, "about:srcdoc")
+    }
+
     pub fn restored_viewport(&self) -> Option<[f64; 2]> {
         (self.scroll_restoration == HistoryScrollRestoration::Auto)
             .then_some(self.viewport_offset).flatten()

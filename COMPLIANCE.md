@@ -181,8 +181,8 @@ Gaps:
 
 Gaps:
 
-- Iframes nested inside a child document are static renderings: no scripts, controls, history, or link navigation between documents or named targets. Fragment links and declarative refresh work. Limits: 8 levels, 128 documents, 16 million pixels; response cache 128 entries / 16 MiB.
-- No live navigation of nested iframes, and no `javascript:` URL frame navigation.
+- Rendered eager iframes in script-enabled live child documents have live browsing contexts, including `srcdoc`, sandboxed script and origin settings, controls, GET navigation and child history. Nested iframe POST navigation and `javascript:` frame URLs remain unsupported.
+- Lazy nested iframes and nested iframes inside script-disabled or static documents use static previews. Fragment links and declarative refresh work in those previews. Embedded rendering limits are 8 levels, 128 documents and 16 million pixels, with a static response cache of 128 entries or 16 MiB.
 - Script access to pending lazy contexts and the full asynchronous navigation lifecycle are incomplete.
 - Keyboard events in children lack full release timing.
 
@@ -194,9 +194,9 @@ Gaps:
 ### Child navigation, history and window access
 
 - Children support `location` assignment, `assign`, `replace`, `hash`, `hashchange`, `popstate`, per-context session history (including POST receipts without resubmission), `pushState`/`replaceState` with structured state.
-- Live child history restores viewport and in-page CSS scroll region positions on traversal and reload for direct iframe, frame, object, and embed documents and nested object and embed documents. Each entry's `history.scrollRestoration` mode selects automatic or manual restoration. Live scroll regions keep element identity. Recreated documents resolve regions by verified ID or DOM path and clamp offsets to their new scroll ranges.
+- Live child history restores viewport and in-page CSS scroll region positions on traversal and reload for direct iframe, frame, object, and embed documents and nested live iframe, object, and embed documents. Each entry's `history.scrollRestoration` mode selects automatic or manual restoration. Live scroll regions keep element identity. Recreated documents resolve regions by verified ID or DOM path and clamp offsets to their new scroll ranges.
 - Cross-origin parents can navigate a child and read `closed`; other access throws `SecurityError`.
-- Scripted reload revalidates HTTP(S) GET documents in direct iframe, frame, object, and embed browsing contexts and in nested live object and embed documents. Scripted reload also recreates live iframe `srcdoc` documents from their retained source. The current history entry retains its state.
+- Scripted reload revalidates HTTP(S) GET documents in direct iframe, frame, object, and embed browsing contexts and in nested live iframe, object, and embed documents. Scripted reload also recreates live iframe `srcdoc` documents from their retained source. The current history entry retains its state.
 
 Gaps:
 
