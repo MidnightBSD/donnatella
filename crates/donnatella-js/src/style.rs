@@ -249,6 +249,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "ruby-align" => Some("space-around"),
         "float" => Some("none"),
         "vertical-align" => Some("baseline"),
+        "unicode-bidi" => Some("normal"),
         _ => None,
     };
     if let Some(initial) = initial_keyword {

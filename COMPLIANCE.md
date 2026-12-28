@@ -22,6 +22,7 @@ or test-run logs; git history and commit messages hold those.
 - Precedence: BOM, HTTP charset, HTML `meta` (prescan and late head declaration), inheritance from a same-origin parent frame/object; else UTF-8 if valid, otherwise Windows-1252. XML uses its declaration or UTF-16 signature, default UTF-8.
 - `document.characterSet`/`charset`/`inputEncoding` report the result.
 - The DOM stores UTF-8, so unpaired UTF-16 surrogates are not preserved.
+- Open: the visual-order bidi layout rules for ISO-8859-8.
 
 ### Document and DOM elements
 
@@ -54,6 +55,7 @@ or test-run logs; git history and commit messages hold those.
 ### Text-level and legacy elements
 
 - UA defaults for text-level elements and legacy `listing`, `xmp`, `menu`, `dir`, `center`; `align` on paragraphs/headings; `hr` and `br clear` legacy attributes.
+- `search` and `hgroup` use `HTMLElement` with UA defaults of `display: block` and `unicode-bidi: isolate`.
 - `font` hints in all modes; `basefont` works only in HTML4 and XHTML Transitional/Frameset (inert in HTML5/Strict) and is applied during box construction.
 - `title` tooltips (hover, Shift+F1; Escape dismisses), including embedded documents.
 - `q` quote marks are language-aware for a limited locale set (others use English). Gaps in inline spacing/baselines with fallback fonts.

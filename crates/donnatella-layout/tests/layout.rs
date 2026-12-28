@@ -9,6 +9,27 @@ fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
 }
 
 #[test]
+fn search_and_hgroup_are_blocks_with_overridable_ua_styles() {
+    let markup = "<body><search id='query'>Query</search><hgroup id='heading'>Heading</hgroup></body>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");
+    for doc in [donnatella_html::parse(markup), donnatella_xml::parse(&xhtml).unwrap()] {
+        let styles = donnatella_layout::style_document(&doc, "");
+        let tree = build_and_layout(&doc, "", 500.0, &MockMetrics);
+        let author = donnatella_layout::style_document(
+            &doc, "search, hgroup { display: inline; unicode-bidi: normal }",
+        );
+        for id in ["query", "heading"] {
+            let node = doc.get_element_by_id(id).unwrap();
+            assert_eq!(styles[&node].get("display"), Some("block"));
+            assert_eq!(styles[&node].get("unicode-bidi"), Some("isolate"));
+            assert!(find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).is_some());
+            assert_eq!(author[&node].get("display"), Some("inline"));
+            assert_eq!(author[&node].get("unicode-bidi"), Some("normal"));
+        }
+    }
+}
+
+#[test]
 fn dormant_object_declarations_hide_fallback_and_skip_counters_in_legacy_modes() {
     let content = concat!(
         "<body><object id='preview' declare='declare'><span>fallback</span></object>",

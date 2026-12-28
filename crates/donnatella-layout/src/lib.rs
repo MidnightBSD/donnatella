@@ -37,7 +37,8 @@ use std::collections::BTreeMap;
 pub const UA_STYLESHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre,
 listing, xmp, menu, dir, form, fieldset, section, article, header, footer, nav, aside, main, figure,
-figcaption, address, center, details, summary, dialog { display: block }
+figcaption, address, center, details, summary, dialog, search, hgroup { display: block }
+search, hgroup { unicode-bidi: isolate }
 fieldset {
     margin: 0 2px;
     border: 2px groove ThreeDFace;
