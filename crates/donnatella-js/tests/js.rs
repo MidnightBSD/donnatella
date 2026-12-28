@@ -3976,12 +3976,12 @@ fn access_keys_use_trusted_activation_for_labels_forms_and_links() {
 
 #[test]
 fn document_images_links_and_scripts_track_html_descendants() {
-    let mut engine = engine_with(r#"
+    let mut engine = engine_with(r##"
         <img id=picture><a id=anchor></a><map><area id=area href=""></map>
         <svg><a href="#"></a><script></script></svg>
         <script id=data type="application/json"></script>
-    "#);
-    engine.eval(r#"
+    "##);
+    engine.eval(r##"
         const assert = (condition, message) => { if (!condition) throw Error(message); };
         const {images, links, scripts} = document;
         for (const name of ["images", "links", "scripts"]) {
@@ -4001,7 +4001,7 @@ fn document_images_links_and_scripts_track_html_descendants() {
         images[0].remove();
         scripts[0].remove();
         assert(links.length === 1 && images.length === 0 && scripts.length === 0, "live removal");
-    "#).unwrap();
+    "##).unwrap();
 }
 
 #[test]
