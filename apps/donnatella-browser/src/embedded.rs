@@ -2734,7 +2734,7 @@ mod tests {
                     <style>html,body{margin:0}embed,object{display:block;width:30px;height:30px}</style>
                     <embed src='/green.png' type='image/png'>
                     <object data='/blue.svg' type='image/svg+xml'></object>
-                    <embed src='/hidden.png' hidden><embed src='file:///tmp/private.png'>
+                    <embed src='/hidden.png' style='display:none'><embed src='file:///tmp/private.png'>
                     <script>window.bad = true</script>"#),
                 "https://example.test/green.png" => ("image/png", PNG),
                 "https://example.test/blue.svg" => ("image/svg+xml", br##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="#1122ee"/></svg>"##),
@@ -3904,7 +3904,7 @@ mod object_tests {
         let mut parent = donnatella_html::parse(
             "<!doctype html><embed id=svg src=svg type=text/xml><embed id=xml src=xml type=image/svg+xml>
              <embed id=failed src=failed><embed id=plain src=plain>
-             <embed id=empty><embed src=hidden hidden><video><embed src=in-video></video>
+             <embed id=empty><embed src=hidden style=display:none><video><embed src=in-video></video>
              <object data=svg><embed src=in-loaded-object></object>
              <object data=unsupported><embed id=fallback src=svg></object>",
         );

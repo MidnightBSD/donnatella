@@ -150,8 +150,9 @@ progress, meter { display: inline-block; width: 10em; height: 1em; vertical-alig
 audio:not([controls]), source, track { display: none }
 audio { width: 300px; height: 32px }
 input[type=hidden] { display: none !important }
-[hidden]:not([hidden="until-found" i]) { display: none }
-[hidden="until-found" i] { content-visibility: hidden }
+[hidden]:not([hidden="until-found" i]):not(embed) { display: none }
+[hidden="until-found" i]:not(embed) { content-visibility: hidden }
+embed[hidden] { display: inline; width: 0; height: 0 }
 body { margin: 8px }
 h1 { font-size: 2em; font-weight: bold; margin-block: 0.67em }
 h2 { font-size: 1.5em; font-weight: bold; margin-block: 0.83em }

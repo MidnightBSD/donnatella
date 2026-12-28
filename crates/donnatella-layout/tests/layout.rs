@@ -3345,6 +3345,20 @@ fn object_preserves_fallback_children_and_embed_dimensions() {
 }
 
 #[test]
+fn hidden_embeds_default_to_zero_dimensions() {
+    let doc = donnatella_html::parse(
+        "<embed id='zero' src='first.png' hidden><embed id='shown' src='second.png' hidden>",
+    );
+    let css = "embed { display: block } #shown { width: 30px; height: 10px }";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    for (id, expected) in [("zero", (0.0, 0.0)), ("shown", (30.0, 10.0))] {
+        let element = doc.get_element_by_id(id).unwrap();
+        let embed = find(&tree.root, &|b| b.element == Some(element) && b.kind == BoxKind::Replaced).unwrap();
+        assert_eq!((embed.width, embed.height), expected);
+    }
+}
+
+#[test]
 fn only_successfully_loaded_objects_replace_their_fallback() {
     use std::collections::{HashMap, HashSet};
     let doc = donnatella_html::parse(

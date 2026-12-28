@@ -2071,7 +2071,7 @@ mod tests {
                 "https://example.test/document" => ("text/html", br#"
                     <!doctype html><body>
                     <embed id=preview src=/first.svg onload="loaded(this)">
-                    <embed src=/hidden.svg hidden><embed src="file:///tmp/nested-embed-forbidden.svg">
+                    <embed src=/hidden.svg style="display:none"><embed src="file:///tmp/nested-embed-forbidden.svg">
                     <script>
                     const events = [];
                     function loaded(embed) {
