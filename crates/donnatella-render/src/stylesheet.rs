@@ -170,7 +170,7 @@ pub fn collect_author_css(
         if doc.stylesheet_disabled_override(node) == Some(true) {
             continue;
         }
-        let media = doc.get_attribute(node, "media").unwrap_or_default();
+        let media = doc.stylesheet_media(node);
         if doc.stylesheet_disabled_for_set(node, preferred)
             || !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
         {

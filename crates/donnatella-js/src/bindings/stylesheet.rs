@@ -43,6 +43,8 @@ struct Sheet {
     css: String,
     origin_clean: bool,
     title: Option<String>,
+    initial_media: String,
+    media: GcRefCell<Option<JsObject>>,
     rules: GcRefCell<Option<JsObject>>,
 }
 
@@ -104,6 +106,7 @@ fn interface(name: &str, parent: Option<JsObject>, ctx: &mut Context) -> JsResul
 }
 
 pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
+    super::media_list::install(ctx)?;
     let base = interface("StyleSheet", None, ctx)?;
     let sheet = interface("CSSStyleSheet", Some(base.clone()), ctx)?;
     let sheets = interface("StyleSheetList", None, ctx)?;
@@ -133,6 +136,12 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     )?;
     getter(&base, "title", sheet_title, ctx)?;
     getter(&base, "ownerNode", sheet_owner, ctx)?;
+    let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(sheet_media))
+        .name(js_string!("get media")).build();
+    let set = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(set_sheet_media))
+        .name(js_string!("set media")).length(1).build();
+    super::define_accessor(&base, "media", get.into(), Some(set.into()), ctx)?;
+
     getter(
         &base,
         "parentStyleSheet",
@@ -350,6 +359,52 @@ fn sheet_title(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsVa
     ))
 }
 
+fn sheet_media(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let object = sheet_object(this)?;
+    let borrowed = object.borrow();
+    let sheet = borrowed.data();
+    if let Some(media) = sheet.media.borrow().clone() {
+        return Ok(media.into());
+    }
+    let host = document_host(&sheet.document);
+    let text = if sheet.current(&host) {
+        host.doc.borrow().stylesheet_media(sheet.node).to_owned()
+    } else {
+        sheet.initial_media.clone()
+    };
+    drop(borrowed);
+    let media = super::in_document_realm(&host, ctx, |ctx| {
+        super::media_list::create(this.as_object().expect("CSSStyleSheet"), text, ctx)
+    })?;
+    *object.borrow().data().media.borrow_mut() = Some(media.clone());
+    Ok(media.into())
+}
+
+fn set_sheet_media(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let media = sheet_media(this, &[], ctx)?.as_object().expect("sheet MediaList");
+    media.set(js_string!("mediaText"), args.first().cloned().unwrap_or_default(), true, ctx)?;
+    Ok(JsValue::undefined())
+}
+
+pub(super) fn associated_media_text(owner: &JsObject) -> Option<String> {
+    let sheet = owner.downcast_ref::<Sheet>().expect("media owner");
+    let host = document_host(&sheet.document);
+    if !sheet.current(&host) {
+        return None;
+    }
+    let text = host.doc.borrow().stylesheet_media(sheet.node).to_owned();
+    Some(text)
+}
+
+pub(super) fn set_associated_media_text(owner: &JsObject, text: String) {
+    let sheet = owner.downcast_ref::<Sheet>().expect("media owner");
+    let host = document_host(&sheet.document);
+    if sheet.current(&host) {
+        host.doc.borrow_mut().set_stylesheet_media(sheet.node, text);
+        host.mark_dirty();
+    }
+}
+
 fn sheet_disabled(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<JsValue> {
     let object = sheet_object(this)?;
     let borrowed = object.borrow();
@@ -398,7 +453,7 @@ fn associated_sheet(
     source: AuthorSheet,
     ctx: &mut Context,
 ) -> JsResult2<Option<JsObject>> {
-    let (revision, title, disabled) = {
+    let (revision, title, disabled, initial_media) = {
         let doc = host.doc.borrow();
         let title = doc
             .content_attribute(node, "title")
@@ -408,6 +463,7 @@ fn associated_sheet(
             doc.stylesheet_revision(node),
             title,
             doc.has_attribute(node, "disabled"),
+            doc.stylesheet_media(node).to_owned(),
         )
     };
     let data = document
@@ -453,6 +509,8 @@ fn associated_sheet(
             css,
             origin_clean,
             title,
+            initial_media,
+            media: GcRefCell::default(),
             rules: GcRefCell::default(),
         },
     );

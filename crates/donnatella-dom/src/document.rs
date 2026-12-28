@@ -68,6 +68,7 @@ pub struct Document {
     stylesheet_rule_overrides: BTreeMap<NodeId, String>,
     track_stylesheet_associations: bool,
     preferred_stylesheet_set: std::sync::OnceLock<String>,
+    stylesheet_media_overrides: BTreeMap<NodeId, String>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
@@ -154,6 +155,7 @@ impl Document {
             stylesheet_rule_overrides: BTreeMap::new(),
             track_stylesheet_associations: false,
             preferred_stylesheet_set: std::sync::OnceLock::new(),
+            stylesheet_media_overrides: BTreeMap::new(),
             frame_connections: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
@@ -315,6 +317,7 @@ impl Document {
         if let Some(revision) = self.stylesheet_revisions.get_mut(&node) {
             *revision = revision.wrapping_add(1);
             self.stylesheet_disabled_overrides.remove(&node);
+            self.stylesheet_media_overrides.remove(&node);
         }
     }
 
@@ -345,6 +348,18 @@ impl Document {
                 self.record_preferred_stylesheet(title);
             }
         }
+    }
+
+    /// The query text currently used by an associated stylesheet.
+    pub fn stylesheet_media(&self, node: NodeId) -> &str {
+        self.stylesheet_media_overrides.get(&node).map(String::as_str)
+            .or_else(|| self.content_attribute(node, "media"))
+            .unwrap_or_default()
+    }
+
+    /// CSSOM updates the sheet's media queries without changing its owner's attribute.
+    pub fn set_stylesheet_media(&mut self, node: NodeId, text: String) {
+        self.stylesheet_media_overrides.insert(node, text);
     }
 
     fn stylesheet_text_changed(&mut self, parent: NodeId, child: NodeId) {
@@ -1142,6 +1157,7 @@ impl Document {
                 self.embedded_resource_revisions.insert(mapped, revision);
             }
             source.stylesheet_rule_overrides.remove(&id);
+            source.stylesheet_media_overrides.remove(&id);
             if let Some(revision) = source.stylesheet_revisions.remove(&id) {
                 self.stylesheet_revisions.insert(mapped, revision);
             }
@@ -1380,6 +1396,9 @@ impl Document {
         {
             self.refresh_numeric_range_value(id);
         }
+        if name_lc == "media" {
+            self.stylesheet_media_overrides.remove(&id);
+        }
         if matches!(name_lc, "type" | "href" | "rel" | "crossorigin") {
             self.bump_stylesheet_revision(id);
         }
@@ -1450,6 +1469,9 @@ impl Document {
                     self.embedded_resource_attribute_changed(id, &removed.name);
                     if removed.name == "disabled" && self.is_html_element(id, "link") {
                         self.explicitly_enabled_stylesheet_links.insert(id);
+                    }
+                    if removed.name == "media" {
+                        self.stylesheet_media_overrides.remove(&id);
                     }
                     if matches!(removed.name.as_str(), "type" | "href" | "rel" | "crossorigin") {
                         self.bump_stylesheet_revision(id);

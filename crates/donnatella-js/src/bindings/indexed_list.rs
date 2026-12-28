@@ -54,7 +54,7 @@ pub(super) fn target(value: &JsValue, ctx: &mut Context) -> JsResult<Option<JsOb
 
 pub(super) fn set_indices(
     target: &JsObject,
-    values: &[JsObject],
+    values: &[impl Clone + Into<JsValue>],
     old_len: usize,
     ctx: &mut Context,
 ) -> JsResult<()> {

@@ -20,6 +20,8 @@ pub mod counters;
 mod borders;
 mod lists;
 pub mod logical;
+mod media_query;
+pub use media_query::serialize_media_queries;
 mod color_input;
 mod color_space;
 pub use color_input::{color_input_attribute_changed, color_input_color, color_input_value, sanitize_color_input_value, serialize_color_input};

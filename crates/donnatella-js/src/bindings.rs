@@ -15,6 +15,7 @@ mod validation;
 pub(crate) mod file_list;
 mod indexed_list;
 mod stylesheet;
+mod media_list;
 mod data_transfer;
 mod textarea;
 mod script_element;

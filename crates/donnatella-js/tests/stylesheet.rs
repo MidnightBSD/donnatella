@@ -108,7 +108,9 @@ fn linked_stylesheet_rules_require_verified_origin() {
 
 #[test]
 fn cssom_rule_edits_preserve_identity_and_change_rendering() {
-    let doc = donnatella_html::parse("<style id=s>p { color: red; } div { color: blue; }</style><p id=p>text</p>");
+    let doc = donnatella_html::parse(
+        "<style id=s>p { color: red; } div { color: blue; }</style><p id=p>text</p>",
+    );
     let mut engine = JsEngine::new(doc).unwrap();
     engine.eval(r#"
         const owner = document.getElementById('s'), sheet = owner.sheet, list = sheet.cssRules;
@@ -136,5 +138,60 @@ fn cssom_rule_edits_preserve_identity_and_change_rendering() {
         owner.textContent = 'p { color: blue; }';
         if (getComputedStyle(document.getElementById('p')).color !== 'rgb(0, 0, 255)')
             throw Error('owner replacement must clear CSSOM override');
+    "#).unwrap();
+}
+
+#[test]
+fn associated_media_list_updates_cascade_and_follows_attribute_changes() {
+    let mut engine = JsEngine::new(donnatella_html::parse(
+        "<style>p { color: blue; }</style><style id=owner media='print'>p { color: red; }</style>
+         <p id=text>content</p>",
+    ))
+    .unwrap();
+    engine.eval(r#"
+        const owner = document.getElementById('owner');
+        const sheet = owner.sheet;
+        const media = sheet.media;
+        const color = () => getComputedStyle(document.getElementById('text')).color;
+        if (!(media instanceof MediaList) || media !== sheet.media ||
+            media.mediaText !== 'print' || media.length !== 1 || media[0] !== 'print' ||
+            media.item(1) !== null || color() !== 'rgb(0, 0, 255)')
+            throw Error('initial media and cascade');
+
+        media.appendMedium(' SCREEN and (min-WIDTH:5px) ');
+        media.appendMedium('print');
+        if (media.toString() !== 'print, screen and (min-width: 5px)' ||
+            media.item(1) !== 'screen and (min-width: 5px)' || !(1 in media) ||
+            Reflect.ownKeys(media).join(',') !== '0,1' ||
+            owner.media !== 'print' || color() !== 'rgb(255, 0, 0)')
+            throw Error('append normalized media and update cascade');
+
+        media.deleteMedium('PRINT');
+        media.appendMedium('invalid$');
+        media.appendMedium('screen, print');
+        if (media.mediaText !== 'screen and (min-width: 5px), not all')
+            throw Error('delete, invalid query or list argument');
+        try { media.deleteMedium('print'); throw Error('missing NotFoundError'); }
+        catch (error) { if (error.name !== 'NotFoundError') throw error; }
+
+        owner.setAttribute('media', ' PRINT ');
+        if (sheet.media !== media || media[0] !== 'print' || media[1] !== undefined ||
+            color() !== 'rgb(0, 0, 255)')
+            throw Error('owner media replaces CSSOM queries');
+        owner.removeAttribute('media');
+        if (media.length !== 0 || color() !== 'rgb(255, 0, 0)')
+            throw Error('removed owner media');
+
+        sheet.media = 'print';
+        if (media.mediaText !== 'print' || owner.hasAttribute('media') || color() !== 'rgb(0, 0, 255)')
+            throw Error('forwarded StyleSheet.media assignment');
+        media.mediaText = null;
+        if (media.toString() !== '' || color() !== 'rgb(255, 0, 0)')
+            throw Error('null string value');
+        media.mediaText = 'print';
+        owner.remove();
+        document.head.appendChild(owner);
+        if (owner.sheet === sheet || owner.sheet.media.mediaText !== '' || media.mediaText !== 'print')
+            throw Error('sheet media override survived reassociation');
     "#).unwrap();
 }

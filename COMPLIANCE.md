@@ -1006,7 +1006,11 @@ the rendered cascade without changing the owner element's text. Unverified
 linked responses throw `SecurityError` for rule access and mutations. The
 origin check accounts for every HTTP redirect hop. CSS rule parsing uses the
 engine's current CSS parser, with incomplete selector and at-rule validation.
-Imported sheet objects, full `MediaList` support, shadow-root sheet lists,
+`StyleSheet.media` exposes a stable `MediaList`. Setting its query text or
+adding and deleting queries updates the cascade without rewriting the owner
+attribute. Changes to the owner attribute replace the query list. The five
+cases in pinned `MediaList2.xhtml` passed with the headless assertion shim.
+Rule-level media lists, imported sheet objects, shadow-root sheet lists,
 CORS stylesheet requests, and constructed sheets remain open.
 [CSSOM stylesheet interfaces](https://drafts.csswg.org/cssom/#the-cssstylesheet-interface).
 
