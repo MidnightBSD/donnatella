@@ -1269,6 +1269,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_child_initial_fragment_activates_only_the_referenced_object() {
+        let html = r#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">
+            <object declare id=target data=/instance></object>
+            <object declare id=dormant data=/unexpected></object>"#;
+        let xhtml = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"
+            "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+            <html xmlns="http://www.w3.org/1999/xhtml"><body>
+              <object declare="declare" id="target" data="/instance"></object>
+              <object declare="declare" id="dormant" data="/unexpected"></object>
+            </body></html>"#;
+        for (mime, markup) in [("text/html", html), ("application/xhtml+xml", xhtml)] {
+            let instance = "https://example.test/instance";
+            let child_url = "https://example.test/child#target";
+            let fetches = Cell::new(0);
+            let fetch = |url: &str| {
+                let (content_type, body) = if url == child_url {
+                    (mime, markup)
+                } else {
+                    assert_eq!(url, instance);
+                    fetches.set(fetches.get() + 1);
+                    ("text/html", "<p>Instantiated</p>")
+                };
+                Some(EmbeddedResponse {
+                    url: url.into(),
+                    content_type: content_type.into(),
+                    body: body.as_bytes().to_vec(),
+                    refresh_header: None,
+                    default_style: None,
+                })
+            };
+            let mut children = ChildDocuments::default();
+            let snapshot = children.render(
+                1, 0, Source::Url(child_url), "https://example.test/",
+                None, ScriptSettings::for_frame(true, None), [320, 180],
+                (None, None), &fetch, &|_| None,
+            ).expect("legacy child renders");
+            let requested = snapshot.document.get_element_by_id("target").unwrap();
+            let dormant = snapshot.document.get_element_by_id("dormant").unwrap();
+            assert!(!snapshot.document.is_dormant_object_declaration(requested));
+            assert!(snapshot.document.is_dormant_object_declaration(dormant));
+            assert_eq!(snapshot.nested.get(&requested).map(|child| child.url.as_str()), Some(instance));
+            assert_eq!(fetches.get(), 1);
+        }
+    }
+
+    #[test]
     fn nested_embed_retargeting_completes_before_the_containing_window_load() {
         let fetch = |url: &str| {
             let (content_type, body) = match url {

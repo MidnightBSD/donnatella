@@ -2751,8 +2751,12 @@ Isolated GTK tests verified dormant and canceled links, direct fragment
 navigation, inline image and document activation, retry and fallback, and
 eager loading in HTML5. In
 both HTML 4 and XHTML, a repeated reference ran the child's scripts in a
-fresh document while the HTML response was fetched once. `standby` text and
-references from plugin `param` elements remain open.
+fresh document while the HTML response was fetched once. A child document
+opened at a legacy object fragment also activates the referenced declaration.
+A runtime test and an isolated GTK render for each of HTML 4 and XHTML
+verified activation and confirmed that the sibling declaration was never
+requested. Same-document activation in child contexts, `standby` text,
+and references from plugin `param` elements remain open.
 
 In top-level HTML 4 and XHTML documents, an image-backed object can use a
 same-document `usemap` fragment. Pointer hit testing, link previews and

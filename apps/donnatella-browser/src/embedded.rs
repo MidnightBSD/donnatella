@@ -413,6 +413,7 @@ fn finish_embedded_document(
     doc.container_frame_margin_height = margin_height.map(str::to_owned);
     let document_url = document_url.to_owned();
     doc.set_url(Some(document_url.clone()));
+    crate::fragment::activate_declared_object(&mut doc, &document_url);
     if inherited_base != document_url {
         doc.inherited_base_url = Some(inherited_base.to_owned());
     }
