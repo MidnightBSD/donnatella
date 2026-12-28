@@ -3088,7 +3088,12 @@ embed, including `input` and `change` events and the submitted values.
 GTK also verified that replacing the embed or object source while a
 chooser was open discarded its color or file selection. A retained-route
 test verified that both callbacks reject an obsolete source revision.
-Other navigation targets, other native pickers, non-document navigation
+Native date, month, week, time, and local date-time pickers also use the
+leaf control's anchor and state. GTK tests verified date selection in an
+object, time selection in an embed, and rejection after replacing the
+embed source. Runtime checks cover invalid values and callbacks after
+disabling the control or changing its type.
+Other navigation targets, nested datalist suggestions, non-document navigation
 destinations, per-entry scroll restoration, network reload, Blob URLs,
 and obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).

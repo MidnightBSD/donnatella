@@ -206,6 +206,13 @@ fn take_picker(effect: &mut Effect) -> Option<NestedPicker> {
             accept: accept.take(),
             multiple: *multiple,
         }),
+        Effect::Control(ControlAction::TemporalPicker { node, kind, value }) => {
+            Some(NestedPicker::Temporal {
+                node: *node,
+                kind: *kind,
+                value: std::mem::take(value),
+            })
+        }
         _ => None,
     }
 }
@@ -283,6 +290,8 @@ mod tests {
                         onchange="document.body.setAttribute('data-color',this.value)">
                     <input id=upload type=file accept=.txt style="position:absolute;top:110px"
                         onchange="document.body.setAttribute('data-file',this.files[0].name+'|'+this.files[0].size)">
+                    <input id=when type=date value=2025-02-10 style="position:absolute;top:140px"
+                        onchange="document.body.setAttribute('data-temporal',this.value)">
                     <script>
                     const slider = document.getElementById('slider');
                     let events = '';
@@ -330,6 +339,7 @@ mod tests {
         let select = leaf.document.get_element_by_id("picker").unwrap();
         let swatch = leaf.document.get_element_by_id("swatch").unwrap();
         let upload = leaf.document.get_element_by_id("upload").unwrap();
+        let when = leaf.document.get_element_by_id("when").unwrap();
         let disabled = leaf.document.get_element_by_id("disabled").unwrap();
         let chosen = leaf.document.get_element_by_id("chosen").unwrap();
         let slider = leaf.document.get_element_by_id("slider").unwrap();
@@ -550,6 +560,105 @@ mod tests {
                 .unwrap()
                 .dirty
         );
+        use donnatella_dom::TemporalInputKind::{Date, Time};
+        let picker = children
+            .interact_nested(&target, click_control(when), Instant::now(), &mut engine)
+            .unwrap()
+            .picker;
+        assert!(
+            matches!(picker, Some(NestedPicker::Temporal { node, kind: Date, ref value })
+            if node == when && value == "2025-02-10")
+        );
+        let set_temporal = |kind, value: &str| Action::Temporal {
+            node: when,
+            kind,
+            value: value.into(),
+        };
+        assert!(
+            !children
+                .interact_nested(
+                    &target,
+                    set_temporal(Date, "invalid"),
+                    Instant::now(),
+                    &mut engine
+                )
+                .unwrap()
+                .dirty
+        );
+        assert!(
+            children
+                .interact_nested(
+                    &target,
+                    set_temporal(Date, "2025-03-12"),
+                    Instant::now(),
+                    &mut engine
+                )
+                .unwrap()
+                .dirty
+        );
+        let set_attribute = |children: &mut ChildDocuments, engine: &mut JsEngine, name, value| {
+            children
+                .slots
+                .get_mut(&frame)
+                .unwrap()
+                .embedded_objects
+                .slots
+                .get_mut(&object)
+                .unwrap()
+                .embedded_objects
+                .slots
+                .get_mut(&embed)
+                .unwrap()
+                .document
+                .with_engine(Some(engine), |engine| {
+                    let mut doc = engine.host.doc.borrow_mut();
+                    match value {
+                        Some(value) => {
+                            doc.set_attribute(when, name, value);
+                        }
+                        None => {
+                            doc.remove_attribute(when, name);
+                        }
+                    }
+                })
+                .unwrap();
+        };
+        set_attribute(&mut children, &mut engine, "disabled", Some(""));
+        assert!(
+            !children
+                .interact_nested(
+                    &target,
+                    set_temporal(Date, "2025-03-13"),
+                    Instant::now(),
+                    &mut engine
+                )
+                .unwrap()
+                .dirty
+        );
+        set_attribute(&mut children, &mut engine, "disabled", None);
+        set_attribute(&mut children, &mut engine, "type", Some("time"));
+        assert!(
+            !children
+                .interact_nested(
+                    &target,
+                    set_temporal(Date, "09:16"),
+                    Instant::now(),
+                    &mut engine
+                )
+                .unwrap()
+                .dirty
+        );
+        assert!(
+            children
+                .interact_nested(
+                    &target,
+                    set_temporal(Time, "09:17"),
+                    Instant::now(),
+                    &mut engine
+                )
+                .unwrap()
+                .dirty
+        );
         let outer = children.slots.get_mut(&frame).unwrap();
         let middle = outer.embedded_objects.slots.get_mut(&object).unwrap();
         let leaf = middle.embedded_objects.slots.get_mut(&embed).unwrap();
@@ -568,6 +677,7 @@ mod tests {
                 let body = doc.get_elements_by_tag_name("body")[0];
                 assert_eq!(doc.content_attribute(body, "data-color"), Some("#123456"));
                 assert_eq!(doc.content_attribute(body, "data-file"), Some("leaf.txt|4"));
+                assert_eq!(doc.content_attribute(body, "data-temporal"), Some("09:17"));
                 assert_eq!(&*doc.selected_files(upload)[0].bytes, b"leaf");
             })
             .unwrap();
@@ -607,6 +717,14 @@ mod tests {
             .is_none());
         assert!(children
             .interact_nested(&target, set_files(), Instant::now(), &mut engine)
+            .is_none());
+        assert!(children
+            .interact_nested(
+                &target,
+                set_temporal(Time, "09:18"),
+                Instant::now(),
+                &mut engine
+            )
             .is_none());
         assert!(children
             .interact_nested(

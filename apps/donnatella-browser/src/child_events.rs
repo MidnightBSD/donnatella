@@ -40,6 +40,7 @@ pub(crate) enum NestedPicker {
     Select { node: NodeId, choices: Vec<crate::forms::SelectOption>, multiple: bool },
     Color { node: NodeId, color: donnatella_css::Color, alpha: bool },
     Files { node: NodeId, accept: Option<String>, multiple: bool },
+    Temporal { node: NodeId, kind: TemporalInputKind, value: String },
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +48,7 @@ pub(crate) enum PickerControl {
     Select { node: NodeId, multiple: bool },
     Color { node: NodeId, alpha: bool },
     Files { node: NodeId, multiple: bool },
+    Temporal { node: NodeId, kind: TemporalInputKind },
 }
 
 impl NestedPicker {
@@ -55,6 +57,7 @@ impl NestedPicker {
             Self::Select { node, multiple, .. } => PickerControl::Select { node, multiple },
             Self::Color { node, alpha, .. } => PickerControl::Color { node, alpha },
             Self::Files { node, multiple, .. } => PickerControl::Files { node, multiple },
+            Self::Temporal { node, kind, .. } => PickerControl::Temporal { node, kind },
         }
     }
 }
@@ -62,7 +65,8 @@ impl NestedPicker {
 impl PickerControl {
     pub(crate) fn is_current(self, doc: &Document) -> bool {
         let node = match self {
-            Self::Select { node, .. } | Self::Color { node, .. } | Self::Files { node, .. } => node,
+            Self::Select { node, .. } | Self::Color { node, .. }
+            | Self::Files { node, .. } | Self::Temporal { node, .. } => node,
         };
         interactive(doc, node) && !is_disabled(doc, node) && match self {
             Self::Select { multiple, .. } => doc.is_html_element(node, "select")
@@ -71,6 +75,8 @@ impl PickerControl {
                 && doc.has_attribute(node, "alpha") == alpha,
             Self::Files { multiple, .. } => doc.is_input_type(node, "file")
                 && doc.has_attribute(node, "multiple") == multiple,
+            Self::Temporal { kind, .. } => doc.temporal_input_kind(node) == Some(kind)
+                && crate::form_state::temporal_picker_allowed(doc, node),
         }
     }
 }
@@ -253,7 +259,7 @@ impl State {
             }
             Action::Temporal { node, kind, value } => {
                 let mut doc = engine.host.doc.borrow().clone();
-                if doc.temporal_input_kind(node) == Some(kind)
+                if (PickerControl::Temporal { node, kind }).is_current(&doc)
                     && self.forms.choose_temporal_value(&mut doc, node, value) == Some(true)
                 {
                     Effect::Control(ControlAction::Refresh)

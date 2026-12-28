@@ -5370,7 +5370,7 @@ fn record_nested_focus(
 
 fn with_nested_picker<R>(
     page: &Rc<RefCell<PageState>>, navigation: u64, target: &child_events::NestedTarget,
-    control: child_events::PickerControl, action: impl FnOnce(&frames::FrameContent) -> R,
+    control: child_events::PickerControl, action: impl FnOnce(&frames::FrameContent, &Document) -> R,
 ) -> Option<R> {
     let source = target.outer.source;
     let owner = source.node();
@@ -5388,7 +5388,7 @@ fn with_nested_picker<R>(
     }
     let (leaf, _) = frame.live_leaf_at(&target.path, None)?;
     let doc = &leaf.document;
-    control.is_current(doc).then(|| action(frame))
+    control.is_current(doc).then(|| action(frame, doc))
 }
 
 fn show_nested_picker(
@@ -5398,22 +5398,30 @@ fn show_nested_picker(
     use child_events::{Action, NestedPicker};
 
     let control = picker.control();
-    let Some(anchor) = with_nested_picker(&tab.page, navigation, &target, control, |frame| {
+    let Some(anchor) = with_nested_picker(&tab.page, navigation, &target, control, |frame, _| {
         match &picker {
-            NestedPicker::Select { node, .. } => frame.live_control_anchor(&target.path, *node),
+            NestedPicker::Select { node, .. } | NestedPicker::Temporal { node, .. } => {
+                frame.live_control_anchor(&target.path, *node)
+            }
             _ => None,
         }
     }) else { return; };
     let page = Rc::downgrade(&tab.page);
     let status = status.clone();
     let dispatch = move |result: Result<Action, String>| {
-        let Some(page) = page.upgrade() else { return; };
-        if with_nested_picker(&page, navigation, &target, control, |_| ()).is_some() {
-            match result {
-                Ok(action) => { send_nested_input(&page, target.clone(), action, None); }
-                Err(message) => status.set_label(&message),
+        let Some(page) = page.upgrade() else { return true; };
+        let Some(valid) = with_nested_picker(&page, navigation, &target, control, |_, doc| {
+            match &result {
+                Ok(Action::Temporal { node, value, .. }) => doc.normalize_temporal_input_value(*node, value).is_some(),
+                _ => true,
             }
+        }) else { return true; };
+        if !valid { return false; }
+        match result {
+            Ok(action) => { send_nested_input(&page, target.clone(), action, None); }
+            Err(message) => status.set_label(&message),
         }
+        true
     };
     match picker {
         NestedPicker::Select { node, choices, multiple } => {
@@ -5430,6 +5438,12 @@ fn show_nested_picker(
         NestedPicker::Files { node, accept, multiple } => {
             form_widgets::choose_files(&tab.webview, multiple, accept.as_deref(), move |result| {
                 dispatch(result.map(|files| Action::Files { node, files: Arc::from(files) }));
+            });
+        }
+        NestedPicker::Temporal { node, kind, value } => {
+            let Some([x, y]) = anchor else { return; };
+            form_widgets::show_temporal_picker(&tab.webview, x, y, kind, &value, move |value| {
+                dispatch(Ok(Action::Temporal { node, kind, value }))
             });
         }
     }
