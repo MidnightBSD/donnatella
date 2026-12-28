@@ -42,6 +42,8 @@ mod nested_iframes;
 mod image_map;
 mod lazy_images;
 mod link_focus;
+mod accessibility;
+mod gauge_accessibility;
 mod table_accessibility;
 mod tab_history;
 mod history_regions;
@@ -147,6 +149,7 @@ enum InboxMsg {
         pixels: Vec<u8>,
         blink_pixels: Option<Vec<u8>>,
         tables: Vec<table_accessibility::Table>,
+        gauges: Vec<gauge_accessibility::Gauge>,
         width: i32,
         height: i32,
         title: String,
@@ -861,6 +864,7 @@ fn build_ui(app: &Application) {
                             #[cfg(feature = "media")]
                             tab.webview.clear_media();
                             tab.webview.set_accessible_tables(Vec::new());
+                            tab.webview.set_accessible_gauges(Vec::new());
                             if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                                 if url_entry.text() == requested_url {
                                     url_entry.set_text(&url);
@@ -1351,6 +1355,7 @@ fn build_ui(app: &Application) {
                         pixels,
                         blink_pixels,
                         tables,
+                        gauges,
                         width,
                         height,
                         title,
@@ -1388,6 +1393,7 @@ fn build_ui(app: &Application) {
                                 }
                             }
                             tab.webview.set_accessible_tables(tables);
+                            tab.webview.set_accessible_gauges(gauges);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
                             {
                                 let page = tab.page.borrow();
@@ -3357,6 +3363,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let title = doc.document_title();
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         let tables = table_accessibility::tables(&doc, &tree);
+        let gauges = gauge_accessibility::gauges(&doc, &tree);
         let disclosure_states = forms.disclosure_states(&doc);
         let candidates = icon_navigation.map(|navigation| {
             (navigation, favicon::candidates(&doc, width, viewport.height, dpr))
@@ -3397,6 +3404,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             pixels,
             blink_pixels,
             tables,
+            gauges,
             width: w,
             height,
             title,
@@ -3742,7 +3750,7 @@ fn render_frameset(
     *tree_slot.lock().unwrap() = None;
     inbox().lock().unwrap().push(InboxMsg::Rendered {
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels),
-        tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
+        tables: Vec::new(), gauges: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
         script_values: Vec::new(), deferred_images: Vec::new(), deferred_iframes: Vec::new(), scrollports: HashMap::new(), viewport_scroll: None,
         style_sets: page_styles::StyleSets::current(engine),
     });

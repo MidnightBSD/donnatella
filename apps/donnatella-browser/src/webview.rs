@@ -2,8 +2,10 @@
 //! (fetch -> parse -> CSS -> JS -> layout -> cairo/pango render) and paints
 //! the resulting surface.
 
+use crate::gauge_accessibility::{Gauge, GaugeWidget};
 use crate::table_accessibility::{Table, TableWidget};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -106,6 +108,7 @@ pub struct WebViewImp {
     pub(crate) media: RefCell<crate::media::MediaView>,
     table_models: RefCell<Vec<Table>>,
     table_widgets: RefCell<Vec<TableWidget>>,
+    gauge_widgets: RefCell<Vec<GaugeWidget>>,
     pub content_height: Cell<i32>,
     /// natural content width (may exceed the visible viewport → horizontal
     /// scrollbar)
@@ -129,6 +132,7 @@ impl Default for WebViewImp {
             media: RefCell::default(),
             table_models: RefCell::default(),
             table_widgets: RefCell::default(),
+            gauge_widgets: RefCell::default(),
             content_height: Cell::new(0),
             content_width: Cell::new(0),
             page: RefCell::new(None),
@@ -157,6 +161,9 @@ mod imp {
             for table in self.table_widgets.take() {
                 table.unparent();
             }
+            for gauge in self.gauge_widgets.take() {
+                gauge.widget.unparent();
+            }
         }
     }
 
@@ -181,6 +188,9 @@ mod imp {
             self.parent_size_allocate(width, height, baseline);
             for table in self.table_widgets.borrow().iter() {
                 table.allocate();
+            }
+            for gauge in self.gauge_widgets.borrow().iter() {
+                gauge.allocate();
             }
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
@@ -344,6 +354,30 @@ impl WebView {
             widgets.push(widget);
         }
         imp.table_models.replace(tables);
+        self.queue_allocate();
+    }
+
+    pub(crate) fn set_accessible_gauges(&self, gauges: Vec<Gauge>) {
+        let mut widgets = self.imp().gauge_widgets.borrow_mut();
+        if widgets.iter().map(|widget| &widget.model).eq(&gauges) { return; }
+        let reordered = !widgets.iter().map(|widget| widget.model.node).eq(gauges.iter().map(|gauge| gauge.node));
+        let mut old: HashMap<_, _> = std::mem::take(&mut *widgets).into_iter()
+            .map(|widget| (widget.model.node, widget)).collect();
+        for model in gauges {
+            let widget = if let Some(mut widget) = old.remove(&model.node) {
+                widget.update(model);
+                widget
+            } else {
+                GaugeWidget::new(model)
+            };
+            if reordered {
+                widget.widget.insert_before(self, None::<&gtk4::Widget>);
+            }
+            widgets.push(widget);
+        }
+        for widget in old.into_values() {
+            widget.widget.unparent();
+        }
         self.queue_allocate();
     }
 

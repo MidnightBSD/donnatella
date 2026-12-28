@@ -101,7 +101,8 @@ or test-run logs; git history and commit messages hold those.
 ### Forms-related display elements
 
 - `output` (value/defaultValue/reset, `htmlFor`, `labels`); native reset works from reconstructed page state.
-- `progress`/`meter` with `appearance: none`; indeterminate is static; **no GTK accessibility widgets**.
+- `progress` and `meter` honor `appearance: none`. Indeterminate progress renders a static indicator.
+- GTK exposes top-level `progress` and `meter` as read-only accessible ranges, including HTML labels, ARIA names and descriptions, and live value updates. Indeterminate progress omits the numeric GTK properties. The proxies are view children. Embedded gauge accessibility remains open.
 - `datalist`, `optgroup` (with `legend`), `option`.
 - `fieldset`/`legend`: border gap, `align`, `justify-self`; HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Partial: flex/grid fieldsets, vertical writing, advanced overflow, positioned legend descendants (26/36 WPT static reftests).
 

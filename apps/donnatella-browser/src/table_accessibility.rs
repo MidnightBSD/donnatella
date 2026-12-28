@@ -2,29 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use donnatella_dom::{Document, Namespace, NodeId, NodeKind};
+use donnatella_dom::{Document, NodeId, NodeKind};
+use crate::accessibility::{Bounds, aria_hidden, aria_name, clean_text, html_name, label_text};
 use donnatella_layout::{BoxKind, BoxNode, BoxTree, Visibility};
 use gtk4::accessible::{Property, Relation};
 use gtk4::{Accessible, AccessibleRole, prelude::*};
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Bounds {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-impl From<&BoxNode> for Bounds {
-    fn from(node: &BoxNode) -> Self {
-        Self {
-            x: node.x,
-            y: node.y,
-            width: node.width,
-            height: node.height,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CellRole {
@@ -58,80 +40,6 @@ pub(crate) struct Table {
     description: String,
     rows: Vec<Row>,
     columns: usize,
-}
-
-fn html_name(doc: &Document, node: NodeId) -> Option<&str> {
-    if doc.element_namespace(node) == Some(&Namespace::Html) {
-        doc.element_name(node)
-    } else {
-        None
-    }
-}
-
-fn aria_hidden(doc: &Document, mut node: NodeId) -> bool {
-    loop {
-        if doc
-            .get_attribute(node, "aria-hidden")
-            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-        {
-            return true;
-        }
-        let Some(parent) = doc.parent(node) else {
-            return false;
-        };
-        node = parent;
-    }
-}
-
-fn clean_text(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('\0', "\u{fffd}")
-}
-
-fn label_text(doc: &Document, node: NodeId) -> String {
-    fn collect(doc: &Document, node: NodeId, output: &mut String) {
-        if matches!(
-            html_name(doc, node),
-            Some("table" | "script" | "style" | "template")
-        ) || doc.has_attribute(node, "hidden")
-            || doc
-                .get_attribute(node, "aria-hidden")
-                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-        {
-            return;
-        }
-        if let NodeKind::Text { data } | NodeKind::Cdata { data } = doc.kind(node) {
-            output.push_str(data);
-        } else {
-            for &child in doc.children(node) {
-                collect(doc, child, output);
-            }
-        }
-    }
-
-    let mut text = String::new();
-    collect(doc, node, &mut text);
-    clean_text(&text)
-}
-
-fn aria_name(doc: &Document, node: NodeId) -> Option<String> {
-    if let Some(labels) = doc.get_attribute(node, "aria-labelledby") {
-        let text = labels
-            .split_ascii_whitespace()
-            .filter_map(|id| doc.get_element_by_id(id))
-            .map(|id| label_text(doc, id))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !text.is_empty() {
-            return Some(text);
-        }
-    }
-    doc.get_attribute(node, "aria-label")
-        .map(clean_text)
-        .filter(|text| !text.is_empty())
 }
 
 pub(crate) fn tables(doc: &Document, tree: &BoxTree) -> Vec<Table> {
