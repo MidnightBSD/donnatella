@@ -161,10 +161,36 @@ pub(crate) fn fixup_focus(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()>
 
 pub(crate) fn visible_for_focus(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>, node: NodeId) -> bool {
     let Some(style) = styles.get(&node) else { return false };
-    !matches!(style.get("visibility"), Some("hidden" | "collapse"))
-        && style.get("display") != Some("contents")
+    if matches!(style.get("visibility"), Some("hidden" | "collapse")) {
+        return false;
+    }
+    if doc.is_html_element(node, "area") {
+        return area_has_visible_image(doc, styles, node);
+    }
+    style.get("display") != Some("contents")
         && std::iter::successors(Some(node), |&node| doc.flat_parent(node))
             .all(|node| styles.get(&node).and_then(|style| style.get("display")) != Some("none"))
+}
+
+// An image-map area owns a focusable shape on the image and has no CSS box.
+fn area_has_visible_image(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>, area: NodeId) -> bool {
+    let map = std::iter::successors(doc.parent(area), |&node| doc.parent(node))
+        .find(|&node| doc.is_html_element(node, "map"));
+    let Some(map) = map else { return false };
+    let Some(name) = doc.get_attribute(map, "name").filter(|name| !name.is_empty()) else { return false };
+    let root = doc.tree_root(map);
+    let first_map = doc.shadow_including_elements().into_iter().find(|&node| {
+        doc.is_html_element(node, "map") && doc.tree_root(node) == root && doc.get_attribute(node, "name") == Some(name)
+    });
+    if first_map != Some(map) {
+        return false;
+    }
+    let legacy = doc.legacy_html_compatibility || doc.content_type == Some("application/xhtml+xml");
+    styles.keys().copied().any(|image| {
+        (doc.is_html_element(image, "img") || legacy && doc.is_html_element(image, "object"))
+            && doc.get_attribute(image, "usemap").and_then(|value| value.strip_prefix('#')) == Some(name)
+            && doc.tree_root(image) == root && doc.focus_allowed(image) && visible_for_focus(doc, styles, image)
+    })
 }
 
 pub(crate) fn change_focus(

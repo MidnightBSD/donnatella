@@ -138,6 +138,9 @@ impl Document {
         self.is_legacy_xhtml_isindex(node)
             || self.element_namespace(node) == Some(&Namespace::Html) && match self.element_name(node) {
                 Some("button") => self.select_button_owner(node).is_none(),
+                Some("area") => self.has_attribute(node, "href")
+                    && (!self.has_attribute(node, "nohref")
+                        || !(self.legacy_html_compatibility || self.content_type == Some("application/xhtml+xml"))),
                 Some("input" | "select" | "textarea" | "iframe" | "dialog") => true,
                 Some("summary") => self.summary_details(node).is_some(),
                 Some("audio" | "video") => self.has_attribute(node, "controls"),

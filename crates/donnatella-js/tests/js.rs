@@ -5257,3 +5257,44 @@ fn custom_select_dropdown_dismisses_with_automatic_popovers_and_dialogs() {
         e.eval("dialog.close(); if (nested.matches(':open')) throw Error('closed dialog left picker open')").unwrap();
     }
 }
+
+#[test]
+fn image_map_area_can_focus_through_a_rendered_image_without_a_css_box() {
+    let mut e = engine_with(r##"
+        <img id=image usemap="#regions" width=40 height=30>
+        <map name=regions><area id=region href="#destination" shape=rect coords="0,0,40,30"></map>
+        <div id=host></div>
+    "##);
+    e.eval(r#"
+        const image = document.getElementById("image");
+        const region = document.getElementById("region");
+        if (getComputedStyle(region).display !== "none") throw Error("area has a CSS box");
+        region.focus();
+        if (document.activeElement !== region) throw Error("mapped area did not receive focus");
+        region.blur();
+        image.style.display = "none";
+        region.focus();
+        if (document.activeElement === region) throw Error("hidden image let its region focus");
+        image.style.display = "";
+        const shadow = document.getElementById("host").attachShadow({mode: "open"});
+        shadow.moveBefore(image, null);
+        region.focus();
+        if (document.activeElement === region) throw Error("image in another tree let its region focus");
+    "#).unwrap();
+}
+
+#[test]
+fn hidden_embed_cssom_preserves_zero_dimensions_and_author_overrides() {
+    let mut e = engine_with(r#"
+        <embed id=empty hidden>
+        <embed id=found hidden=until-found style="height:7px">
+    "#);
+    e.eval(r#"
+        const empty = getComputedStyle(document.getElementById("empty"));
+        const found = getComputedStyle(document.getElementById("found"));
+        if (empty.display !== "inline" || empty.width !== "0px" || empty.height !== "0px" ||
+            found.display !== "inline" || found.width !== "0px" || found.height !== "7px" ||
+            found.contentVisibility !== "visible")
+            throw Error("incorrect style for a hidden embed without a resource");
+    "#).unwrap();
+}

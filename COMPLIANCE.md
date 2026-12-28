@@ -250,7 +250,8 @@ Gaps:
 - Same-context scripted links and GET forms also work when triggered by timers. Nested links and forms can target the embedding context by its own non-reserved creation-time name, including POST. Unsandboxed nested links and GET/POST forms can navigate their immediate parent through `_parent` or the parent context’s creation-time name, including from timers. Unsandboxed links and GET/POST forms can target an existing live object or embed sibling by its creation-time name in the same containing document. Back and forward traversal restore the viewport offset of each live nested document history entry.
 - Navigation inside live nested objects and embeds can display supported raster images and plain text. Raster history entries retain the decoded response for traversal. The generated raster document places its image as a block at the viewport origin.
 - `URL.createObjectURL` and `revokeObjectURL` register and revoke local Blob or File data. Live `iframe`, `object`, and `embed` sources consume these URLs with the blob’s MIME type and the creator’s origin. Revocation and document unload prevent subsequent loads. At WPT revision `078ddfbdf`, all ten assertions in the frame, object, and embed `getSVGDocument()-content-type` fixtures pass in GTK.
-- Static iframe previews paint objects and embeds without scripts. The legacy `embed[hidden]` defaults to a zero-sized box, with dimensions overridable by author CSS.
+- `area`, `noembed` and `rp` are hidden by the default stylesheet. Mapped regions receive focus through their rendered images.
+- Static iframe previews paint objects and embeds without scripts. The legacy `embed[hidden]` defaults to zero dimensions, including in CSSOM when no resource produces a box. Author CSS can override the dimensions.
 - `object` and `embed` apply legacy `align`, `hspace` and `vspace` as overridable presentation hints. `object` also applies `border`.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
 - HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute. A nonempty legacy `classid` selects fallback for the unsupported implementation, including when `data` is present. HTML5 ignores `classid`.
@@ -281,6 +282,7 @@ Supported:
 - Top-level document: `controls` (play/pause, seek bar), `autoplay`, `preload`, `muted`, `loop`, `source` selection, multiple players, posters.
 - Script: `play()`, `pause()`, `load()` (stops playback), `canPlayType()`, `currentTime` seeking, `paused`, `duration`, `ended`, `readyState`, `seeking`, `seekable`, media events.
 - `object`/`embed` with an explicit audio or video MIME type play on click.
+- `source` and `track` have inline computed display by default. Their metadata remains outside the picture and media fallback layout.
 - WebVTT: tracks and cue/region APIs, CORS loading, positioning, regions (with scroll-up), ruby, `::cue` and `::cue-region` from document and file styles, `:past`/`:future`.
 
 Gaps:

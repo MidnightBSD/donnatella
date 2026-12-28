@@ -119,8 +119,8 @@ table[rules="groups" i] > :is(thead, tbody, tfoot) {
     border-block-style: solid;
     border-color: inherit;
 }
-head, title, script, style, meta, link, base, basefont, template, source, datalist, param { display: none }
-noframes { display: none }
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
+script, style, template, title { display: none }
 img[sizes="auto" i], img[sizes^="auto," i] {
     contain: size !important;
     contain-intrinsic-size: 300px 150px;
@@ -142,7 +142,6 @@ rt { display: ruby-text }
 rtc { display: ruby-text-container }
 rt, rtc { font-size: 50% }
 rtc rt { font-size: inherit }
-ruby rp { display: none }
 input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
 input[type=file i]::file-selector-button { padding: 2px 6px; margin-inline-end: 4px }
 textarea { padding: 3px; border: 1px solid #757575; white-space: pre-wrap }
@@ -155,12 +154,12 @@ option::checkmark { content: "✓"; display: inline-block }
 option:not(:checked)::checkmark { visibility: hidden }
 selectedcontent > option:not(:checked) { display: none }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
-audio:not([controls]), source, track { display: none }
+audio:not([controls]) { display: none }
 audio { width: 300px; height: 32px }
 input[type=hidden] { display: none !important }
 [hidden]:not([hidden="until-found" i]):not(embed) { display: none }
 [hidden="until-found" i]:not(embed) { content-visibility: hidden }
-embed[hidden] { display: inline; width: 0; height: 0 }
+embed[hidden] { display: inline; width: 0px; height: 0px }
 body { margin: 8px }
 h1 { font-size: 2em; font-weight: bold; margin-block: 0.67em }
 h2 { font-size: 1.5em; font-weight: bold; margin-block: 0.83em }

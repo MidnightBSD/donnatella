@@ -4082,6 +4082,13 @@ fn build_children_with(
                 if NEVER_RENDER.contains(&name.as_str()) || doc.is_dormant_object_declaration(child) {
                     continue;
                 }
+                // Resource metadata stays out of the picture/media fallback boxes.
+                if matches!(name.as_str(), "source" | "track") && doc.is_html_element(child, name)
+                    && (doc.is_html_element(node, "audio") || doc.is_html_element(node, "video")
+                        || name == "source" && doc.is_html_element(node, "picture"))
+                {
+                    continue;
+                }
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);

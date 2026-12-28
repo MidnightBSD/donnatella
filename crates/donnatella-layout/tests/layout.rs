@@ -3436,6 +3436,23 @@ fn hidden_embeds_default_to_zero_dimensions() {
 }
 
 #[test]
+fn media_and_picture_resource_metadata_stays_out_of_fallback_boxes() {
+    let doc = donnatella_html::parse(
+        "<picture><source id=picture-source><img id=image width=30 height=20></picture>
+         <video id=video controls width=40 height=30><source id=video-source><track id=track></video>",
+    );
+    let tree = build_and_layout(&doc, "source, track { display: block }", 400.0, &MockMetrics);
+    for id in ["picture-source", "video-source", "track"] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert!(find(&tree.root, &|b| b.element == Some(node)).is_none(), "{id}");
+    }
+    for id in ["image", "video"] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert!(find(&tree.root, &|b| b.element == Some(node)).is_some(), "{id}");
+    }
+}
+
+#[test]
 fn only_successfully_loaded_objects_replace_their_fallback() {
     use std::collections::{HashMap, HashSet};
     let doc = donnatella_html::parse(
