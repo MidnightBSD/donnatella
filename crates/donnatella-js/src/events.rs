@@ -141,7 +141,7 @@ pub(crate) fn dispatch_with_trust(
     for (name, method) in [
         ("preventDefault", NativeFunction::from_fn_ptr(|this, _, ctx| {
             if let Some(event) = this.as_object() {
-                if event.get(js_string!("cancelable"), ctx)?.to_boolean() {
+                if may_cancel(ctx, &event)? {
                     event.set(js_string!("defaultPrevented"), true, true, ctx)?;
                 }
             }
@@ -185,6 +185,38 @@ struct ActiveDispatch {
     path: Vec<PathMember>,
     current: usize,
     stop_immediately: bool,
+    /// The running listener may not cancel the event.
+    passive: bool,
+}
+
+/// Events made by `createEvent` that `initEvent` has not named yet.
+#[derive(Trace, Finalize, JsData)]
+struct Uninitialized(boa_engine::object::builtins::JsWeakMap);
+
+pub(crate) fn mark_uninitialized(ctx: &mut Context, event: &JsObject, uninitialized: bool) -> JsResult<()> {
+    if ctx.get_data::<Uninitialized>().is_none() {
+        let map = boa_engine::object::builtins::JsWeakMap::new(ctx);
+        ctx.insert_data(Uninitialized(map));
+    }
+    let map = ctx.get_data::<Uninitialized>().expect("just inserted").0.clone();
+    map.set(event, uninitialized.into(), ctx)?;
+    Ok(())
+}
+
+fn require_initialized(ctx: &mut Context, event: &JsObject) -> JsResult<()> {
+    let Some(map) = ctx.get_data::<Uninitialized>().map(|data| data.0.clone()) else { return Ok(()) };
+    if map.get(event, ctx)?.to_boolean() {
+        return Err(crate::dom_exception::new_error("InvalidStateError", "The event has not been initialized", ctx));
+    }
+    Ok(())
+}
+
+/// Whether `preventDefault` may cancel this event now.
+pub(crate) fn may_cancel(ctx: &mut Context, event: &JsObject) -> JsResult<bool> {
+    let passive = ctx.get_data::<ActiveEvents>().is_some_and(|active| {
+        active.0.borrow().iter().rev().find(|entry| &entry.event == event).is_some_and(|entry| entry.passive)
+    });
+    Ok(!passive && event.get(js_string!("cancelable"), ctx)?.to_boolean())
 }
 
 #[derive(Default, Trace, Finalize, JsData)]
@@ -438,6 +470,7 @@ pub(crate) fn dispatch_object(
     if is_dispatching(ctx, event) {
         return Err(crate::dom_exception::new_error("InvalidStateError", "Event is already being dispatched", ctx));
     }
+    require_initialized(ctx, event)?;
     let kind = event.get(js_string!("type"), ctx)?.to_string(ctx)?.to_std_string_escaped();
     let bubbles = event.get(js_string!("bubbles"), ctx)?.to_boolean();
     let composed = event.get(js_string!("composed"), ctx)?.to_boolean();
@@ -453,7 +486,7 @@ pub(crate) fn dispatch_object(
         Vec::new()
     };
     let final_source = command_source.map(|source| retarget_event_value(source, &JsValue::null(), ctx)).transpose()?;
-    let active = ActiveDispatch { event: event.clone(), path: members, current: 0, stop_immediately: false };
+    let active = ActiveDispatch { event: event.clone(), path: members, current: 0, stop_immediately: false, passive: false };
     active_events(ctx).0.borrow_mut().push(active);
     let result = invoke_path(ctx, host, &steps, event, &kind, bubbles, &sources);
     active_events(ctx).0.borrow_mut().pop();
@@ -471,6 +504,12 @@ pub(crate) fn dispatch_object(
     event.set(js_string!("cancelBubble"), false, true, ctx)?;
     result?;
     Ok(!event.get(js_string!("defaultPrevented"), ctx)?.to_boolean())
+}
+
+fn set_passive(ctx: &Context, passive: bool) {
+    if let Some(entry) = active_events(ctx).0.borrow_mut().last_mut() {
+        entry.passive = passive;
+    }
 }
 
 fn active_events(ctx: &Context) -> &ActiveEvents {
@@ -510,8 +549,18 @@ fn invoke_path(
                 }
                 let current = location();
                 let host = current.as_ref().map_or(host, |location| &location.host);
+                let (passive, signal) = host.listener_options(listener);
+                if let Some(signal) = signal.as_ref().and_then(JsValue::as_object) {
+                    if signal.get(js_string!("aborted"), ctx)?.to_boolean() {
+                        host.drop_listener(listener);
+                        continue;
+                    }
+                }
                 let Some(listener) = host.take_listener(listener) else { continue };
-                if let Err(error) = call_listener(&listener, &receiver, event, ctx) {
+                set_passive(ctx, passive);
+                let outcome = call_listener(&listener, &receiver, event, ctx);
+                set_passive(ctx, false);
+                if let Err(error) = outcome {
                     crate::report_error(host, ctx, &error);
                 }
             }
@@ -601,6 +650,7 @@ pub(crate) fn dispatch_at_target(
         path: vec![PathMember { receiver, in_shadow: false, closed_root: false, closed_slot: false }],
         current: 0,
         stop_immediately: false,
+        passive: false,
     });
     let result = invoke(true, &kind, ctx).and_then(|()| {
         if !event.get(js_string!("cancelBubble"), ctx)?.to_boolean() {

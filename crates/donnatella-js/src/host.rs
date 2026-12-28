@@ -40,6 +40,9 @@ struct EventListener {
     callback: JsValue,
     capture: bool,
     once: bool,
+    passive: bool,
+    /// An `AbortSignal` that removes the listener once it has aborted.
+    signal: Option<JsValue>,
 }
 
 /// One registered `MediaQueryList` (see `observers.rs`). Listeners are
@@ -296,6 +299,8 @@ impl DomHost {
                     callback: listener.callback.clone(),
                     capture: listener.capture,
                     once: listener.once,
+                    passive: listener.passive,
+                    signal: listener.signal.clone(),
                 });
                 false
             } else {
@@ -494,7 +499,9 @@ impl DomHost {
             static NEXT_LISTENER: Cell<u64> = const { Cell::new(0) };
         }
         let id = NEXT_LISTENER.with(|next| next.replace(next.get() + 1));
-        listeners.push(EventListener { id, node, kind: kind.into(), callback, capture, once });
+        listeners.push(EventListener {
+            id, node, kind: kind.into(), callback, capture, once, passive: false, signal: None,
+        });
         self.mark_dirty();
     }
 
@@ -503,6 +510,33 @@ impl DomHost {
             !(entry.node == node && entry.kind == kind && entry.capture == capture
                 && same_value(&entry.callback, callback))
         });
+    }
+
+    /// Set what `addEventListener` options add to the listener just registered.
+    pub(crate) fn has_listener(&self, node: NodeId, kind: &str, callback: &JsValue, capture: bool) -> bool {
+        self.listeners.borrow().iter().any(|entry| {
+            entry.node == node && entry.kind == kind && entry.capture == capture && same_value(&entry.callback, callback)
+        })
+    }
+
+    pub(crate) fn set_listener_options(
+        &self, node: NodeId, kind: &str, callback: &JsValue, capture: bool, passive: bool, signal: Option<JsValue>,
+    ) {
+        if let Some(entry) = self.listeners.borrow_mut().iter_mut().rev().find(|entry| {
+            entry.node == node && entry.kind == kind && entry.capture == capture && same_value(&entry.callback, callback)
+        }) {
+            entry.passive = passive;
+            entry.signal = signal;
+        }
+    }
+
+    pub(crate) fn listener_options(&self, id: u64) -> (bool, Option<JsValue>) {
+        self.listeners.borrow().iter().find(|entry| entry.id == id)
+            .map_or((false, None), |entry| (entry.passive, entry.signal.clone()))
+    }
+
+    pub(crate) fn drop_listener(&self, id: u64) {
+        self.listeners.borrow_mut().retain(|entry| entry.id != id);
     }
 
     pub(crate) fn listener_ids(&self, node: NodeId, kind: &str, capture: Option<bool>) -> Vec<u64> {

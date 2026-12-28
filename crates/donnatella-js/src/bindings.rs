@@ -1236,12 +1236,46 @@ fn listener_once(options: Option<&JsValue>, ctx: &mut Context) -> JsResult2<bool
     }
 }
 
+fn register_listener(
+    host: &Rc<DomHost>, node: NodeId, kind: &str, callback: &JsValue, options: Option<&JsValue>, ctx: &mut Context,
+) -> JsResult2<()> {
+    let capture = listener_capture(options, ctx)?;
+    let once = listener_once(options, ctx)?;
+    let mut passive = None;
+    let mut signal = None;
+    if let Some(options) = options.and_then(JsValue::as_object) {
+        let value = options.get(js_string!("passive"), ctx)?;
+        passive = (!value.is_undefined()).then(|| value.to_boolean());
+        let value = options.get(js_string!("signal"), ctx)?;
+        if !value.is_undefined() {
+            let object = value.as_object()
+                .ok_or_else(|| JsNativeError::typ().with_message("signal must be an AbortSignal"))?;
+            if object.get(js_string!("aborted"), ctx)?.to_boolean() {
+                return Ok(());
+            }
+            signal = Some(value);
+        }
+    }
+    // scrolling is not held up by these on the page's outermost targets
+    let passive = passive.unwrap_or_else(|| {
+        matches!(kind, "touchstart" | "touchmove" | "wheel" | "mousewheel") && {
+            let doc = host.doc.borrow();
+            node == DOCUMENT_NODE || node == crate::hashchange::WINDOW_TARGET
+                || Some(node) == doc.body() || Some(node) == doc.document_element()
+        }
+    });
+    if host.has_listener(node, kind, callback, capture) {
+        return Ok(());
+    }
+    host.add_listener(node, kind, callback.clone(), capture, once);
+    host.set_listener_options(node, kind, callback, capture, passive, signal);
+    Ok(())
+}
+
 fn el_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        let capture = listener_capture(args.get(2), ctx)?;
-        let once = listener_once(args.get(2), ctx)?;
-        cap.host.add_listener(cap.node, &ty, f.clone(), capture, once);
+        register_listener(&cap.host, cap.node, &ty, f, args.get(2), ctx)?;
     }
     Ok(JsValue::undefined())
 }
@@ -1810,7 +1844,26 @@ fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
         let doc = cap.host.doc.borrow();
         click_hyperlink_target(&doc, cap.node)
     }.map(|node| ElCap::new(cap.host.clone(), node));
+    // a checkbox or radio is already checked while click listeners run
+    let toggled = toggle_checkedness(cap);
     if crate::dispatch_click(ctx, &cap.host, cap.node)? {
+        if let Some(before) = toggled {
+            let mut doc = cap.host.doc.borrow_mut();
+            for (node, checked) in before {
+                doc.set_input_checked(node, checked);
+            }
+        }
+        return Ok(JsValue::undefined());
+    }
+    if toggled.is_some() {
+        cap.host.mark_dirty();
+        let connected = cap.host.doc.borrow().is_connected(cap.node);
+        if connected {
+            for kind in ["input", "change"] {
+                crate::events::dispatch(ctx, &cap.host, cap.node,
+                    crate::events::UiEvent::notification(kind), crate::events::EventDetail::None)?;
+            }
+        }
         return Ok(JsValue::undefined());
     }
     let cap = &cap.current();
@@ -1848,6 +1901,30 @@ fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
         }
     }
     Ok(JsValue::undefined())
+}
+
+/// Change a clicked checkbox or radio button, returning what to restore if
+/// the click is canceled.
+fn toggle_checkedness(cap: &ElCap) -> Option<Vec<(NodeId, bool)>> {
+    let mut doc = cap.host.doc.borrow_mut();
+    let radio = doc.is_input_type(cap.node, "radio");
+    if !radio && !doc.is_input_type(cap.node, "checkbox") {
+        return None;
+    }
+    let checked = doc.has_attribute(cap.node, "checked");
+    let mut before = vec![(cap.node, checked)];
+    if radio {
+        if let Some(name) = doc.get_attribute(cap.node, "name").map(str::to_owned).filter(|name| !name.is_empty()) {
+            let owner = doc.form_owner(cap.node);
+            let root = doc.tree_root(cap.node);
+            before.extend(table::descendant_elements(&doc, root).into_iter().filter(|&node| {
+                node != cap.node && doc.is_input_type(node, "radio") && doc.has_attribute(node, "checked")
+                    && doc.get_attribute(node, "name") == Some(name.as_str()) && doc.form_owner(node) == owner
+            }).map(|node| (node, true)));
+        }
+    }
+    doc.set_input_checked(cap.node, radio || !checked);
+    Some(before)
 }
 
 fn click_hyperlink_target(doc: &Document, node: NodeId) -> Option<NodeId> {
@@ -3360,10 +3437,50 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
     )?;
     crate::events::install_methods(&event_proto, ctx)?;
     crate::events::install_window_event(ctx)?;
+    for (name, proto, length, method) in [
+        ("initEvent", &event_proto, 1, init_event as boa_engine::native_function::NativeFunctionPointer),
+        ("initCustomEvent", &custom_proto, 1, init_custom_event),
+    ] {
+        let function = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(method))
+            .name(JsString::from(name)).length(length).build();
+        proto.define_property_or_throw(JsString::from(name),
+            PropertyDescriptor::builder().value(function).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    }
     ui_events::install(ctx, cap, &event_proto)?;
     command_event::install(ctx, cap, &event_proto)?;
     ctx.realm().host_defined_mut().insert(EventPrototypes { event: event_proto, custom: custom_proto, form_data: form_data_proto });
     Ok(())
+}
+
+fn init_event(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let event = this.as_object().ok_or_else(|| JsNativeError::typ().with_message("Expected an Event"))?;
+    let ty = required_string(args, ctx)?;
+    if crate::events::is_dispatching(ctx, &event) {
+        return Ok(JsValue::undefined());
+    }
+    let flag = |index: usize| args.get(index).is_some_and(JsValue::to_boolean);
+    for (name, value) in [
+        ("type", JsString::from(ty.as_str()).into()),
+        ("bubbles", JsValue::from(flag(1))),
+        ("cancelable", JsValue::from(flag(2))),
+        ("defaultPrevented", JsValue::from(false)),
+        ("cancelBubble", JsValue::from(false)),
+        ("target", JsValue::null()),
+    ] {
+        event.set(JsString::from(name), value, true, ctx)?;
+    }
+    crate::events::mark_uninitialized(ctx, &event, false)?;
+    Ok(JsValue::undefined())
+}
+
+fn init_custom_event(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let event = this.as_object().ok_or_else(|| JsNativeError::typ().with_message("Expected an Event"))?;
+    let busy = crate::events::is_dispatching(ctx, &event);
+    init_event(this, args, ctx)?;
+    if !busy {
+        event.set(js_string!("detail"), args.get(3).cloned().unwrap_or_else(JsValue::null), true, ctx)?;
+    }
+    Ok(JsValue::undefined())
 }
 
 fn install_event_constructor(name: &str, proto: &JsObject, function: &JsObject, ctx: &mut Context) -> JsResult2<()> {
@@ -3454,7 +3571,7 @@ fn initialize_event(
     let prevent = nf(
         NativeFunction::from_copy_closure(|this, _, ctx| {
             if let Some(ev) = this.as_object() {
-                if ev.get(js_string!("cancelable"), ctx)?.to_boolean() {
+                if crate::events::may_cancel(ctx, &ev)? {
                     ev.set(js_string!("defaultPrevented"), JsValue::from(true), true, ctx)?;
                 }
             }
@@ -3473,11 +3590,6 @@ fn initialize_event(
         ctx,
     );
     ev.create_data_property_or_throw(js_string!("stopPropagation"), stop, ctx)?;
-    ev.create_data_property_or_throw(
-        js_string!("initEvent"),
-        nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
-        ctx,
-    )?;
     let trusted = if ev.is::<FormDataEventData>() {
         let get = nf(NativeFunction::from_fn_ptr(formdata_event_is_trusted), ctx);
         PropertyDescriptor::builder().get(get).enumerable(true).build()
@@ -3500,10 +3612,31 @@ pub(crate) fn embedded_resource_event(
     Ok(object)
 }
 
-fn event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+/// Check an event constructor was called properly, returning the prototype
+/// a subclass asked for.
+fn event_new_target(new_target: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<Option<JsObject>> {
+    let Some(new_target) = new_target.as_object() else {
+        return Err(JsNativeError::typ().with_message("Event constructors require 'new'").into());
+    };
+    if args.is_empty() {
+        return Err(JsNativeError::typ().with_message("An event type is required").into());
+    }
+    Ok(new_target.get(js_string!("prototype"), ctx)?.as_object())
+}
+
+fn with_prototype(event: JsValue, prototype: Option<JsObject>) -> JsValue {
+    if let (Some(object), Some(prototype)) = (event.as_object(), prototype) {
+        object.set_prototype(Some(prototype));
+    }
+    event
+}
+
+fn event_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let prototype = event_new_target(new_target, args, ctx)?;
     let ty = arg_string(args, 0, ctx)?;
     let (bubbles, cancelable, composed) = event_options(args.get(1), ctx)?;
-    build_event_object(ctx, cap, false, &ty, bubbles, cancelable, composed, JsValue::undefined())
+    let event = build_event_object(ctx, cap, false, &ty, bubbles, cancelable, composed, JsValue::undefined())?;
+    Ok(with_prototype(event, prototype))
 }
 
 fn formdata_event_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -3548,14 +3681,17 @@ pub(crate) fn formdata_event(
     Ok(event)
 }
 
-fn custom_event_ctor(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+fn custom_event_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let prototype = event_new_target(new_target, args, ctx)?;
     let ty = arg_string(args, 0, ctx)?;
     let (bubbles, cancelable, composed) = event_options(args.get(1), ctx)?;
     let detail = match args.get(1).and_then(JsValue::as_object) {
         Some(options) => options.get(js_string!("detail"), ctx)?,
         None => JsValue::null(),
     };
-    build_event_object(ctx, cap, true, &ty, bubbles, cancelable, composed, detail)
+    let detail = if detail.is_undefined() { JsValue::null() } else { detail };
+    let event = build_event_object(ctx, cap, true, &ty, bubbles, cancelable, composed, detail)?;
+    Ok(with_prototype(event, prototype))
 }
 
 fn raf(_t: &JsValue, args: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
@@ -4061,9 +4197,7 @@ fn listener_target(window: bool) -> NodeId {
 fn add_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        let capture = listener_capture(args.get(2), ctx)?;
-        let once = listener_once(args.get(2), ctx)?;
-        cap.host.add_listener(listener_target(window), &ty, f.clone(), capture, once);
+        register_listener(&cap.host, listener_target(window), &ty, f, args.get(2), ctx)?;
     }
     Ok(JsValue::undefined())
 }
@@ -4327,18 +4461,39 @@ fn dispatch_event_impl(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: b
     Ok(JsValue::from(true))
 }
 
-fn doc_create_event(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    if arg_string(args, 0, ctx)?.eq_ignore_ascii_case("TrackEvent") {
-        return Err(crate::dom_exception::new_error("NotSupportedError", "Unsupported event interface", ctx));
+/// `createEvent`: an event of the named interface that must be given a type
+/// with `initEvent` before it can be dispatched.
+fn doc_create_event(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let wanted = required_string(args, ctx)?.to_ascii_lowercase();
+    let interface = match wanted.as_str() {
+        "event" | "events" | "htmlevents" | "svgevents" => "Event",
+        "customevent" => "CustomEvent",
+        "uievent" | "uievents" => "UIEvent",
+        "mouseevent" | "mouseevents" => "MouseEvent",
+        "keyboardevent" => "KeyboardEvent",
+        "focusevent" => "FocusEvent",
+        "compositionevent" => "CompositionEvent",
+        "beforeunloadevent" => "BeforeUnloadEvent",
+        "devicemotionevent" => "DeviceMotionEvent",
+        "deviceorientationevent" => "DeviceOrientationEvent",
+        "dragevent" => "DragEvent",
+        "hashchangeevent" => "HashChangeEvent",
+        "messageevent" => "MessageEvent",
+        "storageevent" => "StorageEvent",
+        "textevent" => "TextEvent",
+        "touchevent" => "TouchEvent",
+        _ => return Err(crate::dom_exception::new_error("NotSupportedError", "Unsupported event interface", ctx)),
+    };
+    let event = build_event_object(ctx, cap, interface == "CustomEvent", "", false, false, false, JsValue::null())?;
+    let object = event.as_object().expect("event object");
+    let prototype = ctx.global_object().get(JsString::from(interface), ctx)?.as_object()
+        .map(|constructor| constructor.get(js_string!("prototype"), ctx)).transpose()?
+        .and_then(|prototype| prototype.as_object());
+    if let Some(prototype) = prototype {
+        object.set_prototype(Some(prototype));
     }
-    let ev = JsObject::with_null_proto();
-    ev.create_data_property_or_throw(js_string!("type"), JsValue::from(JsString::default()), ctx)?;
-    ev.create_data_property_or_throw(
-        js_string!("initEvent"),
-        nf(NativeFunction::from_fn_ptr(noop_fn), ctx),
-        ctx,
-    )?;
-    Ok(JsValue::from(ev))
+    crate::events::mark_uninitialized(ctx, &object, true)?;
+    Ok(event)
 }
 
 fn doc_get_active_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

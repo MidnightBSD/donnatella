@@ -88,3 +88,36 @@ fn ranges_and_selection() {
         "#,
     );
 }
+
+#[test]
+fn events_constructors_listeners_and_activation() {
+    holds(
+        "<input type=checkbox id=c><input type=radio name=r id=a checked><input type=radio name=r id=b>",
+        r#"
+        class Mine extends Event {}
+        check('new', throws('new', () => Event('x')) === 'TypeError' && new Mine('x') instanceof Mine);
+        check('detail', new CustomEvent('x').detail === null);
+        const made = document.createEvent('Event'), box = document.getElementById('c');
+        check('uninitialized', throws('u', () => box.dispatchEvent(made)) === 'InvalidStateError');
+        made.initEvent('ping', true, true);
+        let seen = 0;
+        box.addEventListener('ping', e => { e.preventDefault(); seen++; }, { passive: true });
+        check('passive', box.dispatchEvent(made) && seen === 1 && !made.defaultPrevented);
+        const controller = new AbortController();
+        box.addEventListener('ping', () => seen += 10, { signal: controller.signal });
+        controller.abort();
+        box.dispatchEvent(new Event('ping'));
+        check('signal', seen === 2);
+        const log = [];
+        for (const type of ['click', 'input', 'change']) box.addEventListener(type, () => log.push(type + box.checked));
+        box.click();
+        check('checkbox', log.join() === 'clicktrue,inputtrue,changetrue' && box.checked);
+        box.addEventListener('click', e => e.preventDefault(), { once: true });
+        box.click();
+        check('canceled', box.checked);
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        b.click();
+        check('radio', b.checked && !a.checked);
+        "#,
+    );
+}
