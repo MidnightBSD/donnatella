@@ -564,7 +564,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-borders` | 87/210 |
 | `css/css-box` | 6/7 |
 | `css/css-conditional` | 54/114 |
-| `css/css-display` | 33/84 |
+| `css/css-display` | 47/84 |
 | `css/css-flexbox` | 359/629 |
 | `css/css-fonts` | 138/301 |
 | `css/css-grid` (includes `subgrid` and unsupported `grid-lanes`) | 303/1465 |
@@ -584,6 +584,8 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-writing-modes` | 71/214 |
 | `html/rendering/non-replaced-elements/tables` | 35/37 |
 | `shadow-dom` (scripts on) | 7/23 |
+
+At WPT revision `078ddfbdf`, the disclosure and vertical table updates kept the same passing references in all three suites. In `display-contents-details.html`, the number of differing pixels fell from 16,519 to 190. The remaining differences are in the text raster, above the 150-pixel match threshold for that fixture.
 
 The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes mismatch references) is not comparable with the table above: `css/css-lists` 125/160, `css/css-tables` 62/155, CSS2 tables 43/250.
 
