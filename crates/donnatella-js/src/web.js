@@ -321,6 +321,33 @@
       if (!items.includes(this)) parent.removeChild(this);
     },
   };
+  // the DOM standard's "locate a namespace"
+  const XML_NAMESPACE = 'http://www.w3.org/XML/1998/namespace';
+  const XMLNS_NAMESPACE = 'http://www.w3.org/2000/xmlns/';
+  const namespaceElement = (node) => {
+    switch (node.nodeType) {
+      case 1: return node;
+      case 9: return node.documentElement;
+      case 10: case 11: return null;
+      case 2: return node.ownerElement;
+      default: return node.parentElement;
+    }
+  };
+  const locateNamespace = (node, prefix) => {
+    let element = namespaceElement(node);
+    if (!element) return null;
+    if (prefix === 'xml') return XML_NAMESPACE;
+    if (prefix === 'xmlns') return XMLNS_NAMESPACE;
+    for (; element; element = element.parentElement) {
+      if (element.namespaceURI !== null && (element.prefix || null) === prefix) return element.namespaceURI;
+      for (const attribute of Array.from(element.attributes)) {
+        if (attribute.namespaceURI !== XMLNS_NAMESPACE) continue;
+        if (prefix === null ? attribute.prefix === null && attribute.localName === 'xmlns'
+          : attribute.prefix === 'xmlns' && attribute.localName === prefix) return attribute.value || null;
+      }
+    }
+    return null;
+  };
   const nodeMethods = {
     replaceChild(node, child) {
       if (node !== child) {
@@ -334,6 +361,22 @@
       return false;
     },
     isSameNode(other) { return this === other; },
+    lookupNamespaceURI(prefix) {
+      return locateNamespace(this, prefix === undefined || prefix === '' ? null : prefix);
+    },
+    isDefaultNamespace(namespace) {
+      return locateNamespace(this, null) === (namespace === undefined || namespace === '' ? null : namespace);
+    },
+    lookupPrefix(namespace) {
+      if (!namespace) return null;
+      for (let element = namespaceElement(this); element; element = element.parentElement) {
+        if (element.namespaceURI === namespace && element.prefix !== null) return element.prefix;
+        for (const attribute of Array.from(element.attributes)) {
+          if (attribute.prefix === 'xmlns' && attribute.value === namespace) return attribute.localName;
+        }
+      }
+      return null;
+    },
     isEqualNode(other) {
       if (!other || this.nodeType !== other.nodeType || this.nodeName !== other.nodeName) return false;
       if (this.nodeType === 1) {
@@ -1041,18 +1084,39 @@
   }
 
   // ---- fetch ----
+  // headers a script may not put on a request: the browser controls them
+  const forbiddenRequestHeader = (name, value) => (
+    /^(proxy-|sec-)|^(accept-charset|accept-encoding|access-control-request-headers|access-control-request-method|connection|content-length|cookie2?|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via)$/.test(name)
+    // a method override must not smuggle in a forbidden method
+    || (/^x-(http-method-override|http-method|method-override)$/.test(name)
+      && value.split(',').some((method) => /^(connect|trace|track)$/i.test(method.trim())))
+  );
+  const headerValue = (name, value) => {
+    name = String(name);
+    value = String(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) throw new TypeError(`Invalid header name: ${name}`);
+    if (/[\0\r\n]|[^\x00-\xff]/.test(value)) throw new TypeError(`Invalid header value for ${name}`);
+    return [name.toLowerCase(), value];
+  };
+  let nextHeadersAreForRequest = false;
   class Headers {
     #map = new Map();
+    #request = nextHeadersAreForRequest;
     constructor(init) {
+      nextHeadersAreForRequest = false;
       if (!init) return;
       const pairs = typeof init[Symbol.iterator] === 'function' ? init : Object.entries(init);
       for (const [name, value] of pairs) this.append(name, value);
     }
     append(name, value) {
-      const key = String(name).toLowerCase();
-      this.#map.set(key, this.#map.has(key) ? this.#map.get(key) + ', ' + value : String(value));
+      const [key, text] = headerValue(name, value);
+      const joined = this.#map.has(key) ? `${this.#map.get(key)}, ${text}` : text;
+      if (!(this.#request && forbiddenRequestHeader(key, joined))) this.#map.set(key, joined);
     }
-    set(name, value) { this.#map.set(String(name).toLowerCase(), String(value)); }
+    set(name, value) {
+      const [key, text] = headerValue(name, value);
+      if (!(this.#request && forbiddenRequestHeader(key, text))) this.#map.set(key, text);
+    }
     get(name) { return this.#map.get(String(name).toLowerCase()) ?? null; }
     has(name) { return this.#map.has(String(name).toLowerCase()); }
     delete(name) { this.#map.delete(String(name).toLowerCase()); }
@@ -1219,6 +1283,7 @@
       super(init.body ?? (from ? from._fork() : null));
       this.url = from ? from.url : new URL(String(input), document.baseURI).href;
       this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
+      nextHeadersAreForRequest = true;
       this.headers = new Headers(init.headers || (from && from.headers));
       this.signal = init.signal || (from && from.signal) || null;
       this.credentials = init.credentials || (from && from.credentials) || 'same-origin';

@@ -307,7 +307,19 @@ const PRELUDE: &str = r#"(function (global, send) {
     this._pending = null; this.status = 0; this.responseText = this.response = '';
     this._change(1);
   };
-  proto.setRequestHeader = function (name, value) { this._headers.push(String(name), String(value)); };
+  proto.setRequestHeader = function (name, value) {
+    if (arguments.length < 2) { throw new TypeError('setRequestHeader requires a name and a value'); }
+    name = String(name); value = String(value);
+    if (/[^\x00-\xff]/.test(name + value)) { throw new TypeError('A header is not a byte string'); }
+    if (this.readyState !== 1 || this._pending) {
+      throw new global.DOMException('The request is not open', 'InvalidStateError');
+    }
+    value = value.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) || /[\0\r\n]/.test(value)) {
+      throw new global.DOMException('Not a valid header', 'SyntaxError');
+    }
+    this._headers.push(name, value);
+  };
   proto.overrideMimeType = function () {};
   proto.addEventListener = function (type, listener) {
     (this._listeners[type] = this._listeners[type] || []).push(listener);
