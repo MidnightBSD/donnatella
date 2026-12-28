@@ -1807,6 +1807,24 @@ fn table_cell_nowrap_respects_author_styles_and_the_fixed_width_quirk() {
 }
 
 #[test]
+fn textarea_wrap_off_supplies_pre_hint_but_author_css_wins() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><textarea id=off wrap=off>one two</textarea>",
+        "<textarea id=mixed wrap=OFF>one two</textarea>",
+        "<textarea id=soft wrap=soft>one two</textarea>",
+        "<textarea id=invalid wrap=other>one two</textarea>",
+        "<textarea id=author wrap=off>one two</textarea>",
+    ));
+    let styles = donnatella_layout::style_document(&doc, "#author { white-space: normal }");
+    let white_space = |id| styles[&doc.get_element_by_id(id).unwrap()].get("white-space");
+    assert_eq!(white_space("off"), Some("pre"));
+    assert_eq!(white_space("mixed"), Some("pre"));
+    assert_eq!(white_space("soft"), None);
+    assert_eq!(white_space("invalid"), None);
+    assert_eq!(white_space("author"), Some("normal"));
+}
+
+#[test]
 fn legacy_horizontal_alignment_follows_the_first_column_of_a_span() {
     let html = concat!(
         "<table dir='rtl'><colgroup align='right'><col align='center'/><col /></colgroup>",

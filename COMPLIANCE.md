@@ -57,7 +57,7 @@ or test-run logs; git history and commit messages hold those.
 
 ### Text-level and legacy elements
 
-- UA defaults cover text-level elements and legacy `listing`, `xmp`, `menu`, `dir` and `center`. Legacy attributes cover `align` on paragraphs and headings, `hr` customization, `br clear`, and whitespace-preserving soft wrapping with `pre wrap`.
+- UA defaults cover text-level elements and legacy `listing`, `xmp`, `menu`, `dir` and `center`. Legacy attributes cover `align` on paragraphs and headings, `hr` customization, `br clear`, whitespace-preserving soft wrapping with `pre wrap`, and `textarea wrap=off` as a low-priority `white-space: pre` hint.
 - `search` and `hgroup` use `HTMLElement` with UA defaults of `display: block` and `unicode-bidi: isolate`.
 - `font` hints in all modes; `basefont` works only in HTML4 and XHTML Transitional/Frameset (inert in HTML5/Strict) and is applied during box construction.
 - `title` tooltips (hover, Shift+F1; Escape dismisses), including embedded documents.

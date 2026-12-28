@@ -32,6 +32,11 @@ pub(crate) fn for_element(
         Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
+        Some("textarea") if doc.content_attribute(node, "wrap")
+            .is_some_and(|value| value.eq_ignore_ascii_case("off")) =>
+        {
+            ("white-space", "pre".into())
+        }
         Some("pre") if doc.has_attribute(node, "wrap") => ("white-space", "pre-wrap".into()),
         Some("td" | "th" | "tr" | "thead" | "tbody" | "tfoot") => {
             let mut hints = Vec::new();
