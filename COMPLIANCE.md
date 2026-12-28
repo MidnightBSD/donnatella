@@ -3045,9 +3045,13 @@ events, pushState, back navigation, document replacement, and authored
 resource changes in both elements. Runtime tests cover cached response
 traversal with a stable WindowProxy, load ordering while the containing
 document changes, and navigation chains that span multiple paints.
-Native interaction and form submission, static iframe preview embedding,
-non-document navigation destinations, per-entry scroll restoration,
-network reload, Blob URLs, and obsolete plugins remain open.
+Static iframe previews also paint supported object and embed documents and
+raster images with scripting disabled. They share the nested request and
+pixel limits, and oversized objects retain fallback content. An isolated GTK
+fixture verified PNG and SVG pixels in a static nested iframe, one request
+per resource, and no hidden-resource request or script execution. Native interaction
+and form submission, non-document navigation destinations, per-entry scroll
+restoration, network reload, Blob URLs, and obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
 
 ### Window named element access
