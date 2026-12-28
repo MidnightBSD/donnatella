@@ -310,7 +310,15 @@ fn parse_fragment(
         tok: Tokenizer::new(input),
         stack: vec![context],
         afe: Vec::new(),
-        mode: if in_template { InsertionMode::InTemplate } else { InsertionMode::InBody },
+        // the mode the context element would leave the parser in
+        mode: match context_name {
+            "template" => InsertionMode::InTemplate,
+            "table" => InsertionMode::InTable,
+            "tbody" | "thead" | "tfoot" => InsertionMode::InTableBody,
+            "tr" => InsertionMode::InRow,
+            "colgroup" => InsertionMode::InColumnGroup,
+            _ => InsertionMode::InBody,
+        },
         original_mode: InsertionMode::InBody,
         text_tag: String::new(),
         ignore_text_line_feed: false,

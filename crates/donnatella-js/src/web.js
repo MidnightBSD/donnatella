@@ -718,6 +718,91 @@
     if (previous && previous.nodeType === 3) mergeText(previous);
   });
 
+  // ---- processing instruction pseudo-attributes, read from the data ----
+  const piStart = ':A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF'
+    + '\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
+  const piName = `[${piStart}][${piStart}\\-.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040]*`;
+  const xmlChars = /^[\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
+  const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  const unreference = (value) => {
+    let valid = true;
+    const text = value.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);|&/g, (all, reference) => {
+      if (!reference) { valid = false; return all; }
+      if (reference[0] !== '#') return entities[reference];
+      const code = reference[1] === 'x' ? parseInt(reference.slice(2), 16) : parseInt(reference.slice(1), 10);
+      if (!(code <= 0x10FFFF) || !xmlChars.test(String.fromCodePoint(code))) { valid = false; return all; }
+      return String.fromCodePoint(code);
+    });
+    return valid ? text : null;
+  };
+  // any mistake leaves the instruction with no attributes
+  const piAttributes = (data) => {
+    const none = new Map();
+    const attributes = new Map();
+    const next = new RegExp(`[ \\t\\r\\n]*(${piName})[ \\t\\r\\n]*=[ \\t\\r\\n]*(?:"([^"<]*)"|'([^'<]*)')`, 'uy');
+    let at = 0;
+    while (!/^[ \t\r\n]*$/.test(data.slice(at))) {
+      if (at && !/^[ \t\r\n]/.test(data.slice(at))) return none;
+      next.lastIndex = at;
+      const match = next.exec(data);
+      if (!match) return none;
+      const value = unreference(match[2] ?? match[3]);
+      if (value === null || attributes.has(match[1]) || !xmlChars.test(value)) return none;
+      attributes.set(match[1], value);
+      at = next.lastIndex;
+    }
+    return attributes;
+  };
+  const setPiAttributes = (node, attributes) => {
+    node.data = Array.from(attributes, ([name, value]) => `${name}="${value.replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}"`).join(' ');
+  };
+  const piCheckName = (name) => {
+    if (!new RegExp(`^${piName}$`, 'u').test(name)) {
+      throw new global.DOMException('Invalid attribute name', 'InvalidCharacterError');
+    }
+  };
+  if (proto('ProcessingInstruction')) {
+    install(proto('ProcessingInstruction'), {
+      hasAttributes() { return piAttributes(this.data).size > 0; },
+      getAttributeNames() { return Array.from(piAttributes(this.data).keys()); },
+      getAttribute(name) { return piAttributes(this.data).get(String(name)) ?? null; },
+      hasAttribute(name) { return piAttributes(this.data).has(String(name)); },
+      setAttribute(name, value) {
+        if (arguments.length < 2) throw new TypeError('Not enough arguments');
+        name = String(name);
+        value = String(value);
+        piCheckName(name);
+        if (!xmlChars.test(value)) {
+          throw new global.DOMException('Invalid attribute value', 'InvalidCharacterError');
+        }
+        setPiAttributes(this, piAttributes(this.data).set(name, value));
+      },
+      removeAttribute(name) {
+        const attributes = piAttributes(this.data);
+        if (attributes.delete(String(name))) setPiAttributes(this, attributes);
+      },
+      toggleAttribute(name, force) {
+        name = String(name);
+        piCheckName(name);
+        const attributes = piAttributes(this.data);
+        if (attributes.has(name)) {
+          if (force === undefined || !force) {
+            attributes.delete(name);
+            setPiAttributes(this, attributes);
+            return false;
+          }
+          return true;
+        }
+        if (force === undefined || force) {
+          setPiAttributes(this, attributes.set(name, ''));
+          return true;
+        }
+        return false;
+      },
+    });
+  }
+
   const characterData = proto('CharacterData');
   // the part of a node's data that an offset and count name
   const span = (node, args, needed, offset, count) => {

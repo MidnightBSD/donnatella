@@ -43,6 +43,11 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     ctx.eval(Source::from_bytes(include_str!("range.js")))?;
     crate::array_buffer::install(ctx)?;
     ctx.eval(Source::from_bytes(include_str!("streams.js")))?;
+    let insertion = ctx.eval(Source::from_bytes(include_str!("html_insertion.js")))?;
+    if let Some(insertion) = insertion.as_callable() {
+        let host = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(crate::bindings::template_host)).build();
+        insertion.call(&JsValue::undefined(), &[host.into()], ctx)?;
+    }
     let registry = ctx.eval(Source::from_bytes(include_str!("custom_elements.js")))?;
     if let Some(registry) = registry.as_callable() {
         registry.call(&JsValue::undefined(), &[mutations], ctx)?;

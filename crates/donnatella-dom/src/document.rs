@@ -611,6 +611,11 @@ impl Document {
         self.template_contents.get(&id).copied()
     }
 
+    /// The template element whose contents `id` is.
+    pub fn template_host(&self, id: NodeId) -> Option<NodeId> {
+        self.template_contents.iter().find_map(|(&host, &content)| (content == id).then_some(host))
+    }
+
     /// Return whether `id` is the engine's DocumentFragment node.
     pub fn is_document_fragment(&self, id: NodeId) -> bool {
         matches!(self.kind(id), NodeKind::Element { name, .. } if name == "#document-fragment")

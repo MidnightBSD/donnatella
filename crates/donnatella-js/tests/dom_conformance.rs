@@ -345,3 +345,39 @@ fn fetch_bodies_lock_once_consumed_and_take_bytes_and_streams() {
     engine.eval("if (seen.sort().join() !== 'TypeError,a/b,bytes 1,2,copy hi,own hi,upgraded') throw new Error(seen.join())").unwrap();
     engine.eval("if (order.join() !== 'interval,timeout') throw new Error(order.join())").unwrap();
 }
+
+#[test]
+fn processing_instructions_have_attributes_read_from_their_data() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse("<p></p>")).unwrap();
+    engine.eval(r#"
+        const pi = document.createProcessingInstruction('t', 'a="1&amp;2"');
+        if (pi.getAttribute('a') !== '1&2') throw new Error('read');
+        pi.setAttribute('b', '<');
+        if (pi.data !== 'a="1&amp;2" b="&lt;"') throw new Error(pi.data);
+        pi.data = 'a="1" junk';
+        if (pi.hasAttributes()) throw new Error('malformed');
+    "#).unwrap();
+}
+
+#[test]
+fn html_insertion_methods_sanitize_and_stream() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse("<div id=d><i>x</i></div>")).unwrap();
+    engine.eval(r#"
+        const d = document.getElementById('d');
+        d.firstChild.beforeHTML('<b onclick="y()">a</b><script>window.ran = 1</' + 'script>');
+        d.appendHTML('<a href="javascript:y()">c</a>');
+        if (d.innerHTML !== '<b>a</b><i>x</i><a>c</a>') throw new Error(d.innerHTML);
+        const table = document.createElement('table');
+        table.appendHTMLUnsafe('<tr><td>1');
+        if (table.innerHTML !== '<tbody><tr><td>1</td></tr></tbody>') throw new Error(table.innerHTML);
+        d.setHTMLUnsafe('<span>s</span>', { sanitizer: { removeElements: ['span'] } });
+        if (d.innerHTML !== '') throw new Error(d.innerHTML);
+        var streamed = '';
+        const writer = d.streamHTML().getWriter();
+        writer.write('<p>one');
+        writer.write(' two</p>');
+        writer.close().then(() => streamed = d.innerHTML);
+    "#).unwrap();
+    engine.pump_timers_until_quiet(10).unwrap();
+    engine.eval("if (streamed !== '<p>one two</p>') throw new Error(streamed)").unwrap();
+}

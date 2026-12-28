@@ -754,12 +754,15 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
                 ctx,
             )
         };
-        add("getAttribute", el_get_attribute)?;
-        add("setAttribute", el_set_attribute)?;
-        add("setAttributeNS", el_set_attribute_ns)?;
-        add("getAttributeNS", el_get_attribute_ns)?;
-        add("hasAttribute", el_has_attribute)?;
-        add("removeAttribute", el_remove_attribute)?;
+        // a processing instruction has attributes of its own, read from its data
+        if !matches!(host.doc.borrow().kind(node), NodeKind::ProcessingInstruction { .. }) {
+            add("getAttribute", el_get_attribute)?;
+            add("setAttribute", el_set_attribute)?;
+            add("setAttributeNS", el_set_attribute_ns)?;
+            add("getAttributeNS", el_get_attribute_ns)?;
+            add("hasAttribute", el_has_attribute)?;
+            add("removeAttribute", el_remove_attribute)?;
+        }
         add("appendChild", el_append_child)?;
         add("removeChild", el_remove_child)?;
         add("insertBefore", el_insert_before)?;
@@ -4906,6 +4909,15 @@ fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) ->
 /// A snapshot of the element's attributes as an array of name/value objects.
 /// The attributes of an element as `[namespace, prefix, localName, value]`
 /// lists, for `attributes.js`.
+/// The template whose contents the argument is, or null.
+pub(crate) fn template_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let Some(cap) = args.first().and_then(|fragment| element_cap(fragment, ctx)).map(|cap| cap.current()) else {
+        return Ok(JsValue::null());
+    };
+    let host = cap.host.doc.borrow().template_host(cap.node);
+    host.map_or(Ok(JsValue::null()), |host| node_to_js(&cap.host, host, ctx))
+}
+
 pub(crate) fn raw_attributes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let cap = args.first().and_then(|element| element_cap(element, ctx))
         .ok_or_else(|| JsNativeError::typ().with_message("Expected an Element"))?
