@@ -5217,7 +5217,7 @@ fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) 
             state.select_element(focus.node(), node);
             (None, rect)
         }
-        frames::FrameTabTarget::NestedFocus { path, node, rect } => {
+        frames::FrameTabTarget::NestedFocus { path, node, rect: _ } => {
             clear_nested_focus(&tab.page);
             offer_child_interaction(&tab.page, focus, |_, _| Some(child_events::Action::Focus(None)));
             let Some((host, outer_resource)) = with_document(&tab.page, |doc| {
@@ -5228,11 +5228,14 @@ fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) 
             let page = tab.page.borrow();
             let mut state = page.child_frames(focus).lock().unwrap();
             let Some(frame) = state.child(focus.node()).filter(|frame| state.child_was_presented(frame)) else { return true };
+            let Some((rect, offsets)) = embedded::plan_focus_reveal(
+                &frame.document, &frame.tree, &frame.nested, &path, node,
+            ) else { return true };
             let target = child_events::NestedTarget { outer: child_events::Target {
                 source: focus, host, token: frame.document_token.clone(),
             }, outer_resource, path };
             state.clear_element_focus();
-            (Some((target, node)), rect)
+            (Some((target, node, offsets)), rect)
         }
     };
     let surfaces = {
@@ -5240,9 +5243,9 @@ fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) 
         let mut state = page.child_frames(focus).lock().unwrap();
         frame_scroll::repaint(&mut state, focus.node(), frame_scroll::Motion::Reveal(rect))
     };
-    if let Some((target, node)) = target {
+    if let Some((target, node, offsets)) = target {
         tab.page.borrow_mut().nested_focus = Some(child_events::NestedFocus { target: target.clone(), node, sequential: true });
-        send_nested_input(&tab.page, target, child_events::Action::Focus(Some(node)), None);
+        send_nested_input(&tab.page, target, child_events::Action::FocusReveal { node, offsets }, None);
     } else {
         offer_child_interaction(&tab.page, focus, |state, _| {
             Some(child_events::Action::Focus(state.focused_node(focus.node())))

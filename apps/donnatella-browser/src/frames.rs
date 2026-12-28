@@ -1042,6 +1042,7 @@ impl FrameState {
         frame.targets.iter().find(|target| target.node == node)
     }
 
+    #[cfg(test)]
     pub(crate) fn advance_element_focus(&mut self, node: NodeId, backward: bool) -> Option<crate::link_focus::Rect> {
         let frame = self.child(node)?;
         let current = self.focused_child_target(frame)

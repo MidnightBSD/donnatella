@@ -43,10 +43,17 @@ impl ChildDocuments {
         if !root_current() {
             return None;
         }
+        let (action, offsets) = match action {
+            Action::FocusReveal { node, offsets } if offsets.len() == target.path.len() =>
+                (Action::Focus(Some(node)), Some(offsets)),
+            Action::FocusReveal { .. } => return None,
+            other => (other, None),
+        };
         interact_in_child(
             outer,
             &target.path,
             action,
+            offsets.as_deref(),
             input_time,
             agent,
             &root_current,
@@ -58,6 +65,7 @@ fn interact_in_child(
     containing: &mut Child,
     path: &[LiveHop],
     action: Action,
+    offsets: Option<&[[f64; 2]]>,
     input_time: Instant,
     agent: &mut JsEngine,
     ancestors_current: &dyn Fn() -> bool,
@@ -81,14 +89,14 @@ fn interact_in_child(
                 return None;
             }
             if !remaining.is_empty() {
-                return interact_in_child(
-                    leaf,
-                    remaining,
-                    action,
-                    input_time,
-                    engine,
-                    &route_current,
-                );
+                let mut result = interact_in_child(
+                    leaf, remaining, action, offsets.map(|offsets| &offsets[1..]),
+                    input_time, engine, &route_current,
+                )?;
+                if route_current() && Arc::ptr_eq(&leaf.token, &hop.token) {
+                    result.dirty |= apply_reveal(leaf, offsets.and_then(|offsets| offsets.first()).copied(), engine);
+                }
+                return Some(result);
             }
 
             // Capture a native default in the leaf realm after its listeners. The
@@ -125,6 +133,7 @@ fn interact_in_child(
                 });
             }
 
+            let revealed = apply_reveal(leaf, offsets.and_then(|offsets| offsets.first()).copied(), engine);
             // An explicit Location write or scripted action takes precedence.
             let mut picker = None;
             if output.request.is_none() {
@@ -216,11 +225,23 @@ fn interact_in_child(
             );
             Some(InputResult {
                 focus: result.focus,
-                dirty: result.dirty || changed,
+                dirty: result.dirty || changed || revealed,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
             })
         })
         .flatten()
+}
+
+fn apply_reveal(child: &mut Child, offset: Option<[f64; 2]>, agent: &mut JsEngine) -> bool {
+    let Some(offset) = offset else { return false };
+    if child.nested_scroll_offset == Some(offset) { return false; }
+    let applied = child.document.with_engine(Some(agent), |engine| {
+        if engine.requested_viewport_scroll().is_some() { return false; }
+        engine.sync_viewport_scroll(offset, None);
+        true
+    }).unwrap_or(false);
+    if applied { child.nested_scroll_offset = Some(offset); }
+    applied
 }
 
 fn take_picker(effect: &mut Effect) -> Option<NestedPicker> {

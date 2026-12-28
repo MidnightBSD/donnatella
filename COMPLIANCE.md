@@ -226,7 +226,6 @@ Gaps:
 Gaps:
 
 - Focus outlines use the bounding rectangle, also for circles and polygons.
-- Nested viewport scrolling is not automatically adjusted when focusing an offscreen region.
 
 ## Audio and video
 

@@ -176,6 +176,35 @@ impl EmbeddedDocument {
     }
 }
 
+/// Plan a bottom-up reveal without mutating the presented snapshots.
+pub(crate) fn plan_focus_reveal(
+    doc: &Document, tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>,
+    path: &[LiveHop], node: NodeId,
+) -> Option<(crate::link_focus::Rect, Vec<[f64; 2]>)> {
+    let (hop, rest) = path.split_first()?;
+    let child = nested.get(&hop.node)?;
+    let presented = LiveHop::from_presented(doc, hop.node, child)?;
+    if !Arc::ptr_eq(&presented.token, &hop.token) || !hop.matches(doc) { return None; }
+    let (rect, offsets) = if rest.is_empty() {
+        let target = crate::frames::child_focus_targets(&child.document, &child.tree)
+            .into_iter().find(|target| target.node == node)?;
+        (*target.rects.first()?, Vec::new())
+    } else {
+        plan_focus_reveal(&child.document, &child.tree, &child.nested, rest, node)?
+    };
+    let viewport = [f64::from(child.image.width), f64::from(child.image.height)];
+    if viewport[0] <= 0. || viewport[1] <= 0. { return None; }
+    let offset = child.paint.constrain(crate::frame_scroll::Motion::Reveal(rect).target(child.offset, viewport));
+    let [left, top, width, height] = nested_iframe_bounds(&tree.root, hop.node)?;
+    if width <= 0. || height <= 0. { return None; }
+    let rect = (left + (rect.0 - offset[0]) * width / viewport[0],
+        top + (rect.1 - offset[1]) * height / viewport[1],
+        rect.2 * width / viewport[0], rect.3 * height / viewport[1]);
+    let mut all = vec![offset];
+    all.extend(offsets);
+    Some((rect, all))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NestedSource {
     pub(crate) src: Option<String>,
@@ -1977,6 +2006,11 @@ mod tests {
                    Some(Some("https://example.test/next".into())));
         let targets = live_nested_focus_targets(&outer.document, &outer.tree, &outer.nested);
         assert_eq!(targets.len(), 3);
+        let (revealed, offsets) = plan_focus_reveal(&outer.document, &outer.tree, &outer.nested,
+            &targets[0].0, targets[0].1).expect("live focus reveal");
+        assert_eq!(offsets.len(), 1);
+        assert!(offsets[0][1] > 10.0, "offscreen field scrolls its own viewport");
+        assert!(revealed.1 >= y && revealed.1 + revealed.3 <= y + h + 0.01);
         assert_eq!(targets[0].1, outer.nested[&object].document.get_element_by_id("field").unwrap());
         assert_eq!(targets[1].1, outer.nested[&object].document.get_element_by_id("b").unwrap(),
             "positive tabindex precedes ordinary regions");
@@ -1995,6 +2029,8 @@ mod tests {
         outer.document.set_attribute(object, "data", "/replacement");
         assert_eq!(live_nested_map_preview(&outer.document, &outer.tree, &outer.nested, object, point), Some(None),
                    "the old bitmap must not expose links after its owner changes source");
+        assert!(plan_focus_reveal(&outer.document, &outer.tree, &outer.nested,
+            &targets[0].0, targets[0].1).is_none());
         assert!(live_nested_focus_targets(&outer.document, &outer.tree, &outer.nested).is_empty(),
             "the old bitmap must not expose focus targets after its owner changes source");
     }

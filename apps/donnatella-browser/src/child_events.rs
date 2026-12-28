@@ -88,6 +88,7 @@ impl PickerControl {
 
 pub(crate) enum Action {
     Focus(Option<NodeId>),
+    FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
         hit: NodeId,
         focus: Option<NodeId>,
@@ -190,6 +191,7 @@ impl State {
         let mut datalist_changed = false;
         let mut focus_update = None;
         let effect = match action {
+            Action::FocusReveal { .. } => Effect::None,
             Action::Focus(node) => {
                 self.focus(engine, node);
                 Effect::None
