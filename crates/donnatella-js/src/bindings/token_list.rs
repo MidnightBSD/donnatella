@@ -84,7 +84,14 @@ type Method = fn(&JsValue, &[JsValue], &TokenData, &mut Context) -> JsResult2<Js
 
 fn function(data: &TokenData, method: Method, ctx: &mut Context) -> JsValue {
     nf(
-        NativeFunction::from_copy_closure_with_captures(method, data.clone()),
+        NativeFunction::from_copy_closure_with_captures(
+            move |this, args, data: &TokenData, ctx| {
+                let result = method(this, args, data, ctx);
+                crate::bindings::finish_dom_operation(&data.cap.resolved().host, ctx);
+                result
+            },
+            data.clone(),
+        ),
         ctx,
     )
 }

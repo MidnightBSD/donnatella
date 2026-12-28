@@ -340,5 +340,6 @@ fn set_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     } else {
         write(&cap, &css_name(&key), &value);
     }
+    crate::bindings::finish_dom_operation(&cap.host, ctx);
     Ok(JsValue::from(true))
 }

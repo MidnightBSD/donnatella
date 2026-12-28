@@ -161,3 +161,28 @@ fn callbacks_do_not_run_inside_a_cross_document_insertion() {
         "#,
     );
 }
+
+#[test]
+fn style_class_and_dataset_changes_react() {
+    holds(
+        "<div id=host></div>",
+        r#"
+        customElements.define('x-s', class extends HTMLElement {
+          static get observedAttributes() { return ['style', 'class', 'data-my-key']; }
+          attributeChangedCallback(name) { log.push(name); }
+        });
+        const element = document.getElementById('host').appendChild(document.createElement('x-s'));
+        element.style.color = 'red';
+        element.style.setProperty('width', '1px');
+        check('style', took() === 'style style');
+        element.classList.add('a');
+        check('class', took() === 'class' && element.className === 'a');
+        element.dataset.myKey = 5;
+        check('dataset set', took() === 'data-my-key' && element.getAttribute('data-my-key') === '5');
+        check('dataset live', element.dataset === element.dataset && 'myKey' in element.dataset
+          && Object.keys(element.dataset).join() === 'myKey');
+        delete element.dataset.myKey;
+        check('dataset delete', !element.hasAttribute('data-my-key') && element.dataset.myKey === undefined);
+        "#,
+    );
+}

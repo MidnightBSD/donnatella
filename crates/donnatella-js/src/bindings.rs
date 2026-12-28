@@ -640,47 +640,6 @@ fn define_reflected_accessor(
     define_accessor(obj, prop, getter, Some(setter), ctx)
 }
 
-/// `data-foo-bar` -> `fooBar` for the `dataset` getter.
-fn dataset_key(attribute: &str) -> Option<String> {
-    let rest = attribute.strip_prefix("data-")?;
-    if rest.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(rest.len());
-    let mut upper = false;
-    for c in rest.chars() {
-        if c == '-' {
-            upper = true;
-        } else if upper {
-            out.extend(c.to_uppercase());
-            upper = false;
-        } else {
-            out.push(c);
-        }
-    }
-    Some(out)
-}
-
-/// `element.dataset`: a fresh snapshot object built from the element's
-/// current `data-*` attributes on every access (writes to the snapshot do
-/// not persist — a deviation from the live DOMStringMap).
-fn el_dataset(_t: &JsValue, _args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let obj = JsObject::with_object_proto(ctx.intrinsics());
-    let doc = cap.host.doc.borrow();
-    if let Some(attrs) = doc.attributes(cap.node) {
-        for attr in attrs {
-            if let Some(key) = dataset_key(&attr.name) {
-                obj.create_data_property_or_throw(
-                    js_string!(key.as_str()),
-                    JsValue::from(js_string!(attr.value.as_str())),
-                    ctx,
-                )?;
-            }
-        }
-    }
-    Ok(JsValue::from(obj))
-}
-
 #[derive(Default)]
 struct StableNodes(RefCell<BTreeMap<usize, JsObject>>);
 
@@ -853,7 +812,6 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
             obj.define_property_or_throw(js_string!(name), b.build(), ctx)
         };
         accessor("id", el_get_id, Some(el_set_id))?;
-        accessor("dataset", el_dataset, None)?;
         if host.doc.borrow().element_namespace(node) == Some(&donnatella_dom::Namespace::Html) {
             accessor("dir", el_get_dir, Some(el_set_dir))?;
         }

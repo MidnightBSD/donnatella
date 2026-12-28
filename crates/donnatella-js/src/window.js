@@ -608,4 +608,53 @@
   geolocation.watchPosition = (success, failure) => { refuse(success, failure); return 0; };
   geolocation.clearWatch = noop;
   value('geolocation', geolocation);
+
+  // dataset is a live view of the data-* attributes
+  const DOMStringMap = interfaceFor('DOMStringMap');
+  const datasets = new WeakMap();
+  const attributeName = (key) => 'data-' + key.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+  const propertyName = (name) => name.slice(5).replace(/-([a-z])/g, (m, c) => c.toUpperCase());
+  const keys = (element) => element.getAttributeNames()
+    .filter((name) => name.startsWith('data-') && !/[A-Z]/.test(name)).map(propertyName);
+  const lookup = (element, key) => (typeof key === 'string' && !/-[a-z]/.test(key)
+    ? element.getAttribute(attributeName(key)) : null);
+  const dataset = (element) => {
+    let map = datasets.get(element);
+    if (map) return map;
+    map = new Proxy(Object.create(DOMStringMap.prototype), {
+      get(target, key, receiver) {
+        const value = lookup(element, key);
+        return value !== null ? value : Reflect.get(target, key, receiver);
+      },
+      set(target, key, value, receiver) {
+        if (typeof key !== 'string') return Reflect.set(target, key, value, receiver);
+        if (/-[a-z]/.test(key)) throw new DOMException('Invalid dataset property name', 'SyntaxError');
+        element.setAttribute(attributeName(key), String(value));
+        return true;
+      },
+      has: (target, key) => lookup(element, key) !== null || Reflect.has(target, key),
+      deleteProperty(target, key) {
+        if (lookup(element, key) === null) return Reflect.deleteProperty(target, key);
+        element.removeAttribute(attributeName(key));
+        return true;
+      },
+      defineProperty(target, key, descriptor) {
+        if (typeof key !== 'string') return Reflect.defineProperty(target, key, descriptor);
+        if (!('value' in descriptor)) return false;
+        this.set(target, key, descriptor.value);
+        return true;
+      },
+      ownKeys: (target) => [...new Set([...keys(element), ...Reflect.ownKeys(target)])],
+      getOwnPropertyDescriptor(target, key) {
+        const value = lookup(element, key);
+        return value === null ? Reflect.getOwnPropertyDescriptor(target, key)
+          : { value, writable: true, enumerable: true, configurable: true };
+      },
+    });
+    datasets.set(element, map);
+    return map;
+  };
+  Object.defineProperty(global.Element.prototype, 'dataset', {
+    get() { return dataset(this); }, enumerable: true, configurable: true,
+  });
 }());
